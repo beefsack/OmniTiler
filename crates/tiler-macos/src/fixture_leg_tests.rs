@@ -45,6 +45,16 @@ fn leg_bounds_reject_before_effects() {
 }
 
 #[test]
+fn stripped_fixture_requirement_refuses_at_preflight() {
+    // The invalid preset keeps the regression offline even before the fix.
+    let mut opts = test_opts(vec![DETACHED_AWAY_CHORD]);
+    opts.signer = r#"identifier "io.github.omnitiler.live-fixture" and anchor apple generic"#.to_owned();
+    let err = run_fixture_leg(opts).unwrap_err();
+    assert_eq!(err.0, 2);
+    assert!(err.1.contains("complete fixture designated requirement"), "{err:?}");
+}
+
+#[test]
 fn chord_post_waits_for_focus_eligibility() {
     // The product consumes owned chords before dispatch and refuses a
     // basic hit until its eligibility attest catches the fresh focus, so

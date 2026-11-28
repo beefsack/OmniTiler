@@ -144,7 +144,7 @@ pub struct FixtureLegOpts {
     pub modifier: ProbeModifier,
     /// Expected fixture designated requirement (from the fixture-bundle
     /// verification output at preflight; machine-specific, never hardcoded
-    /// here). Empty refuses before any post.
+    /// here). Must be the complete single `designated => …` line.
     pub signer: String,
     /// Forward the tile command's CLI-only focus-follows-cursor override.
     pub focus_follows_cursor: bool,
@@ -775,6 +775,12 @@ fn completed_envelope(
 /// evidence. Every failure path runs the leg teardown (starting-Space
 /// restore plus owned cleanup plus final comparison).
 pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
+    let signer = opts.signer.trim();
+    if !signer.strip_prefix("designated => ").is_some_and(|body| {
+        !body.trim().is_empty() && !body.contains(['\r', '\n'])
+    }) {
+        return Err((2, "fixture-leg needs the complete fixture designated requirement, including `designated =>`".to_owned()));
+    }
     if opts.seconds < LEG_MIN_SECONDS || opts.seconds > LEG_MAX_SECONDS {
         return Err((
             2,
@@ -918,6 +924,18 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
     // Operator settle validation refuses before any baseline or launch: a
     // bad window must never leave a created run directory behind.
     settle_ms(opts.seconds).map_err(|e| (2, e))?;
+    // Check the signed artifact before LiveLeg creates its receipt or any
+    // Space. The live process still gets its own identity/signature bind.
+    if opts.chords.as_slice() == [DETACHED_AWAY_CHORD] {
+        use crate::fixture_post::{FixtureTransport, LiveTransport};
+
+        let exe = fixture_bundle_path().map_err(|e| (2, e))?.join(FIXTURE_EXE_REL);
+        let exe = exe.to_str().ok_or((2, "fixture-leg: fixture executable path is not UTF-8".to_owned()))?;
+        let actual = LiveTransport.designated_tail(exe).map_err(|e| (2, e))?;
+        if actual != signer {
+            return Err((2, "fixture-leg: fixture designated requirement mismatch; refusing before setup".to_owned()));
+        }
+    }
     let _interrupt = crate::space_drag_diag_live::InterruptArmed::arm()
         .map_err(|e| (2, format!("fixture-leg: interrupt arm refused ({e})")))?;
     // LiveLeg's native baseline uses the AppKit-initializing mode getter.

@@ -100,6 +100,12 @@ The controller did not reach its completed-span no-write audit. It proved fullsc
 
 Replaying the captured three records reproduced the controller refusal offline. The classifier now excludes the two nonterminal progress record forms and still requires zero dispatch and exactly one refusal with a nonzero operation ID, the exact surface and member, and the exact no-dispatch reason. A duplicate refusal, a different target, or any dispatch fails the replay.
 
+The third signed invocation stopped during fixture setup after 9.813 s. The fixture rejected the signer argument because it omitted the required `designated =>` prefix. No product process launched, no fullscreen request or chord was posted, and Redundant, Away, and Return were not reached. The controller and independent readbacks verified the original Space order and currents, the exact pointer, closed Mission Control, and no owned process, Space, socket, or pending receipt.
+
+The controller now checks the complete requirement line and matches it against the signed fixture executable before creating a receipt or changing any Space. The existing signature check on the launched fixture still applies. The offline regression reproduces the stripped input without launching anything.
+
+No run passed all three legs. The capability remains disabled and unadvertised, and the default signed build was restored and verified. No additional run was taken: the third invocation had already created owned Desktops before it refused, and none of the runs showed an external disturbance that would qualify for an extra attempt.
+
 ## Scope and sample rules
 
 Signed, SIP-on, host-only fixture runs exercised an owned windowed Desktop sibling and the same window's detached fullscreen Space through pinned Mission Control and the Dock gesture. A separate product switch-away candidate and a single signed rerun tested the product path; neither established a product route.
