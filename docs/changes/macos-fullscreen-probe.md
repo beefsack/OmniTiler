@@ -104,7 +104,25 @@ The third signed invocation stopped during fixture setup after 9.813 s. The fixt
 
 The controller now checks the complete requirement line and matches it against the signed fixture executable before creating a receipt or changing any Space. The existing signature check on the launched fixture still applies. The offline regression reproduces the stripped input without launching anything.
 
-No run passed all three legs. The capability remains disabled and unadvertised, and the default signed build was restored and verified. No additional run was taken: the third invocation had already created owned Desktops before it refused, and none of the runs showed an external disturbance that would qualify for an extra attempt.
+None of those three invocations passed all three legs. The capability remained disabled and unadvertised, and the default signed build was restored and verified.
+
+### Fresh signed Authentic run: switching proved, no-write audit refused
+
+The gate-only candidate at `37dee369` and the existing fixture passed signature verification. The full fixture designated requirement matched the signed bundle and executable. The signed read-only preflight passed, and all six offline harness replays passed against the committed baseline without local test changes.
+
+The fixture entered native fullscreen at 579 ms (539 ms after request) and registered the same window at 588 ms on the controller clock. The signed run took 16.696 s including restoration.
+
+| Leg | Native proof | Duration |
+| --- | --- | ---: |
+| Redundant | Passed: exact operation-correlated refusal, zero native dispatch, same fullscreen current and member. | 626 ms |
+| Away | Passed: one native dispatch reached the exact owned Desktop. The original fullscreen Space, member, and bounds were preserved. | 1,231 ms |
+| Return | Passed: one native dispatch reached the same fullscreen Space. Independent native focus named the original fullscreen member without a harness focus request to it. | 960 ms |
+
+The controller stopped at 4,192 ms, immediately after Return, without setting `no_member_writes`. This was a harness classification failure, the same class as the second invocation's progress/terminal mismatch but at a different oracle. [`scan_writes`](../../crates/tiler-macos/src/fixture_detached_away.rs#L174-L190) rejected a windowed frame request for the subject merely because the terminal was labeled `frame-set`. The matching frame trace for that owner, window, and revision showed an entry fence with `fullscreen-withheld`, zero setters attempted or applied, and no readback. The [backend entry fence](../../crates/tiler-macos/src/native_tile_backend.rs#L384-L405) returns before the first setter, and the [frame terminal](../../crates/tiler-macos/src/native_tile_backend.rs#L1549-L1569) reports that completion as `fenced`. The only applied frame terminal named the Away sibling. This distinguishes the offending line from a member write; it does not replace the uncompleted acceptance audit.
+
+Proposed correction only: replay the captured diagnostic pair offline and accept a member frame terminal as a no-call only when its fenced result is corroborated by an exact matching zero-attempt, zero-applied entry-fence trace. Keep the audit start and fail closed on applied, partially applied, ambiguous, or unmatched member records. No product guard change is indicated.
+
+The controller proved retirement of the fullscreen Space and clean product shutdown. Independent readbacks matched the exact starting order and currents on both displays and the original pointer, verified closed Mission Control, and found no owned process, window, Space, socket, or pending receipt. Only benign offscreen cursor-service window replacement was observed. The capability was not promoted; the default signed gate-off build was rebuilt and verified.
 
 ## Scope and sample rules
 
