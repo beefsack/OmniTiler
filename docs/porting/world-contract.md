@@ -231,7 +231,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `maximize,fullscreen,nativeSticky,above,warp` | bool | no | Native state/stacking/cursor actuation support, not semantic command support or permission. |
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
 | | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=21 entries. |
-| | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. KDE and Windows declare false; macOS leaves production away/return disabled pending native acceptance. |
+| | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](../changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
 
 - `maximize` selects native actuation, not command availability: true uses the
   existing native overlay; false permits core-composed maximize through available

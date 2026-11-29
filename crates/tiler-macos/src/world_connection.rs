@@ -24,8 +24,8 @@ use tiler_protocol::connection_protocol::{
     route_connection_request,
 };
 
-/// Keep both product detached selection routes off until signed acceptance.
-pub(crate) const DETACHED_FULLSCREEN_VIEW: bool = false;
+/// Signed acceptance proved redundant refusal, Away, and Return with no member setters.
+pub(crate) const DETACHED_FULLSCREEN_VIEW: bool = true;
 
 /// macOS host capabilities: conservative initial primitive.
 ///

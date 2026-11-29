@@ -1,8 +1,6 @@
 # Proposal: return to a remembered native fullscreen member on macOS
 
-**Status:** Pass 4 approved. The [amended v4 contract](../porting/world-contract.md#native-observation) defines the coordinated cutover. Single-window host round-trip evidence was collected; signed product acceptance (redundant refusal → armed away → exact return) and Split View remain open.
-
-Neither macOS product route advertises detached fullscreen support before signed acceptance.
+**Status:** Pass 4 approved. The [amended v4 contract](../porting/world-contract.md#native-observation) defines the coordinated cutover. [Signed product acceptance](macos-fullscreen-probe.md#signed-review-3-acceptance) proved redundant refusal, armed Away, and exact Return with no member setter calls in one run; macOS advertises the capability. Split View remains open.
 
 ## Problem
 

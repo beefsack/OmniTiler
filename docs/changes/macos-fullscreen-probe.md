@@ -1,10 +1,10 @@
 # macOS fullscreen return probe (operational record)
 
-**Status:** operational host evidence only. No product route, wire, or core behavior was enabled. The design record is [the core proposal](macos-fullscreen-return-core-proposal.md).
+**Status:** Signed product acceptance passed for single-window detached fullscreen selection; macOS advertises the capability. The design record is [the core proposal](macos-fullscreen-return-core-proposal.md).
 
 ## Pass 4 signed acceptance
 
-The release gate stays off while the protocol, core and macOS review findings are corrected. Offline regressions must distinguish each defect from the corrected behavior; the protocol/core and macOS suites, workspace compile and baseline Clippy, and KWin typecheck must pass before signing.
+During Pass 4 the release gate stayed off while the protocol, core, and macOS findings were corrected. Protocol/core and macOS tests, workspace compilation and baseline Clippy, and KWin typechecking were prerequisites for the signed run.
 
 The revision fence now previews the exact requested workspace without advancing history. It rereads only a stale remembered member for that target and refuses before adoption if the owner proof or the ticket-correlated detached View does not match. The six adapter regression failures were fixture gaps: the test omitted window metadata that the real macOS adapter supplies, causing the scope to be held before focus could establish Home memory. With that metadata, a native windowed focus observation seeds Home before fullscreen entry without a typed Focus command. All seven fence tests passed, including no probe for fresh evidence and refusal without a Home dispatch. The gate-off revision passed 399 protocol tests, 2,868 core tests, 1,962 macOS library tests (3 ignored), and the KWin typecheck.
 
@@ -129,6 +129,20 @@ The controller proved retirement of the fullscreen Space and clean product shutd
 ### Review-3 audit
 
 The controller waits for the exact Home member's startup frame terminal and a quiet window before requesting fullscreen. It waits for the exact retained detached context rather than sleeping through entry, and checks Return with independent AX focus and physical Space and CG readbacks. After measurement it proves product absence and a clean shutdown with zero failed workers before scanning to EOF and requesting windowed exit. The oracle reads the unconditional `native-window-write` records at the native setter boundary; legacy frame and focus diagnostics are not setter evidence. The replay maps captures to the new grammar: run 4's fence is a no-call, while the size calls in runs 1 and 2 refuse if they fall inside the audit span. Replay is not grounds for promotion.
+
+### Signed review-3 acceptance
+
+The signed Authentic run on 2026-11-29 used implementation `01699d8d51` with the production gate enabled for the candidate. The startup frame settled at 578 ms before the fullscreen request at 621 ms. Fullscreen entry, registration, and retained product context were proved at 1,146, 1,158, and 1,226 ms respectively.
+
+| Leg | Native dispatches | Duration | Proof |
+| --- | ---: | ---: | --- |
+| Redundant | 0 | 454 ms | Exact refusal; the original member stayed fullscreen on the same surface. |
+| Away | 1 | 1,127 ms | Reached the exact Away Desktop, leaving the original member and fullscreen surface intact. |
+| Return | 1 | 1,051 ms | Reached the original fullscreen surface. Independent AX/CG observations named the exact original member as focused, without a harness request to focus it. |
+
+The product quiesced at 4,167 ms with zero failed workers and verified clean shutdown. The member audit covered bytes 13,883 through EOF at 69,261: zero calls and zero fenced no-calls naming the measured member. The controller retired the fullscreen Space and proved the member windowed at 4,873 ms. Independent reads matched the starting per-display Space order and currents, closed Mission Control, and original pointer. No owned processes, windows, Spaces, sockets, or pending receipts remained; the only recorded host-window changes were equivalent offscreen cursor-service replacements.
+
+This promotes explicit native single-window selection, not Split View, selection with another display already fullscreen, the detached indicator projection, or native fullscreen Send.
 
 ## Scope and sample rules
 
