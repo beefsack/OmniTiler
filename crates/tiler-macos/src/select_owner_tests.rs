@@ -1091,7 +1091,7 @@ fn multi_indicator_submit_pins_the_exact_clicked_output() {
 }
 
 #[test]
-fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
+fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_any_display_count() {
     let published = crate::runtime_shared::PublishedDisplayInputs {
         displays: vec![
             geometry(7, Some("display-a")),
@@ -1105,34 +1105,24 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
         sls_row(Some("display-a"), &[11, 12], Some(11)),
         sls_row(Some("display-b"), &[31, 32], Some(31)),
     ];
-    // The pure gate admits exactly two separate displays on major 27 only.
-    assert!(crate::select_owner::keyboard_two_display_route_allowed(
-        2,
-        Some(true),
-        Some(27)
-    ));
-    for major in [Some(15), Some(26), Some(28), None] {
+    // The pure gate admits any count on separate Spaces and has no macOS
+    // major input: only separate-Spaces proof matters.
+    for count in [1, 2, 3, 4] {
         assert!(
-            !crate::select_owner::keyboard_two_display_route_allowed(2, Some(true), major),
-            "{major:?} refuses"
+            crate::select_owner::pinned_keyboard_route_allowed(count, Some(true)),
+            "{count} separate display(s) admit"
         );
+        for separate in [Some(false), None] {
+            assert!(
+                !crate::select_owner::pinned_keyboard_route_allowed(count, separate),
+                "{count}/{separate:?} refuses"
+            );
+        }
     }
-    assert!(!crate::select_owner::keyboard_two_display_route_allowed(
-        1,
-        Some(true),
-        Some(27)
+    assert!(!crate::select_owner::pinned_keyboard_route_allowed(
+        0,
+        Some(true)
     ));
-    assert!(!crate::select_owner::keyboard_two_display_route_allowed(
-        3,
-        Some(true),
-        Some(27)
-    ));
-    for separate in [Some(false), None] {
-        assert!(
-            !crate::select_owner::keyboard_two_display_route_allowed(2, separate, Some(27)),
-            "{separate:?} refuses"
-        );
-    }
     // Numbered, relative, and previous keyboard shapes pin the exact
     // reply-bound output's own fresh row.
     for action in [
@@ -1146,7 +1136,7 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
         claim.select_target_workspace = Some("ws-32".to_owned());
         claim.select_native_binding = Some("space-32".to_owned());
         assert_eq!(
-            crate::select_owner::multi_keyboard_submit_display(&claim, &published, &rows, Some(27)),
+            crate::select_owner::multi_keyboard_submit_display(&claim, &published, &rows),
             Ok((1, 2, "display-b".to_owned())),
             "{action:?}"
         );
@@ -1155,50 +1145,104 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
     claim.select_target_output = Some("macos-display-2".to_owned());
     claim.select_target_workspace = Some("ws-32".to_owned());
     claim.select_native_binding = Some("space-32".to_owned());
-    // Pre-27, unknown, and post-27 majors keep the route refused.
-    for major in [Some(15), Some(26), Some(28), None] {
-        assert!(
-            crate::select_owner::multi_keyboard_submit_display(&claim, &published, &rows, major)
-                .is_err(),
-            "{major:?} refuses"
-        );
-    }
+    // A creation desire never qualifies, even with a malformed simultaneous
+    // binding: Space creation stays single-display.
+    let mut created = claim.clone();
+    created.select_creation_operation = Some("op-native-1".to_owned());
+    assert!(
+        crate::select_owner::multi_keyboard_submit_display(&created, &published, &rows)
+            .is_err_and(|reason| reason.contains("creation stays single-display")),
+        "creation desire never rides the pinned route"
+    );
+    // A bound trailing index-0 reuse takes the same exact join; the same
+    // shape without its binding (or with a creation desire) refuses.
+    let mut reuse = tap_claim(InputSemanticAction::WorkspaceSelect { index: 0 }, "op-k");
+    reuse.select_target_output = Some("macos-display-2".to_owned());
+    reuse.select_target_workspace = Some("ws-32".to_owned());
+    reuse.select_native_binding = Some("space-32".to_owned());
+    assert_eq!(
+        crate::select_owner::multi_keyboard_submit_display(&reuse, &published, &rows),
+        Ok((1, 2, "display-b".to_owned())),
+        "bound trailing reuse pins its exact output row"
+    );
+    let mut reuse_created = reuse.clone();
+    reuse_created.select_creation_operation = Some("op-native-2".to_owned());
+    assert!(
+        crate::select_owner::multi_keyboard_submit_display(&reuse_created, &published, &rows)
+            .is_err_and(|reason| reason.contains("creation stays single-display"))
+    );
+    let mut reuse_unbound = reuse.clone();
+    reuse_unbound.select_native_binding = None;
+    assert!(
+        crate::select_owner::multi_keyboard_submit_display(&reuse_unbound, &published, &rows)
+            .is_err_and(|reason| reason.contains("existing Space"))
+    );
     // Unified or unreadable separate-Spaces mode refuses.
     let mut unified = published.clone();
     unified.separate = Some(false);
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(&claim, &unified, &rows, Some(27))
+        crate::select_owner::multi_keyboard_submit_display(&claim, &unified, &rows)
             .is_err()
     );
     let mut unknown_mode = published.clone();
     unknown_mode.separate = None;
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(&claim, &unknown_mode, &rows, Some(27))
+        crate::select_owner::multi_keyboard_submit_display(&claim, &unknown_mode, &rows)
             .is_err()
     );
-    // Single and three-display publications never take this route.
+    // One display, two displays, and three-plus displays take the same exact
+    // join, and fresh SLS rows may be ordered differently from the CG
+    // publication: neither position nor publication order is inferred.
     let single = crate::runtime_shared::PublishedDisplayInputs {
         displays: vec![geometry(2, Some("display-b"))],
         separate: Some(true),
     };
-    assert!(
-        crate::select_owner::multi_keyboard_submit_display(&claim, &single, &rows, Some(27))
-            .is_err()
+    assert_eq!(
+        crate::select_owner::multi_keyboard_submit_display(&claim, &single, &rows),
+        Ok((1, 2, "display-b".to_owned()))
     );
     let three = crate::runtime_shared::PublishedDisplayInputs {
         displays: vec![
+            geometry(3, Some("display-c")),
             geometry(7, Some("display-a")),
             geometry(2, Some("display-b")),
-            geometry(3, Some("display-c")),
         ],
         separate: Some(true),
     };
-    assert!(
-        crate::select_owner::multi_keyboard_submit_display(&claim, &three, &rows, Some(27))
-            .is_err()
+    let three_rows = vec![
+        sls_row(Some("display-b"), &[31, 32], Some(31)),
+        sls_row(Some("display-c"), &[41, 42], Some(41)),
+    ];
+    let mut third = claim.clone();
+    third.select_target_output = Some("macos-display-3".to_owned());
+    third.select_target_workspace = Some("ws-42".to_owned());
+    third.select_native_binding = Some("space-42".to_owned());
+    assert_eq!(
+        crate::select_owner::multi_keyboard_submit_display(&third, &three, &three_rows),
+        Ok((1, 3, "display-c".to_owned())),
+        "the third published display is fresh row 1, never a positional guess"
     );
-    // Trailing select-or-create, indicator rows, and sends never take the
-    // keyboard route (creation/trailing/cross-output stay closed).
+    // An ambiguous or missing join refuses at every count.
+    for (variant, rows) in [
+        (&single, rows.clone()),
+        (&published, rows.clone()),
+        (&three, three_rows.clone()),
+    ] {
+        let ambiguous = [rows.clone(), rows].concat();
+        assert!(
+            crate::select_owner::multi_keyboard_submit_display(&claim, variant, &ambiguous)
+                .is_err(),
+            "a duplicated target row refuses"
+        );
+        assert!(
+            crate::select_owner::multi_keyboard_submit_display(&claim, variant, &[])
+                .is_err(),
+            "a missing target row refuses"
+        );
+    }
+    // An unbound trailing select-or-create, indicator rows, and sends never
+    // take the keyboard route (creation/cross-output stay closed); a
+    // reply-bound trailing reuse is covered above.
     for action in [
         InputSemanticAction::WorkspaceSelect { index: 0 },
         InputSemanticAction::IndicatorSelectWorkspace {
@@ -1214,7 +1258,7 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
         other.select_target_output = Some("macos-display-2".to_owned());
         other.select_target_workspace = Some("ws-32".to_owned());
         assert!(
-            crate::select_owner::multi_keyboard_submit_display(&other, &published, &rows, Some(27))
+            crate::select_owner::multi_keyboard_submit_display(&other, &published, &rows)
                 .is_err(),
             "{action:?} refuses the keyboard route"
         );
@@ -1224,7 +1268,7 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
     let mut unbound = claim.clone();
     unbound.select_target_output = None;
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(&unbound, &published, &rows, Some(27))
+        crate::select_owner::multi_keyboard_submit_display(&unbound, &published, &rows)
             .is_err()
     );
     let mut no_binding = claim.clone();
@@ -1234,7 +1278,6 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
             &no_binding,
             &published,
             &rows,
-            Some(27)
         )
         .is_err()
     );
@@ -1245,7 +1288,6 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
             &no_workspace,
             &published,
             &rows,
-            Some(27)
         )
         .is_err()
     );
@@ -1256,7 +1298,6 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
             &unknown_output,
             &published,
             &rows,
-            Some(27)
         )
         .is_err()
     );
@@ -1269,7 +1310,6 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_two_displays() {
             &claim,
             &published,
             &duplicate_rows,
-            Some(27)
         )
         .is_err()
     );
@@ -1309,7 +1349,7 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
     // own exact redundant refusal is reachable; the pinned row is derived
     // from the reply output exactly like every other keyboard select.
     assert_eq!(
-        crate::select_owner::multi_keyboard_submit_display(&marker, &published, &rows, Some(27)),
+        crate::select_owner::multi_keyboard_submit_display(&marker, &published, &rows),
         Ok((1, 2, "display-b".to_owned()))
     );
     assert_eq!(
@@ -1358,7 +1398,7 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
         ("no output", &no_output),
     ] {
         assert!(
-            crate::select_owner::multi_keyboard_submit_display(claim, &published, &rows, Some(27))
+            crate::select_owner::multi_keyboard_submit_display(claim, &published, &rows)
                 .is_err(),
             "{label} must refuse"
         );
@@ -1374,7 +1414,7 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
     }
     for claim in [&trailing, &indicator] {
         assert!(
-            crate::select_owner::multi_keyboard_submit_display(claim, &published, &rows, Some(27))
+            crate::select_owner::multi_keyboard_submit_display(claim, &published, &rows)
                 .is_err()
         );
     }
@@ -1388,23 +1428,47 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
         )
         .is_err()
     );
-    // The marker shape still needs the two-separate-display macOS 27 route.
-    for major in [Some(15), Some(26), Some(28), None] {
+    // The marker shape shares the count-independent separate-Spaces gate:
+    // one display through three-plus, never a positional join.
+    let mut single_marker = published.clone();
+    single_marker.displays = vec![geometry(2, Some("display-b"))];
+    let single_rows = vec![sls_row(Some("display-b"), &[1, 317, 320, 319], Some(320))];
+    assert_eq!(
+        crate::select_owner::multi_keyboard_submit_display(&marker, &single_marker, &single_rows),
+        Ok((0, 2, "display-b".to_owned()))
+    );
+    let mut three_marker = published.clone();
+    three_marker.displays = vec![
+        geometry(3, Some("display-c")),
+        geometry(7, Some("display-a")),
+        geometry(2, Some("display-b")),
+    ];
+    let three_rows = vec![
+        sls_row(Some("display-b"), &[1, 317, 320, 319], Some(320)),
+        sls_row(Some("display-c"), &[9], Some(9)),
+    ];
+    assert_eq!(
+        crate::select_owner::multi_keyboard_submit_display(&marker, &three_marker, &three_rows),
+        Ok((0, 2, "display-b".to_owned())),
+        "the marker joins its published output row, not the publication index"
+    );
+    for (variant, variant_rows) in [
+        (&single_marker, &single_rows),
+        (&three_marker, &three_rows),
+    ] {
+        let mut unified = (*variant).clone();
+        unified.separate = Some(false);
         assert!(
-            crate::select_owner::multi_keyboard_submit_display(
-                &marker,
-                &published,
-                &rows,
-                major
-            )
-            .is_err(),
-            "{major:?} refuses the marker"
+            crate::select_owner::multi_keyboard_submit_display(&marker, &unified, variant_rows)
+                .is_err(),
+            "unified Spaces refuses the marker at {} displays",
+            variant.displays.len()
         );
     }
     let mut unified = published.clone();
     unified.separate = Some(false);
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(&marker, &unified, &rows, Some(27))
+        crate::select_owner::multi_keyboard_submit_display(&marker, &unified, &rows)
             .is_err()
     );
     assert!(

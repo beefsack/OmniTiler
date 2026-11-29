@@ -214,14 +214,16 @@ pub trait SelectionBackend {
     fn multi_display_output_select(&mut self) -> bool {
         false
     }
-    /// Whether this backend can actuate one existing-Space keyboard select
-    /// (numbered `1..9`, relative, previous) against a target pinned to one
-    /// of exactly TWO separate displays. The serialized owner backend
-    /// advertises it only with two published displays, separate-Spaces mode
-    /// proven on, and a pinned CG display id; every other backend keeps the
-    /// default and therefore the single-display rule. The OS gate
-    /// (candidate 27) is applied by the drain itself, and creation/trailing
-    /// never take this route.
+    /// Whether this backend can actuate one pinned keyboard select
+    /// (numbered `1..9`, relative, previous, a reply-bound trailing `index 0`
+    /// reuse, or the detached routes) against a target on one, two, or more
+    /// separate displays. The serialized owner backend advertises it whenever
+    /// its claim is keyboard-shaped, its pinned CG display id is readable,
+    /// and separate-Spaces mode is proven on; the Dock swipe keeps its own
+    /// payload gates inside `select()`, and neither macOS major nor the
+    /// display count is an admission input here. Every other backend keeps
+    /// the default and therefore the single-display rule. Space creation
+    /// never takes this route.
     fn multi_display_keyboard_select(&mut self) -> bool {
         false
     }
@@ -858,28 +860,6 @@ pub(crate) fn drain_claimed_select_with(
     gates: &SelectGates,
     trailing_enabled: bool,
 ) -> Result<SelectSuccess, SelectFailure> {
-    drain_claimed_select_with_os(
-        state,
-        backend,
-        claim,
-        gates,
-        trailing_enabled,
-        crate::ffi::macos_major(),
-    )
-}
-
-/// Capability- and OS-explicit drain: production passes the live macOS
-/// major through [`crate::space_switch_candidate_27::candidate_27_allowed`]
-/// (exactly 27 admits); offline tests pass a literal so the two-display
-/// keyboard admission is scriptable without touching the host version.
-pub(crate) fn drain_claimed_select_with_os(
-    state: &mut SelectionState,
-    backend: &mut impl SelectionBackend,
-    claim: crate::runtime_types::ClaimedSelect,
-    gates: &SelectGates,
-    trailing_enabled: bool,
-    os_major: Option<u32>,
-) -> Result<SelectSuccess, SelectFailure> {
     // A new execution supersedes any unclaimed append record: each leg
     // appends at most once, and `take_trailing_proof` clears after every
     // trailing run, so a stale SID can never adopt twice. The spent
@@ -926,35 +906,33 @@ pub(crate) fn drain_claimed_select_with_os(
     // output-pinned route (the serialized owner backend: its click names
     // the exact output and workspace it rendered, dispatch resolves that
     // output to one display index, and the exact output fence below
-    // re-proves it). Existing-Space keyboard navigation (numbered 1..9,
-    // relative, previous) may arm exactly TWO separate displays only on
-    // macOS major 27 and only through a backend that advertises the pinned
-    // keyboard route; the reply target output must still be the pinned
-    // display (the same exact output fence below), and the creation leg
-    // keeps the single-display rule. The shared drain never infers any of
-    // that capability from the action alone. Zero displays always refuse;
-    // a display plugged/unplugged mid-drain is still caught by the
+    // re-proves it). Keyboard existing-Space selection (numbered 1..9,
+    // relative, previous, and a reply-bound trailing index-0 reuse) and the
+    // detached routes may arm any number of separate displays (one, two, or
+    // more) through a backend that advertises the pinned keyboard route; the
+    // reply target output must still be the pinned display (the same exact
+    // output fence below). macOS major is not an admission input: pinned
+    // Mission Control carries every count while the Dock swipe keeps its own
+    // evidence-scoped payload gates. The creation leg keeps the single-
+    // display rule and no creation desire rides this route. The shared drain
+    // never infers any capability from the action alone. Zero displays always
+    // refuse; a display plugged/unplugged mid-drain is still caught by the
     // exact-row checks below.
     let output_pinned_indicator = matches!(
         claim.action,
         crate::runtime_types::InputSemanticAction::IndicatorSelectWorkspace { .. }
     );
-    let keyboard_existing_select =
-        crate::workspace_input::is_multi_display_keyboard_select(&claim.action);
-    let mut keyboard_two_display = false;
+    let keyboard_existing_select = crate::workspace_input::is_keyboard_select_shape(&claim.action);
+    let mut keyboard_pinned_route = false;
     match backend.display_count() {
         Ok(1) => {}
         Ok(n) if output_pinned_indicator && n > 1 && backend.multi_display_output_select() => {}
-        Ok(2)
-            if keyboard_existing_select
-                && backend.multi_display_keyboard_select()
-                && crate::space_switch_candidate_27::candidate_27_allowed(os_major).is_ok() =>
-        {
-            keyboard_two_display = true;
+        Ok(n) if n > 1 && keyboard_existing_select && backend.multi_display_keyboard_select() => {
+            keyboard_pinned_route = true;
         }
         Ok(n) => {
             return Err(refused_bare(format!(
-                "product select refuses: expected exactly one native display, found {n}"
+                "product select refuses: {n} native displays are not admitted by an exact output-pinned route; no actuation"
             )));
         }
         Err(e) => {
@@ -1040,12 +1018,19 @@ pub(crate) fn drain_claimed_select_with_os(
             "select refuses: no retained view target; no actuation".to_owned(),
         ));
     };
-    // Existing-Space only: on the two-display keyboard route an unbound
-    // reply target is the creation leg, which stays single-display (never
-    // broadened here; trailing index 0 never reaches this arm at all).
-    if keyboard_two_display && claim.select_native_binding.is_none() {
+    // Existing-Space only: a creation desire never rides the pinned keyboard
+    // route, even when the same malformed claim also carries a binding.
+    // Space creation stays single-display on its own creation leg; a bound
+    // trailing index-0 reuse is an existing Space and does reach this arm.
+    if keyboard_pinned_route && claim.select_creation_operation.is_some() {
         return Err(refused_bare(
-            "product select refuses: multi-display keyboard select requires an existing Space; creation and trailing stay single-display"
+            "product select refuses: a creation desire never rides the pinned keyboard route; Space creation stays single-display"
+                .to_owned(),
+        ));
+    }
+    if keyboard_pinned_route && claim.select_native_binding.is_none() {
+        return Err(refused_bare(
+            "product select refuses: pinned keyboard select requires an existing bound Space; Space creation stays single-display"
                 .to_owned(),
         ));
     }

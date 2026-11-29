@@ -3864,18 +3864,34 @@ mod native {
                     ) && published
                         .as_ref()
                         .is_some_and(|published| published.displays.len() > 1);
-                    // Existing-Space keyboard navigation (numbered 1..9,
-                    // relative, previous) on exactly two published displays
-                    // takes the pinned per-output route only when the
-                    // reply already bound a target output; the submit helper
-                    // then proves two separate displays on macOS 27 and
-                    // resolves that exact output, never a positional guess.
-                    let keyboard_two_display_route =
-                        crate::workspace_input::is_multi_display_keyboard_select(&claim.action)
-                            && claim.select_target_output.is_some()
-                            && published
-                                .as_ref()
-                                .is_some_and(|published| published.displays.len() == 2);
+                    // Pinned keyboard selection takes the per-output route on
+                    // any published count only when the reply already bound a
+                    // target output: numbered/relative/previous and
+                    // detached-involved claims on two or more displays, and on
+                    // one display every claim whose dispatch may reach pinned
+                    // Mission Control (a detached route, or a bound
+                    // existing-Space keyboard select while separate Spaces is
+                    // proven on). That pins the reply output through the exact
+                    // CG/UUID/fresh-row join, so a one-display targeted-swipe
+                    // refusal falls back to pinned selection only with exact
+                    // identity. Ordinary separate-off/unknown Dock behavior, an
+                    // unbound ordinary select, and a trailing index-0 creation
+                    // keep the legacy single-display submit; a bound trailing
+                    // reuse selects its exact existing Space.
+                    let keyboard_shape =
+                        crate::workspace_input::is_keyboard_select_shape(&claim.action);
+                    let pinned_keyboard_route = claim.select_target_output.is_some()
+                        && keyboard_shape
+                        && published.as_ref().is_some_and(|published| {
+                            match published.displays.len() {
+                                0 => false,
+                                1 => crate::workspace_input::single_display_pinned_submit(
+                                    &claim,
+                                    published.separate,
+                                ),
+                                _ => true,
+                            }
+                        });
                     let submit = match (last_snapshot.as_ref(), published, wake) {
                         (Some(live_snapshot), Some(published), Some(wake)) if grouped_route => {
                             match crate::select_owner::multi_indicator_submit_display(
@@ -3903,13 +3919,12 @@ mod native {
                             }
                         }
                         (Some(live_snapshot), Some(published), Some(wake))
-                            if keyboard_two_display_route =>
+                            if pinned_keyboard_route =>
                         {
                             match crate::select_owner::multi_keyboard_submit_display(
                                 &claim,
                                 &published,
                                 &live_snapshot.rows,
-                                crate::ffi::macos_major(),
                             ) {
                                 Ok((display_index, pinned_cgid, pinned_uuid)) => {
                                     select_controller.submit(
@@ -3975,7 +3990,7 @@ mod native {
                                 id,
                                 if grouped_route {
                                     "mc-pinned"
-                                } else if keyboard_two_display_route {
+                                } else if pinned_keyboard_route {
                                     "dock-swipe-pinned"
                                 } else {
                                     "dock-swipe"

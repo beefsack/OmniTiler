@@ -922,6 +922,27 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
         "designated => test",
     ]))
     .unwrap();
+    // The opt-in any-display detached arm parses like the built-in one; its
+    // two-display and one-chord contract is enforced by the runner before
+    // any effect.
+    let any = parse_args(&argv(&[
+        "fixture-leg",
+        "--chord",
+        crate::fixture_leg::DETACHED_AWAY_ANY_CHORD,
+        "--preset",
+        "authentic",
+        "--signer",
+        "designated => test",
+    ]))
+    .unwrap();
+    assert!(matches!(
+        any.command,
+        Command::FixtureLeg {
+            ref chords,
+            preset: crate::input_policy::InputPreset::Authentic,
+            ..
+        } if chords.as_slice() == [crate::fixture_leg::DETACHED_AWAY_ANY_CHORD]
+    ));
     // Defaults: 90 seconds, Compatible preset (no holder writes).
     let r = parse_args(&argv(&[
         "fixture-leg",

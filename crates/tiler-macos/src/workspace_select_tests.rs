@@ -1265,7 +1265,7 @@ fn drain_gates_display_and_unarmed_refuse_without_touch() {
     assert!(failure.reason.contains("unarmed"), "{}", failure.reason);
     assert_eq!(failure.setter, FrameSetter::Refused);
     assert!(fake.selects.is_empty());
-    // Multi-display refuses before any effect.
+    // Multi-display refuses before any effect without an advertised route.
     let mut fake = Fake {
         displays: 2,
         ..Fake::default()
@@ -1283,7 +1283,7 @@ fn drain_gates_display_and_unarmed_refuse_without_touch() {
     let failure = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
         .expect_err("multi-display refuses");
     assert!(
-        failure.reason.contains("exactly one native display"),
+        failure.reason.contains("output-pinned route"),
         "{}",
         failure.reason
     );
@@ -1630,8 +1630,8 @@ fn core_previous_drives_reply_drain_without_local_history() {
     assert_eq!(fake.selects, vec![20]);
 }
 
-/// Two-display keyboard row fake pinned to the exact reply target output:
-/// only that output's own row moves.
+/// Pinned keyboard row fake pinned to the exact reply target output: only
+/// that output's own row moves.
 fn keyboard_two_display_fake() -> Fake {
     Fake {
         displays: 2,
@@ -1647,70 +1647,114 @@ fn keyboard_two_display_fake() -> Fake {
     }
 }
 
-/// Existing-Space keyboard selects (numbered 1..9, relative, previous)
-/// admit exactly two displays only on macOS major 27 through a backend
-/// advertising the pinned keyboard route; the drain actuates the exact
-/// reply-bound target output and nothing else.
+/// Pinned keyboard selects (numbered 1..9, relative, previous) admit one,
+/// two, or three-plus displays through a backend advertising the pinned
+/// keyboard route; the drain actuates the exact reply-bound target output and
+/// nothing else. There is no macOS-major admission input. A reply-bound
+/// trailing index-0 reuse is an existing Space and rides the same route.
 #[test]
-fn keyboard_existing_select_admits_two_displays_only_on_macos_27() {
-    for action in [
-        Action::WorkspaceSelect { index: 2 },
-        Action::WorkspaceRelative { prev: true },
-        Action::WorkspaceRelative { prev: false },
-        Action::WorkspacePrevious,
-    ] {
-        let mut fake = keyboard_two_display_fake();
-        let mut state = SelectionState::default();
-        let claim = plan_claim(
-            action.clone(),
-            "op-k",
-            "macos-display-2",
-            "ws-32",
-            Some("space-32"),
-            None,
-            Some(31),
-        );
-        let success = drain_claimed_select_with_os(
-            &mut state,
-            &mut fake,
-            claim,
-            &open_gates(),
-            true,
-            Some(27),
-        )
-        .unwrap_or_else(|e| panic!("{action:?} admits on macOS 27: {}", e.reason));
-        assert_eq!(fake.selects, vec![32], "{action:?} targets its exact row");
-        assert_eq!((success.effect.from, success.effect.target), (31, 32));
-        assert!(state.take_trailing_proof().is_none());
-    }
-    // Pre-27, unknown, and post-27 majors keep the legacy single-display
-    // refusal with zero native touch.
-    for major in [Some(15), Some(26), Some(28), None] {
-        let mut fake = keyboard_two_display_fake();
-        let mut state = SelectionState::default();
-        let claim = plan_claim(
+fn pinned_keyboard_select_admits_one_two_and_three_displays() {
+    for displays in [1usize, 2, 3] {
+        for action in [
             Action::WorkspaceSelect { index: 2 },
-            "op-k",
-            "macos-display-2",
-            "ws-32",
-            Some("space-32"),
-            None,
-            Some(31),
-        );
-        let failure =
-            drain_claimed_select_with_os(&mut state, &mut fake, claim, &open_gates(), true, major)
-                .expect_err("non-27 majors refuse");
-        assert!(
-            failure.reason.contains("exactly one native display"),
-            "{major:?}: {}",
-            failure.reason
-        );
-        assert_eq!(failure.setter, FrameSetter::Refused);
-        assert!(fake.selects.is_empty(), "{major:?}: no select posted");
-        assert_eq!(fake.creates, 0, "{major:?}: no creation");
+            Action::WorkspaceRelative { prev: true },
+            Action::WorkspaceRelative { prev: false },
+            Action::WorkspacePrevious,
+        ] {
+            let mut fake = Fake {
+                displays,
+                ..keyboard_two_display_fake()
+            };
+            let mut state = SelectionState::default();
+            let claim = plan_claim(
+                action.clone(),
+                "op-k",
+                "macos-display-2",
+                "ws-32",
+                Some("space-32"),
+                None,
+                Some(31),
+            );
+            let success = drain_claimed_select_with(
+                &mut state,
+                &mut fake,
+                claim,
+                &open_gates(),
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{action:?} admits on {displays} displays: {}", e.reason));
+            assert_eq!(
+                fake.selects,
+                vec![32],
+                "{action:?} on {displays} targets its exact row"
+            );
+            assert_eq!((success.effect.from, success.effect.target), (31, 32));
+            assert!(state.take_trailing_proof().is_none());
+        }
     }
-    // The capability is backend-explicit: without it (or with three
-    // displays) the single-display rule stays.
+    // Three displays with an unknown reply output refuse before any effect
+    // through the same route (the exact output fence, never a position).
+    let mut cross_output = Fake {
+        displays: 3,
+        ..keyboard_two_display_fake()
+    };
+    let mut state = SelectionState::default();
+    let claim = plan_claim(
+        Action::WorkspaceSelect { index: 2 },
+        "op-k",
+        "macos-display-1",
+        "ws-1",
+        Some("space-32"),
+        None,
+        Some(31),
+    );
+    assert!(
+        drain_claimed_select_with(&mut state, &mut cross_output, claim, &open_gates(), true)
+            .is_err_and(|failure| failure
+                .reason
+                .contains("is not the pinned display")
+                || failure.reason.contains("not the live display"))
+    );
+    assert!(cross_output.selects.is_empty());
+    // A reply-bound trailing index-0 reuse rides the same route with zero
+    // creation on two displays.
+    let mut fake = keyboard_two_display_fake();
+    let mut state = SelectionState::default();
+    let claim = plan_claim(
+        Action::WorkspaceSelect { index: 0 },
+        "op-reuse",
+        "macos-display-2",
+        "ws-32",
+        Some("space-32"),
+        None,
+        Some(31),
+    );
+    let success = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect("a bound trailing reuse rides the pinned route");
+    assert_eq!(fake.selects, vec![32]);
+    assert_eq!(fake.creates, 0);
+    assert_eq!((success.effect.from, success.effect.target), (31, 32));
+    assert!(state.take_trailing_proof().is_none());
+    // One display: the ordinary single-display arm drains the same bound
+    // trailing reuse without a creation.
+    let mut fake = Fake::default();
+    let mut state = SelectionState::default();
+    let claim = plan_claim(
+        Action::WorkspaceSelect { index: 0 },
+        "op-one",
+        "macos-display-1",
+        "ws-2",
+        Some("space-3"),
+        None,
+        Some(20),
+    );
+    let success = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect("single-display bound reuse drains");
+    assert_eq!(fake.selects, vec![3]);
+    assert_eq!(fake.creates, 0);
+    assert_eq!((success.effect.from, success.effect.target), (20, 3));
+    // The capability is backend-explicit: without it the single-display rule
+    // stays for multi-display keyboard claims.
     let mut no_capability = Fake {
         displays: 2,
         multi_keyboard_select: false,
@@ -1728,51 +1772,25 @@ fn keyboard_existing_select_admits_two_displays_only_on_macos_27() {
         Some(31),
     );
     assert!(
-        drain_claimed_select_with_os(
+        drain_claimed_select_with(
             &mut state,
             &mut no_capability,
             claim,
             &open_gates(),
             true,
-            Some(27),
         )
-        .is_err_and(|failure| failure.reason.contains("exactly one native display"))
+        .is_err_and(|failure| failure.reason.contains("exact output-pinned route"))
     );
     assert!(no_capability.selects.is_empty());
-    let mut three_displays = Fake {
-        displays: 3,
-        ..keyboard_two_display_fake()
-    };
-    let claim = plan_claim(
-        Action::WorkspaceSelect { index: 2 },
-        "op-k",
-        "macos-display-2",
-        "ws-32",
-        Some("space-32"),
-        None,
-        Some(31),
-    );
-    assert!(
-        drain_claimed_select_with_os(
-            &mut state,
-            &mut three_displays,
-            claim,
-            &open_gates(),
-            true,
-            Some(27),
-        )
-        .is_err_and(|failure| failure.reason.contains("exactly one native display"))
-    );
-    assert!(three_displays.selects.is_empty());
 }
 
-/// The two-display keyboard route never broadens creation or trailing:
-/// an unbound target (creation leg) refuses, trailing index 0 stays on the
-/// single-display rule, and sends stay unarmed.
+/// The pinned keyboard route never broadens creation: an unbound target
+/// (creation leg) refuses, a malformed binding plus creation desire refuses,
+/// Space creation stays single-display, and sends stay unarmed.
 #[test]
-fn keyboard_two_display_route_never_broadens_creation_trailing_or_sends() {
+fn pinned_keyboard_route_never_broadens_creation_or_sends() {
     // Unbound target with an explicit creation desire: the creation leg
-    // must never actuate on two displays.
+    // must never actuate on the pinned route.
     let mut fake = keyboard_two_display_fake();
     let mut state = SelectionState::default();
     let claim = plan_claim(
@@ -1784,36 +1802,34 @@ fn keyboard_two_display_route_never_broadens_creation_trailing_or_sends() {
         Some(("op-native-1", "ws-32", "macos-display-2")),
         Some(31),
     );
-    let failure =
-        drain_claimed_select_with_os(&mut state, &mut fake, claim, &open_gates(), true, Some(27))
-            .expect_err("unbound two-display keyboard select refuses");
+    let failure = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect_err("unbound creation desire refuses on the pinned route");
     assert!(
-        failure.reason.contains("requires an existing Space"),
+        failure.reason.contains("creation desire never rides"),
         "{}",
         failure.reason
     );
     assert_eq!(failure.setter, FrameSetter::Refused);
-    assert_eq!(fake.creates, 0, "no native append on two displays");
+    assert_eq!(fake.creates, 0, "no native append on the pinned route");
     assert!(fake.selects.is_empty());
     assert!(state.take_trailing_proof().is_none());
-    // Trailing select-or-create (index 0) never takes the keyboard route
-    // even with a bound SID.
+    // A malformed claim carrying BOTH a binding and a creation desire is
+    // still creation-shaped: it refuses and never rides the binding leg.
     let mut fake = keyboard_two_display_fake();
     let mut state = SelectionState::default();
     let claim = plan_claim(
-        Action::WorkspaceSelect { index: 0 },
+        Action::WorkspaceSelect { index: 2 },
         "op-k",
         "macos-display-2",
         "ws-32",
         Some("space-32"),
-        None,
+        Some(("op-native-2", "ws-32", "macos-display-2")),
         Some(31),
     );
-    let failure =
-        drain_claimed_select_with_os(&mut state, &mut fake, claim, &open_gates(), true, Some(27))
-            .expect_err("trailing select keeps the single-display rule");
+    let failure = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect_err("a creation desire never rides the pinned route");
     assert!(
-        failure.reason.contains("exactly one native display"),
+        failure.reason.contains("creation desire never rides"),
         "{}",
         failure.reason
     );
@@ -1834,9 +1850,8 @@ fn keyboard_two_display_route_never_broadens_creation_trailing_or_sends() {
         None,
         Some(31),
     );
-    let failure =
-        drain_claimed_select_with_os(&mut state, &mut fake, claim, &open_gates(), true, Some(27))
-            .expect_err("sends never ride the select drain");
+    let failure = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect_err("sends never ride the select drain");
     assert!(failure.reason.contains("unarmed"), "{}", failure.reason);
     assert!(fake.selects.is_empty());
     assert_eq!(fake.creates, 0);
@@ -1863,15 +1878,14 @@ fn multi_display_routes_do_not_cross_admit() {
         Some(31),
     );
     assert!(
-        drain_claimed_select_with_os(
+        drain_claimed_select_with(
             &mut state,
             &mut keyboard_only,
             indicator,
             &open_gates(),
             true,
-            Some(27),
         )
-        .is_err_and(|failure| failure.reason.contains("exactly one native display")),
+        .is_err_and(|failure| failure.reason.contains("output-pinned route")),
         "keyboard capability does not admit indicator rows"
     );
     assert!(keyboard_only.selects.is_empty());
@@ -1897,24 +1911,23 @@ fn multi_display_routes_do_not_cross_admit() {
         Some(31),
     );
     assert!(
-        drain_claimed_select_with_os(
+        drain_claimed_select_with(
             &mut state,
             &mut indicator_only,
             keyboard,
             &open_gates(),
             true,
-            Some(27),
         )
-        .is_err_and(|failure| failure.reason.contains("exactly one native display")),
+        .is_err_and(|failure| failure.reason.contains("output-pinned route")),
         "indicator capability does not admit keyboard rows"
     );
     assert!(indicator_only.selects.is_empty());
 }
 
-/// The two-display keyboard admission still fences the reply target
-/// output: a claim naming another output refuses before any effect.
+/// The pinned keyboard admission still fences the reply target output: a
+/// claim naming another output refuses before any effect.
 #[test]
-fn keyboard_two_display_requires_exact_reply_target_output() {
+fn pinned_keyboard_requires_exact_reply_target_output() {
     let mut fake = keyboard_two_display_fake();
     let mut state = SelectionState::default();
     let claim = plan_claim(
@@ -1926,9 +1939,8 @@ fn keyboard_two_display_requires_exact_reply_target_output() {
         None,
         Some(31),
     );
-    let failure =
-        drain_claimed_select_with_os(&mut state, &mut fake, claim, &open_gates(), true, Some(27))
-            .expect_err("cross-output target refuses");
+    let failure = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect_err("cross-output target refuses");
     assert!(
         failure.reason.contains("is not the pinned display")
             || failure.reason.contains("not the live display"),

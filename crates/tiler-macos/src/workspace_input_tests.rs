@@ -15,7 +15,9 @@ use crate::input_policy::{
     InputPreset, aux_flag_for, effective_bindings, workspace_conflict_reason,
 };
 use crate::native_input::{tap_specs_for, tile_catalogue};
-use crate::runtime_types::{InputDirection, InputSemanticAction, TileBinding};
+use crate::runtime_types::{
+    ClaimedSelect, InputDirection, InputSemanticAction, SelectPhysical, TileBinding,
+};
 use crate::workspace_input::*;
 
 const CTRL: u64 = 0x0004_0000;
@@ -1106,8 +1108,8 @@ fn product_select_matrix_is_duplicate_free_with_exact_arms() {
 #[test]
 fn multi_display_keyboard_shape_is_existing_space_navigation_only() {
     // Numbered existing-Space 1..9, both relative polarities, and the
-    // previous toggle are the only keyboard shapes eligible for the
-    // two-separate-display route.
+    // previous toggle are the only keyboard shapes the targeted Dock swipe
+    // advertises.
     for index in 1..=9 {
         assert!(
             is_multi_display_keyboard_select(&InputSemanticAction::WorkspaceSelect { index }),
@@ -1122,8 +1124,8 @@ fn multi_display_keyboard_shape_is_existing_space_navigation_only() {
     assert!(is_multi_display_keyboard_select(
         &InputSemanticAction::WorkspacePrevious
     ));
-    // Trailing select-or-create (index 0) never broadens, nor do indicator
-    // rows, sends/stays, output sends, or basic actions.
+    // Trailing select-or-create (index 0) never advertises the Dock swipe,
+    // nor do indicator rows, sends/stays, output sends, or basic actions.
     for action in [
         InputSemanticAction::WorkspaceSelect { index: 0 },
         InputSemanticAction::IndicatorSelectWorkspace {
@@ -1153,9 +1155,116 @@ fn multi_display_keyboard_shape_is_existing_space_navigation_only() {
     ] {
         assert!(
             !is_multi_display_keyboard_select(&action),
-            "{action:?} must not take the keyboard two-display route"
+            "{action:?} must not take the targeted Dock swipe route"
         );
     }
+}
+
+#[test]
+fn pinned_keyboard_claim_predicates_keep_creation_out() {
+    // Pure keyboard shape includes index 0 so a bound reuse can be joined
+    // and a creation desire is refused by its own reason, not by shape.
+    for index in 0..=9 {
+        assert!(
+            is_keyboard_select_shape(&InputSemanticAction::WorkspaceSelect { index }),
+            "numbered {index}"
+        );
+    }
+    for prev in [true, false] {
+        assert!(is_keyboard_select_shape(&InputSemanticAction::WorkspaceRelative {
+            prev
+        }));
+    }
+    assert!(is_keyboard_select_shape(&InputSemanticAction::WorkspacePrevious));
+    for action in [
+        InputSemanticAction::IndicatorSelectWorkspace {
+            output: "macos-display-1".to_owned(),
+            workspace: "ws-1".to_owned(),
+        },
+        InputSemanticAction::WorkspaceSend {
+            index: 1,
+            follow: true,
+        },
+        InputSemanticAction::ToggleFloat,
+    ] {
+        assert!(
+            !is_keyboard_select_shape(&action),
+            "{action:?} is not a keyboard select shape"
+        );
+    }
+
+    // Bound trailing index 0 is reuse; a creation desire or a missing
+    // binding never qualifies, and ordinary numbered selects are not reuse.
+    let mut reuse = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 0 });
+    reuse.select_native_binding = Some("space-3".to_owned());
+    assert!(is_bound_trailing_reuse(&reuse));
+    let mut creation = reuse.clone();
+    creation.select_creation_operation = Some("op-native-1".to_owned());
+    assert!(!is_bound_trailing_reuse(&creation));
+    let mut unbound = reuse.clone();
+    unbound.select_native_binding = None;
+    assert!(!is_bound_trailing_reuse(&unbound));
+    let mut numbered = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+    numbered.select_native_binding = Some("space-3".to_owned());
+    assert!(!is_bound_trailing_reuse(&numbered));
+
+    // Detached involvement covers the bound Away source and the named
+    // Return destination; the capability stays required.
+    let mut away = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+    away.select_detached_enabled = true;
+    away.select_baseline = Some(SelectPhysical::Detached(900));
+    assert!(detached_select_involved(&away));
+    let mut returning = away.clone();
+    returning.select_baseline = Some(SelectPhysical::Desktop(20));
+    returning.select_detached_surface = Some(901);
+    assert!(detached_select_involved(&returning));
+    let mut capability_off = away.clone();
+    capability_off.select_detached_enabled = false;
+    assert!(!detached_select_involved(&capability_off));
+    let mut zero_surface = away.clone();
+    zero_surface.select_baseline = Some(SelectPhysical::Detached(0));
+    assert!(!detached_select_involved(&zero_surface));
+    let ordinary = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+    assert!(!detached_select_involved(&ordinary));
+}
+
+#[test]
+fn single_display_pinned_submit_keeps_ordinary_swipe_paths() {
+    // A bound existing-Space keyboard select with separate Spaces proven on
+    // takes the exact CG/UUID/fresh-row join on one display, so a targeted
+    // Dock swipe refusal can only fall back to pinned Mission Control with
+    // exact reply-output identity.
+    let mut numbered = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+    numbered.select_native_binding = Some("space-2".to_owned());
+    assert!(single_display_pinned_submit(&numbered, Some(true)));
+    // Separate off or unreadable keeps the ordinary Dock route unchanged.
+    assert!(!single_display_pinned_submit(&numbered, Some(false)));
+    assert!(!single_display_pinned_submit(&numbered, None));
+    // Unbound ordinary selects stay on the legacy single-display submit.
+    let unbound = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+    assert!(!single_display_pinned_submit(&unbound, Some(true)));
+    // Bound trailing reuse joins exactly; a trailing creation desire does not.
+    let mut reuse = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 0 });
+    reuse.select_native_binding = Some("space-0".to_owned());
+    assert!(single_display_pinned_submit(&reuse, Some(true)));
+    let mut creation = reuse.clone();
+    creation.select_creation_operation = Some("op-native-1".to_owned());
+    assert!(!single_display_pinned_submit(&creation, Some(true)));
+    // Relative and previous selects qualify when bound and separate.
+    let mut next = ClaimedSelect::tap(InputSemanticAction::WorkspaceRelative { prev: false });
+    next.select_native_binding = Some("space-3".to_owned());
+    assert!(single_display_pinned_submit(&next, Some(true)));
+    assert!(!single_display_pinned_submit(&next, Some(false)));
+    // A detached route always takes the exact join so its separate-Spaces
+    // refusal is typed before any submit; without the capability it is off.
+    let mut detached = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+    detached.select_detached_enabled = true;
+    detached.select_baseline = Some(SelectPhysical::Detached(900));
+    assert!(single_display_pinned_submit(&detached, Some(false)));
+    assert!(single_display_pinned_submit(&detached, None));
+    let mut capability_off = detached.clone();
+    capability_off.select_detached_enabled = false;
+    assert!(!single_display_pinned_submit(&capability_off, Some(true)));
 }
 
 #[cfg(target_os = "macos")]

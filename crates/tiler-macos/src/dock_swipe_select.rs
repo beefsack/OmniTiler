@@ -651,6 +651,12 @@ pub fn execute_dock_swipe_select(
             "dock-swipe refused: lock screen pre-dispatch".to_owned(),
         ));
     }
+    // Evidence-scoped classic Dock swipe gate: the pre-27 yabai payload has
+    // no display targeting (its topology and fence are pinned to display 0),
+    // and macOS 27+ refused it in favor of the augmented candidate
+    // (`docs/changes/macos-0.1-native-spaces-prior-art.md`). Multi-display
+    // keyboard selection therefore uses pinned Mission Control, not this
+    // single-display route.
     match seams.topo.display_count() {
         Ok(1) => {}
         Ok(n) => {
@@ -666,6 +672,9 @@ pub fn execute_dock_swipe_select(
             ));
         }
     }
+    // The pre-27 yabai payload is the only classic shape; macOS >=27 and an
+    // unreadable major refuse here (the targeted 27 candidate is a separate
+    // observed-family route owned by `space_switch_candidate_27`).
     if let Err(e) = gesture_payload_allowed(req.os_major) {
         return Err(refused(None, format!("dock-swipe refused: {e}")));
     }
@@ -1032,6 +1041,25 @@ pub fn execute_dock_swipe_select(
     }
 }
 
+/// Evidence-scoped targeted Dock swipe count cap. The signed E1 proof is
+/// two extended displays on macOS 27 (`docs/changes/macos-0.1-native-spaces-prior-art.md`,
+/// signed E1; `docs/backlog.md` records the two-display pass), and the E1
+/// probe itself refuses any other count, so there is no 3+-display staging
+/// path. Pinned Mission Control carries any count and has no such cap.
+#[must_use]
+pub(crate) const fn targeted_swipe_display_count_allowed(display_count: usize) -> bool {
+    matches!(display_count, 1 | 2)
+}
+
+/// Route a bound single-display trailing reuse through pinned Mission
+/// Control when the classic pre-27 Dock payload cannot run (macOS 27+ or an
+/// unreadable major). Creation and post-create selects never qualify: their
+/// established route stays unchanged.
+#[must_use]
+pub(crate) fn pinned_trailing_fallback(trailing_reuse: bool, os_major: Option<u32>) -> bool {
+    trailing_reuse && gesture_payload_allowed(os_major).is_err()
+}
+
 /// Pinned plain-data display legs for one off-main selection backend: the
 /// caller-published identity every fresh read re-verifies — never an
 /// AppKit call on the owner. Built per job on submission, then moved to
@@ -1080,6 +1108,14 @@ pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     os_major: Option<u32>,
     // The augmented route has live keyboard acceptance only.
     targeted_keyboard_select: bool,
+    // Claim-shaped pinned keyboard eligibility: numbered/relative/previous,
+    // or a reply-bound trailing index-0 reuse. Drives the pinned admission
+    // advertisement independent of the Dock swipe's OS/count evidence.
+    pinned_keyboard_select: bool,
+    // Core bound trailing index 0 to an existing Space (reuse, not
+    // creation). Single-display selects fall back to pinned Mission Control
+    // when the pre-27 Dock payload cannot run; post-create selects never do.
+    trailing_reuse_select: bool,
     // A target-row-only read cannot confirm a posted swipe that did not
     // prove the complete all-display postimage. The core holds it pending.
     unproven_swipe_27: bool,
@@ -1111,6 +1147,8 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             membership: None,
             os_major: crate::ffi::macos_major(),
             targeted_keyboard_select: false,
+            pinned_keyboard_select: false,
+            trailing_reuse_select: false,
             unproven_swipe_27: false,
         }
     }
@@ -1120,6 +1158,14 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
     #[cfg(test)]
     pub(crate) fn test_force_os_major(&mut self, major: u32) {
         self.os_major = Some(major);
+    }
+
+    /// Pin the claim-shaped pinned keyboard advertisement (tests only): the
+    /// production constructor derives it from the claimed action/binding.
+    #[cfg(test)]
+    pub(crate) fn test_force_pinned_keyboard(&mut self, pinned: bool, trailing_reuse: bool) {
+        self.pinned_keyboard_select = pinned;
+        self.trailing_reuse_select = trailing_reuse;
     }
 
     /// Attach the bounded read-only membership proof bridge. Production
@@ -1171,7 +1217,7 @@ impl OwnerSelectBackend<LiveSwipeTopology, LiveSwipePoster> {
         op: Option<String>,
         t_base: Instant,
         fixture_gate: Option<crate::fixture_gate::FixtureSpaceGate>,
-        action: &crate::runtime_types::InputSemanticAction,
+        claim: &crate::runtime_types::ClaimedSelect,
     ) -> Self {
         let topo = LiveSwipeTopology::pinned(
             legs.display_index,
@@ -1195,7 +1241,10 @@ impl OwnerSelectBackend<LiveSwipeTopology, LiveSwipePoster> {
             fixture_gate,
         });
         backend.targeted_keyboard_select =
-            crate::workspace_input::is_multi_display_keyboard_select(action);
+            crate::workspace_input::is_multi_display_keyboard_select(&claim.action);
+        backend.pinned_keyboard_select =
+            crate::workspace_input::is_keyboard_select_shape(&claim.action);
+        backend.trailing_reuse_select = crate::workspace_input::is_bound_trailing_reuse(claim);
         backend
     }
 }
@@ -1221,7 +1270,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             .get(target)
             .filter(|row| row.identifier.as_deref() == Some(uuid));
         if pre.displays.len() != count
-            || !matches!(count, 1 | 2)
+            || !targeted_swipe_display_count_allowed(count)
             || (count == 2 && self.legs.published_separate != Some(true))
             || crate::ffi::cg_display_uuid(cgid).as_deref() != Some(uuid)
             || !pinned.is_some_and(|row| row.current == Some(before.current))
@@ -1429,9 +1478,13 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             SelectPhysical::Detached(_) => before.detached_selector_target_proven(destination),
         };
         let count = self.legs.published_displays.len();
-        if count > 1 && self.legs.published_separate != Some(true) {
+        // Pinned selection acts on one output's independent Space row, so
+        // separate Spaces is required at every count, including one. The
+        // ordinary single-display Dock swipe keeps its own established
+        // behavior; this gate only guards the pinned/detached route.
+        if self.legs.published_separate != Some(true) {
             return Err(DispatchError::refused(
-                "multi-display indicator select refuses: separate-Spaces mode unreadable or disabled; no actuation",
+                "pinned select refuses: separate-Spaces mode unreadable or disabled; no actuation",
             ));
         }
         if self.cancel.load(Ordering::SeqCst) || self.latch.cancelled() {
@@ -1598,13 +1651,16 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
     }
 
     fn multi_display_keyboard_select(&mut self) -> bool {
-        self.targeted_keyboard_select
-            && self.poster.live_targeted_route()
+        // Pinned admission is claim-shaped and separate-Spaces-scoped on
+        // every display count. It does not depend on the targeted Dock
+        // swipe's live route, macOS major, or one/two-display evidence: the
+        // pinned Mission Control target join and arrival proof below are
+        // exact for any count (never positional).
+        self.pinned_keyboard_select
             && self.legs.pinned_cgid != 0
-            && crate::select_owner::keyboard_two_display_route_allowed(
+            && crate::select_owner::pinned_keyboard_route_allowed(
                 self.legs.published_displays.len(),
                 self.legs.published_separate,
-                self.os_major,
             )
     }
 
@@ -1774,11 +1830,15 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
             self.exit_armed = false;
             self.exit_gate.await_exit(&self.cancel)?;
         } else {
+            // Targeted macOS 27 Dock swipe: existing-Space numbered/relative/
+            // previous only, one or two displays (signed E1), exactly major
+            // 27. A refused, zero-post attempt may fall back to pinned
+            // Mission Control; an accepted/thrown one never replays.
             #[cfg(target_os = "macos")]
             if self.targeted_keyboard_select
                 && self.poster.live_targeted_route()
                 && crate::space_switch_candidate_27::candidate_27_allowed(self.os_major).is_ok()
-                && matches!(self.legs.published_displays.len(), 1 | 2)
+                && targeted_swipe_display_count_allowed(self.legs.published_displays.len())
             {
                 match self.select_targeted_27(before, sid) {
                     Err(err) if err.setter == tiler_core::world_report::FrameSetter::Refused => {
@@ -1793,6 +1853,14 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
             }
         }
         if self.legs.published_displays.len() > 1 {
+            return self.select_pinned_mc(before, SelectPhysical::Desktop(sid));
+        }
+        // Bound trailing reuse on one display: the classic yabai payload is
+        // the only single-display Dock swipe, and it cannot run on macOS 27+
+        // or an unreadable major. Pinned Mission Control carries the exact
+        // bound Space instead of refusing. Creation and post-create selects
+        // never set this flag, so their established route is unchanged.
+        if pinned_trailing_fallback(self.trailing_reuse_select, self.os_major) {
             return self.select_pinned_mc(before, SelectPhysical::Desktop(sid));
         }
         // Owner-fresh gates (never the stale submit-time snapshot), the

@@ -108,6 +108,14 @@ pub(crate) const PAGER_SWITCH_CHORD: &str = "pager-switch";
 /// Signed fixture arm for the redundant, Away, and Return acceptance legs.
 pub(crate) const DETACHED_AWAY_CHORD: &str = "detached-away";
 
+/// Signed fixture opt-in arm for the any-display acceptance legs: the same
+/// redundant, Away and Return posts staged on a uniquely CG/SLS-joined
+/// non-main display, then a trailing `select-0` reuse proof on each of the
+/// two displays in the same controller lifetime. Requires exactly two
+/// extended displays with separate Spaces; the built-in/main `detached-away`
+/// proof above is unchanged.
+pub(crate) const DETACHED_AWAY_ANY_CHORD: &str = "detached-away-any";
+
 /// Diagnostic-only arm for explicit-Apply verification: one Compatible
 /// send-follow against a controller-owned source and a distinct
 /// controller-owned target, expected to refuse at native Desktop-N holder
@@ -800,8 +808,10 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         ));
     }
     for chord in &opts.chords {
-        if chord != DETACHED_AWAY_CHORD
-            && crate::live_leg::required_scope(chord).is_none()
+        if !matches!(
+            chord.as_str(),
+            DETACHED_AWAY_CHORD | DETACHED_AWAY_ANY_CHORD
+        ) && crate::live_leg::required_scope(chord).is_none()
         {
             return Err((
                 2,
@@ -809,15 +819,16 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
             ));
         }
     }
-    if opts
+    let detached = opts
         .chords
         .iter()
-        .any(|chord| chord == DETACHED_AWAY_CHORD)
-    {
-        if opts.chords.as_slice() != [DETACHED_AWAY_CHORD] {
+        .any(|chord| matches!(chord.as_str(), DETACHED_AWAY_CHORD | DETACHED_AWAY_ANY_CHORD));
+    if detached {
+        if opts.chords.len() != 1 {
             return Err((
                 2,
-                "detached-away must be the only --chord (one controller lifetime)".to_owned(),
+                "the detached acceptance arms must be the only --chord (one controller lifetime)"
+                    .to_owned(),
             ));
         }
         if opts.preset != InputPreset::Authentic
@@ -827,7 +838,7 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         {
             return Err((
                 2,
-                "detached-away needs --preset authentic and refuses --hover-probe, --corrupt-intent-store and --focus-follows-cursor"
+                "the detached acceptance arms need --preset authentic and refuse --hover-probe, --corrupt-intent-store and --focus-follows-cursor"
                     .to_owned(),
             ));
         }
@@ -926,7 +937,7 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
     settle_ms(opts.seconds).map_err(|e| (2, e))?;
     // Check the signed artifact before LiveLeg creates its receipt or any
     // Space. The live process still gets its own identity/signature bind.
-    if opts.chords.as_slice() == [DETACHED_AWAY_CHORD] {
+    if detached {
         use crate::fixture_post::{FixtureTransport, LiveTransport};
 
         let exe = fixture_bundle_path().map_err(|e| (2, e))?.join(FIXTURE_EXE_REL);
@@ -992,7 +1003,7 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         }
         Err(error) => {
             let teardown = leg.finish();
-            if opts.chords.as_slice() == [DETACHED_AWAY_CHORD] {
+            if detached {
                 // Keep the primary stop and the final restoration proof
                 // together even when the measured sequence failed.
                 let failure = serde_json::from_str::<serde_json::Value>(&error.1)
@@ -1304,9 +1315,12 @@ fn run_one_send_arm(
 }
 
 /// macOS-only leg body (see [`run_leg_body`]).
-/// One detached-away controller lifetime: prepare both owned Desktops and
-/// both fixture windows before launch, publish the product with stage timing,
-/// bind one space-mutating admission, and let the arm measure all three posts.
+/// One detached controller lifetime: prepare the owned Desktops and fixture
+/// windows before launch, publish the product with stage timing, bind one
+/// space-mutating admission, and let the arm measure its posts. The
+/// any-display arm also pre-creates the two trailing targets and the main
+/// display's owned source before launch, and measures the trailing reuse legs
+/// after the detached ones.
 #[cfg(target_os = "macos")]
 fn run_detached_away(
     leg: &mut LiveLeg<LiveLegTransport>,
@@ -1315,6 +1329,7 @@ fn run_detached_away(
     announcement: &str,
     parsed: &crate::fixture_post::FixtureAnnouncement,
     nonce: &str,
+    arm: crate::fixture_detached_away::DetachedArm,
 ) -> Result<LegReports, (i32, String)> {
     use crate::live_leg::PendingLaunch;
     let prepared = crate::fixture_detached_away::prepare(
@@ -1324,10 +1339,15 @@ fn run_detached_away(
         nonce,
         announcement,
         &opts.signer,
+        arm,
     )?;
     let owned_sids = prepared.owned_sids();
     let starting = prepared.starting_sid();
-    let run_id = format!("fixture-leg-detached-{}-{starting}", std::process::id());
+    let run_id = format!(
+        "fixture-leg-{}-{}-{starting}",
+        arm.name(),
+        std::process::id()
+    );
     std::fs::write(product_dir.join("run-id"), format!("{run_id}\n"))
         .map_err(|e| (1, format!("fixture-leg: product run-id refused ({e})")))?;
     leg.note_pending_launch(PendingLaunch {
@@ -1393,14 +1413,26 @@ fn run_leg_body_macos(
     opts: &FixtureLegOpts,
 ) -> Result<LegReports, (i32, String)> {
     use crate::live_leg::PendingLaunch;
-    let detached_away = opts.chords.as_slice() == [DETACHED_AWAY_CHORD];
+    let detached_arm = match opts.chords.as_slice() {
+        [chord] if chord == DETACHED_AWAY_CHORD => {
+            Some(crate::fixture_detached_away::DetachedArm::Away)
+        }
+        [chord] if chord == DETACHED_AWAY_ANY_CHORD => {
+            Some(crate::fixture_detached_away::DetachedArm::Any)
+        }
+        _ => None,
+    };
+    let detached_away = detached_arm.is_some();
     if detached_away {
-        // Capture the pre-arm pointer before any setup effect (run directory,
-        // fixture launch, prepare, product launch) so every failure path can
-        // restore and read it back at teardown.
+        // Capture the exact pre-arm pointer before fixture setup. The
+        // any-display arm never moves it, including at teardown.
         let pointer = crate::synth::cursor_position()
             .ok_or_else(|| (1, "detached acceptance: starting pointer unreadable; refusing".to_owned()))?;
-        leg.note_pointer_origin(Some(pointer));
+        if detached_arm == Some(crate::fixture_detached_away::DetachedArm::Any) {
+            leg.require_unchanged_pointer(pointer);
+        } else {
+            leg.note_pointer_origin(Some(pointer));
+        }
         // Install the teardown guard before any setup effect; it retains the
         // bounded product log unless every owned removal is proved.
         leg.note_detached_acceptance();
@@ -1481,8 +1513,8 @@ fn run_leg_body_macos(
     })?;
     leg.transport_mut()
         .set_fixture_control(parsed.socket.clone(), run_dir.clone());
-    if detached_away {
-        return run_detached_away(leg, opts, &product_dir, &announcement, &parsed, &nonce);
+    if let Some(arm) = detached_arm {
+        return run_detached_away(leg, opts, &product_dir, &announcement, &parsed, &nonce, arm);
     }
     if let [chord] = opts.chords.as_slice()
         && matches!(chord.as_str(), SWIPE_27_CHORD | SWIPE_27_E1_CHORD | SWIPE_27_FULLSCREEN_CHORD)

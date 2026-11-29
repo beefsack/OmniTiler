@@ -15,6 +15,14 @@
 //! fallback is restoration evidence only and still fails the run, and a
 //! request without a proved windowed transition is never reported as
 //! success. Recovery Mission Control steps wait for proved product absence.
+//!
+//! The opt-in `detached-away-any` arm stages the same three posts on a
+//! non-main extended display joined exactly by public CG id, UUID and fresh
+//! SLS row (never position), then proves a trailing `select-0` reuse on each
+//! of the two displays in the same controller lifetime: one on the untouched
+//! main display and one on the pinned display, each arriving on its last
+//! ordinary empty Desktop with unchanged ordered rows, unchanged foreign
+//! current, zero member writes and no creation.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -626,6 +634,210 @@ fn close_absence(line: &str, pid: &str, wid: &str, surface: &str) -> bool {
         && field_value(line, "retained") == Some("proved")
 }
 
+/// Any close-absence naming this member on the detached surface, whatever
+/// its retained verdict: the live-member branch is only admissible while the
+/// product has not reported this exact member against this exact surface.
+fn absence_on_surface(line: &str, pid: &str, wid: &str, surface: &str) -> bool {
+    line.starts_with("tiler-diag stage=close-absence ")
+        && field_value(line, "pid") == Some(pid)
+        && field_value(line, "wid") == Some(wid)
+        && field_value(line, "detached") == Some(surface)
+}
+
+/// The pinned output's logical view bound to the fixture's independently
+/// proved home Desktop in a windowed observation.
+///
+/// The product publishes this mapping only while a scope is held: the
+/// `stage=hold` line names the output's retained `logical` view and the
+/// `detached-apply` line of the *same observation* names `space-<home_sid>`
+/// as that output's current native Desktop with no detached surface. The
+/// fixture separately proved (before the entry request) that the member is
+/// the singleton of `home_sid`, so this is the logical home the product
+/// itself bound to the member's retained Desktop. Conflicting mappings for
+/// the same home are refused rather than resolved.
+fn retained_home_logical(span: &str, output: &str, home_sid: u64) -> Result<String, String> {
+    let home = format!("space-{home_sid}");
+    let lines: Vec<&str> = complete_lines(span).collect();
+    let windowed_apply = |obs: &str| {
+        lines.iter().any(|line| {
+            line.starts_with("tiler-macos dev detached-apply ")
+                && field_value(line, "out") == Some(output)
+                && field_value(line, "obs") == Some(obs)
+                && field_value(line, "current_known") == Some("true")
+                && field_value(line, "desktop") == Some(home.as_str())
+                && field_value(line, "detached") == Some("-/-")
+                && field_value(line, "proof") == Some("-")
+        })
+    };
+    let mut logical = None;
+    for line in &lines {
+        if !line.starts_with("tiler-diag stage=hold ") || field_value(line, "out") != Some(output) {
+            continue;
+        }
+        let (Some(obs), Some(view)) = (field_value(line, "obs"), field_value(line, "logical")) else {
+            continue;
+        };
+        if view.is_empty() || view == "unavailable" || !windowed_apply(obs) {
+            continue;
+        }
+        match logical {
+            None => logical = Some(view),
+            Some(existing) if existing == view => {}
+            Some(_) => {
+                return Err(
+                    "conflicting logical homes for the fixture home Desktop".to_owned(),
+                );
+            }
+        }
+    }
+    logical
+        .map(str::to_owned)
+        .ok_or_else(|| "product never bound the fixture home Desktop to a logical workspace".to_owned())
+}
+
+/// Live-member detached context for one entry snapshot.
+///
+/// The member is not absent from the Desktop: it is the exact known
+/// foreground of the newest completed report, whose observation is joined to
+/// a close path, whose roster is complete and readable, and whose
+/// `detached-apply` names the pinned output, the exact surface SID and the
+/// independently established retained logical home. The newest completed
+/// indicator render must paint that same output as detached on the home
+/// ordinal. Any close-absence for this member on the detached surface, or a
+/// close-absence for it inside the same observation snapshot, refutes the
+/// branch. `member_present` is the fixture's own live readback (surface
+/// current, member joined to it, CG window owned, AX fullscreen) taken with
+/// the same poll.
+#[allow(clippy::too_many_arguments)] // Exact fixture identity and independent witnesses.
+fn live_member_proved(
+    span: &str,
+    pid: u32,
+    wid: u32,
+    surface: u64,
+    output: &str,
+    home: &str,
+    home_ordinal: u32,
+    member_present: bool,
+) -> Result<bool, String> {
+    if !member_present {
+        return Ok(false);
+    }
+    let (pid_text, wid_text, surface_text) = (pid.to_string(), wid.to_string(), surface.to_string());
+    let lines: Vec<&str> = complete_lines(span).collect();
+    let detached = format!("{output}/fullscreen-{surface}");
+    if lines
+        .iter()
+        .any(|line| absence_on_surface(line, &pid_text, &wid_text, &surface_text))
+    {
+        return Ok(false);
+    }
+    let Some((report_index, report)) = lines
+        .iter()
+        .enumerate()
+        .rfind(|(_, line)| line.starts_with("tiler-diag stage=report "))
+    else {
+        return Ok(false);
+    };
+    let foreground = format!("{pid}_{wid}");
+    if field_value(report, "known") != Some("1")
+        || field_value(report, "foreground") != Some(foreground.as_str())
+        || field_value(report, "inventory_complete") != Some("1")
+        || field_value(report, "gap") != Some("0")
+    {
+        return Ok(false);
+    }
+    let (Some(dispatch), Some(obs), Some(req)) = (
+        field_value(report, "dispatch"),
+        field_value(report, "obs"),
+        field_value(report, "req"),
+    ) else {
+        return Ok(false);
+    };
+    // The report belongs to the observation whose close path carries the
+    // exact same dispatch/observation/request triple and app generation.
+    let Some((close_index, _)) = lines
+        .iter()
+        .enumerate()
+        .take(report_index)
+        .rfind(|(_, line)| {
+            line.starts_with("tiler-diag stage=close-report ")
+                && field_value(line, "pid") == Some(pid_text.as_str())
+                && field_value(line, "dispatch") == Some(dispatch)
+                && field_value(line, "obs") == Some(obs)
+                && field_value(line, "req") == Some(req)
+        })
+    else {
+        return Ok(false);
+    };
+    if lines[close_index + 1..report_index]
+        .iter()
+        .any(|line| line.starts_with("tiler-diag stage=close-report "))
+    {
+        return Ok(false);
+    }
+    // One observation snapshot: from the previous close path through the
+    // next one. A close-absence for this member anywhere inside it means the
+    // product simultaneously listed it as absent, so the live proof and the
+    // absence proof never mix.
+    let batch_start = lines[..close_index]
+        .iter()
+        .rposition(|line| line.starts_with("tiler-diag stage=close-report "))
+        .map_or(0, |index| index + 1);
+    let batch_end = lines[report_index + 1..]
+        .iter()
+        .position(|line| line.starts_with("tiler-diag stage=close-report "))
+        .map_or(lines.len(), |index| report_index + 1 + index);
+    let batch = &lines[batch_start..batch_end];
+    if batch.iter().any(|line| {
+        line.starts_with("tiler-diag stage=close-absence ")
+            && field_value(line, "pid") == Some(pid_text.as_str())
+            && field_value(line, "wid") == Some(wid_text.as_str())
+    }) {
+        return Ok(false);
+    }
+    let roster_proved = batch.iter().any(|line| {
+        line.starts_with("tiler-diag stage=hold-cover ")
+            && field_value(line, "obs") == Some(obs)
+            && field_value(line, "reply") == Some(dispatch)
+            && field_value(line, "req") == Some(req)
+            && field_value(line, "fg") == Some(foreground.as_str())
+            && field_value(line, "members_unreadable") == Some("0")
+            && field_value(line, "unreadable") == Some("none")
+            && field_value(line, "skipped") == Some("none")
+            && field_value(line, "roster") == Some("complete")
+    });
+    if !roster_proved {
+        return Ok(false);
+    }
+    let joined = lines.iter().any(|line| {
+        line.starts_with("tiler-macos dev detached-apply ")
+            && field_value(line, "obs") == Some(obs)
+            && field_value(line, "out") == Some(output)
+            && field_value(line, "current_known") == Some("true")
+            && field_value(line, "desktop") == Some("-")
+            && field_value(line, "detached") == Some(detached.as_str())
+            && field_value(line, "proof_sid") == Some(surface_text.as_str())
+            && field_value(line, "proof_home") == Some(home)
+    });
+    if !joined {
+        return Ok(false);
+    }
+    // The newest completed render is the detached Home phase: the pinned
+    // output is detached on the fixture's home ordinal, and that ordinal is
+    // both visible and selectable.
+    let Some(IndicatorRecord::Render { groups }) = latest_indicator_record(span)? else {
+        return Ok(false);
+    };
+    let matching: Vec<&OutputGroup> = groups.iter().filter(|group| group.output == output).collect();
+    let [pinned] = matching.as_slice() else {
+        return Ok(false);
+    };
+    Ok(pinned.kind == "detached"
+        && pinned.current == home_ordinal
+        && pinned.visible.contains(&home_ordinal)
+        && pinned.selectable.contains(&home_ordinal))
+}
+
 /// A later observation of the same member proves it is still on the same
 /// detached surface; a later prune of that exact window, or any retained
 /// verdict other than `proved` on the same surface, invalidates the earlier
@@ -814,13 +1026,148 @@ fn context_proved(span: &str, pid: u32, wid: u32, surface: u64) -> bool {
     false
 }
 
-fn await_context(path: &Path, audit_start: u64, pid: u32, wid: u32, surface: u64) -> Result<(), String> {
-    wait("retained detached context", CONTEXT_WAIT_MS, || {
+/// Which evidence the product actually published for the entry snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryContextBranch {
+    /// The member is absent from the Desktop while retained on the detached
+    /// surface, joined to a completed report or controlled reply.
+    RetainedAbsence,
+    /// The member is the live known foreground of the detached surface,
+    /// joined to its complete roster, apply and indicator render.
+    LiveMember,
+}
+
+impl EntryContextBranch {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::RetainedAbsence => "retained-absence",
+            Self::LiveMember => "live-member",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryContextProof {
+    branch: EntryContextBranch,
+    home: Option<String>,
+}
+
+/// Evidence-selected entry context. The retained-absence proof keeps
+/// priority: when the product published a real same-member absence joined to
+/// a completed report or controlled reply, that exact chain is the proof.
+/// Only otherwise may the live-member chain stand, and then only with its
+/// own complete report/roster/apply/indicator join and the fixture's live
+/// presence readback.
+#[allow(clippy::too_many_arguments)]
+fn entry_context_proved(
+    span: &str,
+    home_span: &str,
+    pid: u32,
+    wid: u32,
+    surface: u64,
+    output: &str,
+    home_sid: u64,
+    home_ordinal: u32,
+    member_present: bool,
+) -> Result<Option<EntryContextProof>, String> {
+    if context_proved(span, pid, wid, surface) {
+        return Ok(Some(EntryContextProof {
+            branch: EntryContextBranch::RetainedAbsence,
+            home: None,
+        }));
+    }
+    let home = retained_home_logical(home_span, output, home_sid)?;
+    let proved = live_member_proved(
+        span,
+        pid,
+        wid,
+        surface,
+        output,
+        &home,
+        home_ordinal,
+        member_present,
+    )?;
+    Ok(proved.then_some(EntryContextProof {
+        branch: EntryContextBranch::LiveMember,
+        home: Some(home),
+    }))
+}
+
+/// The fixture's own readback of the live member on the detached surface:
+/// the pinned display is on the surface, the surface is typed fullscreen,
+/// the member is its singleton window, its CG window row belongs to the
+/// product, and its retained AX element is a fullscreen window. Taken in the
+/// same poll as the log proof so a stale log cannot accept a gone member.
+fn live_member_present(setup: &Prepared, pid: u32, surface: u64) -> Result<bool, String> {
+    let now = snapshot()?;
+    let row = now.displays.get(setup.pin.row).ok_or("pinned display absent")?;
+    if row.current != Some(surface) {
+        return Ok(false);
+    }
+    if ffi::sls_space_type(surface).map_err(|e| e.to_string())? != SlsSpaceType::Fullscreen {
+        return Ok(false);
+    }
+    if ffi::sls_spaces_for_window(setup.w0.1).map_err(|e| e.to_string())?.as_slice()
+        != [surface].as_slice()
+    {
+        return Ok(false);
+    }
+    if !ffi::cg_window_list_basic()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|window| window.wid == setup.w0.1 && window.pid == pid)
+    {
+        return Ok(false);
+    }
+    let member = match read_member(&setup.retained) {
+        Ok(member) => member,
+        Err(_) => return Ok(false),
+    };
+    Ok(member.fullscreen && member.valid())
+}
+
+fn await_context(
+    path: &Path,
+    audit_start: u64,
+    pid: u32,
+    setup: &Prepared,
+    surface: u64,
+) -> Result<EntryContextProof, String> {
+    let output = crate::topology::output_key(setup.pin.cg_id);
+    wait("detached entry context", CONTEXT_WAIT_MS, || {
         let raw = read_stderr(path)?;
         if (raw.len() as u64) < audit_start { return Err("product stderr shrank".to_owned()); }
         let span = raw.get(audit_start as usize..)
             .ok_or_else(|| "product stderr audit start is not a char boundary".to_owned())?;
-        Ok(if context_proved(span, pid, wid, surface) { Probe::Ready(()) } else { Probe::Pending })
+        let proof = if context_proved(span, pid, setup.w0.1, surface) {
+            Some(EntryContextProof {
+                branch: EntryContextBranch::RetainedAbsence,
+                home: None,
+            })
+        } else {
+            let presence = match live_member_present(setup, pid, surface) {
+                Ok(present) => present,
+                Err(error) => return Ok(Probe::Transient(error)),
+            };
+            match entry_context_proved(
+                span,
+                &raw,
+                pid,
+                setup.w0.1,
+                surface,
+                &output,
+                setup.home,
+                setup.home_ordinal,
+                presence,
+            ) {
+                Ok(proof) => proof,
+                Err(error) => return Ok(Probe::Transient(error)),
+            }
+        };
+        Ok(match proof {
+            Some(proof) => Probe::Ready(proof),
+            None => Probe::Pending,
+        })
     })
 }
 
@@ -965,6 +1312,266 @@ impl DisplayPin {
     }
 }
 
+/// Which detached acceptance arm a signed fixture run measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetachedArm {
+    /// The existing built-in/main proof: redundant, Away and Return posts
+    /// with no trailing reuse leg.
+    Away,
+    /// The opt-in any-display proof: the same three posts on a uniquely
+    /// CG/SLS-joined non-main display, then one trailing `select-0` reuse
+    /// proof per display in the same controller lifetime.
+    Any,
+}
+
+impl DetachedArm {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Away => "detached-away",
+            Self::Any => "detached-away-any",
+        }
+    }
+
+    const fn trailing(self) -> bool {
+        matches!(self, Self::Any)
+    }
+}
+
+/// One display joined exactly by CG id, public UUID, and its unique fresh
+/// SLS Space row. `bounds` are CG/AX top-left points converted from the
+/// AppKit frame; `scale` belongs to the same screen.
+#[derive(Debug, Clone, PartialEq)]
+struct JoinedDisplay {
+    row: usize,
+    cg_id: u32,
+    uuid: String,
+    bounds: crate::topology::PointsRect,
+    scale: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct JoinedDisplays {
+    /// The non-main extended display the detached proof is staged on.
+    pinned: JoinedDisplay,
+    /// The CG main display, kept as the untouched baseline plus the second
+    /// trailing reuse target.
+    other: JoinedDisplay,
+}
+
+impl DisplayPin {
+    fn from_joined(display: &JoinedDisplay) -> Self {
+        Self {
+            row: display.row,
+            cg_id: display.cg_id,
+            uuid: display.uuid.clone(),
+        }
+    }
+}
+
+/// Join exactly two extended displays to their SLS rows: two NSScreens, two
+/// SLS rows, separate Spaces, unique non-zero CG ids and public UUIDs, and an
+/// exact UUID-to-row join on both sides. The main display is the `other`
+/// baseline; the pinned display is the non-main one. Never positional.
+fn join_two_displays(
+    rows: &[crate::ffi::SlsDisplayRow],
+    screens: &[crate::ffi::NsDisplay],
+    separate: Option<bool>,
+    main_cg_id: u32,
+) -> Result<JoinedDisplays, String> {
+    if separate != Some(true) {
+        return Err("the any-display arm needs Displays-have-separate-Spaces".to_owned());
+    }
+    if rows.len() != 2 {
+        return Err(format!(
+            "the any-display arm needs exactly two SLS Space rows (read {})",
+            rows.len()
+        ));
+    }
+    if screens.len() != 2 {
+        return Err(format!(
+            "the any-display arm needs exactly two NSScreens (read {})",
+            screens.len()
+        ));
+    }
+    if main_cg_id == 0 {
+        return Err("the CG main display id is unreadable".to_owned());
+    }
+    let geometry = crate::topology::join_displays(screens);
+    let mut seen_cg = std::collections::BTreeSet::new();
+    let mut seen_uuid = std::collections::BTreeSet::new();
+    let mut joined = Vec::with_capacity(geometry.len());
+    for display in &geometry {
+        if display.cg_id == 0 || !seen_cg.insert(display.cg_id) {
+            return Err("native display identity is absent or repeats".to_owned());
+        }
+        let uuid = display
+            .uuid
+            .clone()
+            .ok_or("a native display UUID is unreadable")?;
+        if !seen_uuid.insert(uuid.clone()) {
+            return Err("native display UUID repeats".to_owned());
+        }
+        let bounds = display
+            .cg_bounds
+            .ok_or("a native display has no converted CG bounds")?;
+        if !(bounds.w.is_finite()
+            && bounds.h.is_finite()
+            && bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.w > 0.0
+            && bounds.h > 0.0)
+        {
+            return Err("a native display has degenerate CG bounds".to_owned());
+        }
+        let row = crate::topology::unique_row_for_display(rows, &uuid)?;
+        if rows[row].spaces.is_empty() {
+            return Err("a joined SLS row has no Desktops".to_owned());
+        }
+        joined.push(JoinedDisplay {
+            row,
+            cg_id: display.cg_id,
+            uuid,
+            bounds,
+            scale: display.scale,
+        });
+    }
+    let [first, second] = joined.as_slice() else {
+        return Err("display join did not produce two displays".to_owned());
+    };
+    let (main, pinned) = match (first.cg_id == main_cg_id, second.cg_id == main_cg_id) {
+        (true, false) => (first, second),
+        (false, true) => (second, first),
+        _ => return Err("the main CG display is not exactly one of the two displays".to_owned()),
+    };
+    if pinned.row == main.row {
+        return Err("the two displays join to the same SLS row".to_owned());
+    }
+    Ok(JoinedDisplays {
+        pinned: pinned.clone(),
+        other: main.clone(),
+    })
+}
+
+/// Scale-safe placement from the E1 proof (`fixture_swipe_27.rs`): winit
+/// converts runtime positions with the window's current scale, so the
+/// integer origin must fit inside the display under BOTH joined scales with
+/// the 400x300 window plus a 160-point slack. `None` when it does not fit.
+fn place_position(
+    bounds: &crate::topology::PointsRect,
+    scales: (f64, f64),
+    window: (f64, f64),
+) -> Option<[i32; 2]> {
+    if !(bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.w.is_finite()
+        && bounds.h.is_finite()
+        && scales.0.is_finite()
+        && scales.1.is_finite())
+    {
+        return None;
+    }
+    let axis = |origin: f64, size: f64, window: f64| {
+        let lo = (origin * scales.0).max(origin * scales.1).ceil();
+        let hi = ((origin + size) * scales.0)
+            .min((origin + size) * scales.1)
+            .floor();
+        (hi - lo >= window + 160.0).then(|| (lo + (hi - lo - window) / 2.0) as i32)
+    };
+    Some([
+        axis(bounds.x, bounds.w, window.0)?,
+        axis(bounds.y, bounds.h, window.1)?,
+    ])
+}
+
+/// Prove a display is still the exact joined display with the requested
+/// current Desktop and its joined row still holds it. Geometry (CG bounds
+/// and scale) is re-read at every fence so a re-arrangement refuses.
+fn joined_fence(display: &JoinedDisplay, current: u64) -> Result<(), String> {
+    let fresh = crate::ffi::ns_display_snapshot()?;
+    let geometry = crate::topology::join_displays(&fresh);
+    let [a, b] = geometry.as_slice() else {
+        return Err("display count changed during the detached arm".to_owned());
+    };
+    let joined = a
+        .cg_id
+        .eq(&display.cg_id)
+        .then_some(a)
+        .or_else(|| b.cg_id.eq(&display.cg_id).then_some(b))
+        .ok_or_else(|| format!("display {} disappeared", display.cg_id))?;
+    if joined.uuid.as_deref() != Some(display.uuid.as_str())
+        || joined.cg_bounds != Some(display.bounds)
+        || joined.scale != display.scale
+    {
+        return Err(format!("display {} geometry or identity changed", display.cg_id));
+    }
+    let rows = crate::ffi::sls_display_rows()?;
+    let row = crate::topology::unique_row_for_display(&rows, &display.uuid)?;
+    if row != display.row || rows[row].current != Some(current) {
+        return Err(format!(
+            "display {} is not current on its joined Desktop {current}",
+            display.cg_id
+        ));
+    }
+    Ok(())
+}
+
+/// Placement precondition: the target display is on its owned source Space,
+/// the other display is untouched, and the subject/sibling/other window are
+/// exact singleton members. Read-only.
+fn placement_fence(
+    target: &JoinedDisplay,
+    target_current: u64,
+    other: &JoinedDisplay,
+    other_current: u64,
+    members: &[(u32, u64)],
+) -> Result<(), String> {
+    joined_fence(target, target_current)?;
+    joined_fence(other, other_current)?;
+    for (wid, sid) in members {
+        if crate::ffi::sls_spaces_for_window(*wid)
+            .map_err(|e| e.to_string())?
+            .as_slice()
+            != [*sid]
+        {
+            return Err(format!("owned window {wid} is not the exact member of its source Desktop"));
+        }
+    }
+    Ok(())
+}
+
+/// Spawn one fixture window, join it, register it as owned, place it through
+/// the E1-proved nonce-gated frame setter, and prove its exact singleton
+/// Space membership. The placement precondition runs inside the setter
+/// exactly before the frame write.
+#[allow(clippy::too_many_arguments)] // one ordered spawn+place input each
+fn spawn_placed(
+    leg: &mut LiveLeg<LiveLegTransport>,
+    pid: u32,
+    socket: &str,
+    nonce: &str,
+    caller: &str,
+    sid: u64,
+    position: [i32; 2],
+    driver: &FixtureDriver<'_, LiveTransport>,
+    require: impl FnOnce() -> Result<(), String>,
+) -> Result<(String, u32), String> {
+    let callers = [caller.to_owned()];
+    spawn_owned_windows(socket, nonce, &callers)?;
+    let joined = join_fixture_windows(pid, socket, nonce, &callers)?;
+    let [window] = joined.as_slice() else {
+        return Err(format!("fixture window {caller} did not join uniquely"));
+    };
+    leg.note_owned_window(&window.0, pid, window.1);
+    driver.place_window(window, position, require)?;
+    wait("fixture window placement", ENTRY_WAIT_MS, || {
+        match ffi::sls_spaces_for_window(window.1) {
+            Ok(spaces) => Ok(if spaces.as_slice() == [sid] { Probe::Ready(()) } else { Probe::Pending }),
+            Err(error) => Ok(Probe::Transient(error.to_string())),
+        }
+    })?;
+    Ok(window.clone())
+}
+
 fn goto(_leg: &mut LiveLeg<LiveLegTransport>, pin: &DisplayPin, target: u64, prior: &TopologySnapshot, member: Option<(u32, u64)>) -> Result<(), String> {
     let source = prior.displays.get(pin.row).and_then(|row| row.current).ok_or("pinned source current unreadable")?;
     let check_source = || {
@@ -1029,16 +1636,81 @@ fn bracket_focus(setup: &Prepared, pid: u32, wid: u32, current: u64, fullscreen:
     Ok(json!({"ax_pid": agreement.ax_pid, "ax_wid": agreement.ax_wid, "cg_owned": agreement.cg_wid_owned, "route": agreement.evidence_route}))
 }
 
+/// The any-display staging pieces fixed in prepare, before the two extra
+/// windows exist. Owned SIDs are created in order: pinned home, away and
+/// trailing target; then the main display's source and trailing target.
+struct Staging {
+    join: JoinedDisplays,
+    other_pin: DisplayPin,
+    pin_target: u64,
+    other_source: u64,
+    other_target: u64,
+    other_baseline: TopologySnapshot,
+}
+
+/// The trailing `select-0` reuse proof staged in the same controller
+/// lifetime: one leg on the main display and one on the pinned display.
+struct TrailingPrepared {
+    join: JoinedDisplays,
+    other_pin: DisplayPin,
+    pin_target: u64,
+    other_source: u64,
+    other_target: u64,
+    /// Source window on the main display's owned source Desktop.
+    w2: (String, u32),
+    /// Second subject on the pinned home Desktop (behind w0's surface).
+    w3: (String, u32),
+}
+
 pub(crate) struct Prepared {
+    arm: DetachedArm,
     pin: DisplayPin, home: u64, away: u64, home_ordinal: u32, away_ordinal: u32,
     w0: (String, u32), w1: (String, u32), retained: ffi::AxElement, w1_retained: ffi::AxElement,
     entry_row: Vec<u64>, other: TopologySnapshot, starting: u64,
+    trail: Option<TrailingPrepared>,
 }
 
 impl Prepared {
-    pub(crate) fn owned_sids(&self) -> Vec<u64> { vec![self.home, self.away] }
+    pub(crate) fn owned_sids(&self) -> Vec<u64> {
+        let mut sids = vec![self.home, self.away];
+        if let Some(trail) = &self.trail {
+            sids.extend([trail.pin_target, trail.other_source, trail.other_target]);
+        }
+        sids
+    }
     pub(crate) const fn starting_sid(&self) -> u64 { self.starting }
     pub(crate) fn select_chord(&self) -> String { format!("select-{}", self.home_ordinal) }
+}
+
+/// The E1 scale-safe placement origin for a window on `target`, with the
+/// window's current scale possibly coming from either joined display.
+fn placement_on(target: &JoinedDisplay, other: &JoinedDisplay) -> Option<[i32; 2]> {
+    place_position(&target.bounds, (target.scale, other.scale), (400.0, 300.0))
+}
+
+/// The trailing target must be the last Desktop of its row and provably
+/// empty before it can be selected by `select-0`.
+fn require_last_empty(
+    leg: &mut LiveLeg<LiveLegTransport>,
+    display: usize,
+    target: u64,
+    label: &str,
+) -> Result<(), String> {
+    let now = snapshot()?;
+    let row = now
+        .displays
+        .get(display)
+        .ok_or_else(|| format!("{label} display absent"))?;
+    if row.spaces.last() != Some(&target) {
+        return Err(format!("{label} target {target} is not the last Desktop"));
+    }
+    if row.spaces.iter().filter(|sid| **sid == target).count() != 1 {
+        return Err(format!("{label} target {target} is not exactly one row entry"));
+    }
+    leg.transport_mut()
+        .space_require_empty(target)
+        .map_err(|e| format!("{label} target is not empty ({e})"))?;
+    Ok(())
 }
 
 fn create_owned(leg: &mut LiveLeg<LiveLegTransport>, display: usize, before: &[u64]) -> Result<u64, String> {
@@ -1047,7 +1719,7 @@ fn create_owned(leg: &mut LiveLeg<LiveLegTransport>, display: usize, before: &[u
     if let Some(shortfall) = created.mc.shortfall_text("detached-away owned Desktop create") { return Err(shortfall); }
     leg.transport_mut().space_require_empty(created.sid).map_err(|e| format!("new owned Desktop is not empty ({e})"))?;
     let after = snapshot()?;
-    let row = &after.displays.get(display).ok_or("pinned display absent after owned creation")?.spaces;
+    let row = &after.displays.get(display).ok_or("display absent after owned creation")?.spaces;
     let ordinary: Vec<u64> = row.iter().copied().filter(|sid| *sid != created.sid).collect();
     if row.iter().filter(|sid| **sid == created.sid).count() != 1 || ordinary != before {
         return Err("owned Desktop was not exactly one ordered append".to_owned());
@@ -1070,24 +1742,123 @@ fn spawn_single(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, socket: &str, non
     Ok((joined_caller.clone(), *wid))
 }
 
-pub(crate) fn prepare(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, socket: &str, nonce: &str, announcement: &str, signer: &str) -> Result<Prepared, (i32, String)> {
-    let fail = |stage: &str, error: String| (1, format!("detached-away {stage}: {error}"));
+pub(crate) fn prepare(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, socket: &str, nonce: &str, announcement: &str, signer: &str, arm: DetachedArm) -> Result<Prepared, (i32, String)> {
+    let fail = |stage: &str, error: String| (1, format!("{} {stage}: {error}", arm.name()));
     let snap = |stage: &str| snapshot().map_err(|e| fail(stage, e));
-    let pin = DisplayPin::read(&snap("pin")?).map_err(|e| fail("pin", e))?;
-    leg.prove_return_on(pin.row).map_err(|(code, error)| (code, format!("detached-away return probe: {error}")))?;
+    let pin_snapshot = snap("pin")?;
+    let (pin, joined_any) = match arm {
+        DetachedArm::Away => (DisplayPin::read(&pin_snapshot).map_err(|e| fail("pin", e))?, None),
+        DetachedArm::Any => {
+            let screens = crate::ffi::ns_display_snapshot().map_err(|e| fail("displays", e))?;
+            let separate = crate::ffi::ns_separate_spaces();
+            let rows: Vec<crate::ffi::SlsDisplayRow> = pin_snapshot.displays.iter().map(|row| crate::ffi::SlsDisplayRow {
+                identifier: row.identifier.clone(), spaces: row.spaces.clone(), current: row.current,
+            }).collect();
+            let joined = join_two_displays(&rows, &screens, separate, CGDisplay::main().id)
+                .map_err(|e| fail("displays", e))?;
+            let other_pin = DisplayPin::from_joined(&joined.other);
+            (DisplayPin::from_joined(&joined.pinned), Some((joined, other_pin)))
+        }
+    };
+    leg.prove_return_on(pin.row).map_err(|(code, error)| (code, format!("{} return probe: {error}", arm.name())))?;
+    if let Some((_, other_pin)) = &joined_any {
+        leg.prove_return_on(other_pin.row)
+            .map_err(|(code, error)| (code, format!("{} main return probe: {error}", arm.name())))?;
+    }
     let start = snap("start")?;
     let start_row = start.displays.get(pin.row).ok_or_else(|| fail("start", "pinned display absent".to_owned()))?;
     let starting = start_row.current.ok_or_else(|| fail("start", "starting current unreadable".to_owned()))?;
-    if start_row.spaces.len() + 2 > 9 {
-        return Err(fail("start", format!("{} user Desktops leave no room for two owned Desktops", start_row.spaces.len())));
+    let extra = if arm.trailing() { 3 } else { 2 };
+    if start_row.spaces.len() + extra > 9 {
+        return Err(fail("start", format!("{} user Desktops leave no room for the owned Desktops", start_row.spaces.len())));
     }
     let home = create_owned(leg, pin.row, &start_row.spaces).map_err(|e| fail("home", e))?;
     let away = create_owned(leg, pin.row, &snap("away")?.displays[pin.row].spaces).map_err(|e| fail("away", e))?;
+    let mut staging = None;
+    if let Some((joined, other_pin)) = joined_any {
+        // Pinned trailing target: appended after away, last ordinary Desktop.
+        let pin_before = snap("pin-target")?;
+        let pin_target = create_owned(leg, pin.row, &pin_before.displays[pin.row].spaces)
+            .map_err(|e| fail("pin-target", e))?;
+        require_last_empty(leg, pin.row, pin_target, "pinned trailing")
+            .map_err(|e| fail("pin-target", e))?;
+        // Main display: owned source, then the trailing target last.
+        let other_before = snap("other-source")?;
+        let other_row = other_before.displays.get(other_pin.row)
+            .ok_or_else(|| fail("other-source", "main display absent".to_owned()))?;
+        let other_source = create_owned(leg, other_pin.row, &other_row.spaces)
+            .map_err(|e| fail("other-source", e))?;
+        let other_before = snap("other-target")?;
+        let other_target = create_owned(leg, other_pin.row, &other_before.displays[other_pin.row].spaces)
+            .map_err(|e| fail("other-target", e))?;
+        require_last_empty(leg, other_pin.row, other_target, "main trailing")
+            .map_err(|e| fail("other-target", e))?;
+        let other_after = snap("other-target-readback")?;
+        for (label, sid) in [("source", other_source), ("target", other_target)] {
+            let position = ordinal(&other_after.displays[other_pin.row].spaces, sid)
+                .map_err(|e| fail("other-target", e))?;
+            if position > 9 {
+                return Err(fail("other-target", format!("main {label} Desktop is past Desktop-9")));
+            }
+        }
+        let mut distinct = std::collections::BTreeSet::new();
+        for (label, sid) in [("home", home), ("away", away), ("pin_trail", pin_target),
+            ("other_source", other_source), ("other_target", other_target)] {
+            if !distinct.insert(sid) {
+                return Err(fail("targets", format!("owned Desktop {label} repeats {sid}")));
+            }
+        }
+        // Switch the main display to its owned source before any window
+        // spawn, so every later spawn/post sees the intended current.
+        goto(leg, &other_pin, other_source, &snap("other-goto")?, None)
+            .map_err(|e| fail("other-goto", e))?;
+        let other_baseline = snap("other-baseline")?;
+        staging = Some(Staging { join: joined, other_pin, pin_target, other_source, other_target, other_baseline });
+    }
     goto(leg, &pin, home, &snap("home-goto")?, None).map_err(|e| fail("home-goto", e))?;
-    let w0 = spawn_single(leg, pid, socket, nonce, "w0", home).map_err(|e| fail("w0", e))?;
+    // Place owned windows on the exact current Desktop with the fixture
+    // frame setter. The chord uses the joined focused output because this
+    // arm runs without cursor sampling; do not move the real pointer.
+    let driver = if staging.is_some() {
+        let admission = leg.admit(pid, None).map_err(|(_, error)| fail("driver", error))?;
+        Some(FixtureDriver::bind(&LiveTransport, announcement, nonce, signer, admission)
+            .map_err(|e| fail("driver", e.1))?)
+    } else {
+        None
+    };
+    macro_rules! any_setup {
+        ($stage:literal) => {
+            match (&staging, &driver) {
+                (Some(staging), Some(driver)) => (staging, driver),
+                _ => return Err(fail($stage, "any-display staging and driver are inconsistent".to_owned())),
+            }
+        };
+    }
+    let w0 = if staging.is_some() {
+        let (staging, driver) = any_setup!("w0");
+        let position = placement_on(&staging.join.pinned, &staging.join.other)
+            .ok_or_else(|| fail("w0", "no safe placement on the pinned display".to_owned()))?;
+        spawn_placed(leg, pid, socket, nonce, "w0", home, position, driver, || {
+            placement_fence(&staging.join.pinned, home, &staging.join.other, staging.other_source, &[])
+        }).map_err(|e| fail("w0", e))?
+    } else {
+        spawn_single(leg, pid, socket, nonce, "w0", home).map_err(|e| fail("w0", e))?
+    };
     goto(leg, &pin, away, &snap("away-goto")?, Some((w0.1, home))).map_err(|e| fail("away-goto", e))?;
-    let w1 = spawn_single(leg, pid, socket, nonce, "w1", away).map_err(|e| fail("w1", e))?;
-    {
+    let w1 = if staging.is_some() {
+        let (staging, driver) = any_setup!("w1");
+        let position = placement_on(&staging.join.pinned, &staging.join.other)
+            .ok_or_else(|| fail("w1", "no safe placement on the pinned display".to_owned()))?;
+        spawn_placed(leg, pid, socket, nonce, "w1", away, position, driver, || {
+            placement_fence(&staging.join.pinned, away, &staging.join.other, staging.other_source, &[(w0.1, home)])
+        }).map_err(|e| fail("w1", e))?
+    } else {
+        spawn_single(leg, pid, socket, nonce, "w1", away).map_err(|e| fail("w1", e))?
+    };
+    if let Some(driver) = &driver {
+        driver.focus(&w1.0, w1.1).map_err(|(_, error)| fail("w1-focus", error))?;
+        crate::fixture_leg::settle_hold(FOCUS_SETTLE_MS).map_err(|(_, error)| fail("w1-focus", error))?;
+    } else {
         let admission = leg.admit(pid, None).map_err(|(_, error)| fail("w1-focus", error))?;
         FixtureDriver::bind(&LiveTransport, announcement, nonce, signer, admission).map_err(|e| fail("w1-focus", e.1))?
             .focus(&w1.0, w1.1).map_err(|(_, error)| fail("w1-focus", error))?;
@@ -1096,10 +1867,30 @@ pub(crate) fn prepare(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, socket: &st
     let w1_retained = retain_element(pid, w1.1).map_err(|e| fail("w1-retain", e))?;
     goto(leg, &pin, home, &snap("home-return")?, Some((w1.1, away))).map_err(|e| fail("home-return", e))?;
     await_focus(pid, w0.1, true).map_err(|e| fail("home-focus", e))?;
+    let mut trailing_windows = None;
+    if staging.is_some() {
+        let (staging, driver) = any_setup!("w3");
+        let position = placement_on(&staging.join.pinned, &staging.join.other)
+            .ok_or_else(|| fail("w3", "no safe placement on the pinned display".to_owned()))?;
+        let w3 = spawn_placed(leg, pid, socket, nonce, "w3", home, position, driver, || {
+            placement_fence(&staging.join.pinned, home, &staging.join.other, staging.other_source, &[(w0.1, home), (w1.1, away)])
+        }).map_err(|e| fail("w3", e))?;
+        let position = placement_on(&staging.join.other, &staging.join.pinned)
+            .ok_or_else(|| fail("w2", "no safe placement on the main display".to_owned()))?;
+        let w2 = spawn_placed(leg, pid, socket, nonce, "w2", staging.other_source, position, driver, || {
+            placement_fence(&staging.join.pinned, home, &staging.join.other, staging.other_source, &[(w0.1, home), (w1.1, away)])
+        }).map_err(|e| fail("w2", e))?;
+        // Re-establish the exact entry foreground after placing w2.
+        driver.focus(&w0.0, w0.1).map_err(|(_, error)| fail("w0-focus", error))?;
+        crate::fixture_leg::settle_hold(FOCUS_SETTLE_MS).map_err(|(_, error)| fail("w0-focus", error))?;
+        await_focus(pid, w0.1, false).map_err(|e| fail("w0-focus", e))?;
+        trailing_windows = Some((w2, w3));
+    }
     let pre_entry = snap("pre-entry")?;
     let entry_row = pre_entry.displays.get(pin.row).ok_or_else(|| fail("pre-entry", "pinned display absent".to_owned()))?.spaces.clone();
     let mut expected = start_row.spaces.clone();
     expected.extend([home, away]);
+    if let Some(staging) = &staging { expected.push(staging.pin_target); }
     if entry_row != expected { return Err(fail("pre-entry", format!("owned Desktops are not the exact ordered append {entry_row:?} != {expected:?}"))); }
     let home_ordinal = ordinal(&entry_row, home).map_err(|e| fail("pre-entry", e))?;
     let away_ordinal = ordinal(&entry_row, away).map_err(|e| fail("pre-entry", e))?;
@@ -1107,8 +1898,17 @@ pub(crate) fn prepare(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, socket: &st
     if read_member(&retained).map_err(|e| fail("retain", e))?.fullscreen {
         return Err(fail("retain", "subject is already fullscreen while home".to_owned()));
     }
-    other_equal(&start, &pre_entry, pin.row).map_err(|e| fail("pre-entry", e))?;
-    Ok(Prepared { pin, home, away, home_ordinal, away_ordinal, w0, w1, retained, w1_retained, entry_row, other: start, starting })
+    let other = match &staging { Some(staging) => staging.other_baseline.clone(), None => start.clone() };
+    other_equal(&other, &pre_entry, pin.row).map_err(|e| fail("pre-entry", e))?;
+    let trail = match (staging, trailing_windows) {
+        (Some(staging), Some((w2, w3))) => Some(TrailingPrepared {
+            join: staging.join, other_pin: staging.other_pin, pin_target: staging.pin_target,
+            other_source: staging.other_source, other_target: staging.other_target, w2, w3,
+        }),
+        (None, None) => None,
+        _ => return Err(fail("pre-entry", "any-display staging is inconsistent".to_owned())),
+    };
+    Ok(Prepared { arm, pin, home, away, home_ordinal, away_ordinal, w0, w1, retained, w1_retained, entry_row, other, starting, trail })
 }
 
 fn await_entry(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, setup: &Prepared, before: &TopologySnapshot) -> Result<u64, String> {
@@ -1357,6 +2157,364 @@ fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Value, String>
     Ok(json!({"leg": leg.kind.name(), "chord": leg.chord, "dispatch": dispatches, "segment_bytes": segment.len(), "ax": ax, "indicator": indicator}))
 }
 
+/// One trailing `select-0` reuse leg: its display rows, owned source and
+/// last-ordinary target, the exact surface on the pinned row, and the
+/// source window that stays the focused singleton member of `source`.
+#[derive(Debug, Clone)]
+struct TrailingSpec {
+    name: &'static str,
+    target_row: usize,
+    target_identifier: String,
+    source: u64,
+    target: u64,
+    other_row: usize,
+    other_identifier: String,
+    other_current: u64,
+    surface: u64,
+    surface_row: usize,
+    output: String,
+    caller: &'static str,
+    wid: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrailingArrival {
+    Pending,
+    Arrived,
+}
+
+/// Pure precondition oracle for one trailing reuse leg: exactly two
+/// identified rows, the source current on the target display, the target
+/// exactly once and last among that row's ordinary Desktops, the target
+/// absent from the other display, the other display on its expected owned
+/// current, and the single typed surface entry on the pinned row.
+fn trailing_precondition(pre: &TopologySnapshot, spec: &TrailingSpec) -> Result<(), String> {
+    if pre.displays.len() != 2 {
+        return Err("trailing select needs exactly two display rows".to_owned());
+    }
+    let target_row = pre.displays.get(spec.target_row).ok_or("trailing target display absent")?;
+    let other_row = pre.displays.get(spec.other_row).ok_or("trailing other display absent")?;
+    if spec.target_row == spec.other_row {
+        return Err("trailing target and other display rows repeat".to_owned());
+    }
+    if target_row.identifier.as_deref() != Some(spec.target_identifier.as_str()) {
+        return Err("trailing target display identity changed".to_owned());
+    }
+    if other_row.identifier.as_deref() != Some(spec.other_identifier.as_str()) {
+        return Err("trailing other display identity changed".to_owned());
+    }
+    if target_row.current != Some(spec.source) {
+        return Err("trailing source is not current on its display".to_owned());
+    }
+    if other_row.current != Some(spec.other_current) {
+        return Err("trailing other display is not on its expected owned Desktop".to_owned());
+    }
+    if spec.target == spec.source {
+        return Err("trailing target equals its source".to_owned());
+    }
+    if target_row.spaces.iter().filter(|sid| **sid == spec.target).count() != 1 {
+        return Err("trailing target is not exactly one entry of its display row".to_owned());
+    }
+    if other_row.spaces.contains(&spec.target) {
+        return Err("trailing target is present on the other display".to_owned());
+    }
+    let target_surface = target_row.spaces.iter().filter(|sid| **sid == spec.surface).count();
+    let other_surface = other_row.spaces.iter().filter(|sid| **sid == spec.surface).count();
+    if spec.surface_row != spec.target_row && spec.surface_row != spec.other_row {
+        return Err("trailing surface row is not one of the two displays".to_owned());
+    }
+    let expected = if spec.surface_row == spec.target_row { (1, 0) } else { (0, 1) };
+    if (target_surface, other_surface) != expected {
+        return Err("the detached surface is not exactly one entry of its row and absent from the other".to_owned());
+    }
+    let ordinary: Vec<u64> = target_row
+        .spaces
+        .iter()
+        .copied()
+        .filter(|sid| *sid != spec.surface)
+        .collect();
+    if ordinary.last() != Some(&spec.target) {
+        return Err("trailing target is not the last ordinary Desktop of its row".to_owned());
+    }
+    Ok(())
+}
+
+/// Pure arrival oracle for one trailing reuse leg. Ordered Space rows never
+/// change (a synthetic creation or removal is a hard failure), foreign
+/// display currents never change, and the target display's current is either
+/// still the source (pending) or exactly the target (arrived). Any third
+/// current is a hard failure.
+fn trailing_arrival(
+    pre: &TopologySnapshot,
+    now: &TopologySnapshot,
+    spec: &TrailingSpec,
+) -> Result<TrailingArrival, String> {
+    if now.displays.len() != pre.displays.len() {
+        return Err("display count changed during the trailing select".to_owned());
+    }
+    for (index, (before, after)) in pre.displays.iter().zip(&now.displays).enumerate() {
+        if before.identifier != after.identifier {
+            return Err(format!("display {index} identity changed during the trailing select"));
+        }
+        if after.spaces != before.spaces {
+            return Err(format!(
+                "display {index} ordered Space row changed during the trailing select (creation or removal)"
+            ));
+        }
+        if index != spec.target_row && after.current != before.current {
+            return Err(format!("foreign display {index} current changed during the trailing select"));
+        }
+    }
+    let row = now.displays.get(spec.target_row).ok_or("trailing target display absent")?;
+    match row.current {
+        Some(current) if current == spec.target => Ok(TrailingArrival::Arrived),
+        Some(current) if Some(current) == pre.displays[spec.target_row].current => {
+            Ok(TrailingArrival::Pending)
+        }
+        other => Err(format!(
+            "trailing select current is {other:?}, neither the source nor the exact target"
+        )),
+    }
+}
+
+/// Native bracket around a trailing arrival: the typed surface, the exact
+/// singleton memberships (surface, sibling, focused source window), the
+/// retained fullscreen AX read, and unchanged fullscreen bounds.
+fn trailing_native_holds(
+    setup: &Prepared,
+    spec: &TrailingSpec,
+    entry_bounds: ffi::CgBounds,
+) -> Result<(), String> {
+    if ffi::sls_space_type(spec.surface).map_err(|e| e.to_string())? != SlsSpaceType::Fullscreen {
+        return Err("the detached surface is not typed fullscreen".to_owned());
+    }
+    let member = |wid: u32, space: u64| -> Result<(), String> {
+        if ffi::sls_spaces_for_window(wid).map_err(|e| e.to_string())?.as_slice() != [space] {
+            return Err(format!("window {wid} is not the exact member of Space {space}"));
+        }
+        Ok(())
+    };
+    member(setup.w0.1, spec.surface)?;
+    member(setup.w1.1, setup.away)?;
+    member(spec.wid, spec.source)?;
+    if !read_member(&setup.retained)?.fullscreen {
+        return Err("subject is not the exact fullscreen member".to_owned());
+    }
+    if cg_bounds(setup.w0.1)? != entry_bounds {
+        return Err("fullscreen bounds changed during the trailing leg".to_owned());
+    }
+    Ok(())
+}
+
+/// Trailing submit contract: exactly one `select-0` submission on the
+/// multi-display pinned keyboard route for the expected output, exactly one
+/// observed `dock-swipe` completion for one `op-<positive>`, and exactly one
+/// changed terminal for that same operation. Zero detached dispatches, zero
+/// refusals, zero creation probes.
+fn classify_trailing(segment: &str, expected_output: &str) -> Result<usize, String> {
+    if complete_lines(segment).any(|line| line.starts_with(DISPATCH_PREFIX)) {
+        return Err("trailing select dispatched a detached switch".to_owned());
+    }
+    if complete_lines(segment).any(|line| line.contains("phase=trailing-probe")) {
+        return Err("trailing select ran a synthetic creation probe".to_owned());
+    }
+    if let Some(line) = complete_refusal(segment) {
+        return Err(format!("trailing select refused: {line}"));
+    }
+    let mut submits = Vec::new();
+    let mut observed = Vec::new();
+    for line in complete_lines(segment) {
+        let Some(rest) = line.strip_prefix(ACTION_PREFIX) else { continue };
+        if rest.starts_with("workspace-select-") {
+            let Some(tail) = rest
+                .strip_prefix("workspace-select-0 submitted route=dock-swipe-pinned output=")
+            else {
+                return Err("trailing submit is not select-0 on the pinned keyboard route".to_owned());
+            };
+            let Some(output) = tail.strip_suffix(" complete=false") else {
+                return Err("trailing submit is not an incomplete submission record".to_owned());
+            };
+            submits.push(output);
+            continue;
+        }
+        let Some((action, tail)) = rest.split_once(' ') else { continue };
+        if let Some(ms) = tail.strip_prefix("observed route=dock-swipe complete=true observed_ms=") {
+            if ms.parse::<u64>().is_err() {
+                return Err("trailing observed_ms is not a u64".to_owned());
+            }
+            observed.push(action);
+        }
+    }
+    if submits.as_slice() != [expected_output] {
+        return Err(format!(
+            "trailing select submits {submits:?}, want exactly {expected_output}"
+        ));
+    }
+    let [op] = observed.as_slice() else {
+        return Err(format!("trailing select observed {} operations, want one", observed.len()));
+    };
+    if !op
+        .strip_prefix("op-")
+        .and_then(|id| id.parse::<u64>().ok())
+        .is_some_and(|id| id != 0)
+    {
+        return Err("trailing observed operation id is not op-<positive>".to_owned());
+    }
+    let applied_lines: Vec<(&str, bool)> = segment.lines().filter_map(applied).collect();
+    match applied_lines.as_slice() {
+        [(action, true)] if action == op => Ok(1),
+        _ => Err("trailing select lacks exactly one changed terminal for its observed operation".to_owned()),
+    }
+}
+
+/// Wait for one trailing terminal, then classify the settled segment. A
+/// refusal ends the wait at once and is reported with its exact record.
+fn await_trailing(
+    path: &Path,
+    offset: &mut u64,
+    expected_output: &str,
+) -> Result<(usize, String), String> {
+    let end = Instant::now() + Duration::from_millis(TERMINAL_WAIT_MS);
+    loop {
+        let raw = read_stderr(path)?;
+        if (raw.len() as u64) < *offset {
+            return Err("product stderr shrank".to_owned());
+        }
+        let segment = raw
+            .get(*offset as usize..)
+            .ok_or_else(|| "product stderr leg start is not a char boundary".to_owned())?;
+        let settled_ready = complete_lines(segment).any(|line| applied(line).is_some());
+        if settled_ready || complete_refusal(segment).is_some() {
+            pump_for(TERMINAL_SETTLE_MS);
+            let settled = read_stderr(path)?;
+            if (settled.len() as u64) < *offset {
+                return Err("product stderr shrank".to_owned());
+            }
+            let end = complete_len(&settled);
+            if end < *offset {
+                return Err("product stderr rewound to a partial line".to_owned());
+            }
+            let segment = settled
+                .get(*offset as usize..end as usize)
+                .ok_or_else(|| "product stderr segment range is not a char boundary".to_owned())?
+                .to_owned();
+            *offset = end;
+            if let Some(line) = complete_refusal(&segment) {
+                return Err(format!("trailing select refused: {line}"));
+            }
+            let dispatches = classify_trailing(&segment, expected_output)?;
+            return Ok((dispatches, segment));
+        }
+        if Instant::now() >= end {
+            return Err("trailing select terminal absent".to_owned());
+        }
+        ffi::pump_runloop_once(50);
+    }
+}
+
+struct TrailingRun<'a, 'b, 'd> {
+    leg: &'a mut LiveLeg<'b, LiveLegTransport>,
+    driver: &'a FixtureDriver<'d, LiveTransport>,
+    setup: &'a Prepared,
+    pid: u32,
+    stderr: &'a Path,
+    offset: &'a mut u64,
+    phases: &'a mut Phases,
+    modifier: ProbeModifier,
+    entry_bounds: ffi::CgBounds,
+}
+
+fn measure_trailing(run: &mut TrailingRun<'_, '_, '_>, spec: &TrailingSpec) -> Result<Value, String> {
+    run.phases.mark(&format!("{}-start", spec.name))?;
+    let pre = snapshot()?;
+    trailing_precondition(&pre, spec)?;
+    trailing_native_holds(run.setup, spec, run.entry_bounds)?;
+    if !read_member(&run.setup.retained)?.fullscreen {
+        return Err(format!("{}: subject is not the fullscreen member before the post", spec.name));
+    }
+    run.driver
+        .focus(spec.caller, spec.wid)
+        .map_err(|(_, error)| format!("{} source focus refused ({error})", spec.name))?;
+    crate::fixture_leg::settle_hold(FOCUS_SETTLE_MS)
+        .map_err(|(_, error)| format!("{} source focus settle: {error}", spec.name))?;
+    let agreement = await_focus(run.pid, spec.wid, false)?;
+    // Bracket the post with the exact native contract; an external change
+    // between focus and post is a hard failure, never a relaxed read.
+    trailing_precondition(&snapshot()?, spec)?;
+    trailing_native_holds(run.setup, spec, run.entry_bounds)?;
+    run.leg
+        .transport_mut()
+        .space_require_empty(spec.target)
+        .map_err(|e| format!("{} target is not empty before the post ({e})", spec.name))?;
+    *run.offset = complete_len(&read_stderr(run.stderr)?);
+    let leg_start = *run.offset;
+    run.driver
+        .post(spec.caller, spec.wid, "select-0", run.modifier)
+        .map_err(|(_, error)| format!("{} post refused: {error}", spec.name))?;
+    let (dispatches, segment) = await_trailing(run.stderr, &mut *run.offset, &spec.output)?;
+    wait("trailing arrival", GOTO_WAIT_MS, || {
+        let now = match snapshot() {
+            Ok(now) => now,
+            Err(error) => return Ok(Probe::Transient(error)),
+        };
+        match trailing_arrival(&pre, &now, spec)? {
+            TrailingArrival::Pending => Ok(Probe::Pending),
+            TrailingArrival::Arrived => match trailing_native_holds(run.setup, spec, run.entry_bounds) {
+                Ok(()) => Ok(Probe::Ready(())),
+                Err(error) => Ok(Probe::Transient(error)),
+            },
+        }
+    })?;
+    if trailing_arrival(&pre, &snapshot()?, spec)? != TrailingArrival::Arrived {
+        return Err(format!("{}: target did not stay current after arrival", spec.name));
+    }
+    trailing_native_holds(run.setup, spec, run.entry_bounds)?;
+    run.leg
+        .transport_mut()
+        .space_require_empty(spec.target)
+        .map_err(|e| format!("{} target is not empty after the post ({e})", spec.name))?;
+    // Reject a late refusal or detached dispatch appended after the
+    // terminal, and scan the whole leg span for member writes.
+    let settled = read_stderr(run.stderr)?;
+    if (settled.len() as u64) < *run.offset {
+        return Err("product stderr shrank".to_owned());
+    }
+    let end = complete_len(&settled);
+    let tail = settled
+        .get(*run.offset as usize..end as usize)
+        .ok_or_else(|| "trailing tail range is not a char boundary".to_owned())?;
+    if let Some(line) = complete_refusal(tail) {
+        return Err(format!("{} late refusal: {line}", spec.name));
+    }
+    if complete_lines(tail).any(|line| line.starts_with(DISPATCH_PREFIX)) {
+        return Err(format!("{} late detached dispatch", spec.name));
+    }
+    let span = settled
+        .get(leg_start as usize..end as usize)
+        .ok_or_else(|| "trailing leg span is not a char boundary".to_owned())?;
+    let audit = scan_writes(span, run.pid, run.setup.w0.1)?;
+    *run.offset = end;
+    run.phases.mark(&format!("{}-end", spec.name))?;
+    Ok(json!({
+        "leg": spec.name,
+        "display": spec.target_row,
+        "source": spec.source,
+        "target": spec.target,
+        "output": spec.output,
+        "dispatch": dispatches,
+        "member_write_records": audit.records,
+        "fenced_no_calls": audit.fenced,
+        "segment_bytes": segment.len(),
+        "target_empty_after": true,
+        "target_existing": true,
+        "target_created_by_select": false,
+        "rows_unchanged": true,
+        "other_display_unchanged": true,
+        "focus": {"ax_pid": agreement.ax_pid, "ax_wid": agreement.ax_wid,
+            "cg_owned": agreement.cg_wid_owned, "route": agreement.evidence_route},
+    }))
+}
+
 fn prove_baseline(leg: &mut LiveLeg<LiveLegTransport>, setup: &Prepared, pid: u32, sid: u64, recovery: &mut RecoveryGate) -> Result<(), String> {
     let now = snapshot()?;
     other_equal(&setup.other, &now, setup.pin.row)?;
@@ -1484,12 +2642,30 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
     let stderr = product_dir.join("stderr.log");
     let mut phases = Phases::start();
     let mut report = json!({
-        "arm": "detached-away", "fixture_pid": pid, "home": setup.home, "away": setup.away,
+        "arm": setup.arm.name(), "fixture_pid": pid, "home": setup.home, "away": setup.away,
         "home_ordinal": setup.home_ordinal, "away_ordinal": setup.away_ordinal, "starting_sid": setup.starting,
         "output": crate::topology::output_key(setup.pin.cg_id), "readiness_verified": false,
         "entry": Value::Null, "legs": [], "exit": Value::Null, "no_member_writes": Value::Null,
         "windows": {"w0": {"caller": setup.w0.0, "wid": setup.w0.1}, "w1": {"caller": setup.w1.0, "wid": setup.w1.1}},
     });
+    if let Some(trail) = &setup.trail {
+        report["display_join"] = json!({
+            "main_cg_id": trail.join.other.cg_id,
+            "pinned": {"row": setup.pin.row, "cg_id": setup.pin.cg_id, "uuid": setup.pin.uuid},
+            "other": {"row": trail.other_pin.row, "cg_id": trail.other_pin.cg_id, "uuid": trail.other_pin.uuid},
+            "separate_spaces": true,
+            "owned_sids": setup.owned_sids(),
+        });
+        report["windows"]["w2"] = json!({"caller": trail.w2.0, "wid": trail.w2.1});
+        report["windows"]["w3"] = json!({"caller": trail.w3.0, "wid": trail.w3.1});
+        report["trailing"] = json!({
+            "legs": [],
+            "targets": {
+                "main": {"display": trail.other_pin.row, "source": trail.other_source, "target": trail.other_target},
+                "pinned": {"display": setup.pin.row, "source": setup.home, "target": trail.pin_target},
+            },
+        });
+    }
     let mut sid = None;
     let mut legs = Vec::new();
     let (mut audit_start, mut offset) = (0u64, 0u64);
@@ -1557,10 +2733,13 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
         if cg_bounds(setup.w0.1)? != entry_bounds { return Err("entry: fullscreen bounds moved after AX reads".to_owned()); }
         report["entry_focus"] = bracket_focus(setup, pid, setup.w0.1, surface, Some(surface), false)?;
         report["entry"] = json!({"surface": surface, "ax": entry_ax, "proxy_ignored": proxy, "cg_bounds": entry_bounds});
-        // M2: wait for the product's exact retained detached context record
-        // for this member and surface plus its completed inventory or
-        // controlled reply, instead of a blind settle sleep.
-        await_context(&stderr, audit_start, pid, setup.w0.1, surface)?;
+        // Wait for exact product evidence for this member and surface,
+        // either retained absence or a complete live foreground observation.
+        let entry_context = await_context(&stderr, audit_start, pid, setup, surface)?;
+        report["entry_context"] = json!({
+            "branch": entry_context.branch.name(),
+            "home": entry_context.home,
+        });
         phases.mark("product-context")?;
         // Entry must wait for the product's own completed report naming the
         // exact member as the known foreground with a complete inventory.
@@ -1576,6 +2755,16 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
         let entry_groups = await_phase("detached entry render", &stderr, audit_start, &indicator, &output, "detached", setup.home_ordinal)?;
         check_topology(setup, &snapshot()?, surface, Some(surface))?;
         report["indicator"]["entry"] = groups_json(&entry_groups);
+        if entry_context.branch == EntryContextBranch::LiveMember {
+            // The live observation lists the member in the product inventory.
+            // Refuse before the first chord if the product wrote to it
+            // during entry. The shutdown audit still covers the whole run.
+            let raw = read_stderr(&stderr)?;
+            let span = raw.get(audit_start as usize..complete_len(&raw) as usize)
+                .ok_or_else(|| "live entry no-write audit boundary invalid".to_owned())?;
+            let audit = scan_writes(span, pid, setup.w0.1)?;
+            report["entry_context"]["member_write_records"] = json!(audit.records);
+        }
         let home_chord = format!("select-{}", setup.home_ordinal);
         let away_chord = format!("select-{}", setup.away_ordinal);
         {
@@ -1597,6 +2786,73 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
                 legs.push(measured);
                 report["legs"] = json!(legs.clone());
             }
+        }
+        if let Some(trail) = &setup.trail {
+            let mut trailing = Vec::new();
+            // Ordinary pinned Mission Control requires every display's
+            // current Space to be a Desktop. Keep w0 fullscreen but take
+            // its surface off-current before either trailing leg.
+            phases.mark("trailing-desktop-source")?;
+            goto(leg, &setup.pin, setup.home, &snapshot()?, Some((setup.w0.1, surface)))?;
+            check_topology(setup, &snapshot()?, setup.home, Some(surface))?;
+            let main_spec = TrailingSpec {
+                name: "trailing-main",
+                target_row: trail.other_pin.row,
+                target_identifier: trail.other_pin.uuid.clone(),
+                source: trail.other_source,
+                target: trail.other_target,
+                other_row: setup.pin.row,
+                other_identifier: setup.pin.uuid.clone(),
+                other_current: setup.home,
+                surface,
+                surface_row: setup.pin.row,
+                output: crate::topology::output_key(trail.join.other.cg_id),
+                caller: "w2",
+                wid: trail.w2.1,
+            };
+            {
+                let mut run = TrailingRun {
+                    leg: &mut *leg, driver, setup, pid, stderr: &stderr, offset: &mut offset,
+                    phases: &mut phases, modifier, entry_bounds,
+                };
+                trailing.push(measure_trailing(&mut run, &main_spec)?);
+            }
+            report["trailing"]["legs"] = json!(trailing.clone());
+            // Restore the main display's owned source so the detached
+            // baseline (other current and rows) holds again.
+            phases.mark("trailing-main-restore")?;
+            goto(leg, &trail.other_pin, trail.other_source, &snapshot()?, Some((trail.w2.1, trail.other_source)))?;
+            check_topology(setup, &snapshot()?, setup.home, Some(surface))?;
+            // Pinned leg: home is current, w0 stays the fullscreen member
+            // of the surface, w3 is the focused source on home.
+            let pin_spec = TrailingSpec {
+                name: "trailing-pinned",
+                target_row: setup.pin.row,
+                target_identifier: setup.pin.uuid.clone(),
+                source: setup.home,
+                target: trail.pin_target,
+                other_row: trail.other_pin.row,
+                other_identifier: trail.other_pin.uuid.clone(),
+                other_current: trail.other_source,
+                surface,
+                surface_row: setup.pin.row,
+                output: crate::topology::output_key(setup.pin.cg_id),
+                caller: "w3",
+                wid: trail.w3.1,
+            };
+            {
+                let mut run = TrailingRun {
+                    leg: &mut *leg, driver, setup, pid, stderr: &stderr, offset: &mut offset,
+                    phases: &mut phases, modifier, entry_bounds,
+                };
+                trailing.push(measure_trailing(&mut run, &pin_spec)?);
+            }
+            report["trailing"]["legs"] = json!(trailing);
+            // Return the pinned display to its surface for the existing
+            // retirement proof.
+            phases.mark("trailing-pinned-restore")?;
+            goto(leg, &setup.pin, surface, &snapshot()?, Some((setup.w1.1, setup.away)))?;
+            check_topology(setup, &snapshot()?, surface, Some(surface))?;
         }
         Ok(())
     })();
@@ -1749,6 +3005,42 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
     }
     if after.all_sids().contains(&surface) { refuse!("fullscreen surface survived its retirement proof"); }
     if let Err(error) = row_order(&row.spaces, &setup.entry_row, None) { refuse!(error); }
+    if let Some(trail) = &setup.trail {
+        let main_row = after.displays.get(trail.other_pin.row)
+            .ok_or((1, "post-exit main row absent".to_owned()))?;
+        if main_row.current != Some(trail.other_source) {
+            refuse!("post-exit main current is not the owned source Desktop");
+        }
+        for (label, wid, space) in [
+            ("main source", trail.w2.1, trail.other_source),
+            ("pinned source", trail.w3.1, setup.home),
+        ] {
+            if ffi::sls_spaces_for_window(wid).map_err(|e| (1, e.to_string()))?.as_slice() != [space] {
+                refuse!(format!("post-exit {label} window membership changed"));
+            }
+        }
+        for (label, row, target) in [
+            ("pinned", setup.pin.row, trail.pin_target),
+            ("main", trail.other_pin.row, trail.other_target),
+        ] {
+            let display = after.displays.get(row)
+                .ok_or((1, format!("post-exit {label} row absent")))?;
+            if display.spaces.last() != Some(&target) {
+                refuse!(format!("post-exit {label} trailing target is not the last Desktop"));
+            }
+        }
+        leg.transport_mut().space_require_empty(trail.pin_target)
+            .map_err(|e| (1, format!("post-exit pinned trailing target not empty ({e})")))?;
+        leg.transport_mut().space_require_empty(trail.other_target)
+            .map_err(|e| (1, format!("post-exit main trailing target not empty ({e})")))?;
+        report["trailing"]["post_exit"] = json!({
+            "main_current": trail.other_source,
+            "pinned_target_empty": true,
+            "main_target_empty": true,
+            "w2_space": trail.other_source,
+            "w3_space": setup.home,
+        });
+    }
     let windowed = windowed_exit_member(setup, pid, surface).map_err(|e| (1, e))?;
     let Some(windowed) = windowed else { refuse!("post-exit windowed AX proof failed") };
     report["post_exit"] = json!({"ax_fullscreen": false, "role": windowed.role, "subrole": windowed.subrole});
@@ -2009,6 +3301,282 @@ tiler-macos dev select action=op-3 changed=true caffeinate_reaped=true complete=
         // A mid-flush following line is not a record.
         let partial = format!("{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{}", RUN4_REPORT.trim_end());
         assert!(!context_proved(&partial, 37809, 11328, 351));
+    }
+
+    // Exact product capture for the any-display entry request: stderr lines
+    // 362-422, starting at the first `seq=224` observation and ending at the
+    // completed gen-4 indicator render. The only close-absences in it name
+    // w3=12963 on an ordinary Desktop (`detached=0`), never w0=12939 on the
+    // detached surface 419.
+    const ANY_DISPLAY_LIVE: &str = r#"tiler-diag stage=close-absence stamp_us=1459905 pid=84675 gen=1 obs=8 wid=12963 cg=owned home=macos-display-2:space-414 fate=retained-cg-alive covering=1 detached=0 retained=not-attempted
+tiler-log seq=225 t=1505ms pid=84675 gen=1 ref=8 kind=domain outcome=topology-adopted count=7
+tiler-log seq=226 t=1505ms pid=84675 gen=1 ref=8 kind=observation outcome=applied count=2
+tiler-diag stage=close-report stamp_us=1460674 dispatch=8 obs=17 req=8 trace=8 pid=84675 gen=1
+tiler-diag stage=report stamp_us=1460812 dispatch=8 obs=17 req=8 known=1 foreground=84675_12939 inventory_complete=1 gap=0
+tiler-log seq=227 t=1505ms pid=84675 gen=1 ref=17 kind=diag-report outcome=fg-known-target count=0
+tiler-log seq=228 t=1505ms pid=84675 gen=1 ref=17 kind=diag-report-view outcome=complete count=0
+tiler-log seq=229 t=1505ms pid=84675 gen=1 ref=17 kind=diag-report-roster outcome=complete count=1
+tiler-log seq=230 t=1505ms pid=84675 gen=1 ref=17 kind=diag-close outcome=report-sent count=1460672
+tiler-log seq=231 t=1506ms pid=0 gen=0 ref=8 kind=timing-report outcome=host-change count=566
+tiler-log seq=232 t=1509ms pid=0 gen=0 ref=8 kind=timing-core outcome=host-change count=2884
+tiler-log seq=233 t=1509ms pid=0 gen=0 ref=8 kind=timing-accept outcome=host-change count=45
+tiler-diag stage=hold-cover stamp_us=1463969 obs=17 reply=8 req=8 gap=0 fg=84675_12939 members_readable=3 members_unreadable=0 unreadable=none skipped=none roster=complete
+tiler-diag stage=close-reply stamp_us=1464248 dispatch=8 obs=17 req=8
+tiler-log seq=234 t=1509ms pid=84675 gen=1 ref=8 kind=diag-reply outcome=controlled count=0
+tiler-log seq=235 t=1509ms pid=84675 gen=1 ref=8 kind=diag-reply outcome=controlled count=1
+tiler-log seq=236 t=1509ms pid=84675 gen=1 ref=8 kind=diag-close outcome=reply-applied count=1464246
+tiler-macos dev detached-apply stamp_us=1464388 obs=17 out=macos-display-1 current_known=true desktop=space-417 detached=-/- proof=-
+tiler-macos dev detached-apply stamp_us=1464388 obs=17 out=macos-display-2 current_known=true desktop=- detached=macos-display-2/fullscreen-419 proof_sid=419 proof_home=ws-5
+tiler-diag stage=batch-queued stamp_us=1464742 dispatch=8 frames=0 ops=0 overlay_skipped=0
+tiler-diag stage=focus stamp_us=1464884 id=unavailable cause=positive-close target=unavailable observed=- known=0 report=8 outcome=envelope-absent provenance=retained
+tiler-log seq=237 t=1510ms pid=84675 gen=1 ref=8 kind=core-reply outcome=reconcile-accepted count=0
+tiler-log seq=238 t=1510ms pid=84675 gen=1 ref=8 kind=close-focus outcome=absent count=0
+tiler-log seq=239 t=1510ms pid=0 gen=0 ref=8 kind=diag-focus-close outcome=envelope-absent count=0
+tiler-log seq=240 t=1510ms pid=0 gen=0 ref=8 kind=timing-publish outcome=host-change count=1166
+tiler-log seq=241 t=1510ms pid=0 gen=0 ref=8 kind=timing-dispatch outcome=applied count=4736
+tiler-diag stage=batch-done stamp_us=1477758 pid=84675 worker_obs=8 first=0 cmds=0 readback=snapshot traces=none
+tiler-log seq=242 t=1522ms pid=84675 gen=1 ref=0 kind=timing-observe outcome=snapshot count=12872
+tiler-log seq=243 t=1543ms pid=84675 gen=1 ref=9 kind=observation outcome=published count=2
+tiler-log seq=244 t=1543ms pid=0 gen=0 ref=9 kind=timing-intake outcome=host-change count=0
+tiler-log seq=245 t=1543ms pid=0 gen=0 ref=9 kind=timing-queue outcome=host-change count=71
+tiler-log seq=246 t=1543ms pid=84675 gen=1 ref=9 kind=observation outcome=non-domain-omitted count=1
+tiler-diag stage=close-absence stamp_us=1498807 pid=84675 gen=1 obs=9 wid=12963 cg=owned home=macos-display-2:space-414 fate=retained-cg-alive covering=1 detached=0 retained=not-attempted
+tiler-log seq=247 t=1544ms pid=84675 gen=1 ref=9 kind=observation outcome=applied count=2
+tiler-diag stage=close-report stamp_us=1499675 dispatch=9 obs=18 req=9 trace=9 pid=84675 gen=1
+tiler-diag stage=report stamp_us=1499806 dispatch=9 obs=18 req=9 known=1 foreground=84675_12939 inventory_complete=1 gap=0
+tiler-log seq=248 t=1544ms pid=84675 gen=1 ref=18 kind=diag-report outcome=fg-known-target count=0
+tiler-log seq=249 t=1544ms pid=84675 gen=1 ref=18 kind=diag-report-view outcome=complete count=0
+tiler-log seq=250 t=1544ms pid=84675 gen=1 ref=18 kind=diag-report-roster outcome=complete count=1
+tiler-log seq=251 t=1544ms pid=84675 gen=1 ref=18 kind=diag-close outcome=report-sent count=1499673
+tiler-log seq=252 t=1545ms pid=0 gen=0 ref=9 kind=timing-report outcome=host-change count=540
+tiler-log seq=253 t=1549ms pid=0 gen=0 ref=9 kind=timing-core outcome=host-change count=4170
+tiler-diag stage=hold-cover stamp_us=1504316 obs=18 reply=9 req=9 gap=0 fg=84675_12939 members_readable=3 members_unreadable=0 unreadable=none skipped=none roster=complete
+tiler-diag stage=close-reply stamp_us=1504544 dispatch=9 obs=18 req=9
+tiler-log seq=254 t=1549ms pid=0 gen=0 ref=9 kind=timing-accept outcome=host-change count=121
+tiler-macos dev detached-apply stamp_us=1504714 obs=18 out=macos-display-1 current_known=true desktop=space-417 detached=-/- proof=-
+tiler-macos dev detached-apply stamp_us=1504714 obs=18 out=macos-display-2 current_known=true desktop=- detached=macos-display-2/fullscreen-419 proof_sid=419 proof_home=ws-5
+tiler-log seq=255 t=1549ms pid=84675 gen=1 ref=9 kind=diag-reply outcome=controlled count=0
+tiler-log seq=256 t=1549ms pid=84675 gen=1 ref=9 kind=diag-reply outcome=controlled count=1
+tiler-log seq=257 t=1549ms pid=84675 gen=1 ref=9 kind=diag-close outcome=reply-applied count=1504521
+tiler-diag stage=batch-queued stamp_us=1505039 dispatch=9 frames=0 ops=0 overlay_skipped=0
+tiler-diag stage=focus stamp_us=1505246 id=unavailable cause=positive-close target=unavailable observed=- known=0 report=9 outcome=envelope-absent provenance=retained
+tiler-log seq=258 t=1550ms pid=84675 gen=1 ref=9 kind=core-reply outcome=reconcile-accepted count=0
+tiler-log seq=259 t=1550ms pid=84675 gen=1 ref=9 kind=close-focus outcome=absent count=0
+tiler-log seq=260 t=1550ms pid=0 gen=0 ref=9 kind=diag-focus-close outcome=envelope-absent count=0
+tiler-log seq=261 t=1550ms pid=0 gen=0 ref=9 kind=timing-publish outcome=host-change count=1129
+tiler-log seq=262 t=1550ms pid=0 gen=0 ref=9 kind=timing-dispatch outcome=applied count=6023
+tiler-diag stage=batch-done stamp_us=1527632 pid=84675 worker_obs=9 first=0 cmds=0 readback=snapshot traces=none
+tiler-log seq=263 t=1572ms pid=84675 gen=1 ref=0 kind=timing-observe outcome=snapshot count=22335
+tiler-macos dev detached-projection stamp_us=1606423 output=macos-display-2 sid=419 reason=projection-rendered-detached
+tiler-macos dev indicator rows=7 current=2 occupied=2 unknown=0 trailing=0 generation=4 groups=macos-display-2:detached:2:1,2,3,4:1,2,3,4;macos-display-1:desktop:2:1,2,3:1,2,3 complete=true
+"#;
+
+    // The product's own windowed hold for the pinned output in the same run:
+    // a held scope maps `macos-display-2` to logical `ws-5`, and the same
+    // observation applies native Desktop `space-414` (the fixture's proved
+    // home) with no detached surface. The fixture independently proved before
+    // the entry request that w0 is the singleton of 414.
+    const ANY_DISPLAY_HOME_MAPPING: &str = r#"tiler-diag stage=hold stamp_us=895326 index=1 out=macos-display-2 ws=unavailable native=unavailable logical=ws-5 authority=held-incomplete-inventory obs=12 reply=5
+tiler-macos dev detached-apply stamp_us=895607 obs=12 out=macos-display-2 current_known=true desktop=space-414 detached=-/- proof=-
+"#;
+
+    // Legacy main-display capture (signed-5 product): the retained-absence
+    // chain plus a later live foreground chain, so the branch choice is
+    // observable on the same span.
+    const LEGACY_HOME_MAPPING: &str = r#"tiler-diag stage=hold stamp_us=1028628 index=0 out=macos-display-1 ws=unavailable native=unavailable logical=ws-2 authority=held-incomplete-inventory obs=11 reply=5
+tiler-macos dev detached-apply stamp_us=1029203 obs=11 out=macos-display-1 current_known=true desktop=space-403 detached=-/- proof=-
+"#;
+    const LEGACY_ABSENCE: &str = "tiler-diag stage=close-absence stamp_us=1247421 pid=79768 gen=1 obs=6 wid=12703 cg=owned home=unavailable fate=retained-cg-alive covering=0 detached=405 retained=proved\n";
+    const LEGACY_CLOSE_REPORT: &str = "tiler-diag stage=close-report stamp_us=1247676 dispatch=6 obs=13 req=5 trace=6 pid=79768 gen=1\n";
+    const LEGACY_REPORT: &str = "tiler-diag stage=report stamp_us=1247743 dispatch=6 obs=13 req=5 known=0 foreground=- inventory_complete=1 gap=0\n";
+    const LEGACY_INDICATOR: &str = "tiler-macos dev indicator rows=4 current=1 occupied=1 unknown=0 trailing=0 generation=4 groups=macos-display-2:desktop:1:1:1;macos-display-1:detached:2:1,2,3:1,2,3 complete=true\n";
+    const LEGACY_LIVE_CLOSE_REPORT: &str = "tiler-diag stage=close-report stamp_us=2284078 dispatch=7 obs=14 req=6 trace=7 pid=79768 gen=1\n";
+    const LEGACY_LIVE_REPORT: &str = "tiler-diag stage=report stamp_us=2284218 dispatch=7 obs=14 req=6 known=1 foreground=79768_12703 inventory_complete=1 gap=0\n";
+    const LEGACY_LIVE_HOLD: &str = "tiler-diag stage=hold-cover stamp_us=2286674 obs=14 reply=7 req=6 gap=0 fg=79768_12703 members_readable=1 members_unreadable=0 unreadable=none skipped=none roster=complete\n";
+    const LEGACY_LIVE_APPLY: &str = "tiler-macos dev detached-apply stamp_us=2287440 obs=14 out=macos-display-1 current_known=true desktop=- detached=macos-display-1/fullscreen-405 proof_sid=405 proof_home=ws-2\n";
+
+    #[test]
+    fn any_display_capture_selects_the_live_member_branch() {
+        // No retained-absence chain exists for w0 on the detached surface;
+        // the only absences name the unrelated w3.
+        assert!(!context_proved(ANY_DISPLAY_LIVE, 84675, 12939, 419));
+        assert!(!context_proved(ANY_DISPLAY_LIVE, 84675, 12963, 419));
+        assert_eq!(
+            retained_home_logical(ANY_DISPLAY_HOME_MAPPING, "macos-display-2", 414),
+            Ok("ws-5".to_owned())
+        );
+        assert_eq!(
+            entry_context_proved(
+                ANY_DISPLAY_LIVE,
+                ANY_DISPLAY_HOME_MAPPING,
+                84675,
+                12939,
+                419,
+                "macos-display-2",
+                414,
+                2,
+                true
+            ),
+            Ok(Some(EntryContextProof {
+                branch: EntryContextBranch::LiveMember,
+                home: Some("ws-5".to_owned()),
+            }))
+        );
+        let live = |span: &str, home: &str, ordinal: u32, present: bool| {
+            live_member_proved(span, 84675, 12939, 419, "macos-display-2", home, ordinal, present)
+        };
+        assert_eq!(live(ANY_DISPLAY_LIVE, "ws-5", 2, true), Ok(true));
+        // The fixture's own same-poll readback must see the member.
+        assert_eq!(live(ANY_DISPLAY_LIVE, "ws-5", 2, false), Ok(false));
+        // `proof_home` must be the fixture's independently established home.
+        assert_eq!(live(ANY_DISPLAY_LIVE, "ws-4", 2, true), Ok(false));
+        // The indicator must render the detached Home on the home ordinal.
+        assert_eq!(live(ANY_DISPLAY_LIVE, "ws-5", 3, true), Ok(false));
+        let desktop_indicator =
+            ANY_DISPLAY_LIVE.replace("macos-display-2:detached:2", "macos-display-2:desktop:2");
+        assert_eq!(live(&desktop_indicator, "ws-5", 2, true), Ok(false));
+        let no_indicator = ANY_DISPLAY_LIVE.replace(
+            "tiler-macos dev indicator rows=7 current=2 occupied=2 unknown=0 trailing=0 generation=4 groups=macos-display-2:detached:2:1,2,3,4:1,2,3,4;macos-display-1:desktop:2:1,2,3:1,2,3 complete=true\n",
+            "",
+        );
+        assert_eq!(live(&no_indicator, "ws-5", 2, true), Ok(false));
+        // Exact foreground only.
+        let wrong_foreground =
+            ANY_DISPLAY_LIVE.replace("foreground=84675_12939", "foreground=84675_12963");
+        assert_eq!(live(&wrong_foreground, "ws-5", 2, true), Ok(false));
+        // The joined apply must name the exact surface and home.
+        let missing_home = ANY_DISPLAY_LIVE
+            .replace("proof_sid=419 proof_home=ws-5", "proof_sid=419");
+        assert_eq!(live(&missing_home, "ws-5", 2, true), Ok(false));
+        let wrong_sid = ANY_DISPLAY_LIVE.replace("proof_sid=419", "proof_sid=420");
+        assert_eq!(live(&wrong_sid, "ws-5", 2, true), Ok(false));
+        // A w0 absence inside the live observation snapshot is contradictory
+        // even when it claims an ordinary Desktop, so the branches never mix.
+        let injected = ANY_DISPLAY_LIVE.replace(
+            "tiler-diag stage=close-report stamp_us=1499675 dispatch=9 obs=18 req=9 trace=9 pid=84675 gen=1",
+            "tiler-diag stage=close-absence stamp_us=1499000 pid=84675 gen=1 obs=9 wid=12939 cg=owned home=macos-display-2:space-414 fate=retained-cg-alive covering=1 detached=0 retained=not-attempted\ntiler-diag stage=close-report stamp_us=1499675 dispatch=9 obs=18 req=9 trace=9 pid=84675 gen=1",
+        );
+        assert_eq!(live(&injected, "ws-5", 2, true), Ok(false));
+        // Any w0 absence against the detached surface refutes it, whatever
+        // its retained verdict.
+        let surface_absence = ANY_DISPLAY_LIVE.replace(
+            "tiler-macos dev detached-projection",
+            "tiler-diag stage=close-absence stamp_us=1600000 pid=84675 gen=1 obs=9 wid=12939 cg=owned home=unavailable fate=retained-cg-alive covering=0 detached=419 retained=not-attempted\ntiler-macos dev detached-projection",
+        );
+        assert_eq!(live(&surface_absence, "ws-5", 2, true), Ok(false));
+        // The unrelated w3 absence cannot stand in for w0: relabelling it as
+        // w0 makes this same snapshot contradictory.
+        let relabelled = ANY_DISPLAY_LIVE.replace("wid=12963", "wid=12939");
+        assert_eq!(live(&relabelled, "ws-5", 2, true), Ok(false));
+        // The home mapping is exact and unambiguous.
+        assert!(retained_home_logical(ANY_DISPLAY_HOME_MAPPING, "macos-display-1", 414).is_err());
+        assert!(retained_home_logical(ANY_DISPLAY_HOME_MAPPING, "macos-display-2", 417).is_err());
+        let unavailable =
+            ANY_DISPLAY_HOME_MAPPING.replace("logical=ws-5", "logical=unavailable");
+        assert!(retained_home_logical(&unavailable, "macos-display-2", 414).is_err());
+        let detached_only = ANY_DISPLAY_HOME_MAPPING.replace(
+            "out=macos-display-2 current_known=true desktop=space-414 detached=-/- proof=-",
+            "out=macos-display-2 current_known=true desktop=- detached=macos-display-2/fullscreen-419 proof_sid=419 proof_home=ws-5",
+        );
+        assert!(retained_home_logical(&detached_only, "macos-display-2", 414).is_err());
+        let conflicting = format!(
+            "{ANY_DISPLAY_HOME_MAPPING}{}",
+            ANY_DISPLAY_HOME_MAPPING.replace("logical=ws-5", "logical=ws-2")
+        );
+        assert!(retained_home_logical(&conflicting, "macos-display-2", 414).is_err());
+    }
+
+    #[test]
+    fn legacy_main_capture_keeps_the_retained_absence_branch() {
+        let with_live = [
+            LEGACY_ABSENCE,
+            LEGACY_CLOSE_REPORT,
+            LEGACY_REPORT,
+            LEGACY_INDICATOR,
+            LEGACY_LIVE_CLOSE_REPORT,
+            LEGACY_LIVE_REPORT,
+            LEGACY_LIVE_HOLD,
+            LEGACY_LIVE_APPLY,
+        ]
+        .concat();
+        assert_eq!(
+            entry_context_proved(
+                &with_live,
+                LEGACY_HOME_MAPPING,
+                79768,
+                12703,
+                405,
+                "macos-display-1",
+                403,
+                2,
+                true
+            ),
+            Ok(Some(EntryContextProof {
+                branch: EntryContextBranch::RetainedAbsence,
+                home: None,
+            }))
+        );
+        // The later live chain cannot override the published absence.
+        assert_eq!(
+            live_member_proved(
+                &with_live,
+                79768,
+                12703,
+                405,
+                "macos-display-1",
+                "ws-2",
+                2,
+                true
+            ),
+            Ok(false)
+        );
+        // Without that absence the same live chain stands on its own, which
+        // shows the branch decision is evidence-selected rather than
+        // configured.
+        let without_absence = [
+            LEGACY_CLOSE_REPORT,
+            LEGACY_REPORT,
+            LEGACY_INDICATOR,
+            LEGACY_LIVE_CLOSE_REPORT,
+            LEGACY_LIVE_REPORT,
+            LEGACY_LIVE_HOLD,
+            LEGACY_LIVE_APPLY,
+        ]
+        .concat();
+        assert_eq!(
+            retained_home_logical(LEGACY_HOME_MAPPING, "macos-display-1", 403),
+            Ok("ws-2".to_owned())
+        );
+        assert_eq!(
+            live_member_proved(
+                &without_absence,
+                79768,
+                12703,
+                405,
+                "macos-display-1",
+                "ws-2",
+                2,
+                true
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            entry_context_proved(
+                &without_absence,
+                LEGACY_HOME_MAPPING,
+                79768,
+                12703,
+                405,
+                "macos-display-1",
+                403,
+                2,
+                true
+            ),
+            Ok(Some(EntryContextProof {
+                branch: EntryContextBranch::LiveMember,
+                home: Some("ws-2".to_owned()),
+            }))
+        );
     }
 
     #[test]
@@ -2379,5 +3947,195 @@ tiler-macos dev select action=op-3 changed=true caffeinate_reaped=true complete=
         // the newest completed evidence.
         let partial = format!("{entry}{INDICATOR_PREFIX}hidden reason=core-reply-pending complete=fal");
         assert!(baseline.phase(&parsed(&partial), "macos-display-1", "detached", 2).is_ok());
+    }
+
+    fn ns_display(cg_id: u32, uuid: &str, x: f64, y: f64, w: f64, h: f64, scale: f64) -> crate::ffi::NsDisplay {
+        use crate::ffi::DisplayRect;
+        crate::ffi::NsDisplay {
+            cg_id,
+            uuid: Some(uuid.to_owned()),
+            frame: DisplayRect { x, y, w, h },
+            visible: DisplayRect { x, y, w, h },
+            scale,
+        }
+    }
+
+    fn sls_row(uuid: &str, spaces: &[u64], current: u64) -> crate::ffi::SlsDisplayRow {
+        crate::ffi::SlsDisplayRow {
+            identifier: Some(uuid.to_owned()),
+            spaces: spaces.to_vec(),
+            current: Some(current),
+        }
+    }
+
+    fn two_display_rows() -> Vec<crate::ffi::SlsDisplayRow> {
+        // Deliberately reversed relative to NSScreen order: only the UUID
+        // join may pair a display with its Space row.
+        vec![sls_row("uuid-pin", &[10, 11, 500], 500), sls_row("uuid-main", &[1, 2], 1)]
+    }
+
+    fn two_screens() -> Vec<crate::ffi::NsDisplay> {
+        vec![
+            ns_display(1, "uuid-main", 0.0, 0.0, 1440.0, 900.0, 2.0),
+            ns_display(2, "uuid-pin", 1440.0, 0.0, 1920.0, 1080.0, 1.0),
+        ]
+    }
+
+    #[test]
+    fn join_requires_separate_spaces_unique_uuids_and_exact_rows() {
+        let joined = join_two_displays(&two_display_rows(), &two_screens(), Some(true), 1).unwrap();
+        assert_eq!(joined.pinned.cg_id, 2);
+        assert_eq!(joined.pinned.row, 0);
+        assert_eq!(joined.pinned.uuid, "uuid-pin");
+        assert_eq!(joined.other.cg_id, 1);
+        assert_eq!(joined.other.row, 1);
+        assert_eq!(joined.other.uuid, "uuid-main");
+        assert_eq!(joined.pinned.scale, 1.0);
+        assert_eq!(joined.pinned.bounds, crate::topology::PointsRect { x: 1440.0, y: -180.0, w: 1920.0, h: 1080.0 });
+        // Unified Spaces, three displays, duplicate identity, unreadable
+        // UUID, missing row and an unknown main id all refuse.
+        assert!(join_two_displays(&two_display_rows(), &two_screens(), Some(false), 1).is_err());
+        assert!(join_two_displays(&two_display_rows(), &two_screens(), None, 1).is_err());
+        let mut three = two_screens();
+        three.push(ns_display(3, "uuid-third", 0.0, -1080.0, 1280.0, 720.0, 1.0));
+        assert!(join_two_displays(&two_display_rows(), &three, Some(true), 1).is_err());
+        let mut duplicate = two_screens();
+        duplicate[1].uuid = Some("uuid-main".to_owned());
+        assert!(join_two_displays(&two_display_rows(), &duplicate, Some(true), 1).is_err());
+        let mut no_uuid = two_screens();
+        no_uuid[1].uuid = None;
+        assert!(join_two_displays(&two_display_rows(), &no_uuid, Some(true), 1).is_err());
+        assert!(join_two_displays(&two_display_rows()[..1], &two_screens(), Some(true), 1).is_err());
+        assert!(join_two_displays(&two_display_rows(), &two_screens(), Some(true), 9).is_err());
+        // Two rows with the same display identifier refuse ambiguity.
+        let mut repeated = two_display_rows();
+        repeated[1].identifier = Some("uuid-pin".to_owned());
+        assert!(join_two_displays(&repeated, &two_screens(), Some(true), 1).is_err());
+    }
+
+    #[test]
+    fn placement_fits_under_both_joined_scales() {
+        // Left-of-main arrangement (CG x -1920..0) fits the 400x300 window
+        // plus the E1 160-point slack under both the 2x and 1x readings.
+        let bounds = crate::topology::PointsRect { x: -1920.0, y: -180.0, w: 1920.0, h: 1080.0 };
+        assert_eq!(place_position(&bounds, (2.0, 1.0), (400.0, 300.0)), Some([-1160, 210]));
+        // Mirrored scale order changes nothing.
+        assert_eq!(place_position(&bounds, (1.0, 2.0), (400.0, 300.0)), Some([-1160, 210]));
+        // A right-of-main display whose scaled widths differ too much has
+        // no origin that keeps the window plus slack inside both readings.
+        let right = crate::topology::PointsRect { x: 1440.0, y: -180.0, w: 1920.0, h: 1080.0 };
+        assert_eq!(place_position(&right, (2.0, 1.0), (400.0, 300.0)), None);
+        let narrow = crate::topology::PointsRect { x: 0.0, y: 0.0, w: 500.0, h: 900.0 };
+        assert_eq!(place_position(&narrow, (2.0, 1.0), (400.0, 300.0)), None);
+        let degenerate = crate::topology::PointsRect { x: 0.0, y: 0.0, w: f64::NAN, h: 900.0 };
+        assert_eq!(place_position(&degenerate, (1.0, 1.0), (400.0, 300.0)), None);
+    }
+
+    fn trailing_spec(target_row: usize, other_row: usize, source: u64, target: u64,
+        other_current: u64, surface: u64, surface_row: usize) -> TrailingSpec {
+        TrailingSpec {
+            name: "trailing-test",
+            target_row,
+            target_identifier: format!("display-{target_row}"),
+            source,
+            target,
+            other_row,
+            other_identifier: format!("display-{other_row}"),
+            other_current,
+            surface,
+            surface_row,
+            output: "macos-display-1".into(),
+            caller: "w2",
+            wid: 7,
+        }
+    }
+
+    #[test]
+    fn trailing_oracle_accepts_only_the_exact_last_ordinary_arrival() {
+        let pre = snapshot(&[(&[1, 400, 401], 400), (&[10, 11, 12, 500], 500)]);
+        let main = trailing_spec(0, 1, 400, 401, 500, 500, 1);
+        assert_eq!(trailing_precondition(&pre, &main), Ok(()));
+        let pending = snapshot(&[(&[1, 400, 401], 400), (&[10, 11, 12, 500], 500)]);
+        assert_eq!(trailing_arrival(&pre, &pending, &main), Ok(TrailingArrival::Pending));
+        let arrived = snapshot(&[(&[1, 400, 401], 401), (&[10, 11, 12, 500], 500)]);
+        assert_eq!(trailing_arrival(&pre, &arrived, &main), Ok(TrailingArrival::Arrived));
+        // A creation/removal changes an ordered row and fails hard.
+        let created = snapshot(&[(&[1, 400, 401, 402], 400), (&[10, 11, 12, 500], 500)]);
+        assert!(trailing_arrival(&pre, &created, &main).is_err());
+        // Foreign current drift fails; the target display must end exactly
+        // on the source or the target.
+        let foreign = snapshot(&[(&[1, 400, 401], 401), (&[10, 11, 12, 500], 11)]);
+        assert!(trailing_arrival(&pre, &foreign, &main).is_err());
+        let third = snapshot(&[(&[1, 400, 401], 402), (&[10, 11, 12, 500], 500)]);
+        assert!(trailing_arrival(&pre, &third, &main).is_err());
+        let identity = TopologySnapshot {
+            displays: vec![
+                DisplaySpaces { identifier: Some("other".into()), spaces: vec![1, 400, 401], current: Some(401) },
+                DisplaySpaces { identifier: Some("display-1".into()), spaces: vec![10, 11, 12, 500], current: Some(500) },
+            ],
+        };
+        assert!(trailing_arrival(&pre, &identity, &main).is_err());
+        // Precondition refusals: wrong current, target not last ordinary,
+        // target also on the other display, duplicated surface.
+        let wrong_current = snapshot(&[(&[1, 400, 401], 401), (&[10, 11, 12, 500], 500)]);
+        assert!(trailing_precondition(&wrong_current, &main).is_err());
+        let target_not_last = snapshot(&[(&[1, 400, 401, 402], 400), (&[10, 11, 12, 500], 500)]);
+        assert!(trailing_precondition(&target_not_last, &main).is_err());
+        let shared_target = snapshot(&[(&[1, 400, 401], 400), (&[10, 11, 401, 500], 500)]);
+        assert!(trailing_precondition(&shared_target, &main).is_err());
+        let doubled_surface = snapshot(&[(&[1, 400, 401], 400), (&[10, 11, 12, 500, 500], 500)]);
+        assert!(trailing_precondition(&doubled_surface, &main).is_err());
+        let missing_surface = snapshot(&[(&[1, 400, 401], 400), (&[10, 11, 12], 500)]);
+        assert!(trailing_precondition(&missing_surface, &main).is_err());
+        // Pinned leg: the target row is also the surface row, so the
+        // surface is excluded from the ordinary order.
+        let pin_pre = snapshot(&[(&[1, 400, 401], 400), (&[10, 11, 12, 13, 500], 11)]);
+        let pin = trailing_spec(1, 0, 11, 13, 400, 500, 1);
+        assert_eq!(trailing_precondition(&pin_pre, &pin), Ok(()));
+        let pin_arrived = snapshot(&[(&[1, 400, 401], 400), (&[10, 11, 12, 13, 500], 13)]);
+        assert_eq!(trailing_arrival(&pin_pre, &pin_arrived, &pin), Ok(TrailingArrival::Arrived));
+        let pin_created = snapshot(&[(&[1, 400, 401], 400), (&[10, 11, 12, 13, 14, 500], 11)]);
+        assert!(trailing_arrival(&pin_pre, &pin_created, &pin).is_err());
+    }
+
+    #[test]
+    fn trailing_submit_contract_is_one_pinned_select_zero_and_no_creation() {
+        let output = "macos-display-1";
+        let valid = format!(
+            "{ACTION_PREFIX}workspace-select-0 submitted route=dock-swipe-pinned output={output} complete=false\n\
+             {ACTION_PREFIX}op-7 observed route=dock-swipe complete=true observed_ms=297\n{}",
+            applied("op-7")
+        );
+        assert_eq!(classify_trailing(&valid, output), Ok(1));
+        assert!(classify_trailing(&valid.replace(output, "macos-display-2"), output).is_err());
+        assert!(classify_trailing(&valid.replace("route=dock-swipe-pinned", "route=dock-swipe"), output).is_err());
+        assert!(classify_trailing(&valid.replace("changed=true", "changed=false"), output).is_err());
+        assert!(classify_trailing(&valid.replace("observed_ms=297", "observed_ms=x"), output).is_err());
+        assert!(classify_trailing(&valid.replace("complete=true", "complete=false"), output).is_err());
+        let second_observed = format!("{ACTION_PREFIX}op-8 observed route=dock-swipe complete=true observed_ms=1\n");
+        assert!(classify_trailing(&format!("{valid}\n{second_observed}"), output).is_err());
+        let dispatch_line = format!("{DISPATCH_PREFIX}op=op-9 tail\n");
+        assert!(classify_trailing(&format!("{valid}\n{dispatch_line}"), output).is_err());
+        let probe = "tiler-macos select route=native phase=trailing-probe sid=401 verdict=empty checked=0 shell_skipped=0 self_pid=1\n";
+        assert!(classify_trailing(&format!("{valid}\n{probe}"), output).is_err());
+        let refusal = format!("{ACTION_PREFIX}op-7 refused reason=select-0-needs-two-displays complete=false\n");
+        assert!(classify_trailing(&refusal, output).is_err());
+        let wrong_route = format!("{ACTION_PREFIX}workspace-select-0 submitted route=dock-swipe-pinned output={output} complete=false\n");
+        assert!(classify_trailing(&wrong_route.replace("route=dock-swipe-pinned", "route=dock-swipe"), output).is_err());
+        let op_zero = format!("{ACTION_PREFIX}op-0 submitted route=dock-swipe-pinned output={output} complete=false\n");
+        assert!(classify_trailing(&op_zero, output).is_err());
+    }
+
+    #[test]
+    fn trailing_submit_contract_rejects_second_submit_and_mismatched_terminal() {
+        let output = "macos-display-1";
+        let submit = format!("{ACTION_PREFIX}workspace-select-0 submitted route=dock-swipe-pinned output={output} complete=false\n");
+        let observed = format!("{ACTION_PREFIX}op-7 observed route=dock-swipe complete=true observed_ms=297\n");
+        let terminal = format!("{}\n", applied("op-7"));
+        assert!(classify_trailing(&format!("{submit}{submit}{observed}{terminal}"), output).is_err());
+        let mismatched = format!("{}\n", applied("op-8"));
+        assert!(classify_trailing(&format!("{submit}{observed}{mismatched}"), output).is_err());
+        // A bare op terminal without the observed record is not acceptance.
+        assert!(classify_trailing(&format!("{submit}{terminal}"), output).is_err());
     }
 }

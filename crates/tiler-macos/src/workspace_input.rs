@@ -95,7 +95,9 @@
 
 use crate::config::ProbeModifier;
 use crate::input_policy::{KEY_DOWN, KEY_H, KEY_J, KEY_K, KEY_L, KEY_LEFT, KEY_RIGHT, KEY_UP};
-use crate::runtime_types::{InputDirection, InputSemanticAction, TileBinding};
+use crate::runtime_types::{
+    ClaimedSelect, InputDirection, InputSemanticAction, SelectPhysical, TileBinding,
+};
 
 /// Mac virtual keycode for Tab (`CGKeyCode` space, `kVK_Tab` in `Events.h`):
 /// the previous-toggle leg.
@@ -533,13 +535,14 @@ pub const fn is_armed_select_with(action: &InputSemanticAction, trailing_enabled
     }
 }
 
-/// Keyboard existing-Space select shapes eligible for the two-separate-
-/// display product route: numbered `1..9`, relative (either polarity), and
-/// the previous toggle. Excludes the trailing `index 0` select-or-create
-/// (creation and trailing stay single-display), every indicator row (its
-/// own clicked-output route), every send/stay/output shape, and every basic
-/// action, so the multi-display admission never broadens beyond
-/// existing-Space keyboard navigation.
+/// Keyboard existing-Space select shapes eligible for the targeted Dock
+/// swipe: numbered `1..9`, relative (either polarity), and the previous
+/// toggle. Excludes the trailing `index 0` select-or-create (the Dock swipe
+/// has no trailing-or-create payload; a bound trailing Desktop instead
+/// reuses its existing Space through the pinned route), every indicator row
+/// (its own clicked-output route), every send/stay/output shape, and every
+/// basic action. This is an action-only predicate: claim-aware pinned
+/// eligibility is [`is_bound_trailing_reuse`] plus [`is_keyboard_select_shape`].
 #[must_use]
 pub const fn is_multi_display_keyboard_select(action: &InputSemanticAction) -> bool {
     match *action {
@@ -549,6 +552,75 @@ pub const fn is_multi_display_keyboard_select(action: &InputSemanticAction) -> b
         }
         _ => false,
     }
+}
+
+/// Candidate keyboard select shapes for the output-pinned route: numbered
+/// `0..=9`, relative (either polarity), and the previous toggle. Index `0`
+/// is a candidate so a reply-bound trailing reuse can ride the pinned route
+/// and a trailing creation desire is refused with its own semantic reason
+/// rather than by shape. Qualification still happens on the claim:
+/// [`is_bound_trailing_reuse`] admits reuse only, and Space creation stays
+/// single-display.
+#[must_use]
+pub const fn is_keyboard_select_shape(action: &InputSemanticAction) -> bool {
+    match *action {
+        InputSemanticAction::WorkspaceSelect { index } => index <= 9,
+        InputSemanticAction::WorkspaceRelative { .. } | InputSemanticAction::WorkspacePrevious => {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// True only when core bound the trailing `index 0` select to an existing
+/// native Space (reuse) and authorized no creation. The pinned route reuses
+/// that Space on the reply-bound output; the same action without a binding
+/// (or with a creation desire) never qualifies.
+#[must_use]
+pub fn is_bound_trailing_reuse(claim: &ClaimedSelect) -> bool {
+    matches!(claim.action, InputSemanticAction::WorkspaceSelect { index: 0 })
+        && claim.select_native_binding.is_some()
+        && claim.select_creation_operation.is_none()
+}
+
+/// True when the claim's detached fullscreen route is involved: the bound
+/// typed baseline sits on a detached surface (Away) or the reply names a
+/// detached destination (Return). Detached selection always dispatches
+/// through pinned Mission Control, so it shares the pinned admission gates
+/// instead of the Dock-swipe limits.
+#[must_use]
+pub fn detached_select_involved(claim: &ClaimedSelect) -> bool {
+    claim.select_detached_enabled
+        && (matches!(
+            claim.select_baseline,
+            Some(SelectPhysical::Detached(surface)) if surface != 0
+        ) || claim
+            .select_detached_surface
+            .is_some_and(|surface| surface != 0))
+}
+
+/// True when a one-display keyboard claim must submit through the exact
+/// per-output join instead of the legacy single-display submit. Pinned
+/// Mission Control can be reached on one display from a detached route or a
+/// refused targeted Dock swipe, so a bound existing-Space keyboard select
+/// (bound trailing reuse, numbered, relative, or previous) takes the same
+/// exact CG/UUID/fresh-SLS-row join when separate Spaces is proven on. A
+/// trailing creation desire, an unbound ordinary select, and separate-off or
+/// unreadable publications keep the ordinary Dock route; the Dock dispatch
+/// itself is unchanged either way. A detached route always takes the exact
+/// join so its separate-Spaces requirement is refused at submit with the
+/// typed pinned reason. This predicate only selects the submit seam;
+/// `select_owner::multi_keyboard_submit_display` proves the join.
+#[must_use]
+pub fn single_display_pinned_submit(claim: &ClaimedSelect, separate: Option<bool>) -> bool {
+    detached_select_involved(claim)
+        || (separate == Some(true)
+            && claim.select_native_binding.is_some()
+            && (is_bound_trailing_reuse(claim)
+                || !matches!(
+                    claim.action,
+                    InputSemanticAction::WorkspaceSelect { index: 0 }
+                )))
 }
 
 /// Send-shape predicate for the numbered send product path:

@@ -2646,3 +2646,170 @@ fn owner_backend_capability_and_creation_are_multi_display_explicit() {
         err.reason
     );
 }
+
+/// Scripted pinned backend for route-advertisement and gate tests: no
+/// topology reads are scripted, so an accidental read panics rather than
+/// succeeding.
+fn pinned_gate_backend(
+    displays: usize,
+    separate: Option<bool>,
+    pinned_cgid: u32,
+) -> OwnerSelectBackend<FakeTopo, FakePoster> {
+    let wake = SpaceSelectWake::new();
+    let published_displays = (0..displays)
+        .map(|index| crate::topology::DisplayGeometry {
+            cg_id: if index == 0 {
+                pinned_cgid
+            } else {
+                100 + index as u32
+            },
+            uuid: Some(format!("display-{index}")),
+            cg_bounds: None,
+            visible: None,
+            scale: 2.0,
+        })
+        .collect();
+    OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
+        legs: crate::dock_swipe_select::PinnedLegs {
+            display_index: 0,
+            pinned_cgid,
+            pinned_uuid: "display-0".to_owned(),
+            published_displays,
+            published_separate: separate,
+            settle_deadline: Duration::from_millis(250),
+        },
+        latch: Arc::new(wake.subscribe()),
+        cancel: Arc::new(AtomicBool::new(false)),
+        budget_secs: 30,
+        gate_reads: Box::new(FakeGates {
+            gates: VecDeque::new(),
+        }),
+        creator: Box::new(FakeCreate {
+            results: VecDeque::new(),
+            log: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            calls: Vec::new(),
+        }),
+        exit_gate: Box::new(FakeExitGate::new(std::rc::Rc::new(
+            std::cell::RefCell::new(Vec::new()),
+        ))),
+        topo: FakeTopo {
+            counts: VecDeque::new(),
+            rows: VecDeque::new(),
+            revisions: VecDeque::new(),
+            notify_on_read: Vec::new(),
+            reads: 0,
+        },
+        poster: FakePoster {
+            reports: VecDeque::new(),
+            releases: VecDeque::new(),
+            posted: Vec::new(),
+            released: Vec::new(),
+        },
+        op: Some("op-pinned".to_owned()),
+        t_base: Instant::now(),
+        fixture_gate: None,
+    })
+}
+
+#[test]
+fn pinned_keyboard_advertisement_ignores_dock_swipe_limits() {
+    // Pinned admission is separate-Spaces-scoped on every count and has no
+    // macOS-major or targeted-route dependency: one, two, or three-plus
+    // displays all advertise while separate Spaces is proven on.
+    for displays in [1usize, 2, 3] {
+        let mut backend = pinned_gate_backend(displays, Some(true), 7);
+        backend.test_force_pinned_keyboard(true, displays == 1);
+        for major in [26u32, 27, 28] {
+            backend.test_force_os_major(major);
+            assert!(
+                backend.multi_display_keyboard_select(),
+                "{displays} separate display(s) on macOS {major} advertise the pinned route"
+            );
+        }
+        let mut unified = pinned_gate_backend(displays, Some(false), 7);
+        unified.test_force_pinned_keyboard(true, false);
+        assert!(
+            !unified.multi_display_keyboard_select(),
+            "{displays} unified display(s) refuse the pinned route"
+        );
+        let mut unknown = pinned_gate_backend(displays, None, 7);
+        unknown.test_force_pinned_keyboard(true, false);
+        assert!(
+            !unknown.multi_display_keyboard_select(),
+            "{displays} unknown separate mode refuses the pinned route"
+        );
+    }
+    // An unpinned CG display id or a non-keyboard claim never advertises.
+    let mut unpinned = pinned_gate_backend(1, Some(true), 0);
+    unpinned.test_force_pinned_keyboard(true, false);
+    assert!(!unpinned.multi_display_keyboard_select());
+    let mut non_keyboard = pinned_gate_backend(2, Some(true), 7);
+    non_keyboard.test_force_pinned_keyboard(false, false);
+    assert!(!non_keyboard.multi_display_keyboard_select());
+}
+
+#[test]
+fn dock_swipe_retains_its_evidence_scoped_gates() {
+    // The targeted macOS 27 Dock swipe keeps the signed E1 one-or-two
+    // display cap; the pinned route above intentionally has none.
+    for count in [1usize, 2] {
+        assert!(crate::dock_swipe_select::targeted_swipe_display_count_allowed(count));
+    }
+    for count in [0usize, 3, 4] {
+        assert!(!crate::dock_swipe_select::targeted_swipe_display_count_allowed(count));
+    }
+    // The classic pre-27 payload still refuses macOS 27+ and unknown.
+    for major in [Some(15), Some(26)] {
+        assert!(crate::space_switch_edges::gesture_payload_allowed(major).is_ok());
+    }
+    for major in [Some(27), Some(28), None] {
+        assert!(crate::space_switch_edges::gesture_payload_allowed(major).is_err());
+    }
+}
+
+#[test]
+fn pinned_trailing_fallback_needs_bound_reuse_and_no_pre_27_payload() {
+    // A bound single-display trailing reuse falls back to pinned Mission
+    // Control exactly when the classic pre-27 payload cannot run.
+    for major in [Some(27), Some(28), None] {
+        assert!(
+            crate::dock_swipe_select::pinned_trailing_fallback(true, major),
+            "{major:?} falls back"
+        );
+    }
+    for major in [Some(15), Some(26)] {
+        assert!(
+            !crate::dock_swipe_select::pinned_trailing_fallback(true, major),
+            "{major:?} keeps the classic swipe"
+        );
+    }
+    // Non-reuse selects (creation or ordinary numbered) never fall back.
+    for major in [Some(27), None] {
+        assert!(!crate::dock_swipe_select::pinned_trailing_fallback(false, major));
+    }
+}
+
+#[test]
+fn pinned_select_requires_separate_spaces_on_one_display() {
+    // The ordinary single-display Dock route is untouched; the pinned and
+    // detached route requires separate Spaces even for one display.
+    let mut backend = pinned_gate_backend(1, Some(false), 7);
+    let before = SelectionSnapshot {
+        detached: None,
+        display: "display-0".to_owned(),
+        spaces: vec![11, 12],
+        current: 11,
+    };
+    let error = backend
+        .select_detached_view(
+            &before,
+            crate::runtime_types::SelectPhysical::Desktop(12),
+        )
+        .expect_err("unified Spaces refuses the pinned route");
+    assert_eq!(error.setter, FrameSetter::Refused);
+    assert!(
+        error.reason.contains("separate-Spaces"),
+        "{}",
+        error.reason
+    );
+}

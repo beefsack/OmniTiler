@@ -9197,15 +9197,16 @@ mod trailing_join_tests {
         assert!(state.take_trailing_proof().is_none());
     }
 
-    /// Two separate displays on macOS major 27 admit one existing-Space
-    /// keyboard select through the reply-bound drain: only the exact
-    /// target SID is selected, no creation/trailing proof is taken, and
-    /// pre-27, unknown, or unadvertised backends keep the single-display
-    /// refusal with zero native touch. Trailing select-or-create never
-    /// rides the route.
+    /// Pinned keyboard selects drain the exact reply-bound target on any
+    /// separate-display count (one, two, or more) through the advertised
+    /// pinned route: only the exact target SID is selected, no
+    /// creation/trailing proof is taken, and an unadvertised backend keeps
+    /// the multi-display refusal with zero native touch. A bound trailing
+    /// index-0 reuse rides the route; a creation desire never does. macOS
+    /// major is not an admission input.
     #[test]
-    fn two_display_keyboard_select_drains_exact_target_only_on_27() {
-        use crate::workspace_select::{SelectGates, SelectionState, drain_claimed_select_with_os};
+    fn pinned_keyboard_select_drains_exact_target_on_any_display_count() {
+        use crate::workspace_select::{SelectGates, SelectionState, drain_claimed_select_with};
         let gates = SelectGates {
             session_unlocked: true,
             secure_active: false,
@@ -9220,76 +9221,84 @@ mod trailing_join_tests {
             claim.select_baseline = Some(SelectPhysical::Desktop(1));
             claim
         };
-        let mut backend = FakeBackend::new(&[1, 277], 1, &[]);
-        backend.displays = 2;
-        backend.multi_keyboard = true;
-        let mut state = SelectionState::default();
-        let success =
-            drain_claimed_select_with_os(&mut state, &mut backend, claim(), &gates, true, Some(27))
-                .expect("two-display keyboard select drains its exact target");
-        assert_eq!(backend.selects, vec![277], "exact reply-bound SID only");
-        assert_eq!(
-            (success.pre, success.post),
-            (Some(SelectPhysical::Desktop(1)), Some(SelectPhysical::Desktop(277)))
-        );
-        assert_eq!(success.effect.created, None);
-        assert_eq!(backend.creates, 0);
-        assert!(state.take_trailing_proof().is_none());
-        // Pre-27, post-27, and unknown majors refuse without actuation.
-        for major in [Some(26), Some(28), None] {
+        for displays in [1usize, 2, 3] {
             let mut backend = FakeBackend::new(&[1, 277], 1, &[]);
-            backend.displays = 2;
+            backend.displays = displays;
             backend.multi_keyboard = true;
             let mut state = SelectionState::default();
-            let failure = drain_claimed_select_with_os(
-                &mut state,
-                &mut backend,
-                claim(),
-                &gates,
-                true,
-                major,
-            )
-            .expect_err("non-27 refuses");
-            assert!(
-                failure.reason.contains("exactly one native display"),
-                "{major:?}: {}",
-                failure.reason
+            let success =
+                drain_claimed_select_with(&mut state, &mut backend, claim(), &gates, true)
+                    .unwrap_or_else(|failure| {
+                        panic!("{displays}-display keyboard select drains: {}", failure.reason)
+                    });
+            assert_eq!(backend.selects, vec![277], "exact reply-bound SID only");
+            assert_eq!(
+                (success.pre, success.post),
+                (Some(SelectPhysical::Desktop(1)), Some(SelectPhysical::Desktop(277)))
             );
-            assert!(backend.selects.is_empty());
+            assert_eq!(success.effect.created, None);
             assert_eq!(backend.creates, 0);
+            assert!(state.take_trailing_proof().is_none());
         }
-        // Without the backend advertisement the single-display rule stays.
+        // Without the backend advertisement the exact output-pinned
+        // admission refuses without actuation.
         let mut backend = FakeBackend::new(&[1, 277], 1, &[]);
         backend.displays = 2;
         let mut state = SelectionState::default();
         let failure =
-            drain_claimed_select_with_os(&mut state, &mut backend, claim(), &gates, true, Some(27))
+            drain_claimed_select_with(&mut state, &mut backend, claim(), &gates, true)
                 .expect_err("unadvertised backend refuses");
-        assert!(failure.reason.contains("exactly one native display"));
+        assert!(
+            failure.reason.contains("output-pinned route"),
+            "{}",
+            failure.reason
+        );
         assert!(backend.selects.is_empty());
-        // Trailing select-or-create never rides the two-display keyboard
-        // route, even with a bound SID: refused before any append/select.
-        let mut backend = FakeBackend::new(&[1, 277], 1, &[]);
-        backend.displays = 2;
-        backend.multi_keyboard = true;
+        // A core-bound trailing reuse is an existing Space and rides the
+        // pinned route with zero creation on one display or several.
         let mut trailing = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 0 });
         trailing.operation_id = Some("op-trail".to_owned());
         trailing.select_target_output = Some("macos-display-1".to_owned());
-        trailing.select_target_workspace = Some("ws-new".to_owned());
+        trailing.select_target_workspace = Some("ws-277".to_owned());
         trailing.select_native_binding = Some("space-277".to_owned());
         trailing.select_baseline = Some(SelectPhysical::Desktop(1));
+        for displays in [1usize, 2] {
+            let mut backend = FakeBackend::new(&[1, 277], 1, &[]);
+            backend.displays = displays;
+            backend.multi_keyboard = true;
+            let mut state = SelectionState::default();
+            let success = drain_claimed_select_with(
+                &mut state,
+                &mut backend,
+                trailing.clone(),
+                &gates,
+                true,
+            )
+            .expect("a bound trailing reuse rides the pinned route");
+            assert_eq!(backend.selects, vec![277]);
+            assert_eq!(backend.creates, 0);
+            assert_eq!(success.effect.created, None);
+            assert!(state.take_trailing_proof().is_none());
+        }
+        // A trailing creation desire never rides the route, even with a
+        // malformed simultaneous binding.
+        let mut backend = FakeBackend::new(&[1, 277], 1, &[]);
+        backend.displays = 2;
+        backend.multi_keyboard = true;
+        let mut creation = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 0 });
+        creation.operation_id = Some("op-create".to_owned());
+        creation.select_target_output = Some("macos-display-1".to_owned());
+        creation.select_target_workspace = Some("ws-new".to_owned());
+        creation.select_native_binding = Some("space-277".to_owned());
+        creation.select_creation_operation = Some("op-native-1".to_owned());
+        creation.select_creation_logical = Some("ws-new".to_owned());
+        creation.select_creation_output = Some("macos-display-1".to_owned());
+        creation.select_baseline = Some(SelectPhysical::Desktop(1));
         let mut state = SelectionState::default();
-        let failure = drain_claimed_select_with_os(
-            &mut state,
-            &mut backend,
-            trailing,
-            &gates,
-            true,
-            Some(27),
-        )
-        .expect_err("trailing stays single-display");
+        let failure = drain_claimed_select_with(&mut state, &mut backend, creation, &gates, true)
+            .expect_err("creation stays single-display");
         assert!(
-            failure.reason.contains("exactly one native display"),
+            failure.reason.contains("creation desire never rides"),
             "{}",
             failure.reason
         );
@@ -11896,7 +11905,7 @@ mod trailing_join_tests {
         /// tests (production takes fresh rows); 1 keeps every other test
         /// on the single-display rule.
         displays: usize,
-        /// Scripted advertisement of the pinned two-display keyboard route.
+        /// Scripted advertisement of the pinned keyboard route.
         multi_keyboard: bool,
     }
 

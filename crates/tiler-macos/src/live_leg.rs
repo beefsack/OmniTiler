@@ -1185,6 +1185,7 @@ pub struct LiveLeg<'a, T: LegTransport> {
     /// setup effect (including prepare failures). Restored and read back
     /// after every teardown effect; `None` when the position was unreadable.
     pointer_origin: Option<(f64, f64)>,
+    pointer_check_only: bool,
     detached_acceptance_cleanup: bool,
     owned_pids: Vec<u32>,
     /// Retained product exit-time `outcome.json` body: read while the
@@ -1253,6 +1254,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             fixture_fullscreen_sid: None,
             fixture_fullscreen_exit: None,
             pointer_origin: None,
+            pointer_check_only: false,
             detached_acceptance_cleanup: false,
             owned_pids: Vec::new(),
             product_outcome: None,
@@ -1673,6 +1675,13 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// every teardown effect on success and failure paths alike.
     pub(crate) fn note_pointer_origin(&mut self, position: Option<(f64, f64)>) {
         self.pointer_origin = position;
+    }
+
+    /// Require exact before/after equality without allowing teardown to move
+    /// the pointer and hide a movement by the leg.
+    pub(crate) fn require_unchanged_pointer(&mut self, position: (f64, f64)) {
+        self.pointer_origin = Some(position);
+        self.pointer_check_only = true;
     }
 
     /// Record the probe's teardown handoff; `finish` gates on it.
@@ -2268,15 +2277,21 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             if self.transport.pointer_position() == Some(start) {
                 return true;
             }
+            if self.pointer_check_only {
+                return false;
+            }
             match self.transport.warp_pointer(start.0, start.1) {
                 Ok(()) => self.transport.pointer_position() == Some(start),
                 Err(_) => false,
             }
         });
         if pointer_restored == Some(false) {
-            residue.push(
-                "pointer was not restored at the exact pre-arm position; proof failed".to_owned(),
-            );
+            let reason = if self.pointer_check_only {
+                "pointer changed from its exact pre-arm position; no restore attempted"
+            } else {
+                "pointer was not restored at the exact pre-arm position; proof failed"
+            };
+            residue.push(reason.to_owned());
         }
         // 8. Final capture plus comparison, after our own effects are
         // removed. An unreadable teardown refuses (restoration unprovable);
@@ -3298,6 +3313,28 @@ mod tests {
         assert!(error.1.contains("pointer was not restored"), "{}", error.1);
         assert!(error.1.contains("\"pointer_restored\":false"), "{}", error.1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_pointer_check_never_warps_even_on_drift() {
+        for (name, drift) in [("unchanged", false), ("changed", true)] {
+            let dir = test_dir(name);
+            let mut transport = ScriptLeg::passing(dir.clone());
+            let start = (10.25, 10.5);
+            transport.pointer = start;
+            let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+            leg.note_detached_acceptance();
+            leg.require_unchanged_pointer(start);
+            if drift {
+                leg.transport_mut().pointer = (10.25, 10.0);
+                let error = leg.finish().expect_err("fractional drift must refuse");
+                assert!(error.1.contains("no restore attempted"), "{}", error.1);
+            } else {
+                assert_eq!(leg.finish().expect("exact match").pointer_restored, Some(true));
+            }
+            assert!(!transport.order.borrow().contains(&"pointer-warp"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
