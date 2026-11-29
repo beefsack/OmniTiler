@@ -589,7 +589,7 @@ impl SendNativeReaders for FakeReaders {
     fn bridged_available(&mut self) -> bool {
         self.bridged_enabled && self.front_enabled
     }
-    fn bridged_move_window(&mut self, sid: u64, wid: u32) -> Result<(), String> {
+    fn bridged_move_window(&mut self, sid: u64, _pid: u32, wid: u32) -> Result<(), String> {
         self.bridged_calls.push((sid, wid));
         self.order.push("dispatch".to_owned());
         if let Some(reason) = self.bridged_fail.clone() {

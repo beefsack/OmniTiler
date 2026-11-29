@@ -98,14 +98,17 @@ pub(crate) fn own_identity() -> ApplicationIdentity {
     }
 }
 
-/// Typed handshake request for one adapter incarnation.
+/// Typed handshake request for one adapter incarnation with explicit host
+/// capabilities. Production callers pass [`macos_capabilities`]; the
+/// test-only capability seam passes the same set with one capability
+/// flipped so a capability-false lane still proves the genuine handshake.
 #[must_use]
-pub(crate) fn build_handshake_request(adapter: &str) -> HandshakeRequest {
+fn build_handshake_request(adapter: &str, capabilities: HostCapabilities) -> HandshakeRequest {
     HandshakeRequest {
         adapter: adapter.to_owned(),
         request: "handshake-1".to_owned(),
         application_identity: own_identity(),
-        capabilities: macos_capabilities(),
+        capabilities,
     }
 }
 
@@ -171,7 +174,36 @@ pub(crate) fn connect(
     adapter: &str,
     values: &[(String, RawSettingValue)],
 ) -> Option<ConnectOutcome> {
-    let handshake_wire = encode_handshake_request(&build_handshake_request(adapter)).ok()?;
+    connect_with_capabilities(engine, adapter, values, macos_capabilities())
+}
+
+/// Test-only capability seam: the same genuine connection construction as
+/// [`connect`], with only `detached_fullscreen_view` overridden. It lets a
+/// capability-false lane keep its exact withheld-view assertions without
+/// toggling the production constant or compiling positive lanes out.
+#[cfg(test)]
+pub(crate) fn connect_with_detached_view(
+    engine: &mut WorldEngine,
+    adapter: &str,
+    values: &[(String, RawSettingValue)],
+    detached_fullscreen_view: bool,
+) -> Option<ConnectOutcome> {
+    let mut capabilities = macos_capabilities();
+    capabilities.detached_fullscreen_view = detached_fullscreen_view;
+    connect_with_capabilities(engine, adapter, values, capabilities)
+}
+
+/// [`connect`] with explicit host capabilities: production passes
+/// [`macos_capabilities`], the test-only seam passes the same set with one
+/// capability flipped. Same genuine protocol route either way.
+pub(crate) fn connect_with_capabilities(
+    engine: &mut WorldEngine,
+    adapter: &str,
+    values: &[(String, RawSettingValue)],
+    capabilities: HostCapabilities,
+) -> Option<ConnectOutcome> {
+    let handshake_wire = encode_handshake_request(&build_handshake_request(adapter, capabilities))
+        .ok()?;
     let handshake_reply_wire = route_connection_request(engine, &handshake_wire).ok()?;
     let handshake: HandshakeReply = decode_handshake_reply(&handshake_reply_wire).ok()?;
     if handshake.kind.is_some() {
@@ -228,6 +260,29 @@ mod tests {
         let mut engine = WorldEngine::new("phase-1").expect("phase-1 generation token is valid");
         let outcome = connect(&mut engine, ADAPTER, &values(pairs)).expect("handshake binds");
         (engine, outcome)
+    }
+
+    #[test]
+    fn detached_view_capability_rides_the_genuine_handshake_both_ways() {
+        let mut engine = WorldEngine::new("phase-1").expect("phase-1 generation token is valid");
+        connect(&mut engine, ADAPTER, &[]).expect("production handshake binds");
+        assert_eq!(
+            engine
+                .capabilities()
+                .expect("bound capabilities")
+                .detached_fullscreen_view,
+            DETACHED_FULLSCREEN_VIEW,
+            "production handshake binds the product gate verbatim"
+        );
+        let mut engine = WorldEngine::new("phase-1").expect("phase-1 generation token is valid");
+        connect_with_detached_view(&mut engine, ADAPTER, &[], false).expect("test handshake binds");
+        assert!(
+            !engine
+                .capabilities()
+                .expect("bound capabilities")
+                .detached_fullscreen_view,
+            "the test seam overrides only the detached-view capability"
+        );
     }
 
     fn kinds(reply: &SettingsReply, key: &str) -> Vec<SettingsDiagnosticKind> {

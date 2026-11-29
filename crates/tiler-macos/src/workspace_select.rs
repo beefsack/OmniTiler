@@ -1025,7 +1025,7 @@ pub(crate) fn drain_claimed_select_with_os(
         {
             return Err(SelectFailure {
                 reason: format!(
-                    "redundant detached fullscreen selection: physical current fullscreen surface {surface} is the frozen destination and member {} is still on it; no dispatch",
+                    "redundant-select surface={surface} member={}",
                     member.window.0
                 ),
                 setter: FrameSetter::Refused,

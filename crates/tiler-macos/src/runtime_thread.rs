@@ -3993,6 +3993,23 @@ mod trailing_join_tests {
         )
     }
 
+    /// Capability-false session through the genuine handshake: the core
+    /// binds `detached_fullscreen_view` off, so withheld-view lanes keep
+    /// their explicit assertions without touching the production constant.
+    fn capability_false_session() -> WorldSession {
+        WorldSession::new_with_tokens_and_detached_view(
+            Some((
+                "macos-capability-false".to_owned(),
+                "phase-1-capability-false".to_owned(),
+            )),
+            true,
+            FocusRoute::Slps,
+            Arc::new(ObservationClock::new()),
+            &[],
+            false,
+        )
+    }
+
     /// Session with the core focus-follows setting enabled, for tests whose
     /// subject is the cursor sample lane.
     fn focus_follows_session() -> WorldSession {
@@ -8805,8 +8822,14 @@ mod trailing_join_tests {
         use crate::workspace_select::{SelectGates, SelectionState, drain_claimed_select_with};
 
         let desktop = ctx();
-        let (mut session, mut retained, shared, inbox, focus_queue) =
-            harness(Arc::clone(&desktop), RetainedCore::default());
+        // The subject is the capability-false guard: bind the genuine
+        // handshake with `detached_fullscreen_view` off so the withheld
+        // View row and refusal correlation stay exactly asserted.
+        let (mut session, mut retained, shared, inbox, focus_queue) = harness_with_session(
+            capability_false_session(),
+            Arc::clone(&desktop),
+            RetainedCore::default(),
+        );
         let reconcile = |session: &mut WorldSession, retained: &mut RetainedCore, ctx| {
             dispatch_report(
                 session,

@@ -25,6 +25,7 @@ use std::sync::Arc;
 use crate::desktop_shortcuts::ShortcutEntry;
 use crate::mc_probe::ActionBudget;
 use crate::runtime::RuntimeHandle;
+use crate::runtime_log::{NativeWriteKind, NativeWriteOutcome, emit_native_window_write};
 use crate::runtime_types::NativeContext;
 use crate::space_drag_transfer::{
     DragStep, PostCounts, candidate_grab_points, hit_test_input_grab,
@@ -141,12 +142,12 @@ pub trait SendNativeReaders: Send {
     fn bridged_available(&mut self) -> bool {
         false
     }
-    /// One direct native bridged move of exactly `wid` to `sid` (async
-    /// dispatch; `Ok` means dispatched, never effected - the caller must
-    /// read back membership). Pre-dispatch absence refuses before any
-    /// allocation; the default refuses honestly.
-    fn bridged_move_window(&mut self, sid: u64, wid: u32) -> Result<(), String> {
-        let _ = (sid, wid);
+    /// One direct native bridged move of exactly `wid` (owned by `pid`) to
+    /// `sid` (async dispatch; `Ok` means dispatched, never effected - the
+    /// caller must read back membership). Pre-dispatch absence refuses
+    /// before any allocation; the default refuses honestly.
+    fn bridged_move_window(&mut self, sid: u64, pid: u32, wid: u32) -> Result<(), String> {
+        let _ = (sid, pid, wid);
         Err("bridged route unavailable on this backend; refusing without fallback".to_owned())
     }
     /// Pin the destination Space's front process to exactly `(pid, wid)`
@@ -215,6 +216,58 @@ impl OsSendReaders {
         self.fixture_gate = gate;
         self
     }
+}
+
+/// Resolve the exact destination-front preimage for one bridged send tail:
+/// the fixture-owned destination, unpinned-subject, session, CG-owner, and
+/// PID-mapping fences all run here; the caller performs the single native
+/// `SLSSpaceSetFrontPSN` dispatch only on `Ok`. Reads and fences only, never
+/// an OS write.
+fn destination_front_psn(
+    fixture_gate: Option<&crate::fixture_gate::FixtureSpaceGate>,
+    sid: u64,
+    pid: u32,
+    wid: u32,
+) -> Result<crate::ffi::SlpsPsn, String> {
+    // Fixture gate: the destination front pin actuates only for
+    // controller-owned destinations, before any OS touch.
+    if let Some(gate) = fixture_gate
+        && !gate.allows(sid)
+    {
+        return Err(format!(
+            "fixture gate: destination front on Space {sid} outside the owned set refused without actuation"
+        ));
+    }
+    // yabai `window_manager_send_window_to_space` tail: the front pin
+    // lands after the async move dispatch, before the view select.
+    // Fresh gates, a fresh CG owner join, and the PID mapping all fence
+    // the dispatch; any refusal stops the pin (never guessed).
+    use crate::dock_swipe_select::{GateReads, LiveGateReads};
+    if sid == 0 || wid == 0 || pid <= 1 {
+        return Err("destination front refused: unpinned subject; refusing".to_owned());
+    }
+    let mut gate_reads = LiveGateReads;
+    let gates = gate_reads.read_gates();
+    if !gates.session_unlocked {
+        return Err("destination front refused: session not unlocked pre-dispatch".to_owned());
+    }
+    if gates.secure_active {
+        return Err("destination front refused: Secure Input active pre-dispatch".to_owned());
+    }
+    if gates.lock_screen {
+        return Err("destination front refused: lock screen pre-dispatch".to_owned());
+    }
+    let owned = crate::ffi::cg_window_list_basic()
+        .map_err(|e| format!("destination front refused: CG owner unreadable ({e})"))?;
+    if !owned.iter().any(|w| w.wid == wid && w.pid == pid) {
+        return Err(
+            "destination front refused: CG join disagrees on subject owner; refusing".to_owned(),
+        );
+    }
+    let pid_i32 = i32::try_from(pid)
+        .map_err(|_| "destination front refused: subject PID unrepresentable".to_owned())?;
+    crate::ffi::slps_psn_for_pid(pid_i32)
+        .map_err(|e| format!("destination front refused: PSN unmapped ({e})"))
 }
 
 impl SendNativeReaders for OsSendReaders {
@@ -369,7 +422,7 @@ impl SendNativeReaders for OsSendReaders {
             && crate::ffi::sls_space_front_available()
             && crate::ffi::slps_available()
     }
-    fn bridged_move_window(&mut self, sid: u64, wid: u32) -> Result<(), String> {
+    fn bridged_move_window(&mut self, sid: u64, pid: u32, wid: u32) -> Result<(), String> {
         // Fixture gate on the ACTUAL resolved destination SID at native
         // execution: only controller-owned SIDs actuate, before any OS
         // touch. Releases are never gated (see `release_mouse`/`release_key`
@@ -377,56 +430,45 @@ impl SendNativeReaders for OsSendReaders {
         if let Some(gate) = self.fixture_gate.as_ref()
             && !gate.allows(sid)
         {
+            emit_native_window_write(
+                pid,
+                wid,
+                NativeWriteKind::SpaceMove,
+                NativeWriteOutcome::FencedNoCall,
+            );
             return Err(format!(
                 "fixture gate: bridged move of window to Space {sid} outside the owned set refused without actuation"
             ));
         }
+        emit_native_window_write(
+            pid,
+            wid,
+            NativeWriteKind::SpaceMove,
+            NativeWriteOutcome::Called,
+        );
         crate::ffi::sls_move_windows_bridged(sid, &[wid])
     }
     fn set_destination_front(&mut self, sid: u64, pid: u32, wid: u32) -> Result<(), String> {
-        // Fixture gate: the destination front pin actuates only for
-        // controller-owned destinations, before any OS touch.
-        if let Some(gate) = self.fixture_gate.as_ref()
-            && !gate.allows(sid)
-        {
-            return Err(format!(
-                "fixture gate: destination front on Space {sid} outside the owned set refused without actuation"
-            ));
-        }
-        // yabai `window_manager_send_window_to_space` tail: the front pin
-        // lands after the async move dispatch, before the view select.
-        // Fresh gates, a fresh CG owner join, and the PID mapping all fence
-        // the dispatch; any refusal stops the pin (never guessed).
-        use crate::dock_swipe_select::{GateReads, LiveGateReads};
-        if sid == 0 || wid == 0 || pid <= 1 {
-            return Err("destination front refused: unpinned subject; refusing".to_owned());
-        }
-        let mut gate_reads = LiveGateReads;
-        let gates = gate_reads.read_gates();
-        if !gates.session_unlocked {
-            return Err("destination front refused: session not unlocked pre-dispatch".to_owned());
-        }
-        if gates.secure_active {
-            return Err("destination front refused: Secure Input active pre-dispatch".to_owned());
-        }
-        if gates.lock_screen {
-            return Err("destination front refused: lock screen pre-dispatch".to_owned());
-        }
-        let owned = crate::ffi::cg_window_list_basic()
-            .map_err(|e| format!("destination front refused: CG owner unreadable ({e})"))?;
-        if !owned.iter().any(|w| w.wid == wid && w.pid == pid) {
-            return Err(
-                "destination front refused: CG join disagrees on subject owner; refusing"
-                    .to_owned(),
-            );
-        }
-        let pid_i32 = i32::try_from(pid)
-            .map_err(|_| "destination front refused: subject PID unrepresentable".to_owned())?;
-        let psn = crate::ffi::slps_psn_for_pid(pid_i32)
-            .map_err(|e| format!("destination front refused: PSN unmapped ({e})"))?;
+        let psn = match destination_front_psn(self.fixture_gate.as_ref(), sid, pid, wid) {
+            Ok(psn) => psn,
+            Err(reason) => {
+                emit_native_window_write(
+                    pid,
+                    wid,
+                    NativeWriteKind::SpaceFront,
+                    NativeWriteOutcome::FencedNoCall,
+                );
+                return Err(reason);
+            }
+        };
+        emit_native_window_write(
+            pid,
+            wid,
+            NativeWriteKind::SpaceFront,
+            NativeWriteOutcome::Called,
+        );
         crate::ffi::sls_space_set_front_psn(sid, psn)
-            .map_err(|code| format!("destination front dispatch refused: CGError {code}"))?;
-        Ok(())
+            .map_err(|code| format!("destination front dispatch refused: CGError {code}"))
     }
     fn select_space(&mut self, sid: u64) -> Result<(), String> {
         // Fixture gate: stay-return sources actuate only for the owned set
@@ -1446,9 +1488,8 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
         // failures above stay proven pre-dispatch refusals.
         self.dispatched = true;
         self.readers
-            .bridged_move_window(goal, wid)
+            .bridged_move_window(goal, pid, wid)
             .map_err(|e| format!("bridged dispatch refused: {e}"))?;
-        let _ = pid;
         Ok(())
     }
     fn bridged_dispatched(&self) -> bool {

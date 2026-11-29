@@ -128,6 +128,12 @@ pub fn sanitize_backend_reason(reason: &str) -> &'static str {
         "failed-identity-join"
     } else if lower.contains("degenerate frame") {
         "failed-degenerate-frame"
+    } else if lower.contains("fullscreen-withheld")
+        || lower.contains("fullscreen overlay: withholding")
+    {
+        // A fullscreen-overlay fence is a deliberate no-call, not a backend
+        // failure: label it as such on the `ax-result`/`focus-result` lanes.
+        "fullscreen-withheld"
     } else if lower.contains("windows:") || lower.contains("snapshot") {
         "failed-snapshot"
     } else if lower.contains("set:") {
@@ -139,6 +145,314 @@ pub fn sanitize_backend_reason(reason: &str) -> &'static str {
     } else {
         "failed-backend"
     }
+}
+
+/// Static token naming which native setter a
+/// [`format_native_window_write`] record announces. Hyphenated words only;
+/// never geometry, titles, content, or OS detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeWriteKind {
+    /// A whole-frame write withheld before any leg (entry or validity fence).
+    Frame,
+    /// The AX position (origin) leg.
+    FramePosition,
+    /// The AX size leg.
+    FrameSize,
+    /// A focus request withheld before any route leg (the final focus fence).
+    Focus,
+    /// The SLPS front-process plus key-window dispatch (one focus primitive).
+    FocusSlps,
+    /// The AX focused-window attribute leg of the public seam.
+    FocusPublic,
+    /// The AX raise action.
+    FocusRaise,
+    /// The public application activation leg.
+    FocusActivate,
+    /// An SLS window-to-Space move.
+    SpaceMove,
+    /// An SLS destination front-process pin on a Space.
+    SpaceFront,
+}
+
+impl NativeWriteKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Frame => "frame",
+            Self::FramePosition => "frame-position",
+            Self::FrameSize => "frame-size",
+            Self::Focus => "focus",
+            Self::FocusSlps => "focus-slps",
+            Self::FocusPublic => "focus-public",
+            Self::FocusRaise => "focus-raise",
+            Self::FocusActivate => "focus-activate",
+            Self::SpaceMove => "space-move",
+            Self::SpaceFront => "space-front",
+        }
+    }
+}
+
+/// Dispatch truth for one native setter attempt. `Called` is emitted
+/// immediately before the native call (so a crash inside the call cannot
+/// hide the attempt); `FencedNoCall` is the honest pre-call refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeWriteOutcome {
+    Called,
+    FencedNoCall,
+}
+
+impl NativeWriteOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Called => "called",
+            Self::FencedNoCall => "fenced-no-call",
+        }
+    }
+}
+
+/// One unconditional write-audit record for a native setter attempt on
+/// another app's window. The detached-fullscreen acceptance oracle scans
+/// exactly this line, so the shape is fixed and field-bounded:
+/// `tiler-macos tile native-window-write pid=<d> wid=<d> kind=<token>
+/// outcome=<called|fenced-no-call>`. The single `Display` impl is the one
+/// source of truth for the grammar.
+struct NativeWindowWriteRecord {
+    pid: u32,
+    wid: u32,
+    kind: NativeWriteKind,
+    outcome: NativeWriteOutcome,
+}
+
+impl std::fmt::Display for NativeWindowWriteRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tiler-macos tile native-window-write pid={} wid={} kind={} outcome={}",
+            self.pid,
+            self.wid,
+            self.kind.as_str(),
+            self.outcome.as_str()
+        )
+    }
+}
+
+/// Pure formatter for the record grammar; the regression test pins its
+/// exact bytes. Not on the hot path (see [`emit_native_window_write`]).
+#[must_use]
+pub fn format_native_window_write(
+    pid: u32,
+    wid: u32,
+    kind: NativeWriteKind,
+    outcome: NativeWriteOutcome,
+) -> String {
+    NativeWindowWriteRecord {
+        pid,
+        wid,
+        kind,
+        outcome,
+    }
+    .to_string()
+}
+
+/// The fixed prefix of one write-audit record. A scanner must treat any
+/// line carrying it as audit evidence even when the rest is unreadable.
+pub const NATIVE_WINDOW_WRITE_PREFIX: &str = "tiler-macos tile native-window-write ";
+
+/// The audit marker without its canonical trailing space, so the
+/// classifier can fail closed on a bare marker or a noncanonical separator
+/// instead of treating either as an unrelated line.
+const NATIVE_WINDOW_WRITE_MARKER: &str = "tiler-macos tile native-window-write";
+
+/// One parsed audit record: the exact numeric identity plus the setter kind
+/// and dispatch outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeWindowWrite {
+    pub pid: u32,
+    pub wid: u32,
+    pub kind: NativeWriteKind,
+    pub outcome: NativeWriteOutcome,
+}
+
+/// Verdict for one stderr line. `Refused` carries the decimal identity only
+/// when the grammar is otherwise canonical enough to prove it uniquely (an
+/// unknown kind/outcome token); a malformed or trailing-field record carries
+/// none, so a scanner refuses it instead of ignoring it as proved foreign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeWindowWriteLine {
+    NotRecord,
+    Record(NativeWindowWrite),
+    Refused {
+        pid: Option<u32>,
+        wid: Option<u32>,
+        reason: &'static str,
+    },
+}
+
+fn decimal_field(token: &str, key: &str) -> Result<u32, &'static str> {
+    let value = token.strip_prefix(key).ok_or("field order")?;
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("non-decimal identity");
+    }
+    value.parse().map_err(|_| "identity out of range")
+}
+
+impl NativeWriteKind {
+    fn parse(token: &str) -> Option<Self> {
+        Some(match token {
+            "frame" => Self::Frame,
+            "frame-position" => Self::FramePosition,
+            "frame-size" => Self::FrameSize,
+            "focus" => Self::Focus,
+            "focus-slps" => Self::FocusSlps,
+            "focus-public" => Self::FocusPublic,
+            "focus-raise" => Self::FocusRaise,
+            "focus-activate" => Self::FocusActivate,
+            "space-move" => Self::SpaceMove,
+            "space-front" => Self::SpaceFront,
+            _ => return None,
+        })
+    }
+}
+
+impl NativeWriteOutcome {
+    fn parse(token: &str) -> Option<Self> {
+        Some(match token {
+            "called" => Self::Called,
+            "fenced-no-call" => Self::FencedNoCall,
+            _ => return None,
+        })
+    }
+}
+
+/// Classify one stderr line against the write-audit grammar. The marker
+/// must be followed by exactly one canonical space, then the four fields
+/// exactly once, in order, as `pid=<decimal>` `wid=<decimal>`
+/// `kind=<token>` `outcome=<token>`; a bare marker, any noncanonical
+/// separator, or anything else after the fields is a refusal with no
+/// trustworthy identity, never a silently ignored line. Only a fully
+/// canonical record with an unknown kind/outcome keeps the exact unique
+/// numeric identity, so a scanner may ignore a proved foreign window
+/// without ever marking an ambiguous line foreign.
+#[must_use]
+pub fn classify_native_window_write(line: &str) -> NativeWindowWriteLine {
+    let malformed = || NativeWindowWriteLine::Refused {
+        pid: None,
+        wid: None,
+        reason: "malformed audit grammar",
+    };
+    let Some(rest) = line.strip_prefix(NATIVE_WINDOW_WRITE_MARKER) else {
+        return NativeWindowWriteLine::NotRecord;
+    };
+    let Some(rest) = rest.strip_prefix(' ') else {
+        return malformed();
+    };
+    if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
+        return malformed();
+    }
+    // Fields separate on exactly one ASCII space. Any other whitespace
+    // (tab, run of spaces, CR, ...) is malformed evidence: it could hide a
+    // second identity after a foreign-looking prefix.
+    if rest.chars().any(|ch| ch.is_whitespace() && ch != ' ') || rest.contains("  ") {
+        return malformed();
+    }
+    let Some((pid_token, rest)) = rest.split_once(' ') else {
+        return NativeWindowWriteLine::Refused {
+            pid: None,
+            wid: None,
+            reason: "missing wid field",
+        };
+    };
+    let pid = match decimal_field(pid_token, "pid=") {
+        Ok(pid) => pid,
+        Err(reason) => {
+            return NativeWindowWriteLine::Refused {
+                pid: None,
+                wid: None,
+                reason,
+            };
+        }
+    };
+    let Some((wid_token, rest)) = rest.split_once(' ') else {
+        return NativeWindowWriteLine::Refused {
+            pid: Some(pid),
+            wid: None,
+            reason: "missing kind field",
+        };
+    };
+    let wid = match decimal_field(wid_token, "wid=") {
+        Ok(wid) => wid,
+        Err(reason) => {
+            return NativeWindowWriteLine::Refused {
+                pid: Some(pid),
+                wid: None,
+                reason,
+            };
+        }
+    };
+    let Some((kind_token, outcome_token)) = rest.split_once(' ') else {
+        return NativeWindowWriteLine::Refused {
+            pid: Some(pid),
+            wid: Some(wid),
+            reason: "missing outcome field",
+        };
+    };
+    if outcome_token.contains(' ') {
+        // Extra (including duplicate pid/wid) fields make the target
+        // ambiguous: drop every parsed identity so the scanner refuses
+        // instead of proving this line foreign from only its leading pair.
+        return NativeWindowWriteLine::Refused {
+            pid: None,
+            wid: None,
+            reason: "extra fields",
+        };
+    }
+    let kind = kind_token
+        .strip_prefix("kind=")
+        .and_then(NativeWriteKind::parse);
+    let outcome = outcome_token
+        .strip_prefix("outcome=")
+        .and_then(NativeWriteOutcome::parse);
+    match (kind, outcome) {
+        (Some(kind), Some(outcome)) => NativeWindowWriteLine::Record(NativeWindowWrite {
+            pid,
+            wid,
+            kind,
+            outcome,
+        }),
+        (None, _) => NativeWindowWriteLine::Refused {
+            pid: Some(pid),
+            wid: Some(wid),
+            reason: "unknown or malformed kind",
+        },
+        (_, None) => NativeWindowWriteLine::Refused {
+            pid: Some(pid),
+            wid: Some(wid),
+            reason: "unknown or malformed outcome",
+        },
+    }
+}
+
+/// Emit the record to stderr immediately before the native call (or at
+/// the fence that withholds it). Never diag-gated: a crash inside the
+/// announced call must still leave the attempt behind. The record formats
+/// straight into stderr through its `Display` impl: no per-setter
+/// `String`.
+pub(crate) fn emit_native_window_write(
+    pid: u32,
+    wid: u32,
+    kind: NativeWriteKind,
+    outcome: NativeWriteOutcome,
+) {
+    eprintln!(
+        "{}",
+        NativeWindowWriteRecord {
+            pid,
+            wid,
+            kind,
+            outcome,
+        }
+    );
 }
 
 /// Map a completion outcome name plus its numeric detail to a static log
@@ -276,6 +590,163 @@ mod tests {
         // Unknown `AXError 99999` numerics stay numeric-bucketed, never
         // guessed into a known kind.
         assert_eq!(sanitize_backend_reason("set: AXError 99999"), "failed-set");
+    }
+
+    #[test]
+    fn fullscreen_withholding_is_a_fenced_label_not_a_backend_failure() {
+        assert_eq!(
+            sanitize_backend_reason("fullscreen overlay: withholding geometry write"),
+            "fullscreen-withheld"
+        );
+        assert_eq!(
+            sanitize_backend_reason("fullscreen-withheld"),
+            "fullscreen-withheld"
+        );
+    }
+
+    #[test]
+    fn native_window_write_grammar_is_exact_and_field_bounded() {
+        assert_eq!(
+            format_native_window_write(
+                4242,
+                7,
+                NativeWriteKind::FrameSize,
+                NativeWriteOutcome::FencedNoCall,
+            ),
+            "tiler-macos tile native-window-write pid=4242 wid=7 kind=frame-size outcome=fenced-no-call"
+        );
+        assert_eq!(
+            format_native_window_write(
+                4242,
+                7,
+                NativeWriteKind::FocusSlps,
+                NativeWriteOutcome::Called,
+            ),
+            "tiler-macos tile native-window-write pid=4242 wid=7 kind=focus-slps outcome=called"
+        );
+    }
+
+    #[test]
+    fn native_window_write_classifier_round_trips_and_refuses_fail_closed() {
+        let line = format_native_window_write(
+            4242,
+            7,
+            NativeWriteKind::SpaceFront,
+            NativeWriteOutcome::FencedNoCall,
+        );
+        assert_eq!(
+            classify_native_window_write(&line),
+            NativeWindowWriteLine::Record(NativeWindowWrite {
+                pid: 4242,
+                wid: 7,
+                kind: NativeWriteKind::SpaceFront,
+                outcome: NativeWriteOutcome::FencedNoCall,
+            })
+        );
+        assert_eq!(
+            classify_native_window_write("tiler-macos tile frame-set pid=4242 wid=7"),
+            NativeWindowWriteLine::NotRecord
+        );
+        // Unknown token after a proved identity: the scanner refuses exactly
+        // that member.
+        assert_eq!(
+            classify_native_window_write(
+                "tiler-macos tile native-window-write pid=4242 wid=7 kind=frame-warp outcome=called"
+            ),
+            NativeWindowWriteLine::Refused {
+                pid: Some(4242),
+                wid: Some(7),
+                reason: "unknown or malformed kind",
+            }
+        );
+        assert_eq!(
+            classify_native_window_write(
+                "tiler-macos tile native-window-write pid=4242 wid=7 kind=frame outcome=maybe"
+            ),
+            NativeWindowWriteLine::Refused {
+                pid: Some(4242),
+                wid: Some(7),
+                reason: "unknown or malformed outcome",
+            }
+        );
+        // A truncated identity is ambiguous, not foreign.
+        assert_eq!(
+            classify_native_window_write("tiler-macos tile native-window-write pid=4242 wid=7"),
+            NativeWindowWriteLine::Refused {
+                pid: Some(4242),
+                wid: None,
+                reason: "missing kind field",
+            }
+        );
+        assert_eq!(
+            classify_native_window_write("tiler-macos tile native-window-write pid=4242 wid=abc kind=frame outcome=called"),
+            NativeWindowWriteLine::Refused {
+                pid: Some(4242),
+                wid: None,
+                reason: "non-decimal identity",
+            }
+        );
+        assert_eq!(
+            classify_native_window_write("tiler-macos tile native-window-write wid=7 pid=4242 kind=frame outcome=called"),
+            NativeWindowWriteLine::Refused {
+                pid: None,
+                wid: None,
+                reason: "field order",
+            }
+        );
+        // A trailing field is corruption, never a record, and it strips the
+        // parsed identity: a duplicate member pair after a foreign-looking
+        // prefix must not read as a proved foreign window.
+        assert_eq!(
+            classify_native_window_write(
+                "tiler-macos tile native-window-write pid=4242 wid=7 kind=frame outcome=called extra=1"
+            ),
+            NativeWindowWriteLine::Refused {
+                pid: None,
+                wid: None,
+                reason: "extra fields",
+            }
+        );
+        assert_eq!(
+            classify_native_window_write(
+                "tiler-macos tile native-window-write pid=9 wid=8 kind=frame outcome=called pid=4242 wid=7"
+            ),
+            NativeWindowWriteLine::Refused {
+                pid: None,
+                wid: None,
+                reason: "extra fields",
+            }
+        );
+        // A bare marker or a noncanonical separator is malformed audit
+        // evidence, not an unrelated line.
+        assert_eq!(
+            classify_native_window_write("tiler-macos tile native-window-write"),
+            NativeWindowWriteLine::Refused {
+                pid: None,
+                wid: None,
+                reason: "malformed audit grammar",
+            }
+        );
+        assert_eq!(
+            classify_native_window_write(
+                "tiler-macos tile native-window-write\tpid=4242 wid=7 kind=frame outcome=called"
+            ),
+            NativeWindowWriteLine::Refused {
+                pid: None,
+                wid: None,
+                reason: "malformed audit grammar",
+            }
+        );
+        assert_eq!(
+            classify_native_window_write(
+                "tiler-macos tile native-window-write pid=4242  wid=7 kind=frame outcome=called"
+            ),
+            NativeWindowWriteLine::Refused {
+                pid: None,
+                wid: None,
+                reason: "malformed audit grammar",
+            }
+        );
     }
 
     #[test]

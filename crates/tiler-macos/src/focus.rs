@@ -201,6 +201,16 @@ pub fn dispatch_focus(pid: u32, wid: u32) -> Result<FocusDispatch, FocusError> {
             FocusError::System(e)
         }
     })?;
+    // Announce immediately before the first SLPS effect (front process plus
+    // the two key-window posts are one focus primitive): all route fences
+    // above have passed, and a crash inside the sequence still leaves the
+    // attempt on stderr.
+    crate::runtime_log::emit_native_window_write(
+        pid,
+        wid,
+        crate::runtime_log::NativeWriteKind::FocusSlps,
+        crate::runtime_log::NativeWriteOutcome::Called,
+    );
     let set_status = match crate::ffi::slps_set_front(&psn, wid, CPS_USER_GENERATED) {
         Ok(()) => 0,
         Err(code) => code,

@@ -385,6 +385,50 @@ impl WorldSession {
         clock: Arc<ObservationClock>,
         initial_settings: &[(String, tiler_core::connection::RawSettingValue)],
     ) -> Self {
+        Self::new_with_tokens_with_capabilities(
+            tokens,
+            native_mode,
+            route,
+            clock,
+            initial_settings,
+            crate::world_connection::macos_capabilities(),
+        )
+    }
+
+    /// Test-only capability seam over the same genuine handshake route as
+    /// [`WorldSession::new_with_tokens`]: only `detached_fullscreen_view`
+    /// is overridden, so a capability-false lane proves its withheld-view
+    /// guard through the real connection construction instead of toggling
+    /// the production constant.
+    #[cfg(test)]
+    pub(crate) fn new_with_tokens_and_detached_view(
+        tokens: Option<(String, String)>,
+        native_mode: bool,
+        route: FocusRoute,
+        clock: Arc<ObservationClock>,
+        initial_settings: &[(String, tiler_core::connection::RawSettingValue)],
+        detached_fullscreen_view: bool,
+    ) -> Self {
+        let mut capabilities = crate::world_connection::macos_capabilities();
+        capabilities.detached_fullscreen_view = detached_fullscreen_view;
+        Self::new_with_tokens_with_capabilities(
+            tokens,
+            native_mode,
+            route,
+            clock,
+            initial_settings,
+            capabilities,
+        )
+    }
+
+    fn new_with_tokens_with_capabilities(
+        tokens: Option<(String, String)>,
+        native_mode: bool,
+        route: FocusRoute,
+        clock: Arc<ObservationClock>,
+        initial_settings: &[(String, tiler_core::connection::RawSettingValue)],
+        capabilities: tiler_core::connection::HostCapabilities,
+    ) -> Self {
         let Some((incarnation, seed)) = tokens else {
             // Entropy unavailable: pristine unbound engine (no connection
             // owner, so `handle_report` rejects everything) plus sentinel
@@ -442,7 +486,12 @@ impl WorldSession {
         // mid-flight arrivals refuse as stale.
         let mut engine = WorldEngine::new(&seed).expect("session generation seed is valid");
         let (bound_generation, connection_bound, initial_settings) =
-            match crate::world_connection::connect(&mut engine, &incarnation, initial_settings) {
+            match crate::world_connection::connect_with_capabilities(
+                &mut engine,
+                &incarnation,
+                initial_settings,
+                capabilities,
+            ) {
                 Some(outcome) => (outcome.generation, true, Some(outcome.settings)),
                 None => (seed, false, None),
             };

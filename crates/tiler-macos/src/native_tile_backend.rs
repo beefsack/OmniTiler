@@ -77,6 +77,7 @@ use crate::ffi::{AxElement, ax_elements_equal};
 use crate::focus_route::FocusRoute;
 use crate::native_facts::{NativeAppFacts, NativeReadOutcome};
 use crate::runtime_backend::{AxBackend, AxBackendFactory};
+use crate::runtime_log::{NativeWriteKind, NativeWriteOutcome, emit_native_window_write};
 #[cfg(target_os = "macos")]
 use crate::runtime_types::NativeContext;
 use crate::runtime_types::{
@@ -359,6 +360,14 @@ pub fn apply_scoped_frame(
     if !frame.valid_for_set() {
         // No setter has run: a degenerate request is a pre-call refusal,
         // never attempt evidence (typed, see [`AxCompletion::FencedNoCall`]).
+        // Still one write-audit record: the engine planned a frame but no
+        // native call could be made.
+        emit_native_window_write(
+            pid,
+            wid,
+            NativeWriteKind::Frame,
+            NativeWriteOutcome::FencedNoCall,
+        );
         let refused = LegOutcome::Refused("degenerate frame".to_owned());
         let report = report_of(
             refused.clone(),
@@ -385,6 +394,12 @@ pub fn apply_scoped_frame(
         // The entry fence runs before any setter, so this refusal is a
         // pre-call outcome (keep the honest diagnostic token; the typed
         // completion records that no native call happened).
+        emit_native_window_write(
+            pid,
+            wid,
+            NativeWriteKind::Frame,
+            NativeWriteOutcome::FencedNoCall,
+        );
         let completion_token = if reason.contains("timeout") {
             "timeout"
         } else {
@@ -423,7 +438,15 @@ pub fn apply_scoped_frame(
     crate::stage_timing::add_ax_read(read_clock.elapsed(), 1);
     // Narrow safety recheck before the position leg.
     let position = match fence_scoped_effect(scope, identity, gates, pid, wid, expect_revision) {
-        Err(reason) => LegOutcome::SkippedSafety(reason),
+        Err(reason) => {
+            emit_native_window_write(
+                pid,
+                wid,
+                NativeWriteKind::FramePosition,
+                NativeWriteOutcome::FencedNoCall,
+            );
+            LegOutcome::SkippedSafety(reason)
+        }
         Ok(_) if read_xy(&readback_0).is_some_and(|xy| xy == want_xy) => {
             LegOutcome::SkippedRedundant
         }
@@ -448,7 +471,15 @@ pub fn apply_scoped_frame(
     };
     // Narrow safety recheck before the final size leg.
     let size = match fence_scoped_effect(scope, identity, gates, pid, wid, expect_revision) {
-        Err(reason) => LegOutcome::SkippedSafety(reason),
+        Err(reason) => {
+            emit_native_window_write(
+                pid,
+                wid,
+                NativeWriteKind::FrameSize,
+                NativeWriteOutcome::FencedNoCall,
+            );
+            LegOutcome::SkippedSafety(reason)
+        }
         Ok(_) if read_wh(&readback_1).is_some_and(|wh| wh == want_wh) => {
             LegOutcome::SkippedRedundant
         }
@@ -2179,6 +2210,12 @@ mod native {
                 cmd.wid,
                 cmd.revision,
             ) {
+                emit_native_window_write(
+                    self.pid,
+                    cmd.wid,
+                    NativeWriteKind::Focus,
+                    NativeWriteOutcome::FencedNoCall,
+                );
                 return AxCompletion::Failed { reason };
             }
             let mut setter = NativeSetter::new(self.pid, cmd.wid);
@@ -2695,7 +2732,26 @@ mod native {
             if wid != self.wid {
                 return Err("setter target mismatch; refusing".to_owned());
             }
-            let window = self.join()?;
+            let window = match self.join() {
+                Ok(window) => window,
+                Err(reason) => {
+                    emit_native_window_write(
+                        self.pid,
+                        self.wid,
+                        NativeWriteKind::FramePosition,
+                        NativeWriteOutcome::FencedNoCall,
+                    );
+                    return Err(reason);
+                }
+            };
+            // Announce before the native call: a crash inside the setter
+            // must still leave the attempt on stderr.
+            emit_native_window_write(
+                self.pid,
+                self.wid,
+                NativeWriteKind::FramePosition,
+                NativeWriteOutcome::Called,
+            );
             ax_set_position(&window, frame)
                 .map_err(|code| format!("position: {}", crate::ffi::ax_error_name(code)))
         }
@@ -2704,7 +2760,26 @@ mod native {
             if wid != self.wid {
                 return Err("setter target mismatch; refusing".to_owned());
             }
-            let window = self.join()?;
+            let window = match self.join() {
+                Ok(window) => window,
+                Err(reason) => {
+                    emit_native_window_write(
+                        self.pid,
+                        self.wid,
+                        NativeWriteKind::FrameSize,
+                        NativeWriteOutcome::FencedNoCall,
+                    );
+                    return Err(reason);
+                }
+            };
+            // Announce before the native call: a crash inside the setter
+            // must still leave the attempt on stderr.
+            emit_native_window_write(
+                self.pid,
+                self.wid,
+                NativeWriteKind::FrameSize,
+                NativeWriteOutcome::Called,
+            );
             ax_set_size(&window, frame)
                 .map_err(|code| format!("size: {}", crate::ffi::ax_error_name(code)))
         }
@@ -2731,7 +2806,24 @@ mod native {
                                 .map_err(|e| e.to_string())
                         },
                         || {
-                            let window = self.join()?;
+                            let window = match self.join() {
+                                Ok(window) => window,
+                                Err(reason) => {
+                                    emit_native_window_write(
+                                        self.pid,
+                                        wid,
+                                        NativeWriteKind::FocusRaise,
+                                        NativeWriteOutcome::FencedNoCall,
+                                    );
+                                    return Err(reason);
+                                }
+                            };
+                            emit_native_window_write(
+                                self.pid,
+                                wid,
+                                NativeWriteKind::FocusRaise,
+                                NativeWriteOutcome::Called,
+                            );
                             ax_raise(&window).map_err(|code| {
                                 format!("raise: {}", crate::ffi::ax_error_name(code))
                             })
@@ -2745,19 +2837,58 @@ mod native {
                     // regardless of individual failure (independent); the
                     // first failure cause reports. Nothing broader runs —
                     // bare activation alone is not target focus.
-                    let window = self.join()?;
-                    let app = AxElement::application(self.pid as i32)
-                        .ok_or_else(|| "no AX element for pid".to_owned())?;
+                    let window = match self.join() {
+                        Ok(window) => window,
+                        Err(reason) => {
+                            emit_native_window_write(
+                                self.pid,
+                                wid,
+                                NativeWriteKind::FocusPublic,
+                                NativeWriteOutcome::FencedNoCall,
+                            );
+                            return Err(reason);
+                        }
+                    };
+                    let app = match AxElement::application(self.pid as i32) {
+                        Some(app) => app,
+                        None => {
+                            emit_native_window_write(
+                                self.pid,
+                                wid,
+                                NativeWriteKind::FocusPublic,
+                                NativeWriteOutcome::FencedNoCall,
+                            );
+                            return Err("no AX element for pid".to_owned());
+                        }
+                    };
                     let mut first_err: Option<String> = None;
+                    emit_native_window_write(
+                        self.pid,
+                        wid,
+                        NativeWriteKind::FocusPublic,
+                        NativeWriteOutcome::Called,
+                    );
                     if let Err(code) = ax_set_focused_window(&app, &window) {
                         first_err =
                             Some(format!("set-focused: {}", crate::ffi::ax_error_name(code)));
                     }
+                    emit_native_window_write(
+                        self.pid,
+                        wid,
+                        NativeWriteKind::FocusRaise,
+                        NativeWriteOutcome::Called,
+                    );
                     if let Err(code) = ax_raise(&window)
                         && first_err.is_none()
                     {
                         first_err = Some(format!("raise: {}", crate::ffi::ax_error_name(code)));
                     }
+                    emit_native_window_write(
+                        self.pid,
+                        wid,
+                        NativeWriteKind::FocusActivate,
+                        NativeWriteOutcome::Called,
+                    );
                     if !crate::ffi::activate_app(self.pid as i32) && first_err.is_none() {
                         first_err = Some("public activation refused".to_owned());
                     }

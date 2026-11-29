@@ -382,6 +382,14 @@ impl AxBackend for NativeAxBackend {
                 reason: "degenerate frame".to_owned(),
             };
         }
+        // Announce before the native call: a crash inside the setter must
+        // still leave the attempt on stderr.
+        crate::runtime_log::emit_native_window_write(
+            self.pid,
+            cmd.wid,
+            crate::runtime_log::NativeWriteKind::Frame,
+            crate::runtime_log::NativeWriteOutcome::Called,
+        );
         match ax_set_frame(window, &frame) {
             Ok(()) => AxCompletion::Applied {
                 elapsed_ms: start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,

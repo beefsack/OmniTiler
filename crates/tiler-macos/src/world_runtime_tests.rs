@@ -1230,11 +1230,16 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
     use tiler_core::session::DomainKey;
     use tiler_core::world_engine::WorldOutcome;
     use tiler_core::world_report::FrameSetter;
-    let mut session = WorldSession::new(
+    let mut session = WorldSession::new_with_tokens_and_detached_view(
+        Some((
+            "macos-staged-native-absence".to_owned(),
+            "phase-1-staged-native-absence".to_owned(),
+        )),
         true,
         FocusRoute::Slps,
         Arc::new(ObservationClock::new()),
         &[],
+        false,
     );
     let incarnation = session.incarnation().to_owned();
     let generation = session.sequencer().bound_generation();

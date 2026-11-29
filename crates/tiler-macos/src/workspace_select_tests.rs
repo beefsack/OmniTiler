@@ -1975,11 +1975,7 @@ fn redundant_detached_marker_refuses_without_dispatch_on_exact_live_evidence() {
         true,
     )
     .expect_err("exact-current marker refuses specifically");
-    assert!(
-        failure.reason.contains("redundant detached fullscreen selection"),
-        "{}",
-        failure.reason
-    );
+    assert_eq!(failure.reason, "redundant-select surface=900 member=4242_7");
     assert_eq!(
         (failure.pre, failure.post),
         (

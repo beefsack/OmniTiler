@@ -32,6 +32,7 @@ use crate::input_policy::InputPreset;
 use crate::live_leg::{FixtureFullscreenExit, LiveLeg, LiveLegTransport};
 use crate::mc_lifecycle::live;
 use crate::mc_probe::{ActionBudget, TopologySnapshot};
+use crate::runtime_log::{NativeWindowWriteLine, NativeWriteOutcome};
 use crate::space_probe::NativeSpaces;
 
 const POLL_MS: u64 = 25;
@@ -44,12 +45,21 @@ const GOTO_WAIT_MS: u64 = 4_000;
 /// legal slow leg as failure and race the harness's own recovery.
 const TERMINAL_WAIT_MS: u64 = 35_000;
 const FOCUS_WAIT_MS: u64 = 3_000;
-const CONTEXT_SETTLE_MS: u64 = 750;
+/// Retained detached context (`close-absence ... retained=proved`) normally
+/// lands with the first post-entry observation; the bound covers a slow
+/// initial reread without ever accepting a blind sleep.
+const CONTEXT_WAIT_MS: u64 = 8_000;
+/// One startup frame transaction is one `frame-set` line; the quiet window
+/// then only has to outlast the next observation cadence so a second plan
+/// cannot land inside the audited span.
+const STARTUP_QUIET_MS: u64 = 400;
 const TERMINAL_SETTLE_MS: u64 = 200;
 const EXIT_WAIT_MS: u64 = 8_000;
 const DISPATCH_PREFIX: &str = "tiler-macos fixture detached-select dispatch ";
 const ACTION_PREFIX: &str = "tiler-macos dev select action=";
 const DIRECT_FOCUS_ROUTE: &str = "slps-front-direct-focused";
+const FRAME_SET_PREFIX: &str = "tiler-macos tile frame-set ";
+const NATIVE_WRITE_PREFIX: &str = crate::runtime_log::NATIVE_WINDOW_WRITE_PREFIX;
 
 fn pump_for(ms: u64) {
     let end = Instant::now() + Duration::from_millis(ms);
@@ -58,13 +68,51 @@ fn pump_for(ms: u64) {
     }
 }
 
-fn wait<T>(label: &str, ms: u64, mut read: impl FnMut() -> Result<Option<T>, String>) -> Result<T, String> {
+/// One poll of a bounded wait. `Transient` keeps the last unreadable or
+/// not-yet-exact observation for the timeout report while the wait keeps
+/// polling; a hard `Err` from the closure still ends the wait at once so an
+/// identity or topology fence is never relaxed into a transient.
+enum Probe<T> {
+    Ready(T),
+    Pending,
+    Transient(String),
+}
+
+fn wait<T>(label: &str, ms: u64, mut read: impl FnMut() -> Result<Probe<T>, String>) -> Result<T, String> {
     let end = Instant::now() + Duration::from_millis(ms);
+    let mut last = None;
     loop {
-        if let Some(value) = read()? { return Ok(value); }
-        if Instant::now() >= end { return Err(format!("{label} unproven within {ms}ms")); }
+        match read()? {
+            Probe::Ready(value) => return Ok(value),
+            Probe::Pending => {}
+            Probe::Transient(error) => last = Some(error),
+        }
+        if Instant::now() >= end {
+            return Err(match last {
+                Some(error) => format!("{label} unproven within {ms}ms (last transient: {error})"),
+                None => format!("{label} unproven within {ms}ms"),
+            });
+        }
         ffi::pump_runloop_once(POLL_MS);
     }
+}
+
+/// Only newline-terminated lines are records: a mid-flush tail is not one.
+fn complete_lines(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split_inclusive('\n').filter_map(|line| line.strip_suffix('\n'))
+}
+
+/// Byte length through the last complete line, so an audit span or leg
+/// segment never starts in the middle of a record.
+fn complete_len(raw: &str) -> u64 {
+    raw.rfind('\n').map_or(0, |index| index as u64 + 1)
+}
+
+fn field_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_whitespace().find_map(|token| {
+        let (name, value) = token.split_once('=')?;
+        (name == key).then_some(value)
+    })
 }
 
 fn snapshot() -> Result<TopologySnapshot, String> { live::fresh_snapshot().map_err(|e| e.to_string()) }
@@ -75,9 +123,16 @@ fn cg_bounds(wid: u32) -> Result<ffi::CgBounds, String> {
         .ok_or_else(|| format!("CG row for member {wid} is absent"))
 }
 
+/// Read the whole product stderr log as strict UTF-8. A lossy decode would
+/// let a replacement character change the byte length, so recorded span
+/// offsets could stop matching the file and a later slice could panic;
+/// strict bytes keep string indices equal to file bytes. The product logs
+/// only ASCII tokens, counts and hyphenated reasons, so invalid UTF-8 is
+/// real corruption and fails closed.
 fn read_stderr(path: &Path) -> Result<String, String> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|error| format!("product stderr is not valid UTF-8 ({error})")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(format!("product stderr unreadable ({e})")),
     }
@@ -105,7 +160,7 @@ impl Expect {
             self.output, self.source, kind(self.source), self.target, kind(self.target), self.pid, self.wid, self.surface)
     }
     fn reason(&self) -> String {
-        format!("redundant detached fullscreen selection: physical current fullscreen surface {} is the frozen destination and member {}_{} is still on it; no dispatch", self.surface, self.pid, self.wid)
+        format!("redundant-select surface={} member={}_{}", self.surface, self.pid, self.wid)
     }
     fn classify(&self, kind: LegKind, raw: &str) -> Result<usize, String> {
         let dispatches: Vec<&str> = raw.lines().filter(|line| line.starts_with(DISPATCH_PREFIX)).collect();
@@ -124,6 +179,12 @@ impl Expect {
                 _ => false,
             };
             return valid.then_some(0).ok_or_else(|| "redundant leg needs zero dispatch and one exact op refusal".to_owned());
+        }
+        // Away/Return never refuse. The wait sees a refusal that lands
+        // first, but a refusal appended after the success terminal still
+        // rides the settled segment: reject either here.
+        if let Some(line) = complete_refusal(raw) {
+            return Err(format!("{} leg action refused: {line}", kind.name()));
         }
         let [line] = dispatches.as_slice() else { return Err(format!("{} leg dispatched {}, want one", kind.name(), dispatches.len())) };
         let Some((op, tail)) = line.strip_prefix(DISPATCH_PREFIX).and_then(|rest| rest.strip_prefix("op=")).and_then(|rest| rest.split_once(' ')) else {
@@ -158,36 +219,273 @@ fn await_ready(path: &Path, preset: &str, role: &str, home: u32, away: u32) -> R
     let head = format!("{}preset={preset} role={role} gate=owned detached=armed ", crate::workspace_select::FIXTURE_SELECT_READINESS_PREFIX);
     wait("product readiness", READY_WAIT_MS, || {
         let raw = read_stderr(path)?;
-        let mut lines = raw.lines().filter(|line| line.starts_with(crate::workspace_select::FIXTURE_SELECT_READINESS_PREFIX));
-        let Some(line) = lines.next() else { return Ok(None) };
+        let mut lines = complete_lines(&raw).filter(|line| line.starts_with(crate::workspace_select::FIXTURE_SELECT_READINESS_PREFIX));
+        let Some(line) = lines.next() else { return Ok(Probe::Pending) };
         if lines.next().is_some() { return Err("product emitted more than one readiness line".to_owned()); }
         let ordinals = readiness_ordinals(line, &head)?;
         if !ordinals.contains(&(home as u8)) || !ordinals.contains(&(away as u8)) {
             return Err("readiness ordinals do not prove both owned Desktops".to_owned());
         }
-        Ok(Some(json!({"preset": preset, "role": role, "detached": "armed", "ordinals": ordinals})))
+        Ok(Probe::Ready(json!({"preset": preset, "role": role, "detached": "armed", "ordinals": ordinals})))
     })
 }
 
-fn has_field(line: &str, key: &str, value: &str) -> bool { line.split_whitespace().any(|token| token == format!("{key}={value}")) }
+struct WriteAudit { records: usize, fenced: usize, kinds: Vec<&'static str> }
 
-/// No frame-set and no applied focus feedback may name the measured member;
-/// `setter=not-called` is the fenced no-write evidence.
-fn scan_writes(raw: &str, pid: u32, wid: u32) -> Result<usize, String> {
-    let target = format!("{pid}_{wid}");
-    let (pid, wid) = (pid.to_string(), wid.to_string());
-    let mut fenced = 0;
-    for line in raw.lines() {
-        if line.starts_with("tiler-macos tile frame-set ") && has_field(line, "pid", &pid) && has_field(line, "wid", &wid) {
-            return Err("product frame-set line names the measured member".to_owned());
-        }
-        if line.starts_with("tiler-diag stage=focus-feedback ") && has_field(line, "target", &target) {
-            fenced += 1;
-            let setter = line.split_whitespace().find_map(|token| token.strip_prefix("setter=")).unwrap_or("missing");
-            if setter != "not-called" { return Err(format!("product focus write names the member: setter={setter}")); }
+/// The audited no-write criterion: over `[audit_start, EOF)` no
+/// `native-window-write` record naming the exact member may report `called`.
+/// A `fenced-no-call` is a proved no-call: the product announced the fence
+/// without entering a setter, so it is counted (and warned) rather than
+/// refused. A prefix-bearing line whose grammar or token fails refuses when
+/// it proves the member identity or leaves the identity ambiguous (truncated,
+/// reordered, non-decimal, extra fields); only a fully proved foreign window
+/// is ignored. The span must be non-empty, start on a line boundary, and end
+/// on a complete record, so a missing or truncated log can never pass as a
+/// vacuous audit.
+fn scan_writes(span: &str, pid: u32, wid: u32) -> Result<WriteAudit, String> {
+    if span.is_empty() { return Err("no-write audit span is empty".to_owned()); }
+    if !span.ends_with('\n') { return Err("no-write audit span ends in an incomplete record".to_owned()); }
+    let mut audit = WriteAudit { records: 0, fenced: 0, kinds: Vec::new() };
+    for line in complete_lines(span) {
+        match crate::runtime_log::classify_native_window_write(line) {
+            NativeWindowWriteLine::NotRecord => {}
+            NativeWindowWriteLine::Record(record) if record.pid == pid && record.wid == wid => {
+                audit.records += 1;
+                match record.outcome {
+                    NativeWriteOutcome::Called => {
+                        return Err(format!("product native setter call names the member (kind={})", record.kind.as_str()));
+                    }
+                    NativeWriteOutcome::FencedNoCall => {
+                        audit.fenced += 1;
+                        audit.kinds.push(record.kind.as_str());
+                    }
+                }
+            }
+            NativeWindowWriteLine::Record(_) => {}
+            NativeWindowWriteLine::Refused { pid: line_pid, wid: line_wid, reason } => {
+                if line_pid == Some(pid) && line_wid == Some(wid) {
+                    return Err(format!("refused audit record names the member ({reason})"));
+                }
+                if line_pid.is_none() || line_wid.is_none() {
+                    return Err(format!("ambiguous audit record ({reason})"));
+                }
+            }
         }
     }
-    Ok(fenced)
+    Ok(audit)
+}
+
+/// Accepted audit terminal evidence: the product's own exit body proves a
+/// clean shutdown and zero worker failures. Absence itself is proved
+/// separately by the quiesce gate; this checks the product did not hide a
+/// post-announcement crash or failed worker behind a clean-looking stderr.
+fn terminal_clean(body: &Value) -> Result<(), String> {
+    if body.get("shutdown_clean") != Some(&Value::Bool(true)) {
+        return Err("product terminal evidence is not shutdown_clean:true".to_owned());
+    }
+    if body.get("workers_failed").and_then(Value::as_u64) != Some(0) {
+        return Err("product terminal evidence does not prove workers_failed:0".to_owned());
+    }
+    Ok(())
+}
+
+/// Accepted terminal evidence: the quiesce gate retains the owned run
+/// directory until fixture shutdown, so the product's own `outcome.json`
+/// body is still readable here. A body is accepted only with
+/// `shutdown_clean:true` and `workers_failed:0`.
+fn read_terminal(product_dir: &Path) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(product_dir.join("outcome.json"))
+        .map_err(|e| format!("product terminal evidence unreadable ({e})"))?;
+    let body: Value = serde_json::from_str(&raw).map_err(|e| format!("product terminal evidence is not JSON ({e})"))?;
+    terminal_clean(&body)?;
+    Ok(body)
+}
+
+/// Startup progress over complete records: whether the exact member has a
+/// completed `frame-set` line (any terminal outcome) and how many member
+/// frame records and setter records exist. The caller resets its quiet clock
+/// whenever the count grows.
+fn startup_progress(raw: &str, pid: u32, wid: u32) -> (bool, usize) {
+    let (pid_text, wid_text) = (pid.to_string(), wid.to_string());
+    let (mut frame_set, mut records) = (false, 0);
+    for line in complete_lines(raw) {
+        if field_value(line, "pid") != Some(pid_text.as_str()) || field_value(line, "wid") != Some(wid_text.as_str()) {
+            continue;
+        }
+        if line.starts_with(FRAME_SET_PREFIX) {
+            frame_set = true;
+            records += 1;
+        } else if line.starts_with(NATIVE_WRITE_PREFIX) {
+            records += 1;
+        }
+    }
+    (frame_set, records)
+}
+
+/// B1: one complete startup `frame-set` for the exact member, then a short
+/// window with no later member frame or setter record (each one resets the
+/// clock). `frame-set` is printed only after the whole fenced transaction
+/// returns, so its presence proves the startup write is over; the quiet
+/// window keeps a second plan from landing inside the audited span.
+fn await_startup_settled(path: &Path, pid: u32, wid: u32) -> Result<(), String> {
+    wait("startup frame-set", ENTRY_WAIT_MS, || {
+        let raw = read_stderr(path)?;
+        Ok(if startup_progress(&raw, pid, wid).0 { Probe::Ready(()) } else { Probe::Pending })
+    })?;
+    let deadline = Instant::now() + Duration::from_millis(ENTRY_WAIT_MS);
+    let mut records = startup_progress(&read_stderr(path)?, pid, wid).1;
+    let mut quiet_since = Instant::now();
+    loop {
+        let raw = read_stderr(path)?;
+        let (frame_set, count) = startup_progress(&raw, pid, wid);
+        if !frame_set { return Err("startup frame-set record disappeared".to_owned()); }
+        if count < records { return Err("startup member records rewound".to_owned()); }
+        if count > records {
+            records = count;
+            quiet_since = Instant::now();
+        }
+        if quiet_since.elapsed() >= Duration::from_millis(STARTUP_QUIET_MS) { return Ok(()); }
+        if Instant::now() >= deadline { return Err(format!("startup frame did not settle within {ENTRY_WAIT_MS}ms")); }
+        ffi::pump_runloop_once(POLL_MS);
+    }
+}
+
+fn close_absence(line: &str, pid: &str, wid: &str, surface: &str) -> bool {
+    line.starts_with("tiler-diag stage=close-absence ")
+        && field_value(line, "pid") == Some(pid)
+        && field_value(line, "wid") == Some(wid)
+        && field_value(line, "detached") == Some(surface)
+        && field_value(line, "retained") == Some("proved")
+}
+
+/// A later observation of the same member proves it is still on the same
+/// detached surface; a later prune of that exact window, or any retained
+/// verdict other than `proved` on the same surface, invalidates the earlier
+/// proof before the close path completes. Unrelated members' records never
+/// invalidate this one.
+fn invalidates_member_proof(
+    line: &str,
+    pid: &str,
+    wid: &str,
+    surface: &str,
+    generation: &str,
+) -> bool {
+    let window = format!("{pid}_{wid}");
+    let same_member_pruned = line.starts_with("tiler-diag stage=close-pruned ")
+        && field_value(line, "pid") == Some(pid)
+        && field_value(line, "gen") == Some(generation)
+        && field_value(line, "id") == Some(window.as_str());
+    let same_member_absence = line.starts_with("tiler-diag stage=close-absence ")
+        && field_value(line, "pid") == Some(pid)
+        && field_value(line, "gen") == Some(generation)
+        && field_value(line, "wid") == Some(wid)
+        && !(field_value(line, "detached") == Some(surface)
+            && field_value(line, "retained") == Some("proved"));
+    same_member_pruned || same_member_absence
+}
+
+/// The close path join line for the same app generation: `(dispatch, obs,
+/// req)`. Its `obs` is the core observation clock, which is not the
+/// `close-absence` observation clock, so the two are never compared.
+fn close_report_fields<'a>(line: &'a str, pid: &str, generation: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    if !line.starts_with("tiler-diag stage=close-report ")
+        || field_value(line, "pid") != Some(pid)
+        || field_value(line, "gen") != Some(generation)
+    {
+        return None;
+    }
+    Some((
+        field_value(line, "dispatch")?,
+        field_value(line, "obs")?,
+        field_value(line, "req")?,
+    ))
+}
+
+/// Exact report join for the close path: the same dispatch/observation/
+/// request triple with a complete inventory and no coverage gap.
+fn complete_report(line: &str, dispatch: &str, obs: &str, req: &str) -> bool {
+    line.starts_with("tiler-diag stage=report ")
+        && field_value(line, "dispatch") == Some(dispatch)
+        && field_value(line, "obs") == Some(obs)
+        && field_value(line, "req") == Some(req)
+        && field_value(line, "inventory_complete") == Some("1")
+        && field_value(line, "gap") == Some("0")
+}
+
+/// Alternative accepted close: the reply join echoes the same dispatch/
+/// observation/request triple, then the applied reply reports the
+/// `controlled` authority for that exact dispatch under the same app
+/// generation. Nothing weaker stands in for the complete report.
+fn correlated_controlled_reply(
+    tail: &[&str],
+    pid: &str,
+    generation: &str,
+    dispatch: &str,
+    obs: &str,
+    req: &str,
+) -> bool {
+    let Some(reply_index) = tail.iter().position(|line| {
+        line.starts_with("tiler-diag stage=close-reply ")
+            && field_value(line, "dispatch") == Some(dispatch)
+            && field_value(line, "obs") == Some(obs)
+            && field_value(line, "req") == Some(req)
+    }) else {
+        return false;
+    };
+    tail[reply_index + 1..].iter().any(|line| {
+        line.starts_with("tiler-log ")
+            && field_value(line, "pid") == Some(pid)
+            && field_value(line, "gen") == Some(generation)
+            && field_value(line, "ref") == Some(dispatch)
+            && field_value(line, "kind") == Some("diag-reply")
+            && field_value(line, "outcome") == Some("controlled")
+    })
+}
+
+/// M2: the exact retained detached context record for this member and
+/// surface, followed by the *next* `close-report` for the same app
+/// generation, then the complete report matched to that close path (or the
+/// definitively correlated controlled reply). Only complete records count.
+/// An intervening same-member absence that does not prove the same surface
+/// fails the candidate closed; so does a next close-report for any other
+/// generation or member.
+fn context_proved(span: &str, pid: u32, wid: u32, surface: u64) -> bool {
+    let (pid_text, wid_text, surface_text) = (pid.to_string(), wid.to_string(), surface.to_string());
+    let lines: Vec<&str> = complete_lines(span).collect();
+    for (index, line) in lines.iter().enumerate() {
+        if !close_absence(line, &pid_text, &wid_text, &surface_text) { continue; }
+        let Some(generation) = field_value(line, "gen") else { continue };
+        let Some(close_offset) = lines[index + 1..]
+            .iter()
+            .position(|later| later.starts_with("tiler-diag stage=close-report "))
+        else {
+            continue;
+        };
+        let close_index = index + 1 + close_offset;
+        let Some((dispatch, obs, req)) = close_report_fields(lines[close_index], &pid_text, generation) else {
+            continue;
+        };
+        if lines[index + 1..close_index]
+            .iter()
+            .any(|between| invalidates_member_proof(between, &pid_text, &wid_text, &surface_text, generation))
+        {
+            continue;
+        }
+        let tail = &lines[close_index + 1..];
+        if tail.iter().any(|later| complete_report(later, dispatch, obs, req)) { return true; }
+        if correlated_controlled_reply(tail, &pid_text, generation, dispatch, obs, req) { return true; }
+    }
+    false
+}
+
+fn await_context(path: &Path, audit_start: u64, pid: u32, wid: u32, surface: u64) -> Result<(), String> {
+    wait("retained detached context", CONTEXT_WAIT_MS, || {
+        let raw = read_stderr(path)?;
+        if (raw.len() as u64) < audit_start { return Err("product stderr shrank".to_owned()); }
+        let span = raw.get(audit_start as usize..)
+            .ok_or_else(|| "product stderr audit start is not a char boundary".to_owned())?;
+        Ok(if context_proved(span, pid, wid, surface) { Probe::Ready(()) } else { Probe::Pending })
+    })
 }
 
 fn other_equal(start: &TopologySnapshot, now: &TopologySnapshot, pinned: usize) -> Result<(), String> {
@@ -345,10 +643,13 @@ fn goto(_leg: &mut LiveLeg<LiveLegTransport>, pin: &DisplayPin, target: u64, pri
     let outcome = live::fixture_acceptance_goto_pinned(target, (pin.row, pin.cg_id, pin.uuid.as_str()), prior, &mut budget, check_source).map_err(|e| e.to_string())?;
     if outcome.mc_open || outcome.close_error.is_some() { return Err("pinned switch left Mission Control open".to_owned()); }
     wait("pinned switch", GOTO_WAIT_MS, || {
-        let fresh = snapshot()?;
+        let fresh = match snapshot() {
+            Ok(fresh) => fresh,
+            Err(error) => return Ok(Probe::Transient(error)),
+        };
         let settled = fresh.displays.get(pin.row).and_then(|row| row.current) == Some(target)
             && crate::mc_probe::validate_goto_effect(prior, &fresh, pin.row, target).is_ok();
-        Ok(settled.then_some(()))
+        Ok(if settled { Probe::Ready(()) } else { Probe::Pending })
     })
 }
 
@@ -356,11 +657,13 @@ fn await_focus(pid: u32, wid: u32, activate: bool) -> Result<crate::focus::Focus
     let mut activated = !activate;
     wait("natural member focus", FOCUS_WAIT_MS, || {
         match crate::focus::read_agreement(pid, wid) {
-            Ok(agreement) if focus_matches(&agreement, pid, wid) => Ok(Some(agreement)),
-            Ok(agreement) => Err(format!("focus route {} is not the exact AXFocusedWindow route", agreement.evidence_route)),
-            Err(_) => {
+            Ok(agreement) if focus_matches(&agreement, pid, wid) => Ok(Probe::Ready(agreement)),
+            // The exact AXFocusedWindow route is the only accepted proof;
+            // any other route observation is transient and keeps polling.
+            Ok(agreement) => Ok(Probe::Transient(format!("focus route {} is not the exact AXFocusedWindow route", agreement.evidence_route))),
+            Err(error) => {
                 if !activated { activated = true; if let Ok(pid) = i32::try_from(pid) { let _ = ffi::activate_app(pid); } }
-                Ok(None)
+                Ok(Probe::Transient(error.to_string()))
             }
         }
     })
@@ -423,7 +726,10 @@ fn spawn_single(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, socket: &str, non
     let [(joined_caller, wid)] = joined.as_slice() else { return Err(format!("fixture window {caller} did not join uniquely")); };
     leg.note_owned_window(joined_caller, pid, *wid);
     wait("fixture window placement", ENTRY_WAIT_MS, || {
-        Ok((ffi::sls_spaces_for_window(*wid).map_err(|e| e.to_string())?.as_slice() == [sid].as_slice()).then_some(()))
+        match ffi::sls_spaces_for_window(*wid) {
+            Ok(spaces) => Ok(if spaces.as_slice() == [sid].as_slice() { Probe::Ready(()) } else { Probe::Pending }),
+            Err(error) => Ok(Probe::Transient(error.to_string())),
+        }
     })?;
     Ok((joined_caller.clone(), *wid))
 }
@@ -472,18 +778,38 @@ pub(crate) fn prepare(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, socket: &st
 fn await_entry(leg: &mut LiveLeg<LiveLegTransport>, pid: u32, setup: &Prepared, before: &TopologySnapshot) -> Result<u64, String> {
     let pre = before.displays.get(setup.pin.row).ok_or("pre-entry snapshot lacks the pinned display")?;
     wait("fullscreen entry", ENTRY_WAIT_MS, || {
-        let now = snapshot()?;
+        let now = match snapshot() {
+            Ok(now) => now,
+            Err(error) => return Ok(Probe::Transient(error)),
+        };
         let row = now.displays.get(setup.pin.row).ok_or("pinned display absent from entry snapshot")?;
         let added: Vec<u64> = row.spaces.iter().copied().filter(|sid| !pre.spaces.contains(sid)).collect();
-        let [sid] = added.as_slice() else { return Ok(None) };
-        let typed = ffi::sls_space_type(*sid).map_err(|e| e.to_string())? == SlsSpaceType::Fullscreen;
-        let joined = ffi::sls_spaces_for_window(setup.w0.1).map_err(|e| e.to_string())?.as_slice() == [*sid].as_slice();
-        let cg = ffi::cg_window_list_basic().map_err(|e| e.to_string())?.iter().any(|window| window.wid == setup.w0.1 && window.pid == pid);
-        if !(row.current == Some(*sid) && typed && joined && cg) { return Ok(None); }
+        let [sid] = added.as_slice() else { return Ok(Probe::Pending) };
+        let typed = match ffi::sls_space_type(*sid) {
+            Ok(typed) => typed == SlsSpaceType::Fullscreen,
+            Err(error) => return Ok(Probe::Transient(error.to_string())),
+        };
+        let joined = match ffi::sls_spaces_for_window(setup.w0.1) {
+            Ok(spaces) => spaces.as_slice() == [*sid].as_slice(),
+            Err(error) => return Ok(Probe::Transient(error.to_string())),
+        };
+        let cg = match ffi::cg_window_list_basic() {
+            Ok(windows) => windows.iter().any(|window| window.wid == setup.w0.1 && window.pid == pid),
+            Err(error) => return Ok(Probe::Transient(error.to_string())),
+        };
+        if !(row.current == Some(*sid) && typed && joined && cg) { return Ok(Probe::Pending); }
+        // Identity and topology fences stay hard: a proved entry snapshot
+        // that disagrees is a contract failure, never a transient read.
         other_equal(&setup.other, &now, setup.pin.row)?;
         row_order(&row.spaces, &setup.entry_row, Some(*sid))?;
         leg.note_fixture_fullscreen(*sid);
-        Ok(Some(*sid))
+        Ok(Probe::Ready(*sid))
+    })
+}
+
+fn complete_refusal(segment: &str) -> Option<&str> {
+    complete_lines(segment).find(|line| {
+        line.starts_with(ACTION_PREFIX) && line.contains(" refused reason=") && line.ends_with(" complete=false")
     })
 }
 
@@ -492,20 +818,38 @@ fn await_segment(path: &Path, offset: &mut u64, kind: LegKind, expect: &Expect) 
     loop {
         let raw = read_stderr(path)?;
         if (raw.len() as u64) < *offset { return Err("product stderr shrank".to_owned()); }
-        let segment = &raw[*offset as usize..];
+        let segment = raw.get(*offset as usize..)
+            .ok_or_else(|| "product stderr leg start is not a char boundary".to_owned())?;
+        // Away/Return refuse at once on any complete action refusal,
+        // including a submit-time refusal before any operation exists. The
+        // redundant leg keeps its exact one refusal as acceptance evidence,
+        // validated by `classify`.
+        if kind != LegKind::Redundant
+            && let Some(line) = complete_refusal(segment)
+        {
+            return Err(format!("{} leg action refused: {line}", kind.name()));
+        }
         let complete = if kind == LegKind::Redundant {
-            segment.lines().any(|line| line.starts_with(ACTION_PREFIX) && line.contains(" refused reason=") && line.ends_with(" complete=false"))
+            complete_refusal(segment).is_some()
         } else {
-            let op = segment.lines().find_map(|line| line.strip_prefix(DISPATCH_PREFIX)).and_then(|rest| rest.strip_prefix("op=")).and_then(|rest| rest.split_once(' ').map(|(op, _)| op));
-            op.is_some_and(|op| segment.lines().any(|line| line.starts_with(&format!("{ACTION_PREFIX}{op} changed=")) && line.ends_with(" complete=true")))
+            let op = complete_lines(segment)
+                .find_map(|line| line.strip_prefix(DISPATCH_PREFIX))
+                .and_then(|rest| rest.strip_prefix("op="))
+                .and_then(|rest| rest.split_once(' ').map(|(op, _)| op));
+            op.is_some_and(|op| complete_lines(segment).any(|line| {
+                line.starts_with(&format!("{ACTION_PREFIX}{op} changed=")) && line.ends_with(" complete=true")
+            }))
         };
         if complete {
             pump_for(TERMINAL_SETTLE_MS);
             let settled = read_stderr(path)?;
             if (settled.len() as u64) < *offset { return Err("product stderr shrank".to_owned()); }
-            let segment = settled[*offset as usize..].to_owned();
+            let end = complete_len(&settled);
+            if end < *offset { return Err("product stderr rewound to a partial line".to_owned()); }
+            let segment = settled.get(*offset as usize..end as usize)
+                .ok_or_else(|| "product stderr segment range is not a char boundary".to_owned())?.to_owned();
             let dispatches = expect.classify(kind, &segment)?;
-            *offset = settled.len() as u64;
+            *offset = end;
             return Ok((dispatches, segment));
         }
         if Instant::now() >= end { return Err(format!("{} leg terminal absent", kind.name())); }
@@ -538,6 +882,12 @@ impl RecoveryGate {
             None => json!({"required": false}),
             Some(Ok(())) => json!({"required": true, "proved": true}),
             Some(Err(error)) => json!({"required": true, "proved": false, "error": error}),
+        }
+    }
+    fn failure(&self) -> Option<&str> {
+        match &self.state {
+            Some(Err(error)) => Some(error.as_str()),
+            None | Some(Ok(())) => None,
         }
     }
 }
@@ -582,14 +932,16 @@ fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Value, String>
     } else {
         bracket_focus(run.setup, run.pid, run.setup.w0.1, leg.source, Some(run.sid), false)?;
         wait("retained fullscreen member", ENTRY_WAIT_MS, || {
-            let member = read_member(&run.setup.retained)?;
-            Ok((member.fullscreen && member.valid()).then_some(()))
+            match read_member(&run.setup.retained) {
+                Ok(member) => Ok(if member.fullscreen && member.valid() { Probe::Ready(()) } else { Probe::Pending }),
+                Err(error) => Ok(Probe::Transient(error)),
+            }
         })?;
     }
     if leg.kind != LegKind::Return && cg_bounds(run.setup.w0.1)? != run.entry_bounds {
         return Err(format!("{}: fullscreen bounds changed before the post", leg.kind.name()));
     }
-    *run.offset = read_stderr(run.stderr)?.len() as u64;
+    *run.offset = complete_len(&read_stderr(run.stderr)?);
     run.driver.post(leg.caller, leg.wid, &leg.chord, run.modifier).map_err(|(_, error)| format!("{} post refused: {error}", leg.kind.name()))?;
     let (dispatches, segment) = await_segment(run.stderr, run.offset, leg.kind, &expect)?;
     check_topology(run.setup, &snapshot()?, leg.target, Some(run.sid))?;
@@ -605,11 +957,26 @@ fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Value, String>
             json!({"sibling": row})
         }
         LegKind::Return => {
-            let rows = read_rows(run.pid, &[run.setup.w0.1])?;
-            let row = row_of(&rows, run.setup.w0.1).ok_or("return AXWindows does not list the member")?;
-            if !row.fullscreen { return Err("returned member AXFullScreen is not true".to_owned()); }
-            bracket_focus(run.setup, run.pid, run.setup.w0.1, leg.target, Some(run.sid), false)?;
-            json!({"wid": row.wid, "role": row.role, "subrole": row.subrole, "fullscreen": row.fullscreen, "frame": [row.frame.0, row.frame.1, row.frame.2, row.frame.3]})
+            // Poll the exact AXWindows listing instead of reading once; the
+            // retained readback, SLS/CG topology and independent direct
+            // focus stay required. A transient AX read keeps polling.
+            let row = wait("return AXWindows member", ENTRY_WAIT_MS, || {
+                match read_rows(run.pid, &[run.setup.w0.1]) {
+                    Ok(rows) => match row_of(&rows, run.setup.w0.1) {
+                        Some(row) if row.fullscreen => Ok(Probe::Ready(row.clone())),
+                        Some(_) => Ok(Probe::Transient("returned member AXFullScreen is not true".to_owned())),
+                        None => Ok(Probe::Transient("return AXWindows does not list the member".to_owned())),
+                    },
+                    Err(error) => Ok(Probe::Transient(error)),
+                }
+            })?;
+            let retained = read_member(&run.setup.retained)?;
+            if retained.wid != run.setup.w0.1 || !retained.fullscreen || !retained.valid() {
+                return Err("return retained readback is not the exact fullscreen member".to_owned());
+            }
+            let focus = bracket_focus(run.setup, run.pid, run.setup.w0.1, leg.target, Some(run.sid), false)?;
+            json!({"wid": row.wid, "role": row.role, "subrole": row.subrole, "fullscreen": row.fullscreen,
+                "frame": [row.frame.0, row.frame.1, row.frame.2, row.frame.3], "focus": focus})
         }
     };
     check_topology(run.setup, &snapshot()?, leg.target, Some(run.sid))?;
@@ -692,9 +1059,14 @@ fn exit_fallback(leg: &mut LiveLeg<LiveLegTransport>, setup: &Prepared, pid: u32
 /// teardown. No recovery Mission Control step runs without proved product
 /// absence.
 fn exit_detached(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_, LiveTransport>, setup: &Prepared, pid: u32, sid: u64, recovery: &mut RecoveryGate) -> Result<(&'static str, bool), String> {
+    let windowed = || match windowed_exit_member(setup, pid, sid) {
+        Ok(Some(member)) => Ok(Probe::Ready(member)),
+        Ok(None) => Ok(Probe::Pending),
+        Err(error) => Ok(Probe::Transient(error)),
+    };
     let now = snapshot()?;
     if !now.all_sids().contains(&sid) {
-        return match wait("windowed exit", EXIT_WAIT_MS, || windowed_exit_member(setup, pid, sid)) {
+        return match wait("windowed exit", EXIT_WAIT_MS, windowed) {
             Ok(_) => {
                 leg.note_fixture_fullscreen_exit(FixtureFullscreenExit::Retired);
                 Ok(("retired", false))
@@ -721,7 +1093,7 @@ fn exit_detached(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_,
     }
     if !exact { return exit_fallback(leg, setup, pid, sid, recovery); }
     if let Err(error) = driver.set_probe_fullscreen(&setup.w0, false) { eprintln!("detached-away windowed request refused: {error}"); }
-    let retired = wait("windowed exit", EXIT_WAIT_MS, || windowed_exit_member(setup, pid, sid));
+    let retired = wait("windowed exit", EXIT_WAIT_MS, windowed);
     if retired.is_ok() {
         leg.note_fixture_fullscreen_exit(FixtureFullscreenExit::Retired);
         return Ok(("retired", false));
@@ -743,12 +1115,13 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
         "arm": "detached-away", "fixture_pid": pid, "home": setup.home, "away": setup.away,
         "home_ordinal": setup.home_ordinal, "away_ordinal": setup.away_ordinal, "starting_sid": setup.starting,
         "output": crate::topology::output_key(setup.pin.cg_id), "readiness_verified": false,
-        "entry": Value::Null, "legs": [], "exit": Value::Null,
+        "entry": Value::Null, "legs": [], "exit": Value::Null, "no_member_writes": Value::Null,
         "windows": {"w0": {"caller": setup.w0.0, "wid": setup.w0.1}, "w1": {"caller": setup.w1.0, "wid": setup.w1.1}},
     });
     let mut sid = None;
     let mut legs = Vec::new();
     let (mut audit_start, mut offset) = (0u64, 0u64);
+    let mut requested = false;
     let measured = (|| -> Result<(), String> {
         report["readiness"] = await_ready(&stderr, preset.as_str(), modifier.as_str(), setup.home_ordinal, setup.away_ordinal)?;
         report["readiness_verified"] = json!(true);
@@ -756,8 +1129,16 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
         check_topology(setup, &snapshot()?, setup.home, None)?;
         report["home_focus"] = bracket_focus(setup, pid, setup.w0.1, setup.home, None, true)?;
         phases.mark("home-observed")?;
+        // B1: the product tiles windowed w0 once on startup. Its frame
+        // transaction is finished only when `frame-set` is printed; wait for
+        // that record plus a quiet window with no later member record before
+        // the audited span opens, so a legitimate windowed startup write can
+        // never land inside the no-write audit.
+        await_startup_settled(&stderr, pid, setup.w0.1)?;
+        phases.mark("startup-settled")?;
         let before_entry = snapshot()?;
-        audit_start = read_stderr(&stderr)?.len() as u64;
+        audit_start = complete_len(&read_stderr(&stderr)?);
+        requested = true;
         // Mark Unsafe before the request is emitted: a request error or an
         // entry timeout has no exit proof, so teardown must hold every
         // destructive fixture step. No off-current AX read is used as a
@@ -784,8 +1165,10 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
         phases.mark("registration")?;
         check_topology(setup, &snapshot()?, surface, Some(surface))?;
         let member = wait("retained fullscreen", ENTRY_WAIT_MS, || {
-            let member = read_member(&setup.retained)?;
-            Ok((member.fullscreen && member.valid()).then_some(member))
+            match read_member(&setup.retained) {
+                Ok(member) => Ok(if member.fullscreen && member.valid() { Probe::Ready(member) } else { Probe::Pending }),
+                Err(error) => Ok(Probe::Transient(error)),
+            }
         })?;
         let (entry_ax, proxy) = entry_member(&member, &read_rows(pid, &[])?, setup.w0.1)?;
         let entry_bounds = cg_bounds(setup.w0.1)?;
@@ -793,7 +1176,10 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
         if cg_bounds(setup.w0.1)? != entry_bounds { return Err("entry: fullscreen bounds moved after AX reads".to_owned()); }
         report["entry_focus"] = bracket_focus(setup, pid, setup.w0.1, surface, Some(surface), false)?;
         report["entry"] = json!({"surface": surface, "ax": entry_ax, "proxy_ignored": proxy, "cg_bounds": entry_bounds});
-        pump_for(CONTEXT_SETTLE_MS);
+        // M2: wait for the product's exact retained detached context record
+        // for this member and surface plus its completed inventory or
+        // controlled reply, instead of a blind settle sleep.
+        await_context(&stderr, audit_start, pid, setup.w0.1, surface)?;
         phases.mark("product-context")?;
         let home_chord = format!("select-{}", setup.home_ordinal);
         let away_chord = format!("select-{}", setup.away_ordinal);
@@ -811,10 +1197,6 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
                 report["legs"] = json!(legs.clone());
             }
         }
-        let full = read_stderr(&stderr)?;
-        if (full.len() as u64) < audit_start || (full.len() as u64) < offset { return Err("product stderr shrank".to_owned()); }
-        let fenced = scan_writes(&full[audit_start as usize..offset as usize], pid, setup.w0.1)?;
-        report["no_member_writes"] = json!({"proved": true, "fenced_focus_lines": fenced, "span_start": audit_start, "span_end": offset});
         Ok(())
     })();
     let mut recovery = RecoveryGate::new();
@@ -826,28 +1208,134 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
             return Err((1, report.to_string()));
         }};
     }
-    if let Err(error) = measured {
-        report["error"] = json!(error);
-        // Keep an explicit stop boundary before any recovery effect so the
-        // failed leg's elapsed evidence ends at the stop, not after recovery.
-        if let Err(phase_error) = phases.mark("stop-boundary") {
-            report["phase_error"] = json!(phase_error);
+    let mut failure = match measured {
+        Ok(()) => None,
+        Err(error) => {
+            report["error"] = json!(error);
+            // Keep an explicit stop boundary before any recovery effect so
+            // the failed leg's elapsed evidence ends at the stop, not after
+            // recovery.
+            if let Err(phase_error) = phases.mark("stop-boundary") {
+                report["phase_error"] = json!(phase_error);
+            }
+            Some(error)
         }
-        // Quiesce the exact product before any controller recovery Mission
-        // Control step. A failed absence proof is cached and refuses every
-        // later recovery step; the exit may still request windowed mode when
-        // no MC is needed.
-        let _ = recovery.attempt(|| leg.quiesce_detached_product());
-        let exit = match sid { Some(surface) => exit_detached(leg, driver, setup, pid, surface, &mut recovery), None => Ok(("none", false)) };
-        report["product_absence"] = recovery.evidence();
-        if let Ok((outcome, lingering)) = exit { report["exit"] = json!({"outcome": outcome, "sid_lingering": lingering}); }
+    };
+    // E2: one quiesce of the exact product on both success and failure
+    // paths, before the EOF audit and before any exit effect. The gate caches
+    // this independent absence proof; a refusal blocks every later recovery
+    // Mission Control step.
+    let quiesced = recovery.attempt(|| leg.quiesce_detached_product());
+    if let Err(phase_error) = phases.mark("quiesce")
+        && failure.is_none()
+    {
+        report["error"] = json!(phase_error);
+        failure = Some(phase_error);
+    }
+    // A requested entry is audited through EOF even when a leg failed: the
+    // original error is kept, and any surfaced write is recorded without
+    // overwriting it.
+    let mut audit_failure = None;
+    if requested {
+        match read_stderr(&stderr) {
+            Ok(full) => {
+                let terminal = read_terminal(product_dir);
+                let scan = if !quiesced {
+                    Err(match recovery.failure() {
+                        Some(error) => format!("product quiesce failed: {error}"),
+                        None => "product absence unproved; no EOF audit".to_owned(),
+                    })
+                } else if (full.len() as u64) < audit_start {
+                    Err("product stderr shrank before the EOF audit".to_owned())
+                } else if !full.ends_with('\n') {
+                    Err("product stderr ends in an incomplete record".to_owned())
+                } else {
+                    // `audit_start` is a complete-line boundary, so the span
+                    // begins on a record and runs to EOF after quiesce.
+                    full.get(audit_start as usize..)
+                        .ok_or_else(|| "product stderr audit start is not a char boundary".to_owned())
+                        .and_then(|span| scan_writes(span, pid, setup.w0.1))
+                };
+                match (scan, terminal) {
+                    (Ok(audit), Ok(terminal)) => {
+                        let warning = (audit.fenced > 0)
+                            .then(|| format!("{} fenced-no-call record(s) name the member", audit.fenced));
+                        report["no_member_writes"] = json!({
+                            "proved": true,
+                            "span_start": audit_start,
+                            "span_end": full.len(),
+                            "span_bytes": full.len() as u64 - audit_start,
+                            "member_records": audit.records,
+                            "fenced_no_calls": audit.fenced,
+                            "fenced_kinds": audit.kinds,
+                            "terminal": {
+                                "shutdown_clean": terminal.get("shutdown_clean").cloned(),
+                                "workers_failed": terminal.get("workers_failed").cloned(),
+                            },
+                            "warning": warning,
+                        });
+                    }
+                    (scan, terminal) => {
+                        let error = match (scan.err(), terminal.err()) {
+                            (Some(scan), Some(terminal)) => format!("write audit failed ({scan}); terminal evidence failed ({terminal})"),
+                            (Some(scan), None) => scan,
+                            (None, Some(terminal)) => terminal,
+                            (None, None) => "write audit failed".to_owned(),
+                        };
+                        report["no_member_writes"] = json!({
+                            "proved": false, "error": error,
+                            "span_start": audit_start, "span_end": full.len(),
+                        });
+                        audit_failure = Some(error);
+                    }
+                }
+            }
+            Err(error) => {
+                report["no_member_writes"] = json!({"proved": false, "error": error, "span_start": audit_start});
+                audit_failure = Some(error);
+            }
+        }
+    }
+    if let Some(error) = audit_failure
+        && failure.is_none()
+    {
+        // The audit is acceptance evidence: on an otherwise passing run a
+        // missing/truncated/written audit fails the run. The quiesce mark
+        // above is the stop boundary; a leg failure already marked its own.
+        report["error"] = json!(error);
+        failure = Some(error);
+    }
+    // E2: a windowed-exit request is safe only after the product's absence
+    // is proved. Otherwise leave the Unsafe receipt from the entry request
+    // in force and let the controller-owned exact teardown handle the
+    // residual; never ask a possibly live product's fixture to leave
+    // fullscreen behind the harness's back.
+    let exit = if !quiesced && sid.is_some() {
+        Ok(("blocked", false))
+    } else {
+        match sid { Some(surface) => exit_detached(leg, driver, setup, pid, surface, &mut recovery), None => Ok(("none", false)) }
+    };
+    report["product_absence"] = recovery.evidence();
+    let mut exited = None;
+    match exit {
+        Ok(value) => {
+            report["exit"] = json!({"outcome": value.0, "sid_lingering": value.1});
+            exited = Some(value);
+        }
+        Err(error) => {
+            if failure.is_none() {
+                report["error"] = json!(error);
+                failure = Some(error);
+            } else {
+                report["exit_error"] = json!(error);
+            }
+        }
+    }
+    if failure.is_some() {
         report["phases"] = phases.value();
         return Err((1, report.to_string()));
     }
-    let exit = match sid { Some(surface) => exit_detached(leg, driver, setup, pid, surface, &mut recovery), None => Ok(("none", false)) };
-    report["product_absence"] = recovery.evidence();
-    let (outcome, lingering) = match exit { Ok(value) => value, Err(error) => refuse!(error) };
-    report["exit"] = json!({"outcome": outcome, "sid_lingering": lingering});
+    let (outcome, lingering) = exited.ok_or_else(|| (1, "detached-away exit produced no outcome".to_owned()))?;
     if let Err(error) = acceptance_exit(outcome, lingering) { refuse!(error); }
     phases.mark("exit").map_err(|error| (1, error))?;
     let surface = sid.ok_or_else(|| (1, "detached-away lost its surface".to_owned()))?;
@@ -914,7 +1402,7 @@ mod tests {
         assert!(expect.classify(LegKind::Redundant, &refusal.replace("op-1", "select-3")).is_err());
         assert!(expect.classify(LegKind::Redundant, &refusal.replace("op-1", "op-0")).is_err());
         assert!(expect.classify(LegKind::Redundant, &format!("{DISPATCH_PREFIX}op=op-1 {}\n{segment}", expect.tail())).is_err());
-        assert!(expect.classify(LegKind::Redundant, &segment.replace("surface 337", "surface 319")).is_err());
+        assert!(expect.classify(LegKind::Redundant, &segment.replace("surface=337", "surface=319")).is_err());
         assert!(expect.classify(LegKind::Redundant, &format!("{segment}\n{refusal}")).is_err());
     }
 
@@ -935,11 +1423,258 @@ mod tests {
         assert!(!focus_matches(&crate::focus::FocusAgreement { evidence_route: "slps-front-direct-main".into(), ..agreement }, 12168, 10747));
     }
 
+    fn fenced(pid: u32, wid: u32, kind: &str) -> String {
+        format!("tiler-macos tile native-window-write pid={pid} wid={wid} kind={kind} outcome=fenced-no-call\n")
+    }
+    fn called(pid: u32, wid: u32, kind: &str) -> String {
+        format!("tiler-macos tile native-window-write pid={pid} wid={wid} kind={kind} outcome=called\n")
+    }
+    const RUN4_CLOSE_ABSENCE: &str = "tiler-diag stage=close-absence stamp_us=664815 pid=37809 gen=1 obs=4 wid=11328 cg=owned home=unavailable fate=retained-cg-alive covering=0 detached=351 retained=proved\n";
+    const RUN4_CLOSE_REPORT: &str = "tiler-diag stage=close-report stamp_us=665106 dispatch=4 obs=9 req=4 trace=4 pid=37809 gen=1\n";
+    const RUN4_REPORT: &str = "tiler-diag stage=report stamp_us=665184 dispatch=4 obs=9 req=4 known=0 foreground=- inventory_complete=1 gap=0\n";
+    const RUN4_CLOSE_REPLY: &str = "tiler-diag stage=close-reply stamp_us=666310 dispatch=4 obs=9 req=4\n";
+    const RUN4_CONTROLLED: &str = "tiler-log seq=110 t=700ms pid=37809 gen=1 ref=4 kind=diag-reply outcome=controlled count=1\n";
+    /// The exact captured action/dispatch records from run 4 (`:206-244`,
+    /// `:280-386`, `:427-491`), one line per record and nothing else. The
+    /// only translation is the historical redundant prose to the product's
+    /// structured token.
+    const RUN4_LEG_RECORDS: &str = "\
+tiler-macos dev select action=workspace-select-2 submitted route=dock-swipe-pinned output=macos-display-1 complete=false
+tiler-macos dev select action=op-1 observed route=dock-swipe complete=false observed_ms=297
+tiler-macos dev select action=op-1 refused reason=redundant-select surface=351 member=37809_11328 complete=false
+tiler-macos dev select action=workspace-select-3 submitted route=dock-swipe-pinned output=macos-display-1 complete=false
+tiler-macos fixture detached-select dispatch op=op-2 output=macos-display-1 source=351 source_kind=fullscreen target=350 target_kind=user member=37809_11328 surface=351
+tiler-macos dev select action=op-2 observed route=dock-swipe complete=true observed_ms=949
+tiler-macos dev select action=op-2 changed=true caffeinate_reaped=true complete=true
+tiler-macos dev select action=workspace-select-2 submitted route=dock-swipe-pinned output=macos-display-1 complete=false
+tiler-macos fixture detached-select dispatch op=op-3 output=macos-display-1 source=350 source_kind=user target=351 target_kind=fullscreen member=37809_11328 surface=351
+tiler-macos dev select action=op-3 observed route=dock-swipe complete=true observed_ms=581
+tiler-macos dev select action=op-3 changed=true caffeinate_reaped=true complete=true";
+
+    fn run4_expect(kind: LegKind) -> Expect {
+        Expect { output: "macos-display-1".into(), surface: 351,
+            source: if kind == LegKind::Return { 350 } else { 351 },
+            target: if kind == LegKind::Away { 350 } else { 351 }, pid: 37809, wid: 11328 }
+    }
+
     #[test]
-    fn member_writes_and_phases_fail_closed() {
-        assert_eq!(scan_writes("tiler-diag stage=focus-feedback pid=9 target=12168_10747 setter=not-called reason=fenced", 12168, 10747), Ok(1));
-        assert!(scan_writes("tiler-macos tile frame-set pid=12168 wid=10747 revision=2 outcome=applied", 12168, 10747).is_err());
-        assert!(scan_writes("tiler-diag stage=focus-feedback pid=9 target=12168_10747 setter=applied reason=arrival", 12168, 10747).is_err());
+    fn member_write_audit_counts_fenced_no_calls_and_refuses_calls() {
+        let audit = scan_writes(&fenced(12168, 10747, "frame"), 12168, 10747).unwrap();
+        assert_eq!((audit.records, audit.fenced, audit.kinds.as_slice()), (1, 1, ["frame"].as_slice()));
+        assert!(scan_writes(&called(12168, 10747, "frame-size"), 12168, 10747).is_err());
+        assert!(scan_writes(&called(12168, 10747, "frame"), 12168, 10747).is_err());
+        assert!(scan_writes(&called(12168, 10747, "focus-public"), 12168, 10747).is_err());
+        assert!(scan_writes(&fenced(12168, 10747, "focus-slps"), 12168, 10747).is_ok());
+        // A foreign call is not this audit's evidence.
+        let mixed = format!("{}{}", called(9, 8, "frame-size"), fenced(12168, 10747, "frame"));
+        assert_eq!(scan_writes(&mixed, 12168, 10747).unwrap().records, 1);
+    }
+
+    #[test]
+    fn member_write_audit_refuses_malformed_unknown_and_incomplete_evidence() {
+        let prefix = "tiler-macos tile native-window-write ";
+        assert!(scan_writes(&format!("{prefix}pid=12168 wid=10747 kind=frame-warp outcome=fenced-no-call\n"), 12168, 10747).is_err());
+        assert!(scan_writes(&format!("{prefix}pid=12168 wid=10747 kind=frame outcome=maybe\n"), 12168, 10747).is_err());
+        assert!(scan_writes(&format!("{prefix}pid=12168 wid=10747 kind=frame\n"), 12168, 10747).is_err());
+        assert!(scan_writes(&format!("{prefix}pid=12168 wid=not-decimal kind=frame outcome=called\n"), 12168, 10747).is_err());
+        // Missing, empty, or truncated logs never pass vacuously.
+        assert!(scan_writes("", 12168, 10747).is_err());
+        assert!(scan_writes(fenced(12168, 10747, "frame").trim_end(), 12168, 10747).is_err());
+        // A bare audit marker and a noncanonical separator are audit
+        // evidence, never unrelated lines: fail closed without an identity.
+        assert!(scan_writes("tiler-macos tile native-window-write\n", 12168, 10747).is_err());
+        assert!(scan_writes(
+            "tiler-macos tile native-window-write\tpid=9 wid=8 kind=frame outcome=called\n",
+            12168,
+            10747
+        )
+        .is_err());
+        // A duplicate member pair after a foreign-looking leading identity
+        // makes the target ambiguous: it must refuse, never pass as foreign.
+        assert!(scan_writes(
+            &format!("{prefix}pid=9 wid=8 kind=frame outcome=called pid=12168 wid=10747\n"),
+            12168,
+            10747
+        )
+        .is_err());
+        // A fully proved foreign record is ignored even with an unknown token.
+        assert!(scan_writes(&format!("{prefix}pid=9 wid=8 kind=frame-warp outcome=called\n"), 12168, 10747).is_ok());
+    }
+
+    #[test]
+    fn startup_settle_seam_requires_member_frame_set_and_counts_later_records() {
+        let frame = "tiler-macos tile frame-set pid=12168 wid=10747 revision=2 requested=(8, 38, 2224, 1123) readback=None outcome=fenced exact=false elapsed_ms=3 now_ms=8\n";
+        assert_eq!(startup_progress(frame, 12168, 10747), (true, 1));
+        assert_eq!(startup_progress(&format!("{frame}{}", fenced(12168, 10747, "frame")), 12168, 10747), (true, 2));
+        assert_eq!(startup_progress(&format!("{frame}{}", fenced(1, 2, "frame")), 12168, 10747), (true, 1));
+        // An incomplete tail is not a record and does not satisfy the barrier.
+        assert!(!startup_progress("tiler-macos tile frame-set pid=12168 wid=10747 outcome=fen", 12168, 10747).0);
+        assert!(!startup_progress(&frame.replace("wid=10747", "wid=10748"), 12168, 10747).0);
+    }
+
+    #[test]
+    fn context_barrier_requires_exact_retained_proof_then_correlated_close() {
+        // The exact run-4 `:149`/`:157`/`:158` chain: the retained absence,
+        // the next close-report of the same pid/gen, then the complete
+        // report matched to that dispatch. `close-absence obs=4` and the
+        // core `obs=9` are different clocks and are never compared.
+        let with_report = format!("{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{RUN4_REPORT}");
+        let with_controlled =
+            format!("{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{RUN4_CLOSE_REPLY}{RUN4_CONTROLLED}");
+        assert!(context_proved(&with_report, 37809, 11328, 351));
+        assert!(context_proved(&with_controlled, 37809, 11328, 351));
+        // The proof needs the correlation chain, not just one line.
+        assert!(!context_proved(RUN4_CLOSE_ABSENCE, 37809, 11328, 351));
+        assert!(!context_proved(&format!("{RUN4_CLOSE_ABSENCE}{RUN4_REPORT}"), 37809, 11328, 351));
+        assert!(!context_proved(
+            &format!("{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}"),
+            37809,
+            11328,
+            351
+        ));
+        assert!(!context_proved(
+            &format!("{RUN4_CLOSE_REPORT}{RUN4_REPORT}{RUN4_CLOSE_ABSENCE}"),
+            37809,
+            11328,
+            351
+        ));
+        // Exact member/surface identity only.
+        assert!(!context_proved(&with_report, 37809, 11328, 350));
+        assert!(!context_proved(&with_report, 37809, 11329, 351));
+        let not_proved = RUN4_CLOSE_ABSENCE.replace("retained=proved", "retained=unknown");
+        assert!(!context_proved(
+            &format!("{not_proved}{RUN4_CLOSE_REPORT}{RUN4_REPORT}"),
+            37809,
+            11328,
+            351
+        ));
+        // The next close-report must be the same generation.
+        let wrong_generation = format!(
+            "{RUN4_CLOSE_ABSENCE}{}{RUN4_REPORT}",
+            RUN4_CLOSE_REPORT.replace("gen=1", "gen=2")
+        );
+        assert!(!context_proved(&wrong_generation, 37809, 11328, 351));
+        // A later matching close-report cannot rescue an unrelated one in
+        // front of it: the next close-report owns the correlation.
+        let unrelated_next = format!(
+            "{RUN4_CLOSE_ABSENCE}{}{RUN4_CLOSE_REPORT}{RUN4_REPORT}",
+            RUN4_CLOSE_REPORT.replace("gen=1", "gen=2")
+        );
+        assert!(!context_proved(&unrelated_next, 37809, 11328, 351));
+        // The report must match the close-report's dispatch (and clock).
+        let wrong_dispatch = format!(
+            "{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{}",
+            RUN4_REPORT.replace("dispatch=4", "dispatch=5")
+        );
+        assert!(!context_proved(&wrong_dispatch, 37809, 11328, 351));
+        let wrong_obs = format!(
+            "{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{}",
+            RUN4_REPORT.replace("obs=9", "obs=10")
+        );
+        assert!(!context_proved(&wrong_obs, 37809, 11328, 351));
+        // Inventory completeness and gap are part of the proof.
+        let incomplete = format!(
+            "{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{}",
+            RUN4_REPORT.replace("inventory_complete=1", "inventory_complete=0")
+        );
+        assert!(!context_proved(&incomplete, 37809, 11328, 351));
+        let gapped = format!(
+            "{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{}",
+            RUN4_REPORT.replace("gap=0", "gap=1")
+        );
+        assert!(!context_proved(&gapped, 37809, 11328, 351));
+        // A controlled reply must correlate to the same dispatch, not merely
+        // share the generation.
+        let wrong_reply = format!(
+            "{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{RUN4_CLOSE_REPLY}{}",
+            RUN4_CONTROLLED.replace("ref=4", "ref=5")
+        );
+        assert!(!context_proved(&wrong_reply, 37809, 11328, 351));
+        // An intervening observation of the same member that stops proving
+        // this surface invalidates the earlier proof: fail closed.
+        let invalidated = format!(
+            "{RUN4_CLOSE_ABSENCE}{}{RUN4_CLOSE_REPORT}{RUN4_REPORT}",
+            RUN4_CLOSE_ABSENCE.replace("retained=proved", "retained=unknown")
+        );
+        assert!(!context_proved(&invalidated, 37809, 11328, 351));
+        // A prune of the exact member also invalidates it; an unrelated
+        // member's prune leaves this proof intact.
+        let member_pruned = "tiler-diag stage=close-pruned stamp_us=664900 pid=37809 gen=1 obs=4 id=37809_11328 covering=0\n";
+        let pruned = format!("{RUN4_CLOSE_ABSENCE}{member_pruned}{RUN4_CLOSE_REPORT}{RUN4_REPORT}");
+        assert!(!context_proved(&pruned, 37809, 11328, 351));
+        let foreign_pruned = "tiler-diag stage=close-pruned stamp_us=664900 pid=37809 gen=1 obs=4 id=37809_11329 covering=0\n";
+        let untouched = format!("{RUN4_CLOSE_ABSENCE}{foreign_pruned}{RUN4_CLOSE_REPORT}{RUN4_REPORT}");
+        assert!(context_proved(&untouched, 37809, 11328, 351));
+        // A mid-flush following line is not a record.
+        let partial = format!("{RUN4_CLOSE_ABSENCE}{RUN4_CLOSE_REPORT}{}", RUN4_REPORT.trim_end());
+        assert!(!context_proved(&partial, 37809, 11328, 351));
+    }
+
+    #[test]
+    fn away_return_fast_refusal_seam_accepts_only_complete_refusals() {
+        assert!(complete_refusal(&format!("{ACTION_PREFIX}op-2 refused reason=x complete=false\n")).is_some());
+        assert!(complete_refusal(&format!("{ACTION_PREFIX}op-2 refused reason=x complete=false")).is_none());
+        assert!(complete_refusal(&format!("{ACTION_PREFIX}workspace-select-3 submitted route=dock-swipe complete=false\n")).is_none());
+        assert!(complete_refusal(&format!("{ACTION_PREFIX}op-2 changed=true caffeinate_reaped=false complete=true\n")).is_none());
+        // A complete refusal appended after the first success line still
+        // refuses the settled Away/Return segment; the same segment without
+        // it classifies.
+        let away = expect(LegKind::Away);
+        let back = expect(LegKind::Return);
+        let refusal = format!("{ACTION_PREFIX}op-9 refused reason=x complete=false\n");
+        let away_ok = format!("{}\n{}", dispatch(&away, "select-4"), applied("select-4"));
+        let return_ok = format!("{}\n{}", dispatch(&back, "select-3"), applied("select-3"));
+        assert_eq!(away.classify(LegKind::Away, &away_ok), Ok(1));
+        assert_eq!(back.classify(LegKind::Return, &return_ok), Ok(1));
+        assert!(away.classify(LegKind::Away, &format!("{away_ok}\n{refusal}")).is_err());
+        assert!(back.classify(LegKind::Return, &format!("{return_ok}\n{refusal}")).is_err());
+    }
+
+    #[test]
+    fn accepted_audit_requires_clean_terminal_evidence() {
+        assert!(terminal_clean(&json!({"shutdown_clean": true, "workers_failed": 0})).is_ok());
+        assert!(terminal_clean(&json!({"shutdown_clean": false, "workers_failed": 0})).is_err());
+        assert!(terminal_clean(&json!({"shutdown_clean": true, "workers_failed": 1})).is_err());
+        assert!(terminal_clean(&json!({"shutdown_clean": true})).is_err());
+        assert!(terminal_clean(&json!({})).is_err());
+    }
+
+    #[test]
+    fn run4_capture_replays_all_three_legs_from_verbatim_records() {
+        let lines: Vec<&str> = RUN4_LEG_RECORDS.lines().collect();
+        assert_eq!(lines.len(), 11);
+        assert_eq!(run4_expect(LegKind::Redundant).classify(LegKind::Redundant, &lines[0..3].join("\n")), Ok(0));
+        assert_eq!(run4_expect(LegKind::Away).classify(LegKind::Away, &lines[3..7].join("\n")), Ok(1));
+        assert_eq!(run4_expect(LegKind::Return).classify(LegKind::Return, &lines[7..11].join("\n")), Ok(1));
+        // The historical prose refusal is no longer the accepted token.
+        let prose = lines[0..3].join("\n").replace(
+            "redundant-select surface=351 member=37809_11328",
+            "redundant detached fullscreen selection: physical current fullscreen surface 351 is the frozen destination and member 37809_11328 is still on it; no dispatch",
+        );
+        assert!(run4_expect(LegKind::Redundant).classify(LegKind::Redundant, &prose).is_err());
+    }
+
+    #[test]
+    fn captured_startup_writes_are_fenced_or_excluded_by_the_boundary() {
+        // Run 4 `:77-78` is the fenced pair, remapped to the centralized
+        // grammar: a proved no-call.
+        let run4 = fenced(37809, 11328, "frame");
+        let audit = scan_writes(&run4, 37809, 11328).unwrap();
+        assert_eq!((audit.records, audit.fenced), (1, 1));
+        // Runs 1 and 2 `:72-73` executed a real size leg on windowed w0. The
+        // equivalent record refuses inside the span, and the B1 boundary
+        // (which starts after the settled startup record) excludes it.
+        for (pid, wid) in [(29325, 10945), (32796, 11071)] {
+            let startup = called(pid, wid, "frame-size");
+            assert!(scan_writes(&startup, pid, wid).is_err(), "a startup size call inside the span must refuse");
+            let boundary = complete_len(&startup);
+            let raw = format!("{startup}{}", fenced(pid, wid, "frame"));
+            assert_eq!(scan_writes(&raw[boundary as usize..], pid, wid).unwrap().fenced, 1);
+        }
+    }
+
+    #[test]
+    fn phases_stay_monotonic() {
         let mut phases = Phases::start();
         phases.mark("a").unwrap();
         phases.mark("b").unwrap();
