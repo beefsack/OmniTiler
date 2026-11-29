@@ -514,6 +514,15 @@ pub(crate) struct Shared {
     /// `trailing` designation plus an explicit `None` binding names the
     /// spare).
     pub(crate) last_workspace_desires: Vec<tiler_core::world_report::WorkspaceDesire>,
+    /// Detached-fullscreen indicator highlights proven from the same
+    /// applied reply's coherent observation: one row per output whose
+    /// physical current is a detached surface and whose accepted member
+    /// facts join exactly one retained logical home. Display evidence only
+    /// (the covered Desktop is never published as current); consumed by
+    /// the menu-bar tick only when the fresh live row still reads that
+    /// exact output/SID as detached. Published atomically next to
+    /// `last_presentation` under the same lock.
+    pub(crate) last_detached_currents: Vec<crate::workspace_indicator::DetachedIndicatorCurrent>,
     /// Outstanding native creation authorizations from the last applied
     /// reply, each carrying the native order (SIDs) it was first published
     /// under. Read-only adapter surface: the create leg executes against

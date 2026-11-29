@@ -154,6 +154,7 @@ fn fixture_caps() -> HostCapabilities {
         tiled_float_transfer: true,
         unavailable_facts: Vec::new(),
         detached_fullscreen_view: false,
+        non_overlay_pager: false,
     }
 }
 
@@ -567,6 +568,7 @@ fn setting_name_utf8_bounds_and_unknown_name_diagnostics_round_trip() {
         tiled_float_transfer: false,
         unavailable_facts: Vec::new(),
         detached_fullscreen_view: false,
+        non_overlay_pager: false,
     };
     let reply = SettingsState::default().process(&request, &capabilities);
     assert_eq!(reply.diagnostics.len(), 21);
@@ -623,6 +625,26 @@ fn process_id_is_a_required_third_identity_key_in_canonical_order() {
         "\"processId\":\"pid-own-1\",\"processId2\":null",
     );
     assert!(decode_handshake_request(&extra).is_err());
+}
+
+#[test]
+fn non_overlay_pager_is_a_required_capability_with_no_wire_default() {
+    let valid = handshake_native_text();
+    assert!(valid.contains("\"detachedFullscreenView\":false,\"nonOverlayPager\":false"));
+    let request = decode_handshake_request(&valid).unwrap();
+    assert!(!request.capabilities.non_overlay_pager);
+    assert_eq!(encode_handshake_request(&request).unwrap(), valid);
+    // Missing key refuses on shape, never defaulting false.
+    let missing = valid.replace(",\"nonOverlayPager\":false", "");
+    assert_eq!(decode_handshake_request(&missing), Err(CodecError("shape")));
+    // Present but non-boolean refuses on type.
+    let typed = valid.replace("\"nonOverlayPager\":false", "\"nonOverlayPager\":null");
+    assert_eq!(decode_handshake_request(&typed), Err(CodecError("type")));
+    // The fact itself is carried verbatim, not inferred.
+    let capable = valid.replace("\"nonOverlayPager\":false", "\"nonOverlayPager\":true");
+    let request = decode_handshake_request(&capable).unwrap();
+    assert!(request.capabilities.non_overlay_pager);
+    assert_eq!(encode_handshake_request(&request).unwrap(), capable);
 }
 
 #[test]
@@ -776,6 +798,7 @@ fn route_connection_request_bounded_refuses_overflow_without_consuming_revision(
             "maximize": true,
             "fullscreen": true,
             "detachedFullscreenView": false,
+            "nonOverlayPager": false,
             "nativeSticky": true,
             "above": false,
             "warp": false,

@@ -2559,6 +2559,8 @@ function parsePresentation(value: unknown): WorldPresentation {
     }
     // suspendedOutput is required-or-absent: an absent key fills null, an
     // explicit null (or any non-id) refuses.
+    // The handshake's nonOverlayPager capability does not change this
+    // reply shape. KWin declares false, so core omits the suspended screen.
     let suspendedOutput: string | null = null;
     if ("suspendedOutput" in o) {
         const suspendedRaw = o["suspendedOutput"];

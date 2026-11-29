@@ -2834,7 +2834,7 @@ mod tests {
               \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
               \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
               \"maximize\":false,\"fullscreen\":false,\"nativeSticky\":false,\"above\":false,\
-              \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false}}}}"
+              \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}}}"
         )
     }
 

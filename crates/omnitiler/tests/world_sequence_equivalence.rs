@@ -314,6 +314,7 @@ fn capabilities() -> HostCapabilities {
         tiled_float_transfer: false,
         unavailable_facts: Vec::new(),
         detached_fullscreen_view: false,
+        non_overlay_pager: false,
     }
 }
 
@@ -327,7 +328,7 @@ fn handshake_json(adapter: &str, req: &str) -> String {
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
           \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\
-          \"detachedFullscreenView\":false}}}}"
+          \"detachedFullscreenView\":false,\"nonOverlayPager\":false}}}}"
     )
 }
 

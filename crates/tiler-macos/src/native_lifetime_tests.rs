@@ -1640,6 +1640,7 @@ fn grouped_projection(
         crate::workspace_indicator::IndicatorMode::All,
         &|_| crate::workspace_indicator::SpaceOccupancy::Occupied,
         &|_| None,
+        &[],
     )
     .expect("coherent grouped projection")
 }
@@ -1824,6 +1825,7 @@ fn grouped_unknown_or_unprovable_scope_safe_hides_per_group() {
             }
         },
         &|_| None,
+        &[],
     )
     .expect("mixed occupancy projects");
     assert_eq!(
@@ -1906,6 +1908,7 @@ fn grouped_hotplug_regroups_and_ambiguous_joins_safe_hide() {
         &|_| crate::workspace_indicator::SpaceOccupancy::Occupied,
         &|_| None,
         &single_native,
+        &[],
     )
     .expect("single display projects");
     assert!(single.visible);
@@ -2921,6 +2924,7 @@ mod stale_anchor_fence {
             last_presentation: crate::runtime::empty_world_presentation_v4(),
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
+            last_detached_currents: Vec::new(),
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -3659,5 +3663,428 @@ mod stale_anchor_fence {
             ),
             Ok(())
         );
+    }
+
+    /// Exercise the retained home and accepted Return focus at the native
+    /// report/indicator boundary using truthful fullscreen facts rather
+    /// than inferring the AX bit from occupancy.
+    #[test]
+    fn detached_return_live_member_republishes_indicator_evidence() {
+        use crate::runtime_native::handle_scoped_observation;
+
+        const PID: u32 = 7_814;
+        const W0: u32 = 901;
+        const W1: u32 = 902;
+        const HOME_SID: u64 = 11;
+        const AWAY_SID: u64 = 12;
+        const DETACHED_SID: u64 = 13;
+        const OTHER_SID: u64 = 21;
+        let member_id = crate::runtime_types::window_id(PID, W0);
+
+        let clock = Arc::new(crate::world_sequencer::ObservationClock::new());
+        let mut session = WorldSession::new(
+            true,
+            crate::focus_route::FocusRoute::Slps,
+            Arc::clone(&clock),
+            &[],
+        );
+        let mut capabilities = crate::world_connection::macos_capabilities();
+        capabilities.detached_fullscreen_view = true;
+        let engine = WorldEngine::new_test_bound_with_capabilities(
+            GENERATION,
+            session.incarnation(),
+            capabilities,
+        )
+        .expect("detached capability handshake");
+        session.sequencer().bind_generation(engine.core_generation());
+        *session.engine_mut() = engine;
+
+        let mut ctx = two_display_ctx();
+        for (domain, sid) in ctx.domains.iter_mut().zip([HOME_SID, AWAY_SID, OTHER_SID]) {
+            domain.space = sid;
+            domain.workspace = WorkspaceId(format!("space-{sid}"));
+            domain.current = sid == HOME_SID || sid == OTHER_SID;
+        }
+        let mut original = ctx.domains[0].clone();
+        original.space = 1;
+        original.workspace = WorkspaceId("space-1".to_owned());
+        original.current = false;
+        ctx.domains.insert(0, original);
+        let output = ctx.domains[0].output.clone();
+        let (fullscreen_width, fullscreen_height) = (ctx.domains[0].bounds.w, ctx.domains[0].bounds.h);
+        let mut retained = retained_with_roster(PID, OWNER_GENERATION);
+        let slot = Arc::new(MembershipProbeSlot::new());
+        let shared = dispatch_shared(Arc::clone(&slot), clock);
+        {
+            let mut guard = shared.lock().unwrap();
+            let app = guard.apps.remove(&self::PID).unwrap();
+            guard.apps.insert(PID, app);
+        }
+        let inbox = Arc::new(Inbox::new(16));
+        let focus_queue = Arc::new(Mutex::new(Vec::new()));
+
+        let currents = |shared: &Arc<Mutex<crate::runtime::Shared>>| {
+            shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .last_detached_currents
+                .clone()
+        };
+        fn standard(meta: &mut [crate::runtime_types::ScopedWindowMeta]) {
+            for row in meta {
+                row.role = Some("AXWindow".to_owned());
+                row.subrole = Some("AXStandardWindow".to_owned());
+                row.modal = Some(false);
+                row.layer = Some(0);
+                row.resizable = Some(true);
+                row.activation_policy = Some(ActivationPolicy::Regular);
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn observe(
+            session: &mut WorldSession,
+            retained: &mut RetainedCore,
+            shared: &Arc<Mutex<crate::runtime::Shared>>,
+            inbox: &Arc<Inbox>,
+            focus_queue: &Arc<Mutex<Vec<crate::runtime_types::FocusRequest>>>,
+            ctx: &NativeContext,
+            seq: u64,
+            snapshot: crate::runtime_types::ScopedBackendSnapshot,
+        ) {
+            {
+                let mut guard = shared
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                guard.native_context = Some(Arc::new(ctx.clone()));
+                guard.topology_revision = ctx.revision;
+            }
+            handle_scoped_observation(
+                session,
+                retained,
+                shared,
+                inbox,
+                focus_queue,
+                16,
+                PID,
+                OWNER_GENERATION,
+                seq,
+                snapshot,
+            );
+        }
+
+        // Baseline: a plain windowed member on its Home Desktop. This is
+        // the canonical home the indicator must keep highlighting later.
+        let mut plain = observed(W0, 0, 0, 400, 300);
+        plain.fullscreen = false;
+        let mut home_read = scoped_snapshot(
+            vec![plain],
+            vec![vec![HOME_SID]],
+            0,
+            ctx.revision,
+            true,
+            vec![W0],
+        );
+        standard(&mut home_read.meta);
+        observe(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+            2,
+            home_read,
+        );
+        let home_logical = WorkspaceId(
+            session
+                .engine_mut()
+                .logical_view(&output.0)
+                .expect("the Home Desktop view was adopted"),
+        );
+        assert_eq!(home_logical.0, "ws-2");
+
+        // Entry: the member is off the AX enumeration, and the retained
+        // anchor read proves its fullscreen surface at the fresh revision.
+        ctx.revision += 1;
+        ctx.detached_spaces.insert(DETACHED_SID, (1, true));
+        ctx.domains[1].current = false;
+        let mut entry = scoped_snapshot(Vec::new(), Vec::new(), 0, ctx.revision, true, vec![W0]);
+        entry.cg_alive.push(CgAliveDetail {
+            wid: W0,
+            spaces: vec![DETACHED_SID],
+            layer: 0,
+            onscreen: false,
+            bounds: Some((0, 0, fullscreen_width, fullscreen_height)),
+            retained: RetainedFullscreenRead::Proved,
+        });
+        observe(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+            3,
+            entry,
+        );
+        assert_eq!(
+            retained.apps[&PID].roster[&W0].detached_membership,
+            Some((ctx.revision, DETACHED_SID)),
+            "the proved anchor read parks the member on its detached surface"
+        );
+        assert!(
+            !retained.window_domains.contains_key(&member_id),
+            "the detached surface grants no Desktop home"
+        );
+        assert!(
+            !retained.apps[&PID].roster_incomplete,
+            "the proved park clears the blank-hidden hold"
+        );
+        assert_eq!(
+            currents(&shared),
+            vec![crate::workspace_indicator::DetachedIndicatorCurrent {
+                output: output.0.clone(),
+                sid: DETACHED_SID,
+                workspace: home_logical.0.clone(),
+            }],
+            "Entry publishes the detached home"
+        );
+
+        // Away: the display returns to its own Desktop; the member stays
+        // parked off-Space and AX blind, the sibling is the windowed
+        // member of the away Desktop.
+        ctx.revision += 1;
+        ctx.detached_spaces.insert(DETACHED_SID, (1, false));
+        ctx.domains[2].current = true;
+        let mut away_sibling = observed(W1, 10, 25, 800, 632);
+        away_sibling.fullscreen = false;
+        let mut away = scoped_snapshot(
+            vec![away_sibling],
+            vec![vec![AWAY_SID]],
+            0,
+            ctx.revision,
+            true,
+            vec![W0, W1],
+        );
+        standard(&mut away.meta);
+        away.cg_alive.push(CgAliveDetail {
+            wid: W0,
+            spaces: vec![DETACHED_SID],
+            layer: 0,
+            onscreen: false,
+            bounds: Some((0, 0, fullscreen_width, fullscreen_height)),
+            retained: RetainedFullscreenRead::NotAttempted,
+        });
+        observe(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+            4,
+            away,
+        );
+        assert_eq!(
+            retained.apps[&PID].roster[&W0].detached_membership,
+            Some((ctx.revision, DETACHED_SID)),
+            "the parked reread refreshes membership at the Away revision"
+        );
+        assert!(
+            currents(&shared).is_empty(),
+            "the detached highlight is hidden while the away Desktop is current"
+        );
+
+        // Return select under the Away revision (production op-3): the
+        // native surface switch follows, and the topology then publishes
+        // the detached surface as current.
+        let native = Arc::new(ctx.clone());
+        {
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.native_context = Some(Arc::clone(&native));
+            guard.topology_revision = ctx.revision;
+        }
+        session.sequencer().invalidate();
+        let select = dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            16,
+            DispatchContext::Native(native),
+            Vec::new(),
+            Some(WorldCommand::SelectWorkspace {
+                output: output.clone(),
+                workspace: home_logical.clone(),
+            }),
+            None,
+            true,
+            "select",
+            0,
+            0,
+            5,
+        );
+        assert!(
+            matches!(select, DispatchVerdict::Applied { .. }),
+            "the Return select applies under the Away revision: {select:?}"
+        );
+        assert!(
+            currents(&shared).is_empty(),
+            "the Away-revision select proves no detached current"
+        );
+
+        // The Return surface arrives at a fresh revision. The retained
+        // membership is now stale (the Away revision): freshness alone
+        // must not republish the detached home.
+        ctx.revision += 1;
+        ctx.detached_spaces.insert(DETACHED_SID, (1, true));
+        ctx.domains[2].current = false;
+        {
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.native_context = Some(Arc::new(ctx.clone()));
+            guard.topology_revision = ctx.revision;
+        }
+        assert_eq!(
+            retained.apps[&PID].roster[&W0].detached_membership,
+            Some((ctx.revision - 1, DETACHED_SID)),
+            "the membership is stale until the fresh read lands"
+        );
+        assert!(
+            currents(&shared).is_empty(),
+            "a stale membership alone never republishes the detached home"
+        );
+
+        // Model a truthful fresh AX read of the member on the exact
+        // fullscreen SID and the sibling off-Space on Away.
+        let mut returned = observed(W0, 0, 0, fullscreen_width, fullscreen_height);
+        returned.fullscreen = true;
+        let mut reread = scoped_snapshot(
+            vec![returned],
+            vec![vec![DETACHED_SID]],
+            0,
+            ctx.revision,
+            true,
+            vec![W0, W1],
+        );
+        standard(&mut reread.meta);
+        reread.cg_alive.push(CgAliveDetail {
+            wid: W1,
+            spaces: vec![AWAY_SID],
+            layer: 0,
+            onscreen: false,
+            bounds: Some((10, 25, 800, 632)),
+            retained: RetainedFullscreenRead::NotAttempted,
+        });
+        observe(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+            6,
+            reread,
+        );
+        assert_eq!(
+            retained.apps[&PID].roster[&W0].detached_membership,
+            Some((ctx.revision, DETACHED_SID)),
+            "fresh fullscreen facts and singleton membership refresh the detached stamp"
+        );
+        assert!(
+            !retained.window_domains.contains_key(&member_id),
+            "a detached surface never grants the member a Desktop home"
+        );
+        assert!(
+            !retained.apps[&PID].roster_incomplete,
+            "the fresh reread grounds every retained absent row (cause {})",
+            retained.apps[&PID].roster_cause
+        );
+        let published = currents(&shared);
+        assert_eq!(
+            published,
+            vec![crate::workspace_indicator::DetachedIndicatorCurrent {
+                output: output.0.clone(),
+                sid: DETACHED_SID,
+                workspace: home_logical.0.clone(),
+            }],
+            "the accepted Return reply republishes the detached home (desires={:?})",
+            session
+                .sequencer()
+                .last_reply()
+                .map(|reply| reply.windows.clone())
+        );
+
+        // Start from the accepted foreground boundary, without an offline
+        // OS focus query. The retained member rejoins Home and the other
+        // display still shows its own Desktop.
+        retained.observed_focus = Some(WindowId(member_id.clone()));
+        retained.observed_focus_known = true;
+        let verdict = dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            16,
+            DispatchContext::Native(Arc::new(ctx)),
+            Vec::new(),
+            None,
+            None,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            PID,
+            OWNER_GENERATION,
+            8,
+        );
+        assert!(matches!(verdict, DispatchVerdict::Applied { .. }), "{verdict:?}");
+        assert_eq!(currents(&shared), published);
+        let reply = session.sequencer().last_reply().expect("accepted Return reply");
+        assert_eq!(reply.presentation.foreground, member_id);
+        assert_eq!(reply.presentation.suspended_output.as_ref(), Some(&output));
+
+        let rows = [
+            group_row(GROUP_UUID_B, &[OTHER_SID], OTHER_SID),
+            group_row(GROUP_UUID_A, &[1, HOME_SID, AWAY_SID, DETACHED_SID], DETACHED_SID),
+        ];
+        let mut user_rows = grouped_user_rows(&rows);
+        let pinned = user_rows[1].as_mut().unwrap();
+        assert_eq!(pinned.spaces.pop(), Some(DETACHED_SID));
+        pinned.detached = Some(DETACHED_SID);
+        let projection = crate::workspace_indicator::project_grouped_core_indicator(
+            &reply.presentation.pager,
+            &reply.workspaces,
+            &grouped_two_output_screens(),
+            &rows,
+            &user_rows,
+            crate::workspace_indicator::IndicatorMode::All,
+            &|_| crate::workspace_indicator::SpaceOccupancy::Occupied,
+            &|_| None,
+            &published,
+        )
+        .expect("coherent Return projection");
+        let mut current: Vec<_> = projection
+            .rows
+            .iter()
+            .filter(|row| row.current)
+            .map(|row| (row.sid, row.ordinal, row.detached_current))
+            .collect();
+        current.sort_unstable();
+        assert_eq!(
+            current,
+            vec![(HOME_SID, 2, true), (OTHER_SID, 1, false)],
+            "both outputs must render after Return even though fullscreen presentation is suspended"
+        );
+        let selectable: Vec<_> = projection
+            .rows
+            .iter()
+            .filter(|row| row.selectable && row.core.as_ref().is_some_and(|row| row.output == output.0))
+            .map(|row| row.sid)
+            .collect();
+        assert_eq!(selectable, vec![1, HOME_SID, AWAY_SID]);
     }
 }

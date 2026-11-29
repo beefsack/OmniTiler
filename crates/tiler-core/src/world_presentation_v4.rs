@@ -25,8 +25,8 @@ use crate::world_presentation::{
     PresentationUnderlayFound, pager_workspace_label,
 };
 use crate::world_report::{
-    BorderHideReasonV4, BorderPresentationV4, CommandRejectKind, HoldReason, PresentationIngressV4,
-    PresentationRowV4, RenderTarget, RendererInput, WorldPresentationV4,
+    BorderHideReasonV4, BorderPresentationV4, CommandRejectKind, HoldReason,
+    PresentationIngressV4, PresentationRowV4, RenderTarget, RendererInput, WorldPresentationV4,
 };
 
 impl WorldTransaction<'_> {
@@ -599,19 +599,26 @@ impl WorldTransaction<'_> {
             .focused_v4
             .as_ref()
             .and_then(|window| self.adapter_homing(window));
+        let non_overlay_pager = self.connection.non_overlay_pager();
+        let detached_view = self.connection.detached_fullscreen_view();
+        let native = &self.world.staged.observation.native;
         let mut screens = Vec::new();
+        let mut order = None;
         for output in self.logical_outputs() {
-            if suspended.is_some_and(|suspended| suspended.0 == output) {
+            let suspended_here = suspended.is_some_and(|suspended| suspended.0 == output);
+            // A non-overlay pager may keep the covered output's ring
+            // addressable; every other host omits the screen entirely.
+            if suspended_here && !non_overlay_pager {
                 continue;
             }
             let ring = self.logical_ring(&output);
             let marked = self.trailing_marked_id(&output);
-            // A detached surface covers the Desktop without replacing its logical
-            // ring entry. The logical fallback must not mark that entry current.
-            let detached = self.connection.detached_fullscreen_view()
-                && self.world.staged.observation.native.iter().any(|row| {
-                    row.output.0 == output && row.detached_current.is_some()
-                });
+            // Detached currency covers the Desktop without replacing its
+            // ring entry. It never marks a Desktop row current.
+            let detached = detached_view
+                && native
+                    .iter()
+                    .any(|row| row.output.0 == output && row.detached_current.is_some());
             let current_id = if detached {
                 None
             } else {
@@ -619,31 +626,50 @@ impl WorldTransaction<'_> {
                     .filter(|view| ring.iter().any(|id| id == view))
                     .or_else(|| ring.first().cloned())
             };
-            let order: BTreeSet<&WindowId> = self.world.presentation.order_v4.iter().collect();
             let mut workspaces = Vec::with_capacity(ring.len());
             for (index, id) in ring.iter().enumerate() {
-                let homed = self.logical_members(&output, id);
-                let occupied = !homed.is_empty();
-                let mut ordered: Vec<WindowId> = homed
-                    .iter()
-                    .filter(|window| !order.contains(*window))
-                    .cloned()
-                    .collect();
-                ordered.extend(
-                    self.world
-                        .presentation
-                        .order_v4
+                let (occupied, windows) = if suspended_here {
+                    // Retain only the selectable logical ring, not window
+                    // render content, under focused fullscreen.
+                    let occupied = self.world.workspace.members.values().any(|member| {
+                        member.home.output.0 == output && member.home.workspace.0 == *id
+                    });
+                    (occupied, Vec::new())
+                } else {
+                    let order: &BTreeSet<&WindowId> = order
+                        .get_or_insert_with(|| self.world.presentation.order_v4.iter().collect());
+                    let homed = self.logical_members(&output, id);
+                    let ordered = homed
                         .iter()
-                        .filter(|window| homed.contains(window))
-                        .rev()
-                        .cloned(),
-                );
-                let mut windows = Vec::new();
-                for window in ordered {
-                    if let Some(frame) = self.pager_frame_v4(&window) {
-                        windows.push(PagerWindow { window, frame });
-                    }
-                }
+                        .filter(|window| !order.contains(*window))
+                        .chain(
+                            self.world
+                                .presentation
+                                .order_v4
+                                .iter()
+                                .filter(|window| homed.contains(window))
+                                .rev(),
+                        );
+                    let windows = ordered
+                        // A window on a detached surface is never a Desktop
+                        // miniature, focused or not.
+                        .filter(|window| {
+                            !self
+                                .world
+                                .staged
+                                .facts
+                                .get(*window)
+                                .is_some_and(|fact| fact.detached_surface.is_some())
+                        })
+                        .filter_map(|window| {
+                            self.pager_frame_v4(window).map(|frame| PagerWindow {
+                                window: window.clone(),
+                                frame,
+                            })
+                        })
+                        .collect();
+                    (!homed.is_empty(), windows)
+                };
                 let ordinal = index as u32 + 1;
                 let current = current_id.as_deref() == Some(id.as_str());
                 let trailing = marked.as_deref() == Some(id.as_str());
@@ -654,7 +680,10 @@ impl WorldTransaction<'_> {
                     current,
                     occupied,
                     trailing,
-                    contains_focused: current
+                    // A fullscreen surface covers this ring; it never carries
+                    // the focused-workspace flag.
+                    contains_focused: !suspended_here
+                        && current
                         && focused_home.as_ref().is_some_and(
                             |(focused_output, focused_workspace)| {
                                 focused_output == &output && focused_workspace == id
@@ -670,26 +699,27 @@ impl WorldTransaction<'_> {
 
     #[must_use]
     pub(crate) fn presentation_for_publish_v4(&self) -> WorldPresentationV4 {
-        let suspended = self.focused_fullscreen_suspended_output_v4();
+        let suspended_output = self.focused_fullscreen_suspended_output_v4();
+        let pager = self.presentation_pager_v4(suspended_output.as_ref());
         match &self.world.staged.presentation_v4 {
             Some(PresentationRowV4::Valid(ingress)) => WorldPresentationV4 {
                 foreground: ingress.foreground.clone(),
                 rev: 0,
-                suspended_output: suspended.clone(),
-                border: self.presentation_border_v4(ingress, suspended.as_ref()),
-                underlay: self.presentation_underlay_v4(ingress, suspended.as_ref()),
-                pager: self.presentation_pager_v4(suspended.as_ref()),
+                border: self.presentation_border_v4(ingress, suspended_output.as_ref()),
+                underlay: self.presentation_underlay_v4(ingress, suspended_output.as_ref()),
+                suspended_output,
+                pager,
             },
             _ => WorldPresentationV4 {
                 foreground: String::new(),
                 rev: 0,
-                suspended_output: suspended.clone(),
+                suspended_output,
                 border: Self::hidden_border_v4(None),
                 underlay: PresentationUnderlay::Hidden {
                     base_revision: None,
                     reason: GroupHideReason::NoGroup,
                 },
-                pager: self.presentation_pager_v4(suspended.as_ref()),
+                pager,
             },
         }
     }

@@ -232,6 +232,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
 | | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=21 entries. |
 | | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](../changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
+| | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS declares true; KDE and Windows declare false. |
 
 - `maximize` selects native actuation, not command availability: true uses the
   existing native overlay; false permits core-composed maximize through available
@@ -2223,9 +2224,15 @@ v2 presentation relay are unchanged.
   Core retains last-known pager frame; unknown live source never fabricates
   geometry or membership. Focused-fullscreen presentation suspension is
   unconditional, including truthful unmanaged fullscreen foregrounds; no
-  adapter opt-in/paused verdict. `suspendedOutput` hides that output's
-  border/underlay/pager/drop-preview only, preserving other outputs and gesture
-  lifecycle/results. [R5](../changes/core-interface-review.md#original-backlog-lines-132-158),
+  adapter opt-in or paused verdict decides whether suspension activates.
+  `suspendedOutput` hides that output's border, underlay, overlay, drop preview
+  and pager miniatures while preserving other outputs and gesture lifecycle/results.
+  Core omits that output from `pager` unless the connection declared
+  `HostCapabilities.nonOverlayPager: true`, in which case core retains its logical
+  workspace ring with `windows: []`, `containsFocused: false`, and `current: false`
+  on all rows when `detachedCurrent` is active. Windows with a `detachedSurface`
+  never supply pager miniatures. `WorldPresentation` and `PagerScreen` keys
+  and types are unchanged. [R5](../changes/core-interface-review.md#original-backlog-lines-132-158),
   [fullscreen suspension](../decisions/world-rendering.md#focused-fullscreen-presentation-suspension).
 
 ### WorldPresentation and anchored border

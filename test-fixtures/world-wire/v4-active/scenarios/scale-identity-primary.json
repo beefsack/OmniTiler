@@ -40,7 +40,8 @@
             "warp": true,
             "tiledFloatTransfer": true,
             "unavailableFacts": [],
-            "detachedFullscreenView": false
+            "detachedFullscreenView": false,
+            "nonOverlayPager": false
           }
         }
       },

@@ -27,6 +27,11 @@ use tiler_protocol::connection_protocol::{
 /// Signed acceptance proved redundant refusal, Away, and Return with no member setters.
 pub(crate) const DETACHED_FULLSCREEN_VIEW: bool = true;
 
+/// The macOS pager is the system menu-bar item: OS chrome that never draws
+/// over fullscreen content, so core may keep the covered display's logical
+/// ring selectable.
+pub(crate) const NON_OVERLAY_PAGER: bool = true;
+
 /// macOS host capabilities: conservative initial primitive.
 ///
 /// - `host_owned: true`: native Spaces are host-managed; the adapter
@@ -80,6 +85,7 @@ pub(crate) fn macos_capabilities() -> HostCapabilities {
             FactName::Title,
         ],
         detached_fullscreen_view: DETACHED_FULLSCREEN_VIEW,
+        non_overlay_pager: NON_OVERLAY_PAGER,
     }
 }
 
@@ -274,6 +280,13 @@ mod tests {
             DETACHED_FULLSCREEN_VIEW,
             "production handshake binds the product gate verbatim"
         );
+        assert!(
+            engine
+                .capabilities()
+                .expect("bound capabilities")
+                .non_overlay_pager,
+            "the macOS menu-bar pager never overlays fullscreen content"
+        );
         let mut engine = WorldEngine::new("phase-1").expect("phase-1 generation token is valid");
         connect_with_detached_view(&mut engine, ADAPTER, &[], false).expect("test handshake binds");
         assert!(
@@ -282,6 +295,13 @@ mod tests {
                 .expect("bound capabilities")
                 .detached_fullscreen_view,
             "the test seam overrides only the detached-view capability"
+        );
+        assert!(
+            engine
+                .capabilities()
+                .expect("bound capabilities")
+                .non_overlay_pager,
+            "the detached-view seam leaves the host pager fact untouched"
         );
     }
 

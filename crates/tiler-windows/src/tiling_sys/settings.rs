@@ -103,6 +103,7 @@ pub(super) fn windows_capabilities() -> HostCapabilities {
             FactName::Layer,
         ],
         detached_fullscreen_view: false,
+        non_overlay_pager: false,
     }
 }
 

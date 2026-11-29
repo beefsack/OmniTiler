@@ -915,6 +915,12 @@ pub(crate) fn prune_current_homed_with_oracle(
 /// absent id is retained with a hold (never an explicit close); a CG
 /// unreadable absent id is retained with a hold (unknown, never guessed
 /// absence). Clears the incomplete hold only when nothing needed it.
+/// A live row whose fresh exact singleton membership names a proven
+/// detached fullscreen SID refreshes that detached membership (and its
+/// truthful fullscreen fact) whether or not AXFullScreen agrees; an
+/// already-witnessed same-SID detachment does not need the AX flag again,
+/// because SLS surface occupancy is authoritative and the AX mode flag can
+/// lag a return to the retained surface.
 /// Callers must fence generation and sequence before calling.
 pub(crate) fn apply_roster_covering(
     retained: &mut RetainedCore,
@@ -964,23 +970,27 @@ pub(crate) fn apply_roster_covering(
             let raw = meta_of(w.wid);
             let norm = normalize_roster_spaces(raw, ctx);
             let meta = snapshot.meta.iter().find(|m| m.wid == w.wid);
+            // A fresh singleton SLS membership must agree with both live AX
+            // fullscreen facts before it can refresh a detached stamp.
+            let detached = match raw {
+                [sid]
+                    if snapshot.cg_complete
+                        && cg_alive.contains(&w.wid)
+                        && snapshot.revision == ctx.revision
+                        && ctx.detached_owner(*sid).is_some()
+                        && w.fullscreen
+                        && meta.is_some_and(|m| m.fullscreen) =>
+                {
+                    Some(*sid)
+                }
+                _ => None,
+            };
             app.roster.insert(
                 w.wid,
                 RosterEntry {
                     observed: Some(*w),
                     spaces: norm,
-                    detached_membership: match raw {
-                        [sid] if w.fullscreen
-                            && meta.is_some_and(|m| m.fullscreen)
-                            && snapshot.cg_complete
-                            && cg_alive.contains(&w.wid)
-                            && snapshot.revision == ctx.revision
-                            && ctx.detached_owner(*sid).is_some() =>
-                        {
-                            Some((snapshot.revision, *sid))
-                        }
-                        _ => None,
-                    },
+                    detached_membership: detached.map(|sid| (snapshot.revision, sid)),
                     fullscreen_meta: meta.is_some_and(|m| m.fullscreen),
                     minimized_meta: meta.is_some_and(|m| m.minimized),
                     hidden_meta: meta.is_some_and(|m| m.hidden),

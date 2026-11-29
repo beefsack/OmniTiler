@@ -68,6 +68,7 @@ describe("v4 connection codecs (handshake + settings)", () => {
         assert.equal(caps.birthClear, true);
         assert.equal(caps.warp, false);
         assert.equal(caps.tiledFloatTransfer, true);
+        assert.equal(caps.nonOverlayPager, false);
         // No independent recoverable per-window hide actuator exists
         // (minimized holds fail closed; hidden only aliases eligibility),
         // so suppression stays false and selection rides the host-owned
@@ -106,9 +107,10 @@ describe("v4 connection codecs (handshake + settings)", () => {
         assert.deepEqual(Object.keys(caps), [
             "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "nativeSelectorScope", "windowSuppression",
             "maximize", "fullscreen", "nativeSticky", "above", "warp", "tiledFloatTransfer", "unavailableFacts",
-            "detachedFullscreenView",
+            "detachedFullscreenView", "nonOverlayPager",
         ]);
         assert.equal(caps["detachedFullscreenView"], false, "KDE declares no detached fullscreen view");
+        assert.equal(caps["nonOverlayPager"], false, "the KDE panel pager can be covered by fullscreen content");
         // A request never parses as a reply (exact type tag).
         assert.equal(parseHandshakeReply(text as string), null);
         const acceptText = handshakeAccept("adapter-a", "req-1", GEN);
@@ -142,6 +144,14 @@ describe("v4 connection codecs (handshake + settings)", () => {
             );
         }
         assert.equal(buildHandshakeRequest("", "req-1", ownApplicationIdentity(), caps), null);
+        // A non-boolean capability type refuses instead of coercing.
+        assert.equal(
+            buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
+                ...caps,
+                nonOverlayPager: 1 as unknown as boolean,
+            }),
+            null,
+        );
     });
 
     it("handshake-reply parses the exact contract shapes and refuses the rest", () => {

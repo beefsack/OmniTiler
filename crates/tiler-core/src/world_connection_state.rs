@@ -67,6 +67,13 @@ impl WorldConnectionState {
     }
 
     #[must_use]
+    pub(crate) fn non_overlay_pager(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.non_overlay_pager)
+    }
+
+    #[must_use]
     pub(crate) fn equal_workspace_count(&self) -> bool {
         self.capabilities
             .as_ref()

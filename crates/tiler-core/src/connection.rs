@@ -104,6 +104,13 @@ pub struct HostCapabilities {
     /// Detached fullscreen view grants/evidence are meaningful only on a
     /// host-owned per-output selector (`true` requires both).
     pub detached_fullscreen_view: bool,
+    /// Static host fact: the pager lives in OS chrome that never draws over
+    /// fullscreen content. It is not a suspension opt-in; `suspendedOutput`
+    /// stays unconditional. When true, core retains the suspended output's
+    /// logical ring in the pager as ring-only rows: no miniatures and no
+    /// focused-workspace flag, with no current row while a detached surface
+    /// covers that output's Desktop.
+    pub non_overlay_pager: bool,
     pub unavailable_facts: Vec<FactName>,
 }
 
@@ -123,6 +130,7 @@ impl Default for HostCapabilities {
             warp: false,
             tiled_float_transfer: false,
             detached_fullscreen_view: false,
+            non_overlay_pager: false,
             unavailable_facts: Vec::new(),
         }
     }

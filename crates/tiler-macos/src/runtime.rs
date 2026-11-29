@@ -346,6 +346,7 @@ impl Runtime {
                 last_presentation: empty_world_presentation_v4(),
                 last_pager_bindings: Vec::new(),
                 last_workspace_desires: Vec::new(),
+                last_detached_currents: Vec::new(),
                 last_native_creations: Vec::new(),
                 last_core_generation: String::new(),
                 indicator_revision: 0,
@@ -413,6 +414,7 @@ impl Runtime {
             last_presentation: empty_world_presentation_v4(),
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
+            last_detached_currents: Vec::new(),
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -2018,6 +2020,32 @@ impl RuntimeHandle {
             guard.last_pager_bindings.clone(),
             guard.last_workspace_desires.clone(),
             guard.last_core_generation.clone(),
+        )
+    }
+
+    /// [`last_indicator_snapshot`] plus the same reply's proven
+    /// detached-fullscreen indicator rows: the render projection needs the
+    /// provider behind a detached current highlight, and it must come from
+    /// the SAME applied reply as the presentation/desires so a torn pair
+    /// can never highlight a stale identity. The click-verification read
+    /// above deliberately stays its own lock pass (it needs no detached
+    /// evidence and never clones one just to discard it).
+    pub fn last_indicator_render_snapshot(
+        &self,
+    ) -> (
+        tiler_core::world_report::WorldPresentationV4,
+        Vec<crate::pager::PagerWorkspaceBinding>,
+        Vec<tiler_core::world_report::WorkspaceDesire>,
+        String,
+        Vec<crate::workspace_indicator::DetachedIndicatorCurrent>,
+    ) {
+        let guard = lock_shared(&self.shared);
+        (
+            guard.last_presentation.clone(),
+            guard.last_pager_bindings.clone(),
+            guard.last_workspace_desires.clone(),
+            guard.last_core_generation.clone(),
+            guard.last_detached_currents.clone(),
         )
     }
 

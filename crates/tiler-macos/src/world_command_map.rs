@@ -1401,6 +1401,7 @@ mod trailing_command_tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native,
+            &[],
         )
         .expect("real spare reply projects");
         let rendered = projection

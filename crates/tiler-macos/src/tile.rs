@@ -722,6 +722,8 @@ fn drain_toggle_clicks(
 
 #[cfg(target_os = "macos")]
 pub(crate) use native::IndicatorGuard;
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use native::{assemble_segment_rows, render_groups};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -1228,6 +1230,77 @@ mod native {
         driver: crate::workspace_indicator::IndicatorDriver,
     }
 
+    /// One-line per-output trace of the render the item actually received:
+    /// output boundaries follow the assembled native separators, and
+    /// ordinal/current/enabled come from the rows passed to the renderer:
+    /// `output:desktop|detached|unknown:current_ordinal_or_0:visible:selectable`
+    /// (`-` for an empty list, groups joined by `;`). `detached` is the
+    /// model's typed detached-home marker, not a pixel claim. Titles and
+    /// SIDs are never logged. Empty (legacy-order) renders emit `-`; a tail
+    /// reader therefore never mixes groups from adjacent rebuilds.
+    pub(crate) fn render_groups<'a>(
+        projection: &'a [crate::workspace_indicator::IndicatorRow],
+        rendered: &'a [crate::ffi::SegmentRow],
+    ) -> impl std::fmt::Display + 'a {
+        std::fmt::from_fn(move |fmt| {
+            let mut remaining = projection;
+            let mut separator = "";
+            for group in rendered.split(|row| row.separator) {
+                let segments = match group.split_last() {
+                    Some((last, head))
+                        if last.click.kind == crate::workspace_indicator::IndicatorClickKind::Trailing =>
+                    {
+                        head
+                    }
+                    _ => group,
+                };
+                let (rows, rest) = remaining.split_at(segments.len());
+                remaining = rest;
+                let Some(output) = rows.first().and_then(|row| row.core.as_ref()) else {
+                    continue;
+                };
+                let (kind, ordinal) = rows
+                    .iter()
+                    .zip(segments)
+                    .find(|(_, segment)| segment.current)
+                    .map_or(("unknown", 0), |(row, segment)| {
+                        let kind = if row.detached_current {
+                            "detached"
+                        } else {
+                            "desktop"
+                        };
+                        (kind, segment.ordinal)
+                    });
+                write!(fmt, "{separator}{}:{kind}:{ordinal}:", output.output)?;
+                write_ordinals(fmt, segments.iter().map(|row| row.ordinal))?;
+                fmt.write_str(":")?;
+                write_ordinals(
+                    fmt,
+                    segments.iter().filter(|row| row.enabled).map(|row| row.ordinal),
+                )?;
+                separator = ";";
+            }
+            if separator.is_empty() {
+                fmt.write_str("-")?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_ordinals(
+        fmt: &mut std::fmt::Formatter<'_>,
+        mut ordinals: impl Iterator<Item = usize>,
+    ) -> std::fmt::Result {
+        let Some(first) = ordinals.next() else {
+            return fmt.write_str("-");
+        };
+        write!(fmt, "{first}")?;
+        for ordinal in ordinals {
+            write!(fmt, ",{ordinal}")?;
+        }
+        Ok(())
+    }
+
     impl IndicatorGuard {
         pub(crate) fn new(
             mtm: objc2::MainThreadMarker,
@@ -1342,6 +1415,12 @@ mod native {
         /// with an explicit reason, never fabricating native rows. Counts,
         /// ordinals, and the UI generation in the log only; SIDs, PIDs,
         /// bundles, titles, and paths never appear.
+        ///
+        /// `detached` carries the applied reply's proven detached-fullscreen
+        /// homes (same reply as `presentation`/`desires`): a display whose
+        /// current native Space is a detached surface keeps its rows and
+        /// highlights only the exact matched home, never an invented Desktop
+        /// current. Desktop-only callers pass an empty slice.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn tick(
             &mut self,
@@ -1353,6 +1432,7 @@ mod native {
             presentation: &tiler_core::world_report::WorldPresentationV4,
             bindings: &[crate::pager::PagerWorkspaceBinding],
             desires: &[tiler_core::world_report::WorkspaceDesire],
+            detached: &[crate::workspace_indicator::DetachedIndicatorCurrent],
             core_generation: &str,
             highlight: &crate::pager_highlight::PagerHighlightStyle,
             accent: Option<crate::active_border::SystemAccent>,
@@ -1452,6 +1532,7 @@ mod native {
                                 &occupancy_of,
                                 &representative_of,
                                 row,
+                                detached,
                             )
                             .unwrap_or_else(|reason| {
                                 crate::workspace_indicator::IndicatorProjection {
@@ -1499,6 +1580,7 @@ mod native {
                     self.options.mode,
                     &occupancy_of,
                     &representative_of,
+                    detached,
                 )
                 .unwrap_or_else(|reason| {
                     crate::workspace_indicator::IndicatorProjection {
@@ -1731,13 +1813,14 @@ mod native {
                 .map(|r| r.position)
                 .unwrap_or(0);
             eprintln!(
-                "tiler-macos dev indicator rows={} current={} occupied={} unknown={} trailing={} generation={} complete=true",
+                "tiler-macos dev indicator rows={} current={} occupied={} unknown={} trailing={} generation={} groups={} complete=true",
                 projection.rows.len(),
                 current,
                 occupied,
                 unknown,
                 u8::from(trailing.is_some()),
                 generation,
+                render_groups(&projection.rows, &rows),
             );
         }
 
@@ -3314,7 +3397,8 @@ mod native {
                                 snapshot_bindings,
                                 snapshot_desires,
                                 snapshot_generation,
-                            ) = handle.last_indicator_snapshot();
+                                snapshot_detached,
+                            ) = handle.last_indicator_render_snapshot();
                             let submit_clock = crate::stage_timing::PhaseClock::start();
                             let pushed = indicator.tick(
                                 &live.rows,
@@ -3325,6 +3409,7 @@ mod native {
                                 &snapshot_presentation,
                                 &snapshot_bindings,
                                 &snapshot_desires,
+                                &snapshot_detached,
                                 &snapshot_generation,
                                 &request.pager_highlight,
                                 accent,
@@ -4732,6 +4817,7 @@ mod native {
                 last_presentation: crate::runtime::empty_world_presentation_v4(),
                 last_pager_bindings: Vec::new(),
                 last_workspace_desires: Vec::new(),
+                last_detached_currents: Vec::new(),
                 last_native_creations: Vec::new(),
                 last_core_generation: String::new(),
                 indicator_revision: 0,
@@ -5964,6 +6050,7 @@ mod tests {
                 ordinal: position,
                 sid: position as u64,
                 current,
+                detached_current: false,
                 occupancy: SpaceOccupancy::Occupied,
                 selectable: true,
                 representative: None,
@@ -6284,6 +6371,7 @@ mod tests {
                 ordinal: 1,
                 sid: 1,
                 current: true,
+                detached_current: false,
                 occupancy: SpaceOccupancy::Occupied,
                 selectable: true,
                 representative: None,
@@ -6299,6 +6387,7 @@ mod tests {
                 ordinal: 2,
                 sid: 2,
                 current: false,
+                detached_current: false,
                 occupancy: SpaceOccupancy::Unknown,
                 selectable: true,
                 representative: None,

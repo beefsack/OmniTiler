@@ -6,15 +6,19 @@
 //! product. Normal fullscreen window actions, membership, and shortcuts
 //! are unchanged; the global `paused` game lane is untouched.
 
-use crate::directional::{OutputId, WindowId};
+use crate::connection::HostCapabilities;
+use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
+use crate::session::DomainKey;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
+use crate::world_members::MemberState;
 use crate::world_presentation::{GroupHideReason, PresentationUnderlay};
 use crate::world_report::{
-    BorderHideReasonV4, BorderPresentationV4, PresentationIngressV4, PresentationPagerFrameV4,
-    PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand,
-    WorldReplyV4, WorldReportV4,
+    BorderHideReasonV4, BorderPresentationV4, DetachedRef, NativeObservation, NativeOccupancy,
+    NativeWorkspaceFact, PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4,
+    ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4,
+    WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -228,6 +232,189 @@ fn border_hidden_suspended(border: &BorderPresentationV4) -> bool {
     !border.visible && border.reason == Some(BorderHideReasonV4::Suspended)
 }
 
+fn detached_capabilities() -> HostCapabilities {
+    HostCapabilities {
+        host_owned: true,
+        native_sticky: true,
+        maximize: true,
+        fullscreen: true,
+        detached_fullscreen_view: true,
+        non_overlay_pager: true,
+        ..HostCapabilities::default()
+    }
+}
+
+fn detached_engine() -> WorldEngine {
+    WorldEngine::new_test_bound_with_capabilities("gen-1", "adapter-1", detached_capabilities())
+        .expect("generation")
+}
+
+/// Retained joins seeded directly, like the detached-selection suite: the
+/// accepted-run domain assembly is not a test seam. The ring keeps a
+/// trailing empty workspace so trailing lifecycle never mutates it.
+fn seed_detached_scene(engine: &mut WorldEngine) {
+    engine.world.workspace.mapping.insert(
+        "out-a".to_owned(),
+        vec!["ws-home".to_owned(), "ws-away".to_owned()],
+    );
+    engine
+        .world
+        .workspace
+        .mapping
+        .insert("out-b".to_owned(), vec!["ws-b".to_owned()]);
+    engine
+        .world
+        .workspace
+        .views
+        .insert("out-a".to_owned(), "ws-home".to_owned());
+    engine
+        .world
+        .workspace
+        .views
+        .insert("out-b".to_owned(), "ws-b".to_owned());
+    for (output, native, workspace) in [
+        ("out-a", "n-home", "ws-home"),
+        ("out-a", "n-away", "ws-away"),
+        ("out-b", "n-b", "ws-b"),
+    ] {
+        engine.world.settlement.native_map.insert(
+            (output.to_owned(), native.to_owned()),
+            workspace.to_owned(),
+        );
+    }
+    for (window, output, workspace) in [
+        ("win-fs", "out-a", "ws-home"),
+        ("win-c", "out-b", "ws-b"),
+    ] {
+        engine.world.workspace.members.insert(
+            WindowId(window.to_owned()),
+            MemberState {
+                home: DomainKey {
+                    output: OutputId(output.to_owned()),
+                    workspace: WorkspaceId(workspace.to_owned()),
+                },
+                floating: false,
+                minimized: false,
+                geometry: None,
+            },
+        );
+    }
+}
+
+fn detached_ref(output: &str, surface: &str) -> DetachedRef {
+    DetachedRef {
+        output: OutputId(output.to_owned()),
+        surface: crate::ids::DetachedSurfaceId::parse(surface).expect("detached surface id"),
+    }
+}
+
+fn detached_window_fact(window: &str, output: &str, surface: &str, x: i32) -> WindowFact {
+    WindowFact {
+        fullscreen: Some(true),
+        native_workspace: NativeWorkspaceFact::Null,
+        detached_surface: Some(detached_ref(output, surface)),
+        ..fact(window, output, x)
+    }
+}
+
+fn fullscreen_window_fact(window: &str, output: &str, native: &str, x: i32) -> WindowFact {
+    WindowFact {
+        fullscreen: Some(true),
+        native_workspace: NativeWorkspaceFact::Value(native.to_owned()),
+        ..fact(window, output, x)
+    }
+}
+
+fn native_observation(
+    output: &str,
+    order: &[&str],
+    current: Option<&str>,
+    detached: Option<&str>,
+) -> NativeObservation {
+    NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: order.iter().map(|id| (*id).to_owned()).collect(),
+        current_native: current.map(str::to_owned),
+        occupancy: order
+            .iter()
+            .map(|id| NativeOccupancy {
+                native: (*id).to_owned(),
+                count: None,
+            })
+            .collect(),
+        current_known: true,
+        detached_current: detached.map(|surface| detached_ref(output, surface)),
+    }
+}
+
+/// A capable-connection observation with a detached fullscreen surface on
+/// out-a while the ordinary Desktop window on out-b holds focus. `win-fs`
+/// keeps a staged pager frame so the miniature exclusion is exercised, not
+/// hidden by an adapter omission.
+fn detached_output_elsewhere_observation() -> WorldReportV4 {
+    let mut pending = report(
+        1,
+        1,
+        vec![
+            detached_window_fact("win-fs", "out-a", "fullscreen-396", 0),
+            fact("win-c", "out-b", 800),
+        ],
+        "win-c",
+        None,
+        None,
+        ingress("win-c"),
+    );
+    pending.native = vec![
+        native_observation("out-a", &["n-home", "n-away"], None, Some("fullscreen-396")),
+        native_observation("out-b", &["n-b"], Some("n-b"), None),
+    ];
+    pending
+}
+
+/// A focused fullscreen lifetime with no staged fact (an excluded/unmanaged
+/// surface) whose truthful ingress names the covered output.
+fn unmanaged_fullscreen_observation() -> WorldReportV4 {
+    let mut pending = report(
+        1,
+        1,
+        vec![fact("win-fs", "out-a", 0), fact("win-c", "out-b", 800)],
+        "win-game",
+        None,
+        None,
+        ingress_fullscreen("win-game"),
+    );
+    if let PresentationRowV4::Valid(ingress) = &mut pending.presentation {
+        ingress.foreground_out = Some(OutputId("out-a".to_owned()));
+    }
+    pending.native = vec![
+        native_observation("out-a", &["n-home", "n-away"], Some("n-home"), None),
+        native_observation("out-b", &["n-b"], Some("n-b"), None),
+    ];
+    pending
+}
+
+/// The same capable connection with an ordinary Desktop fullscreen fact: no
+/// typed detached current on the focused output.
+fn capable_ordinary_observation() -> WorldReportV4 {
+    let mut pending = report(
+        1,
+        1,
+        vec![
+            fullscreen_window_fact("win-fs", "out-a", "n-home", 0),
+            fact("win-c", "out-b", 800),
+        ],
+        "win-fs",
+        None,
+        None,
+        ingress_fullscreen("win-fs"),
+    );
+    pending.native = vec![
+        native_observation("out-a", &["n-home", "n-away"], Some("n-home"), None),
+        native_observation("out-b", &["n-b"], Some("n-b"), None),
+    ];
+    pending
+}
+
 #[test]
 fn default_engine_suspends_focused_fullscreen() {
     // v4 suspension is unconditional (contract 1225-1228; world-rendering
@@ -335,6 +522,316 @@ fn suspends_border_underlay_and_output_pager_only() {
     // The typed verdict above is the wire verdict: v4 has no full-reply
     // canonical encoder in core, and the key rides exactly once with the
     // single `suspended_output` field.
+}
+
+#[test]
+fn unmanaged_focused_fullscreen_keeps_capable_ring_without_focus_or_miniatures() {
+    // An excluded/unmanaged fullscreen surface has no staged fact, but the
+    // truthful ingress names the covered output. On a non-overlay pager
+    // host the ring stays selectable with the Desktop current (no detached
+    // current) and no focus flag or miniature.
+    let mut engine = detached_engine();
+    seed_detached_scene(&mut engine);
+    let reply = accepted(&mut engine, &unmanaged_fullscreen_observation());
+    assert_eq!(
+        reply.presentation.suspended_output,
+        Some(OutputId("out-a".to_owned()))
+    );
+    assert!(
+        border_hidden_suspended(&reply.presentation.border),
+        "border still suspends, got {:?}",
+        reply.presentation.border
+    );
+    assert_eq!(
+        reply.presentation.underlay,
+        PresentationUnderlay::Hidden {
+            base_revision: None,
+            reason: GroupHideReason::Suspended,
+        }
+    );
+    let covered = reply
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-a")
+        .expect("a non-overlay pager keeps the covered output ring");
+    let rows: Vec<(&str, u32)> = covered
+        .workspaces
+        .iter()
+        .map(|workspace| (workspace.id.as_str(), workspace.ordinal))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![("ws-home", 1), ("ws-away", 2)],
+        "the suspended output keeps its ring ids and ordinals"
+    );
+    assert!(
+        covered
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == "ws-home" && workspace.current),
+        "without a detached current the covered Desktop stays current: {:?}",
+        covered.workspaces
+    );
+    assert!(
+        covered
+            .workspaces
+            .iter()
+            .all(|workspace| !workspace.contains_focused),
+        "a covered ring never carries the focused flag: {:?}",
+        covered.workspaces
+    );
+    assert!(
+        covered
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.windows.is_empty()),
+        "miniatures stay suspended on the fullscreen output: {:?}",
+        covered.workspaces
+    );
+    let other = reply
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-b")
+        .expect("the other output keeps its pager screen");
+    assert!(
+        other
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == "ws-b" && workspace.current),
+        "the other output keeps its Desktop current: {:?}",
+        other.workspaces
+    );
+}
+
+#[test]
+fn capability_off_unmanaged_fullscreen_omits_focused_pager_screen() {
+    // Parity pin: the same unmanaged fullscreen on a capability-off
+    // connection keeps main's output omission, not a zero-current screen.
+    let mut engine = admitted();
+    let reply = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            members(),
+            "win-game",
+            None,
+            None,
+            PresentationIngressV4 {
+                foreground: "win-game".to_owned(),
+                foreground_frame: None,
+                foreground_fullscreen: Some(true),
+                foreground_out: Some(OutputId("out-a".to_owned())),
+                ..ingress("win-game")
+            },
+        ),
+    );
+    assert_eq!(
+        reply.presentation.suspended_output,
+        Some(OutputId("out-a".to_owned()))
+    );
+    assert!(
+        border_hidden_suspended(&reply.presentation.border),
+        "border suspends, got {:?}",
+        reply.presentation.border
+    );
+    assert_eq!(reply.presentation.pager.len(), 1);
+    assert_eq!(reply.presentation.pager[0].output, "out-b");
+}
+
+#[test]
+fn borderless_fullscreen_keeps_capable_ring_with_desktop_current() {
+    // A Desktop-bound borderless fullscreen window has no detached surface;
+    // capability alone decides ring retention. The covered Desktop keeps
+    // current because no detached current covers it, but never focus flags
+    // or miniatures.
+    let mut engine = detached_engine();
+    seed_detached_scene(&mut engine);
+    let reply = accepted(&mut engine, &capable_ordinary_observation());
+    assert_eq!(
+        reply.presentation.suspended_output,
+        Some(OutputId("out-a".to_owned()))
+    );
+    assert!(
+        border_hidden_suspended(&reply.presentation.border),
+        "border still suspends, got {:?}",
+        reply.presentation.border
+    );
+    assert_eq!(
+        reply.presentation.underlay,
+        PresentationUnderlay::Hidden {
+            base_revision: None,
+            reason: GroupHideReason::Suspended,
+        }
+    );
+    let covered = reply
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-a")
+        .expect("a non-overlay pager keeps the covered output ring");
+    assert!(
+        covered
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == "ws-home" && workspace.current),
+        "the covered Desktop stays current without a detached current: {:?}",
+        covered.workspaces
+    );
+    assert!(
+        covered
+            .workspaces
+            .iter()
+            .all(|workspace| !workspace.contains_focused),
+        "the covered ring never carries the focused flag: {:?}",
+        covered.workspaces
+    );
+    assert!(
+        covered
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.windows.is_empty()),
+        "miniatures stay suspended on the fullscreen output: {:?}",
+        covered.workspaces
+    );
+    let other = reply
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-b")
+        .expect("the other output keeps its pager screen");
+    let painted: Vec<&WindowId> = other
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.windows.iter().map(|window| &window.window))
+        .collect();
+    assert!(
+        painted.contains(&&WindowId("win-c".to_owned())),
+        "the other output keeps its content, got {painted:?}"
+    );
+    assert!(
+        other
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == "ws-b" && workspace.current),
+        "the other output keeps its Desktop current: {:?}",
+        other.workspaces
+    );
+}
+
+#[test]
+fn detached_output_keeps_unhighlighted_ring_and_excludes_member_miniature() {
+    // out-a sits on a detached fullscreen surface while focus is on out-b's
+    // ordinary Desktop: out-a keeps its ring with nothing current, and the
+    // detached member never appears as a Desktop miniature even though a
+    // staged pager frame exists. out-b keeps its current focused Desktop.
+    let mut engine = detached_engine();
+    seed_detached_scene(&mut engine);
+    let reply = accepted(&mut engine, &detached_output_elsewhere_observation());
+    assert_eq!(reply.presentation.suspended_output, None);
+    let detached_output = reply
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-a")
+        .expect("the detached output keeps its ring");
+    let rows: Vec<(&str, u32)> = detached_output
+        .workspaces
+        .iter()
+        .map(|workspace| (workspace.id.as_str(), workspace.ordinal))
+        .collect();
+    assert_eq!(rows, vec![("ws-home", 1), ("ws-away", 2)]);
+    assert!(
+        detached_output
+            .workspaces
+            .iter()
+            .all(|workspace| !workspace.current),
+        "a detached current never marks a Desktop current: {:?}",
+        detached_output.workspaces
+    );
+    assert!(
+        detached_output
+            .workspaces
+            .iter()
+            .all(|workspace| !workspace.contains_focused),
+        "the detached output is not focused: {:?}",
+        detached_output.workspaces
+    );
+    let painted_a: Vec<&WindowId> = detached_output
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.windows.iter().map(|window| &window.window))
+        .collect();
+    assert!(
+        !painted_a.contains(&&WindowId("win-fs".to_owned())),
+        "the detached member never becomes a miniature: {painted_a:?}"
+    );
+    assert!(painted_a.is_empty(), "nothing else lives on out-a");
+    let focused = reply
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-b")
+        .expect("the focused ordinary output keeps its screen");
+    assert!(
+        focused
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == "ws-b"
+                && workspace.current
+                && workspace.contains_focused),
+        "out-b keeps its current focused Desktop: {:?}",
+        focused.workspaces
+    );
+    let painted: Vec<&WindowId> = focused
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.windows.iter().map(|window| &window.window))
+        .collect();
+    assert!(
+        painted.contains(&&WindowId("win-c".to_owned())),
+        "the focused ordinary output keeps its content, got {painted:?}"
+    );
+}
+
+#[test]
+fn capability_off_ordinary_fullscreen_still_omits_focused_pager_screen() {
+    // Cross-platform parity: a capability-off connection never receives a
+    // typed detached report, only ordinary fullscreen, and keeps omitting
+    // the suspended output's screen.
+    let mut engine = admitted();
+    let reply = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            fullscreen_members("win-a"),
+            "win-a",
+            None,
+            None,
+            ingress_fullscreen("win-a"),
+        ),
+    );
+    assert_eq!(
+        reply.presentation.suspended_output,
+        Some(OutputId("out-a".to_owned()))
+    );
+    assert!(
+        border_hidden_suspended(&reply.presentation.border),
+        "border suspends, got {:?}",
+        reply.presentation.border
+    );
+    assert_eq!(
+        reply.presentation.underlay,
+        PresentationUnderlay::Hidden {
+            base_revision: None,
+            reason: GroupHideReason::Suspended,
+        }
+    );
+    assert_eq!(reply.presentation.pager.len(), 1);
+    assert_eq!(reply.presentation.pager[0].output, "out-b");
 }
 
 #[test]

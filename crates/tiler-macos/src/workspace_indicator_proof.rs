@@ -1101,6 +1101,7 @@ mod live {
                 &snapshot_presentation,
                 &snapshot_bindings,
                 &snapshot_desires,
+                &[],
                 &snapshot_generation,
                 &crate::pager_highlight::PagerHighlightStyle::default(),
                 ffi::border_system_accent(),

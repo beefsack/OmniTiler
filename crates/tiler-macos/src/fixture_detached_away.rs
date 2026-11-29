@@ -60,6 +60,7 @@ const ACTION_PREFIX: &str = "tiler-macos dev select action=";
 const DIRECT_FOCUS_ROUTE: &str = "slps-front-direct-focused";
 const FRAME_SET_PREFIX: &str = "tiler-macos tile frame-set ";
 const NATIVE_WRITE_PREFIX: &str = crate::runtime_log::NATIVE_WINDOW_WRITE_PREFIX;
+const INDICATOR_PREFIX: &str = "tiler-macos dev indicator ";
 
 fn pump_for(ms: u64) {
     let end = Instant::now() + Duration::from_millis(ms);
@@ -112,6 +113,273 @@ fn field_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     line.split_whitespace().find_map(|token| {
         let (name, value) = token.split_once('=')?;
         (name == key).then_some(value)
+    })
+}
+
+/// One output's rows from the product's post-rebuild trace: the current
+/// kind (`desktop` from a pager current row, `detached` from the model's
+/// typed detached-home marker, `unknown` when nothing is current), its
+/// current ordinal (`0` when unknown), and the visible/selectable ordinals.
+/// `detached` names the model's proof, never pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutputGroup {
+    output: String,
+    kind: &'static str,
+    current: u32,
+    visible: Vec<u32>,
+    selectable: Vec<u32>,
+}
+
+/// One complete product indicator record: a hidden render (no rows) or an
+/// applied rebuild with its per-output groups. Incomplete lines are not
+/// records; a complete line this parser cannot read is a hard error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IndicatorRecord {
+    Hidden { reason: String },
+    Render { groups: Vec<OutputGroup> },
+}
+
+fn parse_ordinals(raw: &str) -> Result<Vec<u32>, String> {
+    if raw == "-" {
+        return Ok(Vec::new());
+    }
+    let mut ordinals = Vec::new();
+    for token in raw.split(',') {
+        let ordinal: u32 = token
+            .parse()
+            .map_err(|_| format!("ordinal token '{token}' is not decimal"))?;
+        if ordinal == 0 {
+            return Err("ordinal 0 is not a rendered row".to_owned());
+        }
+        if ordinals.contains(&ordinal) {
+            return Err(format!("ordinal {ordinal} is duplicated"));
+        }
+        ordinals.push(ordinal);
+    }
+    Ok(ordinals)
+}
+
+fn parse_group(item: &str) -> Result<OutputGroup, String> {
+    let parts: Vec<&str> = item.split(':').collect();
+    let [output, kind, current, visible, selectable] = parts.as_slice() else {
+        return Err(format!("group '{item}' is not output:kind:current:visible:selectable"));
+    };
+    if output.is_empty() {
+        return Err("group output is empty".to_owned());
+    }
+    let kind = match *kind {
+        "desktop" => "desktop",
+        "detached" => "detached",
+        "unknown" => "unknown",
+        other => return Err(format!("group kind '{other}' is not desktop|detached|unknown")),
+    };
+    let current: u32 = current
+        .parse()
+        .map_err(|_| format!("group current '{current}' is not decimal"))?;
+    if (kind == "unknown") != (current == 0) {
+        return Err(format!("group kind {kind} does not match current ordinal {current}"));
+    }
+    let visible = parse_ordinals(visible)?;
+    let selectable = parse_ordinals(selectable)?;
+    if current != 0 && !visible.contains(&current) {
+        return Err(format!("current ordinal {current} is not visible"));
+    }
+    if let Some(ordinal) = selectable.iter().find(|ordinal| !visible.contains(*ordinal)) {
+        return Err(format!("selectable ordinal {ordinal} is not visible"));
+    }
+    Ok(OutputGroup { output: (*output).to_owned(), kind, current, visible, selectable })
+}
+
+fn indicator_record(line: &str) -> Result<Option<IndicatorRecord>, String> {
+    let Some(rest) = line.strip_prefix(INDICATOR_PREFIX) else {
+        return Ok(None);
+    };
+    if field_value(line, "complete") != Some("true") {
+        return Ok(None);
+    }
+    if rest.starts_with("hidden ") {
+        return Ok(Some(IndicatorRecord::Hidden {
+            reason: field_value(line, "reason").unwrap_or("unknown").to_owned(),
+        }));
+    }
+    if !rest.starts_with("rows=") {
+        return Err(format!("indicator record is neither a render nor hidden ({rest})"));
+    }
+    field_value(line, "generation")
+        .filter(|value| value.parse::<u64>().is_ok())
+        .ok_or_else(|| "indicator render lacks a decimal generation".to_owned())?;
+    let raw = field_value(line, "groups")
+        .ok_or_else(|| "indicator render lacks groups".to_owned())?;
+    let groups = if raw == "-" {
+        Vec::new()
+    } else {
+        raw.split(';').map(parse_group).collect::<Result<Vec<_>, _>>()?
+    };
+    let mut outputs: Vec<&str> = Vec::with_capacity(groups.len());
+    for group in &groups {
+        if outputs.contains(&group.output.as_str()) {
+            return Err(format!("output {} is grouped twice", group.output));
+        }
+        outputs.push(group.output.as_str());
+    }
+    Ok(Some(IndicatorRecord::Render { groups }))
+}
+
+fn latest_indicator_record(span: &str) -> Result<Option<IndicatorRecord>, String> {
+    let mut latest = None;
+    for line in complete_lines(span) {
+        if let Some(record) = indicator_record(line)? {
+            latest = Some(record);
+        }
+    }
+    Ok(latest)
+}
+
+/// Baseline windowed-Home render: the newest complete render must name the
+/// exact native display count, the exact pinned output key, a Desktop
+/// current at the home ordinal, and both owned Desktops visible and
+/// selectable.
+#[derive(Debug, Clone)]
+struct IndicatorBaseline {
+    groups: Vec<OutputGroup>,
+    home: u32,
+    away: u32,
+}
+
+impl IndicatorBaseline {
+    fn read(record: &IndicatorRecord, output: &str, displays: usize, home: u32, away: u32) -> Result<Self, String> {
+        let IndicatorRecord::Render { groups } = record else {
+            let IndicatorRecord::Hidden { reason } = record else { unreachable!() };
+            return Err(format!("newest render is hidden ({reason})"));
+        };
+        if groups.len() != displays {
+            return Err(format!("{} groups do not match {displays} native displays", groups.len()));
+        }
+        let matching: Vec<&OutputGroup> = groups.iter().filter(|group| group.output == output).collect();
+        let [pinned] = matching.as_slice() else {
+            return Err(format!("pinned output {output} is not exactly one group"));
+        };
+        if pinned.kind != "desktop" || pinned.current != home {
+            return Err(format!("pinned output is {}:{} not desktop:{home}", pinned.kind, pinned.current));
+        }
+        for ordinal in [home, away] {
+            if !pinned.selectable.contains(&ordinal) {
+                return Err(format!("owned Desktop {ordinal} is not visible and selectable"));
+            }
+        }
+        Ok(Self { groups: groups.clone(), home, away })
+    }
+
+    /// One measured phase: the newest render must keep the exact group set,
+    /// the pinned output's typed current and both owned Desktops visible and
+    /// selectable, and every other output's own current ordinal and rows
+    /// exactly unchanged. Extra pinned rows (legitimate spare/ring
+    /// evolution) are recorded, never refused.
+    fn phase(&self, record: &IndicatorRecord, output: &str, kind: &'static str, current: u32) -> Result<Vec<OutputGroup>, String> {
+        let IndicatorRecord::Render { groups } = record else {
+            let IndicatorRecord::Hidden { reason } = record else { unreachable!() };
+            return Err(format!("newest render is hidden ({reason})"));
+        };
+        if groups.len() != self.groups.len() {
+            return Err(format!("{} groups are not the baseline {}", groups.len(), self.groups.len()));
+        }
+        let matching: Vec<&OutputGroup> = groups.iter().filter(|group| group.output == output).collect();
+        let [pinned] = matching.as_slice() else {
+            return Err(format!("pinned output {output} is not exactly one group"));
+        };
+        if pinned.kind != kind || pinned.current != current {
+            return Err(format!("pinned output is {}:{} not {kind}:{current}", pinned.kind, pinned.current));
+        }
+        for ordinal in [self.home, self.away] {
+            if !pinned.visible.contains(&ordinal) {
+                return Err(format!("owned Desktop {ordinal} disappeared from the pinned output"));
+            }
+            if !pinned.selectable.contains(&ordinal) {
+                return Err(format!("owned Desktop {ordinal} is no longer selectable"));
+            }
+        }
+        for before in self.groups.iter().filter(|group| group.output != output) {
+            let Some(after) = groups.iter().find(|group| group.output == before.output) else {
+                return Err(format!("output {} disappeared", before.output));
+            };
+            if after.current != before.current {
+                return Err(format!("output {} current {} is not the baseline {}", before.output, after.current, before.current));
+            }
+            if after.visible != before.visible {
+                return Err(format!("output {} rows changed from the baseline", before.output));
+            }
+        }
+        Ok(groups.clone())
+    }
+}
+
+fn groups_json(groups: &[OutputGroup]) -> Value {
+    let rows: Vec<Value> = groups
+        .iter()
+        .map(|group| {
+            json!({
+                "output": group.output,
+                "kind": group.kind,
+                "current": group.current,
+                "visible": group.visible,
+                "visible_count": group.visible.len(),
+                "selectable": group.selectable,
+            })
+        })
+        .collect();
+    json!({"count": groups.len(), "rows": rows})
+}
+
+fn latest_record_since(path: &Path, start: u64) -> Result<Option<IndicatorRecord>, String> {
+    let raw = read_stderr(path)?;
+    if (raw.len() as u64) < start {
+        return Err("product stderr shrank".to_owned());
+    }
+    let end = complete_len(&raw);
+    if end < start {
+        return Err("product stderr rewound to a partial line".to_owned());
+    }
+    let span = raw
+        .get(start as usize..end as usize)
+        .ok_or_else(|| "product stderr slice is not a char boundary".to_owned())?;
+    latest_indicator_record(span)
+}
+
+/// Bounded baseline: wait only until the newest completed record is a
+/// visible render (startup hidden records are not proof), then take that
+/// newest render exactly as read. A completed render that contradicts the
+/// native windowed-Home topology fails at once; an older matching record is
+/// never retried into acceptance, and a later hidden render never masks it.
+fn await_baseline(stderr: &Path, output: &str, displays: usize, home: u32, away: u32) -> Result<IndicatorBaseline, String> {
+    wait("home indicator baseline", CONTEXT_WAIT_MS, || {
+        match latest_record_since(stderr, 0)? {
+            None | Some(IndicatorRecord::Hidden { .. }) => Ok(Probe::Pending),
+            Some(record) => IndicatorBaseline::read(&record, output, displays, home, away).map(Probe::Ready),
+        }
+    })
+}
+
+/// Bounded phase wait: only the NEWEST completed record in `[start, EOF)`
+/// can satisfy the phase, so an old matching record cannot stand in for a
+/// newer hidden/nonmatching one; every intermediate mismatch stays a
+/// transient until the product renders the settled state.
+fn await_phase(
+    label: &str,
+    stderr: &Path,
+    start: u64,
+    baseline: &IndicatorBaseline,
+    output: &str,
+    kind: &'static str,
+    current: u32,
+) -> Result<Vec<OutputGroup>, String> {
+    wait(label, CONTEXT_WAIT_MS, || {
+        let Some(record) = latest_record_since(stderr, start)? else {
+            return Ok(Probe::Pending);
+        };
+        match baseline.phase(&record, output, kind, current) {
+            Ok(groups) => Ok(Probe::Ready(groups)),
+            Err(error) => Ok(Probe::Transient(error)),
+        }
     })
 }
 
@@ -439,6 +707,74 @@ fn correlated_controlled_reply(
             && field_value(line, "ref") == Some(dispatch)
             && field_value(line, "kind") == Some("diag-reply")
             && field_value(line, "outcome") == Some("controlled")
+    })
+}
+
+/// Entry focus proof: the NEWEST completed `stage=report` names the exact
+/// member as the known foreground with a complete, gapless inventory, and
+/// its `obs` is corroborated by the product's own `detached-apply` record
+/// for the pinned output's exact detached surface. `stage=report` is
+/// ingress evidence emitted before the core accepts the same observation,
+/// so the newest report is authoritative (an older matching report never
+/// masks a newer other/unknown foreground), and the apply record proves the
+/// surface was accepted and applied. A render may already describe the
+/// same state (unchanged frames are deduplicated), so callers validate the
+/// newest completed render separately instead of requiring a new paint
+/// after the report.
+fn entry_foreground_proved(span: &str, pid: u32, wid: u32, output: &str, sid: u64) -> bool {
+    let Some(report) = complete_lines(span)
+        .filter(|line| line.starts_with("tiler-diag stage=report "))
+        .last()
+    else {
+        return false;
+    };
+    let foreground = format!("{pid}_{wid}");
+    if field_value(report, "known") != Some("1")
+        || field_value(report, "foreground") != Some(foreground.as_str())
+        || field_value(report, "inventory_complete") != Some("1")
+        || field_value(report, "gap") != Some("0")
+    {
+        return false;
+    }
+    let Some(obs) = field_value(report, "obs") else {
+        return false;
+    };
+    let surface = format!("{output}/fullscreen-{sid}");
+    complete_lines(span).any(|line| {
+        line.starts_with("tiler-macos dev detached-apply ")
+            && field_value(line, "obs") == Some(obs)
+            && field_value(line, "out") == Some(output)
+            && field_value(line, "current_known") == Some("true")
+            && field_value(line, "desktop") == Some("-")
+            && field_value(line, "detached") == Some(surface.as_str())
+    })
+}
+
+fn await_entry_foreground(
+    path: &Path,
+    start: u64,
+    pid: u32,
+    wid: u32,
+    output: &str,
+    sid: u64,
+) -> Result<(), String> {
+    wait("entry foreground report", ENTRY_WAIT_MS, || {
+        let raw = read_stderr(path)?;
+        if (raw.len() as u64) < start {
+            return Err("product stderr shrank".to_owned());
+        }
+        let end = complete_len(&raw);
+        if end < start {
+            return Err("product stderr rewound to a partial line".to_owned());
+        }
+        let span = raw
+            .get(start as usize..end as usize)
+            .ok_or_else(|| "product stderr slice is not a char boundary".to_owned())?;
+        Ok(if entry_foreground_proved(span, pid, wid, output, sid) {
+            Probe::Ready(())
+        } else {
+            Probe::Pending
+        })
     })
 }
 
@@ -911,11 +1247,14 @@ struct MeasureRun<'a, 'd> {
     pid: u32,
     setup: &'a Prepared,
     stderr: &'a Path,
+    audit_start: u64,
     offset: &'a mut u64,
     phases: &'a mut Phases,
     modifier: ProbeModifier,
     sid: u64,
     entry_bounds: ffi::CgBounds,
+    indicator: &'a IndicatorBaseline,
+    output: &'a str,
 }
 
 fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Value, String> {
@@ -942,8 +1281,41 @@ fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Value, String>
         return Err(format!("{}: fullscreen bounds changed before the post", leg.kind.name()));
     }
     *run.offset = complete_len(&read_stderr(run.stderr)?);
+    let leg_start = *run.offset;
     run.driver.post(leg.caller, leg.wid, &leg.chord, run.modifier).map_err(|(_, error)| format!("{} post refused: {error}", leg.kind.name()))?;
     let (dispatches, segment) = await_segment(run.stderr, run.offset, leg.kind, &expect)?;
+    check_topology(run.setup, &snapshot()?, leg.target, Some(run.sid))?;
+    // Away/Return read only the NEWEST completed render in the slice that
+    // starts immediately before this exact chord, so a record from an
+    // earlier phase (or an older matching render) can never satisfy the
+    // leg. Redundant has no state change to paint, so it re-reads the
+    // newest completed record since the audit start (dedup accepted, but a
+    // newer hidden/one-group/mismatched record still fails). Native
+    // topology is read again after the wait: it brackets the candidate
+    // render check just like the other readbacks.
+    let indicator = match leg.kind {
+        LegKind::Redundant => {
+            // The redundant select must change nothing. An unchanged frame
+            // may be deduplicated, so the newest completed record can
+            // predate this leg; a newer hidden, one-group, or mismatched
+            // record still wins because only the newest is consulted.
+            let record = latest_record_since(run.stderr, run.audit_start)?
+                .ok_or_else(|| "redundant leg has no completed indicator record".to_owned())?;
+            let groups = run.indicator.phase(
+                &record,
+                run.output,
+                "detached",
+                run.setup.home_ordinal,
+            )?;
+            Some(groups_json(&groups))
+        }
+        LegKind::Away => Some(groups_json(&await_phase(
+            "away indicator render", run.stderr, leg_start, run.indicator, run.output, "desktop", run.setup.away_ordinal,
+        )?)),
+        LegKind::Return => Some(groups_json(&await_phase(
+            "return indicator render", run.stderr, leg_start, run.indicator, run.output, "detached", run.setup.home_ordinal,
+        )?)),
+    };
     check_topology(run.setup, &snapshot()?, leg.target, Some(run.sid))?;
     if cg_bounds(run.setup.w0.1)? != run.entry_bounds { return Err(format!("{}: fullscreen bounds changed after the post", leg.kind.name())); }
     let ax = match leg.kind {
@@ -982,7 +1354,7 @@ fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Value, String>
     check_topology(run.setup, &snapshot()?, leg.target, Some(run.sid))?;
     if cg_bounds(run.setup.w0.1)? != run.entry_bounds { return Err(format!("{}: bounds moved after AX reads", leg.kind.name())); }
     run.phases.mark(&format!("{}-end", leg.kind.name()))?;
-    Ok(json!({"leg": leg.kind.name(), "chord": leg.chord, "dispatch": dispatches, "segment_bytes": segment.len(), "ax": ax}))
+    Ok(json!({"leg": leg.kind.name(), "chord": leg.chord, "dispatch": dispatches, "segment_bytes": segment.len(), "ax": ax, "indicator": indicator}))
 }
 
 fn prove_baseline(leg: &mut LiveLeg<LiveLegTransport>, setup: &Prepared, pid: u32, sid: u64, recovery: &mut RecoveryGate) -> Result<(), String> {
@@ -1137,6 +1509,15 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
         await_startup_settled(&stderr, pid, setup.w0.1)?;
         phases.mark("startup-settled")?;
         let before_entry = snapshot()?;
+        let output = crate::topology::output_key(setup.pin.cg_id);
+        // Baseline: the newest completed render must already show the
+        // windowed Home Desktop on the pinned output, with both owned
+        // Desktops visible and selectable. The native readback brackets the
+        // candidate record; a completed contradiction fails at once.
+        check_topology(setup, &before_entry, setup.home, None)?;
+        let indicator = await_baseline(&stderr, &output, before_entry.displays.len(), setup.home_ordinal, setup.away_ordinal)?;
+        check_topology(setup, &snapshot()?, setup.home, None)?;
+        report["indicator"] = json!({"output": output, "baseline": groups_json(&indicator.groups)});
         audit_start = complete_len(&read_stderr(&stderr)?);
         requested = true;
         // Mark Unsafe before the request is emitted: a request error or an
@@ -1181,19 +1562,39 @@ pub(crate) fn run(leg: &mut LiveLeg<LiveLegTransport>, driver: &FixtureDriver<'_
         // controlled reply, instead of a blind settle sleep.
         await_context(&stderr, audit_start, pid, setup.w0.1, surface)?;
         phases.mark("product-context")?;
+        // Entry must wait for the product's own completed report naming the
+        // exact member as the known foreground with a complete inventory.
+        // That report proves the active focus was applied; the detached
+        // render may already be the newest frame when the state is
+        // unchanged and the product deduplicates it.
+        await_entry_foreground(&stderr, audit_start, pid, setup.w0.1, &output, surface)?;
+        phases.mark("entry-foreground")?;
+        // Entry: only a completed render newer than the pre-request audit
+        // start can prove the detached current; the native topology brackets
+        // the candidate so a concurrent change cannot stand in for it.
+        check_topology(setup, &snapshot()?, surface, Some(surface))?;
+        let entry_groups = await_phase("detached entry render", &stderr, audit_start, &indicator, &output, "detached", setup.home_ordinal)?;
+        check_topology(setup, &snapshot()?, surface, Some(surface))?;
+        report["indicator"]["entry"] = groups_json(&entry_groups);
         let home_chord = format!("select-{}", setup.home_ordinal);
         let away_chord = format!("select-{}", setup.away_ordinal);
         {
             let mut measure = MeasureRun {
-                driver, pid, setup, stderr: &stderr, offset: &mut offset, phases: &mut phases,
-                modifier, sid: surface, entry_bounds,
+                driver, pid, setup, stderr: &stderr, audit_start, offset: &mut offset,
+                phases: &mut phases, modifier, sid: surface, entry_bounds,
+                indicator: &indicator, output: &output,
             };
             for leg in [
                 Leg { kind: LegKind::Redundant, chord: home_chord.clone(), caller: "w0", wid: setup.w0.1, source: surface, target: surface },
                 Leg { kind: LegKind::Away, chord: away_chord, caller: "w0", wid: setup.w0.1, source: surface, target: setup.away },
                 Leg { kind: LegKind::Return, chord: home_chord, caller: "w1", wid: setup.w1.1, source: setup.away, target: surface },
             ] {
-                legs.push(measure_leg(&mut measure, &leg)?);
+                let measured = measure_leg(&mut measure, &leg)?;
+                let evidence = measured["indicator"].clone();
+                if !evidence.is_null() {
+                    report["indicator"][leg.kind.name()] = evidence;
+                }
+                legs.push(measured);
                 report["legs"] = json!(legs.clone());
             }
         }
@@ -1711,5 +2112,272 @@ tiler-macos dev select action=op-3 changed=true caffeinate_reaped=true complete=
         let mut proved = RecoveryGate::new();
         assert!(proved.attempt(|| Ok(())));
         assert_eq!(proved.evidence()["proved"], json!(true));
+    }
+
+    fn indicator_row(position: usize, ordinal: usize, output: &str, current: bool, detached: bool, selectable: bool) -> crate::workspace_indicator::IndicatorRow {
+        crate::workspace_indicator::IndicatorRow {
+            position,
+            ordinal,
+            sid: position as u64,
+            current,
+            detached_current: detached,
+            occupancy: crate::workspace_indicator::SpaceOccupancy::Empty,
+            selectable,
+            representative: None,
+            core: Some(crate::workspace_indicator::CoreRowTarget {
+                output: output.to_owned(),
+                workspace: format!("workspace-{output}-{ordinal}"),
+                native_binding: Some(format!("space-{}", 100 + position)),
+                spare: false,
+            }),
+        }
+    }
+
+    fn two_output_groups(pinned: &str) -> String {
+        format!("{pinned};macos-display-2:desktop:1:1:1")
+    }
+
+    fn indicator_line(groups: &str) -> String {
+        format!("{INDICATOR_PREFIX}rows=5 current=2 occupied=0 unknown=0 trailing=0 generation=7 groups={groups} complete=true\n")
+    }
+
+    fn parsed(line: &str) -> IndicatorRecord {
+        latest_indicator_record(line).unwrap().expect("one complete record")
+    }
+
+    /// Offline replay through the product's own assembly + formatter: the
+    /// emitted group grammar must be exactly what the fixture oracle parses.
+    #[test]
+    fn indicator_groups_trace_replays_through_the_product_renderer() {
+        let home = vec![
+            indicator_row(1, 1, "macos-display-1", false, false, true),
+            indicator_row(2, 2, "macos-display-1", true, false, true),
+            indicator_row(3, 3, "macos-display-1", false, false, true),
+            indicator_row(4, 4, "macos-display-1", false, false, true),
+            indicator_row(5, 1, "macos-display-2", true, false, true),
+        ];
+        let rendered = crate::tile::assemble_segment_rows(&home, None, &[], &[], 7, 3);
+        assert_eq!(
+            crate::tile::render_groups(&home, &rendered).to_string(),
+            "macos-display-1:desktop:2:1,2,3,4:1,2,3,4;macos-display-2:desktop:1:1:1"
+        );
+        let detached = vec![
+            indicator_row(1, 1, "macos-display-1", false, false, true),
+            indicator_row(2, 2, "macos-display-1", true, true, true),
+            indicator_row(3, 3, "macos-display-1", false, false, true),
+            indicator_row(4, 4, "macos-display-1", false, false, true),
+            indicator_row(5, 1, "macos-display-2", true, false, true),
+        ];
+        let rendered = crate::tile::assemble_segment_rows(&detached, None, &[], &[], 8, 3);
+        assert_eq!(
+            crate::tile::render_groups(&detached, &rendered).to_string(),
+            "macos-display-1:detached:2:1,2,3,4:1,2,3,4;macos-display-2:desktop:1:1:1"
+        );
+        // A past-nine pinned row stays visible but leaves the selectable list.
+        let disabled = vec![
+            indicator_row(1, 1, "macos-display-1", true, false, true),
+            indicator_row(2, 10, "macos-display-1", false, false, false),
+        ];
+        let rendered = crate::tile::assemble_segment_rows(&disabled, None, &[], &[], 9, 3);
+        assert_eq!(crate::tile::render_groups(&disabled, &rendered).to_string(), "macos-display-1:desktop:1:1,10:1");
+        // The emitted record parses back through the oracle grammar.
+        let line = indicator_line(&crate::tile::render_groups(&home, &rendered_of(&home)).to_string());
+        assert!(matches!(parsed(&line), IndicatorRecord::Render { .. }));
+    }
+
+    fn rendered_of(rows: &[crate::workspace_indicator::IndicatorRow]) -> Vec<crate::ffi::SegmentRow> {
+        crate::tile::assemble_segment_rows(rows, None, &[], &[], 7, 3)
+    }
+
+    #[test]
+    fn indicator_oracle_replays_baseline_entry_away_and_return() {
+        let baseline = IndicatorBaseline::read(
+            &parsed(&indicator_line(&two_output_groups("macos-display-1:desktop:2:1,2,3,4:1,2,3,4"))),
+            "macos-display-1",
+            2,
+            2,
+            4,
+        )
+        .unwrap();
+        assert_eq!(baseline.groups.len(), 2);
+        for (groups, kind, current) in [
+            ("macos-display-1:detached:2:1,2,3,4:1,2,3,4", "detached", 2),
+            ("macos-display-1:desktop:4:1,2,3,4:1,2,3,4", "desktop", 4),
+            ("macos-display-1:detached:2:1,2,3,4:1,2,3,4", "detached", 2),
+        ] {
+            let phase = baseline
+                .phase(&parsed(&indicator_line(&two_output_groups(groups))), "macos-display-1", kind, current)
+                .unwrap();
+            assert_eq!(phase.len(), 2);
+            let pinned = phase.iter().find(|group| group.output == "macos-display-1").unwrap();
+            assert_eq!(pinned.kind, kind);
+            assert_eq!(pinned.current, current);
+            assert_eq!(pinned.visible, [1, 2, 3, 4]);
+        }
+        // Legitimate spare/ring evolution may add a pinned row; both owned
+        // Desktops stay visible and selectable and the other display is
+        // untouched.
+        let grown = baseline
+            .phase(
+                &parsed(&indicator_line(&two_output_groups("macos-display-1:desktop:4:1,2,3,4,5:1,2,3,4,5"))),
+                "macos-display-1",
+                "desktop",
+                4,
+            )
+            .unwrap();
+        assert_eq!(grown[0].visible, vec![1, 2, 3, 4, 5]);
+        assert_eq!(groups_json(&grown).get("count"), Some(&json!(2)));
+        // Empty/unknown groups never prove a target.
+        let empty = parsed(&indicator_line("macos-display-1:unknown:0:-:-;macos-display-2:desktop:1:1:1"));
+        assert!(baseline.phase(&empty, "macos-display-1", "detached", 2).is_err());
+    }
+
+    #[test]
+    fn indicator_oracle_refuses_missing_marker_destination_and_stale_records() {
+        let baseline = IndicatorBaseline::read(
+            &parsed(&indicator_line(&two_output_groups("macos-display-1:desktop:2:1,2,3,4:1,2,3,4"))),
+            "macos-display-1",
+            2,
+            2,
+            4,
+        )
+        .unwrap();
+        let output = "macos-display-1";
+        // Missing secondary output, or a baseline whose group count does not
+        // match the native displays.
+        assert!(baseline
+            .phase(&parsed(&indicator_line("macos-display-1:detached:2:1,2,3,4:1,2,3,4")), output, "detached", 2)
+            .is_err());
+        assert!(IndicatorBaseline::read(
+            &parsed(&indicator_line("macos-display-1:desktop:2:1,2,3,4:1,2,3,4")),
+            output,
+            2,
+            2,
+            4
+        )
+        .is_err());
+        // Wrong detached marker (a Desktop-backed current cannot satisfy the
+        // entry phase).
+        assert!(baseline
+            .phase(&parsed(&indicator_line(&two_output_groups("macos-display-1:desktop:2:1,2,3,4:1,2,3,4"))), output, "detached", 2)
+            .is_err());
+        // Lost destination row: nominal current but the owned Desktop is no
+        // longer selectable.
+        assert!(baseline
+            .phase(&parsed(&indicator_line(&two_output_groups("macos-display-1:desktop:4:1,2,3,4:1,2,3"))), output, "desktop", 4)
+            .is_err());
+        // The other display's own current and rows are pinned to baseline.
+        assert!(baseline
+            .phase(&parsed(&indicator_line("macos-display-1:detached:2:1,2,3,4:1,2,3,4;macos-display-2:desktop:2:1,2:1")), output, "detached", 2)
+            .is_err());
+        assert!(baseline
+            .phase(&parsed(&indicator_line("macos-display-1:detached:2:1,2,3,4:1,2,3,4;macos-display-2:desktop:1:1,2:1")), output, "detached", 2)
+            .is_err());
+        // A later hidden completed render masks an older matching one: the
+        // newest record is the only candidate.
+        let masked = format!(
+            "{}{INDICATOR_PREFIX}hidden reason=core-reply-pending complete=true\n",
+            indicator_line(&two_output_groups("macos-display-1:detached:2:1,2,3,4:1,2,3,4"))
+        );
+        assert!(baseline.phase(&parsed(&masked), output, "detached", 2).is_err());
+        // A newer completed nonmatching render masks an older matching one
+        // just the same.
+        let remasked = format!(
+            "{}{}",
+            indicator_line(&two_output_groups("macos-display-1:detached:2:1,2,3,4:1,2,3,4")),
+            indicator_line(&two_output_groups("macos-display-1:desktop:2:1,2,3,4:1,2,3,4"))
+        );
+        assert!(baseline.phase(&parsed(&remasked), output, "detached", 2).is_err());
+        // An incomplete record is not a record; a complete one this grammar
+        // cannot read refuses outright, and a truncated tail never counts.
+        assert!(indicator_record(&format!("{INDICATOR_PREFIX}rows=2 current=2 complete=true")).is_err());
+        assert!(indicator_record(&indicator_line("macos-display-1:detached:2:1,2,3,4:1,2,3,4").replace("complete=true", "complete=false"))
+            .unwrap()
+            .is_none());
+        let truncated = format!(
+            "{}tiler-macos dev indicator rows=2 current=2 generation=8 groups=macos-display-1:detached",
+            indicator_line(&two_output_groups("macos-display-1:detached:2:1,2,3,4:1,2,3,4"))
+        );
+        assert!(baseline.phase(&parsed(&truncated), output, "detached", 2).is_ok());
+        // Grammar fences: unknown kind/current mismatch, duplicate outputs,
+        // and non-superset selectability refuse at parse.
+        assert!(parse_group("macos-display-1:off:1:1:1").is_err());
+        assert!(parse_group("macos-display-1:unknown:1:1:1").is_err());
+        assert!(parse_group("macos-display-1:desktop:2:1,3:1").is_err());
+        assert!(parse_group("macos-display-1:desktop:4:1,2,3:1,2,3").is_err());
+        assert!(parse_group("macos-display-1:desktop:1:1:1,2").is_err());
+        assert!(parse_ordinals("-").unwrap().is_empty());
+        assert!(indicator_record(&format!("{INDICATOR_PREFIX}rows=1 current=1 generation=8 groups=a:desktop:1:1:1;a:desktop:1:1:1 complete=true")).is_err());
+    }
+
+    #[test]
+    fn entry_foreground_report_requires_exact_member_complete_inventory_and_apply() {
+        let report = "tiler-diag stage=report stamp_us=1 dispatch=4 obs=9 req=4 known=1 foreground=37809_11328 inventory_complete=1 gap=0\n";
+        let apply = "tiler-macos dev detached-apply stamp_us=2 obs=9 out=macos-display-1 current_known=true desktop=- detached=macos-display-1/fullscreen-351 proof_sid=351 proof_home=ws-1\n";
+        let span = format!("{report}{apply}");
+        assert!(entry_foreground_proved(&span, 37809, 11328, "macos-display-1", 351));
+        // The newest complete report is authoritative: a later report with
+        // another/unknown foreground never lets the older match stand.
+        let newer_other = format!(
+            "{span}{}",
+            report.replace("foreground=37809_11328", "foreground=37809_11329")
+        );
+        assert!(!entry_foreground_proved(&newer_other, 37809, 11328, "macos-display-1", 351));
+        let newer_unknown = format!("{span}{}", report.replace("known=1", "known=0"));
+        assert!(!entry_foreground_proved(&newer_unknown, 37809, 11328, "macos-display-1", 351));
+        // The report must be the exact focused member with a complete,
+        // gapless inventory.
+        assert!(!entry_foreground_proved(&span, 37809, 11329, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(&span.replace("known=1", "known=0"), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(&span.replace("foreground=37809_11328", "foreground=-"), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(&span.replace("inventory_complete=1", "inventory_complete=0"), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(&span.replace("gap=0", "gap=1"), 37809, 11328, "macos-display-1", 351));
+        // The apply must corroborate the report's exact observation and
+        // the pinned output's exact detached surface.
+        assert!(!entry_foreground_proved(&format!("{report}{}", apply.replace("obs=9", "obs=10")), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(&format!("{report}{}", apply.replace("fullscreen-351", "fullscreen-352")), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(&format!("{report}{}", apply.replace("out=macos-display-1", "out=macos-display-2")), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(&format!("{report}{}", apply.replace("desktop=-", "desktop=space-21")), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(report, 37809, 11328, "macos-display-1", 351));
+        // A mid-flush tail or a different stage is not an entry report.
+        assert!(!entry_foreground_proved(span.trim_end(), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved(&span.replace("stage=report", "stage=close-report"), 37809, 11328, "macos-display-1", 351));
+        assert!(!entry_foreground_proved("", 37809, 11328, "macos-display-1", 351));
+    }
+
+    #[test]
+    fn redundant_indicator_recheck_accepts_dedup_and_never_an_older_match() {
+        let baseline = IndicatorBaseline::read(
+            &parsed(&indicator_line(&two_output_groups("macos-display-1:desktop:2:1,2,3,4:1,2,3,4"))),
+            "macos-display-1",
+            2,
+            2,
+            4,
+        )
+        .unwrap();
+        let entry = indicator_line(&two_output_groups("macos-display-1:detached:2:1,2,3,4:1,2,3,4"));
+        // The redundant select can leave an unchanged frame deduplicated:
+        // the newest completed record is still the Entry render.
+        assert!(baseline.phase(&parsed(&entry), "macos-display-1", "detached", 2).is_ok());
+        // A newer hidden/one-group/mismatched record supersedes that older
+        // matching render and fails; it is never skipped backwards.
+        let hidden = format!("{entry}{INDICATOR_PREFIX}hidden reason=core-reply-pending complete=true\n");
+        assert!(baseline.phase(&parsed(&hidden), "macos-display-1", "detached", 2).is_err());
+        let one_group = format!("{entry}{}", indicator_line("macos-display-1:detached:2:1,2,3,4:1,2,3,4"));
+        assert!(baseline.phase(&parsed(&one_group), "macos-display-1", "detached", 2).is_err());
+        let mismatched = format!(
+            "{entry}{}",
+            indicator_line(&two_output_groups("macos-display-1:desktop:2:1,2,3,4:1,2,3,4"))
+        );
+        assert!(baseline.phase(&parsed(&mismatched), "macos-display-1", "detached", 2).is_err());
+        let other_changed = format!(
+            "{entry}{}",
+            indicator_line("macos-display-1:detached:2:1,2,3,4:1,2,3,4;macos-display-2:desktop:2:1,2:1")
+        );
+        assert!(baseline.phase(&parsed(&other_changed), "macos-display-1", "detached", 2).is_err());
+        // An incomplete tail is not a newer record; the Entry render stays
+        // the newest completed evidence.
+        let partial = format!("{entry}{INDICATOR_PREFIX}hidden reason=core-reply-pending complete=fal");
+        assert!(baseline.phase(&parsed(&partial), "macos-display-1", "detached", 2).is_ok());
     }
 }

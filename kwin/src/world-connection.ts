@@ -112,6 +112,7 @@ export interface KwinHostCapabilities {
     readonly above: boolean;
     readonly warp: boolean;
     readonly tiledFloatTransfer: boolean;
+    readonly nonOverlayPager: boolean;
     readonly unavailableFacts: ReadonlyArray<string>;
 }
 
@@ -131,6 +132,7 @@ export function defaultKwinCapabilities(nativePerOutput: boolean = false): KwinH
         above: true,
         warp: false,
         tiledFloatTransfer: true,
+        nonOverlayPager: false,
         unavailableFacts: [...KWIN_UNAVAILABLE_FACTS],
     };
 }
@@ -375,7 +377,8 @@ export function buildHandshakeRequest(
         typeof capabilities.nativeSticky !== "boolean" ||
         typeof capabilities.above !== "boolean" ||
         typeof capabilities.warp !== "boolean" ||
-        typeof capabilities.tiledFloatTransfer !== "boolean"
+        typeof capabilities.tiledFloatTransfer !== "boolean" ||
+        typeof capabilities.nonOverlayPager !== "boolean"
     ) {
         return null;
     }
@@ -390,7 +393,7 @@ export function buildHandshakeRequest(
         `"fullscreen":${capabilities.fullscreen},"nativeSticky":${capabilities.nativeSticky},` +
         `"above":${capabilities.above},"warp":${capabilities.warp},` +
         `"tiledFloatTransfer":${capabilities.tiledFloatTransfer},"unavailableFacts":[${facts}],` +
-        `"detachedFullscreenView":false}}`;
+        `"detachedFullscreenView":false,"nonOverlayPager":${capabilities.nonOverlayPager}}}`;
     if (utf8ByteLength(out) > WORLD_MAX_REQUEST_BYTES) {
         return null;
     }

@@ -38,7 +38,7 @@ fn handshake_req(adapter: &str, req: &str) -> String {
           \"birthClear\":false,\"nativeSelectorScope\":\"per-output\",\
           \"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\
           \"nativeSticky\":true,\"above\":false,\"warp\":false,\
-          \"tiledFloatTransfer\":false,\"unavailableFacts\":[]}}}}"
+          \"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}}}"
     )
 }
 

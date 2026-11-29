@@ -160,10 +160,14 @@ leg if needed. Do not extend the leg to ordinary application windows.
    While topology is unproven, no stale target may be actionable. If no
    ambiguous transient is visible, rely on the offline refusal regression.
 4. In a separate user-run fullscreen check with an owned fixture window,
-   verify the native item does not intrude on the fullscreen surface;
-   after exit verify fresh current markers and no stale click targets.
-   Check native menu usability and note if crowding hides the status item.
-   This does not replace separate real-game acceptance.
+   fullscreen the Home member without exiting its workspace. Reveal the
+   OS-managed menu bar and verify Home is highlighted, Away remains listed,
+   and the other display's group is unchanged. Click Away, then Home; use
+   native readback to distinguish exact Desktop arrival from return to the
+   original fullscreen Space. Repeat with one display; the item should have
+   no separator. The item must not add a fullscreen overlay; report if the
+   native menu bar or crowding prevents clicking. This does not replace
+   separate real-game acceptance.
 5. Stop the scoped owner and fixture, restore the arrangement and the
    starting desktop on each output, and remove only the owned test desktops.
    Verify no pager, owned window, helper, or recovery residue remains. Report

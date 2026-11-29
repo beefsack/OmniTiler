@@ -110,6 +110,7 @@
             "tiledFloatTransfer": true,
             "unavailableFacts": [],
             "detachedFullscreenView": false,
+            "nonOverlayPager": false,
             "warp": true,
             "windowSuppression": true
           },

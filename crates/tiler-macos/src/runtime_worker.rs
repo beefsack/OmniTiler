@@ -2433,6 +2433,7 @@ mod arrival_capture_dedupe_tests {
             last_presentation: crate::runtime::empty_world_presentation_v4(),
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
+            last_detached_currents: Vec::new(),
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,

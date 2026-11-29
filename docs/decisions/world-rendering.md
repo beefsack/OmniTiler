@@ -36,11 +36,11 @@
 - Evidence: [Stage 5 outcome](../changes/kde-world-v2-port.md#stage-5-renderer-causal-freshness-accepted-offline-2026-10-27).
 
 ### Focused-fullscreen presentation suspension
-- Decision: unconditionally suppress borders, underlays, overlays and drop preview on the output whose focused surface is fullscreen, on every platform. Require truthful fullscreen facts, no app/game/size heuristics. Decision (User 2026-11-28): presentation suspension does not gate ordinary explicit commands or grant native hide/show authority; honor the existing [workspace and layout](window-state.md#fullscreen-workspace-and-layout-actions) and [send](window-state.md#workspace-sends-of-fullscreenmaximized-members) fences. Publish the suspended output and remaining-output pager content; KDE drops matching previews and invalidates native surfaces on entry/exit. Game suspension is separate.
-- Why: not recorded.
+- Decision: Require truthful focused-fullscreen facts, including unmanaged foregrounds; no app/game/size heuristics. Publish `suspendedOutput` unconditionally on every platform and suspend that output's border, underlay, overlay, drop preview and pager window miniatures. Omit that output from `pager` unless the host declares the static capability `nonOverlayPager: true` for a pager hosted in non-overlay OS chrome. In that case retain its logical workspace ring for selection with `windows: []`, `containsFocused: false`, and `current: false` on all rows whenever a detached fullscreen surface is current. KDE drops matching previews and invalidates native surfaces on entry/exit. Game suspension is separate. Decision (User 2026-11-28): presentation suspension does not gate ordinary explicit commands or grant native hide/show authority; honor the existing [workspace and layout](window-state.md#fullscreen-workspace-and-layout-actions) and [send](window-state.md#workspace-sends-of-fullscreenmaximized-members) fences.
+- Why: App-drawn pager overlays must not paint over fullscreen content. An OS-hosted pager can remain usable when the OS reveals its chrome without restoring app-drawn surfaces or miniatures.
 - Assumes / revisit if: each host supplies truthful fullscreen facts; no app-name or size heuristics.
 - Rejected: construction opt-in and Windows all-output `paused` lane. Alt+Enter remains unbound; fullscreen-exit command is separate.
-- Status: active, 2026-10-31
+- Status: active, amended 2026-11-29
 - Evidence: [contract](../changes/kde-world-v2-port.md#focused-fullscreen-presentation-suspension-2026-10-27), [window-state commands](contract.md#window-state-commands-r14).
 
 ### Membership and immediate eligibility

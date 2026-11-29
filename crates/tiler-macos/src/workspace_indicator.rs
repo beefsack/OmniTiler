@@ -196,6 +196,14 @@ pub struct IndicatorRow {
     /// rows. Freshness fence only — never the actuation target.
     pub sid: u64,
     pub current: bool,
+    /// True when `current` comes from the proven detached fullscreen home
+    /// (see [`DetachedIndicatorCurrent`]), never from a pager Desktop
+    /// current row. Display-only: it never claims the covered Desktop is
+    /// physically current and never changes the click target (the bound
+    /// Desktop SID stays the freshness anchor). Lives in the render model
+    /// so evidence can distinguish a detached-backed highlight from a
+    /// Desktop one even when both paint the same ordinal.
+    pub detached_current: bool,
     pub occupancy: SpaceOccupancy,
     pub selectable: bool,
     /// Deterministic representative bundle ID for the icons flag (`None`
@@ -222,6 +230,207 @@ pub struct CoreRowTarget {
     pub spare: bool,
 }
 
+/// One proven detached-fullscreen highlight source for the menu-bar
+/// indicator: the exact detached surface showing on one output plus the
+/// unique retained logical workspace home of its grounded member.
+///
+/// This is display evidence only. It never marks the covered Desktop row
+/// physically current, never becomes a click target (the row keeps its
+/// bound Desktop SID as the freshness anchor and the existing
+/// `IndicatorSelectWorkspace` exact-id route as the action), and never
+/// adds a Space to the ring. Produced by
+/// [`detached_indicator_currents`] from one coherent accepted observation
+/// and the applied reply published for it, then consumed only when the
+/// fresh live row still reads exactly this output's `sid` as detached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedIndicatorCurrent {
+    pub output: String,
+    pub sid: u64,
+    pub workspace: String,
+}
+
+/// Change-only developer trace of the detached-highlight proof gate: a
+/// live detached row that yields no highlight names the first evidence leg
+/// that withheld it. Gated by the existing opt-in cause diagnostic
+/// (`TILER_MACOS_STAGE_TIMING=1`); disabled costs one cached flag load.
+/// Only the output key, a numeric SID, and a fixed token are printed (never
+/// titles, content, or input facts), and only distinct decisions are
+/// remembered, so the trace stays bounded.
+static DETACHED_GATE_LAST: std::sync::Mutex<Vec<(String, u64, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Last projected decision per output, separate from the apply-gate cache.
+/// Entry and Return can repeat an identical refusal after Away; recording
+/// transitions instead of all seen reasons keeps that recurrence visible.
+static DETACHED_PROJECTION_LAST: std::sync::Mutex<Vec<(String, u64, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn note_detached_gate(output: &str, sid: u64, reason: &'static str) {
+    if !crate::diag_cause::enabled() {
+        return;
+    }
+    let mut last = DETACHED_GATE_LAST
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if last
+        .iter()
+        .any(|row| row.0 == output && row.1 == sid && row.2 == reason)
+    {
+        return;
+    }
+    if last.len() >= 8 {
+        last.remove(0);
+    }
+    last.push((output.to_owned(), sid, reason));
+    eprintln!("tiler-macos dev detached-proof output={output} sid={sid} reason={reason}");
+}
+
+fn note_projection_gate(output: &str, sid: u64, reason: &'static str) {
+    if !crate::diag_cause::enabled() {
+        return;
+    }
+    let mut last = DETACHED_PROJECTION_LAST
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some(entry) = last.iter_mut().find(|entry| entry.0 == output) {
+        if (entry.1, entry.2) == (sid, reason) {
+            return;
+        }
+        (entry.1, entry.2) = (sid, reason);
+    } else {
+        if last.len() >= 32 {
+            last.remove(0);
+        }
+        last.push((output.to_owned(), sid, reason));
+    }
+    eprintln!(
+        "tiler-macos dev detached-projection stamp_us={} output={output} sid={sid} reason={reason}",
+        crate::stage_timing::now_us()
+    );
+}
+
+fn clear_detached_gate(output: &str, sid: u64) {
+    if !crate::diag_cause::enabled() {
+        return;
+    }
+    let mut last = DETACHED_GATE_LAST
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    last.retain(|row| !(row.0 == output && row.1 == sid));
+}
+
+/// Resolve the indicator's detached-fullscreen highlights from one
+/// coherent accepted observation (`native`) and the applied reply published
+/// for it (`windows`). A row is produced only when:
+///
+/// - the observation names one readable detached physical current for an
+///   output (`current_known`, no `current_native`, exact
+///   `detached_current`, owned by that output) whose surface id carries a
+///   numeric SID;
+/// - at least one accepted window fact names that exact surface on that
+///   output (`detached_surface`, grounded output); and
+/// - every such fact the reply publishes a homed `WindowDesire` for names
+///   the SAME non-empty logical workspace on the same output.
+///
+/// Members with no reply row (born fullscreen, unhomed, or held without a
+/// published home) are skipped exactly like the core's unique-home rule;
+/// several distinct homes, a contradictory Desktop current, an invalid
+/// surface id, or conflicting observation rows for one output produce
+/// nothing for that output. The caller must still match the fresh live
+/// detached SID before using a row: a proof from an older reply never
+/// highlights a moved surface.
+#[must_use]
+pub fn detached_indicator_currents(
+    native: &[tiler_core::world_report::NativeObservation],
+    facts: &[tiler_core::world_report::WindowFact],
+    windows: &[tiler_core::world_report::WindowDesire],
+) -> Vec<DetachedIndicatorCurrent> {
+    let mut out = Vec::new();
+    for row in native {
+        let Some(surface) = row.detached_current.as_ref() else {
+            // Ordinary Desktop rows carry no detached surface: no trace.
+            continue;
+        };
+        let output = surface.output.0.as_str();
+        let sid = crate::runtime_types::detached_sid(surface);
+        if !row.current_known || row.current_native.is_some() {
+            // The surface disagrees with this row's current legs; the row
+            // contract itself is broken, so nothing can be proven from it.
+            note_detached_gate(output, sid.unwrap_or(0), "incoherent-current");
+            continue;
+        }
+        let Some(sid) = sid else {
+            note_detached_gate(output, 0, "invalid-surface");
+            continue;
+        };
+        if surface.output != row.output
+            || native.iter().filter(|peer| peer.output == row.output).nth(1).is_some()
+        {
+            note_detached_gate(output, sid, "ambiguous-native-row");
+            continue;
+        }
+        let mut home: Option<&str> = None;
+        let mut ambiguous = false;
+        // Split the failure legs: no accepted fact even names the surface
+        // (`no-surface-fact`) versus a fact names it but its output,
+        // fullscreen, or native-workspace shape disagrees
+        // (`invalid-member-fact`).
+        let mut surface_fact = false;
+        let mut member_fact = false;
+        for fact in facts {
+            if fact.detached_surface.as_ref() != Some(surface) {
+                continue;
+            }
+            surface_fact = true;
+            if fact.output.as_ref() != Some(&surface.output)
+                || fact.fullscreen != Some(true)
+                || fact.native_workspace != tiler_core::world_report::NativeWorkspaceFact::Null
+            {
+                continue;
+            }
+            member_fact = true;
+            let Some(desire) = windows
+                .iter()
+                .find(|desire| desire.lifetime == fact.window)
+            else {
+                continue;
+            };
+            if desire.output != surface.output || desire.workspace.is_empty() {
+                continue;
+            }
+            match home {
+                None => home = Some(desire.workspace.as_str()),
+                Some(existing) if existing == desire.workspace => {}
+                Some(_) => {
+                    ambiguous = true;
+                    break;
+                }
+            }
+        }
+        if ambiguous {
+            note_detached_gate(output, sid, "ambiguous-home");
+        } else if let Some(home) = home {
+            clear_detached_gate(output, sid);
+            out.push(DetachedIndicatorCurrent {
+                output: output.to_owned(),
+                sid,
+                workspace: home.to_owned(),
+            });
+        } else if !surface_fact {
+            // The detached roster/report evidence never reached this reply.
+            note_detached_gate(output, sid, "no-surface-fact");
+        } else if !member_fact {
+            note_detached_gate(output, sid, "invalid-member-fact");
+        } else {
+            // A valid member fact is here but the reply publishes no
+            // unique homed desire for its lifetime (unhomed, empty, or
+            // wrong output).
+            note_detached_gate(output, sid, "no-desire");
+        }
+    }
+    out
+}
+
 /// The cached view-model the main thread applies change-only to the native
 /// status item. `visible == false` means no status item (off mode or a
 /// refused multi-display/zero-display topology) with the explicit reason in
@@ -241,6 +450,27 @@ pub struct IndicatorProjection {
     /// never guessed: the menu toggle disables itself instead of offering
     /// a mode the reply does not name.
     pub tiling: Option<tiler_core::world_report::TilingMode>,
+}
+
+/// The detached-fullscreen evidence admitted for one output's pager
+/// screen in the current projection frame.
+///
+/// `Unhomed` is a valid detached currency with no unique in-ring retained
+/// home (the member was born fullscreen, is unhomed, or its Home left the
+/// ring): the covered Desktop is not physically current, but the display's
+/// live bound Desktop rows remain ordinary selectable rows with no current
+/// row, no tiling state, and no armed spare. `Current` mode hides that
+/// group until a Home is proven. An incoherent live pair (zero/moved SID,
+/// surface still in the user ring) never reaches here: that group
+/// safe-hides as stale evidence.
+#[derive(Debug, Clone, Copy)]
+enum DetachedScreen<'a> {
+    /// No valid detached currency on this output: ordinary Desktop current.
+    Desktop,
+    /// Valid detached currency plus this reply's unique in-ring Home.
+    Homed(&'a DetachedIndicatorCurrent),
+    /// Valid detached currency without a unique in-ring Home.
+    Unhomed,
 }
 
 /// Project one indicator frame. `spaces` is the display's native-order user
@@ -301,6 +531,7 @@ pub fn project_indicator(
             ordinal: position,
             sid: *sid,
             current: *sid == current,
+            detached_current: false,
             occupancy: occupancy(*sid),
             // The armed select range is `1..=9` (see
             // `is_armed_select`): further ordinals are shown, never
@@ -349,7 +580,23 @@ pub fn project_indicator(
 /// native row for this single output (its last SID anchors the spare and
 /// its Space inventory proves or drops every bound row) — never an
 /// actuation target; `occupancy`/`representative` resolve over bound
-/// native SIDs (unbound rows read `Unknown` with no representative).
+/// native SIDs (unbound rows read `Unknown` with no representative);
+/// `detached` carries the reply's proven detached-fullscreen homes.
+///
+/// When the fresh live row reads the display's detached fullscreen surface
+/// as current, the pager deliberately carries no Desktop current row (the
+/// covered Desktop is not physically current). The only highlight admitted
+/// then is the unique retained home whose `sid` matches that exact live
+/// detached surface and whose id is a row of this screen; it is marked
+/// [`IndicatorRow::detached_current`] and never claims Desktop currency.
+/// A coherent detached live row with no matching/unique in-ring home is
+/// still valid currency in `All`: its live bound Desktop rows stay
+/// selectable with no current row, no tiling state, and no armed spare;
+/// `Current` mode hides that group until a home is proven. An incoherent
+/// live pair (zero/moved SID, surface still in the user ring) safe-hides
+/// instead of painting a stale highlight. Desktop-only callers pass an
+/// empty `detached` slice.
+#[allow(clippy::too_many_arguments)]
 pub fn project_core_indicator(
     screens: &[tiler_core::world_presentation::PagerScreen],
     desires: &[tiler_core::world_report::WorkspaceDesire],
@@ -358,6 +605,7 @@ pub fn project_core_indicator(
     occupancy: &dyn Fn(u64) -> SpaceOccupancy,
     representative: &dyn Fn(u64) -> Option<String>,
     native: &crate::workspace_select::SelectionSnapshot,
+    detached: &[DetachedIndicatorCurrent],
 ) -> Result<IndicatorProjection, String> {
     if mode == IndicatorMode::Off {
         return Ok(IndicatorProjection {
@@ -401,14 +649,85 @@ pub fn project_core_indicator(
             tiling: None,
         });
     }
+    // The exact live detached surface plus the coherent reply's unique
+    // retained home for it: the only pair admitted to highlight while a
+    // fullscreen Space covers this display. A coherent live detached pair
+    // without that Home is still real detached currency: the covered
+    // Desktop is not painted current, but its live bound rows stay
+    // selectable and the unproven highlight is withheld. An incoherent
+    // live pair (or a live Desktop/detached contradiction) safe-hides:
+    // never paint a Desktop as current on weaker evidence.
+    let detached_state = if let Some(sid) = native.detached {
+        let coherent = sid != 0 && native.current == sid && !native.spaces.contains(&sid);
+        let home = coherent
+            .then(|| {
+                detached
+                    .iter()
+                    .find(|home| home.output == screen.output && home.sid == sid)
+            })
+            .flatten()
+            .filter(|home| {
+                screen
+                    .workspaces
+                    .iter()
+                    .any(|row| row.id == home.workspace)
+            });
+        match (coherent, home) {
+            (true, Some(home)) => DetachedScreen::Homed(home),
+            (true, None) => {
+                note_projection_gate(
+                    screen.output.as_str(),
+                    sid,
+                    "projection-single-detached-unhomed",
+                );
+                if mode == IndicatorMode::Current {
+                    return Ok(IndicatorProjection {
+                        visible: false,
+                        hidden_reason: Some(format!(
+                            "detached fullscreen current on output {} has no unique retained workspace row; refusing an unprovable highlight",
+                            screen.output
+                        )),
+                        title: String::new(),
+                        rows: Vec::new(),
+                        tiling: None,
+                    });
+                }
+                DetachedScreen::Unhomed
+            }
+            (false, _) => {
+                note_projection_gate(
+                    screen.output.as_str(),
+                    sid,
+                    "projection-single-detached-unproven",
+                );
+                return Ok(IndicatorProjection {
+                    visible: false,
+                    hidden_reason: Some(format!(
+                        "detached fullscreen current on output {} has no unique retained workspace row; refusing an unprovable highlight",
+                        screen.output
+                    )),
+                    title: String::new(),
+                    rows: Vec::new(),
+                    tiling: None,
+                });
+            }
+        }
+    } else {
+        DetachedScreen::Desktop
+    };
     let native_last = native.spaces.last().copied().unwrap_or(0);
-    let (mut rows, current_ordinal, tiling) = project_core_screen_rows(
+    let CoreScreenRows {
+        mut rows,
+        current_ordinal,
+        tiling,
+    } = project_core_screen_rows(
         screen,
         desires,
         mode,
         occupancy,
         representative,
         native_last,
+        detached_state,
     )?;
     // The live row decides which retained core identities still name a
     // native Space: drop vanished/rehomed bindings and orphan unbound
@@ -424,6 +743,9 @@ pub fn project_core_indicator(
         live
     });
     if rows.is_empty() {
+        if let Some(sid) = native.detached {
+            note_projection_gate(&screen.output, sid, "projection-no-live-bindings");
+        }
         return Ok(IndicatorProjection {
             visible: false,
             hidden_reason: Some(
@@ -435,7 +757,12 @@ pub fn project_core_indicator(
             tiling: None,
         });
     }
-    if !current_live {
+    // A valid unhomed detached group has no current row by construction;
+    // every other state still requires the core current to be live.
+    if !current_live && !matches!(detached_state, DetachedScreen::Unhomed) {
+        if let Some(sid) = native.detached {
+            note_projection_gate(&screen.output, sid, "projection-stale-current");
+        }
         return Ok(IndicatorProjection {
             visible: false,
             hidden_reason: Some(
@@ -450,13 +777,31 @@ pub fn project_core_indicator(
     for (index, row) in rows.iter_mut().enumerate() {
         row.position = index + 1;
     }
+    let (sid, reason) = match detached_state {
+        DetachedScreen::Homed(_) => (
+            native.detached.unwrap_or(0),
+            "projection-rendered-detached",
+        ),
+        DetachedScreen::Unhomed => (
+            native.detached.unwrap_or(0),
+            "projection-rendered-detached-unhomed",
+        ),
+        DetachedScreen::Desktop => (0, "projection-rendered-desktop"),
+    };
+    note_projection_gate(&screen.output, sid, reason);
     Ok(IndicatorProjection {
         visible: true,
         hidden_reason: None,
-        title: current_ordinal.to_string(),
+        title: current_ordinal.map_or_else(String::new, |ordinal| ordinal.to_string()),
         rows,
         tiling,
     })
+}
+
+struct CoreScreenRows {
+    rows: Vec<IndicatorRow>,
+    current_ordinal: Option<usize>,
+    tiling: Option<tiler_core::world_report::TilingMode>,
 }
 
 /// Shared per-screen core row builder: one applied-reply pager screen's
@@ -468,9 +813,16 @@ pub fn project_core_indicator(
 /// spare designation, pending-row disabling, and the armed range can never
 /// drift between the single- and multi-display paths.
 ///
-/// Returns the rows, the current row's 1-based ordinal, and the retained
-/// planner mode of the CURRENT workspace (`None` when the reply does not
-/// name it — never guessed).
+/// Returns the rows, the current row's 1-based ordinal (`None` for a
+/// valid unhomed detached group, which has no current row), and the
+/// retained planner mode of the CURRENT workspace (`None` when the reply
+/// does not name it — never guessed). `detached` is the caller-classified
+/// detached evidence for this exact screen: [`DetachedScreen::Homed`] must
+/// carry NO Desktop current (the core deliberately leaves it unmarked
+/// under a detached surface) and that home row becomes the current row
+/// marked [`IndicatorRow::detached_current`]; [`DetachedScreen::Unhomed`]
+/// renders the same no-Desktop-current rows with no highlight, no tiling
+/// state, and no armed spare.
 fn project_core_screen_rows(
     screen: &tiler_core::world_presentation::PagerScreen,
     desires: &[tiler_core::world_report::WorkspaceDesire],
@@ -478,14 +830,8 @@ fn project_core_screen_rows(
     occupancy: &dyn Fn(u64) -> SpaceOccupancy,
     representative: &dyn Fn(u64) -> Option<String>,
     native_last: u64,
-) -> Result<
-    (
-        Vec<IndicatorRow>,
-        usize,
-        Option<tiler_core::world_report::TilingMode>,
-    ),
-    String,
-> {
+    detached: DetachedScreen<'_>,
+) -> Result<CoreScreenRows, String> {
     let mut seen = std::collections::BTreeSet::new();
     for workspace in &screen.workspaces {
         if workspace.ordinal == 0 || !seen.insert(workspace.ordinal) {
@@ -495,14 +841,57 @@ fn project_core_screen_rows(
             ));
         }
     }
-    let Some(current_workspace) = screen.workspaces.iter().find(|row| row.current) else {
-        return Err(format!(
-            "workspace row/current identity unprovable for output {}",
-            screen.output
-        ));
+    let current_workspace = match detached {
+        DetachedScreen::Homed(home) => {
+            if screen.workspaces.iter().any(|row| row.current) {
+                return Err(format!(
+                    "detached fullscreen current on output {} contradicts a pager Desktop current; refusing an ambiguous highlight",
+                    screen.output
+                ));
+            }
+            Some(
+                screen
+                    .workspaces
+                    .iter()
+                    .find(|row| row.id == home.workspace)
+                    .ok_or_else(|| {
+                        format!(
+                            "detached fullscreen current on output {} names no pager workspace row; refusing an unprovable highlight",
+                            screen.output
+                        )
+                    })?,
+            )
+        }
+        DetachedScreen::Unhomed => {
+            // A Desktop current under a valid detached surface is a
+            // contradiction; without one the group renders no highlight.
+            if screen.workspaces.iter().any(|row| row.current) {
+                return Err(format!(
+                    "detached fullscreen current on output {} contradicts a pager Desktop current; refusing an ambiguous highlight",
+                    screen.output
+                ));
+            }
+            None
+        }
+        DetachedScreen::Desktop => Some(
+            screen
+                .workspaces
+                .iter()
+                .find(|row| row.current)
+                .ok_or_else(|| {
+                    format!(
+                        "workspace row/current identity unprovable for output {}",
+                        screen.output
+                    )
+                })?,
+        ),
     };
-    let current_ordinal = usize::try_from(current_workspace.ordinal)
-        .map_err(|_| "workspace row/core ordinal identity unprovable".to_owned())?;
+    let current_ordinal = current_workspace
+        .map(|workspace| {
+            usize::try_from(workspace.ordinal)
+                .map_err(|_| "workspace row/core ordinal identity unprovable".to_owned())
+        })
+        .transpose()?;
     let mut rows = Vec::with_capacity(screen.workspaces.len());
     for workspace in &screen.workspaces {
         let ordinal = usize::try_from(workspace.ordinal)
@@ -523,7 +912,9 @@ fn project_core_screen_rows(
         // as unbound pending (never guess a desktop from a malformed
         // binding).
         let bound = bound_sid.is_some();
-        if mode == IndicatorMode::Current && !workspace.current && !spare {
+        let detached_current = matches!(detached, DetachedScreen::Homed(home) if home.workspace == workspace.id);
+        let current = workspace.current || detached_current;
+        if mode == IndicatorMode::Current && !current && !spare {
             continue;
         }
         let (anchor, row_occupancy, row_representative) = if bound {
@@ -552,13 +943,16 @@ fn project_core_screen_rows(
             position: ordinal,
             ordinal,
             sid: anchor,
-            current: workspace.current,
+            current,
+            detached_current,
             occupancy: row_occupancy,
             // Unbound non-spare rows never arm (both projection callers
             // drop them as orphans with no live native Space to prove);
             // ordinals past the armed `1..=9` range stay disabled like
-            // native rows. The spare selects exactly like a bound row.
-            selectable: (bound || spare) && ordinal <= 9,
+            // native rows. Creation is not offered during detached
+            // fullscreen, homed or unhomed: the spare never arms.
+            selectable: (bound || (spare && matches!(detached, DetachedScreen::Desktop)))
+                && ordinal <= 9,
             representative: row_representative,
             core: Some(CoreRowTarget {
                 output: screen.output.clone(),
@@ -568,17 +962,22 @@ fn project_core_screen_rows(
             }),
         });
     }
-    Ok((
+    Ok(CoreScreenRows {
         rows,
         current_ordinal,
         // The menu toggle renders the retained planner mode of the
         // CURRENT workspace only: a reply without its desire row leaves
-        // it unproven (never guessed).
-        desires
-            .iter()
-            .find(|row| row.output.0 == screen.output && row.id == current_workspace.id)
-            .map(|row| row.tiling_mode),
-    ))
+        // it unproven (never guessed). A detached-backed or unhomed
+        // detached group has no physically current Desktop, so the toggle
+        // stays unoffered even when a desire names a mode.
+        tiling: match current_workspace {
+            Some(current) if matches!(detached, DetachedScreen::Desktop) => desires
+                .iter()
+                .find(|row| row.output.0 == screen.output && row.id == current.id)
+                .map(|row| row.tiling_mode),
+            _ => None,
+        },
+    })
 }
 
 /// Whether one projected core row is still proven by the live native row.
@@ -662,6 +1061,14 @@ fn sid_uniquely_owned(
 /// `tiling` is `None` and the toggle renders disabled instead of inventing
 /// a target. Native spare creation likewise stays single-display; grouped
 /// multi-display spare rows render disabled.
+///
+/// `detached` carries the same reply's proven detached-fullscreen homes. A
+/// live detached group uses only its exact matching, in-ring home as the
+/// highlight; valid detached currency without that home keeps its live
+/// bound rows selectable with no current row in `All` (and hides that group
+/// alone in `Current`), while an incoherent live pair safe-hides THAT group
+/// alone (no Desktop current is invented). Other displays keep their own
+/// proven current rows. Desktop-only callers pass an empty slice.
 #[allow(clippy::too_many_arguments)]
 pub fn project_grouped_core_indicator(
     screens: &[tiler_core::world_presentation::PagerScreen],
@@ -672,6 +1079,7 @@ pub fn project_grouped_core_indicator(
     mode: IndicatorMode,
     occupancy: &dyn Fn(u64) -> SpaceOccupancy,
     representative: &dyn Fn(u64) -> Option<String>,
+    detached: &[DetachedIndicatorCurrent],
 ) -> Result<IndicatorProjection, String> {
     let hidden = |reason: String| IndicatorProjection {
         visible: false,
@@ -707,38 +1115,147 @@ pub fn project_grouped_core_indicator(
     for index in order {
         let display = &ns[index];
         if display.cg_id == 0 {
+            note_projection_gate("-", 0, "projection-no-display-id");
             continue;
         }
+        let output = crate::topology::output_key(display.cg_id);
         let Some(uuid) = display.uuid.as_deref() else {
             // Unreadable display identity: this group's output-to-Space
             // scope is unproven, so it safe-hides alone.
+            note_projection_gate(&output, 0, "projection-missing-uuid");
             continue;
         };
-        let output = crate::topology::output_key(display.cg_id);
         let Some(screen) = screens.iter().find(|screen| screen.output == output) else {
             // No core pager content for this display (for example a
             // suspended output): no group is invented.
+            note_projection_gate(&output, 0, "projection-no-pager-screen");
             continue;
         };
         if screen.workspaces.is_empty() {
+            note_projection_gate(&output, 0, "projection-no-workspaces");
             continue;
         }
         let Ok(row_index) = crate::topology::unique_row_for_display(rows, uuid) else {
+            note_projection_gate(&output, 0, "projection-nonunique-native-row");
             continue;
         };
         let Some(user) = user_rows.get(row_index).and_then(Option::as_ref) else {
+            note_projection_gate(&output, 0, "projection-no-user-row");
             continue;
         };
+        // Exact live detached surface plus this reply's unique in-ring
+        // home: the only evidence admitted to highlight a covered Desktop.
+        // A coherent live detached pair without that home is still real
+        // detached currency: in `All` the group keeps its live bound rows
+        // with no current/highlight, and in `Current` the group hides until
+        // a home is proven. An incoherent pair safe-hides THIS group; other
+        // displays keep their own.
+        let live_sid = user.detached.unwrap_or(0);
+        let detached_state = match user.detached {
+            Some(sid) if sid != 0 && sid == user.current && !user.spaces.contains(&sid) => {
+                let home = detached.iter().find(|home| {
+                    home.output == output
+                        && home.sid == sid
+                        && screen
+                            .workspaces
+                            .iter()
+                            .any(|row| row.id == home.workspace)
+                });
+                match home {
+                    Some(home) => DetachedScreen::Homed(home),
+                    None => {
+                        // Keep the existing all-predicate join; these
+                        // checks only name which leg of it withheld the
+                        // highlight, and only when the diagnostic is
+                        // enabled.
+                        if crate::diag_cause::enabled() {
+                            if !detached.iter().any(|home| home.output == output) {
+                                note_projection_gate(
+                                    &output,
+                                    live_sid,
+                                    "projection-no-joined-proof",
+                                );
+                            } else if !detached
+                                .iter()
+                                .any(|home| home.output == output && home.sid == sid)
+                            {
+                                note_projection_gate(
+                                    &output,
+                                    live_sid,
+                                    "projection-proof-sid-mismatch",
+                                );
+                            } else {
+                                note_projection_gate(
+                                    &output,
+                                    live_sid,
+                                    "projection-home-not-in-ring",
+                                );
+                            }
+                        }
+                        if mode == IndicatorMode::Current {
+                            continue;
+                        }
+                        DetachedScreen::Unhomed
+                    }
+                }
+            }
+            Some(_) => {
+                note_projection_gate(
+                    &output,
+                    live_sid,
+                    "projection-incoherent-detached-current",
+                );
+                continue;
+            }
+            // The native row may reach Away before the core reply does.
+            // A Desktop live row over a cached pager screen with no current
+            // row proves no Desktop currency yet: skip that group alone,
+            // regardless of any retained detached proof, and never fail the
+            // whole render.
+            None if !screen.workspaces.iter().any(|row| row.current) => {
+                note_projection_gate(
+                    &output,
+                    live_sid,
+                    "projection-retained-proof-no-desktop-current",
+                );
+                continue;
+            }
+            None => DetachedScreen::Desktop,
+        };
+        // A coherent live detached pair over a cached pager screen that
+        // still names a Desktop current is contradictory. Fail closed for
+        // THIS group only so the other outputs' proven groups survive (the
+        // single-display caller still refuses outright).
+        if matches!(
+            detached_state,
+            DetachedScreen::Homed(_) | DetachedScreen::Unhomed
+        ) && screen.workspaces.iter().any(|row| row.current)
+        {
+            note_projection_gate(
+                &output,
+                live_sid,
+                "projection-detached-desktop-contradiction",
+            );
+            continue;
+        }
+        let detached_unhomed = matches!(detached_state, DetachedScreen::Unhomed);
         let native_last = user.spaces.last().copied().unwrap_or(0);
-        let (mut group_rows, current_ordinal, mut tiling) = project_core_screen_rows(
+        let CoreScreenRows {
+            rows: mut group_rows,
+            current_ordinal,
+            mut tiling,
+        } = project_core_screen_rows(
             screen,
             desires,
             mode,
             occupancy,
             representative,
             native_last,
-        )?;
+            detached_state,
+        )
+        .inspect_err(|_| note_projection_gate(&output, live_sid, "projection-core-row-refused"))?;
         if group_rows.is_empty() {
+            note_projection_gate(&output, live_sid, "projection-no-group-rows");
             continue;
         }
         // The applied reply is authoritative for the group's identity, but
@@ -756,16 +1273,27 @@ pub fn project_grouped_core_indicator(
             .and_then(|row| row.core.as_ref())
             .and_then(|core| core.native_binding.as_deref())
             .and_then(crate::workspace_select::parse_native_binding);
-        let current_stale = !core_current.is_some_and(|sid| sid == user.current && proves(sid));
+        // A detached-backed current is proven by its own bound Desktop row
+        // (the live SID/ownership fence), never by equality with the
+        // detached surface SID. A valid unhomed detached group carries no
+        // current row at all, so it is not a stale core current: its live
+        // bound rows stay selectable and only the highlight is withheld.
+        let current_stale = !detached_unhomed
+            && !core_current.is_some_and(|sid| {
+                (matches!(detached_state, DetachedScreen::Homed(_)) || sid == user.current)
+                    && proves(sid)
+            });
         if current_stale {
             group_rows.retain(|row| core_row_is_live(row, &proves));
             if group_rows.is_empty() {
+                note_projection_gate(&output, live_sid, "projection-no-live-bindings");
                 // Nothing native-backed survives here: no group, no
                 // phantom numbers.
                 continue;
             }
             for row in &mut group_rows {
                 row.current = false;
+                row.detached_current = false;
                 row.occupancy = SpaceOccupancy::Unknown;
                 row.selectable = false;
                 row.sid = 0;
@@ -774,12 +1302,24 @@ pub fn project_grouped_core_indicator(
         } else {
             group_rows.retain(|row| core_row_is_live(row, &proves));
             if group_rows.is_empty() {
+                note_projection_gate(&output, live_sid, "projection-no-live-bindings");
                 continue;
             }
         }
+        if current_stale {
+            note_projection_gate(&output, live_sid, "projection-stale-current");
+        } else if detached_unhomed {
+            note_projection_gate(&output, live_sid, "projection-rendered-detached-unhomed");
+        } else if matches!(detached_state, DetachedScreen::Homed(_)) {
+            note_projection_gate(&output, live_sid, "projection-rendered-detached");
+        } else {
+            note_projection_gate(&output, live_sid, "projection-rendered-desktop");
+        }
         groups += 1;
         if !current_stale {
-            only_group = Some((current_ordinal, tiling));
+            // A valid unhomed group has no current ordinal, so it never
+            // names the single-group title or tiling target.
+            only_group = current_ordinal.map(|current_ordinal| (current_ordinal, tiling));
         }
         let first_slot = projected.len() + 1;
         for (offset, mut row) in group_rows.into_iter().enumerate() {
@@ -788,6 +1328,7 @@ pub fn project_grouped_core_indicator(
         }
     }
     if projected.is_empty() {
+        note_projection_gate("-", 0, "projection-no-projected-rows");
         return Ok(hidden(
             "no provable core pager group: no live native Space backs a retained core row; refusing phantom rows"
                 .to_owned(),
@@ -2093,6 +2634,15 @@ impl IndicatorDriver {
     /// the visible projection identical does not retrigger every tick
     /// (the trigger compares the last APPLIED revision, not the last
     /// computing one).
+    ///
+    /// An otherwise identical render whose topology revision moved still
+    /// applies under the SAME generation: every rendered segment binds the
+    /// revision it was built at as its click freshness fence, so a moved
+    /// revision needs a native rebuild (re-anchor) or the visually
+    /// unchanged rows would keep refusing clicks against the old anchor.
+    /// The clickable content is unchanged, so the generation does not
+    /// advance; a click queued before the move still refuses on the
+    /// revision fence, which names real topology drift.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_with_revision(
         &mut self,
@@ -2107,12 +2657,13 @@ impl IndicatorDriver {
         if !self.armed {
             return DriverApply::Disarmed;
         }
+        let prior_revision = self.last_revision;
         self.last_revision = Some(revision);
         self.last_observations = observations;
         self.last_accent = accent;
         self.last_indicator_revision = Some(indicator_revision);
         if self.last.as_ref() == Some(&projection) && self.last_trailing == trailing {
-            if self.last_pager == pager {
+            if self.last_pager == pager && prior_revision == Some(revision) {
                 return DriverApply::Duplicate;
             }
             self.last_pager = pager;
@@ -3055,6 +3606,7 @@ mod tests {
                 &|_| SpaceOccupancy::Empty,
                 &|_| None,
                 &native_row(&[20, 10], 20),
+                &[],
             )
             .expect("provable core rows project")
         };
@@ -3091,6 +3643,7 @@ mod tests {
             &|_| SpaceOccupancy::Empty,
             &|_| None,
             &native_row(&[20, 10], 20),
+            &[],
         )
         .expect("unprovable current hides");
         assert!(!projection.visible);
@@ -3108,6 +3661,7 @@ mod tests {
             &|_| SpaceOccupancy::Empty,
             &|_| None,
             &native_row(&[20, 10], 20),
+            &[],
         )
         .expect("off mode projects hidden");
         assert_eq!(off.tiling, None);
@@ -3122,6 +3676,7 @@ mod tests {
             &|_| SpaceOccupancy::Empty,
             &|_| None,
             &native_row(&[20, 10], 20),
+            &[],
         )
         .expect("provable core rows project");
         assert_eq!(proven.tiling, Some(TilingMode::Tiled));
@@ -3612,12 +4167,817 @@ mod tests {
 
     /// One fresh live native row for the single-output projection tests.
     fn native_row(spaces: &[u64], current: u64) -> crate::workspace_select::SelectionSnapshot {
+        desktop_row("display-a", spaces, current)
+    }
+
+    fn desktop_row(
+        display: &str,
+        spaces: &[u64],
+        current: u64,
+    ) -> crate::workspace_select::SelectionSnapshot {
         crate::workspace_select::SelectionSnapshot {
             detached: None,
-            display: "display-a".to_owned(),
+            display: display.to_owned(),
             spaces: spaces.to_vec(),
             current,
         }
+    }
+
+    /// One fresh live row whose current physical Space is a detached
+    /// fullscreen surface on the same display.
+    fn detached_row(
+        display: &str,
+        spaces: &[u64],
+        sid: u64,
+    ) -> crate::workspace_select::SelectionSnapshot {
+        crate::workspace_select::SelectionSnapshot {
+            detached: Some(sid),
+            display: display.to_owned(),
+            spaces: spaces.to_vec(),
+            current: sid,
+        }
+    }
+
+    fn detached_observation(
+        output: &str,
+        sid: u64,
+    ) -> tiler_core::world_report::NativeObservation {
+        let out = tiler_core::directional::OutputId(output.to_owned());
+        tiler_core::world_report::NativeObservation {
+            output: out.clone(),
+            native_order: vec!["space-21".to_owned(), "space-22".to_owned()],
+            current_native: None,
+            occupancy: Vec::new(),
+            current_known: true,
+            detached_current: Some(crate::runtime_types::detached_ref(out, sid)),
+        }
+    }
+
+    fn detached_fact(
+        window: &str,
+        output: &str,
+        sid: u64,
+    ) -> tiler_core::world_report::WindowFact {
+        use tiler_core::world_report::{
+            NativeWorkspaceFact, VisibilityFact, WindowFact,
+        };
+        let out = tiler_core::directional::OutputId(output.to_owned());
+        WindowFact {
+            window: tiler_core::directional::WindowId(window.to_owned()),
+            output: Some(out.clone()),
+            rect: None,
+            fullscreen: Some(true),
+            maximized: None,
+            sticky: None,
+            minimized: Some(false),
+            hints: None,
+            native_workspace: NativeWorkspaceFact::Null,
+            host_hidden: None,
+            privileged: None,
+            managed: None,
+            accepts_input: None,
+            activation_inhibited: None,
+            tool_window: None,
+            owned: None,
+            transient: None,
+            modal: None,
+            resizable: None,
+            above: None,
+            below: None,
+            owner: None,
+            parent: None,
+            role: None,
+            app_id: None,
+            executable: None,
+            process_id: None,
+            class: None,
+            title: None,
+            window_type: None,
+            activation_policy: None,
+            layer: None,
+            fullscreen_owner: None,
+            fullscreen_exitable: None,
+            suppression_available: None,
+            visibility: VisibilityFact {
+                visible: None,
+                suppression_owned: None,
+            },
+            detached_surface: Some(crate::runtime_types::detached_ref(out, sid)),
+        }
+    }
+
+    fn detached_desire(
+        window: &str,
+        output: &str,
+        workspace: &str,
+    ) -> tiler_core::world_report::WindowDesire {
+        use tiler_core::world_report::{ScopeAuthority, WindowDesire};
+        WindowDesire {
+            lifetime: tiler_core::directional::WindowId(window.to_owned()),
+            output: tiler_core::directional::OutputId(output.to_owned()),
+            workspace: workspace.to_owned(),
+            allocation: None,
+            effective_frame: None,
+            frame_authority: ScopeAuthority::Untouched,
+            membership_authority: ScopeAuthority::Untouched,
+            floating: false,
+            float_origin: None,
+            frame_operation: None,
+            command_seq: None,
+            visibility: None,
+            visibility_authority: ScopeAuthority::Untouched,
+            state: Vec::new(),
+        }
+    }
+
+    fn detached_proof(sid: u64, workspace: &str) -> DetachedIndicatorCurrent {
+        DetachedIndicatorCurrent {
+            output: "out-a".to_owned(),
+            sid,
+            workspace: workspace.to_owned(),
+        }
+    }
+
+    fn group_display(cg_id: u32, uuid: &str, x: f64) -> crate::ffi::NsDisplay {
+        let frame = crate::ffi::DisplayRect {
+            x,
+            y: 0.0,
+            w: 1440.0,
+            h: 900.0,
+        };
+        crate::ffi::NsDisplay {
+            cg_id,
+            uuid: Some(uuid.to_owned()),
+            frame,
+            visible: frame,
+            scale: 2.0,
+        }
+    }
+
+    fn group_row(uuid: &str, spaces: &[u64], current: u64) -> crate::ffi::SlsDisplayRow {
+        crate::ffi::SlsDisplayRow {
+            identifier: Some(uuid.to_owned()),
+            spaces: spaces.to_vec(),
+            current: Some(current),
+        }
+    }
+
+    #[test]
+    fn detached_fullscreen_homes_resolve_only_unique_grounded_retained_rows() {
+        let native = vec![detached_observation("out-a", 900)];
+        let facts = vec![detached_fact("w1", "out-a", 900)];
+        let desires = vec![detached_desire("w1", "out-a", "ws-a1")];
+        // One grounded member with one homed desire row: the unique home.
+        assert_eq!(
+            detached_indicator_currents(&native, &facts, &desires),
+            vec![DetachedIndicatorCurrent {
+                output: "out-a".to_owned(),
+                sid: 900,
+                workspace: "ws-a1".to_owned(),
+            }]
+        );
+        // Several members of the same surface agreeing on one home: still
+        // unique.
+        let facts_same = vec![
+            detached_fact("w1", "out-a", 900),
+            detached_fact("w2", "out-a", 900),
+        ];
+        let desires_same = vec![
+            detached_desire("w1", "out-a", "ws-a1"),
+            detached_desire("w2", "out-a", "ws-a1"),
+        ];
+        assert_eq!(
+            detached_indicator_currents(&native, &facts_same, &desires_same).len(),
+            1
+        );
+        // Distinct homes are ambiguous: prove nothing rather than guess.
+        let desires_diff = vec![
+            detached_desire("w1", "out-a", "ws-a1"),
+            detached_desire("w2", "out-a", "ws-a2"),
+        ];
+        assert!(detached_indicator_currents(&native, &facts_same, &desires_diff).is_empty());
+        // A grounded member with no published homed desire row proves
+        // nothing (no home is invented).
+        assert!(detached_indicator_currents(&native, &facts, &[]).is_empty());
+        // Grounding also requires the fact's own output to match the
+        // surface's display.
+        let mut wrong_output = detached_fact("w1", "out-a", 900);
+        wrong_output.output = Some(tiler_core::directional::OutputId("out-b".to_owned()));
+        assert!(detached_indicator_currents(&native, &[wrong_output], &desires).is_empty());
+        let mut windowed = detached_fact("w1", "out-a", 900);
+        windowed.fullscreen = Some(false);
+        assert!(detached_indicator_currents(&native, &[windowed], &desires).is_empty());
+        // A readable Desktop current is never resolved as detached.
+        let mut desktop = detached_observation("out-a", 900);
+        desktop.current_native = Some("space-21".to_owned());
+        assert!(detached_indicator_currents(&[desktop], &facts, &desires).is_empty());
+        // A non-numeric surface id proves nothing for that output.
+        let mut opaque = detached_observation("out-a", 900);
+        opaque.detached_current = Some(tiler_core::world_report::DetachedRef {
+            output: tiler_core::directional::OutputId("out-a".to_owned()),
+            surface: tiler_core::ids::DetachedSurfaceId::parse("fullscreen-opaque")
+                .expect("valid surface id"),
+        });
+        assert!(detached_indicator_currents(&[opaque], &facts, &desires).is_empty());
+        // Conflicting detached reads for one output prove nothing.
+        let mut conflicting_facts = facts.clone();
+        conflicting_facts.push(detached_fact("w2", "out-a", 901));
+        let mut conflicting_desires = desires.clone();
+        conflicting_desires.push(detached_desire("w2", "out-a", "ws-a2"));
+        assert!(detached_indicator_currents(
+            &[detached_observation("out-a", 900), detached_observation("out-a", 901)],
+            &conflicting_facts,
+            &conflicting_desires,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn detached_fullscreen_current_keeps_single_display_rows_with_honest_highlight() {
+        use crate::runtime_types::InputSemanticAction;
+        // A display covered by a detached fullscreen surface: the pager
+        // reports every Desktop row non-current (there is no physical
+        // Desktop current).
+        let screens = vec![core_screen(
+            "out-a",
+            vec![
+                core_workspace("ws-a1", 1, false, true, false),
+                core_workspace("ws-a2", 2, false, true, false),
+            ],
+        )];
+        let desires = vec![
+            core_desire("ws-a1", "out-a", Some("space-21"), false, 0),
+            core_desire("ws-a2", "out-a", Some("space-22"), false, 1),
+        ];
+        let live = detached_row("display-a", &[21, 22], 900);
+        // Without the reply's detached-home evidence the detached currency
+        // is still real: the live bound Desktop rows stay selectable, but
+        // nothing is current and no highlight is invented.
+        let unhomed = project_core_indicator(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+        )
+        .expect("unhomed detached currency projects its live bound rows");
+        assert!(unhomed.visible);
+        assert_eq!(unhomed.title, "");
+        assert_eq!(unhomed.rows.len(), 2);
+        assert_eq!(
+            unhomed.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [21, 22]
+        );
+        assert!(unhomed.rows.iter().all(|row| !row.current));
+        assert!(unhomed.rows.iter().all(|row| !row.detached_current));
+        assert!(unhomed.rows.iter().all(|row| row.selectable));
+        assert_eq!(unhomed.tiling, None);
+        // Current mode cannot show an unproven detached group at all.
+        let current = project_core_indicator(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::Current,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+        )
+        .expect("unhomed detached group hides in current mode");
+        assert!(!current.visible);
+        assert!(current.rows.is_empty());
+        assert!(
+            current.hidden_reason.as_deref().is_some_and(|reason| {
+                reason.contains("no unique retained workspace row")
+            })
+        );
+        // With the exact same-reply proof the rows survive and only the
+        // proven home highlights.
+        let projection = project_core_indicator(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[detached_proof(900, "ws-a1")],
+        )
+        .expect("proven detached home projects");
+        assert!(projection.visible);
+        assert_eq!(projection.rows.len(), 2);
+        assert_eq!(projection.rows[0].position, 1);
+        assert_eq!(projection.rows[0].sid, 21);
+        assert!(projection.rows[0].current);
+        assert!(projection.rows[0].detached_current);
+        assert_eq!(projection.rows[0].occupancy, SpaceOccupancy::Occupied);
+        assert_eq!(
+            projection.rows[0].core.as_ref().expect("core").workspace,
+            "ws-a1"
+        );
+        assert!(!projection.rows[1].current);
+        assert!(!projection.rows[1].detached_current);
+        assert_eq!(projection.rows[1].sid, 22);
+        // No physically current Desktop exists, so the tiling toggle is
+        // never offered from the detached home's desire row.
+        assert_eq!(projection.tiling, None);
+        // The Away/Return destination row keeps its exact-id select.
+        let presentation = core_presentation_for(&screens);
+        let action = verify_core_row_click(
+            core_click_for(&projection.rows[0], 7, 9),
+            &projection.rows[0],
+            7,
+            9,
+            "gen-9",
+            &presentation,
+            &desires,
+            "gen-9",
+        )
+        .expect("detached home row selects");
+        assert_eq!(
+            action,
+            InputSemanticAction::IndicatorSelectWorkspace {
+                output: "out-a".to_owned(),
+                workspace: "ws-a1".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn unhomed_detached_all_disarms_spare_and_current_hides_the_group() {
+        let screens = vec![core_screen(
+            "out-a",
+            vec![
+                core_workspace("ws-a", 1, false, true, false),
+                core_workspace("ws-spare", 2, false, false, true),
+            ],
+        )];
+        let desires = vec![
+            core_desire("ws-a", "out-a", Some("space-21"), false, 0),
+            core_desire("ws-spare", "out-a", None, true, 1),
+        ];
+        let live = detached_row("display-a", &[21], 900);
+        let projection = project_core_indicator(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+        )
+        .expect("unhomed detached currency keeps the bound row");
+        assert!(projection.visible);
+        assert_eq!(projection.rows.len(), 2);
+        assert!(projection.rows[0].selectable);
+        assert!(!projection.rows[0].current);
+        assert_eq!(projection.rows[0].sid, 21);
+        assert!(projection.rows[1].core.as_ref().expect("core").spare);
+        assert!(
+            !projection.rows[1].selectable,
+            "unhomed detached currency never arms an unbound spare"
+        );
+        assert!(!projection.rows[1].current);
+        assert_eq!(projection.tiling, None);
+        // Current mode hides the whole group rather than falling back to
+        // the disabled spare.
+        let current = project_core_indicator(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::Current,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+        )
+        .expect("unhomed detached group hides in current mode");
+        assert!(!current.visible);
+        assert!(current.rows.is_empty());
+    }
+
+    #[test]
+    fn detached_fullscreen_never_invents_desktop_current_from_weak_proof() {
+        let screens = vec![core_screen(
+            "out-a",
+            vec![
+                core_workspace("ws-a1", 1, false, true, false),
+                core_workspace("ws-a2", 2, false, true, false),
+            ],
+        )];
+        let desires = vec![
+            core_desire("ws-a1", "out-a", Some("space-21"), false, 0),
+            core_desire("ws-a2", "out-a", Some("space-22"), false, 1),
+        ];
+        let live = detached_row("display-a", &[21, 22], 900);
+        let project = |proof: &[DetachedIndicatorCurrent]| {
+            project_core_indicator(
+                &screens,
+                &desires,
+                1,
+                IndicatorMode::All,
+                &|_| SpaceOccupancy::Occupied,
+                &|_| None,
+                &live,
+                proof,
+            )
+        };
+        // A proof for another surface (the live SID moved) is unhomed, not
+        // a highlight: the live bound rows stay and nothing reads current.
+        let moved = project(&[detached_proof(901, "ws-a1")]).expect("moved proof renders unhomed");
+        assert!(moved.visible);
+        assert_eq!(moved.title, "");
+        assert_eq!(moved.rows.len(), 2);
+        assert!(moved.rows.iter().all(|row| !row.current));
+        assert!(moved.rows.iter().all(|row| !row.detached_current));
+        assert!(moved.rows.iter().all(|row| row.selectable));
+        // A proof naming a workspace outside this screen's ring is the
+        // same unhomed case.
+        let outside = project(&[detached_proof(900, "ws-other")]).expect("outside proof renders unhomed");
+        assert!(outside.visible);
+        assert_eq!(outside.rows.len(), 2);
+        assert!(outside.rows.iter().all(|row| !row.current));
+        assert!(outside.rows.iter().all(|row| row.selectable));
+        // An incoherent live pair (the surface still names a user-ring
+        // Space) never uses any proof: the group safe-hides.
+        let torn = detached_row("display-a", &[21, 22, 900], 900);
+        let torn_projection = project_core_indicator(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &torn,
+            &[detached_proof(900, "ws-a1")],
+        )
+        .expect("incoherent detached pair hides");
+        assert!(!torn_projection.visible);
+        // A live row whose current disagrees with its detached surface is
+        // equally unprovable.
+        let mut torn_current = detached_row("display-a", &[21, 22], 900);
+        torn_current.current = 22;
+        let torn_projection = project_core_indicator(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &torn_current,
+            &[detached_proof(900, "ws-a1")],
+        )
+        .expect("torn current hides");
+        assert!(!torn_projection.visible);
+        // A pager Desktop current plus detached evidence is contradictory:
+        // refuse instead of painting a Desktop as current under fullscreen,
+        // whether or not the home is proven.
+        let contradiction = vec![core_screen(
+            "out-a",
+            vec![
+                core_workspace("ws-a1", 1, true, true, false),
+                core_workspace("ws-a2", 2, false, true, false),
+            ],
+        )];
+        let err = project_core_indicator(
+            &contradiction,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[detached_proof(900, "ws-a1")],
+        )
+        .expect_err("contradictory Desktop current refuses");
+        assert!(err.contains("contradicts a pager Desktop current"), "{err}");
+        let err = project_core_indicator(
+            &contradiction,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+        )
+        .expect_err("unhomed detached currency still contradicts a Desktop current");
+        assert!(err.contains("contradicts a pager Desktop current"), "{err}");
+    }
+
+    #[test]
+    fn detached_fullscreen_grouped_hides_only_the_unproven_group() {
+        use crate::runtime_types::InputSemanticAction;
+        let ns = vec![
+            group_display(1, "uuid-a", 0.0),
+            group_display(2, "uuid-b", 1440.0),
+        ];
+        let rows = vec![
+            group_row("uuid-b", &[31, 32], 31),
+            group_row("uuid-a", &[21, 22], 900),
+        ];
+        let user_rows = vec![
+            Some(desktop_row("uuid-b", &[31, 32], 31)),
+            Some(detached_row("uuid-a", &[21, 22], 900)),
+        ];
+        let screens = vec![
+            core_screen(
+                "macos-display-1",
+                vec![
+                    core_workspace("ws-a1", 1, false, true, false),
+                    core_workspace("ws-a2", 2, false, true, false),
+                ],
+            ),
+            core_screen(
+                "macos-display-2",
+                vec![
+                    core_workspace("ws-b1", 1, true, true, false),
+                    core_workspace("ws-b2", 2, false, true, false),
+                ],
+            ),
+        ];
+        let desires = vec![
+            core_desire("ws-a1", "macos-display-1", Some("space-21"), false, 0),
+            core_desire("ws-a2", "macos-display-1", Some("space-22"), false, 1),
+            core_desire("ws-b1", "macos-display-2", Some("space-31"), false, 2),
+            core_desire("ws-b2", "macos-display-2", Some("space-32"), false, 3),
+        ];
+        let proof = vec![DetachedIndicatorCurrent {
+            output: "macos-display-1".to_owned(),
+            sid: 900,
+            workspace: "ws-a1".to_owned(),
+        }];
+        let projection = project_grouped_core_indicator(
+            &screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &proof,
+        )
+        .expect("grouped detached projection");
+        assert!(projection.visible);
+        // Display order is left-to-right: A's rows first, then B's.
+        assert_eq!(projection.rows.len(), 4);
+        assert!(projection.rows[0].detached_current);
+        assert!(projection.rows[0].current);
+        assert!(!projection.rows[1].detached_current);
+        assert!(!projection.rows[1].current);
+        // The other display keeps its own proven Desktop current unchanged.
+        assert!(projection.rows[2].current);
+        assert!(!projection.rows[2].detached_current);
+        assert_eq!(
+            projection.rows[2].core.as_ref().expect("core").workspace,
+            "ws-b1"
+        );
+        assert!(!projection.rows[3].current);
+        // Both Away and Return rows keep their exact-id select action.
+        let presentation = core_presentation_for(&screens);
+        let desktop_rows = [
+            rows[0].clone(),
+            group_row("uuid-a", &[21, 22, 900], 22),
+        ];
+        let desktop_users = [
+            user_rows[0].clone(),
+            Some(desktop_row("uuid-a", &[21, 22], 22)),
+        ];
+        let stale = project_grouped_core_indicator(
+            &screens,
+            &desires,
+            &ns,
+            &desktop_rows,
+            &desktop_users,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &proof,
+        )
+        .expect("native Away before its core reply hides only stale display");
+        assert_eq!(
+            stale.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [31, 32]
+        );
+        let mut desktop_screens = screens.clone();
+        desktop_screens[0].workspaces[1].current = true;
+        let away = project_grouped_core_indicator(
+            &desktop_screens,
+            &desires,
+            &ns,
+            &desktop_rows,
+            &desktop_users,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+        )
+        .expect("Away Desktop projection");
+        assert_eq!(away.rows.len(), 4);
+        assert!(away.rows[1].current && !away.rows[1].detached_current);
+        assert!(away.rows[2].current && !away.rows[2].detached_current);
+        let away_presentation = core_presentation_for(&desktop_screens);
+        for (row, drawn, workspace) in [
+            (&projection.rows[1], &presentation, "ws-a2"),
+            (&away.rows[0], &away_presentation, "ws-a1"),
+        ] {
+            let action = verify_core_row_click(
+                core_click_for(row, 7, 9),
+                row,
+                7,
+                9,
+                "gen-9",
+                drawn,
+                &desires,
+                "gen-9",
+            )
+            .expect("grouped row selects");
+            assert_eq!(
+                action,
+                InputSemanticAction::IndicatorSelectWorkspace {
+                    output: row.core.as_ref().expect("core").output.clone(),
+                    workspace: workspace.to_owned(),
+                }
+            );
+        }
+        // Without the Home, group A keeps its live bound rows with no
+        // current row (never a Desktop current); B still renders its
+        // proven rows unchanged.
+        let without = project_grouped_core_indicator(
+            &screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+        )
+        .expect("unhomed detached group keeps its live bound rows");
+        assert!(without.visible);
+        assert_eq!(without.rows.len(), 4);
+        assert_eq!(
+            without.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [21, 22, 31, 32]
+        );
+        assert!(without.rows[..2].iter().all(|row| !row.current));
+        assert!(without.rows[..2].iter().all(|row| !row.detached_current));
+        assert!(without.rows[..2].iter().all(|row| row.selectable));
+        assert!(without.rows[2].current);
+        assert!(!without.rows[2].detached_current);
+        assert_eq!(
+            without.rows[2].core.as_ref().expect("core").workspace,
+            "ws-b1"
+        );
+        assert_eq!(without.title, "");
+        assert_eq!(without.tiling, None);
+        // The live bound row still selects its exact core id; unhomed
+        // detached currency never disables a bound Desktop action.
+        let action = verify_core_row_click(
+            core_click_for(&without.rows[0], 7, 9),
+            &without.rows[0],
+            7,
+            9,
+            "gen-9",
+            &core_presentation_for(&screens),
+            &desires,
+            "gen-9",
+        )
+        .expect("unhomed bound row selects");
+        assert_eq!(
+            action,
+            InputSemanticAction::IndicatorSelectWorkspace {
+                output: "macos-display-1".to_owned(),
+                workspace: "ws-a1".to_owned(),
+            }
+        );
+        // Current mode hides that affected group alone until its Home is
+        // proven; the other display's current row still renders.
+        let current = project_grouped_core_indicator(
+            &screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::Current,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+        )
+        .expect("unhomed detached group hides alone in current mode");
+        assert!(current.visible);
+        assert_eq!(current.rows.len(), 1);
+        assert!(current.rows[0].current);
+        assert_eq!(
+            current.rows[0].core.as_ref().expect("core").workspace,
+            "ws-b1"
+        );
+        // A Desktop live row may reach Away while the cached pager screen
+        // still carries no current row. That skips this group alone,
+        // regardless of retained proof, and never fails the whole render.
+        let stale_without = project_grouped_core_indicator(
+            &screens,
+            &desires,
+            &ns,
+            &desktop_rows,
+            &desktop_users,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+        )
+        .expect("cached no-current screen skips only its group");
+        assert_eq!(
+            stale_without
+                .rows
+                .iter()
+                .map(|row| row.sid)
+                .collect::<Vec<_>>(),
+            [31, 32]
+        );
+        // An incoherent live detached pair (its current disagrees with the
+        // surface) is stale evidence: skip that group alone.
+        let mut incoherent_row = detached_row("uuid-a", &[21, 22], 900);
+        incoherent_row.current = 22;
+        let incoherent_users = [
+            user_rows[0].clone(),
+            Some(incoherent_row),
+        ];
+        let incoherent = project_grouped_core_indicator(
+            &screens,
+            &desires,
+            &ns,
+            &rows,
+            &incoherent_users,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &proof,
+        )
+        .expect("incoherent detached group hides alone");
+        assert_eq!(
+            incoherent.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [31, 32]
+        );
+        // A cached pager screen that still names a Desktop current under
+        // the live detached surface is contradictory. That group skips
+        // locally; the sibling's proven rows still render instead of the
+        // whole item failing.
+        let mut stale_desktop_screens = screens.clone();
+        stale_desktop_screens[0].workspaces[0].current = true;
+        let contradiction = project_grouped_core_indicator(
+            &stale_desktop_screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &proof,
+        )
+        .expect("contradictory detached group skips alone");
+        assert_eq!(
+            contradiction
+                .rows
+                .iter()
+                .map(|row| row.sid)
+                .collect::<Vec<_>>(),
+            [31, 32]
+        );
+    }
+
+    #[test]
+    fn driver_revision_move_reapplies_identical_render_same_generation() {
+        let mut driver = IndicatorDriver::new(IndicatorMode::All);
+        assert_eq!(
+            driver.apply(projected(&[20, 3], 20), None, Vec::new(), 9, 0, None),
+            DriverApply::Applied(1)
+        );
+        // Topology moved but the visible projection/pager/trailing are
+        // identical: the same generation must be re-applied so the native
+        // segments re-anchor their click freshness fence.
+        assert_eq!(
+            driver.apply(projected(&[20, 3], 20), None, Vec::new(), 10, 0, None),
+            DriverApply::Applied(1)
+        );
+        assert_eq!(driver.generation(), 1);
+        assert_eq!(driver.updates(), 2);
+        // Steady revision is a true duplicate: nothing pushes.
+        assert_eq!(
+            driver.apply(projected(&[20, 3], 20), None, Vec::new(), 10, 0, None),
+            DriverApply::Duplicate
+        );
+        assert_eq!(driver.updates(), 2);
+        // A click queued at the old revision still refuses: the move is
+        // real topology drift, not something the repaint hides.
+        assert!(resolve_click(typed_click(1, 20, 1, 9), 1, &[20, 3], 10).is_err());
     }
 
     #[test]
@@ -3643,6 +5003,7 @@ mod tests {
             &|_| SpaceOccupancy::Empty,
             &|_| None,
             &native_row(&[20, 10], 20),
+            &[],
         )
         .expect("provable core row projects");
         assert!(projection.visible);
@@ -3704,6 +5065,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[20], 20),
+            &[],
         )
         .expect("provable core rows project");
         assert_eq!(projection.rows.len(), 2);
@@ -3844,6 +5206,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&(30u64..40).collect::<Vec<_>>(), 30),
+            &[],
         )
         .expect("ten core rows project");
         assert_eq!(wide_projection.rows.len(), 10);
@@ -3887,6 +5250,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11], 11),
+            &[],
         )
         .expect("live core row projects");
         assert_eq!(pending_projection.rows.len(), 1);
@@ -3901,6 +5265,7 @@ mod tests {
             ordinal: 2,
             sid: 0,
             current: false,
+            detached_current: false,
             occupancy: SpaceOccupancy::Unknown,
             selectable: true,
             representative: None,
@@ -4128,6 +5493,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11, 13], 11),
+            &[],
         )
         .expect("provable core row projects");
         assert_eq!(projection.rows.len(), 3);
@@ -4195,6 +5561,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[13, 11], 11),
+            &[],
         )
         .expect("live rows project");
         assert!(projection.visible);
@@ -4242,6 +5609,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[13], 13),
+            &[],
         )
         .expect("unprovable current hides");
         assert!(!hidden.visible);
@@ -4282,6 +5650,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11, 13], 11),
+            &[],
         )
         .expect("bound trailing projects");
         let bound_tail = &projection.rows[1];
@@ -4385,6 +5754,7 @@ mod tests {
             &occupancy_of,
             &|_| None,
             &native_row(&[21, 22, 23], 21),
+            &[],
         )
         .expect("projects");
         assert_eq!(projection.rows[0].occupancy, SpaceOccupancy::Occupied);
@@ -4403,6 +5773,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11], 11),
+            &[],
         )
         .expect("hidden projects");
         assert!(!hidden.visible);
@@ -4415,6 +5786,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11], 11),
+            &[],
         )
         .expect("hidden projects");
         assert!(!hidden_empty.visible);
@@ -4440,6 +5812,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11, 12], 11),
+            &[],
         )
         .expect("off projects hidden");
         assert!(!off.visible);
@@ -4451,6 +5824,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11, 12], 11),
+            &[],
         )
         .expect("current projects");
         assert_eq!(current.rows.len(), 2);
@@ -4477,6 +5851,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11], 11),
+            &[],
         )
         .expect("projects");
         assert_eq!(malformed.rows.len(), 2);
@@ -4495,6 +5870,7 @@ mod tests {
             &|_| SpaceOccupancy::Occupied,
             &|_| None,
             &native_row(&[11, 12], 11),
+            &[],
         )
         .expect("multi projects hidden");
         assert!(!multi.visible);

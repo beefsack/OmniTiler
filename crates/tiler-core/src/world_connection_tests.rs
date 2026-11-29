@@ -102,6 +102,7 @@ fn handshake(adapter: &str) -> HandshakeRequest {
             tiled_float_transfer: true,
             unavailable_facts: Vec::new(),
             detached_fullscreen_view: false,
+            non_overlay_pager: false,
         },
     }
 }

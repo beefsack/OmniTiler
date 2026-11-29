@@ -1336,7 +1336,7 @@ fn run_detached_away(
         what: "product",
     });
     let bundle = product_bundle_path().map_err(|e| (2, e))?;
-    let argv = product_argv(
+    let mut argv = product_argv(
         opts.seconds,
         opts.preset,
         opts.modifier,
@@ -1345,6 +1345,12 @@ fn run_detached_away(
         &owned_sids,
         Some(starting),
     );
+    // The committed settings file may select `current` (or `off`), which
+    // would hide the non-current owned Desktop the oracle proves; the CLI
+    // wins over the file, so pin the full row set for this arm only. The
+    // preset, scope and seconds stay exactly as `product_argv` built them.
+    argv.push("--workspace-indicator".to_owned());
+    argv.push("all".to_owned());
     let store_dir = product_dir.join(ISOLATED_STORE_LEAF);
     let product = match launch_product_ls(&bundle, product_dir, &store_dir, &argv, &run_id, true, None) {
         Ok(product) => product,

@@ -943,6 +943,7 @@ pub(crate) fn dispatch_gesture_report(
                     focus_capacity,
                     &applied,
                     &report.native,
+                    &report.windows,
                     ticket.command.as_ref(),
                     ticket.command_seq,
                     op,
@@ -1039,6 +1040,7 @@ pub(crate) fn dispatch_gesture_report(
                     focus_capacity,
                     &applied,
                     &report.native,
+                    &report.windows,
                     ticket.command.as_ref(),
                     ticket.command_seq,
                     op,
@@ -1792,6 +1794,7 @@ fn dispatch_ticket_inner(
                             focus_capacity,
                             &applied,
                             &report.native,
+                            &report.windows,
                             ticket.command.as_ref(),
                             ticket.command_seq,
                             op,
@@ -1956,6 +1959,7 @@ fn dispatch_ticket_inner(
                         focus_capacity,
                         &applied,
                         &report.native,
+                        &report.windows,
                         ticket.command.as_ref(),
                         ticket.command_seq,
                         op,
@@ -2655,6 +2659,7 @@ fn consume_world_reply(
     focus_capacity: usize,
     reply: &WorldReplyV4,
     native: &[tiler_core::world_report::NativeObservation],
+    facts: &[tiler_core::world_report::WindowFact],
     ticket_command: Option<&WorldCommand>,
     ticket_command_seq: Option<u64>,
     op: &'static str,
@@ -3111,6 +3116,55 @@ fn consume_world_reply(
             desired,
         )
     };
+    // Detached-fullscreen highlight evidence from THIS coherent accepted
+    // observation plus the reply it was applied into: the exact live
+    // surface, its accepted member facts, and the unique retained logical
+    // home the reply publishes for them. Never a Desktop current claim;
+    // stored atomically with the presentation below so the tick can only
+    // ever see one reply's proof.
+    let detached_currents = crate::workspace_indicator::detached_indicator_currents(
+        native,
+        facts,
+        &reply.windows,
+    );
+    if crate::diag_cause::enabled() {
+        let stamp_us = crate::stage_timing::now_us();
+        let obs = reply.based_on_observation_seq;
+        if native.is_empty() {
+            eprintln!("tiler-macos dev detached-apply stamp_us={stamp_us} obs={obs} note=no-native-rows");
+        } else {
+            for row in native {
+                let output = row.output.0.as_str();
+                let desktop = row.current_native.as_deref().unwrap_or("-");
+                let (detached_output, detached_surface) = row
+                    .detached_current
+                    .as_ref()
+                    .map_or(("-", "-"), |reference| {
+                        (
+                            reference.output.0.as_str(),
+                            reference.surface.as_str(),
+                        )
+                    });
+                let live_sid = row
+                    .detached_current
+                    .as_ref()
+                    .and_then(crate::runtime_types::detached_sid);
+                let proof = detached_currents.iter().find(|home| {
+                    home.output == output && live_sid.is_none_or(|sid| home.sid == sid)
+                });
+                match proof {
+                    Some(home) => eprintln!(
+                        "tiler-macos dev detached-apply stamp_us={stamp_us} obs={obs} out={output} current_known={} desktop={desktop} detached={detached_output}/{detached_surface} proof_sid={} proof_home={}",
+                        row.current_known, home.sid, home.workspace
+                    ),
+                    None => eprintln!(
+                        "tiler-macos dev detached-apply stamp_us={stamp_us} obs={obs} out={output} current_known={} desktop={desktop} detached={detached_output}/{detached_surface} proof=-",
+                        row.current_known
+                    ),
+                }
+            }
+        }
+    }
     {
         let mut guard = lock_shared(shared);
         // Compute the change facts BEFORE overwriting: a toggle reply
@@ -3120,12 +3174,14 @@ fn consume_world_reply(
         // on this reply alone (an identical duplicate leaves it steady).
         let desires_changed = guard.last_workspace_desires != reply.workspaces;
         let pager_changed = guard.last_presentation.pager != reply.presentation.pager;
+        let detached_changed = guard.last_detached_currents != detached_currents;
         guard.last_presentation = reply.presentation.clone();
         guard.last_pager_bindings = pager_bindings;
         guard.last_workspace_desires = reply.workspaces.clone();
+        guard.last_detached_currents = detached_currents;
         guard.last_core_generation = reply.core_generation.clone();
         guard.last_geometry_key = Some(geometry_key);
-        if desires_changed || pager_changed {
+        if desires_changed || pager_changed || detached_changed {
             guard.indicator_revision = guard.indicator_revision.wrapping_add(1);
         }
     }
@@ -6164,6 +6220,7 @@ mod tests {
             16,
             &issuing,
             &[],
+            &[],
             None,
             None,
             "select",
@@ -6185,6 +6242,7 @@ mod tests {
             &focus_queue,
             16,
             &reprojected,
+            &[],
             &[],
             None,
             None,
@@ -6820,6 +6878,7 @@ mod tests {
             last_presentation: crate::runtime::empty_world_presentation_v4(),
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
+            last_detached_currents: Vec::new(),
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -10554,6 +10613,7 @@ mod tests {
                 16,
                 reply,
                 &[],
+                &[],
                 None,
                 None,
                 "select",
@@ -10641,6 +10701,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 None,
                 None,
@@ -11086,6 +11147,7 @@ mod tests {
                 16,
                 reply,
                 &[],
+                &[],
                 None,
                 None,
                 "select",
@@ -11378,6 +11440,7 @@ mod tests {
             focus_queue,
             8,
             reply,
+            &[],
             &[],
             ticket,
             None,
@@ -14784,6 +14847,7 @@ mod tests {
                 16,
                 reply,
                 &[],
+                &[],
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -15112,6 +15176,7 @@ mod tests {
                     16,
                     reply,
                     &[],
+                    &[],
                     ticket.map(|(command, _)| command),
                     ticket.map(|(_, seq)| seq),
                     token,
@@ -15183,6 +15248,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 None,
                 None,
@@ -15299,6 +15365,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 None,
                 None,
@@ -15432,6 +15499,7 @@ mod tests {
                 16,
                 reply,
                 &[],
+                &[],
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -15507,6 +15575,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 None,
                 None,
@@ -15607,6 +15676,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 None,
                 None,
@@ -15756,6 +15826,7 @@ mod tests {
                 16,
                 reply,
                 &[],
+                &[],
                 None,
                 None,
                 token,
@@ -15880,6 +15951,7 @@ mod tests {
                 16,
                 reply,
                 &[],
+                &[],
                 None,
                 None,
                 token,
@@ -15933,6 +16005,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
@@ -16124,6 +16197,7 @@ mod tests {
                     16,
                     reply,
                     &[],
+                    &[],
                     ticket.map(|(command, _)| command),
                     ticket.map(|(_, seq)| seq),
                     token,
@@ -16252,6 +16326,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
@@ -16600,6 +16675,7 @@ mod tests {
             focus_queue,
             16,
             reply,
+            &[],
             &[],
             ticket.map(|(command, _)| command),
             ticket.map(|(_, seq)| seq),
@@ -17035,6 +17111,7 @@ mod tests {
                 16,
                 reply,
                 &[],
+                &[],
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -17304,6 +17381,7 @@ mod tests {
                 16,
                 reply,
                 &[],
+                &[],
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -17536,6 +17614,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
@@ -17911,6 +17990,7 @@ mod tests {
                 16,
                 &exit_reply,
                 &[],
+                &[],
                 None,
                 None,
                 token,
@@ -17969,6 +18049,7 @@ mod tests {
                 &focus_queue,
                 16,
                 reply,
+                &[],
                 &[],
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
