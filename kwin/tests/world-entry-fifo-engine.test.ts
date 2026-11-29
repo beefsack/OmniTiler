@@ -822,7 +822,9 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                     const set = h.workspace["setCurrentDesktopForScreen"] as (desktop: FakeDesktop, out: { name: string }) => void;
                     set(deskById(h, "ws2"), h.activeScreen);
                     set(deskById(h, "ws1"), h.activeScreen);
-                    events = ["ws2", "ws1"].map((native) => ({ kind: "view", out: h.activeScreen.name, native }));
+                    events = ["ws2", "ws1"].map((ws) => ({
+                        kind: "view", out: h.activeScreen.name, native: { kind: "native", out: h.activeScreen.name, ws },
+                    }));
                 } else if (overflow) {
                     for (let i = 0; i < 65; i += 1) {
                         activate(h, i % 2 === 0 ? "win-b" : "win-a");

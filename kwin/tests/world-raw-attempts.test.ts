@@ -420,7 +420,7 @@ describe("world raw mechanical attempts", () => {
                 kind: "view", op: "op-link-member", out: "out-2", ws: "w2", disposition: { kind: "called", setter: "accepted" },
                 pre: { kind: "native", out: "out-2", ws: "d1" },
                 post: { kind: "native", out: "out-2", ws: "d2" },
-                base: { kind: "native", out: "out-2", ws: "d1" }, attemptMs: "1",
+                base: { kind: "native", out: "out-2", ws: "d1" }, attemptMs: "1", postMember: null,
             }]);
         } finally {
             flow.handle.stop();

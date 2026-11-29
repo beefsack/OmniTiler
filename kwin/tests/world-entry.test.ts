@@ -1003,7 +1003,7 @@ describe("world entry discovery and observation", () => {
             const first = requestOf(h);
             assert.deepEqual(reportOf(h)["focusChanges"], {
                 after: "0", events: [
-                    { kind: "view", out: "out", native: "ws2" },
+                    { kind: "view", out: "out", native: { kind: "native", out: "out", ws: "ws2" } },
                     { kind: "foreground", win: "win-b" },
                 ],
             });
@@ -2038,8 +2038,8 @@ describe("world entry native bindings", () => {
         // v4 carries no logical views lane.
         assert.ok(!("views" in second), "v4 carries no logical views lane");
         assert.deepEqual(second["native"], [
-            { out: "out", order: ["ws1", "ws2"], current: "ws1", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 1 }] },
-            { out: "out-2", order: ["ws1", "ws2"], current: "ws1", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 1 }] },
+            { out: "out", order: ["ws1", "ws2"], current: "ws1", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 1 }], currentKnown: true, detachedCurrent: null },
+            { out: "out-2", order: ["ws1", "ws2"], current: "ws1", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 1 }], currentKnown: true, detachedCurrent: null },
         ]);
     });
 
@@ -2064,7 +2064,7 @@ describe("world entry native bindings", () => {
         // Shared is unchanged: one native order/current row, and the
         // logical binding stays core-owned with no views lane on the wire.
         assert.ok(!("views" in second), "v4 carries no logical views lane");
-        assert.deepEqual(second["native"], [{ out: "out", order: ["ws1", "ws2"], current: "ws1", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 1 }] }]);
+        assert.deepEqual(second["native"], [{ out: "out", order: ["ws1", "ws2"], current: "ws1", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 1 }], currentKnown: true, detachedCurrent: null }]);
     });
 });
 
@@ -2269,8 +2269,8 @@ describe("world entry all-mode native coverage", () => {
             // The global native desktop list projects per output with an
             // independent current each; every order has the same length.
             assert.deepEqual(report["native"], [
-                { out: "out-A", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws1", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }] },
-                { out: "out-B", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws4", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }] },
+                { out: "out-A", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws1", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }], currentKnown: true, detachedCurrent: null },
+                { out: "out-B", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws4", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }], currentKnown: true, detachedCurrent: null },
             ]);
             // Host-owned adapters carry no logical views lane: the core
             // derives receipts from the native current map.
@@ -2300,6 +2300,7 @@ describe("world entry all-mode native coverage", () => {
         assert.deepEqual((report["native"] as Array<Record<string, unknown>>)[1], {
             out: "out-B", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws4",
             occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }],
+            currentKnown: true, detachedCurrent: null,
         });
         assert.ok(!("views" in report), "v4 carries no logical views lane");
         const wins = report["windows"] as Array<Record<string, unknown>>;
@@ -2321,8 +2322,8 @@ describe("world entry all-mode native coverage", () => {
             // The shared currentDesktop is current on every output: linked
             // currents prove the degraded shared effective mode.
             assert.deepEqual(report["native"], [
-                { out: "out-A", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws2", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }] },
-                { out: "out-B", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws2", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }] },
+                { out: "out-A", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws2", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }], currentKnown: true, detachedCurrent: null },
+                { out: "out-B", order: ["ws1", "ws2", "ws3", "ws4"], current: "ws2", occupancy: [{ native: "ws1", count: 1 }, { native: "ws2", count: 0 }, { native: "ws3", count: 0 }, { native: "ws4", count: 1 }], currentKnown: true, detachedCurrent: null },
             ]);
             assert.ok(!("views" in report), "v4 carries no logical views lane");
             h.handle?.stop();
