@@ -46,8 +46,7 @@ fn leg_bounds_reject_before_effects() {
 
 #[test]
 fn stripped_fixture_requirement_refuses_at_preflight() {
-    // The invalid preset keeps the regression offline even before the fix.
-    let mut opts = test_opts(vec![DETACHED_AWAY_CHORD]);
+    let mut opts = test_opts(vec![DETACHED_FULLSCREEN_CHORD]);
     opts.signer = r#"identifier "io.github.omnitiler.live-fixture" and anchor apple generic"#.to_owned();
     let err = run_fixture_leg(opts).unwrap_err();
     assert_eq!(err.0, 2);
@@ -457,6 +456,8 @@ fn preflight_refuses_bad_fixture_bundle_and_signer_before_any_live_effect() {
     let exe = assemble_sibling_bundles(&parent);
     let signer = "designated => test";
     let read = Cell::new(None::<String>);
+    let receipt = parent.join(crate::live_baseline::BASELINE_FILE_NAME);
+    let residue = parent.join(crate::live_leg::RESIDUE_FILE_NAME);
     let bundle = preflight_fixture_bundle(&exe, None, signer, |path| {
         read.set(Some(path.to_owned()));
         Ok(signer.to_owned())
@@ -500,6 +501,7 @@ fn preflight_refuses_bad_fixture_bundle_and_signer_before_any_live_effect() {
         .expect("preflight call");
     let begin_at = entry.find("LiveLeg::begin(").expect("leg begin");
     assert!(preflight_at < begin_at);
+    assert!(!receipt.exists() && !residue.exists());
 
     let _ = std::fs::remove_dir_all(&parent);
 }
@@ -533,6 +535,75 @@ fn retired_swipe_probe_arm_refuses_before_any_effect() {
             err.1
         );
         assert_eq!(crate::live_leg::required_scope(chord), None, "{chord}");
+    }
+}
+
+#[test]
+fn retired_detached_arm_names_refuse_before_any_effect() {
+    for chord in ["detached-away", "detached-away-any"] {
+        let err = run_fixture_leg(test_opts(vec![chord])).unwrap_err();
+        assert_eq!(err.0, 2, "{chord}");
+        assert!(
+            err.1.contains(&format!("unknown --chord '{chord}'")),
+            "{err:?}"
+        );
+        assert_eq!(crate::live_leg::required_scope(chord), None, "{chord}");
+    }
+}
+
+#[test]
+fn detached_fullscreen_refuses_mixed_chords_and_incompatible_options() {
+    let chord = DETACHED_FULLSCREEN_CHORD;
+    let only = run_fixture_leg(test_opts(vec![chord, "focus-h"])).unwrap_err();
+    assert_eq!(only.0, 2);
+    assert!(only.1.contains("only --chord"), "{only:?}");
+    let incompatible = run_fixture_leg(test_opts(vec![chord])).unwrap_err();
+    assert_eq!(incompatible.0, 2);
+    assert!(
+        incompatible.1.contains("--preset authentic"),
+        "{incompatible:?}"
+    );
+}
+
+#[test]
+fn detached_fullscreen_runs_both_roles_in_order_and_stops_on_first_failure() {
+    use DetachedDisplayRole::{Main, NonMain};
+    use serde_json::{Value, json};
+
+    let mut calls = Vec::new();
+    let report = run_detached_cases(|role| {
+        calls.push(role);
+        Ok(json!(role.name()))
+    })
+    .unwrap();
+    assert_eq!(calls, [Main, NonMain]);
+    assert_eq!(
+        report["cases"],
+        json!([
+            {"display_role": "main", "report": "main"},
+            {"display_role": "non-main", "report": "non-main"},
+        ])
+    );
+
+    for (failed, expected) in [(Main, &[Main][..]), (NonMain, &[Main, NonMain][..])] {
+        calls.clear();
+        let (code, body) = run_detached_cases(|role| {
+            calls.push(role);
+            if role == failed {
+                return Err((1, r#"{"teardown":"refused"}"#.to_owned()));
+            }
+            Ok(json!("restored"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, expected);
+        assert_eq!(code, 1);
+        let report: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(report["failed_display_role"], failed.name());
+        assert_eq!(report["failure"]["teardown"], "refused");
+        assert_eq!(
+            report["cases"].as_array().unwrap().len(),
+            expected.len() - 1
+        );
     }
 }
 

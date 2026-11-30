@@ -420,6 +420,45 @@ pub(crate) fn await_joined_on_owned_space(
     }
 }
 
+/// Bounded poll proving one joined window is the exact singleton member of
+/// `owned_sid`. Unlike [`await_joined_on_owned_space`] this refuses a window
+/// that is also readable on another Space: the detached placement proof
+/// requires exact singleton membership, not merely presence. The run loop is
+/// pumped once per poll, and a latched interrupt refuses instead of being
+/// reported as placement drift.
+#[cfg(target_os = "macos")]
+pub(crate) fn await_window_on_owned_space(
+    wid: u32,
+    owned_sid: u64,
+    label: &str,
+    ms: u64,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        if crate::space_drag_diag_live::diag_interrupted() {
+            return Err(format!(
+                "{label}: interrupted (SIGINT/SIGTERM latched); restoring"
+            ));
+        }
+        let last = match crate::ffi::sls_spaces_for_window(wid) {
+            Ok(spaces) if spaces.as_slice() == [owned_sid] => return Ok(()),
+            Ok(spaces) => Some(format!("membership {spaces:?}")),
+            Err(error) => Some(format!("membership unreadable ({error})")),
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(match last {
+                Some(observed) => format!(
+                    "{label}: window {wid} is not the exact singleton member of Space {owned_sid} within {ms}ms (last: {observed})"
+                ),
+                None => format!(
+                    "{label}: window {wid} is not the exact singleton member of Space {owned_sid} within {ms}ms"
+                ),
+            });
+        }
+        crate::ffi::pump_runloop_once(50);
+    }
+}
+
 /// Refusal body for the post-only placement checks: the established
 /// owned-Space evidence plus one entry per joined window (wid with its
 /// observed membership or read failure; no titles).

@@ -43,3 +43,5 @@ paths resolve a product bundle. Fixture signer preflight remains universal.
 The existing conservative receipt hold still applies if native retirement
 cannot be positively proved, including a surface that disappears only after
 fallback has moved the pinned current away from home.
+
+For a new signed detached regression, use the [consolidated `detached-fullscreen` procedure](../../live-macos-testing.md#detached-fullscreen-regression).

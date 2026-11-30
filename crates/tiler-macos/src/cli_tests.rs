@@ -922,13 +922,11 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
         "designated => test",
     ]))
     .unwrap();
-    // The opt-in any-display detached arm parses like the built-in one; its
-    // two-display and one-chord contract is enforced by the runner before
-    // any effect.
-    let any = parse_args(&argv(&[
+    // The merged controller arm is not a fixture-post vocabulary entry.
+    let detached = parse_args(&argv(&[
         "fixture-leg",
         "--chord",
-        crate::fixture_leg::DETACHED_AWAY_ANY_CHORD,
+        "detached-fullscreen",
         "--preset",
         "authentic",
         "--signer",
@@ -936,13 +934,27 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
     ]))
     .unwrap();
     assert!(matches!(
-        any.command,
+        detached.command,
         Command::FixtureLeg {
             ref chords,
             preset: crate::input_policy::InputPreset::Authentic,
             ..
-        } if chords.as_slice() == [crate::fixture_leg::DETACHED_AWAY_ANY_CHORD]
+        } if chords.as_slice() == ["detached-fullscreen"]
     ));
+    for retired in ["detached-away", "detached-away-any"] {
+        let error = parse_args(&argv(&[
+            "fixture-leg",
+            "--chord",
+            retired,
+            "--signer",
+            "designated => test",
+        ]))
+        .expect_err("retired chord must refuse");
+        assert!(
+            error.contains(&format!("unknown --chord '{retired}'")),
+            "{error}"
+        );
+    }
     // Defaults: 90 seconds, Compatible preset (no holder writes).
     let r = parse_args(&argv(&[
         "fixture-leg",

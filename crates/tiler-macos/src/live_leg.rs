@@ -355,9 +355,10 @@ pub struct TeardownReport {
 /// unwind backstop always retains it (retained evidence is never deleted on
 /// a path that cannot report its outcome).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReceiptPolicy {
+enum ReceiptPolicy<'a> {
     RemoveWhenRestored,
     Retain,
+    RetainFailedMeasurement(&'a str),
 }
 
 /// Injected leg boundary. Baseline reads ride [`BaselineReads`], Space
@@ -386,13 +387,9 @@ pub trait LegTransport: BaselineReads + NativeSpaces {
     /// Close a late fullscreen Mission Control presentation only if observed;
     /// return success only after a fresh absence proof.
     fn settle_fullscreen_mc(&mut self) -> Result<(), String>;
-    /// Exact current pointer position, when readable. Used by detached
-    /// acceptance to restore and read back the pre-arm position after every
-    /// teardown path; an unreadable position proves nothing.
+    /// Exact current pointer position, when readable. A detached leg
+    /// compares it with the pre-arm position without moving the pointer.
     fn pointer_position(&mut self) -> Option<(f64, f64)>;
-    /// Warp exactly to the captured pointer position. No other input is
-    /// synthesized on this route.
-    fn warp_pointer(&mut self, x: f64, y: f64) -> Result<(), String>;
     /// Close exactly one registered run-owned fixture window by its caller
     /// id over the leg-owned control socket. PID/WID ride along for the
     /// residue evidence only.
@@ -564,10 +561,6 @@ impl LegTransport for LiveLegTransport {
 
     fn pointer_position(&mut self) -> Option<(f64, f64)> {
         crate::synth::cursor_position()
-    }
-
-    fn warp_pointer(&mut self, x: f64, y: f64) -> Result<(), String> {
-        crate::ffi::warp_cursor_position(x, y)
     }
 
     fn return_readiness(&mut self, starting: &LiveBaseline) -> Result<(), String> {
@@ -1094,11 +1087,9 @@ pub struct LiveLeg<'a, T: LegTransport> {
     owned_spaces: Vec<(usize, u64)>,
     fixture_fullscreen_sid: Option<u64>,
     fixture_fullscreen_exit: Option<FixtureFullscreenExit>,
-    /// Detached acceptance pre-arm pointer position, captured before any
-    /// setup effect (including prepare failures). Restored and read back
-    /// after every teardown effect; `None` when the position was unreadable.
+    /// Expected exact pointer position, captured before any detached
+    /// fixture setup and verified after teardown without a warp.
     pointer_origin: Option<(f64, f64)>,
-    pointer_check_only: bool,
     detached_acceptance_cleanup: bool,
     owned_pids: Vec<u32>,
     /// Retained product exit-time `outcome.json` body: read while the
@@ -1167,7 +1158,6 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             fixture_fullscreen_sid: None,
             fixture_fullscreen_exit: None,
             pointer_origin: None,
-            pointer_check_only: false,
             detached_acceptance_cleanup: false,
             owned_pids: Vec::new(),
             product_outcome: None,
@@ -1590,18 +1580,10 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         ));
     }
 
-    /// Capture the detached acceptance pre-arm pointer before any setup
-    /// effect. `finish` restores it and reads back the exact position after
-    /// every teardown effect on success and failure paths alike.
-    pub(crate) fn note_pointer_origin(&mut self, position: Option<(f64, f64)>) {
-        self.pointer_origin = position;
-    }
-
     /// Require exact before/after equality without allowing teardown to move
     /// the pointer and hide a movement by the leg.
     pub(crate) fn require_unchanged_pointer(&mut self, position: (f64, f64)) {
         self.pointer_origin = Some(position);
-        self.pointer_check_only = true;
     }
 
     /// Record the probe's teardown handoff; `finish` gates on it.
@@ -1935,7 +1917,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// `receipt_policy` scopes receipt removal: an explicit finish may clear
     /// it, the unwind backstop never does. The residue artifact is written
     /// here exactly once for both callers.
-    fn finish_inner(&mut self, receipt_policy: ReceiptPolicy) -> TeardownReport {
+    fn finish_inner(&mut self, receipt_policy: ReceiptPolicy<'_>) -> TeardownReport {
         let mut residue = Vec::new();
         // 0. Launched-but-unbound runs: any post-open/pre-bind failure
         // (launch spawn, announcement timeout, bundle mismatch, unreadable
@@ -2210,29 +2192,16 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 Err(e) => residue.push(format!("owned pid {pid} reap unreadable: {e}")),
             }
         }
-        // 7b. Restore and read back the exact pre-arm pointer after every
-        // teardown effect. A captured position that cannot be re-proved
-        // exact is residue: success is never reported over a failed pointer
-        // proof, and the primary failure is never replaced by it.
-        let pointer_restored = self.pointer_origin.map(|start| {
-            if self.transport.pointer_position() == Some(start) {
-                return true;
-            }
-            if self.pointer_check_only {
-                return false;
-            }
-            match self.transport.warp_pointer(start.0, start.1) {
-                Ok(()) => self.transport.pointer_position() == Some(start),
-                Err(_) => false,
-            }
-        });
+        // 7b. Verify the exact pre-arm pointer after all teardown effects.
+        // A drift or unreadable position is residue, never a reason to warp.
+        let pointer_restored = self
+            .pointer_origin
+            .map(|start| self.transport.pointer_position() == Some(start));
         if pointer_restored == Some(false) {
-            let reason = if self.pointer_check_only {
-                "pointer changed from its exact pre-arm position; no restore attempted"
-            } else {
-                "pointer was not restored at the exact pre-arm position; proof failed"
-            };
-            residue.push(reason.to_owned());
+            residue.push(
+                "pointer no longer proves the exact pre-arm position; no restore attempted"
+                    .to_owned(),
+            );
         }
         // 8. Final capture plus comparison, after our own effects are
         // removed. An unreadable teardown refuses (restoration unprovable);
@@ -2296,7 +2265,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         };
         if !restored_clean || receipt_retained || !report.residue.is_empty() {
             report.receipt_retained = true;
-            write_residue_artifact(&self.receipt_path, &report);
+            write_residue_artifact(&self.receipt_path, &report, receipt_policy, restored_clean);
             report.receipt_retained = receipt_retained;
         }
         report
@@ -2305,10 +2274,8 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// Finish the leg: revoke the admission, run the full teardown pipeline,
     /// and report. A non-clean outcome is an error carrying the
     /// metadata-only residue JSON.
-    pub fn finish(mut self) -> Result<TeardownReport, (i32, String)> {
-        self.admission_live.set(false);
-        let report = self.finish_inner(ReceiptPolicy::RemoveWhenRestored);
-        self.finished = true;
+    pub fn finish(self) -> Result<TeardownReport, (i32, String)> {
+        let report = self.finish_with_policy(ReceiptPolicy::RemoveWhenRestored);
         let clean = report.product_reaped
             && report.current_restored
             && report.pointer_restored != Some(false)
@@ -2338,6 +2305,19 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         }
         Ok(report)
     }
+
+    /// Finish a failed measurement without discarding its baseline or
+    /// residue, even when the independent native restoration succeeds.
+    pub(crate) fn finish_retaining_receipt(self, failed_proof: &str) -> TeardownReport {
+        self.finish_with_policy(ReceiptPolicy::RetainFailedMeasurement(failed_proof))
+    }
+
+    fn finish_with_policy(mut self, policy: ReceiptPolicy<'_>) -> TeardownReport {
+        self.admission_live.set(false);
+        let report = self.finish_inner(policy);
+        self.finished = true;
+        report
+    }
 }
 
 /// One parsed terminal-body read: true only when `outcome.json` is readable
@@ -2353,11 +2333,33 @@ fn read_terminal_outcome(outcome_path: &Path) -> bool {
 /// Persist the residue artifact beside the receipt (best-effort; failures
 /// are silent here because the receipt itself is always retained on unclean
 /// ends, so no evidence is lost).
-fn write_residue_artifact(receipt_path: &Path, report: &TeardownReport) {
+fn write_residue_artifact(
+    receipt_path: &Path,
+    report: &TeardownReport,
+    policy: ReceiptPolicy<'_>,
+    restored_clean: bool,
+) {
+    #[derive(Serialize)]
+    struct FailedMeasurement<'a> {
+        #[serde(flatten)]
+        teardown: &'a TeardownReport,
+        measurement_failure: &'a str,
+        restoration_proven: bool,
+    }
+
     if let Some(dir) = receipt_path.parent() {
-        let path = dir.join(RESIDUE_FILE_NAME);
-        if let Ok(json) = serde_json::to_string(report) {
-            let _ = std::fs::write(&path, json);
+        let json = match policy {
+            ReceiptPolicy::RetainFailedMeasurement(failed_proof) => {
+                serde_json::to_vec(&FailedMeasurement {
+                    teardown: report,
+                    measurement_failure: failed_proof,
+                    restoration_proven: restored_clean,
+                })
+            }
+            _ => serde_json::to_vec(report),
+        };
+        if let Ok(json) = json {
+            let _ = std::fs::write(dir.join(RESIDUE_FILE_NAME), json);
         }
     }
 }
@@ -2455,7 +2457,6 @@ mod tests {
         /// timing-racy thread.
         outcome_on_gone: Option<(u32, PathBuf)>,
         pointer: (f64, f64),
-        warp_refused: bool,
         awake_stop_reaped: bool,
         receipt_ok: bool,
         order: RefCell<Vec<&'static str>>,
@@ -2483,7 +2484,6 @@ mod tests {
                 gone: HashMap::new(),
                 outcome_on_gone: None,
                 pointer: (10.0, 10.0),
-                warp_refused: false,
                 awake_stop_reaped: true,
                 receipt_ok: true,
                 order: RefCell::new(Vec::new()),
@@ -2641,15 +2641,6 @@ mod tests {
         fn pointer_position(&mut self) -> Option<(f64, f64)> {
             self.order.borrow_mut().push("pointer");
             Some(self.pointer)
-        }
-
-        fn warp_pointer(&mut self, x: f64, y: f64) -> Result<(), String> {
-            self.order.borrow_mut().push("pointer-warp");
-            if self.warp_refused {
-                return Err("injected pointer warp refusal".to_owned());
-            }
-            self.pointer = (x, y);
-            Ok(())
         }
 
         fn return_readiness(&mut self, _starting: &LiveBaseline) -> Result<(), String> {
@@ -2826,6 +2817,8 @@ mod tests {
         assert!(report.residue.is_empty());
         assert!(report.caffeinate_reaped);
         assert!(!receipt.exists());
+        assert!(!report.receipt_retained);
+        assert!(!dir.join(RESIDUE_FILE_NAME).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3231,44 +3224,7 @@ mod tests {
     }
 
     #[test]
-    fn detached_pointer_is_restored_and_read_back_after_teardown() {
-        // B5: the pre-arm pointer is restored after every teardown effect,
-        // not on the success tail only, and the readback proves exactness.
-        let dir = test_dir("detached-pointer");
-        let mut transport = ScriptLeg::passing(dir.clone());
-        let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
-        leg.note_detached_acceptance();
-        leg.note_pointer_origin(Some((10.0, 10.0)));
-        leg.transport_mut().pointer = (900.0, 900.0);
-        let report = leg.finish().expect("clean finish");
-        assert_eq!(report.pointer_restored, Some(true));
-        assert_eq!(transport.pointer, (10.0, 10.0));
-        let order = transport.order.borrow().clone();
-        let warp = order.iter().position(|step| *step == "pointer-warp").expect("warp");
-        let stop = order.iter().position(|step| *step == "awake-stop").expect("stop");
-        assert!(warp > stop, "pointer proof follows teardown effects: {order:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn detached_pointer_failure_is_residue_not_success() {
-        // B5: an unproved pointer restoration can never be a clean result,
-        // and the report exposes the failed proof.
-        let dir = test_dir("detached-pointer-refused");
-        let mut transport = ScriptLeg::passing(dir.clone());
-        transport.warp_refused = true;
-        let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
-        leg.note_detached_acceptance();
-        leg.note_pointer_origin(Some((10.0, 10.0)));
-        leg.transport_mut().pointer = (900.0, 900.0);
-        let error = leg.finish().expect_err("pointer proof failed");
-        assert!(error.1.contains("pointer was not restored"), "{}", error.1);
-        assert!(error.1.contains("\"pointer_restored\":false"), "{}", error.1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn detached_pointer_check_never_warps_even_on_drift() {
+    fn detached_pointer_is_checked_after_teardown_and_drift_keeps_receipt() {
         for (name, drift) in [("unchanged", false), ("changed", true)] {
             let dir = test_dir(name);
             let mut transport = ScriptLeg::passing(dir.clone());
@@ -3281,10 +3237,23 @@ mod tests {
                 leg.transport_mut().pointer = (10.25, 10.0);
                 let error = leg.finish().expect_err("fractional drift must refuse");
                 assert!(error.1.contains("no restore attempted"), "{}", error.1);
+                assert!(
+                    error.1.contains("\"pointer_restored\":false"),
+                    "{}",
+                    error.1
+                );
+                assert!(error.1.contains("\"receipt_retained\":true"), "{}", error.1);
             } else {
                 assert_eq!(leg.finish().expect("exact match").pointer_restored, Some(true));
             }
-            assert!(!transport.order.borrow().contains(&"pointer-warp"));
+            let order = transport.order.borrow();
+            let read = order.iter().position(|step| *step == "pointer").unwrap();
+            let stop = order.iter().position(|step| *step == "awake-stop").unwrap();
+            assert!(
+                read > stop,
+                "pointer proof follows teardown effects: {order:?}"
+            );
+            assert_eq!(transport.pointer, if drift { (10.25, 10.0) } else { start });
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -3455,6 +3424,32 @@ mod tests {
         assert_eq!(residue["residue"], serde_json::json!([]));
         assert_eq!(residue["caffeinate_reaped"], serde_json::json!(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_failed_finish_keeps_receipt_after_exact_restoration() {
+        let dir = test_dir("failed-finish-retains");
+        let mut transport = ScriptLeg::passing(dir.clone());
+        let leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+        let report = leg.finish_retaining_receipt("return: focused member proof refused");
+        assert!(report.current_restored && report.caffeinate_reaped);
+        assert!(report.mismatches.is_empty() && report.residue.is_empty());
+        assert!(report.receipt_retained);
+        assert!(dir.join(crate::live_baseline::BASELINE_FILE_NAME).exists());
+        let on_disk: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join(RESIDUE_FILE_NAME)).expect("residue reads"),
+        )
+        .expect("residue parses");
+        assert_eq!(on_disk["restoration_proven"], true);
+        assert_eq!(
+            on_disk["measurement_failure"],
+            "return: focused member proof refused"
+        );
+        assert_eq!(
+            serde_json::from_value::<TeardownReport>(on_disk).unwrap(),
+            report
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

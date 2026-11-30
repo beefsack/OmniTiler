@@ -718,7 +718,10 @@ pub fn help_text() -> String {
               \x20 \x20 explicit-Apply verification arm: one controller-derived\n\
               \x20 \x20 send-follow to a pinned distinct owned target that must\n\
               \x20 \x20 refuse at native Desktop-N holder resolution with zero\n\
-              \x20 \x20 workspace-effect posts and no settings writes)\n\
+              \x20 \x20 workspace-effect posts and no settings writes; use\n\
+              \x20 \x20 --chord detached-fullscreen alone under Authentic\n\
+              \x20 \x20 for two separately restored main/non-main fullscreen\n\
+              \x20 \x20 cases and trailing Desktop reuse on both displays)\n\
               \x20 fixture-restart --mode m3|m4 --signer REQUIREMENT [--windows N] [--floats N] [--seconds N] [--preset compatible|authentic]\n\
               \x20 \x20 (development-only guarded two-launch controller: one\n\
               \x20 \x20 authenticated fixture instance, its owned windows and one\n\
@@ -2357,11 +2360,8 @@ pub fn parse_args(argv: &[String]) -> Result<CliRequest, String> {
                 ));
             }
             for chord in &chords {
-                if !matches!(
-                    chord.as_str(),
-                    crate::fixture_leg::DETACHED_AWAY_CHORD
-                        | crate::fixture_leg::DETACHED_AWAY_ANY_CHORD
-                ) && crate::live_leg::required_scope(chord).is_none()
+                if chord != crate::fixture_leg::DETACHED_FULLSCREEN_CHORD
+                    && crate::live_leg::required_scope(chord).is_none()
                 {
                     return Err(format!("fixture-leg: unknown --chord '{chord}'"));
                 }

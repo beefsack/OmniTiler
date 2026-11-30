@@ -94,16 +94,23 @@ pub const FLOAT_PLACEMENT_CHORD: &str = "float-placement";
 /// Diagnostic-only alias for a pager rebuild across an owned-Space round trip.
 pub(crate) const PAGER_SWITCH_CHORD: &str = "pager-switch";
 
-/// Signed fixture arm for the redundant, Away, and Return acceptance legs.
-pub(crate) const DETACHED_AWAY_CHORD: &str = "detached-away";
+/// Paired main/non-main detached fullscreen regression, with trailing reuse.
+pub(crate) const DETACHED_FULLSCREEN_CHORD: &str = "detached-fullscreen";
 
-/// Signed fixture opt-in arm for the any-display acceptance legs: the same
-/// redundant, Away and Return posts staged on a uniquely CG/SLS-joined
-/// non-main display, then a trailing `select-0` reuse proof on each of the
-/// two displays in the same controller lifetime. Requires exactly two
-/// extended displays with separate Spaces; the built-in/main `detached-away`
-/// proof above is unchanged.
-pub(crate) const DETACHED_AWAY_ANY_CHORD: &str = "detached-away-any";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachedDisplayRole {
+    Main,
+    NonMain,
+}
+
+impl DetachedDisplayRole {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::NonMain => "non-main",
+        }
+    }
+}
 
 /// Diagnostic-only arm for explicit-Apply verification: one Compatible
 /// send-follow against a controller-owned source and a distinct
@@ -824,11 +831,7 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         ));
     }
     for chord in &opts.chords {
-        if !matches!(
-            chord.as_str(),
-            DETACHED_AWAY_CHORD | DETACHED_AWAY_ANY_CHORD
-        ) && crate::live_leg::required_scope(chord).is_none()
-        {
+        if chord != DETACHED_FULLSCREEN_CHORD && crate::live_leg::required_scope(chord).is_none() {
             return Err((
                 2,
                 format!("fixture-leg: unknown --chord '{chord}' (see help)"),
@@ -838,14 +841,10 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
     let detached = opts
         .chords
         .iter()
-        .any(|chord| matches!(chord.as_str(), DETACHED_AWAY_CHORD | DETACHED_AWAY_ANY_CHORD));
+        .any(|chord| chord == DETACHED_FULLSCREEN_CHORD);
     if detached {
         if opts.chords.len() != 1 {
-            return Err((
-                2,
-                "the detached acceptance arms must be the only --chord (one controller lifetime)"
-                    .to_owned(),
-            ));
+            return Err((2, "detached-fullscreen must be the only --chord".to_owned()));
         }
         if opts.preset != InputPreset::Authentic
             || opts.hover_probe
@@ -854,8 +853,7 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         {
             return Err((
                 2,
-                "the detached acceptance arms need --preset authentic and refuse --hover-probe, --corrupt-intent-store and --focus-follows-cursor"
-                    .to_owned(),
+                "detached-fullscreen needs --preset authentic and refuses --hover-probe, --corrupt-intent-store and --focus-follows-cursor".to_owned(),
             ));
         }
     }
@@ -930,11 +928,59 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         })?;
     let _interrupt = crate::space_drag_diag_live::InterruptArmed::arm()
         .map_err(|e| (2, format!("fixture-leg: interrupt arm refused ({e})")))?;
+    let result = if detached {
+        run_detached_cases(|role| run_fixture_case(&opts, &fixture_bundle, Some(role)))
+    } else {
+        run_fixture_case(&opts, &fixture_bundle, None)
+    };
+    result.map(|report| report.to_string())
+}
+
+fn run_detached_cases(
+    mut run: impl FnMut(DetachedDisplayRole) -> Result<serde_json::Value, (i32, String)>,
+) -> Result<serde_json::Value, (i32, String)> {
+    use serde_json::json;
+    let mut completed = Vec::new();
+    // Each case must finish and prove restoration before the next can take
+    // a fresh baseline and claim its own receipt, fixture and product.
+    for role in [DetachedDisplayRole::Main, DetachedDisplayRole::NonMain] {
+        match run(role) {
+            Ok(report) => completed.push(json!({"display_role": role.name(), "report": report})),
+            Err((code, error)) => {
+                let failure = serde_json::from_str::<serde_json::Value>(&error)
+                    .unwrap_or(serde_json::Value::String(error));
+                return Err((
+                    code,
+                    json!({
+                        "arm": DETACHED_FULLSCREEN_CHORD,
+                        "cases": completed,
+                        "failed_display_role": role.name(),
+                        "failure": failure,
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(json!({"arm": DETACHED_FULLSCREEN_CHORD, "cases": completed}))
+}
+
+fn run_fixture_case(
+    opts: &FixtureLegOpts,
+    fixture_bundle: &std::path::Path,
+    detached_role: Option<DetachedDisplayRole>,
+) -> Result<serde_json::Value, (i32, String)> {
+    if detached_role.is_some() && crate::space_drag_diag_live::diag_interrupted() {
+        return Err((
+            1,
+            "fixture-leg: interrupted before starting case".to_owned(),
+        ));
+    }
     // LiveLeg's native baseline uses the AppKit-initializing mode getter.
     let mut transport = LiveLegTransport::new();
     let mut leg = LiveLeg::begin(&mut transport, opts.seconds.saturating_add(60))?;
     // From here every failure runs the teardown: finish consumes the leg.
-    let outcome = run_leg_body(&mut leg, &opts, &fixture_bundle);
+    let outcome = run_leg_body(&mut leg, opts, fixture_bundle, detached_role);
     match outcome {
         Ok(reports) => {
             let LegReports {
@@ -952,7 +998,7 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
                         corrupt_store,
                         serde_json::json!(teardown),
                     );
-                    Ok(envelope.to_string())
+                    Ok(envelope)
                 }
                 Err(teardown) => {
                     // Chords were posted and proven before `finish`; keep
@@ -983,23 +1029,23 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
             }
         }
         Err(error) => {
-            let teardown = leg.finish();
-            if detached {
+            if detached_role.is_some() {
                 // Keep the primary stop and the final restoration proof
                 // together even when the measured sequence failed.
                 let failure = serde_json::from_str::<serde_json::Value>(&error.1)
                     .unwrap_or(serde_json::Value::String(error.1));
-                let teardown = match teardown {
-                    Ok(report) => serde_json::json!(report),
-                    Err((_, body)) => serde_json::from_str(&body)
-                        .unwrap_or(serde_json::Value::String(body)),
-                };
+                let failed_proof = failure
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| failure.as_str())
+                    .unwrap_or("detached setup or measurement proof refused");
+                let teardown = leg.finish_retaining_receipt(failed_proof);
                 return Err((
                     error.0,
                     serde_json::json!({"failure": failure, "teardown": teardown}).to_string(),
                 ));
             }
-            if let Err(teardown) = teardown {
+            if let Err(teardown) = leg.finish() {
                 eprintln!("fixture-leg teardown after failure: {}", teardown.1);
             }
             Err(error)
@@ -1017,10 +1063,11 @@ fn run_leg_body(
     leg: &mut LiveLeg<LiveLegTransport>,
     opts: &FixtureLegOpts,
     fixture_bundle: &std::path::Path,
+    detached_role: Option<DetachedDisplayRole>,
 ) -> Result<LegReports, (i32, String)> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (leg, opts, fixture_bundle);
+        let _ = (leg, opts, fixture_bundle, detached_role);
         return Err((
             2,
             "fixture-leg needs macOS (LaunchServices launch plus native joins)".to_owned(),
@@ -1028,7 +1075,7 @@ fn run_leg_body(
     }
     #[cfg(target_os = "macos")]
     {
-        run_leg_body_macos(leg, opts, fixture_bundle)
+        run_leg_body_macos(leg, opts, fixture_bundle, detached_role)
     }
 }
 
@@ -1333,14 +1380,14 @@ fn run_one_send_arm(
 /// display's owned source before launch, and measures the trailing reuse legs
 /// after the detached ones.
 #[cfg(target_os = "macos")]
-fn run_detached_away(
+fn run_detached_fullscreen(
     leg: &mut LiveLeg<LiveLegTransport>,
     opts: &FixtureLegOpts,
     product_dir: &std::path::Path,
     announcement: &str,
     parsed: &crate::fixture_post::FixtureAnnouncement,
     nonce: &str,
-    arm: crate::fixture_detached_away::DetachedArm,
+    role: DetachedDisplayRole,
 ) -> Result<LegReports, (i32, String)> {
     use crate::live_leg::PendingLaunch;
     let bundle = product_bundle_path().map_err(|e| (2, e))?;
@@ -1351,13 +1398,13 @@ fn run_detached_away(
         nonce,
         announcement,
         &opts.signer,
-        arm,
+        role,
     )?;
     let owned_sids = prepared.owned_sids();
     let starting = prepared.starting_sid();
     let run_id = format!(
-        "fixture-leg-{}-{}-{starting}",
-        arm.name(),
+        "fixture-leg-detached-fullscreen-{}-{}-{starting}",
+        role.name(),
         std::process::id()
     );
     std::fs::write(product_dir.join("run-id"), format!("{run_id}\n"))
@@ -1423,28 +1470,16 @@ fn run_leg_body_macos(
     leg: &mut LiveLeg<LiveLegTransport>,
     opts: &FixtureLegOpts,
     fixture_bundle: &std::path::Path,
+    detached_role: Option<DetachedDisplayRole>,
 ) -> Result<LegReports, (i32, String)> {
     use crate::live_leg::PendingLaunch;
-    let detached_arm = match opts.chords.as_slice() {
-        [chord] if chord == DETACHED_AWAY_CHORD => {
-            Some(crate::fixture_detached_away::DetachedArm::Away)
-        }
-        [chord] if chord == DETACHED_AWAY_ANY_CHORD => {
-            Some(crate::fixture_detached_away::DetachedArm::Any)
-        }
-        _ => None,
-    };
-    let detached_away = detached_arm.is_some();
-    if detached_away {
+    let detached = detached_role.is_some();
+    if detached {
         // Capture the exact pre-arm pointer before fixture setup. The
         // any-display arm never moves it, including at teardown.
         let pointer = crate::synth::cursor_position()
             .ok_or_else(|| (1, "detached acceptance: starting pointer unreadable; refusing".to_owned()))?;
-        if detached_arm == Some(crate::fixture_detached_away::DetachedArm::Any) {
-            leg.require_unchanged_pointer(pointer);
-        } else {
-            leg.note_pointer_origin(Some(pointer));
-        }
+        leg.require_unchanged_pointer(pointer);
         // Install the teardown guard before any setup effect; it retains the
         // bounded product log unless every owned removal is proved.
         leg.note_detached_acceptance();
@@ -1453,7 +1488,7 @@ fn run_leg_body_macos(
     // effect): a refusal aborts with zero effects.
     let run_dir = create_owned_run_dir("run").map_err(|e| (2, e))?;
     let product_dir = run_dir.join("product");
-    if detached_away {
+    if detached {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -1525,8 +1560,16 @@ fn run_leg_body_macos(
     })?;
     leg.transport_mut()
         .set_fixture_control(parsed.socket.clone(), run_dir.clone());
-    if let Some(arm) = detached_arm {
-        return run_detached_away(leg, opts, &product_dir, &announcement, &parsed, &nonce, arm);
+    if let Some(role) = detached_role {
+        return run_detached_fullscreen(
+            leg,
+            opts,
+            &product_dir,
+            &announcement,
+            &parsed,
+            &nonce,
+            role,
+        );
     }
     let product_bundle = product_bundle_path().map_err(|e| (2, e))?;
     // Owned windows: one caller per chord, spawned through the control
@@ -1639,12 +1682,8 @@ fn run_leg_body_macos(
             pager_destination = Some((established.sid, created.sid));
         }
     }
-    spawn_owned_windows(&parsed.socket, &nonce, &callers).map_err(|e| (1, e))?;
-    let joined =
-        join_fixture_windows(parsed.pid, &parsed.socket, &nonce, &callers).map_err(|e| (1, e))?;
-    for (caller, wid) in &joined {
-        leg.note_owned_window(caller, parsed.pid, *wid);
-    }
+    let joined = spawn_join_owned_windows(leg, parsed.pid, &parsed.socket, &nonce, &callers)
+        .map_err(|e| (1, e))?;
     // Post-only placement is proven before the product launches: every
     // joined window must be readable on the owned Space, so no later chord
     // can post on a user Space.
@@ -1950,6 +1989,24 @@ fn run_leg_body_macos(
         owned_space: owned_space.map(|evidence| evidence.evidence()),
         corrupt_store,
     })
+}
+
+/// Spawn and bind the exact native identities to this leg before a caller
+/// can perform any additional placement or input effect.
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_join_owned_windows(
+    leg: &mut LiveLeg<LiveLegTransport>,
+    pid: u32,
+    socket: &str,
+    nonce: &str,
+    callers: &[String],
+) -> Result<Vec<(String, u32)>, String> {
+    spawn_owned_windows(socket, nonce, callers)?;
+    let joined = join_fixture_windows(pid, socket, nonce, callers)?;
+    for (caller, wid) in &joined {
+        leg.note_owned_window(caller, pid, *wid);
+    }
+    Ok(joined)
 }
 
 /// Spawn the leg's caller windows through the owned control socket. The

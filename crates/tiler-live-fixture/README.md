@@ -194,6 +194,12 @@ borderless/non-resizable window. Future integrated tests must explicitly
 scope this bundle and follow the [macOS live guide](../../docs/live-macos-testing.md#fixture-first-live-tests).
 Integrated coverage is listed below.
 
+For the detached fullscreen regression, use the guarded
+[`fixture-leg --chord detached-fullscreen` procedure](../../docs/live-macos-testing.md#detached-fullscreen-regression).
+It launches its own signed fixture and product for each case; do not start a
+standalone fixture for it. The two cases cover main and non-main fullscreen
+selection and exercise trailing Desktop reuse on each display once.
+
 ### macOS standalone evidence (2026-10-20)
 
 Native desktop checks used CG owner-PID/window joins, fixture-only AX window

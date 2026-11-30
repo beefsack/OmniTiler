@@ -2,6 +2,8 @@
 
 **Status:** Signed product acceptance passed for single-window detached fullscreen selection; macOS advertises the capability. The design record is [the core proposal](macos-fullscreen-return-core-proposal.md).
 
+For a new signed run, use the [consolidated `detached-fullscreen` procedure](../live-macos-testing.md#detached-fullscreen-regression). Stage names below describe historical runs.
+
 ## Pass 4 signed acceptance
 
 During Pass 4 the release gate stayed off while the protocol, core, and macOS findings were corrected. Protocol/core and macOS tests, workspace compilation and baseline Clippy, and KWin typechecking were prerequisites for the signed run.

@@ -13,3 +13,5 @@ Verify required capability wiring and parity for overlay hosts, truthful unmanag
 The signed, fixture-only keyboard acceptance completed once. Both groups were present at focused Entry, after the redundant selection, on Away, and on Return. Dispatch counts were 0, 1, and 1; the non-target output was unchanged. An independent direct focused-window read proved the original member on Return without activation. The audit found no fullscreen-member writes, no border shows and no failed workers. Shutdown was clean, the owned fullscreen Space retired, and independent before/after reads proved restoration without fixture residue.
 
 Core, protocol, Windows host and macOS library tests passed; macOS clippy matched baseline. The KWin expectations corrected eleven stale v4 wire assertions. Its remaining rapid-return focus assertion also fails on unchanged `main` and was left alone. Physical clicks, painted appearance and menu-bar crowding remain unverified.
+
+For a new signed run, use the [consolidated `detached-fullscreen` procedure](../../live-macos-testing.md#detached-fullscreen-regression). The evidence above predates the paired arm.

@@ -14,3 +14,5 @@ Prove the [detached fullscreen contract](../macos-fullscreen-return-core-proposa
 ## Outcome
 
 The [signed review-3 run](../macos-fullscreen-probe.md#signed-review-3-acceptance) passed Redundant, Away, and Return with zero, one, and one native dispatch respectively. It proved native Return focus, no member setter call through clean shutdown and exact log EOF, fullscreen retirement, and independent restoration. The production capability is enabled for this scope.
+
+For a new signed run, use the [consolidated `detached-fullscreen` procedure](../../live-macos-testing.md#detached-fullscreen-regression). This record is evidence for the predecessor, not the paired arm.

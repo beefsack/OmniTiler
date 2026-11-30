@@ -288,6 +288,32 @@ experiment.
   owned socket/run dir, stop only leg-started PIDs by exact PID, verify
   owned resources and remaining residue).
 
+### Detached fullscreen regression
+
+Use `fixture-leg --chord detached-fullscreen` with two extended displays
+and separate Spaces. Leave room for three owned Desktops on the non-main
+display and two on the main display within the selectable Desktop range.
+The controller first exercises the main display, then the non-main display
+after the first case has proved exact restoration. It uses the same Entry,
+Redundant, Away and Return checks for both, then proves trailing `select-0`
+reuse on both outputs once. Neither case moves the pointer.
+
+After the signed fixture and product preflight, pass the complete fixture
+designated requirement from `fixture-verify` as one argument:
+
+```sh
+mise exec -- just launch -- --timeout 300 -- fixture-leg --chord detached-fullscreen --preset authentic --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
+```
+
+Require both case reports, exact Return focus, independent pager and
+zero-member-write evidence, retired fullscreen Spaces and clean restoration.
+If a case fails after the baseline is admitted, retain its receipt even
+when teardown proves exact restoration. The residue records the failed
+proof and whether restoration was proved. Preflight refusal creates
+neither a receipt nor a residue.
+The wrapper's exit status alone does not establish acceptance. Do not reuse
+the former detached chord names or combine this one with other chords.
+
 ## TCC, Signing, And Permission Experiments
 
 - Request only the TCC services the approved experiment needs

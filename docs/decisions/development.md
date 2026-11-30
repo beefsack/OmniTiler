@@ -19,6 +19,7 @@
 - Decision: At review, limit each new macOS live test arm to about 250 non-test lines. An arm only composes the shared safety and recovery primitives (`live_leg`, `owned_recovery`, `fixture_owned_space`); do not copy their helpers into arms. Keep zero fault-injection hooks in the product runtime. Retire one-shot probes in the promotion commit or its immediate follow-up. Default to a copy-pasteable user-run check if physical input, visual inspection, or more controller code than the bound is needed. Leave the existing guarded two-launch fixture controller frozen.
 - Why: Prefer narrowly scoped evidence over expanding controller infrastructure.
 - Assumes / revisit if: The frozen controller and its evidence remain available; the freeze is not a claim of broader native acceptance.
+- The detached fullscreen regression uses one arm, [`detached-fullscreen`](../live-macos-testing.md#detached-fullscreen-regression), for both display roles. Each role proves exact restoration before proceeding; trailing Desktop reuse is exercised once per output.
 - Status: active, 2026-11-27; clarified 2026-11-30.
 - Evidence: User 2026-11-27 and 2026-11-30; [guarded controller and its results](../changes/archive/macos-guarded-two-launch-fixture.md#outcome).
 

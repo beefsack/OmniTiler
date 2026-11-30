@@ -28,3 +28,5 @@ The signed two-display retry passed non-main Redundant (zero dispatch), Away and
 The entry used the live-member branch with an independently matched Home and no member write or contradictory absence before the first shortcut. The product later published genuine retained absence after the first shortcut; the complete trace is not a live-only witness. Independent readbacks confirmed exact pointer equality without a warp, restored display currents and ordered Space rows, closed Mission Control, unchanged protected window bounds, no owned processes/windows/sockets, and no active recovery receipt.
 
 Native verification was limited to two separate displays and signed fixture keyboard input. Single-display, three-or-more-display and pre-27 routing were not verified live. Physical input, visual inspection, apps fullscreen before startup and Split View were not exercised.
+
+For a new signed run, use the [consolidated `detached-fullscreen` procedure](../live-macos-testing.md#detached-fullscreen-regression). This record describes the predecessor's non-main acceptance, not a signed run of the paired arm.
