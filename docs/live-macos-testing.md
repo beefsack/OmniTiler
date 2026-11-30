@@ -268,10 +268,13 @@ experiment.
   reaps the awake companion. Unwind cleanup keeps the receipt even when
   best-effort restoration succeeds. The residue lists every owned Space
   whose removal was not proved, including those skipped after a refusal.
-  A retained receipt may be archived manually when its cause is diagnosed
-  or the mechanism that caused it has been removed. Preserve the evidence
+  A retained receipt may be archived manually when its cause is diagnosed,
+  the mechanism that caused it has been removed, or an open backlog item
+  records the failure and still needs its evidence. Preserve the evidence
   first, state which condition applies in the archive or recovery note,
-  and move the receipt last; never delete it.
+  and move the receipt last. Delete an archived receipt once its findings
+  are recorded in a change record or the backlog and no open item still
+  needs its raw evidence (User 2026-12-01).
 - Foreign (non-fixture) applications are only for application-specific
   investigations after first trying the fixture, with the approved scope
   naming them explicitly. Rationale: fixture windows are predictable,

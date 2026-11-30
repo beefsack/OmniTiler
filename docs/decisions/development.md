@@ -24,8 +24,9 @@
 - Evidence: User 2026-11-27 and 2026-11-30; [guarded controller and its results](../changes/archive/macos-guarded-two-launch-fixture.md#outcome).
 
 ### macOS fixture receipt archival
-- Decision: A retained receipt may be archived only when its cause has been diagnosed or the mechanism that caused it has been removed. The archive or recovery note must state which condition applies. Follow the [evidence preservation and move order](../live-macos-testing.md#fixture-first-live-tests); do not delete the receipt.
-- Status: active, User 2026-11-30.
+- Decision: A retained receipt may be archived only when its cause has been diagnosed, the mechanism that caused it has been removed, or an open backlog item records the failure and still needs its evidence. The archive or recovery note must state which condition applies. Follow the [evidence preservation and move order](../live-macos-testing.md#fixture-first-live-tests). Delete an archived receipt once its findings are recorded in a change record or the backlog and no open item still needs its raw evidence.
+- Status: active, User 2026-11-30; amended 2026-12-01.
+- Evidence: User 2026-11-30 and User 2026-12-01.
 
 ### Project name
 - Decision: project is OmniTiler for KDE, Windows and later macOS. Display/upper CamelCase `OmniTiler`; lower CamelCase `omniTiler`; lowercase IDs/packages/binaries/files/snake identifiers/KWin and KPackage IDs/systemd/Nix/shortcut prefixes `omnitiler`; env/macros `OMNITILER_`; reverse DNS `com.omnitiler.*`, object paths `/com/omnitiler/...`. Preserve functional suffixes; internal generic crate names unchanged; no host-format exceptions. GitHub repo `beefsack/OmniTiler`; OBS/AUR package names `omnitiler`, `omnitiler-native-effect`. `omnitiler.com` belongs to project and backs reverse DNS, future homepage not live; package homepage remains GitHub. Pre-release rename has no migrations/shims; old installed state ceases use.
