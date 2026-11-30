@@ -212,6 +212,30 @@ pub struct IndicatorRow {
     /// Core identity for core-order rows (`None` for legacy native-order
     /// rows, which keep the positional select path).
     pub core: Option<CoreRowTarget>,
+    /// Exact unhomed fullscreen slot this row presents (`None` for every
+    /// Desktop/workspace row). The slot is output-local, carries no
+    /// ordinal, and never names a Desktop: its click authorizes the exact
+    /// core surface and selects that native fullscreen Space without a
+    /// logical select or focus.
+    pub fullscreen: Option<FullscreenSlotTarget>,
+}
+
+/// Immutable physical identity for one rendered unhomed fullscreen slot:
+/// the core output, the exact detached surface id, and the native
+/// fullscreen Space SID the slot was placed for. Plain data; the drain
+/// revalidates all of it against the fresh live row before submitting the
+/// typed authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullscreenSlotTarget {
+    pub output: String,
+    pub surface: String,
+    pub sid: u64,
+    /// Exact accepted snapshot this slot was rendered from. Part of the
+    /// target equality so a later accepted observation with the same
+    /// output/surface/SID still refreshes the render binding (and advances
+    /// the UI generation): a click always authorizes with the stamp it
+    /// showed, never the adapter's newest stamp.
+    pub stamp: tiler_core::world_unhomed_fullscreen::UnhomedFullscreenStamp,
 }
 
 /// Immutable core identity for one core-order indicator row, captured at
@@ -540,6 +564,7 @@ pub fn project_indicator(
             selectable: position <= 9,
             representative: representative(*sid),
             core: None,
+            fullscreen: None,
         });
     }
     Ok(IndicatorProjection {
@@ -554,6 +579,154 @@ pub fn project_indicator(
 }
 
 // -- Core-order projection (DIRECT CORE ROW projection) ---------------------
+
+/// One live-proven unhomed fullscreen slot placement for a projection
+/// frame. `native_index` is the slot's absolute position in this output's
+/// full native Space row; that order alone decides slot order, so adjacent
+/// slots never reverse even when their numeric SIDs are inverted. The
+/// merge places the slot before every core row whose bound Space is later
+/// in the native row, preserving existing row order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FullscreenPlacement {
+    surface: String,
+    sid: u64,
+    current: bool,
+    native_index: usize,
+    stamp: tiler_core::world_unhomed_fullscreen::UnhomedFullscreenStamp,
+}
+
+/// Exact live placements for one output from the core-owned snapshot.
+/// Every slot must still name exactly one native Fullscreen Space in this
+/// output's fresh full row and must not appear in the user-Desktop row;
+/// anything else is dropped (an exited or retyped surface disappears
+/// instead of leaving a stale slot). `current` keeps the core decision and
+/// only admits the live detached-current fence.
+fn fullscreen_placements(
+    unhomed: Option<&tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
+    output: &str,
+    full_spaces: &[u64],
+    user_spaces: &[u64],
+    live_detached: Option<u64>,
+    space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
+) -> Vec<FullscreenPlacement> {
+    let Some(unhomed) = unhomed else {
+        return Vec::new();
+    };
+    let Some(group) = unhomed
+        .outputs
+        .iter()
+        .find(|group| group.output.0 == output)
+    else {
+        return Vec::new();
+    };
+    let stamp = unhomed.stamp();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut placements = Vec::new();
+    for slot in &group.slots {
+        if slot.surface.output.0 != output {
+            continue;
+        }
+        let Some(sid) = crate::runtime_types::detached_sid(&slot.surface) else {
+            continue;
+        };
+        if !seen.insert(sid) || user_spaces.contains(&sid) {
+            continue;
+        }
+        if full_spaces.iter().filter(|space| **space == sid).count() != 1
+            || space_type(sid) != Some(crate::ffi::SlsSpaceType::Fullscreen)
+        {
+            continue;
+        }
+        let Some(index) = full_spaces.iter().position(|space| *space == sid) else {
+            continue;
+        };
+        placements.push(FullscreenPlacement {
+            surface: slot.surface.surface.as_str().to_owned(),
+            sid,
+            current: slot.current && live_detached == Some(sid),
+            native_index: index,
+            stamp: stamp.clone(),
+        });
+    }
+    placements.sort_by_key(|placement| placement.native_index);
+    placements
+}
+
+/// The absolute native full-row index one core row is bound to (`None` for
+/// fullscreen rows, unbound spares, and unparsable bindings). Used only to
+/// interleave fullscreen slots without reordering the existing rows.
+fn core_row_native_index(
+    row: &IndicatorRow,
+    full_spaces: &[u64],
+    user_spaces: &[u64],
+) -> Option<usize> {
+    let core = row.core.as_ref()?;
+    let sid = core
+        .native_binding
+        .as_deref()
+        .and_then(crate::workspace_select::parse_native_binding)?;
+    let index = full_spaces.iter().position(|space| *space == sid)?;
+    // The binding must still be a user Desktop on this output; a fullscreen
+    // or foreign SID never anchors placement.
+    user_spaces.contains(&sid).then_some(index)
+}
+
+/// Insert one output's fullscreen slot rows into its already live-filtered
+/// core rows at their native positions. Existing row order is preserved;
+/// a slot is placed before every core row whose bound user Space comes
+/// later in the native row. Render slots are reassigned by the caller.
+fn merge_fullscreen_rows(
+    rows: &mut Vec<IndicatorRow>,
+    output: &str,
+    placements: &[FullscreenPlacement],
+    full_spaces: &[u64],
+    user_spaces: &[u64],
+    mode: IndicatorMode,
+) {
+    let mut inserted = 0usize;
+    for placement in placements {
+        if mode == IndicatorMode::Current && !placement.current {
+            continue;
+        }
+        // Count only core rows that belong before this absolute native
+        // position, then step over every slot already inserted (all of
+        // them have an equal-or-earlier native index). Inserting a later
+        // slot at the same core count would otherwise reverse adjacent
+        // slots whose numeric SIDs are inverted relative to native order.
+        let core_before = rows
+            .iter()
+            .filter(|row| row.fullscreen.is_none())
+            .filter(|row| {
+                core_row_native_index(row, full_spaces, user_spaces)
+                    .is_some_and(|index| index < placement.native_index)
+            })
+            .count();
+        let insert_at = core_before + inserted;
+        rows.insert(
+            insert_at,
+            IndicatorRow {
+                position: 0,
+                ordinal: 0,
+                sid: placement.sid,
+                current: placement.current,
+                detached_current: false,
+                occupancy: SpaceOccupancy::Occupied,
+                // The current surface is already there: authorization
+                // yields no grant, so the current slot is not actionable.
+                selectable: !placement.current,
+                representative: None,
+                core: None,
+                fullscreen: Some(FullscreenSlotTarget {
+                    output: output.to_owned(),
+                    surface: placement.surface.clone(),
+                    sid: placement.sid,
+                    stamp: placement.stamp.clone(),
+                }),
+            },
+        );
+        inserted += 1;
+    }
+}
 
 /// Project one indicator frame in CORE order: every pager workspace row
 /// of the single applied-reply screen in core order using core
@@ -606,6 +779,42 @@ pub fn project_core_indicator(
     representative: &dyn Fn(u64) -> Option<String>,
     native: &crate::workspace_select::SelectionSnapshot,
     detached: &[DetachedIndicatorCurrent],
+) -> Result<IndicatorProjection, String> {
+    project_core_indicator_with_unhomed(
+        screens,
+        desires,
+        display_count,
+        mode,
+        occupancy,
+        representative,
+        native,
+        detached,
+        &native.spaces,
+        None,
+        &|_| None,
+    )
+}
+
+/// [`project_core_indicator`] plus the core-owned unhomed fullscreen
+/// snapshot and the clicked output's fresh full native Space row (user
+/// and fullscreen Spaces in native order). Slots are placed at their
+/// native position among the user Spaces; `space_type` is the same read's
+/// typed classification, so an exited or retyped surface is dropped
+/// instead of painting a stale slot. The plain entry point above delegates
+/// here with no slots.
+#[allow(clippy::too_many_arguments)]
+pub fn project_core_indicator_with_unhomed(
+    screens: &[tiler_core::world_presentation::PagerScreen],
+    desires: &[tiler_core::world_report::WorkspaceDesire],
+    display_count: usize,
+    mode: IndicatorMode,
+    occupancy: &dyn Fn(u64) -> SpaceOccupancy,
+    representative: &dyn Fn(u64) -> Option<String>,
+    native: &crate::workspace_select::SelectionSnapshot,
+    detached: &[DetachedIndicatorCurrent],
+    full_spaces: &[u64],
+    unhomed: Option<&tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
+    space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
 ) -> Result<IndicatorProjection, String> {
     if mode == IndicatorMode::Off {
         return Ok(IndicatorProjection {
@@ -680,18 +889,10 @@ pub fn project_core_indicator(
                     sid,
                     "projection-single-detached-unhomed",
                 );
-                if mode == IndicatorMode::Current {
-                    return Ok(IndicatorProjection {
-                        visible: false,
-                        hidden_reason: Some(format!(
-                            "detached fullscreen current on output {} has no unique retained workspace row; refusing an unprovable highlight",
-                            screen.output
-                        )),
-                        title: String::new(),
-                        rows: Vec::new(),
-                        tiling: None,
-                    });
-                }
+                // `Current` keeps at most one current row per independently
+                // proven display: an unhomed group may now earn that row
+                // from a current core slot. The row merge below hides the
+                // group when no current placement survives.
                 DetachedScreen::Unhomed
             }
             (false, _) => {
@@ -742,6 +943,22 @@ pub fn project_core_indicator(
         }
         live
     });
+    let placements = fullscreen_placements(
+        unhomed,
+        &screen.output,
+        full_spaces,
+        &native.spaces,
+        native.detached,
+        space_type,
+    );
+    merge_fullscreen_rows(
+        &mut rows,
+        &screen.output,
+        &placements,
+        full_spaces,
+        &native.spaces,
+        mode,
+    );
     if rows.is_empty() {
         if let Some(sid) = native.detached {
             note_projection_gate(&screen.output, sid, "projection-no-live-bindings");
@@ -757,8 +974,10 @@ pub fn project_core_indicator(
             tiling: None,
         });
     }
-    // A valid unhomed detached group has no current row by construction;
-    // every other state still requires the core current to be live.
+    // A valid unhomed detached group has no Desktop current by
+    // construction; every other state still requires the core current to
+    // be live. In `Current` mode an unhomed group survives only when a
+    // current fullscreen slot row supplies the one current row.
     if !current_live && !matches!(detached_state, DetachedScreen::Unhomed) {
         if let Some(sid) = native.detached {
             note_projection_gate(&screen.output, sid, "projection-stale-current");
@@ -769,6 +988,24 @@ pub fn project_core_indicator(
                 "core current workspace is not backed by the live native Space row; refusing stale highlight"
                     .to_owned(),
             ),
+            title: String::new(),
+            rows: Vec::new(),
+            tiling: None,
+        });
+    }
+    if mode == IndicatorMode::Current
+        && matches!(detached_state, DetachedScreen::Unhomed)
+        && !rows.iter().any(|row| row.current)
+    {
+        if let Some(sid) = native.detached {
+            note_projection_gate(&screen.output, sid, "projection-current-no-slot");
+        }
+        return Ok(IndicatorProjection {
+            visible: false,
+            hidden_reason: Some(format!(
+                "detached fullscreen current on output {} has no current fullscreen slot; refusing an unprovable highlight",
+                screen.output
+            )),
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
@@ -960,6 +1197,7 @@ fn project_core_screen_rows(
                 native_binding: desire.and_then(|row| row.native_binding.clone()),
                 spare,
             }),
+            fullscreen: None,
         });
     }
     Ok(CoreScreenRows {
@@ -1081,6 +1319,41 @@ pub fn project_grouped_core_indicator(
     representative: &dyn Fn(u64) -> Option<String>,
     detached: &[DetachedIndicatorCurrent],
 ) -> Result<IndicatorProjection, String> {
+    project_grouped_core_indicator_with_unhomed(
+        screens,
+        desires,
+        ns,
+        rows,
+        user_rows,
+        mode,
+        occupancy,
+        representative,
+        detached,
+        None,
+        &|_| None,
+    )
+}
+
+/// [`project_grouped_core_indicator`] plus the core-owned unhomed
+/// fullscreen snapshot and the same read's typed Space classification.
+/// Each output's slots are interleaved at their native position in that
+/// output's already exact `SlsDisplayRow.spaces` (user and fullscreen
+/// Spaces alike); an exited or retyped surface is dropped, never rendered
+/// stale. The plain entry point above delegates here with no slots.
+#[allow(clippy::too_many_arguments)]
+pub fn project_grouped_core_indicator_with_unhomed(
+    screens: &[tiler_core::world_presentation::PagerScreen],
+    desires: &[tiler_core::world_report::WorkspaceDesire],
+    ns: &[crate::ffi::NsDisplay],
+    rows: &[crate::ffi::SlsDisplayRow],
+    user_rows: &[Option<crate::workspace_select::SelectionSnapshot>],
+    mode: IndicatorMode,
+    occupancy: &dyn Fn(u64) -> SpaceOccupancy,
+    representative: &dyn Fn(u64) -> Option<String>,
+    detached: &[DetachedIndicatorCurrent],
+    unhomed: Option<&tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
+    space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
+) -> Result<IndicatorProjection, String> {
     let hidden = |reason: String| IndicatorProjection {
         visible: false,
         hidden_reason: Some(reason),
@@ -1139,6 +1412,10 @@ pub fn project_grouped_core_indicator(
             note_projection_gate(&output, 0, "projection-nonunique-native-row");
             continue;
         };
+        let Some(row) = rows.get(row_index) else {
+            note_projection_gate(&output, 0, "projection-no-native-row");
+            continue;
+        };
         let Some(user) = user_rows.get(row_index).and_then(Option::as_ref) else {
             note_projection_gate(&output, 0, "projection-no-user-row");
             continue;
@@ -1192,9 +1469,11 @@ pub fn project_grouped_core_indicator(
                                 );
                             }
                         }
-                        if mode == IndicatorMode::Current {
-                            continue;
-                        }
+                        // `Current` keeps at most one current row per
+                        // independently proven display: an unhomed group
+                        // may now earn that row from a current core slot.
+                        // The merge below hides the group when no current
+                        // placement survives.
                         DetachedScreen::Unhomed
                     }
                 }
@@ -1254,10 +1533,9 @@ pub fn project_grouped_core_indicator(
             detached_state,
         )
         .inspect_err(|_| note_projection_gate(&output, live_sid, "projection-core-row-refused"))?;
-        if group_rows.is_empty() {
-            note_projection_gate(&output, live_sid, "projection-no-group-rows");
-            continue;
-        }
+        // An empty core row set can still earn a `Current` row from one
+        // proved current fullscreen slot: the placement gate below decides
+        // whether this group survives, never this pre-merge emptiness.
         // The applied reply is authoritative for the group's identity, but
         // the live native row is authoritative for what is actually here,
         // current and owned. Drop every retained row the live row cannot
@@ -1283,9 +1561,21 @@ pub fn project_grouped_core_indicator(
                 (matches!(detached_state, DetachedScreen::Homed(_)) || sid == user.current)
                     && proves(sid)
             });
+        // Core-owned unhomed slots for this exact output, placed against
+        // this output's full native row (user and fullscreen Spaces in
+        // native order). An exited surface disappears instead of leaving
+        // a stale glyph or click target.
+        let placements = fullscreen_placements(
+            unhomed,
+            &output,
+            &row.spaces,
+            &user.spaces,
+            user.detached,
+            space_type,
+        );
         if current_stale {
             group_rows.retain(|row| core_row_is_live(row, &proves));
-            if group_rows.is_empty() {
+            if group_rows.is_empty() && placements.is_empty() {
                 note_projection_gate(&output, live_sid, "projection-no-live-bindings");
                 // Nothing native-backed survives here: no group, no
                 // phantom numbers.
@@ -1301,10 +1591,43 @@ pub fn project_grouped_core_indicator(
             tiling = None;
         } else {
             group_rows.retain(|row| core_row_is_live(row, &proves));
-            if group_rows.is_empty() {
+            if group_rows.is_empty() && placements.is_empty() {
                 note_projection_gate(&output, live_sid, "projection-no-live-bindings");
                 continue;
             }
+        }
+        merge_fullscreen_rows(
+            &mut group_rows,
+            &output,
+            &placements,
+            &row.spaces,
+            &user.spaces,
+            mode,
+        );
+        if current_stale {
+            // A stale core current disables every row in this group,
+            // including the fullscreen slots: no highlight and no action
+            // is offered while the native row cannot prove ownership.
+            for row in &mut group_rows {
+                if row.fullscreen.is_some() {
+                    row.current = false;
+                    row.selectable = false;
+                    row.sid = 0;
+                }
+            }
+        }
+        if mode == IndicatorMode::Current
+            && detached_unhomed
+            && !group_rows
+                .iter()
+                .any(|row| row.fullscreen.is_some() && row.current)
+        {
+            note_projection_gate(&output, live_sid, "projection-current-no-slot");
+            continue;
+        }
+        if group_rows.is_empty() {
+            note_projection_gate(&output, live_sid, "projection-no-live-bindings");
+            continue;
         }
         if current_stale {
             note_projection_gate(&output, live_sid, "projection-stale-current");
@@ -1528,6 +1851,97 @@ pub fn verify_core_row_click(
     })
 }
 
+/// Verify one queued unhomed fullscreen slot click against the rendered
+/// row, the current render generation, the fresh topology revision, and
+/// the clicked output's fresh native full Space row. The exact surface is
+/// never reinterpreted: the click must carry the rendered slot position
+/// and the slot's native SID, the SID must still appear exactly once as a
+/// native `Fullscreen` Space in this output's fresh row, and the render
+/// must still be current. The returned action names the exact core output
+/// and detached surface; the engine still performs the typed core
+/// authorization at click against its current accepted snapshot.
+///
+/// `fresh_full_spaces` is the clicked output's full native Space list
+/// (user and fullscreen alike, native order), already joined to exactly
+/// one display by output/UUID; `fresh_space_type` is the same read's
+/// typed classification for the clicked SID.
+pub fn verify_fullscreen_slot_click(
+    click: IndicatorClick,
+    rendered: &IndicatorRow,
+    current_generation: u64,
+    fresh_revision: u64,
+    fresh_full_spaces: &[u64],
+    fresh_space_type: Option<crate::ffi::SlsSpaceType>,
+) -> Result<InputSemanticAction, String> {
+    let Some(fullscreen) = rendered.fullscreen.as_ref() else {
+        return Err(
+            "stale fullscreen slot click discarded: rendered row carries no fullscreen identity; no select dispatched"
+                .to_owned(),
+        );
+    };
+    if click.kind != IndicatorClickKind::Fullscreen {
+        return Err(
+            "stale fullscreen slot click discarded: click kind is not a fullscreen slot; no select dispatched"
+                .to_owned(),
+        );
+    }
+    if click.position == 0 || click.position != rendered.position {
+        return Err(format!(
+            "stale fullscreen slot click discarded: click position {} does not match rendered slot {}; no select dispatched",
+            click.position, rendered.position
+        ));
+    }
+    if click.expected_sid == 0
+        || click.expected_sid != rendered.sid
+        || click.expected_sid != fullscreen.sid
+    {
+        return Err(format!(
+            "stale fullscreen slot click discarded: click identity does not name rendered slot {}; no select dispatched",
+            rendered.position
+        ));
+    }
+    if !rendered.selectable {
+        return Err(format!(
+            "stale fullscreen slot click discarded: rendered slot {} is already current or unavailable; no select dispatched",
+            rendered.position
+        ));
+    }
+    if current_generation == 0 || click.ui_generation != current_generation {
+        return Err(format!(
+            "stale fullscreen slot click discarded: status view rebuilt after render (generation {} != current {current_generation}); no select dispatched",
+            click.ui_generation
+        ));
+    }
+    if fresh_revision == 0 || click.topology_revision != fresh_revision {
+        return Err(format!(
+            "stale fullscreen slot click discarded: topology revision unproven or moved after render ({} != fresh {fresh_revision}); no select dispatched",
+            click.topology_revision
+        ));
+    }
+    if fullscreen.output.is_empty() || fullscreen.surface.is_empty() {
+        return Err("fullscreen slot click identity unprovable".to_owned());
+    }
+    if fresh_full_spaces
+        .iter()
+        .filter(|sid| **sid == fullscreen.sid)
+        .count()
+        != 1
+        || fresh_space_type != Some(crate::ffi::SlsSpaceType::Fullscreen)
+    {
+        return Err(format!(
+            "stale fullscreen slot click discarded: surface {} is not exactly one live fullscreen Space on output {}; no select dispatched",
+            fullscreen.surface, fullscreen.output
+        ));
+    }
+    Ok(InputSemanticAction::IndicatorSelectFullscreenSlot {
+        output: fullscreen.output.clone(),
+        surface: fullscreen.surface.clone(),
+        // The clicked render's exact accepted stamp, never a newer one read
+        // at drain time: the engine authorizes only against this identity.
+        stamp: Some(fullscreen.stamp.clone()),
+    })
+}
+
 // -- Click mapping ------------------------------------------------------------
 
 /// Which rendered slot a click binding came from. The drain routes
@@ -1539,6 +1953,10 @@ pub fn verify_core_row_click(
 pub enum IndicatorClickKind {
     Numbered,
     Trailing,
+    /// One rendered unhomed fullscreen slot: it never falls back to a
+    /// numbered or trailing route; the exact surface is revalidated live
+    /// before the typed core authorization.
+    Fullscreen,
 }
 
 impl IndicatorClickKind {
@@ -1547,6 +1965,7 @@ impl IndicatorClickKind {
         match self {
             Self::Numbered => "numbered",
             Self::Trailing => "trailing",
+            Self::Fullscreen => "fullscreen",
         }
     }
 }
@@ -1876,6 +2295,10 @@ pub fn resolve_indicator_click(
                 fresh_revision,
             )
         }
+        IndicatorClickKind::Fullscreen => Err(
+            "fullscreen slot click requires the exact surface route; no positional select dispatched"
+                .to_owned(),
+        ),
     }
 }
 
@@ -2213,6 +2636,37 @@ pub fn summarize_retained(
 /// of truth for the native draw and the pager miniature band layout below.
 pub const MINIATURE_BAND_H: f64 = 8.0;
 
+/// Fixed-width glyph shown for one unhomed fullscreen slot. The slot is
+/// not a Desktop and carries no ordinal (so no ordinal cap applies); the
+/// menu mirror, tooltips, and accessibility label carry the contextual
+/// `Fullscreen Space` wording instead.
+pub const FULLSCREEN_SLOT_GLYPH: &str = "⛶";
+
+/// Contextual naming for an unhomed fullscreen slot in the menu mirror,
+/// tooltips, and the accessibility label.
+pub const FULLSCREEN_SLOT_LABEL: &str = "Fullscreen Space";
+
+/// Render title for one unhomed fullscreen slot segment (fixed-width
+/// glyph; never an ordinal, never Desktop-N, never a currency mark).
+#[must_use]
+pub fn fullscreen_segment_title() -> String {
+    FULLSCREEN_SLOT_GLYPH.to_owned()
+}
+
+/// User-facing tooltip for one unhomed fullscreen slot, mirroring the
+/// contextual label plus the current/unavailable treatment.
+#[must_use]
+pub fn fullscreen_segment_tooltip(current: bool, enabled: bool) -> String {
+    let mut tip = FULLSCREEN_SLOT_LABEL.to_owned();
+    if current {
+        tip.push_str(", current");
+    }
+    if !enabled {
+        tip.push_str(", no armed select route");
+    }
+    tip
+}
+
 /// Segment column width in AppKit points: compact for bare ordinals, wider
 /// with a representative icon or a wide (`10+`-position or `?`-suffixed)
 /// title. Single source of truth: the native rebuild and the pager band
@@ -2351,6 +2805,9 @@ pub struct AccessibleSlot {
     pub occupancy: SpaceOccupancy,
     pub current: bool,
     pub enabled: bool,
+    /// True for one unhomed fullscreen slot: named contextually, never by
+    /// an ordinal (the slot is not a Desktop).
+    pub fullscreen: bool,
 }
 
 /// Truthful status-button accessibility description: every rendered
@@ -2379,17 +2836,33 @@ pub fn indicator_accessibility_description(slots: &[AccessibleSlot]) -> String {
         let mut first = true;
         while index < slots.len() && slots[index].group == group {
             let slot = slots[index];
-            out.push_str(if first { " workspace " } else { "; workspace " });
+            out.push_str(if first {
+                if slot.fullscreen {
+                    " Fullscreen Space"
+                } else {
+                    " workspace "
+                }
+            } else if slot.fullscreen {
+                "; Fullscreen Space"
+            } else {
+                "; workspace "
+            });
             first = false;
-            out.push_str(&slot.ordinal.to_string());
+            if !slot.fullscreen {
+                out.push_str(&slot.ordinal.to_string());
+            }
             if slot.current {
                 out.push_str(", current");
             }
-            out.push_str(match slot.occupancy {
-                SpaceOccupancy::Occupied => ", occupied",
-                SpaceOccupancy::Empty => ", empty",
-                SpaceOccupancy::Unknown => ", unknown",
-            });
+            // A fullscreen Space carries no occupancy verdict: it is a
+            // physical surface, not a Desktop ring slot.
+            if !slot.fullscreen {
+                out.push_str(match slot.occupancy {
+                    SpaceOccupancy::Occupied => ", occupied",
+                    SpaceOccupancy::Empty => ", empty",
+                    SpaceOccupancy::Unknown => ", unknown",
+                });
+            }
             if !slot.enabled {
                 out.push_str(", unavailable");
             }
@@ -3710,6 +4183,62 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_slot_stamp_change_advances_the_click_binding_generation() {
+        fn projection(
+            stamp: tiler_core::world_unhomed_fullscreen::UnhomedFullscreenStamp,
+        ) -> IndicatorProjection {
+            IndicatorProjection {
+                visible: true,
+                hidden_reason: None,
+                title: "1".to_owned(),
+                rows: vec![IndicatorRow {
+                    position: 1,
+                    ordinal: 0,
+                    sid: 900,
+                    current: false,
+                    detached_current: false,
+                    occupancy: SpaceOccupancy::Occupied,
+                    selectable: true,
+                    representative: None,
+                    core: None,
+                    fullscreen: Some(FullscreenSlotTarget {
+                        output: "out-a".to_owned(),
+                        surface: "fullscreen-900".to_owned(),
+                        sid: 900,
+                        stamp,
+                    }),
+                }],
+                tiling: None,
+            }
+        }
+        let first = unhomed_stamp();
+        let mut later = first.clone();
+        later.revision += 1;
+        later.observation_seq += 1;
+        let mut driver = IndicatorDriver::new(IndicatorMode::All);
+        assert_eq!(
+            driver.apply(projection(first), None, Vec::new(), 9, 0, None),
+            DriverApply::Applied(1)
+        );
+        // Identical output/surface/SID but a newer accepted stamp: the
+        // render binding itself moved, so the clickable generation advances
+        // and a click queued against the old render refuses by generation.
+        assert_eq!(
+            driver.apply(projection(later.clone()), None, Vec::new(), 9, 1, None),
+            DriverApply::Applied(2)
+        );
+        assert_eq!(
+            driver.last().expect("render cached").rows[0]
+                .fullscreen
+                .as_ref()
+                .expect("slot binding")
+                .stamp,
+            later,
+            "the refreshed render binds the newer accepted snapshot"
+        );
+    }
+
+    #[test]
     fn driver_needs_tick_tracks_indicator_revision() {
         let mut driver = IndicatorDriver::new(IndicatorMode::All);
         assert!(
@@ -4322,6 +4851,74 @@ mod tests {
         }
     }
 
+    fn unhomed_stamp() -> tiler_core::world_unhomed_fullscreen::UnhomedFullscreenStamp {
+        tiler_core::world_unhomed_fullscreen::UnhomedFullscreenStamp {
+            core_generation: "gen-unhomed".to_owned(),
+            revision: 7,
+            observation_seq: 3,
+        }
+    }
+
+    type UnhomedOutputFixture<'a> = (&'a str, u64, &'a [(u64, bool)]);
+
+    /// One core-owned unhomed fullscreen snapshot for projection tests:
+    /// one output per tuple entry with its accepted desktop current and
+    /// `(slot SID, current)` pairs. Slots are listed in caller order so a
+    /// test can deliberately publish them out of native order.
+    fn unhomed_snapshot(
+        outputs: &[UnhomedOutputFixture<'_>],
+    ) -> tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot {
+        use tiler_core::directional::OutputId;
+        use tiler_core::world_report::ViewRef;
+        use tiler_core::world_unhomed_fullscreen::{
+            UnhomedFullscreenOutput, UnhomedFullscreenSlot, UnhomedFullscreenSnapshot,
+        };
+        let outputs = outputs
+            .iter()
+            .map(|(output, current, slots)| {
+                let out = OutputId((*output).to_owned());
+                UnhomedFullscreenOutput {
+                    output: out.clone(),
+                    current: ViewRef::Native {
+                        output: out.clone(),
+                        workspace: tiler_core::ids::NativeWorkspaceId::parse(
+                            &crate::topology::workspace_key(*current),
+                        )
+                        .expect("a numeric desktop SID is a native workspace key"),
+                    },
+                    slots: slots
+                        .iter()
+                        .map(|(sid, current)| UnhomedFullscreenSlot {
+                            surface: crate::runtime_types::detached_ref(out.clone(), *sid),
+                            current: *current,
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        UnhomedFullscreenSnapshot {
+            core_generation: "gen-unhomed".to_owned(),
+            revision: 7,
+            observation_seq: 3,
+            outputs,
+        }
+    }
+
+    fn fullscreen_click(
+        row: &IndicatorRow,
+        kind: IndicatorClickKind,
+        generation: u64,
+        revision: u64,
+    ) -> IndicatorClick {
+        IndicatorClick {
+            kind,
+            position: row.position,
+            expected_sid: row.sid,
+            ui_generation: generation,
+            topology_revision: revision,
+        }
+    }
+
     #[test]
     fn detached_fullscreen_homes_resolve_only_unique_grounded_retained_rows() {
         let native = vec![detached_observation("out-a", 900)];
@@ -4451,8 +5048,10 @@ mod tests {
         assert!(current.rows.is_empty());
         assert!(
             current.hidden_reason.as_deref().is_some_and(|reason| {
-                reason.contains("no unique retained workspace row")
-            })
+                reason.contains("no live native Space backs any retained core pager row")
+            }),
+            "{:?}",
+            current.hidden_reason
         );
         // With the exact same-reply proof the rows survive and only the
         // proven home highlights.
@@ -5275,6 +5874,7 @@ mod tests {
                 native_binding: None,
                 spare: false,
             }),
+            fullscreen: None,
         };
         let pending_presentation = core_presentation_for(&pending_screens);
         assert!(
@@ -5874,5 +6474,591 @@ mod tests {
         )
         .expect("multi projects hidden");
         assert!(!multi.visible);
+    }
+
+    #[test]
+    fn unhomed_slots_place_in_native_order_and_respect_modes_single_display() {
+        use crate::ffi::SlsSpaceType;
+        use crate::runtime_types::InputSemanticAction;
+        let desktop_screens = vec![core_screen(
+            "out-a",
+            vec![
+                core_workspace("ws-a1", 1, true, true, false),
+                core_workspace("ws-a2", 2, false, true, false),
+            ],
+        )];
+        let detached_screens = vec![core_screen(
+            "out-a",
+            vec![
+                core_workspace("ws-a1", 1, false, true, false),
+                core_workspace("ws-a2", 2, false, true, false),
+            ],
+        )];
+        let desires = vec![
+            core_desire("ws-a1", "out-a", Some("space-21"), false, 0),
+            core_desire("ws-a2", "out-a", Some("space-22"), false, 1),
+        ];
+        let types = |sid: u64| match sid {
+            900 | 901 => Some(SlsSpaceType::Fullscreen),
+            21 | 22 => Some(SlsSpaceType::User),
+            _ => None,
+        };
+        let live = native_row(&[21, 22], 21);
+        let full = [21u64, 900, 901, 22];
+        // The snapshot publishes the adjacent slots reversed; the fresh
+        // native row alone decides their order.
+        let snapshot = unhomed_snapshot(&[("out-a", 21, &[(901, false), (900, false)])]);
+        let all = project_core_indicator_with_unhomed(
+            &desktop_screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+            &full,
+            Some(&snapshot),
+            &types,
+        )
+        .expect("native-ordered fullscreen slots project");
+        assert!(all.visible);
+        assert_eq!(
+            all.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [21, 900, 901, 22]
+        );
+        assert_eq!(
+            all.rows.iter().map(|row| row.position).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        for (row, surface) in all.rows[1..3]
+            .iter()
+            .zip(["fullscreen-900", "fullscreen-901"])
+        {
+            assert_eq!(row.ordinal, 0, "a fullscreen slot carries no ordinal");
+            assert_eq!(row.occupancy, SpaceOccupancy::Occupied);
+            assert!(row.selectable);
+            assert!(!row.current);
+            assert!(row.core.is_none());
+            let target = row.fullscreen.as_ref().expect("fullscreen identity");
+            assert_eq!(target.output, "out-a");
+            assert_eq!(target.surface, surface);
+            assert_eq!(target.sid, row.sid);
+            assert_eq!(
+                target.stamp,
+                unhomed_stamp(),
+                "the slot binds the exact accepted snapshot"
+            );
+        }
+        assert!(all.rows[0].current);
+        // The off-current slot is a live exact-surface click target.
+        let action = verify_fullscreen_slot_click(
+            fullscreen_click(&all.rows[2], IndicatorClickKind::Fullscreen, 7, 9),
+            &all.rows[2],
+            7,
+            9,
+            &full,
+            Some(SlsSpaceType::Fullscreen),
+        )
+        .expect("off-current slot selects its exact surface");
+        assert_eq!(
+            action,
+            InputSemanticAction::IndicatorSelectFullscreenSlot {
+                output: "out-a".to_owned(),
+                surface: "fullscreen-901".to_owned(),
+                stamp: Some(unhomed_stamp()),
+            }
+        );
+        // The numbered Desktop row is unchanged by the slot presence.
+        let numbered = verify_core_row_click(
+            core_click_for(&all.rows[0], 7, 9),
+            &all.rows[0],
+            7,
+            9,
+            "gen-9",
+            &core_presentation_for(&desktop_screens),
+            &desires,
+            "gen-9",
+        )
+        .expect("numbered row keeps its exact-id select");
+        assert_eq!(
+            numbered,
+            InputSemanticAction::IndicatorSelectWorkspace {
+                output: "out-a".to_owned(),
+                workspace: "ws-a1".to_owned(),
+            }
+        );
+        // `Current` shows only the proved Desktop current: no off-current
+        // fullscreen glyph is invented.
+        let current = project_core_indicator_with_unhomed(
+            &desktop_screens,
+            &desires,
+            1,
+            IndicatorMode::Current,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+            &full,
+            Some(&snapshot),
+            &types,
+        )
+        .expect("current mode hides off-current slots");
+        assert_eq!(
+            current.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [21]
+        );
+        // An unhomed detached current: the one current slot earns the
+        // highlight in both modes and is not actionable; its sibling stays
+        // selectable in `All`.
+        let live_detached = detached_row("display-a", &[21, 22], 900);
+        let detached_snapshot = unhomed_snapshot(&[("out-a", 900, &[(900, true), (901, false)])]);
+        let detached_all = project_core_indicator_with_unhomed(
+            &detached_screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live_detached,
+            &[],
+            &full,
+            Some(&detached_snapshot),
+            &types,
+        )
+        .expect("detached current group keeps every slot");
+        assert_eq!(
+            detached_all
+                .rows
+                .iter()
+                .map(|row| row.sid)
+                .collect::<Vec<_>>(),
+            [21, 900, 901, 22]
+        );
+        let current_slot = &detached_all.rows[1];
+        assert!(current_slot.current);
+        assert!(!current_slot.selectable);
+        assert!(detached_all.rows[2].selectable);
+        assert!(!detached_all.rows[2].current);
+        for row in [0usize, 2] {
+            assert!(!detached_all.rows[row].current);
+        }
+        let current = project_core_indicator_with_unhomed(
+            &detached_screens,
+            &desires,
+            1,
+            IndicatorMode::Current,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live_detached,
+            &[],
+            &full,
+            Some(&detached_snapshot),
+            &types,
+        )
+        .expect("current mode shows only the current fullscreen slot");
+        assert_eq!(
+            current.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [900]
+        );
+        assert!(current.rows[0].current);
+        assert!(current.rows[0].fullscreen.is_some());
+        // Exit: a slot whose SID left the fresh native row disappears
+        // instead of leaving a stale glyph or click target.
+        let exited = project_core_indicator_with_unhomed(
+            &desktop_screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+            &[21u64, 900, 22],
+            Some(&snapshot),
+            &types,
+        )
+        .expect("exited slot drops alone");
+        assert_eq!(
+            exited.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [21, 900, 22]
+        );
+        // Retyped: a slot whose SID no longer reads Fullscreen is dropped
+        // exactly like an exit.
+        let retyped = |sid: u64| match sid {
+            900 | 901 => Some(SlsSpaceType::User),
+            21 | 22 => Some(SlsSpaceType::User),
+            _ => None,
+        };
+        let retyped_projection = project_core_indicator_with_unhomed(
+            &desktop_screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+            &full,
+            Some(&snapshot),
+            &retyped,
+        )
+        .expect("retyped slots drop");
+        assert_eq!(
+            retyped_projection
+                .rows
+                .iter()
+                .map(|row| row.sid)
+                .collect::<Vec<_>>(),
+            [21, 22]
+        );
+    }
+
+    #[test]
+    fn unhomed_slots_place_per_output_in_native_order_grouped() {
+        use crate::ffi::SlsSpaceType;
+        use crate::runtime_types::InputSemanticAction;
+        let ns = vec![
+            group_display(1, "uuid-a", 0.0),
+            group_display(2, "uuid-b", 1440.0),
+        ];
+        // Read order deliberately disagrees with arrangement order.
+        let rows = vec![
+            group_row("uuid-b", &[31, 902, 32], 31),
+            group_row("uuid-a", &[21, 900, 901, 22], 21),
+        ];
+        let user_rows = vec![
+            Some(desktop_row("uuid-b", &[31, 32], 31)),
+            Some(desktop_row("uuid-a", &[21, 22], 21)),
+        ];
+        let screens = vec![
+            core_screen(
+                "macos-display-1",
+                vec![
+                    core_workspace("ws-a1", 1, true, true, false),
+                    core_workspace("ws-a2", 2, false, true, false),
+                ],
+            ),
+            core_screen(
+                "macos-display-2",
+                vec![
+                    core_workspace("ws-b1", 1, true, true, false),
+                    core_workspace("ws-b2", 2, false, true, false),
+                ],
+            ),
+        ];
+        let desires = vec![
+            core_desire("ws-a1", "macos-display-1", Some("space-21"), false, 0),
+            core_desire("ws-a2", "macos-display-1", Some("space-22"), false, 1),
+            core_desire("ws-b1", "macos-display-2", Some("space-31"), false, 2),
+            core_desire("ws-b2", "macos-display-2", Some("space-32"), false, 3),
+        ];
+        let types = |sid: u64| match sid {
+            900..=902 => Some(SlsSpaceType::Fullscreen),
+            21 | 22 | 31 | 32 => Some(SlsSpaceType::User),
+            _ => None,
+        };
+        let snapshot = unhomed_snapshot(&[
+            ("macos-display-1", 21, &[(901, false), (900, false)]),
+            ("macos-display-2", 31, &[(902, false)]),
+        ]);
+        let all = project_grouped_core_indicator_with_unhomed(
+            &screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+            Some(&snapshot),
+            &types,
+        )
+        .expect("grouped native-ordered slots project");
+        assert!(all.visible);
+        assert_eq!(
+            all.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [21, 900, 901, 22, 31, 902, 32]
+        );
+        for (index, output, surface) in [
+            (1usize, "macos-display-1", "fullscreen-900"),
+            (2, "macos-display-1", "fullscreen-901"),
+            (5, "macos-display-2", "fullscreen-902"),
+        ] {
+            let row = &all.rows[index];
+            let target = row.fullscreen.as_ref().expect("slot identity");
+            assert_eq!(target.output, output);
+            assert_eq!(target.surface, surface);
+            assert!(row.selectable, "an off-current slot stays clickable");
+            assert!(!row.current);
+        }
+        assert!(all.rows[0].current);
+        assert!(all.rows[4].current);
+        // Numbered grouped rows keep their exact-id route beside the slots.
+        let numbered = verify_core_row_click(
+            core_click_for(&all.rows[4], 7, 9),
+            &all.rows[4],
+            7,
+            9,
+            "gen-9",
+            &core_presentation_for(&screens),
+            &desires,
+            "gen-9",
+        )
+        .expect("grouped numbered row selects");
+        assert_eq!(
+            numbered,
+            InputSemanticAction::IndicatorSelectWorkspace {
+                output: "macos-display-2".to_owned(),
+                workspace: "ws-b1".to_owned(),
+            }
+        );
+        // `Current` shows each output's proved current Desktop only.
+        let current = project_grouped_core_indicator_with_unhomed(
+            &screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::Current,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+            Some(&snapshot),
+            &types,
+        )
+        .expect("current mode shows only the proved Desktop rows");
+        assert_eq!(
+            current.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [21, 31]
+        );
+        // Display 1 is covered by a detached fullscreen surface whose core
+        // slot is current: its glyph appears in `Current` while display 2
+        // keeps its own Desktop current.
+        let mut detached_screens = screens.clone();
+        detached_screens[0].workspaces[0].current = false;
+        let detached_rows = vec![
+            group_row("uuid-b", &[31, 902, 32], 31),
+            group_row("uuid-a", &[21, 900, 901, 22], 900),
+        ];
+        let detached_users = vec![
+            Some(desktop_row("uuid-b", &[31, 32], 31)),
+            Some(detached_row("uuid-a", &[21, 22], 900)),
+        ];
+        let detached_snapshot = unhomed_snapshot(&[
+            ("macos-display-1", 900, &[(900, true), (901, false)]),
+            ("macos-display-2", 31, &[(902, false)]),
+        ]);
+        let current = project_grouped_core_indicator_with_unhomed(
+            &detached_screens,
+            &desires,
+            &ns,
+            &detached_rows,
+            &detached_users,
+            IndicatorMode::Current,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+            Some(&detached_snapshot),
+            &types,
+        )
+        .expect("the current fullscreen slot is the covered output's current row");
+        assert_eq!(
+            current.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [900, 31]
+        );
+        assert!(current.rows[0].current);
+        assert!(current.rows[0].fullscreen.is_some());
+        assert!(!current.rows[0].selectable);
+        assert!(current.rows[1].current);
+        assert!(current.rows[1].fullscreen.is_none());
+    }
+
+    #[test]
+    fn fullscreen_slot_click_verifier_refuses_every_stale_or_wrong_fence() {
+        use crate::ffi::SlsSpaceType;
+        use crate::runtime_types::InputSemanticAction;
+        let row = IndicatorRow {
+            position: 2,
+            ordinal: 0,
+            sid: 900,
+            current: false,
+            detached_current: false,
+            occupancy: SpaceOccupancy::Occupied,
+            selectable: true,
+            representative: None,
+            core: None,
+            fullscreen: Some(FullscreenSlotTarget {
+                output: "out-a".to_owned(),
+                surface: "fullscreen-900".to_owned(),
+                sid: 900,
+                stamp: unhomed_stamp(),
+            }),
+        };
+        let fresh = [21u64, 900, 22];
+        let good = fullscreen_click(&row, IndicatorClickKind::Fullscreen, 7, 9);
+        let action =
+            verify_fullscreen_slot_click(good, &row, 7, 9, &fresh, Some(SlsSpaceType::Fullscreen))
+                .expect("the exact live slot selects");
+        assert_eq!(
+            action,
+            InputSemanticAction::IndicatorSelectFullscreenSlot {
+                output: "out-a".to_owned(),
+                surface: "fullscreen-900".to_owned(),
+                stamp: Some(unhomed_stamp()),
+            }
+        );
+        let refusals: Vec<(&str, Result<InputSemanticAction, String>)> = vec![
+            (
+                "wrong rendered SID",
+                verify_fullscreen_slot_click(
+                    IndicatorClick {
+                        expected_sid: 901,
+                        ..good
+                    },
+                    &row,
+                    7,
+                    9,
+                    &fresh,
+                    Some(SlsSpaceType::Fullscreen),
+                ),
+            ),
+            (
+                "wrong click kind",
+                verify_fullscreen_slot_click(
+                    fullscreen_click(&row, IndicatorClickKind::Numbered, 7, 9),
+                    &row,
+                    7,
+                    9,
+                    &fresh,
+                    Some(SlsSpaceType::Fullscreen),
+                ),
+            ),
+            (
+                "wrong position",
+                verify_fullscreen_slot_click(
+                    IndicatorClick {
+                        position: 3,
+                        ..good
+                    },
+                    &row,
+                    7,
+                    9,
+                    &fresh,
+                    Some(SlsSpaceType::Fullscreen),
+                ),
+            ),
+            (
+                "zero topology revision",
+                verify_fullscreen_slot_click(
+                    fullscreen_click(&row, IndicatorClickKind::Fullscreen, 7, 0),
+                    &row,
+                    7,
+                    9,
+                    &fresh,
+                    Some(SlsSpaceType::Fullscreen),
+                ),
+            ),
+            (
+                "stale topology revision",
+                verify_fullscreen_slot_click(
+                    fullscreen_click(&row, IndicatorClickKind::Fullscreen, 7, 8),
+                    &row,
+                    7,
+                    9,
+                    &fresh,
+                    Some(SlsSpaceType::Fullscreen),
+                ),
+            ),
+            (
+                "stale UI generation",
+                verify_fullscreen_slot_click(
+                    fullscreen_click(&row, IndicatorClickKind::Fullscreen, 8, 9),
+                    &row,
+                    7,
+                    9,
+                    &fresh,
+                    Some(SlsSpaceType::Fullscreen),
+                ),
+            ),
+            (
+                "surface exited",
+                verify_fullscreen_slot_click(
+                    good,
+                    &row,
+                    7,
+                    9,
+                    &[21, 22],
+                    Some(SlsSpaceType::Fullscreen),
+                ),
+            ),
+            (
+                "surface retyped",
+                verify_fullscreen_slot_click(good, &row, 7, 9, &fresh, Some(SlsSpaceType::User)),
+            ),
+            (
+                "surface type unreadable",
+                verify_fullscreen_slot_click(good, &row, 7, 9, &fresh, None),
+            ),
+        ];
+        for (name, result) in refusals {
+            assert!(result.is_err(), "{name} must refuse");
+        }
+        let mut disabled = row.clone();
+        disabled.selectable = false;
+        assert!(
+            verify_fullscreen_slot_click(
+                good,
+                &disabled,
+                7,
+                9,
+                &fresh,
+                Some(SlsSpaceType::Fullscreen),
+            )
+            .is_err()
+        );
+        let mut empty_identity = row;
+        empty_identity.fullscreen = Some(FullscreenSlotTarget {
+            output: String::new(),
+            surface: String::new(),
+            sid: 900,
+            stamp: unhomed_stamp(),
+        });
+        assert!(
+            verify_fullscreen_slot_click(
+                good,
+                &empty_identity,
+                7,
+                9,
+                &fresh,
+                Some(SlsSpaceType::Fullscreen),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fullscreen_slot_label_glyph_and_accessibility_are_contextual() {
+        assert_eq!(fullscreen_segment_title(), FULLSCREEN_SLOT_GLYPH);
+        assert_eq!(FULLSCREEN_SLOT_GLYPH, "\u{26f6}");
+        assert_eq!(FULLSCREEN_SLOT_LABEL, "Fullscreen Space");
+        assert_eq!(fullscreen_segment_tooltip(false, true), "Fullscreen Space");
+        assert_eq!(
+            fullscreen_segment_tooltip(true, false),
+            "Fullscreen Space, current, no armed select route"
+        );
+        let description = indicator_accessibility_description(&[AccessibleSlot {
+            group: 1,
+            ordinal: 0,
+            occupancy: SpaceOccupancy::Occupied,
+            current: true,
+            enabled: false,
+            fullscreen: true,
+        }]);
+        assert_eq!(
+            description,
+            "OmniTiler workspaces. Fullscreen Space, current, unavailable."
+        );
     }
 }

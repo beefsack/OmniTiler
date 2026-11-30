@@ -4174,6 +4174,7 @@ tiler-macos dev detached-apply stamp_us=1029203 obs=11 out=macos-display-1 curre
                 native_binding: Some(format!("space-{}", 100 + position)),
                 spare: false,
             }),
+            fullscreen: None,
         }
     }
 

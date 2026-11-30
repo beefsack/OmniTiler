@@ -1020,6 +1020,25 @@ pub enum InputSemanticAction {
         output: String,
         workspace: String,
     },
+    /// Menu-bar indicator unhomed fullscreen slot select (macOS-local,
+    /// indicator-only): selects exactly the rendered core surface on
+    /// `output` as that output's native fullscreen Space. Never a Desktop
+    /// ordinal, never a logical workspace select/focus, never a fullscreen
+    /// window write. Only the indicator drain constructs it from the exact
+    /// render binding after a fresh live fullscreen-Type and
+    /// provenance/topology check; the engine then asks the core for the
+    /// typed authorization and forwards the grant to the existing
+    /// serialized native pinned select owner.
+    IndicatorSelectFullscreenSlot {
+        output: String,
+        surface: String,
+        /// Exact accepted snapshot the clicked render was built from. The
+        /// engine authorizes against THIS identity, never the newest
+        /// snapshot: an observation that arrives after the render (even one
+        /// that still lists the same surface) refuses. `None` (a forged or
+        /// stale producer) refuses with zero native dispatch.
+        stamp: Option<tiler_core::world_unhomed_fullscreen::UnhomedFullscreenStamp>,
+    },
     /// Numbered workspace send: `index` 1-9 sends the observed-focus
     /// window there, `index` 0 appends a new workspace for it (Windows
     /// `workspace-send-N` / KDE `omnitiler-move-workspace-N` parity).
@@ -1187,6 +1206,16 @@ pub struct ClaimedSelect {
     /// `None` for selects and for unbound tap claims before engine
     /// dispatch binds them.
     pub send_follow_view_operation: Option<String>,
+    /// Exact core-issued authorization for one unhomed fullscreen slot
+    /// click. `Some` only on an indicator fullscreen claim after the engine
+    /// called [`tiler_core::world_unhomed_fullscreen::WorldEngine::authorize_unhomed_fullscreen_select`]
+    /// against the accepted snapshot identity at click, and only when the
+    /// grant's destination exactly matches the requested surface. The
+    /// drain revalidates this exact grant against the fresh live row before
+    /// handing the native pinned select owner the exact destination; no
+    /// world command, logical select, focus, or fullscreen window write.
+    pub select_unhomed_fullscreen:
+        Option<tiler_core::world_unhomed_fullscreen::UnhomedFullscreenGrant>,
 }
 
 impl ClaimedSelect {
@@ -1219,6 +1248,7 @@ impl ClaimedSelect {
             select_detached_member: None,
             select_detached_enabled: false,
             send_follow_view_operation: None,
+            select_unhomed_fullscreen: None,
         }
     }
 
@@ -1257,6 +1287,7 @@ impl ClaimedSelect {
             select_detached_member: None,
             select_detached_enabled: false,
             send_follow_view_operation: None,
+            select_unhomed_fullscreen: None,
         }
     }
 }

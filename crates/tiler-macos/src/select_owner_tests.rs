@@ -1541,3 +1541,173 @@ fn multi_select_arrival_requires_target_and_untouched_non_targets() {
     };
     assert!(crate::select_owner::multi_select_arrived(&pre, &vanished, 32, "display-b").is_err());
 }
+
+// -- Unhomed fullscreen slot submit resolver --------------------------------
+
+fn fullscreen_claim(sid: u64) -> ClaimedSelect {
+    use tiler_core::directional::OutputId;
+    let output = "macos-display-7";
+    let out = OutputId(output.to_owned());
+    let destination = crate::runtime_types::detached_ref(out.clone(), sid);
+    let mut claim = ClaimedSelect::indicator(
+        InputSemanticAction::IndicatorSelectFullscreenSlot {
+            output: output.to_owned(),
+            surface: format!("fullscreen-{sid}"),
+            stamp: Some(
+                tiler_core::world_unhomed_fullscreen::UnhomedFullscreenStamp {
+                    core_generation: "gen-fs".to_owned(),
+                    revision: 4,
+                    observation_seq: 2,
+                },
+            ),
+        },
+        sid,
+        5,
+        9,
+    );
+    claim.operation_id = Some("op-fs".to_owned());
+    claim.select_target_output = Some(output.to_owned());
+    claim.select_baseline = Some(crate::runtime_types::SelectPhysical::Desktop(21));
+    claim.select_unhomed_fullscreen = Some(
+        tiler_core::world_unhomed_fullscreen::UnhomedFullscreenGrant {
+            core_generation: "gen-fs".to_owned(),
+            revision: 4,
+            observation_seq: 2,
+            source: tiler_core::world_report::ViewRef::Native {
+                output: out,
+                workspace: tiler_core::ids::NativeWorkspaceId::parse("space-21")
+                    .expect("numeric desktop SID"),
+            },
+            destination,
+        },
+    );
+    claim
+}
+
+fn fullscreen_published() -> crate::runtime_shared::PublishedDisplayInputs {
+    crate::runtime_shared::PublishedDisplayInputs {
+        displays: displays(),
+        separate: Some(true),
+    }
+}
+
+fn fullscreen_row(spaces: &[u64], current: u64) -> crate::ffi::SlsDisplayRow {
+    crate::ffi::SlsDisplayRow {
+        identifier: Some(FIX_UUID.to_owned()),
+        spaces: spaces.to_vec(),
+        current: Some(current),
+    }
+}
+
+#[test]
+fn unhomed_fullscreen_submit_pins_the_exact_granted_display() {
+    let claim = fullscreen_claim(900);
+    let published = fullscreen_published();
+    let rows = vec![fullscreen_row(&[21, 900, 22], 21)];
+    assert_eq!(
+        crate::select_owner::unhomed_fullscreen_submit_display(&claim, &published, &rows),
+        Ok((0, 7, FIX_UUID.to_owned()))
+    );
+}
+
+#[test]
+fn unhomed_fullscreen_submit_refuses_every_identity_or_scope_gap() {
+    let published = fullscreen_published();
+    let rows = vec![fullscreen_row(&[21, 900, 22], 21)];
+
+    // The grant must name exactly the claimed output/surface.
+    let mut wrong_destination = fullscreen_claim(900);
+    if let Some(grant) = wrong_destination.select_unhomed_fullscreen.as_mut() {
+        grant.destination.surface =
+            tiler_core::ids::DetachedSurfaceId::parse("fullscreen-901").expect("numeric surface");
+    }
+    assert!(
+        crate::select_owner::unhomed_fullscreen_submit_display(
+            &wrong_destination,
+            &published,
+            &rows
+        )
+        .is_err()
+    );
+    // No core authorization never routes.
+    let mut unauthorized = fullscreen_claim(900);
+    unauthorized.select_unhomed_fullscreen = None;
+    assert!(
+        crate::select_owner::unhomed_fullscreen_submit_display(&unauthorized, &published, &rows)
+            .is_err()
+    );
+    // The rendered SID must equal the authorized destination SID.
+    let mut wrong_sid = fullscreen_claim(900);
+    wrong_sid.expected_sid = Some(901);
+    assert!(
+        crate::select_owner::unhomed_fullscreen_submit_display(&wrong_sid, &published, &rows)
+            .is_err()
+    );
+    // A non-fullscreen action never takes this route.
+    let mut wrong_action = fullscreen_claim(900);
+    wrong_action.action = InputSemanticAction::WorkspaceSelect { index: 2 };
+    assert!(
+        crate::select_owner::unhomed_fullscreen_submit_display(&wrong_action, &published, &rows)
+            .is_err()
+    );
+    // Separate-Spaces mode must be proven on even for one display.
+    let mut no_separate = fullscreen_published();
+    no_separate.separate = Some(false);
+    assert!(
+        crate::select_owner::unhomed_fullscreen_submit_display(
+            &fullscreen_claim(900),
+            &no_separate,
+            &rows
+        )
+        .is_err()
+    );
+    let mut unknown_separate = fullscreen_published();
+    unknown_separate.separate = None;
+    assert!(
+        crate::select_owner::unhomed_fullscreen_submit_display(
+            &fullscreen_claim(900),
+            &unknown_separate,
+            &rows
+        )
+        .is_err()
+    );
+    // The destination must still be exactly one live Space on the joined
+    // display.
+    for spaces in [vec![21, 22], vec![21, 900, 900, 22]] {
+        let exited = vec![fullscreen_row(&spaces, 21)];
+        assert!(
+            crate::select_owner::unhomed_fullscreen_submit_display(
+                &fullscreen_claim(900),
+                &published,
+                &exited
+            )
+            .is_err(),
+            "spaces {spaces:?} must refuse"
+        );
+    }
+    // A fresh row whose managed UUID is not the published UUID cannot join.
+    let wrong_uuid = vec![crate::ffi::SlsDisplayRow {
+        identifier: Some("00000000-0000-0000-0000-000000000000".to_owned()),
+        spaces: vec![21, 900, 22],
+        current: Some(21),
+    }];
+    assert!(
+        crate::select_owner::unhomed_fullscreen_submit_display(
+            &fullscreen_claim(900),
+            &published,
+            &wrong_uuid
+        )
+        .is_err()
+    );
+    // A published display set that names no matching output refuses too.
+    let mut other_display = fullscreen_published();
+    other_display.displays[0].cg_id = 8;
+    assert!(
+        crate::select_owner::unhomed_fullscreen_submit_display(
+            &fullscreen_claim(900),
+            &other_display,
+            &[fullscreen_row(&[21, 900, 22], 21)]
+        )
+        .is_err()
+    );
+}

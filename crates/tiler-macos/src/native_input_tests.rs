@@ -148,6 +148,7 @@ fn catalogue_is_exactly_focus_move_resize_float_orientation_maximize_and_workspa
                 // The basic catalogue holds no workspace or drag actions.
                 InputSemanticAction::WorkspaceSelect { .. }
                 | InputSemanticAction::IndicatorSelectWorkspace { .. }
+                | InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
                 | InputSemanticAction::WorkspaceSend { .. }
                 | InputSemanticAction::WorkspaceRelative { .. }
                 | InputSemanticAction::WorkspaceSendRelative { .. }

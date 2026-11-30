@@ -1136,6 +1136,10 @@ pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     // A target-row-only read cannot confirm a posted swipe that did not
     // prove the complete all-display postimage. The core holds it pending.
     unproven_swipe_27: bool,
+    // Claim bound an exact core-authorized unhomed fullscreen grant: the
+    // existing pinned Mission Control owner performs the one native select
+    // for it on any display count, with the exact typed source fence.
+    unhomed_fullscreen: bool,
 }
 
 /// Production owner backend over live seams.
@@ -1167,6 +1171,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             pinned_keyboard_select: false,
             bound_desktop_select: false,
             unproven_swipe_27: false,
+            unhomed_fullscreen: false,
         }
     }
 
@@ -1198,6 +1203,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
         self.bound_desktop_select = crate::workspace_input::is_bound_trailing_reuse(claim)
             || (self.legs.published_separate == Some(true)
                 && bound_indicator_desktop_select(claim));
+        self.unhomed_fullscreen = claim.select_unhomed_fullscreen.is_some();
     }
 
     /// Attach the bounded read-only membership proof bridge. Production
@@ -1685,6 +1691,15 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         // pinned Mission Control target join and arrival proof below are
         // exact for any count (never positional).
         self.pinned_keyboard_select
+            && self.legs.pinned_cgid != 0
+            && crate::select_owner::pinned_keyboard_route_allowed(
+                self.legs.published_displays.len(),
+                self.legs.published_separate,
+            )
+    }
+
+    fn unhomed_fullscreen_select(&mut self) -> bool {
+        self.unhomed_fullscreen
             && self.legs.pinned_cgid != 0
             && crate::select_owner::pinned_keyboard_route_allowed(
                 self.legs.published_displays.len(),

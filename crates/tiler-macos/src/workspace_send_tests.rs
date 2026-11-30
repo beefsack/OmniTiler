@@ -2068,6 +2068,7 @@ fn stay_claim_pins_follow_intent_and_refuses_unpinnable_focus() {
             select_detached_member: None,
             select_detached_enabled: false,
             send_follow_view_operation: None,
+            select_unhomed_fullscreen: None,
         }
     }
     let follow =

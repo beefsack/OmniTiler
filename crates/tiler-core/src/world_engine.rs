@@ -399,6 +399,11 @@ pub(crate) struct WorldState {
     /// Cleared at the start of every staged run so a previous command's
     /// result never leaks into an unrelated reply.
     pub(crate) command_result: Option<CommandResult>,
+    /// Retained accepted home classification for detached fullscreen
+    /// surfaces with no logical Home. Rust-only (never wire): read by the
+    /// in-process snapshot/authorize queries and stamped at every v4
+    /// publication from the accepted observation.
+    pub(crate) unhomed_fullscreen: crate::world_unhomed_fullscreen::UnhomedHomeState,
     /// Staged logical observation for the report currently being staged:
     /// screens, one domain per known logical workspace, view echoes, raw
     /// facts, homing, and the carried gesture barrier. Built once per
@@ -928,6 +933,43 @@ impl WorldEngine {
             .find_map(|(seq, destination)| (*seq == command_seq).then_some(destination))
     }
 
+    /// Read-only accepted snapshot of detached fullscreen surfaces with no
+    /// logical Home, grouped by output with the exact accepted physical
+    /// current. `None` means the accepted observation was not proven
+    /// complete (unknown, never known-empty). Rust-only: no wire row, no
+    /// engine side effect.
+    #[must_use]
+    pub fn unhomed_fullscreen_snapshot(
+        &self,
+    ) -> Option<crate::world_unhomed_fullscreen::UnhomedFullscreenSnapshot> {
+        self.world.unhomed_fullscreen.snapshot()
+    }
+
+    /// Authorize one exact unhomed detached select against the retained
+    /// accepted snapshot. Requires the exact custody generation, revision,
+    /// and observation sequence, and an unhomed slot whose accepted current
+    /// is not already the target. Returns the exact typed source and detached
+    /// destination for the downstream route; stale, unknown, incomplete,
+    /// homed, and redundant requests yield `None`. No engine side effect.
+    #[must_use]
+    pub fn authorize_unhomed_fullscreen_select(
+        &self,
+        core_generation: &str,
+        revision: u64,
+        observation_seq: u64,
+        destination: &crate::world_report::DetachedRef,
+    ) -> Option<crate::world_unhomed_fullscreen::UnhomedFullscreenGrant> {
+        if core_generation != self.connection.core_generation_str.as_str() {
+            return None;
+        }
+        self.world.unhomed_fullscreen.authorize(
+            core_generation,
+            revision,
+            observation_seq,
+            destination,
+        )
+    }
+
     /// Exact post-send source focus for one retained stay transfer: the
     /// committed source-domain focus after a `follow=false` send, read from
     /// committed session state (never recomputed, never simulated). Matches
@@ -1240,6 +1282,7 @@ impl WorldState {
             hold_reasons: BTreeMap::new(),
             placement_bootstrapped: false,
             command_result: None,
+            unhomed_fullscreen: crate::world_unhomed_fullscreen::UnhomedHomeState::default(),
             staged: StagedReport::default(),
         }
     }

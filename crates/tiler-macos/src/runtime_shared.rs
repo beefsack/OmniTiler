@@ -523,6 +523,15 @@ pub(crate) struct Shared {
     /// exact output/SID as detached. Published atomically next to
     /// `last_presentation` under the same lock.
     pub(crate) last_detached_currents: Vec<crate::workspace_indicator::DetachedIndicatorCurrent>,
+    /// Core-owned accepted snapshot of detached fullscreen surfaces with
+    /// no retained logical Home, grouped by output with the exact accepted
+    /// physical current. `None` means the accepted observation was not
+    /// proven complete (unknown, never known-empty). Published atomically
+    /// next to `last_presentation` so the indicator render and click
+    /// verification share one reply's evidence; the engine still performs
+    /// the exact typed authorization at click.
+    pub(crate) last_unhomed_fullscreen:
+        Option<tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
     /// Outstanding native creation authorizations from the last applied
     /// reply, each carrying the native order (SIDs) it was first published
     /// under. Read-only adapter surface: the create leg executes against

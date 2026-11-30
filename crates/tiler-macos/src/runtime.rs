@@ -347,6 +347,7 @@ impl Runtime {
                 last_pager_bindings: Vec::new(),
                 last_workspace_desires: Vec::new(),
                 last_detached_currents: Vec::new(),
+                last_unhomed_fullscreen: None,
                 last_native_creations: Vec::new(),
                 last_core_generation: String::new(),
                 indicator_revision: 0,
@@ -415,6 +416,7 @@ impl Runtime {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
+            last_unhomed_fullscreen: None,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -732,6 +734,33 @@ pub struct WorkspaceOccupancyDomain {
     pub current: bool,
     /// Exactly-homed retained members, sorted `(pid, wid)`.
     pub members: Vec<(u32, u32)>,
+}
+
+/// One coherent set of indicator inputs copied from the last applied reply
+/// under a single lock: presentation, pager bindings, desires, core
+/// generation, detached currents, and unhomed fullscreen snapshot.
+/// See [`RuntimeHandle::last_indicator_render_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndicatorRenderSnapshot {
+    pub presentation: tiler_core::world_report::WorldPresentationV4,
+    pub bindings: Vec<crate::pager::PagerWorkspaceBinding>,
+    pub desires: Vec<tiler_core::world_report::WorkspaceDesire>,
+    pub core_generation: String,
+    pub detached: Vec<crate::workspace_indicator::DetachedIndicatorCurrent>,
+    pub unhomed: Option<tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
+}
+
+impl Default for IndicatorRenderSnapshot {
+    fn default() -> Self {
+        Self {
+            presentation: empty_world_presentation_v4(),
+            bindings: Vec::new(),
+            desires: Vec::new(),
+            core_generation: String::new(),
+            detached: Vec::new(),
+            unhomed: None,
+        }
+    }
 }
 
 /// Read-only retained occupancy snapshot answered by the engine owner over
@@ -2030,23 +2059,16 @@ impl RuntimeHandle {
     /// can never highlight a stale identity. The click-verification read
     /// above deliberately stays its own lock pass (it needs no detached
     /// evidence and never clones one just to discard it).
-    pub fn last_indicator_render_snapshot(
-        &self,
-    ) -> (
-        tiler_core::world_report::WorldPresentationV4,
-        Vec<crate::pager::PagerWorkspaceBinding>,
-        Vec<tiler_core::world_report::WorkspaceDesire>,
-        String,
-        Vec<crate::workspace_indicator::DetachedIndicatorCurrent>,
-    ) {
+    pub fn last_indicator_render_snapshot(&self) -> IndicatorRenderSnapshot {
         let guard = lock_shared(&self.shared);
-        (
-            guard.last_presentation.clone(),
-            guard.last_pager_bindings.clone(),
-            guard.last_workspace_desires.clone(),
-            guard.last_core_generation.clone(),
-            guard.last_detached_currents.clone(),
-        )
+        IndicatorRenderSnapshot {
+            presentation: guard.last_presentation.clone(),
+            bindings: guard.last_pager_bindings.clone(),
+            desires: guard.last_workspace_desires.clone(),
+            core_generation: guard.last_core_generation.clone(),
+            detached: guard.last_detached_currents.clone(),
+            unhomed: guard.last_unhomed_fullscreen.clone(),
+        }
     }
 
     /// Current generation for a live app, if any.

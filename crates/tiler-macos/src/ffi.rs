@@ -7628,6 +7628,11 @@ mod macos {
         pub icon: Option<objc2::rc::Retained<objc2_app_kit::NSImage>>,
         pub miniatures: Vec<crate::pager::MiniatureDraw>,
         pub separator: bool,
+        /// True for one rendered unhomed fullscreen slot: fixed-width
+        /// glyph, contextual tooltip/accessibility label, exact-surface
+        /// click route, never an ordinal. Drawn title still arrives in
+        /// `title`; this flag only drives geometry and naming.
+        pub fullscreen: bool,
         pub click: IndicatorClick,
     }
 
@@ -8473,7 +8478,11 @@ mod macos {
                     let Some(target) = targets.next() else {
                         continue;
                     };
-                    let title = NSString::from_str(&row.title);
+                    let title = NSString::from_str(if row.fullscreen {
+                        crate::workspace_indicator::FULLSCREEN_SLOT_LABEL
+                    } else {
+                        &row.title
+                    });
                     let allocated = self.mtm.alloc::<objc2_app_kit::NSMenuItem>();
                     let item: objc2::rc::Retained<objc2_app_kit::NSMenuItem> =
                         objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -8494,12 +8503,19 @@ mod macos {
                     if let Some(image) = row.icon.as_ref() {
                         item.setImage(Some(image.as_ref()));
                     }
-                    let tip = crate::workspace_indicator::segment_tooltip(
-                        row.ordinal,
-                        row.occupancy,
-                        row.current,
-                        row.enabled,
-                    );
+                    let tip = if row.fullscreen {
+                        crate::workspace_indicator::fullscreen_segment_tooltip(
+                            row.current,
+                            row.enabled,
+                        )
+                    } else {
+                        crate::workspace_indicator::segment_tooltip(
+                            row.ordinal,
+                            row.occupancy,
+                            row.current,
+                            row.enabled,
+                        )
+                    };
                     item.setToolTip(Some(&NSString::from_str(&tip)));
                     self.menu.addItem(&item);
                 }
@@ -8525,6 +8541,10 @@ mod macos {
                 // separator gets a fixed narrow non-clickable column.
                 let width = if row.separator {
                     SEPARATOR_WIDTH
+                } else if row.fullscreen {
+                    // Fixed-width contextual glyph: no icon, no ordinal-wide
+                    // title, identical for every fullscreen slot.
+                    segment_column_width(false, true)
                 } else {
                     segment_column_width(
                         row.icon.is_some(),
@@ -8580,6 +8600,7 @@ mod macos {
                     occupancy: row.occupancy,
                     current: row.current,
                     enabled: row.enabled,
+                    fullscreen: row.fullscreen,
                 });
             }
             let image = objc2_app_kit::NSImage::initWithSize(
@@ -12208,6 +12229,7 @@ mod stub {
         pub occupancy: crate::workspace_indicator::SpaceOccupancy,
         pub miniatures: Vec<crate::pager::MiniatureDraw>,
         pub separator: bool,
+        pub fullscreen: bool,
         pub click: crate::workspace_indicator::IndicatorClick,
     }
 

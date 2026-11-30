@@ -499,6 +499,12 @@ pub fn workspace_action_id(action: &InputSemanticAction) -> Option<&'static str>
     if matches!(action, InputSemanticAction::IndicatorSelectWorkspace { .. }) {
         return Some("indicator-select-workspace");
     }
+    if matches!(
+        action,
+        InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
+    ) {
+        return Some("indicator-select-fullscreen");
+    }
     workspace_catalogue()
         .iter()
         .find(|row| row.action == *action)
@@ -527,7 +533,8 @@ pub const fn is_armed_select_with(action: &InputSemanticAction, trailing_enabled
         InputSemanticAction::WorkspaceSelect { index } => {
             (index >= 1 && index <= 9) || (index == 0 && trailing_enabled)
         }
-        InputSemanticAction::IndicatorSelectWorkspace { .. } => true,
+        InputSemanticAction::IndicatorSelectWorkspace { .. }
+        | InputSemanticAction::IndicatorSelectFullscreenSlot { .. } => true,
         InputSemanticAction::WorkspaceRelative { .. } | InputSemanticAction::WorkspacePrevious => {
             true
         }
@@ -698,6 +705,7 @@ pub fn workspace_unsupported_reason_with(
         | InputSemanticAction::ToggleOrientation
         | InputSemanticAction::ToggleMaximize
         | InputSemanticAction::ToggleWorkspaceTiling => None,
+        InputSemanticAction::IndicatorSelectFullscreenSlot { .. } => None,
         InputSemanticAction::WorkspaceSelect { .. }
         | InputSemanticAction::IndicatorSelectWorkspace { .. }
         | InputSemanticAction::WorkspaceRelative { .. }
@@ -751,6 +759,7 @@ pub fn workspace_unsupported_outcome_with(
         | InputSemanticAction::ToggleOrientation
         | InputSemanticAction::ToggleMaximize
         | InputSemanticAction::ToggleWorkspaceTiling => None,
+        InputSemanticAction::IndicatorSelectFullscreenSlot { .. } => None,
         InputSemanticAction::WorkspaceSelect { .. }
         | InputSemanticAction::IndicatorSelectWorkspace { .. }
         | InputSemanticAction::WorkspaceRelative { .. }

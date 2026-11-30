@@ -606,7 +606,10 @@ impl WorldTransaction<'_> {
                 effects,
                 &held_scopes,
             );
-            return (self.finish_v4(report, issuing_revision, reply), Vec::new());
+            return (
+                self.finish_v4(report, issuing_revision, reply, &held_scopes),
+                Vec::new(),
+            );
         }
         // Batch command list: the inline report command (when present)
         // runs first, then every parked command in FIFO order. The inline
@@ -908,7 +911,7 @@ impl WorldTransaction<'_> {
             &held_scopes,
         );
         (
-            self.finish_v4(report, issuing_revision, reply),
+            self.finish_v4(report, issuing_revision, reply, &held_scopes),
             dispositions,
         )
     }
@@ -988,6 +991,7 @@ impl WorldTransaction<'_> {
         report: &WorldReportV4,
         issuing_revision: u64,
         mut reply: WorldReplyV4,
+        held_scopes: &BTreeSet<DomainKey>,
     ) -> V4RunOutcome {
         // Batch-only baseline ends with the run: clear so committed state
         // never carries an active baseline into the next capture or a
@@ -1045,6 +1049,20 @@ impl WorldTransaction<'_> {
                         .contains_key(&state.home.output.0))
         });
         self.latch_floating_admissions();
+        // Accepted home classifier: finalized membership plus this
+        // accepted observation. A member on the exact surface (including a
+        // homed peer) suppresses its slot; the reply was already assembled
+        // and never reads this read-only evidence.
+        let detached_fullscreen_view = self
+            .connection
+            .capabilities()
+            .is_some_and(|capabilities| capabilities.detached_fullscreen_view);
+        self.world.unhomed_fullscreen = crate::world_unhomed_fullscreen::capture(
+            self.world,
+            held_scopes,
+            detached_fullscreen_view,
+            &reply,
+        );
         // Finalized membership and floating admissions can drop windows or
         // outputs that were still in pre-reconcile `self.world.workspace.members` during
         // `publish_v4`; re-prune and re-project the settled outcome slices

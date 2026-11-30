@@ -2909,6 +2909,7 @@ fn trailing_claim() -> crate::runtime_types::ClaimedSelect {
         select_detached_member: None,
         select_detached_enabled: false,
         send_follow_view_operation: None,
+        select_unhomed_fullscreen: None,
     }
 }
 
@@ -3750,6 +3751,7 @@ mod send_join_tests {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
+            last_unhomed_fullscreen: None,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -4580,6 +4582,7 @@ mod send_join_tests {
             select_detached_member: None,
             select_detached_enabled: false,
             send_follow_view_operation: None,
+            select_unhomed_fullscreen: None,
         };
         assert!(
             ManagedSendTarget::from_claim(&claim).is_err(),
@@ -4629,6 +4632,7 @@ mod send_join_tests {
             select_detached_member: None,
             select_detached_enabled: false,
             send_follow_view_operation: Some("op-native-7-follow".to_owned()),
+            select_unhomed_fullscreen: None,
         };
         assert!(
             ManagedSendTarget::from_claim(&claim).is_err(),

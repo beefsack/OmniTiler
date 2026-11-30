@@ -2920,6 +2920,67 @@ fn handle_select_action_with(
         refuse_select_claim(shared, "refused-select-no-topology");
         return;
     };
+    // Unhomed fullscreen slot click: the core must authorize the EXACT
+    // typed destination against the EXACT accepted snapshot the clicked
+    // render was built from (never the adapter's newest stamp read here: an
+    // observation that arrives after the render, even one that still lists
+    // the same surface, must refuse this click). The grant is stored on the
+    // claim and handed to the existing serialized native pinned select
+    // owner by the drain; no world command, logical select/focus, or
+    // fullscreen window write runs here.
+    let fullscreen_request = match &claim.action {
+        crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot {
+            output,
+            surface,
+            stamp,
+        } => Some((output.clone(), surface.clone(), stamp.clone())),
+        _ => None,
+    };
+    if let Some((output, surface, stamp)) = fullscreen_request {
+        // A render with no accepted stamp cannot prove freshness; it never
+        // falls back to the current snapshot.
+        let Some(stamp) = stamp else {
+            refuse_select_claim(shared, "refused-unhomed-fullscreen-stamp-missing");
+            return;
+        };
+        let Some(surface_id) = tiler_core::ids::DetachedSurfaceId::parse(&surface) else {
+            refuse_select_claim(shared, "refused-unhomed-fullscreen-surface-invalid");
+            return;
+        };
+        let destination = tiler_core::world_report::DetachedRef {
+            output: tiler_core::directional::OutputId(output),
+            surface: surface_id,
+        };
+        let Some(grant) = session.engine_mut().authorize_unhomed_fullscreen_select(
+            &stamp.core_generation,
+            stamp.revision,
+            stamp.observation_seq,
+            &destination,
+        ) else {
+            refuse_select_claim(shared, "refused-unhomed-fullscreen-unauthorized");
+            return;
+        };
+        let source = match &grant.source {
+            tiler_core::world_report::ViewRef::Native { workspace, .. } => {
+                crate::workspace_select::parse_native_binding(workspace.as_str())
+                    .map(crate::runtime_types::SelectPhysical::Desktop)
+            }
+            tiler_core::world_report::ViewRef::Detached(reference) => {
+                crate::runtime_types::detached_sid(reference)
+                    .map(crate::runtime_types::SelectPhysical::Detached)
+            }
+        };
+        let Some(source) = source else {
+            refuse_select_claim(shared, "refused-unhomed-fullscreen-source-unproven");
+            return;
+        };
+        let mut claim = claim;
+        claim.select_target_output = Some(grant.destination.output.0.clone());
+        claim.select_baseline = Some(source);
+        claim.select_unhomed_fullscreen = Some(grant);
+        store_select_claim(shared, claim, None);
+        return;
+    }
     // Ordinary taps resolve their output core-side (`None`); indicator
     // taps that already carry a render-time binding keep their explicit
     // semantic output (`Some`). The indicator exact-id action carries its
@@ -3823,6 +3884,7 @@ mod trailing_join_tests {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
+            last_unhomed_fullscreen: None,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -10188,6 +10250,436 @@ mod trailing_join_tests {
         }
     }
 
+    /// One offline accepted v4 observation through the production typed
+    /// ingress (`typed_transact`): the handshake's exact adapter incarnation
+    /// and bound core generation, a complete single-output inventory, and
+    /// the caller's exact window/native rows. This is the core test
+    /// template's detached-fullscreen shape, not a product injection.
+    fn fullscreen_observation(
+        session: &WorldSession,
+        seq: u64,
+        windows: Vec<tiler_core::world_report::WindowFact>,
+        native: Vec<tiler_core::world_report::NativeObservation>,
+    ) -> tiler_core::world_report::WorldReportV4 {
+        use tiler_core::world_report::{
+            PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION_V4,
+        };
+        let output = output();
+        tiler_core::world_report::WorldReportV4 {
+            contract_version: WORLD_CONTRACT_VERSION_V4,
+            adapter_incarnation: session.incarnation().to_owned(),
+            core_generation: session.sequencer().bound_generation().to_owned(),
+            observation_seq: seq,
+            request_seq: seq,
+            request_id: format!("req-unhomed-{seq}"),
+            command_seq: None,
+            command: None,
+            screens: vec![ScreenReport {
+                output: output.clone(),
+                full_rect: Some(Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1440,
+                    h: 900,
+                }),
+                work_area: Some(Rect {
+                    x: 0,
+                    y: 25,
+                    w: 1440,
+                    h: 875,
+                }),
+                complete: true,
+                scale: 1.0,
+                identity: tiler_core::world_report::OutputIdentity::unknown(),
+            }],
+            held_screens: Vec::new(),
+            windows,
+            held_windows: Vec::new(),
+            closed: Vec::new(),
+            native,
+            held_native: Vec::new(),
+            cursor: None,
+            pointer_activity: None,
+            warp_spent: None,
+            cursor_hit: None,
+            focused_global: String::new(),
+            foreground_known: false,
+            focus_changes: None,
+            action_foreground: None,
+            action_cached: None,
+            action_outputs: Vec::new(),
+            primary_output: None,
+            inventory_complete: true,
+            gesture_barrier: false,
+            gesture: None,
+            monotonic_ms: 0,
+            frames: Vec::new(),
+            member_attempts: Vec::new(),
+            view_attempts: Vec::new(),
+            creation_attempts: Vec::new(),
+            held_attempts: Vec::new(),
+            state_attempts: Vec::new(),
+            visibility_attempts: Vec::new(),
+            focus_feedback: Vec::new(),
+            presentation: PresentationRowV4::Valid(PresentationIngressV4 {
+                foreground: String::new(),
+                foreground_minimized: Some(false),
+                foreground_maximized: Some(false),
+                foreground_fullscreen: Some(false),
+                foreground_host_hidden: Some(false),
+                foreground_hidden_workspace: Some(false),
+                foreground_frame: None,
+                chord_held: false,
+                move_window: String::new(),
+                pager_order: Vec::new(),
+                pager_frames: Vec::new(),
+                witness: None,
+                foreground_out: None,
+            }),
+            intent_records: Vec::new(),
+            renderer_input: None,
+        }
+    }
+
+    fn accept_fullscreen_observation(
+        session: &mut WorldSession,
+        seq: u64,
+        windows: Vec<tiler_core::world_report::WindowFact>,
+        native: Vec<tiler_core::world_report::NativeObservation>,
+    ) {
+        let report = fullscreen_observation(session, seq, windows, native);
+        match crate::world_dispatch::typed_transact(session, &report) {
+            tiler_core::world_engine::WorldOutcome::Accepted(_) => {}
+            other => panic!("fullscreen observation {seq} must be accepted, got {other:?}"),
+        }
+    }
+
+    fn fullscreen_fact(
+        window: &str,
+        surface: Option<&str>,
+    ) -> tiler_core::world_report::WindowFact {
+        use tiler_core::world_report::{
+            ActivationPolicy, NativeWorkspaceFact, VisibilityFact, WindowType,
+        };
+        let output = output();
+        tiler_core::world_report::WindowFact {
+            window: WindowId(window.to_owned()),
+            output: Some(output.clone()),
+            rect: Some(Rect {
+                x: 100,
+                y: 0,
+                w: 800,
+                h: 600,
+            }),
+            fullscreen: Some(surface.is_some()),
+            // macOS declares native sticky/maximize state unsupported; a
+            // Some here would grade the whole row into held_windows.
+            maximized: None,
+            sticky: None,
+            minimized: Some(false),
+            hints: Some(WindowSizeHints::none()),
+            native_workspace: if surface.is_some() {
+                NativeWorkspaceFact::Null
+            } else {
+                NativeWorkspaceFact::Value("space-1".to_owned())
+            },
+            host_hidden: Some(false),
+            // These facts are declared unavailable by the real macOS
+            // handshake; reporting them would hold the row and leave the
+            // classifier unknown instead of exercising the slot.
+            privileged: None,
+            managed: None,
+            accepts_input: None,
+            activation_inhibited: None,
+            tool_window: None,
+            owned: None,
+            transient: None,
+            modal: None,
+            resizable: Some(true),
+            above: None,
+            below: None,
+            owner: None,
+            parent: None,
+            role: None,
+            app_id: None,
+            executable: None,
+            process_id: Some("foreign-pid".to_owned()),
+            class: None,
+            title: None,
+            window_type: Some(WindowType::Normal),
+            activation_policy: Some(ActivationPolicy::Regular),
+            layer: Some(0),
+            fullscreen_owner: None,
+            fullscreen_exitable: None,
+            suppression_available: None,
+            visibility: VisibilityFact {
+                visible: Some(true),
+                suppression_owned: None,
+            },
+            detached_surface: surface.map(|surface| tiler_core::world_report::DetachedRef {
+                output: output.clone(),
+                surface: tiler_core::ids::DetachedSurfaceId::parse(surface)
+                    .expect("fullscreen surface id"),
+            }),
+        }
+    }
+
+    fn fullscreen_native_row() -> tiler_core::world_report::NativeObservation {
+        tiler_core::world_report::NativeObservation {
+            output: output(),
+            native_order: vec!["space-1".to_owned(), "space-2".to_owned()],
+            current_native: Some("space-1".to_owned()),
+            occupancy: vec![
+                tiler_core::world_report::NativeOccupancy {
+                    native: "space-1".to_owned(),
+                    count: None,
+                },
+                tiler_core::world_report::NativeOccupancy {
+                    native: "space-2".to_owned(),
+                    count: None,
+                },
+            ],
+            current_known: true,
+            detached_current: None,
+        }
+    }
+
+    fn fullscreen_action(
+        snapshot: &tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot,
+        surface: &str,
+    ) -> InputSemanticAction {
+        InputSemanticAction::IndicatorSelectFullscreenSlot {
+            output: snapshot.outputs[0].output.0.clone(),
+            surface: surface.to_owned(),
+            stamp: Some(snapshot.stamp()),
+        }
+    }
+
+    fn assert_fullscreen_click_refused_without_claim(
+        session: &mut WorldSession,
+        retained: &mut RetainedCore,
+        shared: &Arc<Mutex<Shared>>,
+        inbox: &Arc<Inbox>,
+        focus_queue: &Arc<Mutex<Vec<FocusRequest>>>,
+        action: InputSemanticAction,
+    ) {
+        let refused_before = lock_shared(shared).diagnostics.input_select_refused;
+        handle_select_action_with(
+            session,
+            retained,
+            shared,
+            inbox,
+            focus_queue,
+            8,
+            ClaimedSelect::indicator(action, 900, 1, 9),
+            true,
+        );
+        let guard = lock_shared(shared);
+        assert_eq!(
+            guard.diagnostics.input_select_refused,
+            refused_before + 1,
+            "the click refuses before any dispatch"
+        );
+        assert!(
+            guard.select_pending.is_empty(),
+            "no staged owner claim: the native pinned route never runs"
+        );
+        assert_eq!(
+            guard.diagnostics.input_select_enqueued, 0,
+            "no claim enqueued, so no Mission Control post is reachable"
+        );
+        assert!(!guard.select_busy);
+    }
+
+    #[test]
+    fn unhomed_fullscreen_click_uses_the_render_stamp_not_the_latest_snapshot() {
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(ctx(), RetainedCore::default());
+        accept_fullscreen_observation(
+            &mut session,
+            1,
+            vec![fullscreen_fact("win-fs", Some("fullscreen-900"))],
+            vec![fullscreen_native_row()],
+        );
+        let render = session
+            .engine_mut()
+            .unhomed_fullscreen_snapshot()
+            .expect("eligible accepted snapshot");
+        assert_eq!(render.outputs.len(), 1, "{render:?}");
+        assert!(!render.outputs[0].slots[0].current);
+        let render_stamp = render.stamp();
+
+        // A newer accepted observation keeps the same eligible slot (same
+        // output/surface/SID); only the accepted stamp moves.
+        accept_fullscreen_observation(
+            &mut session,
+            2,
+            vec![fullscreen_fact("win-fs", Some("fullscreen-900"))],
+            vec![fullscreen_native_row()],
+        );
+        let latest = session
+            .engine_mut()
+            .unhomed_fullscreen_snapshot()
+            .expect("still-eligible accepted snapshot");
+        assert_eq!(
+            latest.outputs[0].slots[0].surface,
+            render.outputs[0].slots[0].surface
+        );
+        assert_ne!(
+            latest.stamp(),
+            render_stamp,
+            "a newer accepted observation advances the render stamp"
+        );
+
+        // The click rendered at N must carry N's stamp. Authorizing it after
+        // N+1 (even though the slot is still eligible) must refuse: the
+        // adapter may never substitute the newest stamp.
+        assert_fullscreen_click_refused_without_claim(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            fullscreen_action(&render, "fullscreen-900"),
+        );
+        // A producer with no stamp at all never reaches the current snapshot.
+        assert_fullscreen_click_refused_without_claim(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            InputSemanticAction::IndicatorSelectFullscreenSlot {
+                output: render.outputs[0].output.0.clone(),
+                surface: "fullscreen-900".to_owned(),
+                stamp: None,
+            },
+        );
+
+        // Positive control: the current render's exact stamp yields the
+        // exact grant and stages the native pinned claim.
+        let current = fullscreen_action(&latest, "fullscreen-900");
+        let refused_before = lock_shared(&shared).diagnostics.input_select_refused;
+        handle_select_action_with(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            ClaimedSelect::indicator(current, 900, 1, 9),
+            true,
+        );
+        let guard = lock_shared(&shared);
+        assert_eq!(
+            guard.diagnostics.input_select_refused, refused_before,
+            "the current render stamp authorizes without refusal"
+        );
+        assert_eq!(guard.diagnostics.input_select_enqueued, 1);
+        let claim = guard.select_pending.front().cloned().expect("claim stored");
+        let grant = claim
+            .select_unhomed_fullscreen
+            .expect("exact core grant rides the claim");
+        assert_eq!(grant.core_generation, latest.core_generation);
+        assert_eq!(grant.revision, latest.revision);
+        assert_eq!(grant.observation_seq, latest.observation_seq);
+        assert_eq!(grant.destination, latest.outputs[0].slots[0].surface);
+        assert_eq!(grant.source, latest.outputs[0].current);
+        let output_id = output();
+        assert_eq!(
+            claim.select_target_output.as_deref(),
+            Some(output_id.0.as_str())
+        );
+    }
+
+    #[test]
+    fn unhomed_fullscreen_click_refuses_after_retirement_or_reuse() {
+        // Retirement: the surface leaves fullscreen. The N click still
+        // carries the render stamp, but no slot/current evidence remains.
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(ctx(), RetainedCore::default());
+        accept_fullscreen_observation(
+            &mut session,
+            1,
+            vec![fullscreen_fact("win-fs", Some("fullscreen-900"))],
+            vec![fullscreen_native_row()],
+        );
+        let render = session
+            .engine_mut()
+            .unhomed_fullscreen_snapshot()
+            .expect("eligible accepted snapshot");
+        accept_fullscreen_observation(
+            &mut session,
+            2,
+            vec![fullscreen_fact("win-fs", None)],
+            vec![fullscreen_native_row()],
+        );
+        assert!(
+            session
+                .engine_mut()
+                .unhomed_fullscreen_snapshot()
+                .expect("complete accepted snapshot")
+                .outputs
+                .is_empty(),
+            "native exit removes the slot"
+        );
+        assert_fullscreen_click_refused_without_claim(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            fullscreen_action(&render, "fullscreen-900"),
+        );
+
+        // Reuse: the same window lifetime now belongs to a different
+        // detached surface, so the old surface identity is gone even under
+        // the newest stamp.
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(ctx(), RetainedCore::default());
+        accept_fullscreen_observation(
+            &mut session,
+            1,
+            vec![fullscreen_fact("win-fs", Some("fullscreen-900"))],
+            vec![fullscreen_native_row()],
+        );
+        let render = session
+            .engine_mut()
+            .unhomed_fullscreen_snapshot()
+            .expect("eligible accepted snapshot");
+        accept_fullscreen_observation(
+            &mut session,
+            2,
+            vec![fullscreen_fact("win-fs", Some("fullscreen-901"))],
+            vec![fullscreen_native_row()],
+        );
+        let reused = session
+            .engine_mut()
+            .unhomed_fullscreen_snapshot()
+            .expect("reused accepted snapshot");
+        assert_eq!(
+            reused.outputs[0].slots[0].surface.surface.as_str(),
+            "fullscreen-901"
+        );
+        assert_fullscreen_click_refused_without_claim(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            fullscreen_action(&render, "fullscreen-900"),
+        );
+        // Even the newest stamp cannot revive the retired surface identity.
+        assert_fullscreen_click_refused_without_claim(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            fullscreen_action(&reused, "fullscreen-900"),
+        );
+    }
+
     #[test]
     fn trailing_send_dispatch_binds_subject_pins() {
         let ctx = ctx();
@@ -12723,6 +13215,7 @@ mod drag_gesture_handoff_tests {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
+            last_unhomed_fullscreen: None,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,

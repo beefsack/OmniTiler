@@ -3085,6 +3085,12 @@ fn consume_world_reply(
         facts,
         &reply.windows,
     );
+    // Core-owned unhomed fullscreen slots from the same accepted reply:
+    // read straight off the engine's retained accepted classification (the
+    // exact revision/incarnation the authorization call will later name),
+    // never reconstructed from the adapter's facts. Published atomically
+    // with the presentation below.
+    let unhomed_fullscreen = session.engine_mut().unhomed_fullscreen_snapshot();
     if crate::diag_cause::enabled() {
         let stamp_us = crate::stage_timing::now_us();
         let obs = reply.based_on_observation_seq;
@@ -3133,13 +3139,15 @@ fn consume_world_reply(
         let desires_changed = guard.last_workspace_desires != reply.workspaces;
         let pager_changed = guard.last_presentation.pager != reply.presentation.pager;
         let detached_changed = guard.last_detached_currents != detached_currents;
+        let unhomed_changed = guard.last_unhomed_fullscreen != unhomed_fullscreen;
         guard.last_presentation = reply.presentation.clone();
         guard.last_pager_bindings = pager_bindings;
         guard.last_workspace_desires = reply.workspaces.clone();
         guard.last_detached_currents = detached_currents;
+        guard.last_unhomed_fullscreen = unhomed_fullscreen;
         guard.last_core_generation = reply.core_generation.clone();
         guard.last_geometry_key = Some(geometry_key);
-        if desires_changed || pager_changed || detached_changed {
+        if desires_changed || pager_changed || detached_changed || unhomed_changed {
             guard.indicator_revision = guard.indicator_revision.wrapping_add(1);
         }
     }
@@ -6837,6 +6845,7 @@ mod tests {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
+            last_unhomed_fullscreen: None,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,

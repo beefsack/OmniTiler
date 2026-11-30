@@ -1080,18 +1080,18 @@ mod live {
             // Production pager inputs: the last applied reply presentation
             // plus its workspace bindings with the default highlight style
             // (this harness owns no settings file) and the live accent.
-            let (snapshot_presentation, snapshot_bindings, snapshot_desires, snapshot_generation) =
-                self.runtime
-                    .as_ref()
-                    .map(|handle| handle.last_indicator_snapshot())
-                    .unwrap_or_else(|| {
-                        (
-                            crate::runtime::empty_world_presentation_v4(),
-                            Vec::new(),
-                            Vec::new(),
-                            String::new(),
-                        )
-                    });
+            let crate::runtime::IndicatorRenderSnapshot {
+                presentation: snapshot_presentation,
+                bindings: snapshot_bindings,
+                desires: snapshot_desires,
+                core_generation: snapshot_generation,
+                detached: snapshot_detached,
+                unhomed: snapshot_unhomed,
+            } = self
+                .runtime
+                .as_ref()
+                .map(|handle| handle.last_indicator_render_snapshot())
+                .unwrap_or_default();
             self.indicator.tick(
                 &rows,
                 revision,
@@ -1101,7 +1101,8 @@ mod live {
                 &snapshot_presentation,
                 &snapshot_bindings,
                 &snapshot_desires,
-                &[],
+                &snapshot_detached,
+                snapshot_unhomed.as_ref(),
                 &snapshot_generation,
                 &crate::pager_highlight::PagerHighlightStyle::default(),
                 ffi::border_system_accent(),

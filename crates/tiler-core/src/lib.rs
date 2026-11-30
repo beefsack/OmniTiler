@@ -80,6 +80,7 @@ pub(crate) mod world_state;
 pub(crate) mod world_sticky;
 pub(crate) mod world_tiling_views;
 pub(crate) mod world_transaction;
+pub mod world_unhomed_fullscreen;
 pub(crate) mod world_workspace_state;
 
 #[cfg(test)]
@@ -227,5 +228,7 @@ mod world_sticky_restore_tests;
 mod world_toggle_tests;
 #[cfg(test)]
 mod world_trailing_marker_tests;
+#[cfg(test)]
+mod world_unhomed_fullscreen_tests;
 #[cfg(test)]
 mod world_v4_support_tests;

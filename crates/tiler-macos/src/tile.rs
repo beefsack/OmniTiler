@@ -1117,8 +1117,17 @@ mod native {
             .iter()
             .zip(icons.iter().chain(std::iter::repeat(&None)))
         {
-            if let Some(core) = row.core.as_ref() {
-                if previous_output.is_some_and(|previous| previous != core.output.as_str()) {
+            let row_output = row
+                .core
+                .as_ref()
+                .map(|core| core.output.as_str())
+                .or_else(|| {
+                    row.fullscreen
+                        .as_ref()
+                        .map(|fullscreen| fullscreen.output.as_str())
+                });
+            if let Some(output) = row_output {
+                if previous_output.is_some_and(|previous| previous != output) {
                     out.push(crate::ffi::SegmentRow {
                         position: 0,
                         ordinal: 0,
@@ -1129,6 +1138,7 @@ mod native {
                         miniatures: Vec::new(),
                         icon: None,
                         separator: true,
+                        fullscreen: false,
                         click: crate::workspace_indicator::IndicatorClick {
                             kind: crate::workspace_indicator::IndicatorClickKind::Numbered,
                             position: 0,
@@ -1138,14 +1148,23 @@ mod native {
                         },
                     });
                 }
-                previous_output = Some(core.output.as_str());
+                previous_output = Some(output);
             }
-            let miniatures = pager
-                .iter()
-                .find(|(position, _)| *position == row.position)
-                .map(|(_, minis)| minis.clone())
-                .unwrap_or_default();
-            let title = crate::workspace_indicator::segment_title(row.ordinal, row.occupancy);
+            let miniatures = if row.fullscreen.is_some() {
+                Vec::new()
+            } else {
+                pager
+                    .iter()
+                    .find(|(position, _)| *position == row.position)
+                    .map(|(_, minis)| minis.clone())
+                    .unwrap_or_default()
+            };
+            let title = if row.fullscreen.is_some() {
+                crate::workspace_indicator::fullscreen_segment_title()
+            } else {
+                crate::workspace_indicator::segment_title(row.ordinal, row.occupancy)
+            };
+            let fullscreen = row.fullscreen.is_some();
             out.push(crate::ffi::SegmentRow {
                 position: row.position,
                 ordinal: row.ordinal,
@@ -1154,10 +1173,15 @@ mod native {
                 enabled: row.selectable,
                 occupancy: row.occupancy,
                 miniatures,
-                icon: icon.clone(),
+                icon: if fullscreen { None } else { icon.clone() },
                 separator: false,
+                fullscreen,
                 click: crate::workspace_indicator::IndicatorClick {
-                    kind: crate::workspace_indicator::IndicatorClickKind::Numbered,
+                    kind: if fullscreen {
+                        crate::workspace_indicator::IndicatorClickKind::Fullscreen
+                    } else {
+                        crate::workspace_indicator::IndicatorClickKind::Numbered
+                    },
                     position: row.position,
                     expected_sid: row.sid,
                     ui_generation: generation,
@@ -1176,6 +1200,7 @@ mod native {
                 miniatures: Vec::new(),
                 icon: None,
                 separator: false,
+                fullscreen: false,
                 click: crate::workspace_indicator::IndicatorClick {
                     kind: crate::workspace_indicator::IndicatorClickKind::Trailing,
                     position: slot.position,
@@ -1433,6 +1458,7 @@ mod native {
             bindings: &[crate::pager::PagerWorkspaceBinding],
             desires: &[tiler_core::world_report::WorkspaceDesire],
             detached: &[crate::workspace_indicator::DetachedIndicatorCurrent],
+            fullscreen: Option<&tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
             core_generation: &str,
             highlight: &crate::pager_highlight::PagerHighlightStyle,
             accent: Option<crate::active_border::SystemAccent>,
@@ -1501,6 +1527,7 @@ mod native {
             // path, where unproven output-to-Space scope safe-hides that
             // group instead of guessing.
             let ns_displays = crate::ffi::ns_display_snapshot();
+            let space_type = |sid: u64| crate::ffi::sls_space_type(sid).ok();
             let single_display = ns_displays
                 .as_ref()
                 .is_ok_and(|ns| ns.len() == 1 && rows.len() == 1);
@@ -1524,7 +1551,7 @@ mod native {
                                 tiling: None,
                             }
                         } else {
-                            crate::workspace_indicator::project_core_indicator(
+                            crate::workspace_indicator::project_core_indicator_with_unhomed(
                                 &presentation.pager,
                                 desires,
                                 rows.len(),
@@ -1533,6 +1560,9 @@ mod native {
                                 &representative_of,
                                 row,
                                 detached,
+                                &rows[0].spaces,
+                                fullscreen,
+                                &space_type,
                             )
                             .unwrap_or_else(|reason| {
                                 crate::workspace_indicator::IndicatorProjection {
@@ -1571,7 +1601,7 @@ mod native {
                     .iter()
                     .map(|row| row.as_ref().ok().cloned())
                     .collect();
-                crate::workspace_indicator::project_grouped_core_indicator(
+                crate::workspace_indicator::project_grouped_core_indicator_with_unhomed(
                     &presentation.pager,
                     desires,
                     &ns,
@@ -1581,6 +1611,8 @@ mod native {
                     &occupancy_of,
                     &representative_of,
                     detached,
+                    fullscreen,
+                    &space_type,
                 )
                 .unwrap_or_else(|reason| {
                     crate::workspace_indicator::IndicatorProjection {
@@ -1629,24 +1661,31 @@ mod native {
                     let title =
                         crate::workspace_indicator::segment_title(row.ordinal, row.occupancy);
                     let wide = row.ordinal >= 10 || title.ends_with('?');
-                    let band_w =
-                        crate::workspace_indicator::segment_column_width(icon.is_some(), wide);
-                    let minis = match row.core.as_ref() {
-                        Some(core) => crate::pager::indicator_miniatures_for_id(
-                            presentation,
-                            &core.workspace,
-                            highlight_rgb,
-                            band_w,
-                            crate::workspace_indicator::MINIATURE_BAND_H,
-                        ),
-                        None => crate::pager::indicator_miniatures(
-                            presentation,
-                            bindings,
-                            row.sid,
-                            highlight_rgb,
-                            band_w,
-                            crate::workspace_indicator::MINIATURE_BAND_H,
-                        ),
+                    let band_w = if row.fullscreen.is_some() {
+                        crate::workspace_indicator::segment_column_width(false, true)
+                    } else {
+                        crate::workspace_indicator::segment_column_width(icon.is_some(), wide)
+                    };
+                    let minis = if row.fullscreen.is_some() {
+                        Vec::new()
+                    } else {
+                        match row.core.as_ref() {
+                            Some(core) => crate::pager::indicator_miniatures_for_id(
+                                presentation,
+                                &core.workspace,
+                                highlight_rgb,
+                                band_w,
+                                crate::workspace_indicator::MINIATURE_BAND_H,
+                            ),
+                            None => crate::pager::indicator_miniatures(
+                                presentation,
+                                bindings,
+                                row.sid,
+                                highlight_rgb,
+                                band_w,
+                                crate::workspace_indicator::MINIATURE_BAND_H,
+                            ),
+                        }
                     };
                     (row.position, minis)
                 })
@@ -1883,28 +1922,41 @@ mod native {
                     );
                     continue;
                 };
-                let action = match rendered.core.clone() {
-                    Some(_) => self.resolve_core_target(
+                let action = if rendered.fullscreen.is_some() {
+                    self.resolve_fullscreen_target(
                         rendered,
                         click,
                         current_generation,
                         fresh_revision,
                         fresh_rows,
                         runtime,
-                    ),
-                    None => match fresh {
-                        Some(fresh) => crate::workspace_indicator::resolve_indicator_click(
+                    )
+                } else {
+                    match rendered.core.clone() {
+                        Some(_) => self.resolve_core_target(
+                            rendered,
                             click,
                             current_generation,
-                            &fresh.spaces,
                             fresh_revision,
-                            crate::workspace_input::TRAILING_CAPABILITY_ENABLED,
+                            fresh_rows,
+                            runtime,
                         ),
-                        None => Err(
-                            "legacy workspace click discarded: native row unreadable; no select dispatched"
-                                .to_owned(),
-                        ),
-                    },
+                        None => match fresh {
+                            Some(fresh) => {
+                                crate::workspace_indicator::resolve_indicator_click(
+                                    click,
+                                    current_generation,
+                                    &fresh.spaces,
+                                    fresh_revision,
+                                    crate::workspace_input::TRAILING_CAPABILITY_ENABLED,
+                                )
+                            }
+                            None => Err(
+                                "legacy workspace click discarded: native row unreadable; no select dispatched"
+                                    .to_owned(),
+                            ),
+                        },
+                    }
                 };
                 match action {
                     Ok(action) => {
@@ -1976,6 +2028,60 @@ mod native {
                 )
             };
             let _ = drain_toggle_clicks(&mut self.driver, rx, current_generation, &mut submit);
+        }
+
+        /// Verify one unhomed fullscreen slot click against the render plus
+        /// the fresh native row of the clicked output. Delegates to the
+        /// portable [`crate::workspace_indicator::verify_fullscreen_slot_click`]
+        /// with the exact display joined by output UUID and the same
+        /// read's typed Space classification: the click must name the
+        /// rendered slot position and SID, that SID must still appear
+        /// exactly once as a native fullscreen Space on the clicked
+        /// output, and the render generation plus topology revision must
+        /// still hold. The returned action names the exact core output and
+        /// detached surface; the engine performs the typed authorization
+        /// at click and the native drain revalidates it before dispatch.
+        fn resolve_fullscreen_target(
+            &self,
+            rendered: &crate::workspace_indicator::IndicatorRow,
+            click: crate::workspace_indicator::IndicatorClick,
+            current_generation: u64,
+            fresh_revision: u64,
+            fresh_rows: &[crate::ffi::SlsDisplayRow],
+            runtime: &crate::runtime::RuntimeHandle,
+        ) -> Result<crate::runtime_types::InputSemanticAction, String> {
+            let Some(fullscreen) = rendered.fullscreen.as_ref() else {
+                return Err(
+                    "stale fullscreen slot click discarded: rendered row carries no fullscreen identity; no select dispatched"
+                        .to_owned(),
+                );
+            };
+            let Some(published) = runtime.published_display_inputs() else {
+                return Err(
+                    "fullscreen slot click discarded: published display legs unavailable; no select dispatched"
+                        .to_owned(),
+                );
+            };
+            let (index, _, _) = crate::topology::display_index_for_output(
+                &published.displays,
+                fresh_rows,
+                &fullscreen.output,
+            )?;
+            let fresh_row = fresh_rows.get(index).ok_or_else(|| {
+                format!(
+                    "fullscreen slot click discarded: output {} row unreadable; no select dispatched",
+                    fullscreen.output
+                )
+            })?;
+            let space_type = crate::ffi::sls_space_type(fullscreen.sid).ok();
+            crate::workspace_indicator::verify_fullscreen_slot_click(
+                click,
+                rendered,
+                current_generation,
+                fresh_revision,
+                &fresh_row.spaces,
+                space_type,
+            )
         }
 
         /// Verify one core-row click against the render plus the coherent
@@ -3387,13 +3493,14 @@ mod native {
                             let frontmost_pid = crate::ffi::frontmost_app()
                                 .and_then(|(pid, _)| u32::try_from(pid).ok())
                                 .filter(|pid| *pid > 1);
-                            let (
-                                snapshot_presentation,
-                                snapshot_bindings,
-                                snapshot_desires,
-                                snapshot_generation,
-                                snapshot_detached,
-                            ) = handle.last_indicator_render_snapshot();
+                            let crate::runtime::IndicatorRenderSnapshot {
+                                presentation: snapshot_presentation,
+                                bindings: snapshot_bindings,
+                                desires: snapshot_desires,
+                                core_generation: snapshot_generation,
+                                detached: snapshot_detached,
+                                unhomed: snapshot_unhomed,
+                            } = handle.last_indicator_render_snapshot();
                             let submit_clock = crate::stage_timing::PhaseClock::start();
                             let pushed = indicator.tick(
                                 &live.rows,
@@ -3405,6 +3512,7 @@ mod native {
                                 &snapshot_bindings,
                                 &snapshot_desires,
                                 &snapshot_detached,
+                                snapshot_unhomed.as_ref(),
                                 &snapshot_generation,
                                 &request.pager_highlight,
                                 accent,
@@ -3859,6 +3967,10 @@ mod native {
                     ) && published
                         .as_ref()
                         .is_some_and(|published| published.displays.len() > 1);
+                    let unhomed_fullscreen_route = matches!(
+                        &claim.action,
+                        crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
+                    );
                     // Pinned keyboard selection takes the per-output route on
                     // any published count only when the reply already bound a
                     // target output: numbered/relative/previous and
@@ -3890,6 +4002,33 @@ mod native {
                     let submit = match (last_snapshot.as_ref(), published, wake) {
                         (Some(live_snapshot), Some(published), Some(wake)) if grouped_route => {
                             match crate::select_owner::multi_indicator_submit_display(
+                                &claim,
+                                &published,
+                                &live_snapshot.rows,
+                            ) {
+                                Ok((display_index, pinned_cgid, pinned_uuid)) => {
+                                    select_controller.submit(
+                                        &claim,
+                                        crate::select_owner::SelectSubmit {
+                                            display_index,
+                                            pinned_cgid,
+                                            pinned_uuid: &pinned_uuid,
+                                            published_displays: &published.displays,
+                                            published_separate: published.separate,
+                                            trailing_enabled:
+                                                crate::workspace_input::TRAILING_CAPABILITY_ENABLED,
+                                            membership: Some(membership.clone()),
+                                            wake: &wake,
+                                        },
+                                    )
+                                }
+                                Err(reason) => Err(reason),
+                            }
+                        }
+                        (Some(live_snapshot), Some(published), Some(wake))
+                            if unhomed_fullscreen_route =>
+                        {
+                            match crate::select_owner::unhomed_fullscreen_submit_display(
                                 &claim,
                                 &published,
                                 &live_snapshot.rows,
@@ -3985,6 +4124,8 @@ mod native {
                                 id,
                                 if grouped_route {
                                     "mc-pinned"
+                                } else if unhomed_fullscreen_route {
+                                    "mc-pinned-fullscreen"
                                 } else if pinned_keyboard_route {
                                     "dock-swipe-pinned"
                                 } else {
@@ -4828,6 +4969,7 @@ mod native {
                 last_pager_bindings: Vec::new(),
                 last_workspace_desires: Vec::new(),
                 last_detached_currents: Vec::new(),
+                last_unhomed_fullscreen: None,
                 last_native_creations: Vec::new(),
                 last_core_generation: String::new(),
                 indicator_revision: 0,
@@ -6070,6 +6212,7 @@ mod tests {
                     native_binding: Some(format!("space-{position}")),
                     spare: false,
                 }),
+                fullscreen: None,
             }
         }
         let rows = vec![
@@ -6391,6 +6534,7 @@ mod tests {
                     native_binding: Some("space-1".to_owned()),
                     spare: false,
                 }),
+                fullscreen: None,
             },
             IndicatorRow {
                 position: 2,
@@ -6407,6 +6551,7 @@ mod tests {
                     native_binding: None,
                     spare: true,
                 }),
+                fullscreen: None,
             },
         ];
         let icons: Vec<Option<objc2::rc::Retained<objc2_app_kit::NSImage>>> = vec![None, None];

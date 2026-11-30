@@ -231,7 +231,7 @@ fn publish_and_finish_v4(
 ) -> WorldReplyV4 {
     let outcome = engine.tx(|tx| {
         let reply = tx.publish_v4(envelope(rev), None, Vec::new(), &BTreeSet::new());
-        tx.finish_v4(report, rev, reply)
+        tx.finish_v4(report, rev, reply, &BTreeSet::new())
     });
     match outcome {
         V4RunOutcome::Accepted(reply) | V4RunOutcome::CommandConsumed(reply) => reply,

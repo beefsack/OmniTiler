@@ -165,6 +165,75 @@ pub(crate) fn multi_indicator_submit_display(
     crate::topology::display_index_for_output(&published.displays, rows, output)
 }
 
+/// Resolve the exact published display one unhomed fullscreen slot claim
+/// targets. The core grant on the claim must name exactly the clicked
+/// output/surface, its destination SID must equal the rendered SID, the
+/// destination must still appear exactly once in that output's fresh
+/// native Space row, and separate-Spaces mode must be proven on (pinned
+/// Mission Control acts on one output's independent Space row). Returns
+/// the fresh row index plus the pinned `(CG display id, managed UUID)`
+/// pair; any mismatch or ambiguity refuses before a job is submitted.
+pub(crate) fn unhomed_fullscreen_submit_display(
+    claim: &ClaimedSelect,
+    published: &crate::runtime_shared::PublishedDisplayInputs,
+    rows: &[crate::ffi::SlsDisplayRow],
+) -> Result<(usize, u32, String), String> {
+    let crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot {
+        output,
+        surface,
+        ..
+    } = &claim.action
+    else {
+        return Err(
+            "fullscreen slot route refuses a non-fullscreen action; no actuation".to_owned(),
+        );
+    };
+    let Some(grant) = claim.select_unhomed_fullscreen.as_ref() else {
+        return Err(
+            "fullscreen slot route refuses: claim carries no core authorization; no actuation"
+                .to_owned(),
+        );
+    };
+    if grant.destination.output.0 != *output
+        || grant.destination.surface.as_str() != surface
+        || claim.select_target_output.as_deref() != Some(output.as_str())
+    {
+        return Err(format!(
+            "fullscreen slot route refuses: claim identity does not exactly name the authorized destination on {output}; no actuation"
+        ));
+    }
+    let Some(target_sid) =
+        crate::runtime_types::detached_sid(&grant.destination).filter(|sid| *sid != 0)
+    else {
+        return Err(
+            "fullscreen slot route refuses: authorized destination names no usable native fullscreen SID; no actuation"
+                .to_owned(),
+        );
+    };
+    if claim.expected_sid != Some(target_sid) {
+        return Err(format!(
+            "fullscreen slot route refuses: rendered SID does not equal the authorized destination SID on {output}; no actuation"
+        ));
+    }
+    if published.separate != Some(true) {
+        return Err(
+            "fullscreen slot route refuses: separate-Spaces mode unreadable or disabled; no actuation"
+                .to_owned(),
+        );
+    }
+    let (index, cgid, uuid) =
+        crate::topology::display_index_for_output(&published.displays, rows, output)?;
+    let row = rows.get(index).ok_or_else(|| {
+        format!("fullscreen slot route refuses: output {output} native row missing; no actuation")
+    })?;
+    if row.spaces.iter().filter(|sid| **sid == target_sid).count() != 1 {
+        return Err(format!(
+            "fullscreen slot route refuses: authorized destination is not exactly one live Space on {output}; no actuation"
+        ));
+    }
+    Ok((index, cgid, uuid))
+}
+
 /// Pure route gate for pinned existing-Space keyboard selection on any
 /// published display count: a bound trailing Desktop reuse, numbered,
 /// relative, and previous selects, detached Away/Return, and the redundant

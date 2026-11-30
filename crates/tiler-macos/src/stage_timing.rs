@@ -359,6 +359,7 @@ pub fn action_token(action: &InputSemanticAction) -> &'static str {
         InputSemanticAction::ToggleWorkspaceTiling => "toggle-workspace-tiling",
         InputSemanticAction::WorkspaceSelect { .. } => "select",
         InputSemanticAction::IndicatorSelectWorkspace { .. } => "indicator-select",
+        InputSemanticAction::IndicatorSelectFullscreenSlot { .. } => "indicator-select-fullscreen",
         InputSemanticAction::WorkspaceSend { .. } => "send",
         InputSemanticAction::WorkspaceRelative { .. } => "relative",
         InputSemanticAction::WorkspaceSendRelative { .. } => "send-relative",
@@ -1183,6 +1184,11 @@ mod tests {
                 output: "macos-display-1".to_owned(),
                 workspace: "secret-ws".to_owned(),
             },
+            InputSemanticAction::IndicatorSelectFullscreenSlot {
+                output: "macos-display-1".to_owned(),
+                surface: "secret-surface".to_owned(),
+                stamp: None,
+            },
             InputSemanticAction::WorkspaceSend {
                 index: 9,
                 follow: true,
@@ -1213,7 +1219,7 @@ mod tests {
     #[test]
     fn action_tokens_are_static_class_names_without_content() {
         let tokens: Vec<&str> = all_actions().iter().map(action_token).collect();
-        assert_eq!(tokens.len(), 14);
+        assert_eq!(tokens.len(), 15);
         for token in &tokens {
             assert!(
                 token.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
