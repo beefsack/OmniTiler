@@ -3752,6 +3752,8 @@ mod send_join_tests {
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
             last_unhomed_fullscreen: None,
+            last_occupancy_capture: None,
+            indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,

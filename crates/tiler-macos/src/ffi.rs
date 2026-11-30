@@ -8332,6 +8332,22 @@ mod macos {
             }
         }
 
+        /// Disarm every clickable route while preserving the painted item.
+        /// A mixed-revision hold keeps the existing status item (never a
+        /// transient removal) but no stale render may dispatch: the image
+        /// slot map is emptied so a hit test finds no target, and every
+        /// mirror-menu item is disabled. The per-row/toggle target objects
+        /// stay retained until the next rebuild removes the items that name
+        /// them (NSMenuItem targets are unretained, so dropping them here
+        /// would leave a closed or open menu dangling). The next accepted
+        /// matching paint recreates both, re-arming every slot.
+        pub fn disarm_inputs(&self) {
+            self.action_target.ivars().render.borrow_mut().slots.clear();
+            for item in self.menu.itemArray().iter() {
+                item.setEnabled(false);
+            }
+        }
+
         /// Rebuild the drawn status image AND the mirror menu from `rows`
         /// (native order in, native order out) in one call, so a shrunken
         /// row can never leave a stale clickable slot or item behind, and
@@ -12264,6 +12280,8 @@ mod stub {
         }
 
         pub fn set_title(&self, _mtm: (), _title: &str) {}
+
+        pub fn disarm_inputs(&self) {}
 
         pub fn rebuild(&self, _mtm: (), _rows: &[SegmentRow], _tiling: Option<bool>) {}
 

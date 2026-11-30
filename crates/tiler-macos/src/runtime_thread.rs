@@ -1631,43 +1631,25 @@ pub(crate) fn engine_main(
     EngineExit::Done
 }
 
-/// Read-only retained occupancy report for the menu-bar indicator (engine
-/// owner only): per known domain (current and hidden alike) the
-/// exactly-homed retained `(pid, wid)` members, sorted, plus the context
-/// presence/revision the homing was derived under. No planning, no
-/// staging, no reconciler writes - a pure read over retained state plus
-/// the shared context flags. Memberless known domains ride with empty
-/// membership (honestly empty only when the caller proves completeness by
-/// matching `context_revision` against its live snapshot revision).
-fn occupancy_report(
-    retained: &RetainedCore,
-    shared: &Arc<Mutex<Shared>>,
-) -> crate::runtime::WorkspaceOccupancyReport {
-    use crate::runtime::{WorkspaceOccupancyDomain, WorkspaceOccupancyReport};
-    let members = crate::runtime_core::retained_occupancy(retained);
+/// Read-only retained occupancy answer for the menu-bar indicator (engine
+/// owner only): the exact snapshot stamped when the last accepted world
+/// reply was CONSUMED, never the current retained state or shared native
+/// context sampled at query time. The snapshot carries its own provenance
+/// (capture serial, topology revision, observation sequence, core
+/// generation, inventory completeness) so the tile main thread can join it
+/// with the pager snapshot and live topology and hold a torn pull instead
+/// of painting it. Before the first accepted reply the answer is an empty,
+/// unproven frame (`provenance: None`): startup gating never ends on it.
+fn occupancy_capture(shared: &Arc<Mutex<Shared>>) -> crate::runtime::WorkspaceOccupancyReport {
     let guard = lock_shared(shared);
-    let Some(ctx) = guard.native_context.clone() else {
-        return WorkspaceOccupancyReport {
+    guard.last_occupancy_capture.clone().unwrap_or_else(|| {
+        crate::runtime::WorkspaceOccupancyReport {
             context_present: false,
             context_revision: guard.topology_revision,
             domains: Vec::new(),
-        };
-    };
-    let revision = ctx.revision;
-    let mut domains: Vec<WorkspaceOccupancyDomain> = members
-        .into_iter()
-        .map(|(key, members)| WorkspaceOccupancyDomain {
-            workspace: key.workspace.0.clone(),
-            current: ctx.is_current(&key),
-            members,
-        })
-        .collect();
-    domains.sort_by(|a, b| a.workspace.cmp(&b.workspace));
-    WorkspaceOccupancyReport {
-        context_present: true,
-        context_revision: revision,
-        domains,
-    }
+            provenance: None,
+        }
+    })
 }
 
 /// Shared dispatch-truth accounting for [`EngineJob::AxResult`] and
@@ -2820,12 +2802,12 @@ pub(crate) fn process_job(
             }
         }
         EngineJob::WorkspaceOccupancyQuery { reply } => {
-            // Read-only retained snapshot: per-domain managed membership
-            // (current and hidden alike) plus the context revision it was
-            // homed under. Stages nothing, plans nothing - the main thread
-            // proves completeness by comparing the revision against its
-            // live snapshot and renders Unknown on any drift.
-            let report = occupancy_report(retained, shared);
+            // Read-only consumed-accepted capture: the occupancy stamped
+            // with the exact reply whose presentation the pager snapshot
+            // reads. Stages nothing, plans nothing - the main thread joins
+            // its provenance with the live topology and pager capture and
+            // holds any torn pull instead of painting it.
+            let report = occupancy_capture(shared);
             let _ = reply.send(report);
         }
         EngineJob::Barrier(tx) => {
@@ -3885,6 +3867,8 @@ mod trailing_join_tests {
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
             last_unhomed_fullscreen: None,
+            last_occupancy_capture: None,
+            indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -13216,6 +13200,8 @@ mod drag_gesture_handoff_tests {
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
             last_unhomed_fullscreen: None,
+            last_occupancy_capture: None,
+            indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,

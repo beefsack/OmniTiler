@@ -1253,6 +1253,10 @@ mod native {
         stop_file: Option<std::path::PathBuf>,
         icons: std::collections::HashMap<String, objc2::rc::Retained<objc2_app_kit::NSImage>>,
         driver: crate::workspace_indicator::IndicatorDriver,
+        /// True while a mixed-capture hold left the existing status item
+        /// painted but disarmed. The next coherent accepted paint re-arms
+        /// it (a rebuild) even when the render content itself dedups.
+        inputs_disarmed: bool,
     }
 
     /// One-line per-output trace of the render the item actually received:
@@ -1355,6 +1359,7 @@ mod native {
                 stop_file: None,
                 icons: std::collections::HashMap::new(),
                 driver,
+                inputs_disarmed: false,
             }
         }
 
@@ -1407,6 +1412,7 @@ mod native {
                 handle.destroy(self.mtm);
             }
             self.driver.teardown();
+            self.inputs_disarmed = false;
         }
 
         /// Discard queued click bindings without dispatching (lock, Secure
@@ -1421,8 +1427,15 @@ mod native {
             }
         }
 
-        /// Apply one fresh snapshot revision plus one retained occupancy
-        /// report: rebuild the projection only when the driver trigger
+        /// Apply one fresh snapshot revision plus one consumed-accepted
+        /// occupancy capture: first join the occupancy stamp, the pager
+        /// snapshot stamp, and the live topology revision. Before startup
+        /// settles only a coherent COMPLETE inventory capture may paint;
+        /// afterwards a coherent incomplete capture paints truthful
+        /// `Unknown`, while a torn (mixed epoch) pull keeps any existing
+        /// item painted, disarms its inputs, and resumes on the matching
+        /// accepted capture. Only a coherent render may then hide safely.
+        /// Rebuild the projection only when the driver trigger
         /// fires (moved revision, published observation, changed live
         /// accent, or empty cache - never a blind per-cadence poll) and
         /// push it to the native item only on a changed render (change-only
@@ -1453,6 +1466,7 @@ mod native {
             revision: u64,
             observations: u64,
             report: Option<crate::runtime::WorkspaceOccupancyReport>,
+            render_capture: Option<&crate::runtime::IndicatorCaptureProvenance>,
             frontmost_pid: Option<u32>,
             presentation: &tiler_core::world_report::WorldPresentationV4,
             bindings: &[crate::pager::PagerWorkspaceBinding],
@@ -1472,6 +1486,30 @@ mod native {
             ) {
                 return false;
             }
+            // Join the three captures before projecting anything: the
+            // occupancy report and the pager snapshot must name the same
+            // consumed accepted reply, and that reply must have observed
+            // exactly this live topology revision. Before settlement an
+            // incomplete inventory defers (no transient unknown paint);
+            // after settlement a torn pull holds the existing item and
+            // disarms its inputs instead of removing or mispainting it. A
+            // coherent render may still hide truthfully below (a real
+            // safety hide removes the item).
+            let capture_verdict = crate::workspace_indicator::decide_indicator_capture(
+                self.driver.settled(),
+                report.as_ref(),
+                render_capture,
+                revision,
+            );
+            if capture_verdict != crate::workspace_indicator::IndicatorCaptureVerdict::Paint {
+                if let Some(handle) = self.handle.as_ref() {
+                    handle.disarm_inputs();
+                    self.inputs_disarmed = true;
+                }
+                self.discard_clicks();
+                return false;
+            }
+            let settled_before = self.driver.settled();
             self.driver.note_core_generation(core_generation);
             let trailing: Option<(
                 crate::workspace_indicator::TrailingSlot,
@@ -1700,22 +1738,52 @@ mod native {
                 indicator_revision,
             ) {
                 crate::workspace_indicator::DriverApply::Applied(generation) => {
+                    self.inputs_disarmed = false;
                     self.push_native(generation, revision, trailing, &icons);
+                    if !settled_before {
+                        // The verdict admitted this tick only as a coherent
+                        // accepted COMPLETE inventory capture; startup ends
+                        // here, never on an occupancy Unknown count.
+                        self.driver.mark_settled();
+                    }
                     true
                 }
-                crate::workspace_indicator::DriverApply::Duplicate
-                | crate::workspace_indicator::DriverApply::Disarmed => false,
+                crate::workspace_indicator::DriverApply::Duplicate => {
+                    // A held mixed-revision tick disarmed the existing item
+                    // without touching the driver cache. If the matching
+                    // accepted capture leaves the render identical the
+                    // apply dedups, so re-arm the surviving handle from the
+                    // cached render explicitly; otherwise the item would
+                    // stay inert until its content changed.
+                    if self.inputs_disarmed
+                        && self
+                            .driver
+                            .last()
+                            .is_some_and(|projection| projection.visible)
+                    {
+                        self.inputs_disarmed = false;
+                        self.push_native(self.driver.generation(), revision, trailing, &icons);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                crate::workspace_indicator::DriverApply::Disarmed => false,
             }
         }
 
         /// Map one retained occupancy report onto the live revision: the
-        /// per-Space retained domains plus whether completeness is proven
-        /// (report present AND homed under this exact revision). Anything
-        /// else - no report, timed-out query, revision drift - is
-        /// incomplete, and the summary renders `Unknown` throughout.
-        /// Domains whose workspace key does not parse to a SID are
-        /// dropped here (the summary names the coverage gap `Unknown`,
-        /// never empty).
+        /// per-Space retained domains plus whether the consumed-accepted
+        /// capture proved a complete inventory under this exact revision
+        /// (report present, homed under the live revision, and stamped
+        /// complete by the accepted report — never an occupancy `Unknown`
+        /// count). Anything else - no report, timed-out query, revision
+        /// drift, incomplete inventory - is incomplete, and the summary
+        /// renders `Unknown` throughout. Domains whose workspace key does
+        /// not parse to a SID are dropped here (the summary names the
+        /// coverage gap `Unknown`, never empty). A complete capture that
+        /// lacks a domain still paints `Unknown` for that live Space:
+        /// intrinsic, not a reason to withhold.
         fn retained_domains(
             report: &Option<crate::runtime::WorkspaceOccupancyReport>,
             revision: u64,
@@ -1723,7 +1791,13 @@ mod native {
             let Some(report) = report else {
                 return (Vec::new(), false);
             };
-            if !report.context_present || report.context_revision != revision {
+            if !report.context_present
+                || report.context_revision != revision
+                || !report
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|provenance| provenance.inventory_complete)
+            {
                 return (Vec::new(), false);
             }
             let mut domains = Vec::with_capacity(report.domains.len());
@@ -3500,6 +3574,7 @@ mod native {
                                 core_generation: snapshot_generation,
                                 detached: snapshot_detached,
                                 unhomed: snapshot_unhomed,
+                                capture: snapshot_capture,
                             } = handle.last_indicator_render_snapshot();
                             let submit_clock = crate::stage_timing::PhaseClock::start();
                             let pushed = indicator.tick(
@@ -3507,6 +3582,7 @@ mod native {
                                 live.revision,
                                 observations,
                                 report,
+                                snapshot_capture.as_ref(),
                                 frontmost_pid,
                                 &snapshot_presentation,
                                 &snapshot_bindings,
@@ -4970,6 +5046,8 @@ mod native {
                 last_workspace_desires: Vec::new(),
                 last_detached_currents: Vec::new(),
                 last_unhomed_fullscreen: None,
+                last_occupancy_capture: None,
+                indicator_capture_seq: 0,
                 last_native_creations: Vec::new(),
                 last_core_generation: String::new(),
                 indicator_revision: 0,

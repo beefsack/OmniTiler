@@ -348,6 +348,8 @@ impl Runtime {
                 last_workspace_desires: Vec::new(),
                 last_detached_currents: Vec::new(),
                 last_unhomed_fullscreen: None,
+                last_occupancy_capture: None,
+                indicator_capture_seq: 0,
                 last_native_creations: Vec::new(),
                 last_core_generation: String::new(),
                 indicator_revision: 0,
@@ -417,6 +419,8 @@ impl Runtime {
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
             last_unhomed_fullscreen: None,
+            last_occupancy_capture: None,
+            indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -736,10 +740,34 @@ pub struct WorkspaceOccupancyDomain {
     pub members: Vec<(u32, u32)>,
 }
 
+/// Identity of the consumed accepted report an indicator capture was
+/// produced from. The occupancy snapshot, pager presentation, and native
+/// topology the indicator joins must all name the same accepted reply;
+/// equality of this stamp is that proof. (`capture_seq` is a publication
+/// serial, never an observation counter or a topology version.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndicatorCaptureProvenance {
+    /// Monotonic accepted-capture serial: one increment per consumed
+    /// accepted reply, stamped atomically with the presentation.
+    pub capture_seq: u64,
+    /// Native topology revision the accepted report was dispatched under
+    /// (`None` for a synthetic, non-native session).
+    pub topology_revision: Option<u64>,
+    /// Observation sequence the accepted reply was based on.
+    pub observation_seq: u64,
+    /// Core generation of the accepted reply (pager identity).
+    pub core_generation: String,
+    /// Whether that accepted report proved a complete inventory (verified
+    /// owner/output coverage, no unreadable domains, skipped outputs, or
+    /// partial roster). A complete capture may still lack an occupancy
+    /// domain for a live Space: that is intrinsic `Unknown`.
+    pub inventory_complete: bool,
+}
+
 /// One coherent set of indicator inputs copied from the last applied reply
 /// under a single lock: presentation, pager bindings, desires, core
-/// generation, detached currents, and unhomed fullscreen snapshot.
-/// See [`RuntimeHandle::last_indicator_render_snapshot`].
+/// generation, detached currents, unhomed fullscreen snapshot, and accepted
+/// capture provenance. See [`RuntimeHandle::last_indicator_render_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndicatorRenderSnapshot {
     pub presentation: tiler_core::world_report::WorldPresentationV4,
@@ -748,6 +776,7 @@ pub struct IndicatorRenderSnapshot {
     pub core_generation: String,
     pub detached: Vec<crate::workspace_indicator::DetachedIndicatorCurrent>,
     pub unhomed: Option<tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
+    pub capture: Option<IndicatorCaptureProvenance>,
 }
 
 impl Default for IndicatorRenderSnapshot {
@@ -759,22 +788,28 @@ impl Default for IndicatorRenderSnapshot {
             core_generation: String::new(),
             detached: Vec::new(),
             unhomed: None,
+            capture: None,
         }
     }
 }
 
 /// Read-only retained occupancy snapshot answered by the engine owner over
-/// the control lane (strict FIFO: the reply reflects every observation
-/// submitted before the query). `context_present == false` (or a
-/// `context_revision` that no longer matches the controller's live
-/// snapshot revision) means completeness is unproven — the caller must
-/// render every row `Unknown`, never `Empty`. Memberless known domains are
-/// honestly empty only when complete.
+/// the control lane. It is stamped from the last CONSUMED accepted report
+/// (the exact retained membership plus that report's topology revision),
+/// never from the current shared native context sampled again.
+/// `context_present == false` (or a `context_revision` that no longer
+/// matches the controller's live snapshot revision) means completeness is
+/// unproven — the caller must render every row `Unknown`, never `Empty`.
+/// Memberless known domains are honestly empty only when complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceOccupancyReport {
     pub context_present: bool,
     pub context_revision: u64,
     pub domains: Vec<WorkspaceOccupancyDomain>,
+    /// Provenance of the accepted capture this snapshot came from. `None`
+    /// means no accepted reply has been consumed yet (startup), so the
+    /// snapshot can never end startup gating.
+    pub provenance: Option<IndicatorCaptureProvenance>,
 }
 
 impl RuntimeHandle {
@@ -2056,7 +2091,10 @@ impl RuntimeHandle {
     /// detached-fullscreen indicator rows: the render projection needs the
     /// provider behind a detached current highlight, and it must come from
     /// the SAME applied reply as the presentation/desires so a torn pair
-    /// can never highlight a stale identity. The click-verification read
+    /// can never highlight a stale identity. The `capture` field is that
+    /// reply's accepted-capture provenance: the tile main thread compares it
+    /// with the occupancy query's stamp and the live topology revision so a
+    /// mixed pull is held instead of painted. The click-verification read
     /// above deliberately stays its own lock pass (it needs no detached
     /// evidence and never clones one just to discard it).
     pub fn last_indicator_render_snapshot(&self) -> IndicatorRenderSnapshot {
@@ -2068,6 +2106,10 @@ impl RuntimeHandle {
             core_generation: guard.last_core_generation.clone(),
             detached: guard.last_detached_currents.clone(),
             unhomed: guard.last_unhomed_fullscreen.clone(),
+            capture: guard
+                .last_occupancy_capture
+                .as_ref()
+                .and_then(|capture| capture.provenance.clone()),
         }
     }
 

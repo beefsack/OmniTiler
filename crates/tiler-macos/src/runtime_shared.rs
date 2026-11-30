@@ -532,6 +532,19 @@ pub(crate) struct Shared {
     /// the exact typed authorization at click.
     pub(crate) last_unhomed_fullscreen:
         Option<tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
+    /// Retained occupancy stamped from the same CONSUMED accepted report as
+    /// `last_presentation` (never the current shared native context sampled
+    /// again). The report carries the provenance stamp (`capture_seq`,
+    /// topology revision, observation sequence, core generation, inventory
+    /// completeness) the tile main thread joins against the live topology
+    /// and the pager snapshot before painting. `None` until the first
+    /// accepted reply (startup never settles on it).
+    pub(crate) last_occupancy_capture: Option<crate::runtime::WorkspaceOccupancyReport>,
+    /// Monotonic serial for [`Self::last_occupancy_capture`], bumped once
+    /// per consumed accepted reply. The pager snapshot and the occupancy
+    /// query both name it, so a torn pull (older occupancy beside a newer
+    /// presentation) is detectable instead of painted.
+    pub(crate) indicator_capture_seq: u64,
     /// Outstanding native creation authorizations from the last applied
     /// reply, each carrying the native order (SIDs) it was first published
     /// under. Read-only adapter surface: the create leg executes against

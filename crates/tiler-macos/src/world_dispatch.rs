@@ -899,6 +899,7 @@ pub(crate) fn dispatch_gesture_report(
                     &applied,
                     &report.native,
                     &report.windows,
+                    indicator_capture_context(&dispatch, &report),
                     ticket.command.as_ref(),
                     ticket.command_seq,
                     op,
@@ -996,6 +997,7 @@ pub(crate) fn dispatch_gesture_report(
                     &applied,
                     &report.native,
                     &report.windows,
+                    indicator_capture_context(&dispatch, &report),
                     ticket.command.as_ref(),
                     ticket.command_seq,
                     op,
@@ -1754,6 +1756,7 @@ fn dispatch_ticket_inner(
                         &applied,
                         &report.native,
                         &report.windows,
+                        indicator_capture_context(&dispatch, &report),
                         ticket.command.as_ref(),
                         ticket.command_seq,
                         op,
@@ -1918,6 +1921,7 @@ fn dispatch_ticket_inner(
                         &applied,
                         &report.native,
                         &report.windows,
+                        indicator_capture_context(&dispatch, &report),
                         ticket.command.as_ref(),
                         ticket.command_seq,
                         op,
@@ -2602,6 +2606,16 @@ fn consume_operation_settlements(
     });
 }
 
+fn indicator_capture_context<'a>(
+    dispatch: &'a DispatchContext,
+    report: &WorldReportV4,
+) -> Option<(&'a crate::runtime_types::NativeContext, bool)> {
+    match dispatch {
+        DispatchContext::Native(context) => Some((context, report.inventory_complete)),
+        DispatchContext::Synthetic => None,
+    }
+}
+
 /// Consume one applied world reply: current-scope controlled frames into
 /// per-app latest-wins slots, focus requests into the outbox plus the
 /// owning slot, view-transfer hold settling for pending selects, and the
@@ -2618,6 +2632,7 @@ fn consume_world_reply(
     reply: &WorldReplyV4,
     native: &[tiler_core::world_report::NativeObservation],
     facts: &[tiler_core::world_report::WindowFact],
+    indicator_context: Option<(&crate::runtime_types::NativeContext, bool)>,
     ticket_command: Option<&WorldCommand>,
     ticket_command_seq: Option<u64>,
     op: &'static str,
@@ -2716,20 +2731,14 @@ fn consume_world_reply(
     // Unmapped natives and unbound spares carry no row (their segments
     // render with no miniatures, never a guess). Published next to the
     // presentation below.
-    let pager_bindings: Vec<crate::pager::PagerWorkspaceBinding> = {
-        let guard = lock_shared(shared);
-        match guard.native_context.clone() {
-            Some(ctx) => {
-                let domains: Vec<(String, String)> = ctx
-                    .domains
-                    .iter()
-                    .map(|d| (d.output.0.clone(), d.workspace.0.clone()))
-                    .collect();
-                crate::pager::pager_bindings_for(&domains, &reply.workspaces)
-            }
-            None => Vec::new(),
-        }
-    };
+    let pager_bindings = indicator_context.map_or_else(Vec::new, |(ctx, _)| {
+        let domains: Vec<(String, String)> = ctx
+            .domains
+            .iter()
+            .map(|domain| (domain.output.0.clone(), domain.workspace.0.clone()))
+            .collect();
+        crate::pager::pager_bindings_for(&domains, &reply.workspaces)
+    });
     // Held-scope visibility (diagnostic only): an applied reply whose scope
     // holds authorizes no writes there, yet still counts as accepted with
     // zero frames — the ring token below keeps the hold visible without a
@@ -3091,6 +3100,34 @@ fn consume_world_reply(
     // never reconstructed from the adapter's facts. Published atomically
     // with the presentation below.
     let unhomed_fullscreen = session.engine_mut().unhomed_fullscreen_snapshot();
+    // Consumed-accepted occupancy capture: the retained membership this
+    // exact accepted reply leaves behind, joined to the raw native rows it
+    // observed for the current flags and to the topology it was built
+    // against, never the shared context sampled again at consume or query
+    // time. Completeness is the report's own inventory proof, never an
+    // `Unknown` count: a complete capture may legitimately lack a domain. The stamp
+    // is published with the presentation so the tile tick can reject a
+    // torn occupancy/pager/topology pull.
+    let capture_topology_revision = indicator_context.map(|(ctx, _)| ctx.revision);
+    let inventory_complete = indicator_context.is_some_and(|(_, complete)| complete);
+    let occupancy_domains: Vec<crate::runtime::WorkspaceOccupancyDomain> = {
+        let current = |output: &str, workspace: &str| {
+            native.iter().any(|row| {
+                row.output.0 == output && row.current_native.as_deref() == Some(workspace)
+            })
+        };
+        let mut domains: Vec<crate::runtime::WorkspaceOccupancyDomain> =
+            crate::runtime_core::retained_occupancy(retained)
+                .into_iter()
+                .map(|(key, members)| crate::runtime::WorkspaceOccupancyDomain {
+                    workspace: key.workspace.0.clone(),
+                    current: current(&key.output.0, &key.workspace.0),
+                    members,
+                })
+                .collect();
+        domains.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        domains
+    };
     if crate::diag_cause::enabled() {
         let stamp_us = crate::stage_timing::now_us();
         let obs = reply.based_on_observation_seq;
@@ -3147,7 +3184,35 @@ fn consume_world_reply(
         guard.last_unhomed_fullscreen = unhomed_fullscreen;
         guard.last_core_generation = reply.core_generation.clone();
         guard.last_geometry_key = Some(geometry_key);
-        if desires_changed || pager_changed || detached_changed || unhomed_changed {
+        let capture_seq = guard.indicator_capture_seq.wrapping_add(1);
+        guard.indicator_capture_seq = capture_seq;
+        let capture_changed = guard.last_occupancy_capture.as_ref().is_none_or(|prior| {
+            prior.context_present != capture_topology_revision.is_some()
+                || prior.context_revision != capture_topology_revision.unwrap_or(0)
+                || prior.domains != occupancy_domains
+                || prior.provenance.as_ref().is_none_or(|stamp| {
+                    stamp.topology_revision != capture_topology_revision
+                        || stamp.inventory_complete != inventory_complete
+                })
+        });
+        guard.last_occupancy_capture = Some(crate::runtime::WorkspaceOccupancyReport {
+            context_present: capture_topology_revision.is_some(),
+            context_revision: capture_topology_revision.unwrap_or(0),
+            domains: occupancy_domains,
+            provenance: Some(crate::runtime::IndicatorCaptureProvenance {
+                capture_seq,
+                topology_revision: capture_topology_revision,
+                observation_seq: reply.based_on_observation_seq,
+                core_generation: reply.core_generation.clone(),
+                inventory_complete,
+            }),
+        });
+        if desires_changed
+            || pager_changed
+            || detached_changed
+            || unhomed_changed
+            || capture_changed
+        {
             guard.indicator_revision = guard.indicator_revision.wrapping_add(1);
         }
     }
@@ -6189,6 +6254,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             "select",
             "accepted",
             0,
@@ -6210,6 +6276,7 @@ mod tests {
             &reprojected,
             &[],
             &[],
+            None,
             None,
             None,
             "select",
@@ -6846,6 +6913,8 @@ mod tests {
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
             last_unhomed_fullscreen: None,
+            last_occupancy_capture: None,
+            indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
             last_core_generation: String::new(),
             indicator_revision: 0,
@@ -10583,6 +10652,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
                 "select",
                 "accepted",
                 0,
@@ -10670,6 +10740,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 None,
                 None,
                 "select",
@@ -11117,6 +11188,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
                 "select",
                 "accepted",
                 0,
@@ -11409,6 +11481,7 @@ mod tests {
             reply,
             &[],
             &[],
+            None,
             ticket,
             None,
             "reconcile",
@@ -14815,6 +14888,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -15144,6 +15218,7 @@ mod tests {
                     reply,
                     &[],
                     &[],
+                    None,
                     ticket.map(|(command, _)| command),
                     ticket.map(|(_, seq)| seq),
                     token,
@@ -15217,6 +15292,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 None,
                 None,
                 token,
@@ -15334,6 +15410,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 None,
                 None,
                 token,
@@ -15467,6 +15544,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -15544,6 +15622,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 None,
                 None,
                 token,
@@ -15645,6 +15724,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 None,
                 None,
                 token,
@@ -15796,6 +15876,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
                 token,
                 "accepted",
                 0,
@@ -15921,6 +16002,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
                 token,
                 "accepted",
                 0,
@@ -15974,6 +16056,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -16165,6 +16248,7 @@ mod tests {
                     reply,
                     &[],
                     &[],
+                    None,
                     ticket.map(|(command, _)| command),
                     ticket.map(|(_, seq)| seq),
                     token,
@@ -16295,6 +16379,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -16644,6 +16729,7 @@ mod tests {
             reply,
             &[],
             &[],
+            None,
             ticket.map(|(command, _)| command),
             ticket.map(|(_, seq)| seq),
             "toggle-float",
@@ -17019,6 +17105,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -17289,6 +17376,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -17523,6 +17611,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,
@@ -17900,6 +17989,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
                 token,
                 "accepted",
                 FF_PID,
@@ -17958,6 +18048,7 @@ mod tests {
                 reply,
                 &[],
                 &[],
+                None,
                 ticket.map(|(command, _)| command),
                 ticket.map(|(_, seq)| seq),
                 token,

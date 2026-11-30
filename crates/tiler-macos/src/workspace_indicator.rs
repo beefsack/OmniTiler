@@ -2888,6 +2888,58 @@ pub enum DriverApply {
     Disarmed,
 }
 
+/// What one indicator tick may do with the native status item from the
+/// consumed-accepted capture identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndicatorCaptureVerdict {
+    /// Apply the projected render. Before settlement this requires a
+    /// coherent accepted COMPLETE inventory capture; after settlement a
+    /// coherent incomplete capture paints truthful `Unknown` too.
+    Paint,
+    /// Not settled and not a coherent complete capture: publish nothing
+    /// (startup must not flash a transient unknown/mixed render).
+    Defer,
+    /// Settled but the occupancy, pager, and live topology do not name the
+    /// same accepted capture: keep any existing item painted, disarm its
+    /// inputs, and wait for the matching accepted paint.
+    Hold,
+}
+
+/// Decide whether one tick may paint from the capture identity its three
+/// inputs carry. Coherence means the occupancy report and the pager
+/// snapshot were stamped from the same consumed accepted reply (equal
+/// provenance) and that reply observed exactly the live topology revision.
+/// Completeness is the report's own inventory proof, never an `Unknown`
+/// count: a complete capture may lack a domain and still paint.
+#[must_use]
+pub fn decide_indicator_capture(
+    settled: bool,
+    report: Option<&crate::runtime::WorkspaceOccupancyReport>,
+    render: Option<&crate::runtime::IndicatorCaptureProvenance>,
+    live_revision: u64,
+) -> IndicatorCaptureVerdict {
+    let coherent = report.zip(render).and_then(|(report, render)| {
+        let provenance = report.provenance.as_ref()?;
+        (provenance == render
+            && provenance.topology_revision == Some(live_revision)
+            && report.context_present
+            && report.context_revision == live_revision)
+            .then_some(provenance)
+    });
+    let Some(provenance) = coherent else {
+        return if settled {
+            IndicatorCaptureVerdict::Hold
+        } else {
+            IndicatorCaptureVerdict::Defer
+        };
+    };
+    if settled || provenance.inventory_complete {
+        IndicatorCaptureVerdict::Paint
+    } else {
+        IndicatorCaptureVerdict::Defer
+    }
+}
+
 /// Pure menu-bar indicator driver: the production tick/teardown/click
 /// pipeline without any AppKit. The tile controller owns one and delegates
 /// every state decision here, so the dedup, lifecycle, and identity rules
@@ -2927,6 +2979,12 @@ pub struct IndicatorDriver {
     /// as the UI generation, but for core-side moves the native revision
     /// cannot see).
     last_core_generation: String,
+    /// True once a coherent accepted COMPLETE inventory capture reached a
+    /// paint: startup gating ends there, never on an occupancy `Unknown`
+    /// count. Monotonic across teardown (a safety hide after startup does
+    /// not restart gating), so a later coherent incomplete capture paints
+    /// truthful `Unknown`.
+    settled: bool,
     updates: u64,
     clicks: u64,
     toggles: u64,
@@ -2947,6 +3005,7 @@ impl IndicatorDriver {
             last_observations: 0,
             last_indicator_revision: None,
             last_core_generation: String::new(),
+            settled: false,
             updates: 0,
             clicks: 0,
             toggles: 0,
@@ -2957,6 +3016,20 @@ impl IndicatorDriver {
     #[must_use]
     pub const fn armed(&self) -> bool {
         self.armed
+    }
+
+    /// Whether startup gating already ended on a coherent accepted complete
+    /// inventory capture. Monotonic: teardown keeps it (a later safety hide
+    /// never restarts startup suppression).
+    #[must_use]
+    pub const fn settled(&self) -> bool {
+        self.settled
+    }
+
+    /// End startup gating: one coherent accepted complete inventory capture
+    /// has reached a paint. Idempotent.
+    pub fn mark_settled(&mut self) {
+        self.settled = true;
     }
 
     /// Current UI generation: every segment rendered from the latest
@@ -4332,6 +4405,178 @@ mod tests {
         assert_eq!(driver.updates(), 2);
         // Steady state stays silent: no trigger, no apply.
         assert!(!driver.needs_tick(10, 1, None));
+    }
+
+    #[test]
+    fn startup_capture_gates_transient_unknown_until_coherent_complete() {
+        use crate::runtime::{
+            IndicatorCaptureProvenance, WorkspaceOccupancyDomain, WorkspaceOccupancyReport,
+        };
+        fn stamp(seq: u64, revision: u64, complete: bool) -> IndicatorCaptureProvenance {
+            IndicatorCaptureProvenance {
+                capture_seq: seq,
+                topology_revision: Some(revision),
+                observation_seq: seq,
+                core_generation: format!("gen-{seq}"),
+                inventory_complete: complete,
+            }
+        }
+        fn report_for(
+            provenance: &IndicatorCaptureProvenance,
+            domains: Vec<WorkspaceOccupancyDomain>,
+        ) -> WorkspaceOccupancyReport {
+            WorkspaceOccupancyReport {
+                context_present: true,
+                context_revision: provenance.topology_revision.unwrap_or(0),
+                domains,
+                provenance: Some(provenance.clone()),
+            }
+        }
+        fn occupied_domain(workspace: &str) -> WorkspaceOccupancyDomain {
+            WorkspaceOccupancyDomain {
+                workspace: workspace.to_owned(),
+                current: true,
+                members: vec![(100, 1)],
+            }
+        }
+        // The real production driver state, not a parallel model.
+        let mut driver = IndicatorDriver::new(IndicatorMode::All);
+        let visible = projected(&[20, 3], 20);
+
+        // Startup, coherent but INCOMPLETE inventory: the occupancy render
+        // would read Unknown transiently. It must not paint before the
+        // first coherent accepted complete capture.
+        let incomplete = stamp(1, 9, false);
+        let incomplete_report = report_for(&incomplete, vec![occupied_domain("space-20")]);
+        let verdict = decide_indicator_capture(
+            driver.settled(),
+            Some(&incomplete_report),
+            Some(&incomplete),
+            9,
+        );
+        assert_eq!(
+            verdict,
+            IndicatorCaptureVerdict::Defer,
+            "pre-settlement incomplete capture must defer, never paint transient unknown"
+        );
+        if verdict == IndicatorCaptureVerdict::Paint {
+            let _ = driver.apply(visible.clone(), None, Vec::new(), 9, 0, None);
+        }
+        assert!(
+            driver.last().is_none(),
+            "transient startup unknown must never reach a paint"
+        );
+
+        // Settled: a coherent complete capture paints, then a later mixed
+        // occupancy/pager pair keeps the existing render instead of
+        // replacing it (the AppKit handle survives; inputs are disarmed by
+        // the caller).
+        let settled_stamp = stamp(2, 9, true);
+        let settled_report = report_for(&settled_stamp, vec![occupied_domain("space-20")]);
+        // A complete capture that did not observe the live topology is
+        // still torn: startup must not end on it.
+        assert_eq!(
+            decide_indicator_capture(
+                driver.settled(),
+                Some(&settled_report),
+                Some(&settled_stamp),
+                10,
+            ),
+            IndicatorCaptureVerdict::Defer,
+            "a pre-settlement capture from another topology revision must defer"
+        );
+        assert_eq!(
+            decide_indicator_capture(
+                driver.settled(),
+                Some(&settled_report),
+                Some(&settled_stamp),
+                9,
+            ),
+            IndicatorCaptureVerdict::Paint,
+            "the first coherent accepted complete capture may paint"
+        );
+        assert_eq!(
+            driver.apply(visible.clone(), None, Vec::new(), 9, 0, None),
+            DriverApply::Applied(1)
+        );
+        driver.mark_settled();
+        let previous = driver.last().cloned();
+        let newer_pager = stamp(3, 9, true);
+        assert_eq!(
+            decide_indicator_capture(
+                driver.settled(),
+                Some(&settled_report),
+                Some(&newer_pager),
+                9,
+            ),
+            IndicatorCaptureVerdict::Hold,
+            "occupancy and pager from different accepted captures must hold the live item"
+        );
+        assert_eq!(
+            driver.last(),
+            previous.as_ref(),
+            "a held mixed revision must preserve the existing render"
+        );
+        // A topology revision the capture did not observe is the same torn
+        // state, not a paint.
+        assert_eq!(
+            decide_indicator_capture(
+                driver.settled(),
+                Some(&settled_report),
+                Some(&settled_stamp),
+                10,
+            ),
+            IndicatorCaptureVerdict::Hold,
+            "a capture from another topology revision must hold, never paint"
+        );
+        // The matching accepted capture resumes painting.
+        assert_eq!(
+            decide_indicator_capture(
+                driver.settled(),
+                Some(&settled_report),
+                Some(&settled_stamp),
+                9,
+            ),
+            IndicatorCaptureVerdict::Paint,
+            "the matching accepted capture resumes painting"
+        );
+        // Steady-state truthful Unknown stays allowed: after settlement a
+        // coherent incomplete capture paints, and a COMPLETE capture whose
+        // inventory legitimately lacks a domain is intrinsic Unknown, not
+        // a reason to withhold.
+        let later_incomplete = stamp(4, 9, false);
+        assert_eq!(
+            decide_indicator_capture(
+                driver.settled(),
+                Some(&report_for(
+                    &later_incomplete,
+                    vec![occupied_domain("space-20")]
+                )),
+                Some(&later_incomplete),
+                9,
+            ),
+            IndicatorCaptureVerdict::Paint,
+            "after settlement a coherent incomplete capture paints truthful unknown"
+        );
+        let sparse = stamp(5, 9, true);
+        assert_eq!(
+            decide_indicator_capture(
+                driver.settled(),
+                Some(&report_for(&sparse, Vec::new())),
+                Some(&sparse),
+                9,
+            ),
+            IndicatorCaptureVerdict::Paint,
+            "a complete capture may lack a domain; intrinsic unknown still paints"
+        );
+        // A later safety teardown (lock, unreadable topology, shutdown)
+        // removes the item but never restarts startup gating: the next
+        // coherent incomplete capture still paints truthful unknown.
+        driver.teardown();
+        assert!(
+            driver.settled(),
+            "teardown must not restart startup suppression"
+        );
     }
 
     #[test]

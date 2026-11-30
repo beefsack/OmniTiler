@@ -1087,6 +1087,7 @@ mod live {
                 core_generation: snapshot_generation,
                 detached: snapshot_detached,
                 unhomed: snapshot_unhomed,
+                capture: snapshot_capture,
             } = self
                 .runtime
                 .as_ref()
@@ -1097,6 +1098,7 @@ mod live {
                 revision,
                 observations,
                 report,
+                snapshot_capture.as_ref(),
                 frontmost,
                 &snapshot_presentation,
                 &snapshot_bindings,
@@ -2838,6 +2840,13 @@ mod tests {
                     members: Vec::new(),
                 },
             ],
+            provenance: Some(crate::runtime::IndicatorCaptureProvenance {
+                capture_seq: 1,
+                topology_revision: Some(revision),
+                observation_seq: 1,
+                core_generation: "gen-1".to_owned(),
+                inventory_complete: true,
+            }),
         }
     }
 
