@@ -32,17 +32,36 @@ requires exact `proof_sid`, `proof_home`, and same-member evidence.
 
 ## Signed retry
 
-The main case passed Entry, the pager oracles, and Redundant → Away →
-Return with dispatch counts 0/1/1 and independent focus on the original
-member. Retirement and exact restoration passed, so its receipt cleared
-and the non-main case began.
+The main case passed native Entry, the pager oracles, and Redundant →
+Away → Return with dispatch counts 0/1/1 and independent focus on the
+original member. Retirement and exact restoration passed, so its receipt
+cleared and the non-main case began. Signed artifact SHA-256:
 
-The non-main case proved native Entry and focus, but the product first
-reported a covering absence for the exact subject without a proved
-detached SID. A later complete same-member apply cannot erase that
-record under the whole-tail context rule. The context proof refused;
-no non-main selection or trailing reuse ran. Both cases proved zero
-member writes through clean shutdown, retired their fullscreen Space,
-and restored the original ordered Space rows, currents, and pointer.
-The non-main receipt and failure evidence were retained. The full
-two-display regression is not natively accepted.
+- Product: `024075642836e59890b84e8daa6952cdc66d727caedc926fc7bc6c40613eec24`
+- Fixture: `f8b97c419fb8981500da06fba768ee187785dc2e0cd47840ba7d8755fc15d735`
+
+The non-main refusal exposed a product defect. After the fullscreen
+request and before the first proved native entry, the product reported
+the exact member as AX-absent but CG-owned (`covering=1`, `detached=0`,
+`retained=not-attempted`). The product was still applying the
+windowed Desktop on that output. This order concerns recorded proofs,
+not the unobserved instant of the native transition.
+
+`runtime_native.rs` emits the absence report before applying the
+observation; it reports a detached SID only when the fresh singleton
+is recognized by the current context. `native_tile_backend.rs`
+initializes retained proof to `NotAttempted`. Without detached proof
+or a valid hidden Desktop home, `runtime_core.rs` drops stale homing
+while retaining the CG-owned lifetime. Both outputs held and the pager
+went from two occupied Desktops to zero occupied and nine unknown.
+The product queued zero frames or operations and issued no focus
+change. A later complete exact-member observation identified the
+detached surface and recovered the same logical Home.
+
+Why Main avoided this ordering is still open. The later apply cannot
+erase the early report under the strict whole-tail M1 context rule.
+Non-main acceptance is blocked on the product fix; no non-main selection
+or trailing reuse ran. Both cases proved zero member writes through
+clean shutdown, retired their fullscreen Space, and restored the
+original ordered Space rows, currents, and pointer. The non-main
+receipt and failure evidence were retained.
