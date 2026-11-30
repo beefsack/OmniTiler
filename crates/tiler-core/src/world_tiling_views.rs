@@ -45,10 +45,10 @@ impl SelectionViewPlan {
 
     /// The frozen detached destination for one output, if the plan named
     /// one.
-    fn detached_for(&self, output: &OutputId) -> Option<crate::world_report::DetachedDestination> {
+    fn detached_for(&self, output: &OutputId) -> Option<&crate::world_report::DetachedDestination> {
         self.targets
             .get(output)
-            .and_then(|target| target.destination.clone())
+            .and_then(|target| target.destination.as_ref())
     }
 
     /// Whether the output already reads exactly its frozen detached target
@@ -274,7 +274,7 @@ impl WorldTransaction<'_> {
         command_seq: Option<u64>,
         detached_destination: Option<crate::world_report::DetachedDestination>,
     ) {
-        self.retire_view_on(output);
+        let _ = self.retire_view_on(output);
         self.world.settlement.retained.push(RetainedTransfer {
             target: TransferTarget {
                 operation_id,
@@ -309,11 +309,63 @@ impl WorldTransaction<'_> {
             .insert(output.0.clone(), workspace.to_owned());
     }
 
-    fn retire_view_on(&mut self, output: &OutputId) {
-        self.world.settlement.retained.retain(|retained| {
-            !matches!(retained.target.kind, TransferKind::View)
-                || retained.target.target_output != *output
+    /// Retire every view flight on `output`, returning the superseded
+    /// parent operation when a live flight was removed. The exact-current
+    /// return retires the old obligation under that parent instead of
+    /// guessing its destination from the fresh current.
+    fn retire_view_on(&mut self, output: &OutputId) -> Option<String> {
+        let mut parent = None;
+        self.world.settlement.retained.retain_mut(|retained| {
+            if matches!(retained.target.kind, TransferKind::View)
+                && retained.target.target_output == *output
+            {
+                parent = Some(std::mem::take(&mut retained.target.operation_id));
+                false
+            } else {
+                true
+            }
         });
+        parent
+    }
+
+    /// Latest intent wins on the outputs whose live view flight an
+    /// exact-current return superseded. Each old obligation retires by its
+    /// own output and parent operation, so a shared binding that still
+    /// carries a pending sibling flight stays as that sibling's settlement
+    /// carrier while the retired output's target is dropped rather than
+    /// left pending against a destination the fresh current never reached.
+    fn retire_exact_superseded_selection(&mut self, retired: &[(OutputId, String)]) {
+        for (output, parent) in retired {
+            self.retire_superseded_view(output, parent, false);
+        }
+        // The superseded command may not have frozen its selection yet:
+        // drop exactly its retired outputs from the pending carrier, which
+        // keeps a live sibling's plan and clears the carrier once an
+        // all-exact batch has no obligations left.
+        let clear = {
+            let Some(pending) = self.world.settlement.pending_selection.as_mut() else {
+                return;
+            };
+            if !retired
+                .iter()
+                .any(|(_, parent)| *parent == pending.parent_op)
+            {
+                return;
+            }
+            for (output, parent) in retired {
+                if *parent != pending.parent_op {
+                    continue;
+                }
+                pending.view_plan.remove(output);
+                pending.affected_outputs.retain(|out| out != output);
+                pending.selected.retain(|home| home.output != *output);
+                pending.departing.retain(|home| home.output != *output);
+            }
+            pending.affected_outputs.is_empty()
+        };
+        if clear {
+            self.world.settlement.pending_selection = None;
+        }
     }
 
     /// Retain one view target for non-selection commands (`SwitchView` and
@@ -455,22 +507,44 @@ impl WorldTransaction<'_> {
         // must never become a Desktop fallback write.
         let native_free = !self.connection.host_owned_workspace_domains();
         let mut admitted: Vec<OutputId> = Vec::new();
-        if changed && shared && detached_capable {
+        let mut retired: Vec<(OutputId, String)> = Vec::new();
+        if shared && detached_capable && (changed || detached_any) {
             // Capability-enabled shared selection: each affected output
             // gets its own frozen destination under the parent operation.
+            // A redundant same-home selection still covers every sibling
+            // with a detached obligation while keeping the read-gap rule
+            // per output (never a Desktop fallback write).
             for out in &affected {
                 if plan.is_exact(out) {
-                    self.retire_view_on(out);
+                    if let Some(parent) = self.retire_view_on(out) {
+                        retired.push((out.clone(), parent));
+                    }
                     continue;
                 }
-                self.retain_view_inner_with_destination(
-                    out,
-                    workspace,
-                    format!("op-{command_seq}"),
-                    Some(command_seq),
-                    plan.detached_for(out),
-                );
-                admitted.push(out.clone());
+                if changed || plan.detached_for(out).is_some() {
+                    self.retain_view_inner_with_destination(
+                        out,
+                        workspace,
+                        format!("op-{command_seq}"),
+                        Some(command_seq),
+                        plan.detached_for(out).cloned(),
+                    );
+                    admitted.push(out.clone());
+                } else if matches!(
+                    self.physical_current_ref(out),
+                    Some(crate::world_report::ViewRef::Native { .. })
+                ) {
+                    // Desktop redundant sibling keeps the staged flight.
+                    self.retain_view_inner(
+                        out,
+                        workspace,
+                        format!("op-{command_seq}"),
+                        Some(command_seq),
+                    );
+                    admitted.push(out.clone());
+                }
+                // Same-home read gap or ambiguous physical reading: no
+                // Desktop fallback write.
             }
         } else if detached_capable {
             if changed {
@@ -480,11 +554,13 @@ impl WorldTransaction<'_> {
                         workspace,
                         format!("op-{command_seq}"),
                         Some(command_seq),
-                        plan.detached_for(output),
+                        plan.detached_for(output).cloned(),
                     );
                     admitted.push(output.clone());
                 } else {
-                    self.retire_view_on(output);
+                    if let Some(parent) = self.retire_view_on(output) {
+                        retired.push((output.clone(), parent));
+                    }
                     self.world
                         .workspace
                         .views
@@ -504,11 +580,13 @@ impl WorldTransaction<'_> {
                         workspace,
                         format!("op-{command_seq}"),
                         Some(command_seq),
-                        Some(destination),
+                        Some(destination.clone()),
                     );
                     admitted.push(output.clone());
                 } else {
-                    self.retire_view_on(output);
+                    if let Some(parent) = self.retire_view_on(output) {
+                        retired.push((output.clone(), parent));
+                    }
                 }
             } else if matches!(
                 self.physical_current_ref(output),
@@ -534,35 +612,18 @@ impl WorldTransaction<'_> {
             );
             admitted.push(output.clone());
         }
-        let mut view_plan: BTreeMap<OutputId, crate::world_selection::PendingViewTarget> =
-            BTreeMap::new();
-        // Capability-off leaves view_plan empty for world_selection's legacy all-output proofs.
-        if detached_capable {
+        // Guard supersession is decided per output after the final flight
+        // decision: an admitted output with a frozen detached destination
+        // arms its own guard, while every other admitted output drops its
+        // guard (or keeps it untouched when nothing was admitted). A
+        // Desktop-targeted sibling never spends the detached cursor lane.
+        if detached_eligible && !admitted.is_empty() {
             for out in &admitted {
-                view_plan.insert(
-                    out.clone(),
-                    crate::world_selection::PendingViewTarget {
-                        home: DomainKey {
-                            output: out.clone(),
-                            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
-                        },
-                        detached_destination: plan.detached_for(out),
-                        preimage: plan
-                            .targets
-                            .get(out)
-                            .and_then(|target| target.preimage.clone()),
-                    },
+                self.replace_detached_cursor_guards(
+                    std::slice::from_ref(out),
+                    plan.detached_for(out).is_some(),
                 );
             }
-        }
-        // Guard supersession is one decision per command, taken after the
-        // final flight decision: an admitted superseding selection replaces
-        // the affected outputs' guards (detached return when the plan names
-        // a detached destination, ordinary removal otherwise), while a
-        // redundant no-op that dispatched nothing leaves them exactly as
-        // retained.
-        if detached_eligible && !admitted.is_empty() {
-            self.replace_detached_cursor_guards(&admitted, detached_any);
         }
         if shared {
             let canonical = self
@@ -598,18 +659,50 @@ impl WorldTransaction<'_> {
                 .history
                 .observe_shared(&canonical, workspace);
         }
-        // A same-home selection, or a changed selection whose detached
-        // destinations are all exact-current, needs no binding or effect.
-        if admitted.is_empty() && (!changed || detached_any) {
+        // A same-home selection without a detached destination, or a
+        // changed selection whose detached destinations are all
+        // exact-current, needs no binding or effect. Host-owned redundant
+        // Desktop selects land here even though they retain their staged
+        // native flight: they must never invent focus or a selection.
+        if (!changed && !detached_any) || admitted.is_empty() {
+            if !retired.is_empty() {
+                // An exact detached target superseded a live flight without
+                // minting one of its own: latest intent wins on that output.
+                // Retire each superseded obligation by its own parent so a
+                // shared sibling's live flight keeps the binding as its
+                // settlement carrier.
+                self.retire_exact_superseded_selection(&retired);
+            }
             if plan.is_exact(output)
                 && let Some(destination) = plan.detached_for(output)
             {
                 self.world
                     .staged
                     .redundant_detached
-                    .push((command_seq, destination));
+                    .push((command_seq, destination.clone()));
             }
             return CommandApplied::NoEffect;
+        }
+        let mut view_plan: BTreeMap<OutputId, crate::world_selection::PendingViewTarget> =
+            BTreeMap::new();
+        // Capability-off leaves view_plan empty for world_selection's legacy all-output proofs.
+        if detached_capable {
+            for out in &admitted {
+                view_plan.insert(
+                    out.clone(),
+                    crate::world_selection::PendingViewTarget {
+                        home: DomainKey {
+                            output: out.clone(),
+                            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+                        },
+                        detached_destination: plan.detached_for(out).cloned(),
+                        preimage: plan
+                            .targets
+                            .get(out)
+                            .and_then(|target| target.preimage.clone()),
+                    },
+                );
+            }
         }
         // Changed selections (and admitted detached returns) supersede
         // retained selection authorization on every affected output, whether

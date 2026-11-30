@@ -40,7 +40,7 @@
 - Why: App-drawn pager overlays must not paint over fullscreen content. An OS-hosted pager can remain usable when the OS reveals its chrome without restoring app-drawn surfaces or miniatures.
 - Assumes / revisit if: each host supplies truthful fullscreen facts; no app-name or size heuristics.
 - Rejected: construction opt-in and Windows all-output `paused` lane. Alt+Enter remains unbound; fullscreen-exit command is separate.
-- Status: active, amended 2026-11-29
+- Status: active; explicit commands clarified 2026-11-28, non-overlay pager amended 2026-11-29.
 - Evidence: [contract](../changes/kde-world-v2-port.md#focused-fullscreen-presentation-suspension-2026-10-27), [window-state commands](contract.md#window-state-commands-r14).
 
 ### Membership and immediate eligibility

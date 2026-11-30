@@ -255,6 +255,24 @@ pub struct PreparedCandidate<'a> {
     pub dispositions: &'a [crate::world_report::BatchDisposition],
     /// Pending native roster plan, if the candidate authorizes this route.
     pub shared_roster_plan: Option<&'a crate::world_roster::SharedRosterPlan>,
+    /// In-process exact detached no-op markers staged by this candidate,
+    /// keyed by command sequence: never a wire field or a write.
+    pub(crate) redundant_detached: &'a [(u64, crate::world_report::DetachedDestination)],
+}
+
+impl<'a> PreparedCandidate<'a> {
+    /// Exact detached destination this candidate needed no View flight or
+    /// effect for, keyed by command sequence. Read-only pre-adoption view
+    /// for the adapter's stale-anchor fence; never authorizes a write.
+    #[must_use]
+    pub fn redundant_detached_selection(
+        &self,
+        command_seq: u64,
+    ) -> Option<&crate::world_report::DetachedDestination> {
+        self.redundant_detached
+            .iter()
+            .find_map(|(seq, destination)| (*seq == command_seq).then_some(destination))
+    }
 }
 
 /// Single-transition return contract: deliverable publication outcome,

@@ -911,11 +911,12 @@ impl WorldTransaction<'_> {
     }
 
     /// Retire one output's frozen view obligation after its flight was
-    /// superseded by external input. For a detached departure only this
-    /// output's target retires and siblings keep normal settlement; an
-    /// ordinary Desktop supersession is stale as a whole and drops the
-    /// covering binding, matching the legacy shared binding lane.
-    fn retire_superseded_view(
+    /// superseded (external input or an exact-current return). For a
+    /// detached departure only this output's target retires and siblings
+    /// keep normal settlement; an ordinary Desktop supersession is stale
+    /// as a whole and drops the covering binding, matching the legacy
+    /// shared binding lane.
+    pub(crate) fn retire_superseded_view(
         &mut self,
         output: &OutputId,
         parent: &str,

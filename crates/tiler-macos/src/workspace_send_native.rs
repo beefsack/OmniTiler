@@ -981,19 +981,12 @@ pub(crate) fn format_native_mouse_line(
 }
 
 /// One bounded metadata-only native key-event line at the actual post
-/// site: elapsed milliseconds against both clocks, operation identity,
-/// keycode, and flags (hex, like the diagnostic chord notes). Pure.
+/// site: event lifecycle token, elapsed milliseconds against both clocks,
+/// and operation identity. Pure.
 #[must_use]
-pub(crate) fn format_native_key_line(
-    ev: &str,
-    t_ms: u64,
-    keycode: u32,
-    flags: u64,
-    op: &str,
-    now_ms: u64,
-) -> String {
+pub(crate) fn format_native_key_line(ev: &str, t_ms: u64, op: &str, now_ms: u64) -> String {
     format!(
-        "tiler-macos send native route=drag phase=chord ev={ev} op={op} t_ms={t_ms} now_ms={now_ms} key={keycode:#x} flags={flags:#x}"
+        "tiler-macos send native route=drag phase=chord ev={ev} op={op} t_ms={t_ms} now_ms={now_ms}"
     )
 }
 
@@ -1334,8 +1327,6 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
             format_native_key_line(
                 "chord-down",
                 self.leg_elapsed_ms(),
-                chord.0,
-                chord.1,
                 self.phase_op(),
                 send_now_ms(),
             )
@@ -1380,8 +1371,6 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
             format_native_key_line(
                 "key-up",
                 self.leg_elapsed_ms(),
-                keycode,
-                flags,
                 self.phase_op(),
                 send_now_ms(),
             )

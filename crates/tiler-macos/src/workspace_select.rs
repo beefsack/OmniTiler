@@ -2602,10 +2602,9 @@ pub fn remove_empty_owned(space: u64, allow_untested: bool) -> Result<String, (i
     let mut awake = live::CaffeinateGuard::spawn(60).map_err(|e| (1, e.to_string()))?;
     let mut budget = crate::mc_probe::ActionBudget::new(60);
     let mut dispatched = false;
-    let result = crate::owned_recovery::remove_owned_sid_verified(
-        &receipt,
+    let result = crate::owned_recovery::remove_owned_sid(
+        crate::owned_recovery::OwnedSpaceClaim::RetainedReceipt(&receipt),
         &mut budget,
-        false,
         &mut dispatched,
     )
     .map(|(proof, close)| serde_json::json!({"proof":proof,"close_shortfall":close}))

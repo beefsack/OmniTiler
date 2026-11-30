@@ -1330,6 +1330,18 @@ impl WorldTransaction<'_> {
             self.set_drag_preview_trace_reason("prune-game-paused");
             return;
         }
+        // The suspension verdict also names truthful unmanaged fullscreen
+        // foregrounds that carry no staged fact. It hides the drop preview
+        // only on the covered output; a preview dropping onto another
+        // output keeps publishing, and the session lifecycle is untouched.
+        if self
+            .focused_fullscreen_suspended_output_v4()
+            .is_some_and(|suspended| suspended == preview.domain.output)
+        {
+            self.world.gesture.drag_preview = None;
+            self.set_drag_preview_trace_reason("prune-suspended-output");
+            return;
+        }
         if self.is_owned_composed_float(&retained.window) {
             self.world.gesture.drag_preview = None;
             self.set_drag_preview_trace_reason("prune-owned-composed-float");

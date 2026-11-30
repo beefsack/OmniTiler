@@ -22,7 +22,7 @@
 
 use crate::config::ProbeModifier;
 use crate::fixture_owned_space::{
-    OneSendPin, PostOnlyOwnedSpace, WindowMembership, await_joined_on_owned_space,
+    OneSendPin, PlacementWait, PostOnlyOwnedSpace, WindowMembership, await_joined_on_owned_space,
     establish_post_only_owned_space, pin_one_send, plan_owned_destinations,
     post_only_placement_refusal,
 };
@@ -91,17 +91,6 @@ pub const MAXIMIZE_TOGGLE_CHORD: &str = "maximize-toggle";
 /// Diagnostic first float and re-float on the same owned window.
 pub const FLOAT_PLACEMENT_CHORD: &str = "float-placement";
 
-/// Diagnostic three-sequence retained float-frame arm on one subject
-/// lifetime: held issuing-reply recovery, composed maximize then float
-/// unmaximize, and a directional float half-snap. Requires exactly two
-/// controller-owned chords (subject, sibling); the sibling supplies the
-/// reflow and focus-trigger evidence.
-pub const FLOAT_SEQUENCES_CHORD: &str = "float-sequences";
-
-/// The re-float is the third applied rect-less `ToggleFloat` on this arm
-/// (first float, retile, refloat). The product holds exactly that occurrence.
-pub(crate) const FLOAT_SEQUENCES_HOLD_OCCURRENCE: u32 = 3;
-
 /// Diagnostic-only alias for a pager rebuild across an owned-Space round trip.
 pub(crate) const PAGER_SWITCH_CHORD: &str = "pager-switch";
 
@@ -123,11 +112,6 @@ pub(crate) const DETACHED_AWAY_ANY_CHORD: &str = "detached-away-any";
 /// `send-N` chord from the freshly observed target ordinal (never a
 /// hardcoded user ordinal) and performs no settings writes.
 pub const APPLY_SEND_CHORD: &str = "apply-send";
-
-/// Standalone, signed-fixture macOS 27 swipe probe.
-pub const SWIPE_27_CHORD: &str = "swipe-27";
-pub(crate) const SWIPE_27_E1_CHORD: &str = "swipe-27-e1";
-pub(crate) const SWIPE_27_FULLSCREEN_CHORD: &str = "swipe-27-fullscreen-host";
 
 /// Operator settle window (harness only): milliseconds the leg holds before
 /// its first chord and again after its last chord, so an operator can drive
@@ -357,6 +341,33 @@ pub(crate) fn product_bundle_path() -> Result<std::path::PathBuf, String> {
     resolve_product_bundle(&exe, override_path.as_deref())
 }
 
+/// Resolve the fixture bundle and prove its executable's designated
+/// requirement before the leg begins. Every arm later binds the same signer.
+fn preflight_fixture_bundle(
+    exe: &std::path::Path,
+    fixture_override: Option<&str>,
+    signer: &str,
+    designated_tail: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<std::path::PathBuf, (i32, String)> {
+    let fixture = resolve_fixture_bundle(exe, fixture_override).map_err(|e| (2, e))?;
+    let fixture_exe = fixture.join(FIXTURE_EXE_REL);
+    let fixture_exe = fixture_exe.to_str().ok_or_else(|| {
+        (
+            2,
+            "fixture-leg: fixture executable path is not UTF-8".to_owned(),
+        )
+    })?;
+    let actual = designated_tail(fixture_exe).map_err(|e| (2, e))?;
+    if actual != signer {
+        return Err((
+            2,
+            "fixture-leg: fixture designated requirement mismatch; refusing before setup"
+                .to_owned(),
+        ));
+    }
+    Ok(fixture)
+}
+
 /// Verify the fixed product artifact before any launch: the owned marker
 /// names exactly the probe bundle ID and the executable exists without
 /// symlinks. Mirrors the launch script's fixed-bundle guard; refuses
@@ -500,7 +511,8 @@ pub(crate) fn launch_fixture_bundle(
 }
 
 /// Read the single announcement line with a genuine deadline (`open(1)`
-/// offers no readiness event; stated here where the timer is defined).
+/// offers no readiness event; stated here where the timer is defined). A
+/// latched SIGINT/SIGTERM aborts the wait so the leg's teardown still runs.
 pub(crate) fn read_announcement(run_dir: &std::path::Path) -> Result<String, String> {
     let path = run_dir.join("announcement.json");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(ANNOUNCE_WAIT_SECS);
@@ -516,6 +528,12 @@ pub(crate) fn read_announcement(run_dir: &std::path::Path) -> Result<String, Str
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("fixture-leg: announcement file refused ({e})")),
+        }
+        if crate::space_drag_diag_live::diag_interrupted() {
+            return Err(
+                "fixture-leg: interrupted (SIGINT/SIGTERM latched) while waiting for the announcement; restoring"
+                    .to_owned(),
+            );
         }
         if std::time::Instant::now() >= deadline {
             return Err(
@@ -606,7 +624,9 @@ fn read_product_started(stdout_log: &std::path::Path) -> Option<(u32, String)> {
 /// the leg's identity-verified stop. Never a direct executable spawn (which
 /// would lose the signed TCC attribution), never a PID/name guess: the PID
 /// is fresh (absent before launch), the run ID equals this run's, and the
-/// bundle/executable/launch-date join is live.
+/// bundle/executable/launch-date join is live. A latched SIGINT/SIGTERM
+/// aborts the announcement wait; the caller resolves pending absence and
+/// teardown keeps any unproven launch as residue without signals.
 #[cfg(target_os = "macos")]
 pub(crate) fn launch_product_ls(
     bundle: &std::path::Path,
@@ -615,7 +635,6 @@ pub(crate) fn launch_product_ls(
     argv: &[String],
     run_id: &str,
     hover_probe: bool,
-    hold_float_reply: Option<u32>,
 ) -> Result<ProductRecord, String> {
     use std::collections::BTreeSet;
     // PIDs of this bundle before launch: the announced PID must be fresh.
@@ -647,15 +666,6 @@ pub(crate) fn launch_product_ls(
         crate::intent_store::STORE_DIR_ENV,
         store_dir.display()
     ));
-    // Fixture-controller one-shot ordinary float hold: the occurrence rides
-    // this launch only; the product honors it only under its validated
-    // fixture gate and keeps the consumed flag in memory (no path, no file).
-    if let Some(occurrence) = hold_float_reply {
-        open.arg("--env").arg(format!(
-            "{}={occurrence}",
-            crate::fixture_gate::REPLY_HOLD_ENV
-        ));
-    }
     let status = open
         .arg(bundle)
         .arg("--args")
@@ -678,6 +688,12 @@ pub(crate) fn launch_product_ls(
     let (pid, announced_run) = loop {
         if let Some(found) = read_product_started(&stdout_log) {
             break found;
+        }
+        if crate::space_drag_diag_live::diag_interrupted() {
+            return Err(
+                "fixture-leg: interrupted (SIGINT/SIGTERM latched) while waiting for the product announcement; restoring"
+                    .to_owned(),
+            );
         }
         if std::time::Instant::now() >= deadline {
             return Err(
@@ -851,20 +867,6 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
             "pager-switch must run alone without a corrupt store".to_owned(),
         ));
     }
-    if opts
-        .chords
-        .iter()
-        .any(|chord| matches!(chord.as_str(), SWIPE_27_CHORD | SWIPE_27_E1_CHORD | SWIPE_27_FULLSCREEN_CHORD))
-        && (opts.chords.len() != 1
-            || opts.hover_probe
-            || opts.corrupt_intent_store
-            || opts.focus_follows_cursor)
-    {
-        return Err((
-            2,
-            "swipe-27 must run alone without other probe options".to_owned(),
-        ));
-    }
     // The explicit-Apply one-send arm is exactly one Compatible send-follow
     // with no other effect: it refuses every extra chord, an Authentic
     // preset (which writes holders), and the diagnostic probes before any
@@ -901,25 +903,6 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
             "float-placement needs a second fixture window".to_owned(),
         ));
     }
-    // The three-sequence float arm is one controller lifetime over exactly a
-    // subject and its reflow/focus sibling: no extra chord may ride along,
-    // and each window is named once.
-    if opts
-        .chords
-        .iter()
-        .any(|chord| chord == FLOAT_SEQUENCES_CHORD)
-        && (opts.chords.len() != 2
-            || opts
-                .chords
-                .iter()
-                .any(|chord| chord != FLOAT_SEQUENCES_CHORD))
-    {
-        return Err((
-            2,
-            "float-sequences needs exactly two --chord float-sequences values (subject then sibling)"
-                .to_owned(),
-        ));
-    }
     // The hover probe needs one tall anchor plus a stacked pair; refuse the
     // shape before any baseline, Space, or launch effect (no run dir).
     if opts.hover_probe && opts.chords.len() < crate::fixture_hover::HOVER_MIN_WINDOWS {
@@ -935,25 +918,23 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
     // Operator settle validation refuses before any baseline or launch: a
     // bad window must never leave a created run directory behind.
     settle_ms(opts.seconds).map_err(|e| (2, e))?;
-    // Check the signed artifact before LiveLeg creates its receipt or any
-    // Space. The live process still gets its own identity/signature bind.
-    if detached {
-        use crate::fixture_post::{FixtureTransport, LiveTransport};
-
-        let exe = fixture_bundle_path().map_err(|e| (2, e))?.join(FIXTURE_EXE_REL);
-        let exe = exe.to_str().ok_or((2, "fixture-leg: fixture executable path is not UTF-8".to_owned()))?;
-        let actual = LiveTransport.designated_tail(exe).map_err(|e| (2, e))?;
-        if actual != signer {
-            return Err((2, "fixture-leg: fixture designated requirement mismatch; refusing before setup".to_owned()));
-        }
-    }
+    // Check the signed fixture before creating a receipt or run directory;
+    // the live fixture still gets its own identity and signature bind.
+    let executable = std::env::current_exe()
+        .map_err(|e| (2, format!("fixture-leg: executable path unreadable ({e})")))?;
+    let fixture_override = std::env::var(FIXTURE_APP_ENV).ok();
+    use crate::fixture_post::{FixtureTransport, LiveTransport};
+    let fixture_bundle =
+        preflight_fixture_bundle(&executable, fixture_override.as_deref(), signer, |exe| {
+            LiveTransport.designated_tail(exe)
+        })?;
     let _interrupt = crate::space_drag_diag_live::InterruptArmed::arm()
         .map_err(|e| (2, format!("fixture-leg: interrupt arm refused ({e})")))?;
     // LiveLeg's native baseline uses the AppKit-initializing mode getter.
     let mut transport = LiveLegTransport::new();
     let mut leg = LiveLeg::begin(&mut transport, opts.seconds.saturating_add(60))?;
     // From here every failure runs the teardown: finish consumes the leg.
-    let outcome = run_leg_body(&mut leg, &opts);
+    let outcome = run_leg_body(&mut leg, &opts, &fixture_bundle);
     match outcome {
         Ok(reports) => {
             let LegReports {
@@ -1035,10 +1016,11 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
 fn run_leg_body(
     leg: &mut LiveLeg<LiveLegTransport>,
     opts: &FixtureLegOpts,
+    fixture_bundle: &std::path::Path,
 ) -> Result<LegReports, (i32, String)> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (leg, opts);
+        let _ = (leg, opts, fixture_bundle);
         return Err((
             2,
             "fixture-leg needs macOS (LaunchServices launch plus native joins)".to_owned(),
@@ -1046,7 +1028,7 @@ fn run_leg_body(
     }
     #[cfg(target_os = "macos")]
     {
-        run_leg_body_macos(leg, opts)
+        run_leg_body_macos(leg, opts, fixture_bundle)
     }
 }
 
@@ -1098,7 +1080,9 @@ fn read_one_send_holder(desktop: u32) -> Result<bool, (i32, String)> {
 /// refusal for exactly the pinned target must name the native holder stage
 /// with zero posts, plus its drain settlement; both lines are returned
 /// verbatim as evidence. Any other terminal for the target returns early so
-/// the caller refuses without retry. Only send/gate lines are captured.
+/// the caller refuses without retry. Only send/gate lines are captured. A
+/// latched SIGINT/SIGTERM returns unaccepted evidence so the caller restores
+/// without another post.
 #[cfg(target_os = "macos")]
 fn await_one_send_refusal(stderr_log: &std::path::Path, target: u64) -> (bool, Vec<String>) {
     let effect = format!("tiler-macos send effect refused target={target} ");
@@ -1106,6 +1090,9 @@ fn await_one_send_refusal(stderr_log: &std::path::Path, target: u64) -> (bool, V
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(ONE_SEND_EVIDENCE_WAIT_MS);
     loop {
+        if crate::space_drag_diag_live::diag_interrupted() {
+            return (false, Vec::new());
+        }
         let lines: Vec<String> = std::fs::read_to_string(stderr_log)
             .map(|raw| {
                 raw.lines()
@@ -1225,12 +1212,21 @@ fn run_one_send_arm(
                 serde_json::json!({"detail": e}),
             )
         })?;
-    await_joined_on_owned_space(joined, pin.source).map_err(|observed| {
-        refuse(
-            "one-send: joined fixture windows are not readable on the pinned owned source before posting; refusing",
-            serde_json::json!({"windows": windows_json(&observed)}),
-        )
-    })?;
+    match await_joined_on_owned_space(joined, pin.source) {
+        Ok(()) => {}
+        Err(PlacementWait::Interrupted) => {
+            return Err(refuse(
+                "one-send: interrupted (SIGINT/SIGTERM latched) before the pre-post placement proof settled; restoring without posting",
+                serde_json::json!({}),
+            ));
+        }
+        Err(PlacementWait::Drift(observed)) => {
+            return Err(refuse(
+                "one-send: joined fixture windows are not readable on the pinned owned source before posting; refusing",
+                serde_json::json!({"windows": windows_json(&observed)}),
+            ));
+        }
+    }
     let Some((caller, wid)) = joined.first() else {
         return Err(refuse(
             "one-send: no joined fixture window; refusing",
@@ -1261,6 +1257,12 @@ fn run_one_send_arm(
     // product stderr log.
     let (accepted, product_lines) =
         await_one_send_refusal(&product_dir.join("stderr.log"), pin.target);
+    if crate::space_drag_diag_live::diag_interrupted() {
+        return Err(refuse(
+            "one-send: interrupted (SIGINT/SIGTERM latched) before the per-drain holder refusal settled; restoring without retry",
+            serde_json::json!({"post": post, "product_lines": product_lines}),
+        ));
+    }
     if !accepted {
         return Err(refuse(
             "one-send: no per-drain native holder refusal observed; refusing without retry",
@@ -1270,7 +1272,16 @@ fn run_one_send_arm(
     // Unchanged membership after the refused drain: windows still on the
     // pinned source, the distinct target still empty, the source still
     // current (no moved window, no workspace effect).
-    let placement = await_joined_on_owned_space(joined, pin.source);
+    let placement = match await_joined_on_owned_space(joined, pin.source) {
+        Ok(()) => None,
+        Err(PlacementWait::Interrupted) => {
+            return Err(refuse(
+                "one-send: interrupted (SIGINT/SIGTERM latched) before the post-post membership proof settled; restoring",
+                serde_json::json!({"post": post, "product_lines": product_lines}),
+            ));
+        }
+        Err(PlacementWait::Drift(observed)) => Some(observed),
+    };
     let target_empty = leg.transport_mut().space_require_empty(pin.target);
     let source_current_after = leg
         .transport_mut()
@@ -1282,8 +1293,8 @@ fn run_one_send_arm(
                 .is_some_and(|row| row.current == pin.source)
         })
         .unwrap_or(false);
-    if placement.is_err() || target_empty.is_err() || !source_current_after {
-        let observed = placement.err().unwrap_or_default();
+    if placement.is_some() || target_empty.is_err() || !source_current_after {
+        let observed = placement.unwrap_or_default();
         return Err(refuse(
             "one-send: fixture membership or pinned source current changed after the post; refusing",
             serde_json::json!({
@@ -1332,6 +1343,7 @@ fn run_detached_away(
     arm: crate::fixture_detached_away::DetachedArm,
 ) -> Result<LegReports, (i32, String)> {
     use crate::live_leg::PendingLaunch;
+    let bundle = product_bundle_path().map_err(|e| (2, e))?;
     let prepared = crate::fixture_detached_away::prepare(
         leg,
         parsed.pid,
@@ -1355,7 +1367,6 @@ fn run_detached_away(
         expected_bundle: crate::BUNDLE_ID.to_owned(),
         what: "product",
     });
-    let bundle = product_bundle_path().map_err(|e| (2, e))?;
     let mut argv = product_argv(
         opts.seconds,
         opts.preset,
@@ -1372,7 +1383,7 @@ fn run_detached_away(
     argv.push("--workspace-indicator".to_owned());
     argv.push("all".to_owned());
     let store_dir = product_dir.join(ISOLATED_STORE_LEAF);
-    let product = match launch_product_ls(&bundle, product_dir, &store_dir, &argv, &run_id, true, None) {
+    let product = match launch_product_ls(&bundle, product_dir, &store_dir, &argv, &run_id, true) {
         Ok(product) => product,
         Err(e) => {
             let _ = leg.resolve_pending_absence("product");
@@ -1411,6 +1422,7 @@ fn run_detached_away(
 fn run_leg_body_macos(
     leg: &mut LiveLeg<LiveLegTransport>,
     opts: &FixtureLegOpts,
+    fixture_bundle: &std::path::Path,
 ) -> Result<LegReports, (i32, String)> {
     use crate::live_leg::PendingLaunch;
     let detached_arm = match opts.chords.as_slice() {
@@ -1456,7 +1468,8 @@ fn run_leg_body_macos(
     }
     // Pending fixture launch BEFORE `open`: any post-open/pre-bind failure
     // below holds residue until the identity joins or absence proves, and
-    // finish can never report clean over it.
+    // finish can never report clean over it. The checked path was resolved
+    // before the leg began, so no pending launch can strand on it.
     leg.note_pending_launch(PendingLaunch {
         run_dir: run_dir.clone(),
         expected_bundle: FIXTURE_SCOPE.to_owned(),
@@ -1464,8 +1477,7 @@ fn run_leg_body_macos(
     });
     // Fixture launch through LaunchServices (exact fixture scope enforced
     // at bind, never by path trust).
-    let bundle = fixture_bundle_path().map_err(|e| (2, e))?;
-    if let Err(e) = launch_fixture_bundle(&bundle, &run_dir) {
+    if let Err(e) = launch_fixture_bundle(fixture_bundle, &run_dir) {
         let _ = leg.resolve_pending_absence("fixture");
         return Err((1, e));
     }
@@ -1516,25 +1528,7 @@ fn run_leg_body_macos(
     if let Some(arm) = detached_arm {
         return run_detached_away(leg, opts, &product_dir, &announcement, &parsed, &nonce, arm);
     }
-    if let [chord] = opts.chords.as_slice()
-        && matches!(chord.as_str(), SWIPE_27_CHORD | SWIPE_27_E1_CHORD | SWIPE_27_FULLSCREEN_CHORD)
-    {
-        let report = crate::fixture_swipe_27::run(
-            leg,
-            parsed.pid,
-            &parsed.socket,
-            &nonce,
-            &announcement,
-            &opts.signer,
-            chord,
-        )?;
-        return Ok(LegReports {
-            chords: vec![report],
-            hover_probe: None,
-            owned_space: None,
-            corrupt_store: None,
-        });
-    }
+    let product_bundle = product_bundle_path().map_err(|e| (2, e))?;
     // Owned windows: one caller per chord, spawned through the control
     // socket, then joined to native window IDs before anything posts.
     // Registration precedes action: unjoined callers refuse with no posts.
@@ -1655,8 +1649,14 @@ fn run_leg_body_macos(
     // joined window must be readable on the owned Space, so no later chord
     // can post on a user Space.
     if let Some(evidence) = &owned_space
-        && let Err(observed) = await_joined_on_owned_space(&joined, evidence.sid())
+        && let Err(wait) = await_joined_on_owned_space(&joined, evidence.sid())
     {
+        let Some(observed) = wait.drift() else {
+            return Err((
+                1,
+                "fixture-leg: interrupted (SIGINT/SIGTERM latched); restoring".to_owned(),
+            ));
+        };
         return Err((
             1,
             post_only_placement_refusal(
@@ -1671,8 +1671,14 @@ fn run_leg_body_macos(
     // One-send placement is proven before the product launches too: every
     // joined window must be readable on the pinned owned source.
     if let Some(arm) = &one_send
-        && let Err(observed) = await_joined_on_owned_space(&joined, arm.pin.source)
+        && let Err(wait) = await_joined_on_owned_space(&joined, arm.pin.source)
     {
+        let Some(observed) = wait.drift() else {
+            return Err((
+                1,
+                "fixture-leg: interrupted (SIGINT/SIGTERM latched); restoring".to_owned(),
+            ));
+        };
         return Err((
             1,
             serde_json::json!({
@@ -1753,7 +1759,6 @@ fn run_leg_body_macos(
     // attribution for the TCC grant; never a direct executable spawn).
     // The leg seconds ride verbatim (always within the product bound by
     // the entry validation above: the exact flag is accepted).
-    let product_bundle = product_bundle_path().map_err(|e| (2, e))?;
     let argv = product_argv(
         opts.seconds,
         opts.preset,
@@ -1764,11 +1769,6 @@ fn run_leg_body_macos(
         starting_sid,
     );
     let store_dir = product_dir.join(ISOLATED_STORE_LEAF);
-    let hold_float_reply = opts
-        .chords
-        .first()
-        .is_some_and(|chord| chord == FLOAT_SEQUENCES_CHORD)
-        .then_some(FLOAT_SEQUENCES_HOLD_OCCURRENCE);
     match launch_product_ls(
         &product_bundle,
         &product_dir,
@@ -1776,7 +1776,6 @@ fn run_leg_body_macos(
         &argv,
         &run_id,
         opts.hover_probe,
-        hold_float_reply,
     ) {
         Ok(product) => leg.register_product_ls(product)?,
         Err(e) => {
@@ -1821,9 +1820,18 @@ fn run_leg_body_macos(
                     .is_some_and(|row| row.current == evidence.sid())
             })
             .unwrap_or(false);
-        let placement = await_joined_on_owned_space(&joined, evidence.sid());
-        if !current_owned_space || placement.is_err() {
-            let observed = placement.err().unwrap_or_default();
+        let placement = match await_joined_on_owned_space(&joined, evidence.sid()) {
+            Ok(()) => None,
+            Err(PlacementWait::Interrupted) => {
+                return Err((
+                    1,
+                    "fixture-leg: interrupted (SIGINT/SIGTERM latched); restoring".to_owned(),
+                ));
+            }
+            Err(PlacementWait::Drift(observed)) => Some(observed),
+        };
+        if !current_owned_space || placement.is_some() {
+            let observed = placement.unwrap_or_default();
             return Err((
                 1,
                 post_only_placement_refusal(
@@ -1851,31 +1859,6 @@ fn run_leg_body_macos(
     if let Some((source, destination)) = pager_destination {
         let report =
             crate::fixture_pager::run(leg, source, destination, &product_dir.join("stderr.log"))?;
-        return Ok(LegReports {
-            chords: vec![report],
-            hover_probe: None,
-            owned_space: owned_space.map(|evidence| evidence.evidence()),
-            corrupt_store: None,
-        });
-    }
-    // Three-sequence float arm: one controller lifetime, subject then
-    // sibling, entirely inside `run_sequences` so the exact same product
-    // launch owns every command and observation.
-    if opts
-        .chords
-        .first()
-        .is_some_and(|chord| chord == FLOAT_SEQUENCES_CHORD)
-    {
-        let (subject_caller, subject_wid) = &joined[0];
-        let (sibling_caller, sibling_wid) = &joined[1];
-        let report = crate::fixture_float::run_sequences(
-            &driver,
-            parsed.pid,
-            (subject_caller.as_str(), *subject_wid),
-            (sibling_caller.as_str(), *sibling_wid),
-            opts.modifier,
-            &product_dir,
-        )?;
         return Ok(LegReports {
             chords: vec![report],
             hover_probe: None,

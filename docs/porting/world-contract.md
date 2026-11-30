@@ -2230,9 +2230,11 @@ v2 presentation relay are unchanged.
   Core omits that output from `pager` unless the connection declared
   `HostCapabilities.nonOverlayPager: true`, in which case core retains its logical
   workspace ring with `windows: []`, `containsFocused: false`, and `current: false`
-  on all rows when `detachedCurrent` is active. Windows with a `detachedSurface`
-  never supply pager miniatures. `WorldPresentation` and `PagerScreen` keys
-  and types are unchanged. [R5](../changes/core-interface-review.md#original-backlog-lines-132-158),
+  on all rows when `detachedCurrent` is active. A detached current suppresses the
+  Desktop ring's miniatures even when focus is on another output. Windows with
+  a `detachedSurface` never supply pager miniatures. `WorldPresentation` and
+  `PagerScreen` keys and types are unchanged.
+  [R5](../changes/core-interface-review.md#original-backlog-lines-132-158),
   [fullscreen suspension](../decisions/world-rendering.md#focused-fullscreen-presentation-suspension).
 
 ### WorldPresentation and anchored border

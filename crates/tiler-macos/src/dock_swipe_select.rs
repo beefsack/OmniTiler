@@ -2,19 +2,18 @@
 
 //! Pinned Dock-swipe native Space selector (product select route).
 //!
-//! All product native Space selection (numbered `1..9`, relative, previous
-//! toggle, trailing existing and post-create select, plus the numbered
-//! send-stay released return) dispatches through
+//! The classic gesture path dispatches through
 //! [`execute_dock_swipe_select`]: the pinned-yabai high-velocity
 //! session-tap Dock swipe (`space_manager_focus_space_using_gesture` at
 //! yabai `dd84572` `src/space_manager.c:927-983`: `abs(target-current)`
 //! immediate began/ended pairs, fields `55=30`, `110=23`, `123=1`,
 //! `132=1` then `4`, doubles `124=sign`, `129=sign*9999`,
 //! `kCGSessionEventTap`, no `Changed`, no sleeps, no interstep waits,
-//! async `SPACE_CHANGED` settlement). Same-display only: no warps, no
-//! clicks. The rift `>=27` augmented payload is never blindly used (the
-//! existing [`crate::space_switch_edges::gesture_payload_allowed`]
-//! refusal stays).
+//! async `SPACE_CHANGED` settlement). Same-display only: no warps or
+//! clicks. The augmented macOS 27 swipe is a separate, evidence-gated
+//! route for existing-Space keyboard selection. Grouped indicator clicks
+//! and bound single-display Desktop clicks without a classic payload use
+//! pinned Mission Control when separate Spaces is proven.
 //!
 //! Threading: every fresh proof, post, and settlement runs OFF the engine
 //! and AppKit threads on one serialized selection owner (see
@@ -1051,13 +1050,29 @@ pub(crate) const fn targeted_swipe_display_count_allowed(display_count: usize) -
     matches!(display_count, 1 | 2)
 }
 
-/// Route a bound single-display trailing reuse through pinned Mission
-/// Control when the classic pre-27 Dock payload cannot run (macOS 27+ or an
-/// unreadable major). Creation and post-create selects never qualify: their
-/// established route stays unchanged.
+/// Route a bound single-display existing-Desktop select through pinned
+/// Mission Control when the classic pre-27 Dock payload cannot run (macOS
+/// 27+ or an unreadable major). A trailing index-0 reuse and a
+/// separate-Spaces indicator click bound to an existing Desktop Space both
+/// qualify; creation and post-create selects never do, so their established
+/// route is unchanged.
 #[must_use]
-pub(crate) fn pinned_trailing_fallback(trailing_reuse: bool, os_major: Option<u32>) -> bool {
-    trailing_reuse && gesture_payload_allowed(os_major).is_err()
+pub(crate) fn pinned_desktop_fallback(bound_desktop_select: bool, os_major: Option<u32>) -> bool {
+    bound_desktop_select && gesture_payload_allowed(os_major).is_err()
+}
+
+/// True when core bound an indicator click to an existing logical Desktop
+/// Space with a live native binding and no creation desire. The indicator
+/// submit route already pins the exact output and published legs; this
+/// predicate only decides whether a one-display classic-payload selection
+/// may fall back to pinned Mission Control.
+fn bound_indicator_desktop_select(claim: &crate::runtime_types::ClaimedSelect) -> bool {
+    matches!(
+        claim.action,
+        crate::runtime_types::InputSemanticAction::IndicatorSelectWorkspace { .. }
+    ) && claim.select_native_binding.is_some()
+        && claim.select_target_workspace.is_some()
+        && claim.select_creation_operation.is_none()
 }
 
 /// Pinned plain-data display legs for one off-main selection backend: the
@@ -1112,10 +1127,12 @@ pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     // or a reply-bound trailing index-0 reuse. Drives the pinned admission
     // advertisement independent of the Dock swipe's OS/count evidence.
     pinned_keyboard_select: bool,
-    // Core bound trailing index 0 to an existing Space (reuse, not
-    // creation). Single-display selects fall back to pinned Mission Control
-    // when the pre-27 Dock payload cannot run; post-create selects never do.
-    trailing_reuse_select: bool,
+    // Core bound an existing Desktop Space select: a trailing index-0 reuse,
+    // or an indicator click with a live native binding, logical target, and
+    // no creation desire on separate Spaces. Single-display selects fall
+    // back to pinned Mission Control when the pre-27 Dock payload cannot
+    // run; creation and post-create selects never do.
+    bound_desktop_select: bool,
     // A target-row-only read cannot confirm a posted swipe that did not
     // prove the complete all-display postimage. The core holds it pending.
     unproven_swipe_27: bool,
@@ -1148,7 +1165,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             os_major: crate::ffi::macos_major(),
             targeted_keyboard_select: false,
             pinned_keyboard_select: false,
-            trailing_reuse_select: false,
+            bound_desktop_select: false,
             unproven_swipe_27: false,
         }
     }
@@ -1163,9 +1180,24 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
     /// Pin the claim-shaped pinned keyboard advertisement (tests only): the
     /// production constructor derives it from the claimed action/binding.
     #[cfg(test)]
-    pub(crate) fn test_force_pinned_keyboard(&mut self, pinned: bool, trailing_reuse: bool) {
+    pub(crate) fn test_force_pinned_keyboard(&mut self, pinned: bool, bound_desktop_select: bool) {
         self.pinned_keyboard_select = pinned;
-        self.trailing_reuse_select = trailing_reuse;
+        self.bound_desktop_select = bound_desktop_select;
+    }
+
+    /// Bind the claim-derived routes: targeted/keyboard advertisement plus
+    /// the existing-Desktop fallback shape. A trailing index-0 reuse and an
+    /// indicator click bound to a logical target with a live native Space
+    /// and no creation desire both qualify; the indicator only when separate
+    /// Spaces is proven on the published display.
+    pub(crate) fn bind_claim_routes(&mut self, claim: &crate::runtime_types::ClaimedSelect) {
+        self.targeted_keyboard_select =
+            crate::workspace_input::is_multi_display_keyboard_select(&claim.action);
+        self.pinned_keyboard_select =
+            crate::workspace_input::is_keyboard_select_shape(&claim.action);
+        self.bound_desktop_select = crate::workspace_input::is_bound_trailing_reuse(claim)
+            || (self.legs.published_separate == Some(true)
+                && bound_indicator_desktop_select(claim));
     }
 
     /// Attach the bounded read-only membership proof bridge. Production
@@ -1240,11 +1272,7 @@ impl OwnerSelectBackend<LiveSwipeTopology, LiveSwipePoster> {
             t_base,
             fixture_gate,
         });
-        backend.targeted_keyboard_select =
-            crate::workspace_input::is_multi_display_keyboard_select(&claim.action);
-        backend.pinned_keyboard_select =
-            crate::workspace_input::is_keyboard_select_shape(&claim.action);
-        backend.trailing_reuse_select = crate::workspace_input::is_bound_trailing_reuse(claim);
+        backend.bind_claim_routes(claim);
         backend
     }
 }
@@ -1855,12 +1883,14 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         if self.legs.published_displays.len() > 1 {
             return self.select_pinned_mc(before, SelectPhysical::Desktop(sid));
         }
-        // Bound trailing reuse on one display: the classic yabai payload is
-        // the only single-display Dock swipe, and it cannot run on macOS 27+
-        // or an unreadable major. Pinned Mission Control carries the exact
-        // bound Space instead of refusing. Creation and post-create selects
-        // never set this flag, so their established route is unchanged.
-        if pinned_trailing_fallback(self.trailing_reuse_select, self.os_major) {
+        // Bound existing Desktop select on one display: the classic yabai
+        // payload is the only single-display Dock swipe, and it cannot run on
+        // macOS 27+ or an unreadable major. Pinned Mission Control carries
+        // the exact bound Space instead of refusing. A trailing reuse and a
+        // separate-Spaces indicator click qualify; creation and post-create
+        // selects never set this flag, so their established route is
+        // unchanged.
+        if pinned_desktop_fallback(self.bound_desktop_select, self.os_major) {
             return self.select_pinned_mc(before, SelectPhysical::Desktop(sid));
         }
         // Owner-fresh gates (never the stale submit-time snapshot), the

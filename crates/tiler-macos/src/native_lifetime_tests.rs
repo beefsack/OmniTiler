@@ -3266,6 +3266,114 @@ mod stale_anchor_fence {
         );
     }
 
+    /// Restore the revision-bumped topology to a still-current detached
+    /// surface: the away display does not take over, the detached space is
+    /// current again, and the other display stays as before. The retained
+    /// membership stamp stays withheld, so only the exact owner probe can
+    /// prove the target.
+    fn keep_detached_current(fixture: &mut Fixture) {
+        fixture.ctx.domains[1].current = false;
+        fixture.ctx.detached_spaces.insert(DETACHED_SID, (1, true));
+        fixture
+            .shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .native_context = Some(Arc::new(fixture.ctx.clone()));
+    }
+
+    /// The bumped topology still reports the detached surface current while
+    /// the retained membership stamp is withheld: the exact owner read
+    /// proves an already-current target, so core publishes a redundant
+    /// marker and the adapter adopts it without any correlated transfer or
+    /// focus.
+    #[test]
+    fn stale_detached_anchor_exact_current_redundant_dispatches_without_view() {
+        let mut fixture = Fixture::build(true);
+        keep_detached_current(&mut fixture);
+        let home_key = fixture.home_key();
+        let before_revision = fixture.session.engine_mut().state_revision();
+        let server = OwnerServer::start(
+            Arc::clone(&fixture.slot),
+            OWNER_GENERATION,
+            Some(exact_read(vec![DETACHED_SID])),
+        );
+
+        let verdict = fixture.select_home();
+        let operation = applied_operation(&verdict);
+        assert_eq!(
+            server.attempts(),
+            1,
+            "the stale retained row was probed once"
+        );
+
+        let command_seq: u64 = operation
+            .strip_prefix("op-")
+            .expect("operation identity")
+            .parse()
+            .expect("command sequence");
+        let marker = fixture
+            .session
+            .engine_mut()
+            .redundant_detached_selection(command_seq)
+            .cloned()
+            .expect("exact-current detached selection publishes a core marker");
+        assert_eq!(
+            marker.surface,
+            crate::runtime_types::detached_ref(fixture.output.clone(), DETACHED_SID)
+        );
+        assert_eq!(marker.member, w0_window());
+
+        let reply = fixture
+            .session
+            .sequencer()
+            .last_reply()
+            .expect("the applied select keeps its accepted reply");
+        assert!(
+            reply
+                .transfers
+                .iter()
+                .all(|row| row.command_seq != Some(command_seq)),
+            "no transfer is invented for the redundant command: {:?}",
+            reply.transfers
+        );
+        assert!(reply.focus_request.is_none(), "no focus is invented");
+
+        let pinned = fixture
+            .session
+            .pin_detached_select_member(command_seq, &w0_window())
+            .expect("the redundant select pins the proved member for the drain");
+        assert_eq!(pinned.generation, OWNER_GENERATION);
+
+        let engine = fixture.session.engine_mut();
+        assert!(
+            engine.state_revision() > before_revision,
+            "core adopted once"
+        );
+        assert_eq!(
+            engine.remembered_detached_selection_member(&home_key),
+            Some(w0_window())
+        );
+    }
+
+    /// The same still-current detached topology with a genuinely stale
+    /// owner membership (the read places the lifetime elsewhere) must keep
+    /// the distinct fence refusal and adopt nothing.
+    #[test]
+    fn stale_detached_anchor_exact_current_stale_owner_membership_refuses() {
+        let mut fixture = Fixture::build(true);
+        keep_detached_current(&mut fixture);
+        let server = OwnerServer::start(
+            Arc::clone(&fixture.slot),
+            OWNER_GENERATION,
+            Some(exact_read(vec![321])),
+        );
+        assert_refused_without_adoption(
+            fixture,
+            server,
+            "stale owner membership on a current detached surface",
+        );
+    }
+
     fn assert_refused_without_adoption(
         mut fixture: Fixture,
         server: OwnerServer,
@@ -3489,6 +3597,7 @@ mod stale_anchor_fence {
                     command_seq,
                     &homes,
                     Some(&proof),
+                    None,
                 )
             },
         );
@@ -3581,31 +3690,77 @@ mod stale_anchor_fence {
                 1,
                 &homes,
                 Some(&proof),
+                None,
             ),
             Ok(())
         );
         // Proof with no correlated View at all (e.g. every transfer is on
-        // another output) is a missing claim, never acceptance.
+        // another output) is a missing claim, never acceptance without the
+        // candidate's own exact redundant marker.
         assert_eq!(
             crate::world_dispatch::stale_detached_candidate_guard(
                 &reply(Vec::new()),
                 1,
                 &homes,
                 Some(&proof),
+                None,
             ),
             Err(())
         );
-        // A correlated View missing its frozen destination is Home drift.
+        // An exact marker with zero command-correlated transfers is the one
+        // no-flight shape that may stand in for the proved View.
+        assert_eq!(
+            crate::world_dispatch::stale_detached_candidate_guard(
+                &reply(Vec::new()),
+                1,
+                &homes,
+                Some(&proof),
+                Some(&exact),
+            ),
+            Ok(())
+        );
+        // A different member or surface never satisfies the proved target,
+        // with or without a marker.
+        let wrong_marker = DetachedDestination {
+            surface: crate::runtime_types::detached_ref(home.output.clone(), 320),
+            member: WindowId("1_8".to_owned()),
+        };
+        assert_eq!(
+            crate::world_dispatch::stale_detached_candidate_guard(
+                &reply(Vec::new()),
+                1,
+                &homes,
+                Some(&proof),
+                Some(&wrong_marker),
+            ),
+            Err(())
+        );
+        let wrong_surface_marker = DetachedDestination {
+            surface: crate::runtime_types::detached_ref(home.output.clone(), 321),
+            member: proof.window.clone(),
+        };
+        assert_eq!(
+            crate::world_dispatch::stale_detached_candidate_guard(
+                &reply(Vec::new()),
+                1,
+                &homes,
+                Some(&proof),
+                Some(&wrong_surface_marker),
+            ),
+            Err(())
+        );
+        // A correlated View missing its frozen destination is Home drift,
+        // and an exact marker never rescues it.
         assert_eq!(
             crate::world_dispatch::stale_detached_candidate_guard(
                 &reply(vec![view(None)]),
                 1,
                 &homes,
                 Some(&proof),
+                Some(&exact),
             ),
             Err(())
         );
-        // A different member/surface never satisfies the proved target.
         let wrong = DetachedDestination {
             surface: crate::runtime_types::detached_ref(home.output.clone(), 320),
             member: WindowId("1_8".to_owned()),
@@ -3616,6 +3771,7 @@ mod stale_anchor_fence {
                 1,
                 &homes,
                 Some(&proof),
+                None,
             ),
             Err(())
         );
@@ -3634,6 +3790,7 @@ mod stale_anchor_fence {
                 1,
                 &BTreeSet::from([sibling]),
                 Some(&proof),
+                None,
             ),
             Err(())
         );
@@ -3643,6 +3800,7 @@ mod stale_anchor_fence {
                 &reply(Vec::new()),
                 1,
                 &homes,
+                None,
                 None,
             ),
             Ok(())
@@ -3659,6 +3817,7 @@ mod stale_anchor_fence {
                 }]),
                 1,
                 &homes,
+                None,
                 None,
             ),
             Ok(())

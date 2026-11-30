@@ -236,6 +236,20 @@ fn report(
     )
 }
 
+/// Omitted-ingress report whose focused lifetime is a truthful unmanaged
+/// fullscreen surface on `output`: no staged fact backs the focus, only the
+/// presentation ingress (the macOS excluded-window shape).
+fn unmanaged_fullscreen_focus(report: &mut WorldReportV4, focus: &str, output: &str) {
+    report.focused_global = focus.to_owned();
+    report.foreground_known = true;
+    report.presentation = PresentationRowV4::Valid(PresentationIngressV4 {
+        foreground: focus.to_owned(),
+        foreground_fullscreen: Some(true),
+        foreground_out: Some(OutputId(output.to_owned())),
+        ..PresentationIngressV4::default()
+    });
+}
+
 /// Two tiled windows on out-a, focused on win-a: the stable gesture rig.
 /// win-a starts at (0,0,40,90) like the fact helper; the Engine tiles the
 /// pair across the 800px work area.
@@ -1957,6 +1971,62 @@ fn focused_fullscreen_game_bars_update_and_release() {
     );
     assert!(refused.drag_preview.is_none());
     assert!(refused.transfers.is_empty());
+}
+
+#[test]
+fn retained_drag_preview_clears_when_target_output_is_unmanaged_fullscreen_suspended() {
+    // A truthful unmanaged fullscreen foreground has no staged fact, so the
+    // managed game-pause lane cannot see it; the output suspension verdict
+    // must still hide the drop preview on that output.
+    let (mut engine, ra, rb) = rig();
+    let updated = ingress_id(
+        "win-a",
+        GestureKind::Move,
+        Some((160, 50)),
+        GesturePhase::Updated,
+        ra,
+        7,
+    );
+    let previewed = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            vec![fact("win-a", "out-a", ra), fact("win-b", "out-a", rb)],
+            "win-a",
+            Some(updated),
+            vec![],
+            true,
+        ),
+    );
+    assert_eq!(previewed.drag_preview.as_ref().map(|p| p.id), Some(7));
+    assert_eq!(previewed.presentation.suspended_output, None);
+
+    let mut suspended = report(
+        3,
+        3,
+        vec![fact("win-a", "out-a", ra), fact("win-b", "out-a", rb)],
+        "win-game",
+        None,
+        vec![],
+        true,
+    );
+    unmanaged_fullscreen_focus(&mut suspended, "win-game", "out-a");
+    let cleared = accepted(&mut engine, &suspended);
+    assert_eq!(
+        cleared.presentation.suspended_output,
+        Some(OutputId("out-a".to_owned()))
+    );
+    assert!(
+        cleared.drag_preview.is_none(),
+        "the drop preview on the suspended output is hidden: {:?}",
+        cleared.drag_preview
+    );
+    assert!(
+        cleared.gesture_settled.is_none(),
+        "suspension hides the overlay without ending the gesture: {:?}",
+        cleared.gesture_settled
+    );
 }
 
 #[test]

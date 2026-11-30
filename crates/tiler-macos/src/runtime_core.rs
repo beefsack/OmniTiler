@@ -915,12 +915,9 @@ pub(crate) fn prune_current_homed_with_oracle(
 /// absent id is retained with a hold (never an explicit close); a CG
 /// unreadable absent id is retained with a hold (unknown, never guessed
 /// absence). Clears the incomplete hold only when nothing needed it.
-/// A live row whose fresh exact singleton membership names a proven
-/// detached fullscreen SID refreshes that detached membership (and its
-/// truthful fullscreen fact) whether or not AXFullScreen agrees; an
-/// already-witnessed same-SID detachment does not need the AX flag again,
-/// because SLS surface occupancy is authoritative and the AX mode flag can
-/// lag a return to the retained surface.
+/// A live row refreshes detached membership only when fresh exact
+/// singleton SLS membership, current topology, complete CG ownership,
+/// and both live AX fullscreen facts agree.
 /// Callers must fence generation and sequence before calling.
 pub(crate) fn apply_roster_covering(
     retained: &mut RetainedCore,

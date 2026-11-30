@@ -10,10 +10,10 @@ use tiler_core::world_report::{
 };
 
 use crate::world_admission_rows::{
-    bool_len, command_estimate_owned, focus_feedback_estimate, gesture_ingress_v4_estimate,
-    int_len, intent_records_estimate, json_string_len, presentation_row_v4_estimate, rect_len,
-    renderer_input_estimate, u64_len, usize_len, view_ref_len, view_ref_option_len,
-    visibility_sample_estimate, workspace_ref_option_len,
+    bool_len, command_estimate_owned, detached_ref_len, focus_feedback_estimate,
+    gesture_ingress_v4_estimate, int_len, intent_records_estimate, json_string_len,
+    presentation_row_v4_estimate, rect_len, renderer_input_estimate, u64_len, usize_len,
+    view_ref_len, view_ref_option_len, visibility_sample_estimate, workspace_ref_option_len,
 };
 
 pub const MAX_CANONICAL_F64_LEN: usize = 350;
@@ -193,7 +193,9 @@ pub fn report_estimate_v4_with_residual(
             + fact.suppression_available.map_or(4, bool_len)
             + 32
             + fact.visibility.visible.map_or(4, bool_len)
-            + fact.visibility.suppression_owned.map_or(4, bool_len);
+            + fact.visibility.suppression_owned.map_or(4, bool_len)
+            + ",\"detachedSurface\":".len()
+            + fact.detached_surface.as_ref().map_or(4, detached_ref_len);
     }
     for id in &report.closed {
         bytes += json_string_len(&id.0) + 1;
@@ -201,7 +203,11 @@ pub fn report_estimate_v4_with_residual(
     for native in &report.native {
         bytes += 58
             + json_string_len(&native.output.0)
-            + native.current_native.as_deref().map_or(4, json_string_len);
+            + native.current_native.as_deref().map_or(4, json_string_len)
+            + ",\"currentKnown\":".len()
+            + bool_len(native.current_known)
+            + ",\"detachedCurrent\":".len()
+            + native.detached_current.as_ref().map_or(4, detached_ref_len);
         for id in &native.native_order {
             bytes += json_string_len(id) + 1;
         }

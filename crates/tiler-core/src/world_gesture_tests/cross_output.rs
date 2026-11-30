@@ -1318,3 +1318,59 @@ fn unit_i_gesture_transfer_128_byte_window_and_max_counter_typed_route() {
         other => panic!("expected rejected stale generation, got {other:?}"),
     }
 }
+
+#[test]
+fn suspended_source_output_keeps_cross_output_drag_preview() {
+    // The suspension verdict hides the drop preview only when the drop
+    // target domain sits on the suspended output. A cross-output preview
+    // keeps publishing on its own output while the source output is covered
+    // by a truthful unmanaged fullscreen foreground.
+    let seed_facts = mixed_fact_rows(vec![
+        ("win-1", "out-a", rect(10, 50, 40, 90)),
+        ("win-2", "out-b", rect(2090, 90, 40, 90)),
+    ]);
+    let start = seed_facts[0].rect.expect("seed frames the mover");
+    let mut engine = seed_mixed(seed_facts.clone());
+    let synced = accepted(
+        &mut engine,
+        &mixed_report(2, 2, seed_facts.clone(), "win-1", None, vec![], true),
+    );
+    let home = row_of(&synced, "win-2")
+        .allocation
+        .expect("seed places dest");
+    let cursor = (home.x + 2, home.y + home.h / 2);
+    let previewed = accepted(
+        &mut engine,
+        &mixed_report(
+            3,
+            3,
+            seed_facts.clone(),
+            "win-1",
+            Some(ingress(
+                "win-1",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Updated,
+                start,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    let (_, target_output) = preview_slot(&previewed);
+    assert_eq!(target_output, "out-b");
+    let preview_id = previewed.drag_preview.as_ref().map(|preview| preview.id);
+
+    let mut suspended = mixed_report(4, 4, seed_facts, "win-game", None, vec![], true);
+    unmanaged_fullscreen_focus(&mut suspended, "win-game", "out-a");
+    let kept = accepted(&mut engine, &suspended);
+    assert_eq!(
+        kept.presentation.suspended_output,
+        Some(OutputId("out-a".to_owned()))
+    );
+    assert_eq!(
+        kept.drag_preview.as_ref().map(|preview| preview.id),
+        preview_id,
+        "a preview targeting an unaffected output survives source suspension"
+    );
+}

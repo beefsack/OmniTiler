@@ -469,6 +469,17 @@ impl WorldTransaction<'_> {
         })
     }
 
+    /// Positively identified detached member: the staged fact carries the
+    /// typed detached surface. An absent, held, or off-Space fact is not
+    /// positive evidence of detachment.
+    fn detached_member_v4(&self, window: &WindowId) -> bool {
+        self.world
+            .staged
+            .facts
+            .get(window)
+            .is_some_and(|fact| fact.detached_surface.is_some())
+    }
+
     fn departed_v4(&self, window: &WindowId) -> bool {
         if self.world.staged.closes.contains(window) {
             return true;
@@ -553,7 +564,10 @@ impl WorldTransaction<'_> {
         self.world.presentation.order_v4 = next;
         let mut fresh: BTreeMap<WindowId, Rect> = BTreeMap::new();
         for (window, rect) in fresh_frames {
-            if roster.contains(&window) {
+            // A detached surface's frame is fullscreen geometry, never a
+            // Desktop miniature. Caching it would leak after the cover
+            // clears when a later observation omits the fresh source.
+            if roster.contains(&window) && !self.detached_member_v4(&window) {
                 fresh.entry(window).or_insert(rect);
             }
         }
@@ -628,9 +642,13 @@ impl WorldTransaction<'_> {
             };
             let mut workspaces = Vec::with_capacity(ring.len());
             for (index, id) in ring.iter().enumerate() {
-                let (occupied, windows) = if suspended_here {
+                let (occupied, windows) = if suspended_here || detached {
                     // Retain only the selectable logical ring, not window
-                    // render content, under focused fullscreen.
+                    // render content, under focused fullscreen or while a
+                    // detached surface covers the Desktop on another
+                    // display. Detached cover also hides readable
+                    // non-detached siblings and omitted detached members
+                    // that would otherwise repaint from the retained frame.
                     let occupied = self.world.workspace.members.values().any(|member| {
                         member.home.output.0 == output && member.home.workspace.0 == *id
                     });
@@ -653,14 +671,7 @@ impl WorldTransaction<'_> {
                     let windows = ordered
                         // A window on a detached surface is never a Desktop
                         // miniature, focused or not.
-                        .filter(|window| {
-                            !self
-                                .world
-                                .staged
-                                .facts
-                                .get(*window)
-                                .is_some_and(|fact| fact.detached_surface.is_some())
-                        })
+                        .filter(|window| !self.detached_member_v4(window))
                         .filter_map(|window| {
                             self.pager_frame_v4(window).map(|frame| PagerWindow {
                                 window: window.clone(),

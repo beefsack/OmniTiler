@@ -13,8 +13,8 @@ use crate::fixture_leg::{
     product_bundle_path, read_announcement, read_run_nonce, settle_hold, spawn_owned_windows,
 };
 use crate::fixture_owned_space::{
-    PostOnlyOwnedSpace, await_joined_on_owned_space, establish_post_only_owned_space,
-    post_only_placement_refusal,
+    PlacementWait, PostOnlyOwnedSpace, await_joined_on_owned_space,
+    establish_post_only_owned_space, post_only_placement_refusal,
 };
 use crate::live_leg::{FixtureRecord, LiveLeg, LiveLegTransport, RestartStopEvidence};
 
@@ -305,7 +305,6 @@ fn launch_second_and_capture(
         &argv,
         launch2_run_id,
         false,
-        None,
     ) {
         Ok(record) => record,
         Err(error) => {
@@ -670,14 +669,18 @@ fn run_pre_stop_phase(
     // focus/post rather than after it.
     let (topology_readable, current_owned_space, topology_row_exact) =
         owned_topology_facts(leg.transport_mut(), owned);
-    let placement = await_joined_on_owned_space(joined, owned.sid());
+    let placement = match await_joined_on_owned_space(joined, owned.sid()) {
+        Ok(()) => None,
+        Err(PlacementWait::Interrupted) => return Err(interrupted_restart_refusal()),
+        Err(PlacementWait::Drift(observed)) => Some(observed),
+    };
     if !pre_chord_placement_holds(
         topology_readable,
         current_owned_space,
         topology_row_exact,
-        placement.is_ok(),
+        placement.is_none(),
     ) {
-        let observed = placement.err().unwrap_or_default();
+        let observed = placement.unwrap_or_default();
         return Err((
             1,
             post_only_placement_refusal(
@@ -802,7 +805,10 @@ fn spawn_join_owned_callers(
     for (caller, wid) in &joined {
         leg.note_owned_window(caller, fixture_pid, *wid);
     }
-    if let Err(observed) = await_joined_on_owned_space(&joined, owned.sid()) {
+    if let Err(wait) = await_joined_on_owned_space(&joined, owned.sid()) {
+        let Some(observed) = wait.drift() else {
+            return Err(interrupted_restart_refusal());
+        };
         return Err((
             1,
             post_only_placement_refusal(owned, &observed, refusal, None).to_string(),
@@ -954,7 +960,6 @@ pub(crate) fn run_restart_body_macos(
         &argv1,
         &run_id1,
         false,
-        None,
     ) {
         Ok(record) => record,
         Err(error) => {
@@ -970,14 +975,18 @@ pub(crate) fn run_restart_body_macos(
         // while the exact owned Space/topology and joined placement hold.
         let (topology_readable, current_owned_space, topology_row_exact) =
             owned_topology_facts(leg.transport_mut(), &owned);
-        let placement = await_joined_on_owned_space(&survivor_joined, owned.sid());
+        let placement = match await_joined_on_owned_space(&survivor_joined, owned.sid()) {
+            Ok(()) => None,
+            Err(PlacementWait::Interrupted) => return Err(interrupted_restart_refusal()),
+            Err(PlacementWait::Drift(observed)) => Some(observed),
+        };
         if !pre_chord_placement_holds(
             topology_readable,
             current_owned_space,
             topology_row_exact,
-            placement.is_ok(),
+            placement.is_none(),
         ) {
-            let observed = placement.err().unwrap_or_default();
+            let observed = placement.unwrap_or_default();
             return Err((
                 1,
                 post_only_placement_refusal(
@@ -1005,7 +1014,10 @@ pub(crate) fn run_restart_body_macos(
         // Original caller order is preserved for the later float chords and
         // intent rows (both read the first `floats` entries).
         ordered.extend(survivor_joined);
-        if let Err(observed) = await_joined_on_owned_space(&ordered, owned.sid()) {
+        if let Err(wait) = await_joined_on_owned_space(&ordered, owned.sid()) {
+            let Some(observed) = wait.drift() else {
+                return Err(interrupted_restart_refusal());
+            };
             return Err((
                 1,
                 post_only_placement_refusal(

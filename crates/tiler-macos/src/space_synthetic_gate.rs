@@ -295,7 +295,8 @@ pub(crate) fn require_mc_fallback() -> Result<(), String> {
 /// on that pinned row, with the exact class implied by the typed physical
 /// read (Desktop => user, Detached => fullscreen). Every other display's
 /// current must stay a known user Space, because Mission Control presents
-/// every display. A route with two Desktop reads is never admitted here.
+/// every display. Two exact fullscreen Spaces on the same pinned display are
+/// eligible; a route with two Desktop reads is never admitted here.
 fn mc_detached_selection_allowed(
     displays: &[crate::mc_probe::DisplaySpaces],
     pinned_uuid: &str,
@@ -547,6 +548,16 @@ mod tests {
             mc_detached_selection_allowed(&desktop_source, "A", Desktop(10), Detached(900), &kinds)
                 .is_ok(),
             "the exact Desktop source and detached target are admitted"
+        );
+    }
+
+    #[test]
+    fn pinned_detached_route_admits_two_distinct_fullscreen_spaces_on_one_display() {
+        let displays = [row("A", &[10, 900, 901], Some(900))];
+        let kinds = types(&[(10, User), (900, Fullscreen), (901, Fullscreen)]);
+        assert!(
+            mc_detached_selection_allowed(&displays, "A", Detached(900), Detached(901), &kinds)
+                .is_ok()
         );
     }
 

@@ -450,24 +450,90 @@ fn bundle_overrides_keep_identity_checks() {
 }
 
 #[test]
-fn float_sequences_usage_refuses_before_any_effect() {
-    // Exactly two same-value chords (subject then sibling), no extra or
-    // mixed chord: usage refuses before a baseline, Space, or launch effect.
-    for chords in [
-        vec![FLOAT_SEQUENCES_CHORD],
-        vec![FLOAT_SEQUENCES_CHORD, "focus-h"],
-        vec![FLOAT_SEQUENCES_CHORD, FLOAT_SEQUENCES_CHORD, "focus-h"],
-    ] {
-        let err = run_fixture_leg(test_opts(chords)).unwrap_err();
-        assert_eq!(err.0, 2);
-        assert!(err.1.contains("exactly two"), "{}", err.1);
-    }
-    // The alias is a controller arm with a post-only admission scope; the
-    // post resolver never sees it.
+fn preflight_refuses_bad_fixture_bundle_and_signer_before_any_live_effect() {
+    use std::cell::Cell;
+
+    let parent = bundle_test_parent("preflight");
+    let exe = assemble_sibling_bundles(&parent);
+    let signer = "designated => test";
+    let read = Cell::new(None::<String>);
+    let bundle = preflight_fixture_bundle(&exe, None, signer, |path| {
+        read.set(Some(path.to_owned()));
+        Ok(signer.to_owned())
+    })
+    .expect("valid fixture bundle and signer pass");
+    assert_eq!(bundle, parent.join(FIXTURE_BUNDLE_FILE_NAME));
     assert_eq!(
-        crate::live_leg::required_scope(FLOAT_SEQUENCES_CHORD),
-        Some(crate::live_leg::AdmissionScope::PostOnly)
+        read.take().as_deref(),
+        bundle.join(FIXTURE_EXE_REL).to_str()
     );
+
+    // A bad bundle refuses before the signature read, so no live setup,
+    // receipt, or pending launch can be reached.
+    let missing = parent.join("Missing.app");
+    let reads = Cell::new(0);
+    let err = preflight_fixture_bundle(&exe, Some(&missing.to_string_lossy()), signer, |_| {
+        reads.set(reads.get() + 1);
+        Ok(signer.to_owned())
+    })
+    .unwrap_err();
+    assert_eq!(err.0, 2);
+    assert!(err.1.contains("fixture bundle missing"), "{err:?}");
+    assert_eq!(reads.get(), 0);
+
+    // The signer check is unconditional (lifted from the detached-only
+    // arm), so a non-detached arm refuses here before its baseline,
+    // receipt, or any pending launch.
+    let err =
+        preflight_fixture_bundle(&exe, None, signer, |_| Ok("designated => other".to_owned()))
+            .unwrap_err();
+    assert_eq!(err.0, 2);
+    assert!(err.1.contains("designated requirement mismatch"), "{err:?}");
+
+    // The entry point runs this preflight before it can create a leg.
+    let source = include_str!("fixture_leg.rs");
+    let entry_at = source.find("pub fn run_fixture_leg").expect("entry point");
+    let body_at = source.find("fn run_leg_body(").expect("body boundary");
+    let entry = &source[entry_at..body_at];
+    let preflight_at = entry
+        .find("preflight_fixture_bundle(")
+        .expect("preflight call");
+    let begin_at = entry.find("LiveLeg::begin(").expect("leg begin");
+    assert!(preflight_at < begin_at);
+
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn retired_float_sequences_arm_refuses_before_any_effect() {
+    // The fixture-only held-reply arm is retired: its literal command is no
+    // longer a known chord or admission scope, so usage refuses before a
+    // baseline, Space, receipt, or launch effect.
+    let err = run_fixture_leg(test_opts(vec!["float-sequences"])).unwrap_err();
+    assert_eq!(err.0, 2);
+    assert!(
+        err.1.contains("unknown --chord 'float-sequences'"),
+        "{}",
+        err.1
+    );
+    assert_eq!(crate::live_leg::required_scope("float-sequences"), None);
+}
+
+#[test]
+fn retired_swipe_probe_arm_refuses_before_any_effect() {
+    // The standalone macOS 27 swipe probe is retired: its literal chords
+    // are no longer known chords or admission scopes, so usage refuses
+    // before a baseline, Space, receipt, or launch effect.
+    for chord in ["swipe-27", "swipe-27-e1", "swipe-27-fullscreen-host"] {
+        let err = run_fixture_leg(test_opts(vec![chord])).unwrap_err();
+        assert_eq!(err.0, 2, "{chord}");
+        assert!(
+            err.1.contains(&format!("unknown --chord '{chord}'")),
+            "{}",
+            err.1
+        );
+        assert_eq!(crate::live_leg::required_scope(chord), None, "{chord}");
+    }
 }
 
 #[test]

@@ -2626,8 +2626,7 @@ mod native {
             InputGuard::Off(factory) => Arc::clone(factory) as Arc<dyn InputSourceFactory>,
         };
         // Development-only fixture gate (adapter boundary, default
-        // disabled): validated before the runtime starts so the optional
-        // one-shot issuance hold is armed at launch, never by a later
+        // disabled): validated before the runtime starts, never by a later
         // mutable control.
         let fixture_gate = crate::fixture_gate::validate_fixture_gate(
             &request.scopes,
@@ -2652,9 +2651,6 @@ mod native {
                 crate::world_connection::DETACHED_FULLSCREEN_VIEW,
             )
         });
-        let fixture_reply_hold =
-            crate::fixture_gate::FixtureReplyHold::from_env(fixture_gate.as_ref(), &request.scopes)
-                .map_err(|reason| (2, reason))?;
         let config = RuntimeConfig {
             topology_mode: TopologyMode::Native,
             // Scoped runs carry the explicit allowlist; unscoped runs
@@ -2672,7 +2668,6 @@ mod native {
             // The product run owns the real per-user durable intent store;
             // every other config literal inherits the Disabled default.
             intent_store: IntentStoreMode::Default,
-            fixture_reply_hold,
             ..RuntimeConfig::default()
         };
         config.validate().map_err(|reason| (2, reason))?;

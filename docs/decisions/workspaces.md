@@ -28,7 +28,7 @@
 - Decision: A selection with no required focus target reports `focus:"unproven"` and `outcome:"complete"` once all visibility obligations are satisfied, with `failed:[]` when nothing failed. The same rule covers empty-to-empty selections with zero visibility members and native-owned focusless selections. An explicit selection whose resolved focus target fails route eligibility freezes a binding with no required focus target; visibility completes through the common path and focus reports `unproven`. Under the approved retained-focus target, independent focus authority uses the one global request, never a parallel direct focus effect; eligibility gates are unchanged. Focus-bearing switches still require proven focus for complete; empty/minimized-only workspaces retain no focused client.
 - Why: use the existing completion rule without unnecessary branching or new wire vocabulary.
 - Assumes / revisit if: no fake focus, fallback, retry, second completion path, new token or fixture change. Unsupported native terminal outcomes remain TBD.
-- Status: active, 2026-11-04; retained-focus delivery amendment approved 2026-11-11, not yet implemented
+- Status: active, 2026-11-04; retained-focus delivery amendment approved 2026-11-11 and implemented offline. Native acceptance remains separate.
 - Evidence: [contract](../porting/world-contract.md#visibility-and-focus-ordering), [discriminator](../spec/reference-outcomes.md#empty-workspace-focus-across-outputs).
 
 ### Selection visibility accounting

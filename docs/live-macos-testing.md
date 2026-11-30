@@ -215,6 +215,13 @@ experiment.
 
 ## Fixture-First Live Tests
 
+- Keep each new live test arm to about 250 non-test lines at review. Compose
+  the shared safety and recovery primitives (`live_leg`, `owned_recovery`,
+  `fixture_owned_space`); never copy their helpers into the arm. Keep
+  fault-injection hooks out of the product runtime. Retire one-shot probes
+  in the promotion commit or the immediate follow-up. Default to a
+  copy-pasteable user-run check if it needs physical input, visual
+  inspection, or more controller code than the bound.
 - Agent live legs test fixture windows only, on Spaces >n (n inventoried
   fresh each run, never hardcoded). Start the fixture
   (`tiler-live-fixture serve`, Unix-socket announcement) and drive it over
@@ -246,9 +253,10 @@ experiment.
    fixture-aware ownership contract in the diagnostic harness. Socket focus and
    resize, or a clean tap lifetime without deliveries, do not prove those actions.
 - The development-only `fixture-leg` controller is the guarded automation
-  entrypoint; standalone `fixture-post`/`fixture-focus` refuse. It records
-  owned preimages before setup, owns the signed fixture and
-  product launches, and checks owned restoration after stopping the primary product.
+  entrypoint; standalone `fixture-post`/`fixture-focus` refuse. It checks
+  the fixture bundle and signing requirement before creating its receipt,
+  and resolves each product bundle before recording a pending launch. It
+  owns the launches and checks restoration after stopping the product.
   Space-mutating legs must first execute the owned away/return probe. Native
   product destinations are restricted to controller-created Spaces; creation
   is refused in the gated product and cleanup remains controller-owned.
@@ -256,7 +264,14 @@ experiment.
   An offline-accepted controller still needs its first native proof. A missing
   owned preimage, probe failure, permission shortfall, residue or mismatch stops the
   leg; never remove a pending receipt merely to retry.
-  A retained receipt whose cause is diagnosed may be archived manually: preserve the evidence first, write a recovery note, and move the receipt last; never delete it.
+  Cleanup keeps the receipt unless explicit finish proves restoration and
+  reaps the awake companion. Unwind cleanup keeps the receipt even when
+  best-effort restoration succeeds. The residue lists every owned Space
+  whose removal was not proved, including those skipped after a refusal.
+  A retained receipt may be archived manually when its cause is diagnosed
+  or the mechanism that caused it has been removed. Preserve the evidence
+  first, state which condition applies in the archive or recovery note,
+  and move the receipt last; never delete it.
 - Foreign (non-fixture) applications are only for application-specific
   investigations after first trying the fixture, with the approved scope
   naming them explicitly. Rationale: fixture windows are predictable,

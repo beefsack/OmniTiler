@@ -16,11 +16,15 @@
 - Evidence: User 2026-11-10; source-read pre-port review: `just/macos.just:81-104` (signed build/launch and stop), `crates/tiler-macos/src/input_session_physical.rs:65` (foreground logs), `crates/tiler-macos/src/dev_selection.rs:11-20` (current user Space/scoping); [preview guide](../changes/macos-dogfood-preview.md), [review limits](../changes/v4-phase3-macos-port.md#pre-port-review-outcomes-2026-11-10).
 
 ### macOS live fixture harness cost
-- Decision: Keep additions to the macOS live harness to roughly 250 lines or less. Retire the `float-sequences` diagnostic arm that uses the fixture-only float-reply hold hook; this does not change product float behavior. Freeze the existing guarded two-launch fixture controller; do not build it out now.
+- Decision: At review, limit each new macOS live test arm to about 250 non-test lines. An arm only composes the shared safety and recovery primitives (`live_leg`, `owned_recovery`, `fixture_owned_space`); do not copy their helpers into arms. Keep zero fault-injection hooks in the product runtime. Retire one-shot probes in the promotion commit or its immediate follow-up. Default to a copy-pasteable user-run check if physical input, visual inspection, or more controller code than the bound is needed. Leave the existing guarded two-launch fixture controller frozen.
 - Why: Prefer narrowly scoped evidence over expanding controller infrastructure.
 - Assumes / revisit if: The frozen controller and its evidence remain available; the freeze is not a claim of broader native acceptance.
-- Status: active, 2026-11-27.
-- Evidence: User 2026-11-27; `crates/tiler-macos/src/fixture_leg.rs` (`FLOAT_SEQUENCES_CHORD`, `hold_float_reply`); [guarded controller and its results](../changes/archive/macos-guarded-two-launch-fixture.md#outcome).
+- Status: active, 2026-11-27; clarified 2026-11-30.
+- Evidence: User 2026-11-27 and 2026-11-30; [guarded controller and its results](../changes/archive/macos-guarded-two-launch-fixture.md#outcome).
+
+### macOS fixture receipt archival
+- Decision: A retained receipt may be archived only when its cause has been diagnosed or the mechanism that caused it has been removed. The archive or recovery note must state which condition applies. Follow the [evidence preservation and move order](../live-macos-testing.md#fixture-first-live-tests); do not delete the receipt.
+- Status: active, User 2026-11-30.
 
 ### Project name
 - Decision: project is OmniTiler for KDE, Windows and later macOS. Display/upper CamelCase `OmniTiler`; lower CamelCase `omniTiler`; lowercase IDs/packages/binaries/files/snake identifiers/KWin and KPackage IDs/systemd/Nix/shortcut prefixes `omnitiler`; env/macros `OMNITILER_`; reverse DNS `com.omnitiler.*`, object paths `/com/omnitiler/...`. Preserve functional suffixes; internal generic crate names unchanged; no host-format exceptions. GitHub repo `beefsack/OmniTiler`; OBS/AUR package names `omnitiler`, `omnitiler-native-effect`. `omnitiler.com` belongs to project and backs reverse DNS, future homepage not live; package homepage remains GitHub. Pre-release rename has no migrations/shims; old installed state ceases use.

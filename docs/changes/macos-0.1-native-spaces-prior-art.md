@@ -55,6 +55,9 @@ No native pass or product change follows from the review itself.
 - Cross-display sends, Mission Control creation/removal capability promotion,
   and physical or release-floor acceptance are outside this change.
 
+The one-shot `fixture-leg` swipe probe is retired. These measurements
+describe the historical probe, not a currently runnable test arm.
+
 The signed fixture passed the same-display probe on macOS 27 with SIP on
 and two extended display rows. Numbered selection reached the exact owned SID
 in 87 ms, relative returned in 61 ms, and previous reached the first target

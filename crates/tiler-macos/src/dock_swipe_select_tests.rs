@@ -2682,7 +2682,9 @@ fn pinned_gate_backend(
         cancel: Arc::new(AtomicBool::new(false)),
         budget_secs: 30,
         gate_reads: Box::new(FakeGates {
-            gates: VecDeque::new(),
+            // One open read is scripted for a regression test that exercises
+            // the old classic branch; other callers never read it.
+            gates: vec![open_gates()].into(),
         }),
         creator: Box::new(FakeCreate {
             results: VecDeque::new(),
@@ -2693,7 +2695,9 @@ fn pinned_gate_backend(
             std::cell::RefCell::new(Vec::new()),
         ))),
         topo: FakeTopo {
-            counts: VecDeque::new(),
+            // One display count is scripted for a regression test that
+            // exercises the old classic branch; other callers never read it.
+            counts: vec![Ok(1)].into(),
             rows: VecDeque::new(),
             revisions: VecDeque::new(),
             notify_on_read: Vec::new(),
@@ -2768,24 +2772,26 @@ fn dock_swipe_retains_its_evidence_scoped_gates() {
 }
 
 #[test]
-fn pinned_trailing_fallback_needs_bound_reuse_and_no_pre_27_payload() {
-    // A bound single-display trailing reuse falls back to pinned Mission
-    // Control exactly when the classic pre-27 payload cannot run.
+fn pinned_desktop_fallback_needs_bound_select_and_no_pre_27_payload() {
+    // A bound single-display existing-Desktop select falls back to pinned
+    // Mission Control exactly when the classic pre-27 payload cannot run.
     for major in [Some(27), Some(28), None] {
         assert!(
-            crate::dock_swipe_select::pinned_trailing_fallback(true, major),
+            crate::dock_swipe_select::pinned_desktop_fallback(true, major),
             "{major:?} falls back"
         );
     }
     for major in [Some(15), Some(26)] {
         assert!(
-            !crate::dock_swipe_select::pinned_trailing_fallback(true, major),
+            !crate::dock_swipe_select::pinned_desktop_fallback(true, major),
             "{major:?} keeps the classic swipe"
         );
     }
     // Non-reuse selects (creation or ordinary numbered) never fall back.
     for major in [Some(27), None] {
-        assert!(!crate::dock_swipe_select::pinned_trailing_fallback(false, major));
+        assert!(!crate::dock_swipe_select::pinned_desktop_fallback(
+            false, major
+        ));
     }
 }
 
@@ -2811,5 +2817,50 @@ fn pinned_select_requires_separate_spaces_on_one_display() {
         error.reason.contains("separate-Spaces"),
         "{}",
         error.reason
+    );
+}
+
+#[test]
+fn single_display_indicator_desktop_uses_pinned_mc() {
+    // A separate-Spaces indicator click bound to an existing Desktop Space
+    // on ONE published display cannot ride the classic Dock payload on macOS
+    // 27+. It must take pinned Mission Control instead of the single-display
+    // Dock refusal. The deliberate `before.display` mismatch (not the pinned
+    // `display-0`) proves the route: pinned Mission Control refuses at its
+    // exact pinned UUID check before any FFI or gesture post, while the old
+    // classic branch refused on the 27 payload after reading gates and the
+    // display count.
+    let mut backend = pinned_gate_backend(1, Some(true), 7);
+    backend.test_force_os_major(27);
+    let claim = drain_plan(
+        crate::runtime_types::InputSemanticAction::IndicatorSelectWorkspace {
+            output: "macos-display-7".to_owned(),
+            workspace: "ws-async".to_owned(),
+        },
+        "op-indicator-desktop",
+        "space-12",
+        11,
+    );
+    backend.bind_claim_routes(&claim);
+    let before = SelectionSnapshot {
+        detached: None,
+        display: "display-9".to_owned(),
+        spaces: vec![11, 12],
+        current: 11,
+    };
+    let error = backend
+        .select(&before, 12)
+        .expect_err("the bound indicator must reach pinned Mission Control");
+    assert_eq!(error.setter, FrameSetter::Refused);
+    assert!(
+        error
+            .reason
+            .contains("fresh row names display-9 not the pinned display-0"),
+        "pinned UUID mismatch proves the pinned route: {}",
+        error.reason
+    );
+    assert!(
+        backend.test_poster().posted.is_empty(),
+        "no Dock swipe posted on the pinned refusal"
     );
 }

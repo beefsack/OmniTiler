@@ -1,5 +1,5 @@
 //! Native send trace-line tests: the metadata-only leg/event/readback
-//! lines carry exact IDs, geometry, hex chords, and elapsed timing — never
+//! lines carry exact IDs, geometry, and elapsed timing — never
 //! titles, content, or paths. Every line joins the fixed product route plus
 //! the operation identity and both clocks (leg-relative `t_ms` plus the
 //! process-common `now_ms`), so admission, proof, drag, release, settle,
@@ -110,14 +110,14 @@ fn mouse_line_carries_elapsed_point_and_frame_relative_offset() {
 }
 
 #[test]
-fn key_line_carries_elapsed_hex_chord() {
+fn key_line_carries_only_lifecycle_operation_and_timing() {
     assert_eq!(
-        format_native_key_line("chord-down", 63, 0x13, 0x0004_0000, "op-3", 9163),
-        "tiler-macos send native route=drag phase=chord ev=chord-down op=op-3 t_ms=63 now_ms=9163 key=0x13 flags=0x40000",
+        format_native_key_line("chord-down", 63, "op-3", 9163),
+        "tiler-macos send native route=drag phase=chord ev=chord-down op=op-3 t_ms=63 now_ms=9163",
     );
     assert_eq!(
-        format_native_key_line("key-up", 470, 0x13, 0x0004_0000, "op-3", 9570),
-        "tiler-macos send native route=drag phase=chord ev=key-up op=op-3 t_ms=470 now_ms=9570 key=0x13 flags=0x40000",
+        format_native_key_line("key-up", 470, "op-3", 9570),
+        "tiler-macos send native route=drag phase=chord ev=key-up op=op-3 t_ms=470 now_ms=9570",
     );
 }
 

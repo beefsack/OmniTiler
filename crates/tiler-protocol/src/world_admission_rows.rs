@@ -7,7 +7,7 @@ use tiler_core::geometry::Rect;
 use tiler_core::gesture::GestureIngress;
 use tiler_core::session::{DomainKey, DragHoverPrior};
 use tiler_core::world_report::{
-    ArrivalBracket, ArrivalLocation, FocusFeedback, FrameWitness, IntentRecord,
+    ArrivalBracket, ArrivalLocation, DetachedRef, FocusFeedback, FrameWitness, IntentRecord,
     PresentationIngressV4, PresentationRowV4, RenderTarget, RendererInput, SendSource, ViewRef,
     VisibilitySample, WorkspaceRef, WorldCommand,
 };
@@ -85,6 +85,12 @@ pub(crate) fn workspace_ref_option_len(reference: &Option<WorkspaceRef>) -> usiz
     reference.as_ref().map_or(4, workspace_ref_len)
 }
 
+pub(crate) fn detached_ref_len(reference: &DetachedRef) -> usize {
+    "{\"kind\":\"detached\",\"out\":,\"surface\":}".len()
+        + json_string_len(&reference.output.0)
+        + json_string_len(reference.surface.as_str())
+}
+
 pub(crate) fn view_ref_len(reference: &ViewRef) -> usize {
     match reference {
         ViewRef::Native { output, workspace } => {
@@ -92,11 +98,7 @@ pub(crate) fn view_ref_len(reference: &ViewRef) -> usize {
                 + json_string_len(&output.0)
                 + json_string_len(workspace.as_str())
         }
-        ViewRef::Detached(detached) => {
-            "{\"kind\":\"detached\",\"out\":,\"surface\":}".len()
-                + json_string_len(&detached.output.0)
-                + json_string_len(detached.surface.as_str())
-        }
+        ViewRef::Detached(detached) => detached_ref_len(detached),
     }
 }
 

@@ -794,6 +794,7 @@ impl WorldEngine {
                 active_gesture_id,
                 dispositions: &bootstrap_dispositions,
                 shared_roster_plan: None,
+                redundant_detached: &[],
             };
             prepare(candidate)?;
             self.world.emit_published_settlement_trace(
@@ -1069,6 +1070,7 @@ impl WorldEngine {
             active_gesture_id,
             dispositions,
             shared_roster_plan: staged.settlement.shared_roster.plan(),
+            redundant_detached: &staged.staged.redundant_detached,
         };
         prepare(candidate)?;
         staged

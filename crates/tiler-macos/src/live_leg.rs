@@ -109,19 +109,12 @@ pub fn required_scope(chord_name: &str) -> Option<AdmissionScope> {
         chord_name,
         crate::fixture_leg::MAXIMIZE_TOGGLE_CHORD
             | crate::fixture_leg::FLOAT_PLACEMENT_CHORD
-            | crate::fixture_leg::FLOAT_SEQUENCES_CHORD
             | crate::fixture_leg::PAGER_SWITCH_CHORD
     ) {
         return Some(AdmissionScope::PostOnly);
     }
     // These diagnostic arms switch Spaces, but never through the post resolver.
-    if matches!(
-        chord_name,
-        crate::fixture_leg::APPLY_SEND_CHORD
-            | crate::fixture_leg::SWIPE_27_CHORD
-            | crate::fixture_leg::SWIPE_27_E1_CHORD
-            | crate::fixture_leg::SWIPE_27_FULLSCREEN_CHORD
-    ) {
+    if matches!(chord_name, crate::fixture_leg::APPLY_SEND_CHORD) {
         return Some(AdmissionScope::SpaceMutating);
     }
     if crate::fixture_post::resolve_fixture_chord(chord_name).is_some() {
@@ -355,6 +348,16 @@ pub struct TeardownReport {
     /// receipt. Empty when the clean completed leg removed the run directory
     /// or when no evidence file exists.
     pub evidence_retained: Vec<String>,
+}
+
+/// Receipt disposition for one teardown pipeline run. An explicit finish may
+/// clear the blocking receipt after proving the whole restoration; the
+/// unwind backstop always retains it (retained evidence is never deleted on
+/// a path that cannot report its outcome).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiptPolicy {
+    RemoveWhenRestored,
+    Retain,
 }
 
 /// Injected leg boundary. Baseline reads ride [`BaselineReads`], Space
@@ -702,19 +705,23 @@ impl LegTransport for LiveLegTransport {
     }
 }
 
+fn json_records(
+    raw: &str,
+) -> impl Iterator<Item = Result<serde_json::Value, serde_json::Error>> + '_ {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_str)
+}
+
 /// Read the run nonce back from the owned announcement file (the only nonce
 /// source; never logged, never serialized into reports).
 fn read_nonce_from_run_dir(run_dir: &Path) -> Result<String, String> {
     let path = run_dir.join("announcement.json");
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("shutdown: announcement file unreadable ({e})"))?;
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let value: serde_json::Value = serde_json::from_str(line)
-            .map_err(|_| "shutdown: announcement is not JSON".to_owned())?;
+    for record in json_records(&raw) {
+        let value = record.map_err(|_| "shutdown: announcement is not JSON".to_owned())?;
         if let Some(nonce) = value.get("nonce").and_then(serde_json::Value::as_str)
             && nonce.len() == 64
             && nonce.bytes().all(|b| b.is_ascii_hexdigit())
@@ -737,10 +744,7 @@ fn read_product_tilestarted_pid(stdout_log: &Path, run_id: &str) -> Result<u32, 
             "run-specific tilestarted identity unreadable ({e}); residue retained without proof"
         )
     })?;
-    for line in raw.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-            continue;
-        };
+    for value in json_records(&raw).flatten() {
         if value.get("tilestarted") != Some(&serde_json::Value::Bool(true))
             || value.get("runid").and_then(serde_json::Value::as_str) != Some(run_id)
         {
@@ -832,6 +836,42 @@ fn remove_known_product_leaves(dir: &Path, keep_evidence: bool) -> Result<(), St
     Ok(())
 }
 
+const PRODUCT_LAUNCH_DIRS: [&str; 2] = ["launch-1", "launch-2"];
+
+fn require_known_children(
+    dir: &Path,
+    label: &str,
+    allowed: impl Fn(&str, &std::fs::DirEntry) -> bool,
+) -> Result<(), String> {
+    let unreadable = |e| format!("shutdown: owned {label} dir unreadable ({e})");
+    let mut unknown = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|name| allowed(name, &entry)) {
+            unknown.push(name.to_string_lossy().into_owned());
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!(
+            "shutdown: owned {label} dir holds unknown leaves ({}); residue retained, never broad-deleted",
+            unknown.join(",")
+        ));
+    }
+    Ok(())
+}
+
+fn product_evidence(name: &str, entry: &std::fs::DirEntry) -> bool {
+    PRODUCT_EVIDENCE_LEAVES.contains(&name) && entry.file_type().is_ok_and(|ty| ty.is_file())
+}
+
+fn run_child(name: &str, _: &std::fs::DirEntry) -> bool {
+    matches!(
+        name,
+        "product" | crate::live_baseline::BASELINE_FILE_NAME | RESIDUE_FILE_NAME
+    )
+}
+
 /// Remove one `launch-1`/`launch-2` output directory. Keeping evidence leaves
 /// the directory itself; otherwise the directory removes once its known
 /// leaves are gone. An absent directory is fine; a symlink or non-directory
@@ -848,57 +888,15 @@ fn remove_owned_launch_dir(
         )),
         Ok(meta) if meta.is_dir() => {
             remove_known_product_leaves(&dir, keep_evidence)?;
-            if keep_evidence {
-                // Only the exact regular-file evidence remains; an unknown
-                // leaf, symlink, or unexpected type refuses so the receipt
-                // is never cleared over unaudited residue.
-                let mut unknown = Vec::new();
-                match std::fs::read_dir(&dir) {
-                    Ok(entries) => {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name().to_string_lossy().into_owned();
-                            let evidence = PRODUCT_EVIDENCE_LEAVES.contains(&name.as_str())
-                                && entry.file_type().is_ok_and(|t| t.is_file());
-                            if !evidence {
-                                unknown.push(name);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "shutdown: owned product {launch} dir unreadable ({e})"
-                        ));
-                    }
-                }
-                if !unknown.is_empty() {
-                    return Err(format!(
-                        "shutdown: owned product {launch} dir holds unknown leaves ({}); residue retained, never broad-deleted",
-                        unknown.join(",")
-                    ));
-                }
-                return Ok(());
+            require_known_children(&dir, &format!("product {launch}"), |name, entry| {
+                keep_evidence && product_evidence(name, entry)
+            })?;
+            if !keep_evidence {
+                std::fs::remove_dir(&dir).map_err(|e| {
+                    format!("shutdown: owned product {launch} dir removal refused ({e})")
+                })?;
             }
-            let mut unknown = Vec::new();
-            match std::fs::read_dir(&dir) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        unknown.push(entry.file_name().to_string_lossy().into_owned());
-                    }
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "shutdown: owned product {launch} dir unreadable ({e})"
-                    ));
-                }
-            }
-            if !unknown.is_empty() {
-                return Err(format!(
-                    "shutdown: owned product {launch} dir holds unknown leaves ({}); residue retained, never broad-deleted",
-                    unknown.join(",")
-                ));
-            }
-            std::fs::remove_dir(&dir)
-                .map_err(|e| format!("shutdown: owned product {launch} dir removal refused ({e})"))
+            Ok(())
         }
         Ok(_) => Err(format!(
             "shutdown: owned product {launch} path is not a directory; refusing"
@@ -927,79 +925,18 @@ fn remove_owned_run_dir_impl(run_dir: &Path, keep_evidence: bool) -> Result<(), 
             remove_known_product_leaves(&product_dir, keep_evidence)?;
             // Two-launch layout: per-launch output directories hold only
             // the same known product leaves.
-            for launch in ["launch-1", "launch-2"] {
+            for launch in PRODUCT_LAUNCH_DIRS {
                 remove_owned_launch_dir(&product_dir, launch, keep_evidence)?;
             }
             remove_owned_intent_store(&product_dir)?;
+            require_known_children(&product_dir, "product", |name, entry| {
+                keep_evidence
+                    && (product_evidence(name, entry)
+                        || (PRODUCT_LAUNCH_DIRS.contains(&name)
+                            && entry.file_type().is_ok_and(|ty| ty.is_dir())))
+            })?;
             if keep_evidence {
-                // Only the two launch directories (checked for type above)
-                // and the exact regular-file evidence may remain; anything
-                // else refuses so the receipt is never cleared over
-                // unaudited residue.
-                let mut unknown = Vec::new();
-                match std::fs::read_dir(&product_dir) {
-                    Ok(entries) => {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name().to_string_lossy().into_owned();
-                            let launch_dir = ["launch-1", "launch-2"].contains(&name.as_str())
-                                && entry.file_type().is_ok_and(|t| t.is_dir());
-                            let evidence = PRODUCT_EVIDENCE_LEAVES.contains(&name.as_str())
-                                && entry.file_type().is_ok_and(|t| t.is_file());
-                            if !launch_dir && !evidence {
-                                unknown.push(name);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return Err(format!("shutdown: owned product dir unreadable ({e})"));
-                    }
-                }
-                if !unknown.is_empty() {
-                    return Err(format!(
-                        "shutdown: owned product dir holds unknown leaves ({}); residue retained, never broad-deleted",
-                        unknown.join(",")
-                    ));
-                }
-                // Root leaves beside the product directory are audited the
-                // same way before the receipt may clear.
-                match std::fs::read_dir(run_dir) {
-                    Ok(entries) => {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name().to_string_lossy().into_owned();
-                            let allowed = name == "product"
-                                || name == crate::live_baseline::BASELINE_FILE_NAME
-                                || name == RESIDUE_FILE_NAME;
-                            if !allowed {
-                                return Err(format!(
-                                    "shutdown: owned run dir holds unknown leaves ({name}); residue retained, never broad-deleted"
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return Err(format!("shutdown: owned run dir unreadable ({e})"));
-                    }
-                }
-                return Ok(());
-            }
-            // Unknown product leaves are residue, never broad-deleted: the
-            // removal refuses so the receipt is retained for audit.
-            let mut unknown = Vec::new();
-            match std::fs::read_dir(&product_dir) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        unknown.push(entry.file_name().to_string_lossy().into_owned());
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("shutdown: owned product dir unreadable ({e})"));
-                }
-            }
-            if !unknown.is_empty() {
-                return Err(format!(
-                    "shutdown: owned product dir holds unknown leaves ({}); residue retained, never broad-deleted",
-                    unknown.join(",")
-                ));
+                return require_known_children(run_dir, "run", run_child);
             }
             std::fs::remove_dir(&product_dir)
                 .map_err(|e| format!("shutdown: owned product dir removal refused ({e})"))?;
@@ -1019,31 +956,7 @@ fn remove_owned_run_dir_impl(run_dir: &Path, keep_evidence: bool) -> Result<(), 
             Err("shutdown: owned run dir is a symlink; refusing".to_owned())
         }
         Ok(meta) if meta.is_dir() => {
-            let mut unknown = Vec::new();
-            match std::fs::read_dir(run_dir) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        // The receipt set and residue artifact may live
-                        // beside the run directory's known leaves.
-                        if name != crate::live_baseline::BASELINE_FILE_NAME
-                            && name != RESIDUE_FILE_NAME
-                            && name != "product"
-                        {
-                            unknown.push(name);
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("shutdown: owned run dir unreadable ({e})"));
-                }
-            }
-            if !unknown.is_empty() {
-                return Err(format!(
-                    "shutdown: owned run dir holds unknown leaves ({}); residue retained, never broad-deleted",
-                    unknown.join(",")
-                ));
-            }
+            require_known_children(run_dir, "run", run_child)?;
             std::fs::remove_dir(run_dir)
                 .map_err(|e| format!("shutdown: owned run dir removal refused ({e})"))
         }
@@ -1526,6 +1439,23 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         self.retain_product_evidence = true;
     }
 
+    fn stop_product_cleanly(&mut self, unproven: &str) -> Result<(), String> {
+        let mut residue = Vec::new();
+        if self.stop_product(&mut residue) && residue.is_empty() {
+            return Ok(());
+        }
+        Err(if residue.is_empty() {
+            unproven.to_owned()
+        } else {
+            residue.join("; ")
+        })
+    }
+
+    fn release_stopped_product(&mut self) {
+        self.owned_product = None;
+        self.product_child = None;
+    }
+
     /// Stop the registered product for an orderly relaunch, using the
     /// existing exact-owner stop path, and clear it only after all of:
     /// the stop reports reaped, no residue was collected, the product's own
@@ -1540,19 +1470,13 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             .owned_product
             .clone()
             .ok_or_else(|| "restart stop: no owned product is registered".to_owned())?;
-        let mut residue = Vec::new();
-        let stopped = self.stop_product(&mut residue);
-        if !stopped || !residue.is_empty() {
-            return Err(format!(
-                "restart stop: owned product pid {} did not stop cleanly; residue: {}",
-                record.pid,
-                if residue.is_empty() {
-                    "stop unproven".to_owned()
-                } else {
-                    residue.join("; ")
-                }
-            ));
-        }
+        self.stop_product_cleanly("stop unproven")
+            .map_err(|error| {
+                format!(
+                    "restart stop: owned product pid {} did not stop cleanly; residue: {error}",
+                    record.pid
+                )
+            })?;
         let raw = std::fs::read_to_string(record.run_dir.join("outcome.json")).map_err(|e| {
             format!(
                 "restart stop: owned product pid {} terminal outcome unreadable ({e}); refusing restart",
@@ -1586,8 +1510,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 ));
             }
         }
-        self.owned_product = None;
-        self.product_child = None;
+        self.release_stopped_product();
         self.product_outcome = Some(outcome.clone());
         Ok(RestartStopEvidence {
             pid: record.pid,
@@ -1621,8 +1544,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         let Some(record) = self.owned_product.clone() else {
             return Ok(());
         };
-        let mut residue = Vec::new();
-        let stopped = self.stop_product(&mut residue);
+        let stopped = self.stop_product_cleanly("stop did not prove terminal evidence plus reap");
         let gone = match self.transport.process_gone(record.pid) {
             Ok(gone) => gone,
             Err(e) => {
@@ -1632,19 +1554,17 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 ));
             }
         };
-        if !stopped || !gone || !residue.is_empty() {
-            return Err(format!(
-                "detached recovery: owned product pid {} absence unproved; residue: {}",
-                record.pid,
-                if residue.is_empty() {
-                    "stop did not prove terminal evidence plus reap".to_owned()
-                } else {
-                    residue.join("; ")
-                }
-            ));
+        let unproven = |residue: &str| {
+            format!(
+                "detached recovery: owned product pid {} absence unproved; residue: {residue}",
+                record.pid
+            )
+        };
+        stopped.map_err(|error| unproven(&error))?;
+        if !gone {
+            return Err(unproven("stop did not prove terminal evidence plus reap"));
         }
-        self.owned_product = None;
-        self.product_child = None;
+        self.release_stopped_product();
         Ok(())
     }
 
@@ -1913,40 +1833,34 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         // Terminal evidence plus liveness under one genuine deadline (the
         // product owns its shutdown latency; stated here): the product
         // publishes its terminal JSON body to `outcome.json` (wrapper exit
-        // is never success), then exits. An exit without terminal evidence
-        // ends the wait at once (no evidence will appear); a live product
-        // without evidence yet keeps polling until the deadline.
+        // is never success), then exits. Only observed exit ends the
+        // graceful wait early; the final read covers a racing publish.
+        let outcome_path = record.run_dir.join("outcome.json");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut terminal = false;
-        let mut gone = false;
         while std::time::Instant::now() < deadline {
-            if !terminal
-                && let Ok(raw) = std::fs::read_to_string(record.run_dir.join("outcome.json"))
-                && serde_json::from_str::<serde_json::Value>(&raw)
-                    .map(|value| value.get("outcome").is_some())
-                    .unwrap_or(false)
-            {
-                terminal = true;
+            if !terminal {
+                terminal = read_terminal_outcome(&outcome_path);
             }
-            if !gone {
-                match self.transport.process_gone(record.pid) {
-                    Ok(true) => gone = true,
-                    Ok(false) => {}
-                    Err(e) => {
-                        residue.push(format!(
-                            "owned product pid {} reap unreadable ({e}); residue: product stop unverified",
-                            record.pid
-                        ));
-                        return false;
+            match self.transport.process_gone(record.pid) {
+                Ok(true) => {
+                    if terminal || read_terminal_outcome(&outcome_path) {
+                        return true;
                     }
+                    residue.push(format!(
+                        "owned product pid {} exited without outcome.json terminal evidence; residue: completion unproven",
+                        record.pid
+                    ));
+                    return false;
                 }
-            }
-            if terminal && gone {
-                break;
-            }
-            if gone {
-                // Exited without terminal evidence: none will appear.
-                break;
+                Ok(false) => {}
+                Err(e) => {
+                    residue.push(format!(
+                        "owned product pid {} reap unreadable ({e}); residue: product stop unverified",
+                        record.pid
+                    ));
+                    return false;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -1955,9 +1869,6 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 "owned product pid {} published no outcome.json terminal evidence past the deadline; residue: completion unproven",
                 record.pid
             ));
-        }
-        if gone {
-            return terminal;
         }
         // Still present: re-verify the bound identity before the exact-PID
         // terminate. A drifted PID (relaunch or PID reuse) is never
@@ -2020,7 +1931,11 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// Product-owned launch logs, terminal outcome and private store are
     /// removed only when product absence is proven (the owned stop reaped
     /// and no pending product launch); otherwise they stay as residue.
-    fn finish_inner(&mut self) -> TeardownReport {
+    ///
+    /// `receipt_policy` scopes receipt removal: an explicit finish may clear
+    /// it, the unwind backstop never does. The residue artifact is written
+    /// here exactly once for both callers.
+    fn finish_inner(&mut self, receipt_policy: ReceiptPolicy) -> TeardownReport {
         let mut residue = Vec::new();
         // 0. Launched-but-unbound runs: any post-open/pre-bind failure
         // (launch spawn, announcement timeout, bundle mismatch, unreadable
@@ -2203,21 +2118,29 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                     .to_owned(),
             );
         }
-        let spaces_ready = spaces_ready
+        let mut spaces_ready = spaces_ready
             && (!self.detached_acceptance_cleanup
-                || owners_absent
-                    && current_restored
-                    && mc_ready
-                    && self.owned_spaces.iter().all(|&(_, sid)| {
-                        self.transport
-                            .space_require_owned_empty(sid)
-                            .map_err(|e| {
-                                residue.push(format!(
-                                    "owned Space {sid}: pre-removal occupancy proof refused ({e}); no owned Spaces removed"
-                                ));
-                            })
-                            .is_ok()
-                    }));
+                || (owners_absent && current_restored && mc_ready));
+        // Preflight every registered Space before removing any: a refused
+        // occupancy proof holds the whole set, and each refusal is named so
+        // receipt-bound recovery can find it.
+        let mut occupancy_refused = Vec::new();
+        if self.detached_acceptance_cleanup && spaces_ready {
+            for &(_, sid) in &self.owned_spaces {
+                if let Err(e) = self.transport.space_require_owned_empty(sid) {
+                    residue.push(format!(
+                        "owned Space {sid}: pre-removal occupancy proof refused ({e}); no owned Spaces removed"
+                    ));
+                    occupancy_refused.push(sid);
+                }
+            }
+            spaces_ready = occupancy_refused.is_empty();
+        }
+        // Name every unproved registered Space before any skip or stop: the
+        // residue is the only persisted record receipt-bound recovery can
+        // read. A detached refusal stops further attempts; a later Space is
+        // never removed once the set's earlier proof failed.
+        let mut stopped_after = None;
         for &(display, sid) in &self.owned_spaces {
             if !mc_ready {
                 residue.push(format!(
@@ -2226,6 +2149,17 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 continue;
             }
             if !spaces_ready {
+                if !occupancy_refused.contains(&sid) {
+                    residue.push(format!(
+                        "owned Space {sid}: aggregate readiness or another Space's occupancy proof refused; never removed"
+                    ));
+                }
+                continue;
+            }
+            if let Some(first) = stopped_after {
+                residue.push(format!(
+                    "owned Space {sid}: not attempted after Space {first} removal refusal; never removed"
+                ));
                 continue;
             }
             let removal_proved = match remove_owned_space_typed(&mut *self.transport, display, sid) {
@@ -2246,12 +2180,19 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 mc_ready = false;
             }
             if self.detached_acceptance_cleanup && !removal_proved {
-                break;
+                stopped_after = Some(sid);
             }
         }
-        // 6. Stop the awake companion (exact child, reaped).
+        // 6. Stop the awake companion (exact child, reaped). An unreaped
+        // or refused stop is residue; it can never be a clean finish.
         let caffeinate_reaped = match self.transport.awake_stop() {
-            Ok(reaped) => reaped,
+            Ok(true) => true,
+            Ok(false) => {
+                residue.push(
+                    "awake companion not reaped; residue: companion process unreaped".to_owned(),
+                );
+                false
+            }
             Err(e) => {
                 residue.push(format!("awake companion stop refused: {e}"));
                 false
@@ -2312,21 +2253,23 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 ));
             }
         }
-        // 9. Receipt and evidence: a clean full restoration removes the
-        // blocking receipt. Non-evidence cleanup runs first, so a cleanup
-        // refusal leaves real residue *and* the receipt together; the
-        // receipt only removes once nothing residue-like remains. Restart
-        // legs retain both lifetimes' launch evidence as auditable
-        // non-native residue: that is reported factual data, not an unsafe
-        // native result, so it never keeps the blocking receipt and
-        // independent legs stay unblocked.
+        // 9. Receipt and evidence: a clean full restoration (including the
+        // reaped awake companion) removes the blocking receipt. Non-evidence
+        // cleanup runs first, so a cleanup refusal leaves real residue *and*
+        // the receipt together; the receipt only removes once nothing
+        // residue-like remains. Restart legs retain both lifetimes' launch
+        // evidence as auditable non-native residue: that is reported factual
+        // data, not an unsafe native result, so it never keeps the blocking
+        // receipt and independent legs stay unblocked. The unwind backstop
+        // passes `Retain`: only an explicit finish may clear a receipt.
         let restored_clean = product_absent
             && current_restored
             && pointer_restored != Some(false)
             && !mismatches.iter().any(BaselineMismatch::is_blocking)
+            && caffeinate_reaped
             && residue.is_empty();
         let mut receipt_retained = true;
-        if restored_clean {
+        if receipt_policy == ReceiptPolicy::RemoveWhenRestored && restored_clean {
             match remove_baseline_receipt(&self.receipt_path) {
                 Ok(()) => receipt_retained = false,
                 Err(e) => residue.push(format!("receipt removal refused: {e}")),
@@ -2337,28 +2280,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             .as_ref()
             .map(|record| retained_product_evidence_paths(&record.run_dir))
             .unwrap_or_default();
-        let clean = restored_clean && !receipt_retained && residue.is_empty();
-        if !clean {
-            write_residue_artifact(
-                &self.receipt_path,
-                self.generation,
-                &TeardownReport {
-                    generation: self.generation,
-                    product_reaped: product_absent,
-                    current_restored,
-                    pointer_restored,
-                    restored: restored.clone(),
-                    mismatches: mismatches.clone(),
-                    residue: residue.clone(),
-                    caffeinate_reaped,
-                    owned_reaped: owned_reaped.clone(),
-                    receipt_retained: true,
-                    product_outcome: self.product_outcome.clone(),
-                    evidence_retained: evidence_retained.clone(),
-                },
-            );
-        }
-        TeardownReport {
+        let mut report = TeardownReport {
             generation: self.generation,
             product_reaped: product_absent,
             current_restored,
@@ -2371,7 +2293,13 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             receipt_retained,
             product_outcome: self.product_outcome.clone(),
             evidence_retained,
+        };
+        if !restored_clean || receipt_retained || !report.residue.is_empty() {
+            report.receipt_retained = true;
+            write_residue_artifact(&self.receipt_path, &report);
+            report.receipt_retained = receipt_retained;
         }
+        report
     }
 
     /// Finish the leg: revoke the admission, run the full teardown pipeline,
@@ -2379,12 +2307,13 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// metadata-only residue JSON.
     pub fn finish(mut self) -> Result<TeardownReport, (i32, String)> {
         self.admission_live.set(false);
-        let report = self.finish_inner();
+        let report = self.finish_inner(ReceiptPolicy::RemoveWhenRestored);
         self.finished = true;
         let clean = report.product_reaped
             && report.current_restored
             && report.pointer_restored != Some(false)
             && !report.mismatches.iter().any(BaselineMismatch::is_blocking)
+            && report.caffeinate_reaped
             && report.residue.is_empty()
             && !report.receipt_retained;
         if !clean {
@@ -2411,11 +2340,20 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     }
 }
 
+/// One parsed terminal-body read: true only when `outcome.json` is readable
+/// JSON carrying an `outcome` field. A missing or partial body proves
+/// nothing and is never synthesized.
+fn read_terminal_outcome(outcome_path: &Path) -> bool {
+    std::fs::read_to_string(outcome_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|value| value.get("outcome").is_some())
+}
+
 /// Persist the residue artifact beside the receipt (best-effort; failures
 /// are silent here because the receipt itself is always retained on unclean
 /// ends, so no evidence is lost).
-fn write_residue_artifact(receipt_path: &Path, generation: u64, report: &TeardownReport) {
-    let _ = generation;
+fn write_residue_artifact(receipt_path: &Path, report: &TeardownReport) {
     if let Some(dir) = receipt_path.parent() {
         let path = dir.join(RESIDUE_FILE_NAME);
         if let Ok(json) = serde_json::to_string(report) {
@@ -2427,22 +2365,14 @@ fn write_residue_artifact(receipt_path: &Path, generation: u64, report: &Teardow
 impl<T: LegTransport> Drop for LiveLeg<'_, T> {
     fn drop(&mut self) {
         // Backstop for unwind/interrupt paths that skip `finish`: revoke
-        // first, then run the same full pipeline best-effort. Outcomes are
-        // unreportable here except through the persisted residue artifact
-        // plus the retained receipt; this path never claims proof. Never
-        // panics.
+        // first, then run the same full pipeline best-effort. The retained
+        // receipt policy means this path never deletes evidence even when
+        // its restoration succeeds; `finish_inner` is the single place that
+        // persists the residue artifact, so Drop never writes it twice.
+        // Never panics.
         if !self.finished {
             self.admission_live.set(false);
-            let report = self.finish_inner();
-            let clean = report.product_reaped
-                && report.current_restored
-                && report.pointer_restored != Some(false)
-                && !report.mismatches.iter().any(BaselineMismatch::is_blocking)
-                && report.residue.is_empty()
-                && !report.receipt_retained;
-            if !clean {
-                write_residue_artifact(&self.receipt_path, self.generation, &report);
-            }
+            let _ = self.finish_inner(ReceiptPolicy::Retain);
             self.finished = true;
         }
     }
@@ -2518,6 +2448,12 @@ mod tests {
         shutdown_product_absent: RefCell<Option<bool>>,
         shutdown_retain_evidence: RefCell<Option<bool>>,
         gone: HashMap<u32, Result<bool, String>>,
+        /// Writes a terminal `outcome.json` body the first time the modeled
+        /// liveness probe reports this PID gone. Models a product that
+        /// publishes its terminal evidence and exits in the same instant:
+        /// the exit response is the deterministic publish point, never a
+        /// timing-racy thread.
+        outcome_on_gone: Option<(u32, PathBuf)>,
         pointer: (f64, f64),
         warp_refused: bool,
         awake_stop_reaped: bool,
@@ -2545,6 +2481,7 @@ mod tests {
                 shutdown_product_absent: RefCell::new(None),
                 shutdown_retain_evidence: RefCell::new(None),
                 gone: HashMap::new(),
+                outcome_on_gone: None,
                 pointer: (10.0, 10.0),
                 warp_refused: false,
                 awake_stop_reaped: true,
@@ -2753,11 +2690,26 @@ mod tests {
         }
         fn process_gone(&mut self, pid: u32) -> Result<bool, String> {
             self.order.borrow_mut().push("reap");
-            match self.gone.get(&pid) {
+            let result = match self.gone.get(&pid) {
                 None => Ok(true),
                 Some(Ok(gone)) => Ok(*gone),
                 Some(Err(e)) => Err(e.clone()),
+            };
+            // The liveness answer is the deterministic publish point: the
+            // product wrote its terminal body as it exited, so the leg must
+            // be able to observe both from one exit response.
+            if result == Ok(true)
+                && let Some((target, dir)) = self.outcome_on_gone.clone()
+                && target == pid
+            {
+                std::fs::write(
+                    dir.join("outcome.json"),
+                    "{\"outcome\":\"completed\",\"shutdown_clean\":true}",
+                )
+                .expect("scripted outcome writes");
+                self.outcome_on_gone = None;
             }
+            result
         }
         fn awake_start(&mut self, _seconds: u64) -> Result<(), String> {
             self.order.borrow_mut().push("awake-start");
@@ -3375,6 +3327,60 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_occupancy_refusal_names_every_registered_space() {
+        // One refused occupancy proof holds the whole set: every registered
+        // Space must be named in the retained residue so receipt-bound
+        // recovery can find it, including those never attempted.
+        let dir = test_dir("detached-owned-space-occupied-all");
+        let mut transport = ScriptLeg::passing(dir.clone());
+        transport.spaces[0].extend([555, 556, 557]);
+        transport.occupied_sid = Some(556);
+        let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+        leg.note_detached_acceptance();
+        for sid in [555, 556, 557] {
+            leg.note_owned_space(0, sid);
+        }
+        let error = leg
+            .finish()
+            .expect_err("occupied Space blocks the whole set");
+        let body: serde_json::Value = serde_json::from_str(&error.1).expect("teardown JSON");
+        let mut named = crate::owned_recovery::owned_sids_in_residue(&body);
+        named.sort_unstable();
+        assert_eq!(named, vec![555, 556, 557], "residue names every Space");
+        let order = transport.order.borrow();
+        assert_eq!(order.iter().filter(|&&event| event == "empty").count(), 3);
+        assert!(!order.contains(&"remove"), "no removal was attempted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_removal_refusal_names_later_skipped_registrations() {
+        // A detached removal refusal stops further attempts but must still
+        // name every later registered Space in the residue.
+        let dir = test_dir("detached-owned-space-remove-refused-all");
+        let mut transport = ScriptLeg::passing(dir.clone());
+        transport.spaces[0].extend([555, 556, 557]);
+        transport.fail_space_at = Some("remove");
+        let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+        leg.note_detached_acceptance();
+        for sid in [555, 556, 557] {
+            leg.note_owned_space(0, sid);
+        }
+        let error = leg.finish().expect_err("first removal refused");
+        let body: serde_json::Value = serde_json::from_str(&error.1).expect("teardown JSON");
+        let mut named = crate::owned_recovery::owned_sids_in_residue(&body);
+        named.sort_unstable();
+        assert_eq!(named, vec![555, 556, 557], "residue names every Space");
+        let order = transport.order.borrow();
+        assert_eq!(
+            order.iter().filter(|&&event| event == "remove").count(),
+            1,
+            "no further removal attempt after the refusal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fullscreen_teardown_closes_only_when_presence_is_proved() {
         let close_calls = Cell::new(0);
         for (present, closed, expected_calls) in [
@@ -3422,6 +3428,58 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&residue_path).expect("residue reads"))
                 .expect("residue parses");
         assert!(residue.get("mismatches").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_keeps_receipt_after_best_effort_restoration() {
+        // Unwind cleanup retains the receipt even when its best-effort
+        // restoration is clean: only an explicit finish may remove it.
+        let dir = test_dir("drop-retains");
+        let receipt = dir.join(crate::live_baseline::BASELINE_FILE_NAME);
+        let residue_path = dir.join(RESIDUE_FILE_NAME);
+        {
+            let mut transport = ScriptLeg::passing(dir.clone());
+            let _leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+        }
+        assert!(receipt.exists(), "Drop never removes the receipt");
+        assert!(residue_path.exists(), "Drop persists one residue artifact");
+        let residue: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&residue_path).expect("residue reads"))
+                .expect("residue parses");
+        assert_eq!(
+            residue["receipt_retained"],
+            serde_json::json!(true),
+            "the shared evidence path reports the retained receipt"
+        );
+        assert_eq!(residue["residue"], serde_json::json!([]));
+        assert_eq!(residue["caffeinate_reaped"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreaped_awake_companion_keeps_receipt() {
+        // An explicit finish requires the awake companion reaped: Ok(false)
+        // records concrete residue and retains the receipt.
+        let dir = test_dir("awake-unreaped");
+        let mut transport = ScriptLeg::passing(dir.clone());
+        transport.awake_stop_reaped = false;
+        let leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+        let error = leg
+            .finish()
+            .expect_err("unreaped companion cannot finish clean");
+        let body: serde_json::Value = serde_json::from_str(&error.1).expect("teardown JSON");
+        assert_eq!(body["caffeinate_reaped"], serde_json::json!(false));
+        assert_eq!(body["receipt_retained"], serde_json::json!(true));
+        assert!(
+            body["residue"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry
+                    .as_str()
+                    .is_some_and(|text| text.contains("awake companion not reaped")))),
+            "unreaped companion residue: {body}"
+        );
+        assert!(dir.join(crate::live_baseline::BASELINE_FILE_NAME).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4402,6 +4460,40 @@ mod tests {
         let err = leg.finish().unwrap_err();
         assert!(err.1.contains("outcome.json"), "unexpected: {}", err.1);
         assert!(dir.join(crate::live_baseline::BASELINE_FILE_NAME).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ls_product_reads_terminal_outcome_published_at_exit() {
+        // The liveness probe may report the exit in the same response that
+        // makes the terminal body visible. One read after the first gone
+        // answer proves completion; no extra wait follows the exit.
+        let dir = test_dir("ls-product-outcome-at-exit");
+        let product = dir.join("product");
+        std::fs::create_dir_all(&product).expect("product dir creates");
+        let mut transport = ScriptLeg::passing(dir.clone());
+        transport.gone.insert(4244, Ok(true));
+        transport.outcome_on_gone = Some((4244, product.clone()));
+        let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+        leg.register_product_ls(ProductRecord {
+            pid: 4244,
+            exe: "/probe-exe".to_owned(),
+            launch: "launch-product".to_owned(),
+            run_dir: product.clone(),
+            launch_services: true,
+        })
+        .expect("LS product registers");
+        let report = leg
+            .finish()
+            .expect("terminal evidence published at exit is observed");
+        assert_eq!(
+            report.product_outcome,
+            Some(serde_json::json!({
+                "outcome": "completed",
+                "shutdown_clean": true
+            }))
+        );
+        assert!(!dir.join(crate::live_baseline::BASELINE_FILE_NAME).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

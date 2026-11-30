@@ -8718,7 +8718,7 @@ mod macos {
                 let mut description = indicator_accessibility_description(&accessible);
                 if let Some((notice, _)) = &self.native_capability_notice {
                     if !description.is_empty() {
-                        description.push_str(". ");
+                        description.push(' ');
                     }
                     description.push_str(notice);
                 }

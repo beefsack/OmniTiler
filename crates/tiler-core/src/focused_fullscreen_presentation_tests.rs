@@ -15,10 +15,10 @@ use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_members::MemberState;
 use crate::world_presentation::{GroupHideReason, PresentationUnderlay};
 use crate::world_report::{
-    BorderHideReasonV4, BorderPresentationV4, DetachedRef, NativeObservation, NativeOccupancy,
-    NativeWorkspaceFact, PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4,
-    ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4,
-    WorldReportV4,
+    BorderHideReasonV4, BorderPresentationV4, DetachedRef, HeldWindowRow, NativeObservation,
+    NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4, PresentationPagerFrameV4,
+    PresentationRowV4, RowDiagnosticKind, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact,
+    WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -344,6 +344,14 @@ fn native_observation(
             .collect(),
         current_known: true,
         detached_current: detached.map(|surface| detached_ref(output, surface)),
+    }
+}
+
+/// Drop one lifetime's fresh pager source so the retained frame decides.
+fn without_pager_frame(report: &mut WorldReportV4, window: &str) {
+    if let PresentationRowV4::Valid(ingress) = &mut report.presentation {
+        ingress.pager_order.retain(|id| id.0 != window);
+        ingress.pager_frames.retain(|row| row.window.0 != window);
     }
 }
 
@@ -793,6 +801,217 @@ fn detached_output_keeps_unhighlighted_ring_and_excludes_member_miniature() {
     assert!(
         painted.contains(&&WindowId("win-c".to_owned())),
         "the focused ordinary output keeps its content, got {painted:?}"
+    );
+}
+
+#[test]
+fn detached_output_suppresses_ordinary_sibling_miniatures() {
+    // A detached current covers the whole Desktop even when focus lives on
+    // another display: the output keeps its selectable ring and occupancy
+    // but paints no miniatures, including an ordinary non-detached sibling
+    // whose frame is perfectly readable. The detached member itself is
+    // omitted from this observation, so only the native detached current
+    // identifies the cover. Unrelated outputs keep content.
+    let mut engine = detached_engine();
+    seed_detached_scene(&mut engine);
+    engine.world.workspace.members.insert(
+        WindowId("win-t".to_owned()),
+        MemberState {
+            home: DomainKey {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId("ws-away".to_owned()),
+            },
+            floating: false,
+            minimized: false,
+            geometry: None,
+        },
+    );
+    let mut pending = report(
+        1,
+        1,
+        vec![fact("win-t", "out-a", 330), fact("win-c", "out-b", 800)],
+        "win-c",
+        None,
+        None,
+        ingress("win-c"),
+    );
+    pending.native = vec![
+        native_observation("out-a", &["n-home", "n-away"], None, Some("fullscreen-396")),
+        native_observation("out-b", &["n-b"], Some("n-b"), None),
+    ];
+    // The detached member's fact is withheld as a held row: only the native
+    // detached current and the retained membership identify it.
+    pending.held_windows = vec![HeldWindowRow {
+        window: WindowId("win-fs".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    let reply = accepted(&mut engine, &pending);
+    assert_eq!(reply.presentation.suspended_output, None);
+    let detached_output = reply
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-a")
+        .expect("the detached output keeps its ring");
+    let rows: Vec<(&str, bool)> = detached_output
+        .workspaces
+        .iter()
+        .map(|workspace| (workspace.id.as_str(), workspace.occupied))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![("ws-home", true), ("ws-away", true), ("ws-1", false)],
+        "the ring keeps its member occupancy and trailing spare"
+    );
+    assert!(
+        detached_output
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.windows.is_empty()),
+        "a detached current hides every miniature on the output: {:?}",
+        detached_output.workspaces
+    );
+    assert!(
+        detached_output
+            .workspaces
+            .iter()
+            .all(|workspace| !workspace.current && !workspace.contains_focused),
+        "the detached Desktop stays unhighlighted: {:?}",
+        detached_output.workspaces
+    );
+    let focused = reply
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-b")
+        .expect("the unrelated output keeps its screen");
+    let painted: Vec<&WindowId> = focused
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.windows.iter().map(|window| &window.window))
+        .collect();
+    assert!(
+        painted.contains(&&WindowId("win-c".to_owned())),
+        "the unrelated output keeps its content, got {painted:?}"
+    );
+}
+
+#[test]
+fn detached_frame_ingress_never_caches_or_leaks_after_cover_clears() {
+    // Each observation's fresh pager frame is cached for later omissions.
+    // A positively identified detached member must not cache its detached
+    // (fullscreen-sized) frame: once the detached current clears, an omitted
+    // fresh source would otherwise repaint the stale fullscreen rectangle.
+    let mut engine = detached_engine();
+    seed_detached_scene(&mut engine);
+    let small = rect(0, 0, 40, 90);
+    let big = rect(0, 0, 800, 600);
+    let seeded_ordinary = accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            vec![fact("win-fs", "out-a", 0), fact("win-c", "out-b", 800)],
+            "win-c",
+            None,
+            None,
+            ingress("win-c"),
+        ),
+    );
+    assert_eq!(
+        seeded_ordinary
+            .presentation
+            .pager
+            .iter()
+            .flat_map(|screen| screen.workspaces.iter())
+            .flat_map(|workspace| workspace.windows.iter())
+            .find(|window| window.window.0 == "win-fs")
+            .map(|window| window.frame),
+        Some(small)
+    );
+
+    let mut detached = report(
+        2,
+        2,
+        vec![
+            WindowFact {
+                rect: Some(big),
+                ..detached_window_fact("win-fs", "out-a", "fullscreen-396", 0)
+            },
+            fact("win-c", "out-b", 800),
+        ],
+        "win-c",
+        None,
+        None,
+        ingress("win-c"),
+    );
+    detached.native = vec![
+        native_observation("out-a", &["n-home", "n-away"], None, Some("fullscreen-396")),
+        native_observation("out-b", &["n-b"], Some("n-b"), None),
+    ];
+    let covered = accepted(&mut engine, &detached);
+    let cached = engine
+        .world
+        .presentation
+        .live_v4
+        .get(&WindowId("win-fs".to_owned()))
+        .copied();
+    assert_ne!(
+        cached,
+        Some(big),
+        "detached frame ingress is never cached, got {cached:?}"
+    );
+    let out_a = covered
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-a")
+        .expect("the detached output keeps its ring");
+    assert!(
+        out_a
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.windows.is_empty()),
+        "the detached cover hides the output's miniatures: {:?}",
+        out_a.workspaces
+    );
+
+    // Cover clears while the adapter omits this lifetime's fresh source:
+    // only the retained ordinary frame may paint.
+    let mut cleared = report(
+        3,
+        3,
+        vec![fact("win-fs", "out-a", 0), fact("win-c", "out-b", 800)],
+        "win-c",
+        None,
+        None,
+        ingress("win-c"),
+    );
+    cleared.native = vec![
+        native_observation("out-a", &["n-home", "n-away"], Some("n-home"), None),
+        native_observation("out-b", &["n-b"], Some("n-b"), None),
+    ];
+    without_pager_frame(&mut cleared, "win-fs");
+    let restored = accepted(&mut engine, &cleared);
+    let painted = restored
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-a")
+        .expect("the covered output is a Desktop again")
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.windows.iter())
+        .find(|window| window.window.0 == "win-fs")
+        .map(|window| window.frame);
+    assert_eq!(
+        painted,
+        Some(small),
+        "a stale detached frame must not leak after the cover clears"
     );
 }
 

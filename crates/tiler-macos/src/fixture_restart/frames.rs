@@ -322,13 +322,17 @@ pub(crate) fn runtime_started_seen(raw: &str) -> bool {
 /// Bounded poll for the product's runtime-started stderr record. The
 /// `tilestarted` announcement is printed before runtime startup, so this is
 /// the earliest honest point to begin frame settlement. A log that never
-/// arrives refuses rather than capturing pre-runtime frames.
+/// arrives refuses rather than capturing pre-runtime frames; a latched
+/// SIGINT/SIGTERM refuses before any capture.
 #[cfg(target_os = "macos")]
 pub(crate) fn await_product_runtime_started(product_dir: &Path) -> Result<(), (i32, String)> {
     let log = product_dir.join("stderr.log");
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_millis(RESTART_PRODUCT_START_DEADLINE_MS);
     loop {
+        if crate::space_drag_diag_live::diag_interrupted() {
+            return Err(interrupted_restart_refusal());
+        }
         if let Ok(raw) = std::fs::read_to_string(&log)
             && runtime_started_seen(&raw)
         {

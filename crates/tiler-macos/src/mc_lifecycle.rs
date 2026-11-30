@@ -1221,17 +1221,6 @@ pub(crate) mod live {
         )
     }
 
-    /// Ordinary fixture goto: keep the existing AX-only open policy.
-    pub(crate) fn fixture_goto_pinned(
-        sid: u64,
-        pin: (usize, u32, &str),
-        prior: &TopologySnapshot,
-        budget: &mut ActionBudget,
-        fixture_source: impl FnOnce() -> Result<(), String>,
-    ) -> Result<super::PressOutcome, McError> {
-        mc_goto_pinned_after(sid, pin, prior, budget, false, fixture_source, None)
-    }
-
     /// Signed detached acceptance fixture goto with the same 8 s dual-source
     /// open as the native detached selection. AX alone authorizes progress.
     pub(crate) fn fixture_acceptance_goto_pinned(

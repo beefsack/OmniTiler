@@ -37,6 +37,7 @@
 - Detached selection is focusless. Correlate each output independently by `(op,out)`; settle only with fresh exact physical current and membership, or an accepted exact post and an adapter-bracketed read of the frozen member. No retries or automatic member writes. Historical proof does not seed implicit focus; fresh coherent physical and trustworthy foreground reads can release that guard. Explicit R14 remains separate.
 - Adopt the [closed v4 shape](../porting/world-contract.md#native-observation) in place across core, broker, codecs, adapters and active fixtures; no old-shape defaults. Historical bytes stay frozen. KDE and Windows declare false. macOS advertises the capability for explicit selection after signed acceptance of redundant refusal, Away, and Return with no member setter calls. Split View is a separate live gate.
 - macOS capture joins the fullscreen SID to one exact display row and the member to the same lifetime's singleton native Space read. For an AX-absent parked member, a fresh owner-matched CG/SLS read can refresh only an already-observed fullscreen lifetime on the same SID; it never creates Desktop membership or setter authority. Geometry alone never supplies detached membership.
+- Status: active for explicit macOS selection, 2026-11-29; Split View acceptance is separate.
 - Evidence: [reviewed fullscreen-return proposal](../changes/macos-fullscreen-return-core-proposal.md), [signed product acceptance](../changes/macos-fullscreen-probe.md#signed-review-3-acceptance).
 
 ### v4 world contract phase-0c approval

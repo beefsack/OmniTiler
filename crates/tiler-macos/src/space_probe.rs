@@ -780,12 +780,16 @@ impl NativeSpaces for LiveNativeSpaces {
     fn space_remove_owned(&mut self, sid: u64) -> Result<McLegState, String> {
         let mut budget = self.budget();
         let mut dispatched = false;
-        crate::owned_recovery::remove_owned_sid_typed(sid, &mut budget, false, &mut dispatched)
-            .map(|(_, close)| McLegState {
-                closed: close.is_none(),
-                shortfall: close,
-            })
-            .map_err(|e| format!("remove Space {sid} refused ({e})"))
+        crate::owned_recovery::remove_owned_sid(
+            crate::owned_recovery::OwnedSpaceClaim::ActiveRegistration(sid),
+            &mut budget,
+            &mut dispatched,
+        )
+        .map(|(_, close)| McLegState {
+            closed: close.is_none(),
+            shortfall: close,
+        })
+        .map_err(|e| format!("remove Space {sid} refused ({e})"))
     }
 
     fn mc_present(&mut self) -> Option<bool> {

@@ -8,14 +8,16 @@
 use tiler_core::boundary::CoreCommand;
 use tiler_core::directional::{OutputId, WindowId};
 use tiler_core::geometry::Rect;
+use tiler_core::ids::DetachedSurfaceId;
 use tiler_core::intent_data::{IntentData, encode_intent_data};
 use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::{
     AdmissionGateDecision, CoreAdmissionGate, PreflightGateFacts, WorldEngine, WorldOutcome,
 };
 use tiler_core::world_report::{
-    FocusRequestCause, FrameSetter, PresentationIngressV4, PresentationRowV4, ScreenReport,
-    StateAttempt, StateProperty, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4,
+    DetachedRef, FocusRequestCause, FrameSetter, NativeObservation, NativeOccupancy,
+    NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4, ScreenReport, StateAttempt,
+    StateProperty, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4,
     WorldReportV4,
 };
 use tiler_protocol::world_admission::ProtocolAdmissionGate;
@@ -23,7 +25,10 @@ use tiler_protocol::world_admission_sizing::{
     MAX_STATE_ATTEMPT_DIAGNOSTIC_BYTES, MAX_TARGET_LANES_PER_WINDOW, max_intent_desired_bound,
     max_intent_save_bound_v4, reply_upper_bound_v4, report_estimate_v4,
 };
-use tiler_protocol::world_protocol::{WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BYTES};
+use tiler_protocol::world_protocol::{
+    CursorHitWire, DecodedReportV4, GestureIngressWire, ReportWireOptionals, WORLD_MAX_REPLY_BYTES,
+    WORLD_MAX_REQUEST_BYTES, encode_report_v4,
+};
 use tiler_protocol::world_reply_write::count_reply_v4_bytes;
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -619,5 +624,85 @@ fn explicit_focus_with_newcomer_fits_preflight_reserve_and_canonical_count() {
     assert!(
         actual <= pre_bound,
         "canonical reply {actual} fits pre-mutation bound {pre_bound}"
+    );
+}
+
+#[test]
+fn detached_fields_are_counted_in_report_estimate() {
+    let surface = "a".repeat(128);
+    let detached = DetachedRef {
+        output: OutputId("out-a".to_owned()),
+        surface: DetachedSurfaceId::parse(&surface).expect("128-byte surface id"),
+    };
+    let native_row = |current_known: bool, detached_current: bool| NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: vec!["native-a".to_owned()],
+        current_native: None,
+        occupancy: vec![NativeOccupancy {
+            native: "native-a".to_owned(),
+            count: None,
+        }],
+        current_known,
+        detached_current: detached_current.then(|| detached.clone()),
+    };
+    let encode = |report: &WorldReportV4| {
+        let decoded = DecodedReportV4 {
+            report: report.clone(),
+            wire: ReportWireOptionals {
+                cursor_hit: CursorHitWire::Absent,
+                monotonic_ms_present: false,
+                creation_attempts_present: false,
+                gesture_ingress: GestureIngressWire::Absent,
+            },
+            property_attempt_order: Vec::new(),
+            creation_receipts: Vec::new(),
+            residual: None,
+        };
+        encode_report_v4(&decoded).expect("fullscreen report encodes")
+    };
+
+    let mut full = report(
+        1,
+        vec![WindowFact {
+            fullscreen: Some(true),
+            native_workspace: NativeWorkspaceFact::Null,
+            detached_surface: Some(detached.clone()),
+            ..fact("win-a", "out-a", 0)
+        }],
+    );
+    full.native = vec![native_row(true, true)];
+    let wire = encode(&full);
+    let estimate = report_estimate_v4(&full);
+    assert!(
+        estimate >= wire.len(),
+        "estimate {estimate} covers canonical wire {}",
+        wire.len()
+    );
+
+    let mut no_window_ref = full.clone();
+    no_window_ref.windows[0].detached_surface = None;
+    let no_window_ref_wire = encode(&no_window_ref);
+    assert_eq!(
+        estimate - report_estimate_v4(&no_window_ref),
+        wire.len() - no_window_ref_wire.len(),
+        "window detached surface width"
+    );
+
+    let mut no_native_ref = full.clone();
+    no_native_ref.native[0].detached_current = None;
+    let no_native_ref_wire = encode(&no_native_ref);
+    assert_eq!(
+        estimate - report_estimate_v4(&no_native_ref),
+        wire.len() - no_native_ref_wire.len(),
+        "native detached current width"
+    );
+
+    let mut gap = no_native_ref.clone();
+    gap.native[0].current_known = false;
+    let gap_wire = encode(&gap);
+    assert_eq!(
+        report_estimate_v4(&gap) - report_estimate_v4(&no_native_ref),
+        gap_wire.len() - no_native_ref_wire.len(),
+        "current known bool width"
     );
 }

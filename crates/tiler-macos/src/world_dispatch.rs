@@ -50,51 +50,6 @@ use crate::world_runtime::{
 };
 use crate::world_sequencer::{CloseEnvelope, ReplyVerdict, RequestTicket, command_operation_id};
 
-/// One-shot ordinary float issuance hold (fixture controller only).
-///
-/// Matches only a rect-less `ToggleFloat` on the ordinary ticket lane with no
-/// gesture ingress, then claims the configured occurrence from the
-/// fixture-gated in-memory hold. On the single claimed occurrence it skips
-/// [`consume_world_reply`] — the existing held-emission shape: core already
-/// applied the command and the sequencer already accepted it, but this
-/// adapter never reaches its frame lane. A later observation-only reply
-/// republishes the retained operation and converges. Every non-matching or
-/// later reply is unchanged.
-fn fixture_holding_ordinary_float(
-    shared: &Arc<Mutex<Shared>>,
-    command: Option<&WorldCommand>,
-    command_seq: Option<u64>,
-    ordinary_ticket_without_gesture: bool,
-) -> bool {
-    if !ordinary_ticket_without_gesture {
-        return false;
-    }
-    let Some(WorldCommand::Operation(CoreCommand::ToggleFloat {
-        float_rect: None, ..
-    })) = command
-    else {
-        return false;
-    };
-    let hold = lock_shared(shared).config.fixture_reply_hold.clone();
-    let Some(hold) = hold else {
-        return false;
-    };
-    if !hold.claim_ordinary_float() {
-        return false;
-    }
-    match command_seq {
-        Some(seq) => eprintln!(
-            "tiler-macos fixture float reply held occurrence={} command_seq={seq}",
-            hold.occurrence()
-        ),
-        None => eprintln!(
-            "tiler-macos fixture float reply held occurrence={} command_seq=-",
-            hold.occurrence()
-        ),
-    }
-    true
-}
-
 /// Static reply token for the ring (`emit` needs `&'static str`): every
 /// production op/outcome pair is enumerated, so no per-reply allocation or
 /// leak carries diagnostics.
@@ -1389,18 +1344,24 @@ fn plan_stale_detached_fence(
 /// previewed output/workspace/member/surface. A Home/Desktop view, a missing
 /// or different destination, a changed member, or a newly targeted still
 /// stale sibling home (without probing it) rejects the candidate before core
-/// adoption and before any native product.
+/// adoption and before any native product. An already-exact-current target
+/// legitimately needs no View flight: the candidate's own redundant marker
+/// may stand in only when it names exactly the proved surface and member and
+/// the command correlates no transfer at all.
 pub(crate) fn stale_detached_candidate_guard(
     reply: &WorldReplyV4,
     command_seq: u64,
     homes: &BTreeSet<DomainKey>,
     proof: Option<&StaleDetachedInjection>,
+    marker: Option<&tiler_core::world_report::DetachedDestination>,
 ) -> Result<(), ()> {
     let mut proved_view = false;
+    let mut correlated_transfers = 0usize;
     for row in &reply.transfers {
         if row.command_seq != Some(command_seq) {
             continue;
         }
+        correlated_transfers += 1;
         let key = DomainKey {
             output: row.target_output.clone(),
             workspace: WorkspaceId(row.target_workspace.clone()),
@@ -1436,11 +1397,23 @@ pub(crate) fn stale_detached_candidate_guard(
             return Err(());
         }
     }
-    if proof.is_some() && !proved_view {
+    if let Some(proof) = proof
+        && !proved_view
+    {
         // A proved stale target must produce exactly the correlated detached
-        // View this ticket; no transfer (or none for this target) is a
-        // missing claim, never an accepted Home selection.
-        return Err(());
+        // View this ticket, unless core itself certifies the target was
+        // already exact-current: then only the identical marker destination
+        // with zero command-correlated transfers stands in. Anything else is
+        // a missing claim, never an accepted Home selection.
+        let exact_redundant = correlated_transfers == 0
+            && marker.is_some_and(|marker| {
+                marker.surface == proof.detached
+                    && marker.member == proof.window
+                    && marker.surface.output == proof.home.output
+            });
+        if !exact_redundant {
+            return Err(());
+        }
     }
     Ok(())
 }
@@ -1511,9 +1484,6 @@ fn dispatch_ticket_inner(
     let select_operation: Option<String> = command_is_select
         .then(|| ticket.command_seq.map(command_operation_id))
         .flatten();
-    // The fixture one-shot hold applies only to this ordinary ticket lane,
-    // never a gesture-lifecycle report (which has its own dispatch path).
-    let ordinary_float_hold_allowed = gesture.is_none();
     // Exact stale detached-anchor revision fence: capability-off, ordinary,
     // and candidate-free dispatches take no probe and keep the ordinary typed
     // path. A probed target stages one command-local report injection here.
@@ -1654,26 +1624,22 @@ fn dispatch_ticket_inner(
         let guard_seq = ticket
             .command_seq
             .expect("a stale-anchor fence only runs for a bound select command");
-        let checked = gate.dispatch_with_prepare(
-            session.engine_mut(),
-            &report,
-            &[],
-            |candidate| {
-                if !stale_anchor_receipt_still_current(
-                    shared,
-                    &dispatch,
-                    stale_fence.injection.as_ref(),
-                ) {
-                    return Err(());
-                }
-                stale_detached_candidate_guard(
-                    candidate.reply.reply(),
-                    guard_seq,
-                    &stale_fence.homes,
-                    stale_fence.injection.as_ref(),
-                )
-            },
-        );
+        let checked = gate.dispatch_with_prepare(session.engine_mut(), &report, &[], |candidate| {
+            if !stale_anchor_receipt_still_current(
+                shared,
+                &dispatch,
+                stale_fence.injection.as_ref(),
+            ) {
+                return Err(());
+            }
+            stale_detached_candidate_guard(
+                candidate.reply.reply(),
+                guard_seq,
+                &stale_fence.homes,
+                stale_fence.injection.as_ref(),
+                candidate.redundant_detached_selection(guard_seq),
+            )
+        });
         match checked {
             Ok(transition) => transition.outcome,
             Err(()) => return refuse_stale_detached_anchor(session, shared),
@@ -1778,48 +1744,40 @@ fn dispatch_ticket_inner(
                             accept_clock.elapsed(),
                         );
                     }
-                    let held_float_reply = fixture_holding_ordinary_float(
+                    let publish_clock = crate::stage_timing::PhaseClock::start();
+                    consume_world_reply(
+                        session,
+                        retained,
                         shared,
+                        focus_queue,
+                        focus_capacity,
+                        &applied,
+                        &report.native,
+                        &report.windows,
                         ticket.command.as_ref(),
                         ticket.command_seq,
-                        ordinary_float_hold_allowed,
+                        op,
+                        "accepted",
+                        pid,
+                        generation,
+                        seq,
+                        ticket.request_seq,
                     );
-                    let publish_clock = crate::stage_timing::PhaseClock::start();
-                    if !held_float_reply {
-                        consume_world_reply(
-                            session,
-                            retained,
+                    if let Some(span) = crate::stage_timing::with_current(|held| *held) {
+                        crate::stage_timing::record(
                             shared,
-                            focus_queue,
-                            focus_capacity,
-                            &applied,
-                            &report.native,
-                            &report.windows,
-                            ticket.command.as_ref(),
-                            ticket.command_seq,
-                            op,
-                            "accepted",
-                            pid,
-                            generation,
-                            seq,
-                            ticket.request_seq,
+                            span.id,
+                            crate::stage_timing::stage::PUBLISH,
+                            span.action,
+                            publish_clock.elapsed(),
                         );
-                        if let Some(span) = crate::stage_timing::with_current(|held| *held) {
-                            crate::stage_timing::record(
-                                shared,
-                                span.id,
-                                crate::stage_timing::stage::PUBLISH,
-                                span.action,
-                                publish_clock.elapsed(),
-                            );
-                            // Latest-publication identity for coalesced submit
-                            // attribution (border/indicator submits below join
-                            // through this, never through a per-action render
-                            // claim). Coalesced: a later publication overwrites
-                            // an earlier one before any submit; an obsolete
-                            // publication may be skipped entirely.
-                            crate::stage_timing::note_publish(span.id);
-                        }
+                        // Latest-publication identity for coalesced submit
+                        // attribution (border/indicator submits below join
+                        // through this, never through a per-action render
+                        // claim). Coalesced: a later publication overwrites
+                        // an earlier one before any submit; an obsolete
+                        // publication may be skipped entirely.
+                        crate::stage_timing::note_publish(span.id);
                     }
                     DispatchVerdict::Applied { select_operation }
                 }
@@ -17022,66 +16980,6 @@ mod tests {
                 .iter()
                 .all(|(window, _)| window != FF_SUBJECT),
             "the cancelled subject is never queued"
-        );
-    }
-
-    #[test]
-    fn fixture_hold_claims_one_gated_ordinary_float_and_ignores_other_shapes() {
-        use crate::fixture_gate::{FIXTURE_TEST_SCOPE, FixtureReplyHold, FixtureSpaceGate};
-        let gate = FixtureSpaceGate::new(&[42], None).expect("fixture gate");
-        let scopes = vec![FIXTURE_TEST_SCOPE.to_owned()];
-        let hold = FixtureReplyHold::arm(&gate, &scopes, 2).expect("hold arms");
-        let shared = focus_shared();
-        lock_shared(&shared).config.fixture_reply_hold = Some(hold);
-        let float = WorldCommand::Operation(CoreCommand::ToggleFloat {
-            window: WindowSubject::CurrentFocus,
-            float_rect: None,
-        });
-        let explicit = WorldCommand::Operation(CoreCommand::ToggleFloat {
-            window: WindowSubject::CurrentFocus,
-            float_rect: Some(Rect {
-                x: 0,
-                y: 0,
-                w: 100,
-                h: 100,
-            }),
-        });
-        let other = WorldCommand::Operation(CoreCommand::ToggleOrientation {
-            window: WindowSubject::CurrentFocus,
-        });
-        assert!(
-            !fixture_holding_ordinary_float(&shared, Some(&other), Some(1), true),
-            "another command never counts"
-        );
-        assert!(
-            !fixture_holding_ordinary_float(&shared, Some(&explicit), Some(1), true),
-            "an explicit rectangle never counts"
-        );
-        assert!(
-            !fixture_holding_ordinary_float(&shared, Some(&float), Some(1), false),
-            "a gesture ticket never counts"
-        );
-        assert!(
-            !fixture_holding_ordinary_float(&shared, Some(&float), Some(1), true),
-            "the first ordinary float is consumed normally"
-        );
-        assert!(
-            fixture_holding_ordinary_float(&shared, Some(&float), Some(2), true),
-            "the configured occurrence is held exactly once"
-        );
-        assert!(
-            !fixture_holding_ordinary_float(&shared, Some(&float), Some(3), true),
-            "a later ordinary float is inert"
-        );
-        assert!(
-            FixtureReplyHold::arm(&gate, &["com.apple.TextEdit".to_owned()], 1).is_err(),
-            "a non-fixture scope never arms"
-        );
-        let empty = FixtureReplyHold::arm(&FixtureSpaceGate::default(), &scopes, 1)
-            .expect("structurally armable");
-        assert!(
-            !empty.claim_ordinary_float(),
-            "an empty owned-Space gate never holds"
         );
     }
 

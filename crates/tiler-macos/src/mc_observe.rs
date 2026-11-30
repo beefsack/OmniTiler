@@ -180,6 +180,13 @@ fn read_ax_windows_absent(
 /// exemption can be granted.
 pub(crate) fn fresh_user_spaces() -> Result<Vec<u64>, McError> {
     let snapshot = crate::mc_lifecycle::live::fresh_snapshot()?;
+    user_spaces_in(&snapshot)
+}
+
+/// Use the dispatch snapshot when authorization is already bound to it.
+pub(crate) fn user_spaces_in(
+    snapshot: &crate::mc_probe::TopologySnapshot,
+) -> Result<Vec<u64>, McError> {
     let mut user = Vec::new();
     for sid in snapshot.all_sids() {
         match crate::ffi::sls_space_type(sid) {

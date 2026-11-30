@@ -363,18 +363,48 @@ fn joined_window_memberships(wids: &[u32]) -> Vec<WindowMembership> {
     }
 }
 
+/// Why a bounded joined-placement poll ended without proving placement.
+/// An interruption is never reported as drift: the caller must unwind
+/// through its owned teardown and name the signal instead of claiming a
+/// membership change it did not observe.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub(crate) enum PlacementWait {
+    /// SIGINT/SIGTERM latched mid-wait; no membership conclusion is valid.
+    Interrupted,
+    /// Deadline reached; the last independent membership read per window.
+    Drift(Vec<WindowMembership>),
+}
+
+#[cfg(target_os = "macos")]
+impl PlacementWait {
+    /// The last observed memberships, or `None` when the wait was
+    /// interrupted (drift wording would then be false).
+    pub(crate) fn drift(self) -> Option<Vec<WindowMembership>> {
+        match self {
+            Self::Interrupted => None,
+            Self::Drift(observed) => Some(observed),
+        }
+    }
+}
+
 /// Bounded poll proving every joined window is readable on the owned Space.
 /// Returns the last observed memberships when the deadline passes, so the
-/// refusal names each wid and what was read (never a guess).
+/// refusal names each wid and what was read (never a guess). Returns
+/// [`PlacementWait::Interrupted`] as soon as the diagnostic latch is set so
+/// SIGINT/SIGTERM still unwinds through the leg's full teardown.
 #[cfg(target_os = "macos")]
 pub(crate) fn await_joined_on_owned_space(
     joined: &[(String, u32)],
     owned_sid: u64,
-) -> Result<(), Vec<WindowMembership>> {
+) -> Result<(), PlacementWait> {
     let wids: Vec<u32> = joined.iter().map(|(_, wid)| *wid).collect();
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(POST_ONLY_PLACEMENT_POLL_MS);
     loop {
+        if crate::space_drag_diag_live::diag_interrupted() {
+            return Err(PlacementWait::Interrupted);
+        }
         let observed = joined_window_memberships(&wids);
         if observed.iter().all(|(_, spaces)| {
             spaces
@@ -384,7 +414,7 @@ pub(crate) fn await_joined_on_owned_space(
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            return Err(observed);
+            return Err(PlacementWait::Drift(observed));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

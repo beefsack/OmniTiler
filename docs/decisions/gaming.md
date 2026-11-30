@@ -19,5 +19,5 @@
 - Decision: If a documented Microsoft Xbox-mode signal becomes available, pause automatic tiling and window effects while remembering windows/workspaces for restoration. Decision (User 2026-11-28): no blanket pause of explicit OmniTiler shortcuts; leave OS-owned shortcuts with the host. Do not use cloak/foreground heuristics; automatic pause remains unimplemented without signal. Alternate Game Bar access over fullscreen game is a later experiment after parity/correctness. Windows release gate after multi-output includes Win+G/F11 containment review, Xbox detection and M16 100ms pump-cost measurement; P0 label does not schedule it now.
 - Why: keep ordinary commands available without taking host-owned shortcuts or imposing automatic writes.
 - Assumes / revisit if: the fullscreen-state rule and its uncertainty fallback remain in force; alternate keyboard/mouse access remains later work.
-- Status: active, 2026-10-10
+- Status: active, 2026-10-10; explicit shortcuts clarified 2026-11-28.
 - Evidence: [gaming coexistence](../changes/windows-gaming-coexistence.md).

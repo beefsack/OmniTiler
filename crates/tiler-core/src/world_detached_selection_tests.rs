@@ -8,15 +8,18 @@
 //! classification, native and attempt lanes under test come from the real
 //! capture.
 
+use std::collections::BTreeMap;
+
 use crate::connection::{HostCapabilities, RawSettingValue};
 use crate::directional::{OutputId, WindowId};
 use crate::session::DomainKey;
 use crate::world_commands::SelectionTarget;
-use crate::world_engine::{SelectionResolution, WorldEngine};
+use crate::world_engine::{SelectionResolution, WorldEngine, WorldOutcome};
 use crate::world_members::MemberState;
 use crate::world_report::{
-    DetachedRef, FrameSetter, NativeObservation, NativeOccupancy, NativeWorkspaceFact,
-    TransferKind, ViewAttempt, ViewRef, WindowFact, WorldCommand, WorldReportV4,
+    DetachedDestination, DetachedRef, FrameSetter, NativeObservation, NativeOccupancy,
+    NativeWorkspaceFact, TransferKind, ViewAttempt, ViewRef, WindowFact, WorldCommand,
+    WorldReportV4,
 };
 use crate::world_v4_support_tests::{accepted, fact, report, screen};
 
@@ -47,6 +50,36 @@ fn detached_engine(shared: bool) -> WorldEngine {
         values,
     )
     .expect("generation")
+}
+
+/// Host-owned engine with the detached fullscreen view capability toggled
+/// independently, for Desktop-only redundant-select parity.
+fn desktop_engine(detached: bool, shared: bool) -> WorldEngine {
+    let values = if shared {
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("shared".to_owned()),
+        )]
+    } else {
+        Vec::new()
+    };
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            detached_fullscreen_view: detached,
+            ..detached_caps()
+        },
+        values,
+    )
+    .expect("generation")
+}
+
+fn select(output: &str, workspace: &str) -> WorldCommand {
+    WorldCommand::SelectWorkspace {
+        output: out(output),
+        workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+    }
 }
 
 fn global_unique_engine() -> WorldEngine {
@@ -283,16 +316,41 @@ fn ordinary_select_emits_exact_detached_destination() {
 fn exact_redundant_return_sends_no_view_and_no_focus() {
     let mut engine = detached_engine(false);
     seed_home_scene(&mut engine, "ws-away");
-    let reply = accepted(
-        &mut engine,
-        &command_report(
-            10,
-            vec![screen("out-a", 0)],
-            home_windows(),
-            vec![detached_row("out-a", &["n-home", "n-away"], "surf-away")],
-            "out-a",
-            "ws-away",
-        ),
+    let report = command_report(
+        10,
+        vec![screen("out-a", 0)],
+        home_windows(),
+        vec![detached_row("out-a", &["n-home", "n-away"], "surf-away")],
+        "out-a",
+        "ws-away",
+    );
+    let mut prepared_marker = None;
+    let (outcome, _) = engine
+        .handle_report_with_prepare(&report, &[], |candidate| {
+            let exact = candidate
+                .redundant_detached_selection(10)
+                .expect("the exact redundant marker is visible before adoption");
+            assert_eq!(exact.surface, detached_ref("out-a", "surf-away"));
+            assert_eq!(exact.member, WindowId("win-fs".to_owned()));
+            assert!(
+                candidate.redundant_detached_selection(9).is_none(),
+                "only the command sequence with an exact no-op carries a marker"
+            );
+            prepared_marker = Some(exact.clone());
+            Ok::<(), ()>(())
+        })
+        .expect("the exact redundant candidate prepares");
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    assert_eq!(
+        prepared_marker,
+        Some(DetachedDestination {
+            surface: detached_ref("out-a", "surf-away"),
+            member: WindowId("win-fs".to_owned()),
+        }),
+        "the pre-adoption marker names the exact frozen destination"
     );
     assert!(
         view_flights(&engine).is_empty(),
@@ -2122,4 +2180,799 @@ fn stale_previous_survives_preview_and_dispatch_clears_it() {
             "dispatch clears the stale entry (shared={shared})"
         );
     }
+}
+
+// --- Review 5: host-owned redundant Desktop selects and detached
+// per-output routing/supersession. ---
+
+fn seed_redundant_desktop(engine: &mut WorldEngine) {
+    ring(engine, "out-a", &["ws-home", "ws-away"]);
+    view(engine, "out-a", "ws-home");
+    native_binding(engine, "out-a", "n-home", "ws-home");
+    native_binding(engine, "out-a", "n-away", "ws-away");
+    member(engine, "win-home", "out-a", "ws-home");
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-a", "ws-home"), WindowId("win-home".to_owned()));
+}
+
+fn redundant_desktop_report(seq: u64) -> WorldReportV4 {
+    command_report(
+        seq,
+        vec![screen("out-a", 0)],
+        vec![fact("win-home", "out-a", 0)],
+        vec![native_row("out-a", &["n-home", "n-away"], "n-home")],
+        "out-a",
+        "ws-home",
+    )
+}
+
+#[test]
+fn standalone_redundant_desktop_select_is_no_effect_without_detached_capability() {
+    let mut engine = desktop_engine(false, false);
+    seed_redundant_desktop(&mut engine);
+    let reply = accepted(&mut engine, &redundant_desktop_report(10));
+    assert!(
+        reply.focus_request.is_none(),
+        "a redundant Desktop select never invents focus: {:?}",
+        reply.focus_request
+    );
+    assert!(
+        engine.world.settlement.pending_selection.is_none(),
+        "a redundant Desktop select freezes no pending selection"
+    );
+    assert!(
+        engine.world.settlement.retained_selection.is_empty(),
+        "a redundant Desktop select freezes no binding: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine.world.settlement.selection_scopes.is_empty(),
+        "a redundant Desktop select retains no scope"
+    );
+    assert!(
+        engine.redundant_detached_selection(10).is_none(),
+        "no detached marker without a detached destination"
+    );
+}
+
+#[test]
+fn standalone_redundant_desktop_select_is_no_effect_with_detached_capability() {
+    let mut engine = desktop_engine(true, false);
+    seed_redundant_desktop(&mut engine);
+    let reply = accepted(&mut engine, &redundant_desktop_report(10));
+    assert!(
+        reply.focus_request.is_none(),
+        "a redundant Desktop select never invents focus: {:?}",
+        reply.focus_request
+    );
+    assert!(
+        engine.world.settlement.pending_selection.is_none(),
+        "a redundant Desktop select freezes no pending selection"
+    );
+    assert!(
+        engine.world.settlement.retained_selection.is_empty(),
+        "a redundant Desktop select freezes no binding: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine.world.settlement.selection_scopes.is_empty(),
+        "a redundant Desktop select retains no scope"
+    );
+    assert!(
+        engine.redundant_detached_selection(10).is_none(),
+        "no detached marker without a detached destination"
+    );
+}
+
+#[test]
+fn single_batch_select_round_trip_mints_no_selection_for_the_redundant_return() {
+    let mut engine = desktop_engine(false, false);
+    ring(&mut engine, "out-a", &["ws-1", "ws-2"]);
+    view(&mut engine, "out-a", "ws-1");
+    native_binding(&mut engine, "out-a", "n-1", "ws-1");
+    native_binding(&mut engine, "out-a", "n-2", "ws-2");
+    member(&mut engine, "win-1", "out-a", "ws-1");
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-a", "ws-1"), WindowId("win-1".to_owned()));
+    let report = observation_report(
+        10,
+        vec![screen("out-a", 0)],
+        vec![fact("win-1", "out-a", 0)],
+        vec![native_row("out-a", &["n-1", "n-2"], "n-1")],
+    );
+    let queued = [(10, select("out-a", "ws-2")), (11, select("out-a", "ws-1"))];
+    let (outcome, settlements) = engine.handle_report(&report, &queued);
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("batch must accept, got {other:?}"),
+    };
+    assert_eq!(settlements.len(), 2);
+    assert!(
+        settlements
+            .iter()
+            .all(|settlement| settlement.result.is_none()),
+        "both selects settle successfully: {settlements:?}"
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "the redundant return invents no focus: {:?}",
+        reply.focus_request
+    );
+    assert!(
+        reply.switch_settled.is_empty(),
+        "the superseded batch mints no terminal: {reply:?}"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-11"),
+        "the redundant return freezes no binding of its own"
+    );
+    assert!(
+        engine.world.settlement.pending_selection.is_none(),
+        "no pending selection survives publication"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some("ws-1"),
+        "the batch ends on the origin view"
+    );
+}
+
+#[test]
+fn shared_redundant_select_dispatches_the_detached_sibling_and_guards_per_output() {
+    let mut engine = detached_engine(true);
+    for output in ["out-a", "out-b"] {
+        ring(&mut engine, output, &["ws-home", "ws-away"]);
+        view(&mut engine, output, "ws-home");
+        native_binding(&mut engine, output, "n-home", "ws-home");
+        native_binding(&mut engine, output, "n-away", "ws-away");
+    }
+    member(&mut engine, "win-home-a", "out-a", "ws-home");
+    member(&mut engine, "win-home-b", "out-b", "ws-home");
+    member(&mut engine, "win-fs-b", "out-b", "ws-home");
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-a", "ws-home"), WindowId("win-home-a".to_owned()));
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-b", "ws-home"), WindowId("win-fs-b".to_owned()));
+    let reply = accepted(
+        &mut engine,
+        &command_report(
+            10,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![
+                fact("win-home-a", "out-a", 0),
+                fact("win-home-b", "out-b", 800),
+                detached_fact("win-fs-b", "out-b", "surf-b", 900),
+            ],
+            vec![
+                native_row("out-a", &["n-home", "n-away"], "n-home"),
+                native_row("out-b", &["n-home", "n-away"], "n-home"),
+            ],
+            "out-a",
+            "ws-home",
+        ),
+    );
+    let flights = view_flights(&engine);
+    assert_eq!(
+        flights.len(),
+        2,
+        "the redundant shared select still dispatches each output's own plan: {flights:?}"
+    );
+    let mut by_output = BTreeMap::new();
+    for flight in &flights {
+        by_output.insert(
+            flight.target.target_output.clone(),
+            flight.detached_destination.clone(),
+        );
+    }
+    assert_eq!(
+        by_output.get(&out("out-a")),
+        Some(&None),
+        "the Desktop output keeps no detached destination"
+    );
+    assert_eq!(
+        by_output.get(&out("out-b")),
+        Some(&Some(crate::world_report::DetachedDestination {
+            surface: detached_ref("out-b", "surf-b"),
+            member: WindowId("win-fs-b".to_owned()),
+        })),
+        "the sibling's remembered detached member is dispatched"
+    );
+    assert!(
+        !engine
+            .world
+            .focus
+            .detached_cursor_guards
+            .contains_key(&out("out-a")),
+        "a Desktop-targeted sibling owns no detached cursor guard"
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .detached_cursor_guards
+            .contains_key(&out("out-b")),
+        "the detached sibling owns the guard"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&out("out-a"))
+        .expect("the shared selection freezes one binding");
+    assert_eq!(
+        binding.view_targets.keys().cloned().collect::<Vec<_>>(),
+        vec![out("out-a"), out("out-b")],
+        "both outputs keep their proof obligation"
+    );
+    assert!(
+        binding
+            .view_targets
+            .get(&out("out-b"))
+            .is_some_and(|target| target.detached_destination.is_some()),
+        "the sibling target keeps its detached destination"
+    );
+    assert!(
+        binding
+            .view_targets
+            .get(&out("out-a"))
+            .is_some_and(|target| target.detached_destination.is_none()),
+        "the Desktop output keeps a Desktop proof target"
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "a detached-family binding stays focusless"
+    );
+}
+
+#[test]
+fn shared_changed_select_guards_only_the_detached_output() {
+    let mut engine = detached_engine(true);
+    for output in ["out-a", "out-b"] {
+        ring(&mut engine, output, &["ws-home", "ws-away"]);
+        view(&mut engine, output, "ws-home");
+        native_binding(&mut engine, output, "n-home", "ws-home");
+        native_binding(&mut engine, output, "n-away", "ws-away");
+    }
+    member(&mut engine, "win-a", "out-a", "ws-away");
+    member(&mut engine, "win-fs-b", "out-b", "ws-away");
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-a", "ws-away"), WindowId("win-a".to_owned()));
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-b", "ws-away"), WindowId("win-fs-b".to_owned()));
+    let reply = accepted(
+        &mut engine,
+        &command_report(
+            10,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![
+                fact("win-a", "out-a", 0),
+                detached_fact("win-fs-b", "out-b", "surf-b", 900),
+            ],
+            vec![
+                native_row("out-a", &["n-home", "n-away"], "n-home"),
+                native_row("out-b", &["n-home", "n-away"], "n-home"),
+            ],
+            "out-a",
+            "ws-away",
+        ),
+    );
+    let flights = view_flights(&engine);
+    assert_eq!(
+        flights.len(),
+        2,
+        "both shared outputs dispatch: {flights:?}"
+    );
+    let mut by_output = BTreeMap::new();
+    for flight in &flights {
+        by_output.insert(
+            flight.target.target_output.clone(),
+            flight.detached_destination.clone(),
+        );
+    }
+    assert_eq!(by_output.get(&out("out-a")), Some(&None));
+    assert_eq!(
+        by_output.get(&out("out-b")),
+        Some(&Some(crate::world_report::DetachedDestination {
+            surface: detached_ref("out-b", "surf-b"),
+            member: WindowId("win-fs-b".to_owned()),
+        }))
+    );
+    assert!(
+        !engine
+            .world
+            .focus
+            .detached_cursor_guards
+            .contains_key(&out("out-a")),
+        "the ordinary Desktop sibling never receives a detached guard"
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .detached_cursor_guards
+            .contains_key(&out("out-b")),
+        "only the detached output arms the guard"
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "a detached-family binding stays focusless"
+    );
+}
+
+#[test]
+fn shared_exact_current_return_keeps_the_read_gap_siblings_binding_carrier() {
+    let mut engine = detached_engine(true);
+    for (output, window) in [("out-a", "win-fs-a"), ("out-b", "win-fs-b")] {
+        ring(&mut engine, output, &["ws-home", "ws-away"]);
+        view(&mut engine, output, "ws-home");
+        native_binding(&mut engine, output, "n-home", "ws-home");
+        native_binding(&mut engine, output, "n-away", "ws-away");
+        member(&mut engine, window, output, "ws-home");
+        engine
+            .world
+            .focus
+            .last_active_window
+            .insert(key(output, "ws-home"), WindowId(window.to_owned()));
+    }
+    let screens = || vec![screen("out-a", 0), screen("out-b", 800)];
+    // A same-home shared return dispatches both detached flights and freezes
+    // one binding keyed at the issuing output.
+    accepted(
+        &mut engine,
+        &command_report(
+            10,
+            screens(),
+            vec![
+                detached_fact("win-fs-a", "out-a", "surf-a", 100),
+                detached_fact("win-fs-b", "out-b", "surf-b", 900),
+            ],
+            vec![
+                native_row("out-a", &["n-home", "n-away"], "n-home"),
+                native_row("out-b", &["n-home", "n-away"], "n-home"),
+            ],
+            "out-a",
+            "ws-home",
+        ),
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&out("out-a"))
+        .expect("the issuing output keys the shared binding");
+    assert_eq!(binding.parent_op, "op-10");
+    assert_eq!(
+        binding.view_targets.keys().cloned().collect::<Vec<_>>(),
+        vec![out("out-a"), out("out-b")]
+    );
+    assert_eq!(view_flights(&engine).len(), 2);
+
+    // out-a already reads its exact detached destination, so it retires its
+    // own flight and its frozen obligation: the fresh current supersedes the
+    // old target instead of fabricating a Settled verdict for it. out-b has
+    // a physical read gap and no planned destination, so it is not admitted
+    // and its earlier flight keeps proving through the shared binding. The
+    // command supersedes only out-a's flight, never the read-gap sibling's
+    // carrier.
+    accepted(
+        &mut engine,
+        &command_report(
+            11,
+            screens(),
+            vec![detached_fact("win-fs-a", "out-a", "surf-a", 100)],
+            vec![
+                detached_row("out-a", &["n-home", "n-away"], "surf-a"),
+                gap_row("out-b", &["n-home", "n-away"]),
+            ],
+            "out-a",
+            "ws-home",
+        ),
+    );
+    let flights = view_flights(&engine);
+    assert_eq!(
+        flights.len(),
+        1,
+        "the exact sibling retires only its own flight: {flights:?}"
+    );
+    assert_eq!(flights[0].target.target_output, out("out-b"));
+    assert_eq!(flights[0].command_seq, Some(10));
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&out("out-a"))
+        .expect("the read-gap sibling keeps its settlement carrier");
+    assert_eq!(binding.parent_op, "op-10");
+    assert!(
+        binding
+            .view_targets
+            .get(&out("out-b"))
+            .is_some_and(|target| target.is_pending()),
+        "the live sibling obligation stays pending: {:?}",
+        binding.view_targets
+    );
+    assert!(
+        !binding.view_targets.contains_key(&out("out-a")),
+        "the exact sibling's superseded obligation is absent, never a fabricated Settled verdict: {:?}",
+        binding.view_targets
+    );
+
+    // The preserved carrier is still usable: once the read-gap sibling
+    // proves its own frozen destination, the shared terminal publishes and
+    // retires both the binding and the sibling's flight.
+    let done = accepted(
+        &mut engine,
+        &observation_report(
+            12,
+            screens(),
+            vec![
+                detached_fact("win-fs-a", "out-a", "surf-a", 100),
+                detached_fact("win-fs-b", "out-b", "surf-b", 900),
+            ],
+            vec![
+                detached_row("out-a", &["n-home", "n-away"], "surf-a"),
+                detached_row("out-b", &["n-home", "n-away"], "surf-b"),
+            ],
+        ),
+    );
+    assert_eq!(
+        done.switch_settled.len(),
+        1,
+        "the surviving sibling obligation proves: {done:?}"
+    );
+    assert_eq!(done.switch_settled[0].operation_id, "op-10");
+    assert_eq!(
+        done.switch_settled[0].outcome,
+        crate::world_report::SwitchOutcome::Complete
+    );
+    assert!(
+        view_flights(&engine).is_empty(),
+        "the sibling flight retires with its terminal"
+    );
+    assert!(
+        engine.world.settlement.retained_selection.is_empty(),
+        "the preserved carrier releases"
+    );
+}
+
+#[test]
+fn shared_exact_current_return_retires_a_distinct_old_destination_before_the_sibling_settles() {
+    let mut engine = detached_engine(true);
+    for (output, window) in [("out-a", "win-fs-a"), ("out-b", "win-fs-b")] {
+        ring(&mut engine, output, &["ws-home", "ws-away"]);
+        view(&mut engine, output, "ws-home");
+        native_binding(&mut engine, output, "n-home", "ws-home");
+        native_binding(&mut engine, output, "n-away", "ws-away");
+        member(&mut engine, window, output, "ws-home");
+        engine
+            .world
+            .focus
+            .last_active_window
+            .insert(key(output, "ws-home"), WindowId(window.to_owned()));
+    }
+    let screens = || vec![screen("out-a", 0), screen("out-b", 800)];
+    // A same-home shared return dispatches both detached flights and freezes
+    // one binding keyed at the issuing output: out-a freezes surf-a, out-b
+    // freezes surf-b.
+    accepted(
+        &mut engine,
+        &command_report(
+            10,
+            screens(),
+            vec![
+                detached_fact("win-fs-a", "out-a", "surf-a", 100),
+                detached_fact("win-fs-b", "out-b", "surf-b", 900),
+            ],
+            vec![
+                native_row("out-a", &["n-home", "n-away"], "n-home"),
+                native_row("out-b", &["n-home", "n-away"], "n-home"),
+            ],
+            "out-a",
+            "ws-home",
+        ),
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&out("out-a"))
+        .expect("the issuing output keys the shared binding");
+    assert_eq!(
+        binding
+            .view_targets
+            .get(&out("out-a"))
+            .and_then(|target| target.detached_destination.as_ref())
+            .map(|destination| destination.surface.clone()),
+        Some(detached_ref("out-a", "surf-a"))
+    );
+    assert_eq!(view_flights(&engine).len(), 2);
+
+    // out-a now reads the same member on a different detached surface, so
+    // its exact-current return proves the fresh current but not the frozen
+    // surf-a obligation typed into the binding. out-b has a physical read
+    // gap and keeps the earlier flight proving. The superseded obligation
+    // must retire by its own output and parent, never stay pending against a
+    // destination the exact return did not reach.
+    accepted(
+        &mut engine,
+        &command_report(
+            11,
+            screens(),
+            vec![detached_fact("win-fs-a", "out-a", "surf-a2", 100)],
+            vec![
+                detached_row("out-a", &["n-home", "n-away"], "surf-a2"),
+                gap_row("out-b", &["n-home", "n-away"]),
+            ],
+            "out-a",
+            "ws-home",
+        ),
+    );
+    let flights = view_flights(&engine);
+    assert_eq!(
+        flights.len(),
+        1,
+        "the exact sibling retires only its own flight: {flights:?}"
+    );
+    assert_eq!(flights[0].target.target_output, out("out-b"));
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&out("out-a"))
+        .expect("the read-gap sibling keeps its settlement carrier");
+    assert_eq!(binding.parent_op, "op-10");
+    assert!(
+        !binding.view_targets.contains_key(&out("out-a")),
+        "the superseded surf-a obligation is absent, never proved by surf-a2: {:?}",
+        binding.view_targets
+    );
+    assert!(
+        binding
+            .view_targets
+            .get(&out("out-b"))
+            .is_some_and(|target| target.is_pending()),
+        "the live sibling obligation stays pending: {:?}",
+        binding.view_targets
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .selection_scopes
+            .contains_key(&out("out-a")),
+        "the superseded output's scope retires by its own revision match"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .selection_scopes
+            .contains_key(&out("out-b")),
+        "the read-gap sibling keeps its scope"
+    );
+
+    // Once the read-gap sibling proves its frozen destination the surviving
+    // carrier must publish the op-10 terminal and release every obligation:
+    // no retired-surf-a target may remain to hold the binding open forever.
+    let done = accepted(
+        &mut engine,
+        &observation_report(
+            12,
+            screens(),
+            vec![
+                detached_fact("win-fs-a", "out-a", "surf-a2", 100),
+                detached_fact("win-fs-b", "out-b", "surf-b", 900),
+            ],
+            vec![
+                detached_row("out-a", &["n-home", "n-away"], "surf-a2"),
+                detached_row("out-b", &["n-home", "n-away"], "surf-b"),
+            ],
+        ),
+    );
+    assert_eq!(
+        done.switch_settled.len(),
+        1,
+        "the surviving sibling proves the shared terminal: {done:?}"
+    );
+    assert_eq!(done.switch_settled[0].operation_id, "op-10");
+    assert_eq!(
+        done.switch_settled[0].outcome,
+        crate::world_report::SwitchOutcome::Complete
+    );
+    assert!(
+        view_flights(&engine).is_empty(),
+        "the sibling flight retires with its terminal"
+    );
+    assert!(
+        engine.world.settlement.retained_selection.is_empty(),
+        "no zombie obligation survives the sibling terminal: {:?}",
+        engine.world.settlement.retained_selection
+    );
+}
+
+#[test]
+fn detached_same_batch_all_exact_supersession_drops_the_pending_carrier() {
+    let mut engine = detached_engine(false);
+    ring(&mut engine, "out-a", &["ws-home", "ws-away"]);
+    view(&mut engine, "out-a", "ws-home");
+    native_binding(&mut engine, "out-a", "n-home", "ws-home");
+    native_binding(&mut engine, "out-a", "n-away", "ws-away");
+    member(&mut engine, "win-fs-home", "out-a", "ws-home");
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-a", "ws-home"), WindowId("win-fs-home".to_owned()));
+    let report = observation_report(
+        10,
+        vec![screen("out-a", 0)],
+        vec![detached_fact("win-fs-home", "out-a", "surf-home", 100)],
+        vec![detached_row("out-a", &["n-home", "n-away"], "surf-home")],
+    );
+    // The first select has no remembered focus for the empty away
+    // workspace, so it leaves an unfrozen pending carrier and its view
+    // flight; the second already reads the exact detached home, so it
+    // supersedes the only planned flight before publication.
+    let queued = [
+        (10, select("out-a", "ws-away")),
+        (11, select("out-a", "ws-home")),
+    ];
+    let (outcome, settlements) = engine.handle_report(&report, &queued);
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("batch must accept, got {other:?}"),
+    };
+    assert!(
+        settlements
+            .iter()
+            .all(|settlement| settlement.result.is_none()),
+        "both selects settle successfully: {settlements:?}"
+    );
+    assert!(
+        engine.world.settlement.pending_selection.is_none(),
+        "an all-exact batch drops its superseded pending carrier"
+    );
+    assert!(
+        engine.world.settlement.retained_selection.is_empty(),
+        "no frozen binding outlives the superseded flight: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        view_flights(&engine).is_empty(),
+        "the superseded away flight retires"
+    );
+    assert!(
+        reply.switch_settled.is_empty(),
+        "the superseded batch mints no terminal: {reply:?}"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some("ws-home"),
+        "the batch ends on the exact home view"
+    );
+}
+
+#[test]
+fn exact_detached_return_retires_the_superseded_binding_with_the_flight() {
+    let mut engine = detached_engine(false);
+    ring(&mut engine, "out-a", &["ws-1", "ws-2"]);
+    view(&mut engine, "out-a", "ws-1");
+    native_binding(&mut engine, "out-a", "n-1", "ws-1");
+    native_binding(&mut engine, "out-a", "n-2", "ws-2");
+    member(&mut engine, "win-fs-1", "out-a", "ws-1");
+    member(&mut engine, "win-fs-2", "out-a", "ws-2");
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-a", "ws-1"), WindowId("win-fs-1".to_owned()));
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-a", "ws-2"), WindowId("win-fs-2".to_owned()));
+    let windows = || {
+        vec![
+            detached_fact("win-fs-1", "out-a", "surf-1", 100),
+            detached_fact("win-fs-2", "out-a", "surf-2", 200),
+        ]
+    };
+    accepted(
+        &mut engine,
+        &command_report(
+            10,
+            vec![screen("out-a", 0)],
+            windows(),
+            vec![native_row("out-a", &["n-1", "n-2"], "n-1")],
+            "out-a",
+            "ws-1",
+        ),
+    );
+    let flights = view_flights(&engine);
+    assert_eq!(flights.len(), 1, "the same-home detached return dispatches");
+    assert_eq!(
+        flights[0]
+            .detached_destination
+            .as_ref()
+            .map(|destination| destination.surface.clone()),
+        Some(detached_ref("out-a", "surf-1"))
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&out("out-a"))
+        .expect("the return freezes a pending binding");
+    assert!(
+        binding
+            .view_targets
+            .get(&out("out-a"))
+            .is_some_and(|target| target.is_pending()),
+        "the detached obligation is still pending"
+    );
+
+    // The exact-current return to the other detached scene supersedes the
+    // open flight without minting its own: the retired flight must not leave
+    // the superseded binding stranded.
+    accepted(
+        &mut engine,
+        &command_report(
+            11,
+            vec![screen("out-a", 0)],
+            windows(),
+            vec![detached_row("out-a", &["n-1", "n-2"], "surf-2")],
+            "out-a",
+            "ws-2",
+        ),
+    );
+    assert!(
+        view_flights(&engine).is_empty(),
+        "the superseded detached flight retires"
+    );
+    assert!(
+        engine.world.settlement.retained_selection.is_empty(),
+        "the superseded binding is pruned with its flight: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine.world.settlement.selection_scopes.is_empty(),
+        "the superseded scope is pruned"
+    );
+    assert!(
+        engine.redundant_detached_selection(11).is_some(),
+        "the exact detached return keeps its local marker"
+    );
 }

@@ -288,6 +288,8 @@ fn prove_recorded_ownership(
 
 /// Authenticate one system owner by bundle plus exact executable.
 /// WindowServer lacks a bundle; its identity is its canonical executable.
+/// Finder counts only as the exact desktop-icon layer, onscreen or offscreen:
+/// a Finder file window at another layer is not a system owner.
 #[must_use]
 pub fn authenticate_system_owner(row: &RecoveryMemberRow) -> Option<(&'static str, String)> {
     if windowserver_identity(row) {
@@ -316,7 +318,10 @@ pub fn authenticate_system_owner(row: &RecoveryMemberRow) -> Option<(&'static st
             ),
         ));
     }
-    if row.bundle == FINDER_BUNDLE_ID && row.exe.as_deref() == Some(FINDER_EXE) {
+    if row.bundle == FINDER_BUNDLE_ID
+        && row.exe.as_deref() == Some(FINDER_EXE)
+        && row.layer == FINDER_DESKTOP_LAYER
+    {
         return Some((
             "finder",
             format!(
@@ -404,8 +409,10 @@ pub fn authorize_owned_members(
             )));
         }
         // The Finder icon plane is visible on the current Desktop even
-        // when its membership includes an inactive owned Desktop. Ordinary
-        // Finder windows do not have this layer.
+        // when its membership includes an inactive owned Desktop; it is the
+        // only surface allowed onscreen here. `authenticate_system_owner`
+        // requires that same layer for every Finder row, onscreen or
+        // offscreen, so a Finder file window cannot pass as system chrome.
         if row.onscreen
             && !(row.layer == FINDER_DESKTOP_LAYER
                 && row.bundle == FINDER_BUNDLE_ID
@@ -438,28 +445,6 @@ pub fn authorize_owned_members(
         });
     }
     Ok(AuthenticatedMembers { checked, members })
-}
-
-/// Fresh User-Space SID set from one already-read snapshot. Unreadable type
-/// fails closed (the set is unprovable), matching the default emptiness gate.
-fn user_spaces_of(snapshot: &TopologySnapshot) -> Result<Vec<u64>, McError> {
-    let mut user = Vec::new();
-    for sid in snapshot.all_sids() {
-        match crate::ffi::sls_space_type(sid) {
-            Ok(crate::ffi::SlsSpaceType::User) => {
-                if !user.contains(&sid) {
-                    user.push(sid);
-                }
-            }
-            Ok(_) => {}
-            Err(cause) => {
-                return Err(McError::Unsupported(format!(
-                    "owned-recovery: Space {sid} type unreadable ({cause}); the User set is unprovable — refusing"
-                )));
-            }
-        }
-    }
-    Ok(user)
 }
 
 /// Independent live re-read of the receipt-bound authorization against one
@@ -505,7 +490,7 @@ fn membership_proof(
             "owned-recovery: zero target SID; refusing".to_owned(),
         ));
     }
-    let user_spaces = user_spaces_of(snapshot)?;
+    let user_spaces = crate::mc_observe::user_spaces_in(snapshot)?;
     let rows = live_member_rows()?;
     let authenticated = authorize_owned_members(&rows, sid, &user_spaces)?;
     let current = snapshot.displays[display].current.ok_or_else(|| {
@@ -554,57 +539,39 @@ fn live_member_rows() -> Result<Vec<RecoveryMemberRow>, McError> {
     Ok(rows)
 }
 
-/// Remove exactly the receipt-bound owned Space. The authorization is
-/// re-read live here, then the shared SID dispatch performs its own fresh
-/// eligibility read, SID press, and exact-effect readback. `remove_dispatched`
-/// records a sent press even when the effect stays unverified so cleanup
-/// never replays it. Default emptiness is never consulted or relaxed.
-pub fn remove_owned_sid_verified(
-    receipt: &OwnedSpaceReceipt,
-    budget: &mut crate::mc_probe::ActionBudget,
-    cleanup: bool,
-    remove_dispatched: &mut bool,
-) -> Result<(OwnedSpaceRecoveryProof, Option<String>), McError> {
-    let mut proof: Option<OwnedSpaceRecoveryProof> = None;
-    let close = crate::mc_lifecycle::remove_sid_dispatched_checked(
-        receipt.sid,
-        budget,
-        cleanup,
-        remove_dispatched,
-        |pre| {
-            proof = Some(verify_owned_space_recovery(receipt, pre)?);
-            Ok(())
-        },
-    )?;
-    let proof = proof.ok_or_else(|| {
-        McError::System(
-            "owned-recovery: dispatch finished without its pre-press proof; refusing the result"
-                .to_owned(),
-        )
-    })?;
-    Ok((proof, close))
+pub(crate) enum OwnedSpaceClaim<'a> {
+    /// The active leg has already proved creation of this exact SID.
+    ActiveRegistration(u64),
+    /// Re-prove recorded ownership as well as live membership before pressing.
+    RetainedReceipt(&'a OwnedSpaceReceipt),
 }
 
-/// Remove one Space whose ownership the caller already holds in memory (the
-/// active `LiveLeg` registration), using only the shared typed membership
-/// authorization. Re-read live inside the dispatch immediately before the
-/// press; default emptiness is never consulted. Kept separate from the
-/// receipt route because no persisted preimage is needed once the leg's own
-/// creation proof is the claim.
-pub fn remove_owned_sid_typed(
-    sid: u64,
+/// Press once on the exact SID after rechecking the claim against the
+/// dispatch's eligibility snapshot. The shared typed membership gate does
+/// not widen default emptiness. Keep a sent press marked even if unverified
+/// so cleanup never replays it.
+pub(crate) fn remove_owned_sid(
+    claim: OwnedSpaceClaim<'_>,
     budget: &mut crate::mc_probe::ActionBudget,
-    cleanup: bool,
     remove_dispatched: &mut bool,
 ) -> Result<(OwnedSpaceRecoveryProof, Option<String>), McError> {
-    let mut proof: Option<OwnedSpaceRecoveryProof> = None;
+    let sid = match claim {
+        OwnedSpaceClaim::ActiveRegistration(sid) => sid,
+        OwnedSpaceClaim::RetainedReceipt(receipt) => receipt.sid,
+    };
+    let mut proof = None;
     let close = crate::mc_lifecycle::remove_sid_dispatched_checked(
         sid,
         budget,
-        cleanup,
+        false,
         remove_dispatched,
         |pre| {
-            proof = Some(verify_owned_space_members(sid, pre)?);
+            proof = Some(match claim {
+                OwnedSpaceClaim::ActiveRegistration(sid) => verify_owned_space_members(sid, pre)?,
+                OwnedSpaceClaim::RetainedReceipt(receipt) => {
+                    verify_owned_space_recovery(receipt, pre)?
+                }
+            });
             Ok(())
         },
     )?;
@@ -847,7 +814,43 @@ mod tests {
             assert_eq!(proof.members[0].class, "finder");
         }
         finder.layer = 0;
-        assert!(authorize_owned_members(&[finder], 308, &[1, 156, 308, 310]).is_err());
+        // Offscreen must not excuse a Finder file window either.
+        finder.onscreen = false;
+        let err = authorize_owned_members(&[finder], 308, &[1, 156, 308, 310])
+            .expect_err("offscreen Finder file window blocks");
+        assert!(
+            err.to_string().contains("not a positively authenticated"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn offscreen_finder_file_window_refuses() {
+        let finder = RecoveryMemberRow {
+            wid: 23,
+            pid: 908,
+            bundle: FINDER_BUNDLE_ID.to_owned(),
+            layer: 0,
+            onscreen: false,
+            x: 0.0,
+            y: 0.0,
+            w: 640.0,
+            h: 480.0,
+            exe: Some(FINDER_EXE.to_owned()),
+            exe_alias: None,
+            ax_windows_absent: None,
+            spaces: Some(vec![305]),
+        };
+        assert!(
+            authenticate_system_owner(&finder).is_none(),
+            "exact Finder bundle/exe at file-window layer 0 is not an authenticated system owner"
+        );
+        let err = authorize_owned_members(&[finder], 305, &[1, 156, 305])
+            .expect_err("offscreen Finder file window blocks");
+        assert!(
+            err.to_string().contains("not a positively authenticated"),
+            "{err}"
+        );
     }
 
     #[test]

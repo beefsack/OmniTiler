@@ -2216,7 +2216,7 @@ mod native {
                     NativeWriteKind::Focus,
                     NativeWriteOutcome::FencedNoCall,
                 );
-                return AxCompletion::Failed { reason };
+                return AxCompletion::FencedNoCall { reason };
             }
             let mut setter = NativeSetter::new(self.pid, cmd.wid);
             let focus_clock = crate::stage_timing::PhaseClock::start();
