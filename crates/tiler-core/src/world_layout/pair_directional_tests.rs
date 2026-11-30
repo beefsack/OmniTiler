@@ -220,7 +220,7 @@ fn pair_focus_unchanged_cross_fallback_selects_target_entry_edge() {
 }
 
 #[test]
-fn pair_focus_maximized_cross_allows_vertical_and_fullscreen_refuses() {
+fn pair_focus_overlay_cross_allows_vertical() {
     let mut src_dom = source_output_domain();
     src_dom
         .adjacent
@@ -261,10 +261,10 @@ fn pair_focus_maximized_cross_allows_vertical_and_fullscreen_refuses() {
     assert!(outcome.crossed);
     assert_eq!(outcome.to_window, win("w2"));
 
-    // Fullscreen refuses vertical cross with Unchanged, while convergence persists.
+    // Fullscreen uses the same overlay route: vertical crossing is allowed.
     let mut w1_fs = eng("w1", &source_key());
     w1_fs.fullscreen = true;
-    let obs_fs = vec![w1_fs, eng("w2", &target_key()), eng("w3", &target_key())];
+    let obs_fs = vec![w1_fs, eng("w2", &target_key())];
     let ctx_fs = PairOperationContext {
         source_domain: &src_dom,
         target_domain: &dst_dom,
@@ -274,14 +274,60 @@ fn pair_focus_maximized_cross_allows_vertical_and_fullscreen_refuses() {
         observed: &obs_fs,
         closed: &[],
     };
-    let err = layout
+    let outcome_fs = layout
         .run_directional_pair_focus(&ctx_fs, &focus, Direction::Down, false)
-        .expect_err("fullscreen should not cross vertically");
+        .expect("fullscreen allows vertical cross");
+    assert!(outcome_fs.crossed);
+    assert_eq!(outcome_fs.to_window, win("w2"));
+}
+
+#[test]
+fn pair_focus_ordinary_refusal_retains_convergence() {
+    // An ordinary tiled subject keeps the horizontal-only crossing rule:
+    // vertical refuses Unchanged after convergence installs the target.
+    let mut src_dom = source_output_domain();
+    src_dom
+        .adjacent
+        .insert(Direction::Down, OutputId("out-2".to_owned()));
+    let mut dst_dom = target_output_domain();
+    dst_dom
+        .adjacent
+        .insert(Direction::Up, OutputId("out-1".to_owned()));
+
+    let mut layout = WorldLayout::new();
+    layout.domains.insert(
+        source_key(),
+        domain_with(&src_dom, leaf("l1"), &[("w1", "l1")], "l1"),
+    );
+    layout.domains.insert(
+        target_key(),
+        domain_with(&dst_dom, leaf("l2"), &[("w2", "l2")], "l2"),
+    );
+
+    let obs = vec![
+        eng("w1", &source_key()),
+        eng("w2", &target_key()),
+        eng("w3", &target_key()),
+    ];
+    let focus = win("w1");
+    let ctx = PairOperationContext {
+        source_domain: &src_dom,
+        target_domain: &dst_dom,
+        source_outer_gap: 0,
+        target_outer_gap: Some(0),
+        observed_focus: &focus,
+        observed: &obs,
+        closed: &[],
+    };
+
+    let err = layout
+        .run_directional_pair_focus(&ctx, &focus, Direction::Down, false)
+        .expect_err("ordinary subjects do not cross vertically");
     assert_eq!(
         err,
         PairOperationFailure::Layout(LayoutFailure::Semantics(RefusalKind::Unchanged))
     );
-    // Converged w3 remains installed in target domain despite command refusal.
+    // Converged w3 persists even though the focus command refused.
     assert!(
         layout
             .domain(&target_key())

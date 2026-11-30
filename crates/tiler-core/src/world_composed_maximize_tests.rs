@@ -3024,9 +3024,51 @@ fn expect_explicit_focus(reply: &crate::world_report::WorldReplyV4, target: &str
     assert_eq!(request.cmd_seq, Some(cmd_seq));
 }
 
+/// A composed overlay row must ride opaque through directional focus: the
+/// navigation changes focus only, never the frame, its authority, membership
+/// or a transfer.
+fn assert_overlay_navigation_unchanged(
+    before: &crate::world_report::WorldReplyV4,
+    after: &crate::world_report::WorldReplyV4,
+    window: &str,
+    dir: &str,
+) {
+    let before_row = desire(before, window);
+    let after_row = desire(after, window);
+    assert_eq!(
+        after_row.effective_frame, before_row.effective_frame,
+        "{window} frame unchanged by navigation ({dir})"
+    );
+    assert_eq!(
+        after_row.frame_authority, before_row.frame_authority,
+        "{window} frame authority unchanged by navigation ({dir})"
+    );
+    assert_eq!(
+        after_row.membership_authority, before_row.membership_authority,
+        "{window} membership authority unchanged by navigation ({dir})"
+    );
+    assert_eq!(
+        after_row.frame_operation, before_row.frame_operation,
+        "{window} frame operation unchanged by navigation ({dir})"
+    );
+    assert!(
+        after_row.state.is_empty(),
+        "{window} gains no native state target ({dir})"
+    );
+    assert!(
+        !after.transfers.iter().any(|transfer| matches!(
+            &transfer.kind,
+            crate::world_report::TransferKind::Window(transferred)
+                if transferred.0 == window
+        )),
+        "{window} is not transferred by navigation ({dir})"
+    );
+}
+
 fn two_screens_dir(dir: &str) -> Vec<crate::world_report::ScreenReport> {
     let mut out_b = screen("out-b", 800);
     let (x, y) = match dir {
+        "left" => (-800, 0),
         "right" => (800, 0),
         "up" => (0, -600),
         "down" => (0, 600),
@@ -3049,6 +3091,12 @@ fn two_screens_dir(dir: &str) -> Vec<crate::world_report::ScreenReport> {
 
 fn dest_work_area(dir: &str) -> Rect {
     match dir {
+        "left" => Rect {
+            x: -800,
+            y: 0,
+            w: 800,
+            h: 560,
+        },
         "right" => Rect {
             x: 800,
             y: 0,
@@ -3073,6 +3121,7 @@ fn dest_work_area(dir: &str) -> Rect {
 
 fn target_xy(dir: &str) -> (i32, i32) {
     match dir {
+        "left" => (-700, 0),
         "right" => (900, 0),
         "up" => (100, -500),
         "down" => (100, 700),
@@ -3191,34 +3240,50 @@ fn composed_tiled_focus_crosses_adjacent_output() {
 #[test]
 fn composed_float_focus_single_output_retains() {
     // A composed-maximized float subject with no adjacent output retains
-    // with no dispatch and no native clear, keeping the owned bit.
-    let mut engine = engine();
-    let _base = float_compose_on(&mut engine);
-    let mut overlay_fact = cfact("win-a", "out-a", 0);
-    overlay_fact.rect = Some(work_area());
-    let (reply, settlements) = accepted_with_settlements(
-        &mut engine,
-        &cmd(
-            5,
-            3,
-            vec![overlay_fact],
-            "win-a",
-            focus_dir("win-a", "right"),
-        ),
-    );
-    assert_eq!(
-        directional_outcome(&settlements),
-        Some("focus-float-retained")
-    );
-    assert!(focus_effect_targets(&reply).is_empty());
-    assert!(
-        engine
-            .world
-            .runtime
-            .composed_maximized
-            .contains(&WindowId("win-a".to_owned())),
-        "retain keeps the bit"
-    );
+    // with no dispatch and no native clear, keeping the owned bit, in every
+    // direction.
+    for dir in ["left", "right", "up", "down"] {
+        let mut engine = engine();
+        let _base = float_compose_on(&mut engine);
+        let mut overlay_fact = cfact("win-a", "out-a", 0);
+        overlay_fact.rect = Some(work_area());
+        let (reply, settlements) = accepted_with_settlements(
+            &mut engine,
+            &cmd(
+                5,
+                3,
+                vec![overlay_fact],
+                "win-a",
+                focus_dir("win-a", dir),
+            ),
+        );
+        assert_eq!(
+            directional_outcome(&settlements),
+            Some("focus-float-retained"),
+            "no adjacent output retains ({dir})"
+        );
+        assert!(
+            focus_effect_targets(&reply).is_empty(),
+            "no dispatch without an adjacent output ({dir})"
+        );
+        assert!(
+            engine
+                .world
+                .runtime
+                .composed_maximized
+                .contains(&WindowId("win-a".to_owned())),
+            "retain keeps the bit ({dir})"
+        );
+        assert!(
+            !engine
+                .world
+                .settlement
+                .retained_states
+                .values()
+                .any(|b| b.clear_meta.is_some()),
+            "retain mints no native clear ({dir})"
+        );
+    }
 }
 
 #[test]
@@ -3227,6 +3292,7 @@ fn composed_float_focus_crosses_to_remembered_target() {
     // same-output lattice (including a float waiting in dir) and crosses to
     // the remembered tiled target, keeping the owned bit with no native clear.
     for (dir, (lx, ly, lw, lh)) in [
+        ("left", (100, 100, 150, 150)),
         ("right", (600, 100, 150, 150)),
         ("up", (300, 10, 150, 100)),
         ("down", (300, 420, 150, 100)),
@@ -3326,7 +3392,7 @@ fn composed_float_focus_crosses_to_remembered_target() {
                 }),
             ),
         );
-        accepted(
+        let before = accepted(
             &mut engine,
             &report_full(
                 6,
@@ -3356,6 +3422,8 @@ fn composed_float_focus_crosses_to_remembered_target() {
             ),
         );
         expect_explicit_focus(&reply, "win-t", 5);
+        assert_overlay_navigation_unchanged(&before, &reply, "win-a", dir);
+        assert_overlay_navigation_unchanged(&before, &reply, "win-t", dir);
         assert!(
             engine
                 .world
@@ -3385,9 +3453,10 @@ fn composed_float_focus_crosses_to_remembered_target() {
 #[test]
 fn composed_float_cross_preserves_destination_bit() {
     // Both ends composed-maximized (float origin -> tiled destination):
-    // skips same-output float sibling, crosses in Right/Up/Down, and
+    // skips same-output float sibling, crosses in all four directions, and
     // preserves both composed overlay bits and frames.
     for (dir, (lx, ly, lw, lh)) in [
+        ("left", (100, 100, 150, 150)),
         ("right", (600, 100, 150, 150)),
         ("up", (300, 10, 150, 100)),
         ("down", (300, 420, 150, 100)),
@@ -3475,7 +3544,7 @@ fn composed_float_cross_preserves_destination_bit() {
                 None,
             ),
         );
-        let (_toggled_a, toggled_a_settlements) = accepted_with_settlements(
+        let (toggled_a, toggled_a_settlements) = accepted_with_settlements(
             &mut engine,
             &report_full(
                 6,
@@ -3508,6 +3577,8 @@ fn composed_float_cross_preserves_destination_bit() {
             ),
         );
         expect_explicit_focus(&reply, "win-t", 5);
+        assert_overlay_navigation_unchanged(&toggled_a, &reply, "win-a", dir);
+        assert_overlay_navigation_unchanged(&toggled_a, &reply, "win-t", dir);
         for held in ["win-a", "win-t"] {
             assert!(
                 engine

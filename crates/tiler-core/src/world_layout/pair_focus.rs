@@ -52,12 +52,12 @@ impl WorldLayout {
 
         let source_key = pair.source_key();
         let target_key = pair.target_key();
-        let maximized_cross = observed
+        let overlay_cross = observed
             .iter()
-            .any(|entry| entry.window == *subject && entry.maximized && !entry.fullscreen);
+            .any(|entry| entry.window == *subject && (entry.maximized || entry.fullscreen));
 
         let planned = if float_subject {
-            if !(maximized_cross || matches!(direction, Direction::Left | Direction::Right)) {
+            if !(overlay_cross || matches!(direction, Direction::Left | Direction::Right)) {
                 return Err(LayoutFailure::Semantics(RefusalKind::Unchanged).into());
             }
             if subject != ctx.observed_focus {
@@ -90,8 +90,7 @@ impl WorldLayout {
                 Ok(plan) => plan,
                 Err(PairOperationFailure::Layout(LayoutFailure::Semantics(
                     RefusalKind::Unchanged,
-                ))) if maximized_cross
-                    || matches!(direction, Direction::Left | Direction::Right) =>
+                ))) if overlay_cross || matches!(direction, Direction::Left | Direction::Right) =>
                 {
                     pair_cross_output_focus(
                         &pair,
@@ -293,10 +292,10 @@ fn pair_cross_output_focus(
     float_subject: bool,
 ) -> Result<PlannedPairFocus, PairOperationFailure> {
     let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
-    let maximized_cross = observed
+    let overlay_cross = observed
         .iter()
-        .any(|entry| entry.window == *subject && entry.maximized && !entry.fullscreen);
-    if !(maximized_cross || matches!(direction, Direction::Left | Direction::Right)) {
+        .any(|entry| entry.window == *subject && (entry.maximized || entry.fullscreen));
+    if !(overlay_cross || matches!(direction, Direction::Left | Direction::Right)) {
         return Err(refuse(RefusalKind::Unchanged));
     }
 

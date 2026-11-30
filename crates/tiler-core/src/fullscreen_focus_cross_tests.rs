@@ -19,7 +19,7 @@ use crate::settings_catalog::{FIELD_INNER_GAP, FIELD_OUTER_GAP};
 use crate::settings_state::EffectiveSetting;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
-use crate::world_layout::{LayoutFailure, PairOperationContext, PairOperationFailure, WorldLayout};
+use crate::world_layout::{LayoutFailure, PairOperationContext, WorldLayout};
 use crate::world_report::{
     PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact,
     WorldCommand, WorldReportV4,
@@ -411,22 +411,28 @@ fn fullscreen_single_output_cross_refuses_without_pending() {
 }
 
 #[test]
-fn vertical_fullscreen_cross_refuses() {
-    let (mut layout, out_1, out_2) = two_output();
-    admit(&mut layout, &out_1, "win-1");
-    admit(&mut layout, &out_1, "win-2");
-    admit(&mut layout, &out_2, "win-3");
-    let domain = out_1.key();
-    let target = out_2.key();
-    let focused = focused_window(&layout, &domain);
-    let mut flags = BTreeMap::new();
-    flags.insert(
-        focused.0.clone(),
-        fullscreen_flag(&tiled(&focused.0, "out-1", "ws-1")),
-    );
-    let o0 = engine_obs_for_pair(&layout, &domain, &target, &flags);
-    // Left/Right-only crossings stay: Up/Down fullscreen is a no-op.
-    for direction in [Direction::Up, Direction::Down] {
+fn vertical_fullscreen_crosses_to_adjacent_output() {
+    for (direction, opposite, y) in [
+        (Direction::Up, Direction::Down, -600),
+        (Direction::Down, Direction::Up, 600),
+    ] {
+        let mut out_2 = dom_adjacent("out-2", "ws-1", opposite, "out-1");
+        out_2.bounds.y = y;
+        let out_1 = dom_adjacent("out-1", "ws-1", direction, "out-2");
+        let mut layout = WorldLayout::new();
+        layout.set_fixed_size_admission(true);
+        admit(&mut layout, &out_2, "win-t");
+        admit(&mut layout, &out_1, "win-1");
+        admit(&mut layout, &out_1, "win-2");
+        let domain = out_1.key();
+        let target = out_2.key();
+        let focused = focused_window(&layout, &domain);
+        let mut flags = BTreeMap::new();
+        flags.insert(
+            focused.0.clone(),
+            fullscreen_flag(&tiled(&focused.0, "out-1", "ws-1")),
+        );
+        let o0 = engine_obs_for_pair(&layout, &domain, &target, &flags);
         let ctx = PairOperationContext {
             source_domain: &out_1,
             target_domain: &out_2,
@@ -436,13 +442,13 @@ fn vertical_fullscreen_cross_refuses() {
             observed: &o0,
             closed: &[],
         };
-        let err = layout
+        // Fullscreen crosses in every direction, including vertical.
+        let outcome = layout
             .run_directional_pair_focus(&ctx, &focused, direction, false)
-            .expect_err("vertical fullscreen must not cross");
-        assert_eq!(
-            err,
-            PairOperationFailure::Layout(LayoutFailure::Semantics(RefusalKind::Unchanged))
-        );
+            .expect("vertical fullscreen crosses to the adjacent output");
+        assert!(outcome.crossed);
+        assert_eq!(outcome.to_window.0, "win-t");
+        assert_eq!(outcome.target_output, OutputId("out-2".to_owned()));
     }
 }
 
@@ -722,6 +728,7 @@ fn two_screens() -> Vec<ScreenReport> {
 fn screens_in(dir: &str) -> Vec<ScreenReport> {
     let mut out_b = screen("out-b", 800);
     let (x, y) = match dir {
+        "left" => (-800, 0),
         "right" => (800, 0),
         "up" => (0, -600),
         "down" => (0, 600),
@@ -734,6 +741,7 @@ fn screens_in(dir: &str) -> Vec<ScreenReport> {
 
 fn target_xy(dir: &str) -> (i32, i32) {
     match dir {
+        "left" => (-700, 0),
         "right" => (900, 0),
         "up" => (100, -500),
         "down" => (100, 700),
@@ -962,7 +970,7 @@ fn world_fullscreen_single_output_retains_without_effect() {
 }
 
 #[test]
-fn world_fullscreen_vertical_is_noop() {
+fn world_fullscreen_no_vertical_neighbor_retains() {
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     accepted(
         &mut engine,
@@ -1007,12 +1015,12 @@ fn world_fullscreen_vertical_is_noop() {
         WorldOutcome::Rejected { kind, .. } => {
             assert_eq!(
                 kind, "unchanged",
-                "vertical fullscreen refuses as unchanged, not {kind}"
+                "no vertical neighbor refuses as unchanged, not {kind}"
             );
             assert_eq!(
                 session_focused(&engine, &key),
                 Some(WindowId("win-a".to_owned())),
-                "vertical fullscreen retains focus"
+                "no vertical neighbor retains focus"
             );
             return;
         }
@@ -1020,13 +1028,13 @@ fn world_fullscreen_vertical_is_noop() {
     };
     assert!(
         reply.focus_request.is_none(),
-        "vertical fullscreen never crosses, got {:?}",
+        "no vertical neighbor dispatches no focus, got {:?}",
         reply.focus_request
     );
     assert_eq!(
         session_focused(&engine, &key),
         Some(WindowId("win-a".to_owned())),
-        "vertical fullscreen retains focus"
+        "no vertical neighbor retains focus"
     );
 }
 
@@ -1131,8 +1139,8 @@ fn world_fullscreen_float_vertical_retains() {
             None,
         ),
     );
-    // A same-output float waits above, but the fullscreen subject pressing
-    // Up must retain without dispatch.
+    // A same-output float waits above, but with no adjacent output the
+    // fullscreen subject pressing Up must retain without dispatch.
     let (reply, settlements) = accepted_with_settlements(
         &mut engine,
         &report(
@@ -1264,6 +1272,393 @@ fn world_explicit_focus_by_window_works_under_fullscreen() {
         ),
     );
     expect_explicit_focus(&reply, "win-b", 11, 2);
+}
+
+// ---- Fullscreen origin, all four directions (User decision 2026-11-28):
+// the shared route crosses vertically as well as horizontally, skipping
+// eligible same-output siblings. Tiled origins keep the canonical
+// entry-edge target; float origins keep the remembered destination leaf.
+// Navigation mints no native state or clear, and the source overlay stays.
+
+fn staged_fullscreen(engine: &WorldEngine, window: &str) -> Option<bool> {
+    engine
+        .world
+        .staged
+        .facts
+        .get(&WindowId(window.to_owned()))
+        .and_then(|fact| fact.fullscreen)
+}
+
+fn assert_no_native_focus_writes(
+    reply: &crate::world_report::WorldReplyV4,
+    engine: &WorldEngine,
+    origin: &str,
+    dir: &str,
+) {
+    let row = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == origin)
+        .unwrap_or_else(|| panic!("origin desire row for {origin} ({dir})"));
+    assert_eq!(
+        row.frame_authority,
+        crate::world_report::ScopeAuthority::Untouched,
+        "fullscreen origin keeps no frame authority ({dir})"
+    );
+    assert!(
+        row.frame_operation.is_none(),
+        "focus navigation must not mint a frame operation on the origin ({dir})"
+    );
+    assert!(
+        row.state.is_empty(),
+        "focus navigation must not mint native state targets on the origin ({dir})"
+    );
+    assert!(
+        !reply.transfers.iter().any(|transfer| matches!(
+            &transfer.kind,
+            crate::world_report::TransferKind::Window(window) if window.0 == origin
+        )),
+        "focus navigation must not transfer the origin ({dir})"
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_states
+            .values()
+            .any(|b| b.clear_meta.is_some()),
+        "focus navigation must not mint native clears ({dir})"
+    );
+}
+
+fn assert_tiled_fullscreen_cross(dir: &str) {
+    let screens = screens_in(dir);
+    let (tx, ty) = target_xy(dir);
+    let direction = Direction::parse_wire(dir).expect("direction");
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            screens.clone(),
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-b", "out-a", 200),
+                fact_at("win-c", "out-b", tx, ty),
+            ],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    // Fullscreen win-a pressing dir must skip the tiled sibling win-b and
+    // cross to the adjacent output's canonical entry-edge target.
+    let reply = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens,
+            vec![
+                WindowFact {
+                    fullscreen: Some(true),
+                    ..fact("win-a", "out-a", 0)
+                },
+                fact("win-b", "out-a", 200),
+                fact_at("win-c", "out-b", tx, ty),
+            ],
+            "win-a",
+            Some(11),
+            Some(WorldCommand::FocusDirectional {
+                window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
+                    "win-a".to_owned(),
+                )),
+                direction,
+            }),
+        ),
+    );
+    expect_explicit_focus(&reply, "win-c", 11, 2);
+    assert_eq!(
+        staged_fullscreen(&engine, "win-a"),
+        Some(true),
+        "source fullscreen retained ({dir})"
+    );
+    assert_no_native_focus_writes(&reply, &engine, "win-a", dir);
+}
+
+#[test]
+fn fullscreen_origin_tiled_crosses_left() {
+    assert_tiled_fullscreen_cross("left");
+}
+
+#[test]
+fn fullscreen_origin_tiled_crosses_right() {
+    assert_tiled_fullscreen_cross("right");
+}
+
+#[test]
+fn fullscreen_origin_tiled_crosses_up() {
+    assert_tiled_fullscreen_cross("up");
+}
+
+#[test]
+fn fullscreen_origin_tiled_crosses_down() {
+    assert_tiled_fullscreen_cross("down");
+}
+
+fn assert_float_fullscreen_cross(dir: &str, subject: (i32, i32), local: (i32, i32)) {
+    let screens = screens_in(dir);
+    let (tx, ty) = target_xy(dir);
+    let direction = Direction::parse_wire(dir).expect("direction");
+    let windows = || {
+        vec![
+            float_fact("win-sub", "out-a", subject.0, subject.1),
+            float_fact("win-local", "out-a", local.0, local.1),
+            fact_at("win-t", "out-b", tx, ty),
+        ]
+    };
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    accepted(
+        &mut engine,
+        &report(1, screens.clone(), windows(), "win-sub", None, None),
+    );
+    // Establish the remembered tiled target on out-b, then return explicit
+    // focus to the float subject.
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            screens.clone(),
+            windows(),
+            "win-t",
+            Some(11),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-t".to_owned())),
+                direction: None,
+            }),
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            screens.clone(),
+            windows(),
+            "win-sub",
+            Some(12),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId(
+                    "win-sub".to_owned(),
+                )),
+                direction: None,
+            }),
+        ),
+    );
+    // Fullscreen float win-sub pressing dir must skip the eligible float
+    // sibling win-local and cross to the remembered tiled target win-t.
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            screens,
+            vec![
+                WindowFact {
+                    fullscreen: Some(true),
+                    ..float_fact("win-sub", "out-a", subject.0, subject.1)
+                },
+                float_fact("win-local", "out-a", local.0, local.1),
+                fact_at("win-t", "out-b", tx, ty),
+            ],
+            "win-sub",
+            Some(13),
+            Some(WorldCommand::FocusDirectional {
+                window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
+                    "win-sub".to_owned(),
+                )),
+                direction,
+            }),
+        ),
+    );
+    expect_explicit_focus(&reply, "win-t", 13, 4);
+    assert_eq!(
+        staged_fullscreen(&engine, "win-sub"),
+        Some(true),
+        "source fullscreen retained ({dir})"
+    );
+    assert_no_native_focus_writes(&reply, &engine, "win-sub", dir);
+}
+
+#[test]
+fn fullscreen_origin_float_crosses_left_remembered_target() {
+    assert_float_fullscreen_cross("left", (300, 100), (100, 100));
+}
+
+#[test]
+fn fullscreen_origin_float_crosses_right_remembered_target() {
+    assert_float_fullscreen_cross("right", (100, 100), (300, 100));
+}
+
+#[test]
+fn fullscreen_origin_float_crosses_up_remembered_target() {
+    assert_float_fullscreen_cross("up", (100, 220), (100, 0));
+}
+
+#[test]
+fn fullscreen_origin_float_crosses_down_remembered_target() {
+    assert_float_fullscreen_cross("down", (100, 100), (100, 320));
+}
+
+#[test]
+fn fullscreen_origin_tiled_no_adjacent_retains() {
+    for dir in ["left", "right", "up", "down"] {
+        let direction = Direction::parse_wire(dir).expect("direction");
+        let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+        accepted(
+            &mut engine,
+            &report(
+                1,
+                one_screen(),
+                vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 200)],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let key = home_of(&engine, &WindowId("win-a".to_owned())).expect("win-a linked");
+        let (reply, settlements) = accepted_with_settlements(
+            &mut engine,
+            &report(
+                2,
+                one_screen(),
+                vec![
+                    WindowFact {
+                        fullscreen: Some(true),
+                        ..fact("win-a", "out-a", 0)
+                    },
+                    fact("win-b", "out-a", 200),
+                ],
+                "win-a",
+                Some(11),
+                Some(WorldCommand::FocusDirectional {
+                    window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
+                        "win-a".to_owned(),
+                    )),
+                    direction,
+                }),
+            ),
+        );
+        // The internal `unchanged` refusal settles on the wire as the
+        // closed operation-refused token, with no focus dispatch.
+        assert_eq!(
+            settlements.first().and_then(|s| s.result.clone()),
+            Some(crate::world_report::CommandResult::Rejected {
+                kind: crate::world_report::CommandRejectKind::OperationRefused,
+            }),
+            "no adjacent output settles a tiled refusal ({dir})"
+        );
+        assert!(
+            reply.focus_request.is_none(),
+            "no adjacent output dispatches no focus ({dir})"
+        );
+        assert_eq!(
+            staged_fullscreen(&engine, "win-a"),
+            Some(true),
+            "no adjacent output retains tiled fullscreen ({dir})"
+        );
+        assert_eq!(
+            session_focused(&engine, &key),
+            Some(WindowId("win-a".to_owned())),
+            "no adjacent output retains focus ({dir})"
+        );
+        assert!(
+            !engine.world.settlement.retained.iter().any(|transfer| matches!(
+                &transfer.target.kind,
+                crate::world_report::TransferKind::Window(window) if window.0 == "win-a"
+            )),
+            "no adjacent output transfers no origin ({dir})"
+        );
+        assert!(
+            !engine
+                .world
+                .settlement
+                .retained_states
+                .values()
+                .any(|b| b.clear_meta.is_some()),
+            "no adjacent output mints no native clear ({dir})"
+        );
+    }
+}
+
+#[test]
+fn fullscreen_origin_float_no_adjacent_retains() {
+    for (dir, local) in [
+        ("left", (0, 100)),
+        ("right", (300, 100)),
+        ("up", (100, 0)),
+        ("down", (100, 320)),
+    ] {
+        let direction = Direction::parse_wire(dir).expect("direction");
+        let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+        accepted(
+            &mut engine,
+            &report(
+                1,
+                one_screen(),
+                vec![
+                    float_fact("win-sub", "out-a", 100, 100),
+                    float_fact("win-local", "out-a", local.0, local.1),
+                ],
+                "win-sub",
+                None,
+                None,
+            ),
+        );
+        let (reply, settlements) = accepted_with_settlements(
+            &mut engine,
+            &report(
+                2,
+                one_screen(),
+                vec![
+                    WindowFact {
+                        fullscreen: Some(true),
+                        ..float_fact("win-sub", "out-a", 100, 100)
+                    },
+                    float_fact("win-local", "out-a", local.0, local.1),
+                ],
+                "win-sub",
+                Some(11),
+                Some(WorldCommand::FocusDirectional {
+                    window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
+                        "win-sub".to_owned(),
+                    )),
+                    direction,
+                }),
+            ),
+        );
+        let outcome = settlements
+            .first()
+            .and_then(|s| s.result.as_ref())
+            .map(|result| match result {
+                crate::world_report::CommandResult::Directional { outcome, .. } => {
+                    outcome.as_str()
+                }
+                _ => "other",
+            });
+        assert_eq!(
+            outcome,
+            Some("focus-float-retained"),
+            "no adjacent output retains a fullscreen float ({dir})"
+        );
+        assert!(
+            reply.focus_request.is_none(),
+            "no adjacent output dispatches no focus ({dir})"
+        );
+        assert_eq!(
+            staged_fullscreen(&engine, "win-sub"),
+            Some(true),
+            "retained float keeps fullscreen ({dir})"
+        );
+        assert_no_native_focus_writes(&reply, &engine, "win-sub", dir);
+    }
 }
 
 // ---- Nov 1 rule (2026-11-01), native maximize route: a maximized origin

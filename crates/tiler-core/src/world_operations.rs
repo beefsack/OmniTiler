@@ -645,13 +645,15 @@ impl WorldTransaction<'_> {
     }
 
     /// Direction-only focus (core-owned topology): strict parity with the
-    /// extracted KDE map. Left/right resolve the strict unique-reciprocal
-    /// target from retained FULL rects and run the cross-output pair,
-    /// returning its result directly including refusal (held/unreadable/
-    /// inset-invalid targets refuse; no silent local fallback, preserving
-    /// target/safety fences). Up/down and missing/ambiguous/partial/
-    /// edgeless topology run the local single-domain focus. No adapter
-    /// target or `crossOutput` is read; the core decides.
+    /// extracted KDE map. Ordinary tiled subjects cross left/right via the
+    /// strict unique-reciprocal target from retained FULL rects; fullscreen
+    /// and maximized subjects cross in all four directions. A strict target
+    /// runs the cross-output pair, returning its result directly including
+    /// refusal (held/unreadable/inset-invalid targets refuse; no silent
+    /// local fallback, preserving target/safety fences). Up/down from
+    /// ordinary tiled subjects and missing/ambiguous/partial/edgeless
+    /// topology run the local single-domain focus. No adapter target or
+    /// `crossOutput` is read; the core decides.
     ///
     /// World-owned stage-5 lattice runs first: sticky subjects route in
     /// the displayed view, automatic floats and floating workspaces refuse,
@@ -744,8 +746,8 @@ impl WorldTransaction<'_> {
         // R-MAX-02: a fullscreen subject skips the float/sticky lattice
         // below: same-output float siblings never win. Fullscreen floats
         // fall through to the adjacent-output cross leg (float-origin);
-        // without one (or on vertical) they retain with no staging, like a
-        // lattice miss. Tiled subjects fall through unchanged.
+        // without one they retain with no staging, like a lattice miss.
+        // Tiled subjects fall through unchanged.
         let fullscreen_subject = source_row.fullscreen;
         // Nov 1 rule: a maximized float/sticky subject (native fact or
         // core-composed overlay bit) skips same-output siblings like the
@@ -803,15 +805,16 @@ impl WorldTransaction<'_> {
                 self.world.state_revision + 1,
             ));
         }
-        // KDE focus policy: ordinary and fullscreen subjects only cross
-        // left/right (up/down run local, so a vertical strict edge never
-        // diverts focus), while maximized (non-fullscreen) subjects may
+        // Focus policy: ordinary tiled subjects only cross left/right
+        // (up/down run local, so a vertical strict edge never diverts
+        // focus), while fullscreen and maximized (non-fullscreen) subjects
         // cross in all four directions. When a strict target exists, run
         // the cross pair and return its result directly (including
         // refusal): old KDE crossForDirection was true for strict adjacency
         // irrespective of held/unreadable targets and the cross operation
         // refused. No silent relabel as local success.
-        let cross_target = (maximized_subject
+        let cross_target = (fullscreen_subject
+            || maximized_subject
             || matches!(direction, Direction::Left | Direction::Right))
         .then(|| self.core_topology_target(&source_key.output, direction))
         .flatten();
@@ -934,11 +937,10 @@ impl WorldTransaction<'_> {
                 held_scopes,
             );
         }
-        // A fullscreen float (with no adjacent output or on vertical) or a
-        // maximized float with no adjacent output retains with no staging,
-        // like a lattice miss. Tiled subjects (fullscreen, maximized or
-        // not) run the local leg unchanged: the Session overlay rule
-        // refuses there, non-overlay plans.
+        // A fullscreen or maximized float with no adjacent output retains
+        // with no staging, like a lattice miss. Tiled subjects (fullscreen,
+        // maximized or not) run the local leg unchanged: the Session
+        // overlay rule refuses there, non-overlay plans.
         if (fullscreen_subject || maximized_subject) && float_subject {
             self.world.command_result = Some(CommandResult::Directional {
                 outcome: DirectionalOutcome::FocusFloatRetained,
