@@ -541,21 +541,29 @@ tiler-macos dev detached-projection stamp_us=1606423 output=macos-display-2 sid=
 tiler-macos dev indicator rows=7 current=2 occupied=2 unknown=0 trailing=0 generation=4 groups=macos-display-2:detached:2:1,2,3,4:1,2,3,4;macos-display-1:desktop:2:1,2,3:1,2,3 complete=true
 "#;
 
-// The product's own windowed hold for the pinned output in the same run:
-// a held scope maps `macos-display-2` to logical `ws-5`, and the same
-// observation applies native Desktop `space-414` (the fixture's proved
-// home) with no detached surface. The fixture independently proved before
-// the entry request that w0 is the singleton of 414.
-const ANY_DISPLAY_HOME_MAPPING: &str = r#"tiler-diag stage=hold stamp_us=895326 index=1 out=macos-display-2 ws=unavailable native=unavailable logical=ws-5 authority=held-incomplete-inventory obs=12 reply=5
-tiler-macos dev detached-apply stamp_us=895607 obs=12 out=macos-display-2 current_known=true desktop=space-414 detached=-/- proof=-
-"#;
+// Projection of the earlier windowed home binding onto the current
+// diagnostic record shape.
+const ANY_DISPLAY_HOME_MAPPING: &str = "tiler-macos dev detached-apply stamp_us=895607 obs=12 out=macos-display-2 current_known=true desktop=space-414 logical=ws-5 detached=-/- proof=-\n";
+
+#[test]
+fn complete_inventory_binds_home_without_a_hold() {
+    // Signed refusal capture: no held scope was needed. Add only the
+    // applied binding field to the exact windowed observation.
+    let trace = concat!(
+        "tiler-diag stage=report stamp_us=40507 dispatch=2 obs=5 req=2 known=1 foreground=47406_14131 inventory_complete=1 gap=0\n",
+        "tiler-diag stage=hold-cover stamp_us=41501 obs=5 reply=2 req=2 gap=0 fg=47406_14131 members_readable=1 members_unreadable=0 unreadable=none skipped=none roster=complete\n",
+        "tiler-macos dev detached-apply stamp_us=41625 obs=5 out=macos-display-1 current_known=true desktop=space-491 logical=ws-3 detached=-/- proof=-\n",
+    );
+    assert_eq!(
+        retained_home_logical(trace, "macos-display-1", 491),
+        Ok(Some("ws-3"))
+    );
+}
 
 // Legacy main-display capture (signed-5 product): the retained-absence
 // chain plus a later live foreground chain, so the branch choice is
 // observable on the same span.
-const LEGACY_HOME_MAPPING: &str = r#"tiler-diag stage=hold stamp_us=1028628 index=0 out=macos-display-1 ws=unavailable native=unavailable logical=ws-2 authority=held-incomplete-inventory obs=11 reply=5
-tiler-macos dev detached-apply stamp_us=1029203 obs=11 out=macos-display-1 current_known=true desktop=space-403 detached=-/- proof=-
-"#;
+const LEGACY_HOME_MAPPING: &str = "tiler-macos dev detached-apply stamp_us=1029203 obs=11 out=macos-display-1 current_known=true desktop=space-403 logical=ws-2 detached=-/- proof=-\n";
 const LEGACY_ABSENCE: &str = "tiler-diag stage=close-absence stamp_us=1247421 pid=79768 gen=1 obs=6 wid=12703 cg=owned home=unavailable fate=retained-cg-alive covering=0 detached=405 retained=proved\n";
 const LEGACY_CLOSE_REPORT: &str = "tiler-diag stage=close-report stamp_us=1247676 dispatch=6 obs=13 req=5 trace=6 pid=79768 gen=1\n";
 const LEGACY_REPORT: &str = "tiler-diag stage=report stamp_us=1247743 dispatch=6 obs=13 req=5 known=0 foreground=- inventory_complete=1 gap=0\n";
@@ -661,7 +669,7 @@ fn any_display_capture_selects_the_live_member_branch() {
         Ok(None)
     );
     let detached_only = ANY_DISPLAY_HOME_MAPPING.replace(
-            "out=macos-display-2 current_known=true desktop=space-414 detached=-/- proof=-",
+            "out=macos-display-2 current_known=true desktop=space-414 logical=ws-5 detached=-/- proof=-",
             "out=macos-display-2 current_known=true desktop=- detached=macos-display-2/fullscreen-419 proof_sid=419 proof_home=ws-5",
         );
     assert_eq!(

@@ -574,44 +574,35 @@ pub(super) fn close_absence(line: &str, pid: &str, wid: &str, surface: &str) -> 
 /// The pinned output's logical view bound to the fixture's independently
 /// proved home Desktop in a windowed observation.
 ///
-/// The product publishes this mapping only while a scope is held: the
-/// `stage=hold` line names the output's retained `logical` view and the
-/// `detached-apply` line of the *same observation* names `space-<home_sid>`
-/// as that output's current native Desktop with no detached surface. The
-/// fixture separately proved (before the entry request) that the member is
-/// the singleton of `home_sid`, so this is the logical home the product
-/// itself bound to the member's retained Desktop. Conflicting mappings for
-/// the same home are refused rather than resolved.
+/// A windowed `detached-apply` record carries the applied pager binding
+/// and native `space-<home_sid>` together for that output and observation,
+/// even when inventory is complete and no scope holds. The fixture
+/// independently proved the subject was the singleton of that home before
+/// entry. A detached proof cannot provide its own expected logical home;
+/// conflicting windowed mappings refuse.
 pub(super) fn retained_home_logical<'a>(
     span: &'a str,
     output: &str,
     home_sid: u64,
 ) -> Result<Option<&'a str>, String> {
     let home = format!("space-{home_sid}");
-    let lines: Vec<&str> = complete_lines(span).collect();
-    let windowed_apply = |obs: &str| {
-        lines.iter().any(|line| {
-            line.starts_with("tiler-macos dev detached-apply ")
-                && field_value(line, "out") == Some(output)
-                && field_value(line, "obs") == Some(obs)
-                && field_value(line, "current_known") == Some("true")
-                && field_value(line, "desktop") == Some(home.as_str())
-                && field_value(line, "detached") == Some("-/-")
-                && field_value(line, "proof") == Some("-")
-        })
-    };
     let mut logical = None;
-    for line in &lines {
-        if !line.starts_with("tiler-diag stage=hold ") || field_value(line, "out") != Some(output) {
+    for line in complete_lines(span) {
+        if !line.starts_with("tiler-macos dev detached-apply ")
+            || field_value(line, "out") != Some(output)
+            || !field_value(line, "obs").is_some_and(|obs| obs.parse::<u64>().is_ok())
+            || field_value(line, "current_known") != Some("true")
+            || field_value(line, "desktop") != Some(home.as_str())
+            || field_value(line, "detached") != Some("-/-")
+            || field_value(line, "proof") != Some("-")
+        {
             continue;
         }
-        let (Some(obs), Some(view)) = (field_value(line, "obs"), field_value(line, "logical"))
+        let Some(view) =
+            field_value(line, "logical").filter(|view| !view.is_empty() && *view != "unavailable")
         else {
             continue;
         };
-        if view.is_empty() || view == "unavailable" || !windowed_apply(obs) {
-            continue;
-        }
         match logical {
             None => logical = Some(view),
             Some(existing) if existing == view => {}

@@ -2616,6 +2616,56 @@ fn indicator_capture_context<'a>(
     }
 }
 
+/// Diagnostic view of the already applied pager binding, independent of
+/// hold authority. Only construct it inside the opt-in diagnostic gate.
+fn detached_apply_line<'a>(
+    stamp_us: u64,
+    obs: u64,
+    row: &'a tiler_core::world_report::NativeObservation,
+    bindings: &'a [crate::pager::PagerWorkspaceBinding],
+    proof: Option<&'a crate::workspace_indicator::DetachedIndicatorCurrent>,
+) -> impl std::fmt::Display + 'a {
+    use crate::diag_cause::diag_id;
+
+    let output = row.output.0.as_str();
+    let desktop = row.current_native.as_deref().unwrap_or("-");
+    let logical = row
+        .current_native
+        .as_deref()
+        .and_then(|native| {
+            bindings.iter().find(|binding| {
+                binding.output == output && binding.native.as_deref() == Some(native)
+            })
+        })
+        .map_or("unavailable", |binding| diag_id(&binding.workspace));
+    let (detached_output, detached_surface) = row
+        .detached_current
+        .as_ref()
+        .map_or(("-", "-"), |reference| {
+            (reference.output.0.as_str(), reference.surface.as_str())
+        });
+    std::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "tiler-macos dev detached-apply stamp_us={stamp_us} obs={obs} out={} current_known={} desktop={} logical={logical} detached={}/{}",
+            diag_id(output),
+            row.current_known,
+            diag_id(desktop),
+            diag_id(detached_output),
+            diag_id(detached_surface)
+        )?;
+        match proof {
+            Some(home) => write!(
+                f,
+                " proof_sid={} proof_home={}",
+                home.sid,
+                diag_id(&home.workspace)
+            ),
+            None => f.write_str(" proof=-"),
+        }
+    })
+}
+
 /// Consume one applied world reply: current-scope controlled frames into
 /// per-app latest-wins slots, focus requests into the outbox plus the
 /// owning slot, view-transfer hold settling for pending selects, and the
@@ -3136,16 +3186,6 @@ fn consume_world_reply(
         } else {
             for row in native {
                 let output = row.output.0.as_str();
-                let desktop = row.current_native.as_deref().unwrap_or("-");
-                let (detached_output, detached_surface) = row
-                    .detached_current
-                    .as_ref()
-                    .map_or(("-", "-"), |reference| {
-                        (
-                            reference.output.0.as_str(),
-                            reference.surface.as_str(),
-                        )
-                    });
                 let live_sid = row
                     .detached_current
                     .as_ref()
@@ -3153,16 +3193,10 @@ fn consume_world_reply(
                 let proof = detached_currents.iter().find(|home| {
                     home.output == output && live_sid.is_none_or(|sid| home.sid == sid)
                 });
-                match proof {
-                    Some(home) => eprintln!(
-                        "tiler-macos dev detached-apply stamp_us={stamp_us} obs={obs} out={output} current_known={} desktop={desktop} detached={detached_output}/{detached_surface} proof_sid={} proof_home={}",
-                        row.current_known, home.sid, home.workspace
-                    ),
-                    None => eprintln!(
-                        "tiler-macos dev detached-apply stamp_us={stamp_us} obs={obs} out={output} current_known={} desktop={desktop} detached={detached_output}/{detached_surface} proof=-",
-                        row.current_known
-                    ),
-                }
+                eprintln!(
+                    "{}",
+                    detached_apply_line(stamp_us, obs, row, &pager_bindings, proof)
+                );
             }
         }
     }
@@ -5493,6 +5527,35 @@ fn settle_select_transfers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_apply_reports_existing_windowed_binding_without_hold() {
+        use crate::pager::PagerWorkspaceBinding;
+        use tiler_core::world_report::NativeObservation;
+
+        let row = NativeObservation {
+            output: OutputId("out-a".to_owned()),
+            native_order: vec!["space-42".to_owned()],
+            current_native: Some("space-42".to_owned()),
+            current_known: true,
+            detached_current: None,
+            occupancy: Vec::new(),
+        };
+        let binding = PagerWorkspaceBinding {
+            output: "out-a".to_owned(),
+            workspace: "ws-3".to_owned(),
+            native: Some("space-42".to_owned()),
+        };
+        assert_eq!(
+            detached_apply_line(1, 9, &row, &[binding], None).to_string(),
+            "tiler-macos dev detached-apply stamp_us=1 obs=9 out=out-a current_known=true desktop=space-42 logical=ws-3 detached=-/- proof=-"
+        );
+        assert!(
+            detached_apply_line(1, 9, &row, &[], None)
+                .to_string()
+                .contains("desktop=space-42 logical=unavailable")
+        );
+    }
 
     /// Immutable request tuple plus sampled stamps that dedup one capture.
     type ArrivalCaptureAttemptKey = (String, u64, String, String, u64, u64, u64, u64);
