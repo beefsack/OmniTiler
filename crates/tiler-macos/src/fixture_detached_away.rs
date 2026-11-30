@@ -22,6 +22,8 @@
 //! sequencing. Nothing here writes a fullscreen member's window state
 //! outside the product's owned routes.
 
+#[path = "fixture_detached/directional_stay.rs"]
+mod directional_stay;
 #[path = "fixture_detached/entry.rs"]
 mod entry;
 #[path = "fixture_detached/lifecycle.rs"]
@@ -100,6 +102,7 @@ struct TrailingPrepared {
 /// role.
 pub(crate) struct Prepared {
     role: DetachedDisplayRole,
+    focus_stay: bool,
     join: JoinedDisplays,
     pin: DisplayPin,
     other_pin: DisplayPin,
@@ -125,8 +128,12 @@ impl Prepared {
         }
         sids
     }
-    pub(crate) const fn starting_sid(&self) -> u64 { self.starting }
-    pub(crate) fn select_chord(&self) -> String { format!("select-{}", self.home_ordinal) }
+    pub(crate) const fn starting_sid(&self) -> u64 {
+        self.starting
+    }
+    pub(crate) fn select_chord(&self) -> String {
+        format!("select-{}", self.home_ordinal)
+    }
 }
 
 /// Stage the exact controller lifetime for `role`: join two displays, prove
@@ -135,6 +142,7 @@ impl Prepared {
 /// always bind the fixture driver, and always place windows through the
 /// nonce-gated setter; the non-main role additionally stages the pinned
 /// trailing target and the main display's source/target pair.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     leg: &mut LiveLeg<LiveLegTransport>,
     pid: u32,
@@ -143,6 +151,7 @@ pub(crate) fn prepare(
     announcement: &str,
     signer: &str,
     role: DetachedDisplayRole,
+    focus_stay: bool,
 ) -> Result<Prepared, (i32, String)> {
     let fail = |stage: &str, error: String| {
         (
@@ -160,6 +169,15 @@ pub(crate) fn prepare(
         CGDisplay::main().id,
     )
     .map_err(|e| fail("join", e))?;
+    if focus_stay {
+        if role != DetachedDisplayRole::Main {
+            return Err(fail(
+                "join",
+                "directional stay requires main display".to_owned(),
+            ));
+        }
+        directional_stay::require_no_vertical_neighbor(&join).map_err(|e| fail("join", e))?;
+    }
     let (pinned, other) = join.split(role);
     let pin = DisplayPin::from_joined(pinned);
     let other_pin = DisplayPin::from_joined(other);
@@ -218,13 +236,19 @@ pub(crate) fn prepare(
             .map_err(|e| fail("pin-target", e))?;
         // Main display: owned source, then the trailing target last.
         let other_before = snap("other-source")?;
-        let other_row = other_before.displays.get(other_pin.row)
+        let other_row = other_before
+            .displays
+            .get(other_pin.row)
             .ok_or_else(|| fail("other-source", "main display absent".to_owned()))?;
         let other_source = create_owned(leg, other_pin.row, &other_row.spaces)
             .map_err(|e| fail("other-source", e))?;
         let other_before = snap("other-target")?;
-        let other_target = create_owned(leg, other_pin.row, &other_before.displays[other_pin.row].spaces)
-            .map_err(|e| fail("other-target", e))?;
+        let other_target = create_owned(
+            leg,
+            other_pin.row,
+            &other_before.displays[other_pin.row].spaces,
+        )
+        .map_err(|e| fail("other-target", e))?;
         require_last_empty(leg, other_pin.row, other_target, "main trailing")
             .map_err(|e| fail("other-target", e))?;
         let other_after = snap("other-target-readback")?;
@@ -232,14 +256,25 @@ pub(crate) fn prepare(
             let position = ordinal(&other_after.displays[other_pin.row].spaces, sid)
                 .map_err(|e| fail("other-target", e))?;
             if position > 9 {
-                return Err(fail("other-target", format!("main {label} Desktop is past Desktop-9")));
+                return Err(fail(
+                    "other-target",
+                    format!("main {label} Desktop is past Desktop-9"),
+                ));
             }
         }
         let mut distinct = std::collections::BTreeSet::new();
-        for (label, sid) in [("home", home), ("away", away), ("pin_trail", pin_target),
-            ("other_source", other_source), ("other_target", other_target)] {
+        for (label, sid) in [
+            ("home", home),
+            ("away", away),
+            ("pin_trail", pin_target),
+            ("other_source", other_source),
+            ("other_target", other_target),
+        ] {
             if !distinct.insert(sid) {
-                return Err(fail("targets", format!("owned Desktop {label} repeats {sid}")));
+                return Err(fail(
+                    "targets",
+                    format!("owned Desktop {label} repeats {sid}"),
+                ));
             }
         }
         // Switch the main display to its owned source before any window
@@ -358,8 +393,11 @@ pub(crate) fn prepare(
         )
         .map_err(|e| fail("w2", e))?;
         // Re-establish the exact entry foreground after placing w2.
-        driver.focus(&w0.0, w0.1).map_err(|(_, error)| fail("w0-focus", error))?;
-        crate::fixture_leg::settle_hold(FOCUS_SETTLE_MS).map_err(|(_, error)| fail("w0-focus", error))?;
+        driver
+            .focus(&w0.0, w0.1)
+            .map_err(|(_, error)| fail("w0-focus", error))?;
+        crate::fixture_leg::settle_hold(FOCUS_SETTLE_MS)
+            .map_err(|(_, error)| fail("w0-focus", error))?;
         await_focus(pid, w0.1, false).map_err(|e| fail("w0-focus", e))?;
         trailing_windows = Some((w2, w3));
     }
@@ -386,8 +424,14 @@ pub(crate) fn prepare(
     let home_ordinal = ordinal(&entry_row, home).map_err(|e| fail("pre-entry", e))?;
     let away_ordinal = ordinal(&entry_row, away).map_err(|e| fail("pre-entry", e))?;
     let retained = retain_element(pid, w0.1).map_err(|e| fail("retain", e))?;
-    if read_member(&retained).map_err(|e| fail("retain", e))?.fullscreen {
-        return Err(fail("retain", "subject is already fullscreen while home".to_owned()));
+    if read_member(&retained)
+        .map_err(|e| fail("retain", e))?
+        .fullscreen
+    {
+        return Err(fail(
+            "retain",
+            "subject is already fullscreen while home".to_owned(),
+        ));
     }
     let other = match &staged {
         Some(staged) => staged.other_baseline.clone(),
@@ -412,6 +456,7 @@ pub(crate) fn prepare(
     };
     Ok(Prepared {
         role,
+        focus_stay,
         join,
         pin,
         other_pin,
@@ -481,6 +526,11 @@ pub(crate) fn run(
     let stderr = product_dir.join("stderr.log");
     let mut phases = Phases::start();
     let mut report = report_head(setup);
+    if setup.focus_stay {
+        report["arm"] = json!("detached-focus-stay");
+        report["display_join"]["main_bounds"] = json!(setup.join.main.bounds);
+        report["display_join"]["non_main_bounds"] = json!(setup.join.non_main.bounds);
+    }
     let mut requested = false;
     let mut audit_start = 0u64;
     let mut sid = None;
@@ -501,21 +551,24 @@ pub(crate) fn run(
             &mut audit_start,
             &mut sid,
         )?;
-        measure_legs(
+        let mut run = MeasureRun {
             driver,
             pid,
             setup,
-            &stderr,
+            stderr: &stderr,
             audit_start,
-            &mut offset,
-            &mut phases,
+            offset: &mut offset,
+            phases: &mut phases,
             modifier,
-            proof.surface,
-            proof.entry_bounds,
-            &proof.indicator,
-            &proof.output,
-            &mut report,
-        )?;
+            sid: proof.surface,
+            entry_bounds: proof.entry_bounds,
+            indicator: &proof.indicator,
+            output: &proof.output,
+        };
+        if setup.focus_stay {
+            return directional_stay::measure_stay(&mut run, &mut report);
+        }
+        measure_legs(&mut run, &mut report)?;
         measure_trailing_targets(
             leg,
             driver,

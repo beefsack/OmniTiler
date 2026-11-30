@@ -96,6 +96,8 @@ pub(crate) const PAGER_SWITCH_CHORD: &str = "pager-switch";
 
 /// Paired main/non-main detached fullscreen regression, with trailing reuse.
 pub(crate) const DETACHED_FULLSCREEN_CHORD: &str = "detached-fullscreen";
+/// Main-display fullscreen directional focus with no vertical neighbor.
+pub(crate) const DETACHED_FOCUS_STAY_CHORD: &str = "detached-focus-stay";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetachedDisplayRole {
@@ -641,7 +643,7 @@ pub(crate) fn launch_product_ls(
     store_dir: &std::path::Path,
     argv: &[String],
     run_id: &str,
-    hover_probe: bool,
+    stage_diagnostics: bool,
 ) -> Result<ProductRecord, String> {
     use std::collections::BTreeSet;
     // PIDs of this bundle before launch: the announced PID must be fresh.
@@ -657,10 +659,11 @@ pub(crate) fn launch_product_ls(
         .arg(&stdout_log)
         .arg("--stderr")
         .arg(&stderr_log);
-    // Opt-in hover probe: stage timing plus the cause tokens ride the
-    // product's own environment for this launch only (adapter-only, never a
-    // settings write). Default runs keep the unchanged environment.
-    if hover_probe {
+    // Opt-in diagnostics (hover probe or the diagnostic-joined stay arm):
+    // stage timing plus the cause tokens ride the product's own environment
+    // for this launch only (adapter-only, never a settings write). Default
+    // runs keep the unchanged environment.
+    if stage_diagnostics {
         open.arg("--env")
             .arg(crate::fixture_hover::STAGE_TIMING_ENV);
     }
@@ -807,9 +810,10 @@ fn completed_envelope(
 /// restore plus owned cleanup plus final comparison).
 pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
     let signer = opts.signer.trim();
-    if !signer.strip_prefix("designated => ").is_some_and(|body| {
-        !body.trim().is_empty() && !body.contains(['\r', '\n'])
-    }) {
+    if !signer
+        .strip_prefix("designated => ")
+        .is_some_and(|body| !body.trim().is_empty() && !body.contains(['\r', '\n']))
+    {
         return Err((2, "fixture-leg needs the complete fixture designated requirement, including `designated =>`".to_owned()));
     }
     if opts.seconds < LEG_MIN_SECONDS || opts.seconds > LEG_MAX_SECONDS {
@@ -831,20 +835,26 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         ));
     }
     for chord in &opts.chords {
-        if chord != DETACHED_FULLSCREEN_CHORD && crate::live_leg::required_scope(chord).is_none() {
+        if !matches!(
+            chord.as_str(),
+            DETACHED_FULLSCREEN_CHORD | DETACHED_FOCUS_STAY_CHORD
+        ) && crate::live_leg::required_scope(chord).is_none()
+        {
             return Err((
                 2,
                 format!("fixture-leg: unknown --chord '{chord}' (see help)"),
             ));
         }
     }
-    let detached = opts
-        .chords
-        .iter()
-        .any(|chord| chord == DETACHED_FULLSCREEN_CHORD);
+    let detached = opts.chords.iter().any(|chord| {
+        matches!(
+            chord.as_str(),
+            DETACHED_FULLSCREEN_CHORD | DETACHED_FOCUS_STAY_CHORD
+        )
+    });
     if detached {
         if opts.chords.len() != 1 {
-            return Err((2, "detached-fullscreen must be the only --chord".to_owned()));
+            return Err((2, "a detached chord must be the only --chord".to_owned()));
         }
         if opts.preset != InputPreset::Authentic
             || opts.hover_probe
@@ -853,7 +863,7 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         {
             return Err((
                 2,
-                "detached-fullscreen needs --preset authentic and refuses --hover-probe, --corrupt-intent-store and --focus-follows-cursor".to_owned(),
+                "detached chords need --preset authentic and refuse --hover-probe, --corrupt-intent-store and --focus-follows-cursor".to_owned(),
             ));
         }
     }
@@ -928,7 +938,9 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         })?;
     let _interrupt = crate::space_drag_diag_live::InterruptArmed::arm()
         .map_err(|e| (2, format!("fixture-leg: interrupt arm refused ({e})")))?;
-    let result = if detached {
+    let result = if opts.chords.as_slice() == [DETACHED_FOCUS_STAY_CHORD] {
+        run_fixture_case(&opts, &fixture_bundle, Some(DetachedDisplayRole::Main))
+    } else if detached {
         run_detached_cases(|role| run_fixture_case(&opts, &fixture_bundle, Some(role)))
     } else {
         run_fixture_case(&opts, &fixture_bundle, None)
@@ -1079,12 +1091,9 @@ fn run_leg_body(
     }
 }
 
-/// Bounded harness pacing between the fixture-side focus and the synthetic
-/// chord post (milliseconds): comfortably longer than the product's input
-/// eligibility attest cadence (250ms) plus the observation publish/reconcile
-/// that follows a foreground change, so the single owned post is dispatched
-/// rather than consumed-refused. Purely harness-side; product policy is
-/// unchanged.
+/// Bounded harness pacing between fixture-side focus and synthetic posting:
+/// give the input owner one fresh foreground attestation (250ms cadence)
+/// before the single owned post. This does not supply AX focus evidence.
 pub(crate) const FOCUS_SETTLE_MS: u64 = 500;
 
 /// Bounded wait for the one-send arm's product-side drain evidence
@@ -1399,6 +1408,7 @@ fn run_detached_fullscreen(
         announcement,
         &opts.signer,
         role,
+        opts.chords.as_slice() == [DETACHED_FOCUS_STAY_CHORD],
     )?;
     let owned_sids = prepared.owned_sids();
     let starting = prepared.starting_sid();
@@ -1477,8 +1487,12 @@ fn run_leg_body_macos(
     if detached {
         // Capture the exact pre-arm pointer before fixture setup. The
         // any-display arm never moves it, including at teardown.
-        let pointer = crate::synth::cursor_position()
-            .ok_or_else(|| (1, "detached acceptance: starting pointer unreadable; refusing".to_owned()))?;
+        let pointer = crate::synth::cursor_position().ok_or_else(|| {
+            (
+                1,
+                "detached acceptance: starting pointer unreadable; refusing".to_owned(),
+            )
+        })?;
         leg.require_unchanged_pointer(pointer);
         // Install the teardown guard before any setup effect; it retains the
         // bounded product log unless every owned removal is proved.
@@ -1917,13 +1931,10 @@ fn run_leg_body_macos(
         // fixture's own socket first (the post path refuses a target that is
         // not the app's selected window), then post.
         driver.focus(caller, *wid)?;
-        // Harness pacing, not product policy: the product consumes owned
-        // chords before dispatch and its input owner refuses a basic hit
-        // until the eligibility facts attest the fresh focus (250ms attest
-        // cadence plus the observation publish/reconcile that follows a
-        // foreground change). A post issued while focus is still settling is
-        // consumed-refused-basic and never reaches the core, so keep one
-        // bounded margin here; the settle polls the interrupt latch.
+        // Harness pacing, not product policy: a newly frontmost fixture
+        // must be attested by the input owner's bounded cadence before
+        // its owned chord can dispatch. This settle polls the interrupt
+        // latch; it does not supply or override focus to the command.
         settle_hold(FOCUS_SETTLE_MS)?;
         let report: serde_json::Value = if chord == MAXIMIZE_TOGGLE_CHORD {
             crate::fixture_maximize::run(&driver, parsed.pid, *wid, caller, chord, opts.modifier)?

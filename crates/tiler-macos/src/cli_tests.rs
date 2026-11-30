@@ -922,25 +922,27 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
         "designated => test",
     ]))
     .unwrap();
-    // The merged controller arm is not a fixture-post vocabulary entry.
-    let detached = parse_args(&argv(&[
-        "fixture-leg",
-        "--chord",
-        "detached-fullscreen",
-        "--preset",
-        "authentic",
-        "--signer",
-        "designated => test",
-    ]))
-    .unwrap();
-    assert!(matches!(
-        detached.command,
-        Command::FixtureLeg {
-            ref chords,
-            preset: crate::input_policy::InputPreset::Authentic,
-            ..
-        } if chords.as_slice() == ["detached-fullscreen"]
-    ));
+    // Detached arms are not fixture-post vocabulary entries.
+    for chord in ["detached-fullscreen", "detached-focus-stay"] {
+        let detached = parse_args(&argv(&[
+            "fixture-leg",
+            "--chord",
+            chord,
+            "--preset",
+            "authentic",
+            "--signer",
+            "designated => test",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            detached.command,
+            Command::FixtureLeg {
+                ref chords,
+                preset: crate::input_policy::InputPreset::Authentic,
+                ..
+            } if chords.as_slice() == [chord]
+        ));
+    }
     for retired in ["detached-away", "detached-away-any"] {
         let error = parse_args(&argv(&[
             "fixture-leg",

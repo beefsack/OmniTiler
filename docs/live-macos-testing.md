@@ -314,6 +314,26 @@ neither a receipt nor a residue.
 The wrapper's exit status alone does not establish acceptance. Do not reuse
 the former detached chord names or combine this one with other chords.
 
+### Fullscreen directional stay regression
+
+Use `fixture-leg --chord detached-focus-stay` by itself under Authentic.
+This reuses the detached fullscreen controller on the main display only.
+It requires two extended displays with separate Spaces and no unique
+vertical neighbor of the main display; the harness checks this before
+preparing the owned Desktops. Use the signed fixture requirement as above:
+
+```sh
+mise exec -- just launch -- --timeout 300 -- fixture-leg --chord detached-focus-stay --preset authentic --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
+```
+
+Require `focus-k` then `focus-j` reports (Ctrl+K/J with the default Ctrl
+modifier). Each must join the exact reported fullscreen subject to a core
+focus reply with no focus request. Check unchanged AX/CG foreground,
+fullscreen membership and CG bounds before and after both chords, no writes
+to the fullscreen member through product EOF, exact restoration, and a
+cleared baseline receipt. The same receipt retention rules apply on failure.
+This arm does not prove crossing to a vertically adjacent display.
+
 ## TCC, Signing, And Permission Experiments
 
 - Request only the TCC services the approved experiment needs

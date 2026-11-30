@@ -212,22 +212,9 @@ pub(super) fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Val
 /// The exact three selection legs every display role proves, in order:
 /// redundant Home (zero dispatch), Away, then Return from the focused
 /// sibling. The only role-independent ordering decision in the arm.
-#[allow(clippy::too_many_arguments)] // one ordered measurement input each
-pub(super) fn measure_legs(
-    driver: &FixtureDriver<'_, LiveTransport>,
-    pid: u32,
-    setup: &Prepared,
-    stderr: &Path,
-    audit_start: u64,
-    offset: &mut u64,
-    phases: &mut Phases,
-    modifier: ProbeModifier,
-    sid: u64,
-    entry_bounds: ffi::CgBounds,
-    indicator: &IndicatorBaseline,
-    output: &str,
-    report: &mut Value,
-) -> Result<(), String> {
+pub(super) fn measure_legs(run: &mut MeasureRun<'_, '_>, report: &mut Value) -> Result<(), String> {
+    let setup = run.setup;
+    let sid = run.sid;
     let home_chord = format!("select-{}", setup.home_ordinal);
     let away_chord = format!("select-{}", setup.away_ordinal);
     let mut measured = Vec::with_capacity(3);
@@ -257,21 +244,7 @@ pub(super) fn measure_legs(
             target: sid,
         },
     ] {
-        let mut run = MeasureRun {
-            driver,
-            pid,
-            setup,
-            stderr,
-            audit_start,
-            offset,
-            phases,
-            modifier,
-            sid,
-            entry_bounds,
-            indicator,
-            output,
-        };
-        let value = measure_leg(&mut run, &leg)?;
+        let value = measure_leg(run, &leg)?;
         // Persist the completed leg before the next leg's product effect so
         // a later failure keeps every earlier proof in the report.
         let evidence = value["indicator"].clone();
