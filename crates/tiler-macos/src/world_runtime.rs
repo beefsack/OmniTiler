@@ -352,6 +352,11 @@ pub(crate) struct WorldSession {
     /// outcome and the retained gesture terminal; same-generation replays
     /// preserve them.
     settlements_generation: String,
+    /// Test-only capture of the last core transition's typed command
+    /// dispositions. The production dispatch path keeps the typed outcome
+    /// test-observable without changing the reply wire or any actuation.
+    #[cfg(test)]
+    pub(crate) last_dispositions: Vec<tiler_core::world_report::BatchDisposition>,
 }
 
 impl WorldSession {
@@ -472,6 +477,8 @@ impl WorldSession {
                 operation_settlements: Vec::new(),
                 gesture_settlement: None,
                 settlements_generation: UNBOUND_GENERATION.to_owned(),
+                #[cfg(test)]
+                last_dispositions: Vec::new(),
             };
         };
         // `seed` mints the bound generation below, so the constructor always
@@ -529,6 +536,8 @@ impl WorldSession {
             operation_settlements: Vec::new(),
             gesture_settlement: None,
             settlements_generation: bound_generation,
+            #[cfg(test)]
+            last_dispositions: Vec::new(),
         }
     }
 

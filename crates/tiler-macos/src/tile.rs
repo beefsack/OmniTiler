@@ -2519,7 +2519,7 @@ mod native {
     fn border_tick_once(
         selection: &crate::dev_selection::TileScope,
         border_store: &crate::border_runtime::BorderFactsStore,
-        facts_store: &crate::input_eligibility::EligibilityFactsStore,
+        topology_store: &crate::input_eligibility::TopologyContextStore,
         controller: &mut crate::border_runtime::BorderController,
         guard: &mut BorderCarrierGuard,
         options: &crate::active_border::ActiveBorderOptions,
@@ -2527,7 +2527,7 @@ mod native {
         handle: &crate::runtime::RuntimeHandle,
     ) {
         let frontmost = crate::ffi::frontmost_app();
-        let (context_currents, context_revision) = facts_store.context();
+        let (context_currents, context_revision) = topology_store.context();
         let accent = crate::ffi::border_system_accent();
         let record = frontmost.as_ref().and_then(|(pid, _)| {
             if *pid > 1 {
@@ -2606,25 +2606,49 @@ mod native {
         }
     }
 
-    /// Publish typed currents from the snapshot already taken on this
-    /// thread. Passive effects use only user currents; the explicit input
-    /// owner also sees exact fullscreen currents, without creating a
-    /// logical workspace or rebinding a fullscreen SID as a user Space.
-    fn publish_snapshot_context(
-        store: &crate::input_eligibility::EligibilityFactsStore,
+    /// Typed current user Spaces for one readable snapshot, or `None` when
+    /// the topology is not provably readable. Every display must home to a
+    /// row with a current Space (raw rows are not enough: empty rows and a
+    /// missing current are unreadable, never a known-empty set), and every
+    /// current must be a proven user or fullscreen Space. All-fullscreen
+    /// currents yield a known-empty user set (legitimate); any typed homing
+    /// failure or non-user/fullscreen current leaves the topology unknown
+    /// rather than overruling the failure with a partial publication.
+    pub(crate) fn snapshot_user_context(
         snapshot: &TopologySnapshot,
-    ) {
+        space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
+    ) -> Option<Vec<u64>> {
         use crate::ffi::SlsSpaceType;
+        if snapshot.displays.is_empty() {
+            return None;
+        }
         let mut users = Vec::new();
-        let mut fullscreen = Vec::new();
-        for sid in snapshot.rows.iter().filter_map(|row| row.current) {
-            match crate::ffi::sls_space_type(sid) {
-                Ok(SlsSpaceType::User) => users.push(sid),
-                Ok(SlsSpaceType::Fullscreen) => fullscreen.push(sid),
-                _ => {}
+        for display in &snapshot.displays {
+            let (_, current) = crate::topology::homed_spaces(snapshot, display.cg_id)?;
+            let sid = current?;
+            match space_type(sid) {
+                Some(SlsSpaceType::User) => users.push(sid),
+                Some(SlsSpaceType::Fullscreen) => {}
+                _ => return None,
             }
         }
-        store.publish_context(users, fullscreen, snapshot.revision);
+        Some(users)
+    }
+
+    /// Publish typed current user Spaces from the snapshot already taken on
+    /// this thread. Passive effects use only user currents; a known-empty
+    /// set is still a readable topology (armed input admits there). An
+    /// unreadable/malformed topology invalidates the context instead:
+    /// admission denies until the next good snapshot republishes, and no
+    /// current is guessed.
+    fn publish_snapshot_context(
+        store: &crate::input_eligibility::TopologyContextStore,
+        snapshot: &TopologySnapshot,
+    ) {
+        match snapshot_user_context(snapshot, &|sid| crate::ffi::sls_space_type(sid).ok()) {
+            Some(users) => store.publish_context(users, snapshot.revision),
+            None => store.invalidate_context(),
+        }
     }
 
     pub(super) fn run(request: TileRequest) -> Result<String, (i32, String)> {
@@ -2720,12 +2744,13 @@ mod native {
             catalogue.push(binding);
         }
         let active_chords = catalogue.len();
-        // Shared per-PID eligibility facts: each per-app AX owner publishes
-        // only its own PID from snapshot data it already read; the input
-        // owner consults plain snapshots (no AX crosses threads). Built
-        // here before `Runtime::start` and shared with both factories -
-        // no new threads, no new channels.
-        let facts_store = Arc::new(crate::input_eligibility::EligibilityFactsStore::new());
+        // Shared typed topology context: the main loop publishes the
+        // current user Spaces plus the topology revision from each good
+        // snapshot; the input owner consults only the known flag (no AX
+        // crosses threads) and the border/drag turns consult currents and
+        // revision. Built here before `Runtime::start` and shared with the
+        // input factory — no new threads, no new channels.
+        let topology_store = Arc::new(crate::input_eligibility::TopologyContextStore::new());
         // Border facts ride the same publisher shape: each per-app AX
         // owner publishes its focused-window facts from already-read
         // snapshots; the main loop below joins the frontmost record with
@@ -2774,8 +2799,8 @@ mod native {
             (None, None)
         };
         // Exactly one input route arms per run; no auto fallback. Scoped
-        // sources start ineligible until attested scope/foreground/Space/
-        // showstate facts (no global interception while out-of-scope).
+        // sources start denied until live session/foreground/scope/topology
+        // facts attest (no global interception while out of scope).
         enum InputGuard {
             Tap(Arc<TapTileFactory>),
             Off(Arc<OffTileFactory>),
@@ -2786,7 +2811,7 @@ mod native {
                     .map(|f| {
                         let wired = f
                             .with_scope(selection.clone())
-                            .with_facts_store(Arc::clone(&facts_store));
+                            .with_topology_store(Arc::clone(&topology_store));
                         match &drag_escape_tx {
                             Some(tx) => wired.with_drag_escape_watch(
                                 Arc::clone(&drag_escape_armed),
@@ -2946,10 +2971,7 @@ mod native {
             } else {
                 ScopedAxFactory::new(request.scope())
             }
-            .map(|f| {
-                f.with_facts_store(Arc::clone(&facts_store))
-                    .with_border_store(Arc::clone(&border_store))
-            })
+            .map(|f| f.with_border_store(Arc::clone(&border_store)))
             .map_err(|reason| (2, reason))?,
         );
         let handle = Runtime::start(config, ax_factory, input_factory).map_err(|failure| {
@@ -3148,7 +3170,7 @@ mod native {
             Ok((snapshot, ns)) => {
                 log_topology_visible_frames(&ns);
                 poll.poll(&snapshot);
-                publish_snapshot_context(&facts_store, &snapshot);
+                publish_snapshot_context(&topology_store, &snapshot);
                 handle.publish_display_inputs(&snapshot);
                 if let Ok(row) = crate::workspace_select::user_row_from_rows(&snapshot.rows, 0) {
                     trailing_lifecycle =
@@ -3160,7 +3182,7 @@ mod native {
             }
             Err(_) => {
                 handle.invalidate_topology();
-                facts_store.invalidate_context();
+                topology_store.invalidate_context();
                 poll = TopologyPoll::new();
                 topology_failures += 1;
             }
@@ -3234,7 +3256,7 @@ mod native {
                 border_tick_once(
                     &selection,
                     &border_store,
-                    &facts_store,
+                    &topology_store,
                     &mut border_controller,
                     &mut border_carrier,
                     &request.border,
@@ -3384,7 +3406,6 @@ mod native {
                     }
                     for pid in tracked.keys().copied().collect::<Vec<_>>() {
                         handle.terminate_app(pid);
-                        facts_store.invalidate_pid(pid);
                         border_store.invalidate_pid(pid);
                         tracked.remove(&pid);
                         terminated += 1;
@@ -3424,7 +3445,6 @@ mod native {
                     }
                     for pid in tracked.keys().copied().collect::<Vec<_>>() {
                         handle.terminate_app(pid);
-                        facts_store.invalidate_pid(pid);
                         border_store.invalidate_pid(pid);
                         tracked.remove(&pid);
                         terminated += 1;
@@ -3513,7 +3533,7 @@ mod native {
                         crate::topology::PollOutcome::Unchanged
                     ) {
                         log_topology_visible_frames(&ns);
-                        publish_snapshot_context(&facts_store, &snapshot);
+                        publish_snapshot_context(&topology_store, &snapshot);
                         handle.update_topology_with(snapshot, &|sid| {
                             crate::ffi::sls_space_type(sid).ok()
                         });
@@ -3606,7 +3626,7 @@ mod native {
                 }
                 Err(_) => {
                     handle.invalidate_topology();
-                    facts_store.invalidate_context();
+                    topology_store.invalidate_context();
                     poll = TopologyPoll::new();
                     topology_failures += 1;
                     // Stale topology never dispatches: drop any pending
@@ -4303,7 +4323,6 @@ mod native {
                 }
                 if tracked.contains_key(&pid) {
                     handle.terminate_app(pid);
-                    facts_store.invalidate_pid(pid);
                     border_store.invalidate_pid(pid);
                     terminated += 1;
                 }
@@ -4323,7 +4342,6 @@ mod native {
                 .filter(|pid| !live.contains(pid))
             {
                 handle.terminate_app(pid);
-                facts_store.invalidate_pid(pid);
                 border_store.invalidate_pid(pid);
                 tracked.remove(&pid);
                 terminated += 1;
@@ -4337,7 +4355,7 @@ mod native {
             border_tick_once(
                 &selection,
                 &border_store,
-                &facts_store,
+                &topology_store,
                 &mut border_controller,
                 &mut border_carrier,
                 &request.border,
@@ -4350,7 +4368,7 @@ mod native {
                 crate::drag_session::drag_turn_once(
                     &selection,
                     &border_store,
-                    &facts_store,
+                    &topology_store,
                     drag,
                     last_snapshot.as_ref(),
                     &handle,
@@ -5501,6 +5519,63 @@ mod tests {
             diag_stay: None,
             diag_trailing_click: false,
         }
+    }
+
+    #[test]
+    fn snapshot_user_context_requires_typed_currents() {
+        use crate::ffi::{DisplayRect, NsDisplay, SlsDisplayRow, SlsSpaceType};
+        let rect = || DisplayRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1440.0,
+            h: 900.0,
+        };
+        let display = NsDisplay {
+            cg_id: 1,
+            uuid: Some("u1".to_owned()),
+            frame: rect(),
+            visible: rect(),
+            scale: 2.0,
+        };
+        let row = |current: Option<u64>| SlsDisplayRow {
+            identifier: Some("u1".to_owned()),
+            spaces: vec![11],
+            current,
+        };
+        let user = |_: u64| Some(SlsSpaceType::User);
+        // Raw rows alone are not readable: no rows, or a missing current,
+        // leaves admission topology unknown rather than known-empty.
+        let no_rows =
+            crate::topology::build_snapshot(std::slice::from_ref(&display), &[], Some(true));
+        assert_eq!(native::snapshot_user_context(&no_rows, &user), None);
+        let missing = crate::topology::build_snapshot(
+            std::slice::from_ref(&display),
+            &[row(None)],
+            Some(true),
+        );
+        assert_eq!(native::snapshot_user_context(&missing, &user), None);
+        // Readable user current publishes it.
+        let known = crate::topology::build_snapshot(
+            std::slice::from_ref(&display),
+            &[row(Some(11))],
+            Some(true),
+        );
+        assert_eq!(native::snapshot_user_context(&known, &user), Some(vec![11]));
+        // Readable fullscreen current is a legitimate known-empty user set.
+        let fullscreen = |_: u64| Some(SlsSpaceType::Fullscreen);
+        assert_eq!(
+            native::snapshot_user_context(&known, &fullscreen),
+            Some(Vec::new())
+        );
+        // Non-user and unreadable current types are unknown, never partial.
+        for kind in [SlsSpaceType::System, SlsSpaceType::Other(9)] {
+            assert_eq!(
+                native::snapshot_user_context(&known, &|_| Some(kind)),
+                None,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(native::snapshot_user_context(&known, &|_| None), None);
     }
 
     #[test]

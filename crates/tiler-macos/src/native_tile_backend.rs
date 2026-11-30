@@ -1313,13 +1313,9 @@ impl AxSubjectAnchors {
 #[derive(Debug, Clone)]
 pub struct ScopedAxFactory {
     scope: TileScope,
-    /// Shared per-PID eligibility facts: each created backend publishes only
-    /// its own bound PID from snapshot data it already read. `None` keeps
-    /// the factory observation-only (existing fixtures/tests).
-    facts: Option<Arc<crate::input_eligibility::EligibilityFactsStore>>,
-    /// Shared per-PID border facts: same publish shape for the focused
-    /// window (frame plus AX/CG/app facts plus Space membership). `None`
-    /// disables border publishing.
+    /// Shared per-PID border facts: focused-window facts (frame plus
+    /// AX/CG/app facts plus Space membership) from already-read snapshots.
+    /// `None` disables border publishing.
     border: Option<Arc<crate::border_runtime::BorderFactsStore>>,
 }
 
@@ -1329,7 +1325,6 @@ impl ScopedAxFactory {
         selection.validate()?;
         Ok(Self {
             scope: selection,
-            facts: None,
             border: None,
         })
     }
@@ -1342,21 +1337,8 @@ impl ScopedAxFactory {
         selection.validate()?;
         Ok(Self {
             scope: selection,
-            facts: None,
             border: None,
         })
-    }
-
-    /// Share the eligibility facts store: created backends publish their
-    /// own PID's candidate facts from already-read snapshots (never new AX
-    /// for the publisher; never any AX for the input consumer).
-    #[must_use]
-    pub fn with_facts_store(
-        mut self,
-        store: Arc<crate::input_eligibility::EligibilityFactsStore>,
-    ) -> Self {
-        self.facts = Some(store);
-        self
     }
 
     /// Share the border facts store: created backends publish their own
@@ -1396,7 +1378,6 @@ impl AxBackendFactory for ScopedAxFactory {
             pid,
             self.scope.clone(),
             identity,
-            self.facts.clone(),
             self.border.clone(),
         )))
     }
@@ -1419,10 +1400,6 @@ pub struct ScopedAxBackend {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     identity: ProcessIdentity,
     hook: Option<crate::runtime_backend::EffectHook>,
-    /// Shared eligibility facts: this owner publishes ONLY `pid` from
-    /// snapshot data already read below. `None` disables publishing.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    facts: Option<Arc<crate::input_eligibility::EligibilityFactsStore>>,
     /// Shared border facts: this owner publishes ONLY `pid`'s focused
     /// window from snapshot data already read below. `None` disables
     /// border publishing.
@@ -1465,14 +1442,12 @@ impl ScopedAxBackend {
         pid: u32,
         scope: TileScope,
         identity: ProcessIdentity,
-        facts: Option<Arc<crate::input_eligibility::EligibilityFactsStore>>,
         border: Option<Arc<crate::border_runtime::BorderFactsStore>>,
     ) -> Self {
         Self {
             pid,
             scope,
             identity,
-            facts,
             border,
             hook: None,
             #[cfg(target_os = "macos")]
@@ -1895,29 +1870,6 @@ mod native {
                         crate::ffi::PreimageRoute::SlpsFrontDirectMain => None,
                         _ => Some((evidence.pid as u32, evidence.wid)),
                     });
-            // Eligibility publish (best-effort side channel, never fails the
-            // observation): ONLY this owner's bound PID, from snapshot data
-            // already read above (window facts, Space membership, selected
-            // focus, context revision). A hung peer stalls only its own
-            // record (which then goes stale and denies); records are keyed
-            // by PID so this write cannot touch another PID's record.
-            if let Some(store) = self.facts.as_ref() {
-                let window = snapshot
-                    .focused_wid
-                    .and_then(|wid| snapshot.meta.iter().find(|m| m.wid == wid));
-                store.publish_app(crate::input_eligibility::AppEligibilityRecord {
-                    pid: self.pid,
-                    bundle: self.identity.bundle.clone(),
-                    focused_wid: snapshot.focused_wid,
-                    selected: snapshot.sys_focus,
-                    spaces: window.map(|w| w.spaces.clone()).unwrap_or_default(),
-                    fullscreen: window.map(|w| w.fullscreen),
-                    minimized: window.map(|w| w.minimized),
-                    hidden_app: window.map(|w| w.hidden),
-                    revision: ctx.revision,
-                    updated_ms: store.now_ms(),
-                });
-            }
             // Border publish (best-effort side channel, never fails the
             // observation): ONLY this owner's bound PID, focused-window
             // facts from the outcome just read above (frame, AX/CG/app

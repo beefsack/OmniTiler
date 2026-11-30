@@ -207,14 +207,10 @@ fn send_chords_match_settings_ctrl_shift_digits() {
             binding.action
         );
     }
-    // The tap spec category for the send shape is basic (a send needs
-    // focus): the `select` flag stays is_armed_select-only.
+    // The tap spec covers every armed send through the one admission gate:
+    // no spec carries a category flag (select dispatch stays downstream).
     let specs = crate::native_input::tap_specs_for(ProbeModifier::Ctrl, &armed);
     assert_eq!(specs.len(), 10);
-    assert!(
-        specs.iter().all(|s| !s.select),
-        "send shapes ride the basic eligibility cache (focus-gated), never the select cache"
-    );
 }
 
 #[test]

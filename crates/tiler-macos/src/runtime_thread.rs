@@ -10807,6 +10807,632 @@ mod trailing_join_tests {
         );
     }
 
+    /// Production ingress for one KeyDown: the tile's own chord specs,
+    /// owner-triage on one admission bit (the exact drain decision), the
+    /// real channel mapping, and the real input-owner precomputed chord
+    /// table. Returns the action the live source would enqueue, or `None`
+    /// when the drain never yields an event (denied consumed hit).
+    fn ingress_action(
+        modifier: crate::config::ProbeModifier,
+        bindings: &[crate::runtime_types::TileBinding],
+        key_code: u32,
+        admitted: bool,
+    ) -> Option<InputSemanticAction> {
+        use crate::native_input::{drain_received_hit, tap_specs_for, triage_consumed_hit};
+        let table = crate::runtime_input::chord_table(modifier, bindings);
+        let specs = tap_specs_for(modifier, bindings);
+        let (flags, _) = crate::input::cg_flag_bits(modifier);
+        let decision = triage_consumed_hit(&specs, key_code, flags, true, || admitted);
+        let hit = crate::ffi::TapHit {
+            key_code,
+            down: true,
+            flags,
+            tap_us: 0,
+        };
+        let event = drain_received_hit(&hit, decision)?;
+        crate::runtime_input::action_for_key_down(&table, event.flags, event.key_code)
+    }
+
+    #[test]
+    fn ctrl_y_empty_space_flips_mode_through_production_ingress_and_core() {
+        // The cutover through production: the tile's own Ctrl+Y spec and
+        // chord table, owner triage, channel drain, and the real core. The
+        // admitted chord dispatches on a known EMPTY current Space (no
+        // focused window, no publisher record) and flips the workspace mode;
+        // a denied admission never yields an action.
+        use crate::input_policy::KEY_Y;
+        let ctx = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&ctx), retained_send_subject());
+        lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
+            frontmost_pid: Some(4242),
+            frontmost_bundle: None,
+            ax_focus: None,
+        });
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+        );
+        assert_fixture_admitted(&session, &retained);
+        retained.observed_focus = None;
+        retained.observed_focus_known = false;
+        let catalogue = crate::native_input::tile_catalogue();
+        let modifier = crate::config::ProbeModifier::Ctrl;
+        assert_eq!(
+            ingress_action(modifier, &catalogue, KEY_Y, false),
+            None,
+            "denied admission never reaches the input owner's action"
+        );
+        let action = ingress_action(modifier, &catalogue, KEY_Y, true)
+            .expect("admitted Ctrl+Y maps through the production chord table");
+        assert_eq!(action, InputSemanticAction::ToggleWorkspaceTiling);
+        let logical = {
+            let guard = lock_shared(&shared);
+            guard
+                .last_pager_bindings
+                .iter()
+                .find(|row| row.output == output().0 && row.native.as_deref() == Some("space-1"))
+                .expect("bootstrap binds the seeded native domain")
+                .workspace
+                .clone()
+        };
+        let forwarded = lock_shared(&shared).diagnostics.input_forwarded;
+        process_job(
+            EngineJob::InputAction {
+                action,
+                trace_id: 0,
+                intake_us: 0,
+                enqueue_us: 0,
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(
+            lock_shared(&shared).diagnostics.input_forwarded,
+            forwarded + 1
+        );
+        let mode = |session: &WorldSession| {
+            session
+                .sequencer()
+                .last_reply()
+                .and_then(|reply| {
+                    reply
+                        .workspaces
+                        .iter()
+                        .find(|row| row.output == output() && row.id == logical)
+                        .map(|row| row.tiling_mode)
+                })
+                .expect("the applied reply carries the toggled workspace")
+        };
+        assert_eq!(
+            mode(&session),
+            tiler_core::world_report::TilingMode::Floating,
+            "empty-Space Ctrl+Y flips the current workspace"
+        );
+        assert!(
+            lock_shared(&shared).last_desired.is_empty(),
+            "floating authorizes no frame writes"
+        );
+    }
+
+    #[test]
+    fn absent_or_lagging_ax_focus_reaches_core_without_constructing_focus() {
+        // Truthful foreground, no AX subject: the adapter reports only the
+        // live frontmost identity (never constructs focus from stale AX)
+        // and the chord still reaches the core. With no resolved subject the
+        // core refuses the directional step as its own typed
+        // `focus-unknown` command refusal (no focus request): no adapter
+        // refusal and no native effect.
+        for (label, evidence) in [
+            ("absent", None),
+            (
+                "lagging",
+                Some(crate::runtime_types::FocusEvidence {
+                    frontmost_pid: Some(4242),
+                    frontmost_bundle: None,
+                    ax_focus: None,
+                }),
+            ),
+        ] {
+            let ctx = ctx();
+            let mut seed = retained_send_subject();
+            seed.observed_focus = None;
+            seed.observed_focus_known = false;
+            let (mut session, mut retained, shared, inbox, focus_queue) =
+                harness(Arc::clone(&ctx), seed);
+            lock_shared(&shared).focus_evidence = evidence.clone();
+            bootstrap_observation(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                &ctx,
+            );
+            let catalogue = crate::native_input::tile_catalogue();
+            let action = ingress_action(
+                crate::config::ProbeModifier::Ctrl,
+                &catalogue,
+                crate::input_policy::KEY_H,
+                true,
+            )
+            .expect("admitted focus chord maps");
+            assert_eq!(
+                action,
+                InputSemanticAction::FocusStep {
+                    direction: crate::runtime_types::InputDirection::Left
+                }
+            );
+            let forwarded = lock_shared(&shared).diagnostics.input_forwarded;
+            process_job(
+                EngineJob::InputAction {
+                    action,
+                    trace_id: 0,
+                    intake_us: 0,
+                    enqueue_us: 0,
+                },
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            {
+                let reply = session.sequencer().last_reply();
+                let guard = lock_shared(&shared);
+                assert_eq!(
+                    guard.diagnostics.input_forwarded,
+                    forwarded + 1,
+                    "{label}: the chord reaches the core"
+                );
+                assert_eq!(
+                    guard.diagnostics.input_refused_no_focus, 0,
+                    "{label}: no pre-dispatch adapter focus refusal"
+                );
+                assert!(
+                    reply
+                        .as_ref()
+                        .is_some_and(|reply| reply.focus_request.is_none()),
+                    "{label}: no focus request from an unresolved subject: {reply:?}"
+                );
+                assert!(
+                    guard
+                        .diagnostics
+                        .core_replies
+                        .contains_key("focus-accepted"),
+                    "{label}: the step enters typed dispatch (reply token): {:?}",
+                    guard.diagnostics.core_replies
+                );
+                assert_eq!(
+                    session.last_dispositions.len(),
+                    1,
+                    "{label}: one typed command outcome"
+                );
+                assert_eq!(
+                    session
+                        .last_dispositions
+                        .first()
+                        .map(|row| &row.disposition),
+                    Some(&tiler_core::world_report::CommandDisposition::Refused(
+                        tiler_core::world_report::CommandRejectKind::FocusUnknown
+                    )),
+                    "{label}: the authoritative typed outcome is the focus-unknown refusal, not text or a no-op"
+                );
+                assert_eq!(guard.diagnostics.focus_dispatched, 0);
+                assert_eq!(
+                    guard.focus_evidence, evidence,
+                    "{label}: foreground truthful"
+                );
+            }
+            assert!(
+                retained.observed_focus.is_none(),
+                "{label}: no focus constructed from absent/lagging AX"
+            );
+            assert!(
+                crate::runtime_shared::lock_focus(&focus_queue).is_empty(),
+                "{label}: no native focus request is minted"
+            );
+        }
+    }
+
+    #[test]
+    fn focus_effect_on_native_unhomed_target_is_refused_before_actuation() {
+        // Admission is not target attestation: the chord is genuine, but
+        // the target has no live native domain in the next observation.
+        // The core refuses the focus step (`scope-held`) before minting a
+        // request, and nothing reaches native actuation.
+        let ctx = ctx();
+        let mut seed = retained_send_subject();
+        seed.observed_focus_known = true;
+        let mut neighbor = observed(8);
+        neighbor.x = 700;
+        let subject = seed.apps.get_mut(&4242).expect("subject app retained");
+        subject.windows.push(neighbor);
+        subject.roster.insert(8, roster_entry(neighbor, vec![1]));
+        seed.window_domains.insert(
+            crate::runtime::window_id(4242, 8),
+            DomainKey {
+                output: output(),
+                workspace: WorkspaceId(crate::topology::workspace_key(1)),
+            },
+        );
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&ctx), seed);
+        lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        close_app(&shared, 4242, 7);
+        lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
+            frontmost_pid: Some(4242),
+            frontmost_bundle: None,
+            ax_focus: None,
+        });
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+        );
+        assert_fixture_admitted(&session, &retained);
+        let target = crate::runtime::window_id(4242, 8);
+        retained.window_domains.remove(&target);
+        let catalogue = crate::native_input::tile_catalogue();
+        let action = ingress_action(
+            crate::config::ProbeModifier::Ctrl,
+            &catalogue,
+            crate::input_policy::KEY_H,
+            true,
+        )
+        .expect("admitted focus chord maps");
+        process_job(
+            EngineJob::InputAction {
+                action,
+                trace_id: 0,
+                intake_us: 0,
+                enqueue_us: 0,
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        let reply = session
+            .sequencer()
+            .last_reply()
+            .expect("the genuine core reply lands");
+        assert!(
+            reply.focus_request.is_none(),
+            "the core refuses the un-homed target before minting a request",
+        );
+        assert!(session.peek_close_feedback().is_none());
+        assert_eq!(
+            lock_shared(&shared).diagnostics.focus_dispatched,
+            0,
+            "no native focus effect is dispatched"
+        );
+        assert!(
+            crate::runtime_shared::lock_focus(&focus_queue).is_empty(),
+            "nothing is queued for native actuation"
+        );
+        assert!(
+            lock_shared(&shared)
+                .apps
+                .get(&4242)
+                .is_none_or(|app| app.focus.take().is_none()),
+            "no per-app focus command is released"
+        );
+    }
+
+    /// Production macOS ingress for Ctrl+K / Ctrl+J maps to a vertical
+    /// focus step. With a fullscreen origin on one output and a tiled
+    /// neighbor on another, the real core must answer with a cross-output
+    /// focus request to the other output while leaving the fullscreen
+    /// origin's row untouched (no frame authority/operation, no state
+    /// targets, no membership transfer) and never emitting an origin frame.
+    #[test]
+    fn native_vertical_fullscreen_chord_mints_cross_output_focus_without_origin_write() {
+        use crate::runtime_types::InputDirection;
+        use tiler_core::directional::{OutputId, WorkspaceId};
+        use tiler_core::world_report::ScopeAuthority;
+
+        fn out_domain(cg_id: u32, space: u64, y: i32, current: bool) -> NativeDomain {
+            NativeDomain {
+                cg_id,
+                uuid: None,
+                output: OutputId(crate::topology::output_key(cg_id)),
+                workspace: WorkspaceId(crate::topology::workspace_key(space)),
+                space,
+                current,
+                readable: true,
+                bounds: Rect {
+                    x: 0,
+                    y,
+                    w: 1440,
+                    h: 900,
+                },
+                visible: Rect {
+                    x: 0,
+                    y: y + 25,
+                    w: 1440,
+                    h: 875,
+                },
+            }
+        }
+
+        /// Origin (4242/7) fullscreen on output 1/space 1 with a tiled
+        /// sibling (4242/8); neighbor (4243/9) tiled on output 2/space 2.
+        /// Every roster row is a genuine neutral capture so the v4 facts
+        /// classify as live. The origin starts tiled in the seed (a
+        /// brand-new fullscreen surface is a core hold, not a layout
+        /// member); the command report promotes it fullscreen exactly like
+        /// a surface that was already known before the user hit Ctrl+K/J.
+        fn fullscreen_vertical_seed(
+            origin_output: &OutputId,
+            neighbor_output: &OutputId,
+            origin_y: i32,
+            neighbor_y: i32,
+        ) -> RetainedCore {
+            let mut retained = RetainedCore::default();
+            let mut origin_observed = observed(7);
+            origin_observed.x = 0;
+            origin_observed.y = origin_y;
+            origin_observed.w = 1440;
+            origin_observed.h = 900;
+            origin_observed.fullscreen = false;
+            let mut sibling_observed = observed(8);
+            sibling_observed.x = 200;
+            sibling_observed.y = origin_y + 100;
+            sibling_observed.w = 40;
+            sibling_observed.h = 90;
+            let mut neighbor_observed = observed(9);
+            neighbor_observed.x = 100;
+            neighbor_observed.y = neighbor_y + 100;
+            neighbor_observed.w = 40;
+            neighbor_observed.h = 90;
+            let origin_windows = vec![origin_observed, sibling_observed];
+            let origin_roster = roster_entry(origin_observed, vec![1]);
+            retained.apps.insert(
+                4242,
+                RetainedApp {
+                    generation: 7,
+                    seq_last: 1,
+                    cmd_counter: 0,
+                    windows: origin_windows,
+                    focused_wid: Some(7),
+                    roster: BTreeMap::from([
+                        (7, origin_roster),
+                        (8, roster_entry(sibling_observed, vec![1])),
+                    ]),
+                    roster_incomplete: false,
+                    roster_cause: String::new(),
+                },
+            );
+            retained.window_domains.insert(
+                crate::runtime::window_id(4242, 7),
+                DomainKey {
+                    output: origin_output.clone(),
+                    workspace: WorkspaceId(crate::topology::workspace_key(1)),
+                },
+            );
+            retained.window_domains.insert(
+                crate::runtime::window_id(4242, 8),
+                DomainKey {
+                    output: origin_output.clone(),
+                    workspace: WorkspaceId(crate::topology::workspace_key(1)),
+                },
+            );
+            retained.apps.insert(
+                4243,
+                RetainedApp {
+                    generation: 1,
+                    seq_last: 1,
+                    cmd_counter: 0,
+                    windows: vec![neighbor_observed],
+                    focused_wid: None,
+                    roster: BTreeMap::from([(9, roster_entry(neighbor_observed, vec![2]))]),
+                    roster_incomplete: false,
+                    roster_cause: String::new(),
+                },
+            );
+            retained.window_domains.insert(
+                crate::runtime::window_id(4243, 9),
+                DomainKey {
+                    output: neighbor_output.clone(),
+                    workspace: WorkspaceId(crate::topology::workspace_key(2)),
+                },
+            );
+            // The focused subject is the fullscreen origin: a vertical step
+            // must leave it (the screen it owns) for the stacked neighbor.
+            retained.observed_focus = Some(WindowId(crate::runtime::window_id(4242, 7)));
+            retained.observed_focus_known = true;
+            retained
+        }
+
+        for (label, key_code, direction, origin_y, neighbor_y) in [
+            (
+                "Ctrl+K",
+                crate::input_policy::KEY_K,
+                InputDirection::Up,
+                900,
+                0,
+            ),
+            (
+                "Ctrl+J",
+                crate::input_policy::KEY_J,
+                InputDirection::Down,
+                0,
+                900,
+            ),
+        ] {
+            let origin_output = OutputId(crate::topology::output_key(1));
+            let neighbor_output = OutputId(crate::topology::output_key(2));
+            let ctx = Arc::new(NativeContext {
+                revision: 9,
+                domains: vec![
+                    out_domain(1, 1, origin_y, true),
+                    out_domain(2, 2, neighbor_y, true),
+                ],
+                skipped: Vec::new(),
+                detached_spaces: BTreeMap::new(),
+            });
+            let seed =
+                fullscreen_vertical_seed(&origin_output, &neighbor_output, origin_y, neighbor_y);
+            let (mut session, mut retained, shared, inbox, focus_queue) =
+                harness(Arc::clone(&ctx), seed);
+            lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+            close_app(&shared, 4242, 7);
+            close_app(&shared, 4243, 1);
+            bootstrap_observation(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                &ctx,
+            );
+            // The fullscreen overlay appears on the already-known origin
+            // (the live transition the chord actually sees), so this
+            // command's report carries the fullscreen fact without the
+            // brand-new-overlay hold short-circuiting the layout.
+            {
+                let app = retained.apps.get_mut(&4242).expect("origin app");
+                let window = app
+                    .windows
+                    .iter_mut()
+                    .find(|window| window.wid == 7)
+                    .expect("origin retained");
+                window.fullscreen = true;
+                let entry = app.roster.get_mut(&7).expect("origin roster");
+                entry.observed.as_mut().expect("origin observed").fullscreen = true;
+                entry.fullscreen_meta = true;
+            }
+
+            let catalogue = crate::native_input::tile_catalogue();
+            let action = ingress_action(
+                crate::config::ProbeModifier::Ctrl,
+                &catalogue,
+                key_code,
+                true,
+            )
+            .unwrap_or_else(|| panic!("{label}: admitted chord maps"));
+            assert_eq!(
+                action,
+                InputSemanticAction::FocusStep { direction },
+                "{label}: production ingress maps the vertical chord"
+            );
+            let forwarded = lock_shared(&shared).diagnostics.input_forwarded;
+            let (stop, origin_frames) = {
+                let guard = lock_shared(&shared);
+                (
+                    AtomicBool::new(false),
+                    Arc::clone(&guard.apps.get(&4242).expect("origin app").frames),
+                )
+            };
+            // Drain any bootstrap reconcile command before the chord; the
+            // only command left afterwards would be this focus reply's.
+            let _ = origin_frames.wait_batch_or_quiet(&stop, Duration::from_millis(0));
+            process_job(
+                EngineJob::InputAction {
+                    action,
+                    trace_id: 0,
+                    intake_us: 0,
+                    enqueue_us: 0,
+                },
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            assert_eq!(
+                lock_shared(&shared).diagnostics.input_forwarded,
+                forwarded + 1,
+                "{label}: the chord reaches the real core"
+            );
+            let reply = session
+                .sequencer()
+                .last_reply()
+                .expect("accepted ingress publishes a reply");
+            let req = reply
+                .focus_request
+                .clone()
+                .unwrap_or_else(|| panic!("{label}: core mints the cross-output focus"));
+            assert_eq!(
+                req.target.0,
+                crate::runtime::window_id(4243, 9),
+                "{label}: the request targets the vertical neighbor"
+            );
+            assert_eq!(
+                req.output, neighbor_output,
+                "{label}: the request names the other output"
+            );
+            assert_ne!(
+                req.output, origin_output,
+                "{label}: never the fullscreen origin's output"
+            );
+            let origin_id = crate::runtime::window_id(4242, 7);
+            let origin_row = reply
+                .windows
+                .iter()
+                .find(|row| row.lifetime.0 == origin_id)
+                .unwrap_or_else(|| panic!("{label}: origin row published"));
+            assert_eq!(
+                origin_row.frame_authority,
+                ScopeAuthority::Untouched,
+                "{label}: fullscreen origin frame authority untouched"
+            );
+            assert!(
+                origin_row.frame_operation.is_none(),
+                "{label}: no origin frame operation"
+            );
+            assert!(
+                origin_row.state.is_empty(),
+                "{label}: no origin native-state targets"
+            );
+            assert!(
+                reply.transfers.is_empty(),
+                "{label}: no membership transfer for a pure focus step: {:?}",
+                reply.transfers
+            );
+            // Plan truth may still name the fullscreen origin (it is the
+            // retained allocation from before the overlay, not a write
+            // authorization), so the proof of no setter is the untouched
+            // authority/operation above plus the origin app's write slot.
+            if let FrameWait::Batch(_, commands) =
+                origin_frames.wait_batch_or_quiet(&stop, Duration::from_millis(0))
+            {
+                assert!(
+                    !commands.iter().any(|command| command.window == origin_id),
+                    "{label}: the origin never receives a frame command"
+                );
+            }
+            let origin_focus = Arc::clone(
+                &lock_shared(&shared)
+                    .apps
+                    .get(&4242)
+                    .expect("origin app")
+                    .focus,
+            );
+            assert!(
+                origin_focus.take().is_none(),
+                "{label}: the origin never receives a focus command"
+            );
+        }
+    }
+
     /// The moved send subject gates run after the reply resolves the window:
     /// a subject homed to an off-current Space still dispatches (core
     /// resolves the current-focus marker) and then refuses with the existing

@@ -1764,13 +1764,13 @@ mod live {
     pub fn drag_turn_once(
         selection: &crate::dev_selection::TileScope,
         border_store: &crate::border_runtime::BorderFactsStore,
-        facts_store: &crate::input_eligibility::EligibilityFactsStore,
+        topology_store: &crate::input_eligibility::TopologyContextStore,
         state: &mut DragRunState,
         snapshot: Option<&crate::topology::TopologySnapshot>,
         handle: &crate::runtime::RuntimeHandle,
     ) {
         let frontmost = crate::ffi::frontmost_app();
-        let (_, context_revision) = facts_store.context();
+        let (_, context_revision) = topology_store.context();
         let reads = DragTurnReads {
             session_unlocked: matches!(
                 crate::ffi::session_state().lock,

@@ -9572,17 +9572,12 @@ mod macos {
 
     /// One exact chord in a continuous tap source: tap tuning plus the key
     /// code forwarded on exact match. Plain data; the callback owns matching.
-    /// `select` marks armed workspace-select chords, which the owner triages
-    /// on the select eligibility cache instead of the basic one (empty
-    /// Spaces dispatch selects without a focused-window subject; basics
-    /// there consume yet refuse).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct TapChordSpec {
         pub want_flags: u64,
         pub flags_mask: u64,
         pub want_code: i64,
         pub key_code: u32,
-        pub select: bool,
     }
 
     /// One exact-chord tap hit: the matched key code plus the edge. Only
@@ -11394,7 +11389,6 @@ mod stub {
         pub flags_mask: u64,
         pub want_code: i64,
         pub key_code: u32,
-        pub select: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

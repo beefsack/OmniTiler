@@ -43,6 +43,46 @@ fn tuning_for_binding(modifier: crate::config::ProbeModifier, binding: &TileBind
     }
 }
 
+/// Production chord table, built once at input-owner startup: each exact
+/// tunable chord with a borrowed semantic action (no per-hit tuning work,
+/// no action clone until a hit matches).
+#[must_use]
+pub(crate) fn chord_table(
+    modifier: crate::config::ProbeModifier,
+    bindings: &[TileBinding],
+) -> Vec<(TapTuning, &InputSemanticAction)> {
+    bindings
+        .iter()
+        .map(|binding| (tuning_for_binding(modifier, binding), &binding.action))
+        .collect()
+}
+
+/// Pure production chord mapping for one KeyDown over the precomputed table:
+/// the first exact match wins (the config validator forbids duplicate
+/// chords); inexact modifiers (including extras) and unrelated keys return
+/// `None`. Test seams drive this to prove the tap-drain result reaches the
+/// same action the live source would enqueue. No core, no OS.
+#[must_use]
+pub(crate) fn action_for_key_down(
+    table: &[(TapTuning, &InputSemanticAction)],
+    flags: u64,
+    key_code: u32,
+) -> Option<InputSemanticAction> {
+    table.iter().find_map(|(tuning, action)| {
+        let mut pending = false;
+        decide_tap_event(
+            TapKeyKind::KeyDown,
+            flags,
+            i64::from(key_code),
+            *tuning,
+            false,
+            &mut pending,
+        )
+        .matched
+        .then(|| (*action).clone())
+    })
+}
+
 /// Catalogue input owner: creates, drives, and destroys its input source
 /// inside this thread. Exact chord matches on key down only are forwarded
 /// as semantic actions; this thread never touches the core. An unexpected
@@ -70,15 +110,9 @@ pub(crate) fn input_main_bound(
             return InputExit::Done;
         }
     };
-    let tunings: Vec<(TapTuning, InputSemanticAction)> = bindings
-        .iter()
-        .map(|binding| {
-            (
-                tuning_for_binding(modifier, binding),
-                binding.action.clone(),
-            )
-        })
-        .collect();
+    // Exact chord table built once for this input-owner thread; each hit
+    // reuses it (no per-hit tuning work).
+    let table = chord_table(modifier, bindings);
     // Orientation/maximize toggle hold: one toggle per discrete press (Windows
     // R-LAY-01 parity — held auto-repeat downs consume without dispatch,
     // release/repress toggles again). The same rule covers the neutral
@@ -142,24 +176,7 @@ pub(crate) fn input_main_bound(
         // keys are ignored; the core is never consulted here.
         // First exact match wins (the config validator forbids duplicate
         // chords, so at most one arm matches).
-        let mut action = None;
-        for (tuning, candidate) in &tunings {
-            let mut pending = false;
-            if decide_tap_event(
-                TapKeyKind::KeyDown,
-                event.flags,
-                i64::from(event.key_code),
-                *tuning,
-                false,
-                &mut pending,
-            )
-            .matched
-            {
-                action = Some(candidate.clone());
-                break;
-            }
-        }
-        let Some(action) = action else {
+        let Some(action) = action_for_key_down(&table, event.flags, event.key_code) else {
             {
                 let mut guard = lock_shared(&shared);
                 guard.diagnostics.input_ignored += 1;

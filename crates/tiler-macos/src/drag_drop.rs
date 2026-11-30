@@ -254,7 +254,7 @@ const GATE_READ_RETRIES: u32 = 3;
 /// down only when it matches that snapshot EXACTLY (same point, fresh
 /// monotonic age). All atomics, no AX/blocking/core/logging in the callback
 /// beyond one monotonic clock read (same contract as
-/// [`crate::input_eligibility::EligibilityCache::is_eligible`]).
+/// [`crate::input_eligibility::AdmissionCache::is_eligible`]).
 /// A stale, mismatched, torn, or contended snapshot fails OPEN (passes the
 /// event) and remembers the pass-through gesture so the rest of that button
 /// hold passes too. Capture ownership (`held`) is lock-independent: once a

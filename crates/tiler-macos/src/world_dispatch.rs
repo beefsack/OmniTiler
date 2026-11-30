@@ -510,8 +510,16 @@ pub(crate) fn decoded_report_for_encode(report: &WorldReportV4) -> DecodedReport
 /// and host-capability gates, and the exact canonical reply byte bound, so
 /// every gate applies before sequencer acceptance or any actuation.
 pub(crate) fn typed_transact(session: &mut WorldSession, report: &WorldReportV4) -> WorldOutcome {
-    tiler_protocol::world_admission::handle_report_checked(session.engine_mut(), report, &[])
-        .outcome
+    let transition =
+        tiler_protocol::world_admission::handle_report_checked(session.engine_mut(), report, &[]);
+    // Test-only typed capture: the dispatcher keeps the same outcome, while
+    // regressions can assert the core's typed command disposition rather
+    // than a coarse reply token or the reply's absence of an effect.
+    #[cfg(test)]
+    {
+        session.last_dispositions = transition.dispositions.clone();
+    }
+    transition.outcome
 }
 
 /// Adapter-side durable-intent gate: reconciliation persists any changed
@@ -12425,6 +12433,286 @@ mod tests {
             "duplicate latest no replay"
         );
     }
+    #[test]
+    fn minted_focus_reply_target_identity_stale_refuses_before_actuation() {
+        // Reply-to-actuation fixture: a genuine core reply is minted while
+        // both the baseline and target lifetimes remain live in one
+        // controlled scope (so the core mints an explicit focus request and
+        // the decision is not a scope hold). Only the target's retained
+        // identity is invalidated after minting, before native consumption:
+        // the adapter must stage the typed IdentityStale no-call and must not
+        // reach the focus platform write or any native actuation.
+        use tiler_core::directional::{OutputId, WindowId};
+        use tiler_core::geometry::Rect;
+        use tiler_core::size_hints::WindowSizeHints;
+        use tiler_core::world_engine::{WorldEngine, WorldOutcome};
+        use tiler_core::world_report::{
+            FocusRequestCause, NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4,
+            ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReportV4,
+        };
+
+        fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+            Rect { x, y, w, h }
+        }
+        fn screen(output: &str) -> ScreenReport {
+            ScreenReport {
+                output: OutputId(output.to_owned()),
+                full_rect: Some(rect(0, 0, 800, 600)),
+                work_area: Some(rect(0, 0, 800, 560)),
+                complete: true,
+                scale: 1.0,
+                identity: tiler_core::world_report::OutputIdentity::unknown(),
+            }
+        }
+        fn fact(window: &str, output: &str, x: i32) -> WindowFact {
+            WindowFact {
+                window: WindowId(window.to_owned()),
+                output: Some(OutputId(output.to_owned())),
+                rect: Some(rect(x, 0, 40, 90)),
+                fullscreen: Some(false),
+                maximized: None,
+                sticky: None,
+                hints: Some(WindowSizeHints::none()),
+                minimized: Some(false),
+                native_workspace: NativeWorkspaceFact::Value("space-11".to_owned()),
+                host_hidden: Some(false),
+                privileged: None,
+                managed: None,
+                accepts_input: None,
+                activation_inhibited: None,
+                tool_window: None,
+                owned: None,
+                transient: None,
+                modal: Some(false),
+                resizable: Some(true),
+                above: None,
+                below: None,
+                owner: None,
+                parent: None,
+                role: None,
+                app_id: None,
+                executable: None,
+                process_id: Some("foreign-pid".to_owned()),
+                class: None,
+                title: None,
+                window_type: Some(tiler_core::world_report::WindowType::Normal),
+                activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
+                layer: Some(0),
+                fullscreen_owner: None,
+                fullscreen_exitable: None,
+                suppression_available: None,
+                detached_surface: None,
+                visibility: tiler_core::world_report::VisibilityFact {
+                    visible: Some(true),
+                    suppression_owned: None,
+                },
+            }
+        }
+        fn report(
+            incarnation: &str,
+            generation: &str,
+            seq: u64,
+            windows: Vec<WindowFact>,
+            focused: &str,
+            command_seq: Option<u64>,
+            command: Option<WorldCommand>,
+        ) -> WorldReportV4 {
+            WorldReportV4 {
+                contract_version: WORLD_CONTRACT_VERSION_V4,
+                adapter_incarnation: incarnation.to_owned(),
+                core_generation: generation.to_owned(),
+                observation_seq: seq,
+                request_seq: seq,
+                request_id: format!("req-{seq}"),
+                command_seq,
+                command,
+                screens: vec![screen("macos-display-1")],
+                held_screens: Vec::new(),
+                windows,
+                held_windows: Vec::new(),
+                held_native: Vec::new(),
+                native: vec![tiler_core::world_report::NativeObservation {
+                    output: OutputId("macos-display-1".to_owned()),
+                    native_order: vec!["space-11".to_owned()],
+                    current_native: Some("space-11".to_owned()),
+                    current_known: true,
+                    detached_current: None,
+                    occupancy: vec![tiler_core::world_report::NativeOccupancy {
+                        native: "space-11".to_owned(),
+                        count: None,
+                    }],
+                }],
+                closed: Vec::new(),
+                cursor: None,
+                cursor_hit: None,
+                focused_global: focused.to_owned(),
+                foreground_known: !focused.is_empty(),
+                focus_changes: None,
+                action_foreground: None,
+                action_cached: None,
+                action_outputs: Vec::new(),
+                primary_output: None,
+                inventory_complete: true,
+                gesture_barrier: false,
+                gesture: None,
+                monotonic_ms: 0,
+                frames: Vec::new(),
+                member_attempts: Vec::new(),
+                view_attempts: Vec::new(),
+                creation_attempts: Vec::new(),
+                held_attempts: Vec::new(),
+                state_attempts: Vec::new(),
+                visibility_attempts: Vec::new(),
+                focus_feedback: Vec::new(),
+                presentation: PresentationRowV4::Valid(PresentationIngressV4::default()),
+                intent_records: Vec::new(),
+                renderer_input: None,
+                pointer_activity: None,
+                warp_spent: None,
+            }
+        }
+
+        let mut session = focus_session();
+        let incarnation = session.incarnation().to_owned();
+        let generation = session.sequencer().bound_generation();
+        let mut engine = WorldEngine::new_test_bound_with_capabilities(
+            &generation,
+            &incarnation,
+            crate::world_connection::macos_capabilities(),
+        )
+        .expect("producer binds the consumer handshake");
+        let accepted = |engine: &mut WorldEngine, report: &WorldReportV4| {
+            match tiler_protocol::world_admission::handle_report_checked(engine, report, &[])
+                .outcome
+            {
+                WorldOutcome::Accepted(reply) => reply,
+                other => panic!("expected accepted, got {other:?}"),
+            }
+        };
+        accepted(
+            &mut engine,
+            &report(
+                &incarnation,
+                &generation,
+                1,
+                vec![
+                    fact("4242_7", "macos-display-1", 0),
+                    fact("4242_9", "macos-display-1", 100),
+                ],
+                "4242_7",
+                None,
+                None,
+            ),
+        );
+        // Both lifetimes remain live members of the one controlled scope at
+        // mint time: the explicit command resolves and the core publishes a
+        // retained focus request (never a scope-held refusal).
+        let minted = accepted(
+            &mut engine,
+            &report(
+                &incarnation,
+                &generation,
+                2,
+                vec![
+                    fact("4242_7", "macos-display-1", 0),
+                    fact("4242_9", "macos-display-1", 100),
+                ],
+                "4242_7",
+                Some(2),
+                Some(WorldCommand::Focus {
+                    window: tiler_core::directional::WindowSubject::Window(WindowId(
+                        "4242_9".to_owned(),
+                    )),
+                    direction: None,
+                }),
+            ),
+        );
+        let req = minted
+            .focus_request
+            .clone()
+            .expect("genuine core focus mint");
+        assert_eq!(req.target.0, "4242_9");
+        assert_eq!(req.cause, FocusRequestCause::ExplicitCommand);
+
+        // Adapter truth: the mint froze the target's live scope (both
+        // lifetimes are live in that report). Home the target into that
+        // scope, then invalidate ONLY the target's identity (homing) while
+        // the scope and app lifetime stay live.
+        let shared = focus_shared();
+        let slot = live_focus_app(&shared, CLOSE_PID, CLOSE_GEN);
+        let mut retained = close_retained(9, Some(close_target(7)), true);
+        let home = tiler_core::session::DomainKey {
+            output: req.output.clone(),
+            workspace: tiler_core::directional::WorkspaceId(req.workspace.clone()),
+        };
+        retained
+            .window_domains
+            .insert(req.target.0.clone(), home.clone());
+        assert_eq!(
+            retained.window_domains.get(&req.target.0),
+            Some(&home),
+            "target homed in the minted scope"
+        );
+        retained.window_domains.remove(req.target.0.as_str());
+        assert!(
+            retained.apps.contains_key(&CLOSE_PID),
+            "only target identity is invalidated, not the app lifetime"
+        );
+
+        let focus_queue = Arc::new(Mutex::new(Vec::new()));
+        consume_close(
+            &mut session,
+            &mut retained,
+            &shared,
+            &focus_queue,
+            &minted,
+            None,
+        );
+        let staged = session
+            .peek_close_feedback()
+            .expect("identity refusal stages exactly one row");
+        assert_eq!(staged.id, req.id);
+        assert_eq!(
+            staged.disposition,
+            not_called_disposition(tiler_core::world_report::FocusNoCallReason::IdentityStale),
+            "target identity stale is the native decision, not a scope hold"
+        );
+        assert_ne!(
+            staged.disposition,
+            not_called_disposition(tiler_core::world_report::FocusNoCallReason::ScopeHeld),
+            "the mint proved the scope live; the refusal is identity staleness"
+        );
+        let guard = lock_shared(&shared);
+        assert_eq!(guard.diagnostics.focus_dropped_full, 1, "one typed no-call");
+        assert_eq!(
+            guard.diagnostics.focus_dispatched, 0,
+            "no focus/platform write is authorized"
+        );
+        assert!(
+            guard
+                .log
+                .iter()
+                .any(|entry| entry.kind == "close-focus" && entry.outcome == "no-call"),
+            "the native lane records the no-call, never a dispatch"
+        );
+        assert!(
+            !guard
+                .log
+                .iter()
+                .any(|entry| entry.kind == "close-focus" && entry.outcome == "dispatched"),
+            "no dispatched row for a stale identity"
+        );
+        drop(guard);
+        assert!(
+            lock_focus(&focus_queue).is_empty(),
+            "nothing is queued for native focus actuation"
+        );
+        assert!(
+            slot.take().is_none(),
+            "no per-app focus command reaches the platform setter"
+        );
+    }
+
     struct FakeCloseBackend {
         fresh: Option<(u32, Option<u32>)>,
         post: Option<(u32, Option<u32>)>,

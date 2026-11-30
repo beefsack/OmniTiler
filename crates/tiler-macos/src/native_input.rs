@@ -50,17 +50,21 @@
 //!
 //! Scoped eligibility (see [`crate::input_eligibility`]) gates AFTER
 //! suppression (consume-first, Windows parity): the owner attests fresh
-//! scope/foreground/Space/showstate facts outside the callback and publishes
-//! to lock-free caches; the tap callback always consumes owned exact chords
-//! while interception is held, and the input owner refuses each consumed hit
-//! owner-side without effects while its own category reads ineligible.
-//! Fullscreen alone does not refuse an explicit command. Only the global
-//! lock / Secure Input / unknown-session release passes events untouched
-//! from inside the callback. The tap owner recreates its guard on return
-//! from a global release to avoid a user-disabled sticky cycle. Scoped
-//! sources start ineligible until attested (hits refuse until then); the
-//! `input-session` fixture uses an explicit unrestricted test gate for its
-//! known post targets (strict per-edge oracle still enforced).
+//! session/foreground/scope/topology facts outside the callback and
+//! publishes to one lock-free admission cache; the tap callback always
+//! consumes owned exact chords while interception is held. The input owner
+//! refuses each consumed hit owner-side without effects while the cache
+//! reads denied, and re-binds each scoped owned KeyDown to the grant at
+//! receipt (live SLPS must still name the attested NSWorkspace PID and the
+//! typed topology must still be known). Fullscreen, an empty Space, and an
+//! absent or lagging AX focus do not deny an explicit command. Only the
+//! global lock / Secure Input / unknown-session release passes events
+//! untouched from inside the
+//! callback. The tap owner recreates its guard on return from a global
+//! release to avoid a user-disabled sticky cycle. Scoped sources start
+//! denied until attested (hits refuse until then); the `input-session`
+//! fixture uses an explicit unrestricted test gate for its known post
+//! targets (strict per-edge oracle still enforced).
 
 use std::sync::{
     Arc, Mutex,
@@ -73,7 +77,7 @@ use crate::config::ProbeModifier;
 use crate::dev_selection::TileScope;
 use crate::ffi::{TapChordSpec, TapHit, TapPump, TapSource};
 use crate::input::cg_flag_bits;
-use crate::input_eligibility::{EligibilityCache, EligibilityFactsStore};
+use crate::input_eligibility::{AdmissionCache, TopologyContextStore};
 use crate::input_match::TapKeyKind;
 use crate::input_policy::{
     DisableAction, DisableKind, disable_action, unnotified_disable_action,
@@ -191,9 +195,7 @@ pub fn tile_catalogue() -> Vec<TileBinding> {
 
 /// Tap specs for one catalogue: exact `(want, mask)` per chord with the
 /// Shift, Alt, and auxiliary workspace arms folded into `want` under the
-/// same mask. `select` marks armed workspace-select chords so the tap
-/// callback gates them on the select eligibility cache instead of the
-/// basic one (single home with [`crate::workspace_input::is_armed_select`]).
+/// same mask. Every spec is admitted through the same owner-side gate.
 #[must_use]
 pub fn tap_specs_for(modifier: ProbeModifier, bindings: &[TileBinding]) -> Vec<TapChordSpec> {
     bindings
@@ -214,7 +216,6 @@ pub fn tap_specs_for(modifier: ProbeModifier, bindings: &[TileBinding]) -> Vec<T
                 flags_mask,
                 want_code: i64::from(binding.key_code),
                 key_code: binding.key_code,
-                select: crate::workspace_input::is_armed_select(&binding.action),
             }
         })
         .collect()
@@ -294,67 +295,56 @@ fn creation_gate() -> Result<(), String> {
     }
 }
 
-/// Attest both scoped input eligibilities from cheap live reads OUTSIDE
-/// the callback and publish each to its own cache: the focused-window
-/// verdict to `basic_cache` (basic chords) and the no-focus select verdict
-/// to `select_cache` (armed select chords on empty Spaces). Returns true
-/// when EITHER attests; the caller never parks on false — ineligible
-/// foregrounds consume, and each consumed hit refuses owner-side
-/// (`consumed_refusal`) without effects. Unsafe contexts deny both. No AX,
-/// no SLS, no logging anywhere on this path.
-pub fn attest_tile_eligibility(
+/// Attest the one scoped input admission from cheap live reads OUTSIDE the
+/// callback and publish it to `cache`. Returns true when admitted; the
+/// caller never parks on false — denied foregrounds consume, and each
+/// consumed hit refuses owner-side (`triage_consumed_hit`) without effects.
+/// No AX, no SLS, no logging anywhere on this path.
+///
+/// The published owner PID is exactly the snapshot's NSWorkspace frontmost
+/// PID (0 when unreadable): the verdict and the cache grant share one
+/// foreground read, so a second read can never grant a PID the verdict did
+/// not check.
+pub fn attest_tile_admission(
     scope: &TileScope,
-    basic_cache: &EligibilityCache,
-    select_cache: &EligibilityCache,
-    store: Option<&Arc<EligibilityFactsStore>>,
+    cache: &AdmissionCache,
+    store: Option<&Arc<TopologyContextStore>>,
     last_attest: &mut Option<Instant>,
 ) -> bool {
-    use crate::input_eligibility::{attest_verdict, select_attest_verdict};
-    if basic_cache.is_unrestricted() {
-        return basic_cache.is_eligible();
+    if cache.is_unrestricted() {
+        return cache.is_eligible();
     }
     if let Some(last) = *last_attest
         && last.elapsed() < crate::input_eligibility::ATTEST_CADENCE
     {
-        return basic_cache.is_eligible() || select_cache.is_eligible();
+        return cache.is_eligible();
     }
     *last_attest = Some(Instant::now());
     let now = crate::input_eligibility::now_ms();
-    let snapshot = match attest_live(scope, store, now) {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            // Unreadable facts deny both caches (unknown/stale denies).
-            let pid = crate::ffi::frontmost_app()
-                .map(|(pid, _)| if pid > 1 { pid as u32 } else { 0 })
-                .unwrap_or(0);
-            basic_cache.publish(false, pid);
-            select_cache.publish(false, pid);
-            return false;
-        }
-    };
-    // Owner PID for the caches: the live frontmost when readable, else 0
-    // (unknown denies downstream anyway).
-    let pid = crate::ffi::frontmost_app()
-        .map(|(pid, _)| if pid > 1 { pid as u32 } else { 0 })
-        .unwrap_or(0);
-    let basic = attest_verdict(&snapshot).is_ok();
-    let select = select_attest_verdict(&snapshot).is_ok();
-    basic_cache.publish(basic, pid);
-    select_cache.publish(select, pid);
-    basic || select
+    let snapshot = attest_live(scope, store, now);
+    let pid = snapshot.frontmost_pid.unwrap_or(0);
+    let admitted = crate::input_eligibility::attest_verdict(&snapshot).is_ok();
+    cache.publish(admitted, pid);
+    admitted
+}
+
+/// Live SLPS front PID as a plain u32 (owner thread only; read for the
+/// attest snapshot and again at receipt-triage, never in the callback).
+fn live_slps_pid() -> Option<u32> {
+    crate::ffi::slps_front_pid()
+        .ok()
+        .and_then(|p| u32::try_from(p).ok())
 }
 
 /// One cheap live attest snapshot (owner thread only, never the callback):
-/// session, Secure Input, workspace frontmost, SLPS front, exact scope,
-/// plus one plain store read. No verdict here — the caller applies the
-/// focused-window verdict to the basic cache and the no-focus select
-/// verdict to the select cache. No AX, no SLS, no logging anywhere on
-/// this path.
+/// session, Secure Input, NSWorkspace frontmost identity, SLPS front, exact
+/// scope, plus one plain typed-topology store read. No AX window facts are
+/// read or required. No SLS, no logging anywhere on this path.
 fn attest_live(
     scope: &TileScope,
-    store: Option<&Arc<EligibilityFactsStore>>,
+    store: Option<&Arc<TopologyContextStore>>,
     now_ms: u64,
-) -> Result<crate::input_eligibility::AttestSnapshot, String> {
+) -> crate::input_eligibility::AttestSnapshot {
     use crate::input_eligibility::AttestSnapshot;
     let session_unlocked = matches!(
         crate::ffi::session_state().lock,
@@ -366,10 +356,7 @@ fn attest_live(
         Some((pid, bundle)) if pid > 1 => (Some(pid as u32), Some(bundle)),
         _ => (None, None),
     };
-    let slps_pid = crate::ffi::slps_front_pid()
-        .ok()
-        .and_then(|p| u32::try_from(p).ok());
-    let workspace_pid = frontmost_pid;
+    let slps_pid = live_slps_pid();
     let lock_screen = frontmost_bundle
         .as_deref()
         .is_some_and(crate::focus::is_loginwindow_bundle);
@@ -377,27 +364,18 @@ fn attest_live(
         Some(bundle) => scope.allows_effect(Some(bundle)),
         None => false,
     };
-    let store = store.ok_or_else(|| "facts-unavailable".to_owned())?;
-    let (context_currents, context_fullscreen_currents, context_revision) = store.explicit_context();
-    let pid = frontmost_pid.ok_or_else(|| "frontmost-unknown".to_owned())?;
-    let record = store.snapshot_for(pid);
-    let record_updated_ms = record.as_ref().map(|r| r.updated_ms).unwrap_or(0);
-    Ok(AttestSnapshot {
+    let topology_known = store.is_some_and(|store| store.known());
+    AttestSnapshot {
         session_unlocked,
         secure_active,
         lock_screen,
         frontmost_pid,
         frontmost_bundle,
         slps_pid,
-        workspace_pid,
         scope_allowed,
-        record,
-        record_updated_ms,
-        context_currents,
-        context_fullscreen_currents,
-        context_revision,
+        topology_known,
         now_ms,
-    })
+    }
 }
 
 // -- Tap owned source --------------------------------------------------------
@@ -410,12 +388,11 @@ fn attest_live(
 /// enabled readback that disagrees with a Held pump turn) is a logged
 /// recoverable state — the same tap re-enables when it verifies, otherwise
 /// a fresh tap installs over the same chords — and only a hard creation
-/// denial refuses. Scoped eligibility gates AFTER suppression per chord
-/// category (consume-first: owned chords always consume while held; the
-/// owner refuses each consumed hit without effects while its own category
-/// cache reads ineligible — basic and select alike); the owner recreates
-/// its guard on return from a global release to avoid a user-disabled
-/// sticky cycle.
+/// denial refuses. Input admission gates AFTER suppression (consume-first:
+/// owned chords always consume while held; the owner refuses each consumed
+/// hit without effects while the one admission cache reads denied); the
+/// owner recreates its guard on return from a global release to avoid a
+/// user-disabled sticky cycle.
 /// Tile drag-preview Escape watch wiring: route-armed flag, coalesced
 /// pending flag (never lost), unsuppressed forward channel, and the
 /// full-queue drop counter. `None` disables (every non-tile caller).
@@ -483,19 +460,14 @@ pub struct TapTileFactory {
     /// Product selection for eligibility (scoped allowlist or unscoped
     /// ordinary apps; disabled = never eligible until set).
     scope: TileScope,
-    /// Lock-free cached basic eligibility (starts ineligible until attested;
-    /// fixture unrestricted gate starts eligible with per-edge oracle).
-    eligibility: Arc<EligibilityCache>,
-    /// Lock-free cached select eligibility for armed workspace-select
-    /// chords (starts ineligible until attested; the tap callback gates
-    /// each chord on exactly its own category).
-    eligibility_select: Arc<EligibilityCache>,
-    /// Shared per-PID publisher facts (each per-app AX owner publishes only
-    /// its own PID from already-read snapshots; `None` until the tile wires
-    /// it — unknown reads deny). No AX crosses into the input owner through
-    /// this handle: plain cloned records plus a brief `Mutex`, consulted
-    /// outside the callback only.
-    facts: Option<Arc<EligibilityFactsStore>>,
+    /// Lock-free cached admission for every armed chord (starts denied
+    /// until attested; fixture unrestricted gate starts eligible with
+    /// per-edge oracle).
+    admission: Arc<AdmissionCache>,
+    /// Shared typed current-topology context (the tile publishes it before
+    /// input; `None` = unknown topology, which denies). Plain `Mutex` plus
+    /// plain data, consulted outside the callback only.
+    topology: Option<Arc<TopologyContextStore>>,
     /// Tile drag-preview Escape watch (`None` = unset: every non-drag
     /// caller): while the flag reads true, an otherwise-unmatched Escape
     /// KeyDown forwards unsuppressed on the escape channel so the client
@@ -535,9 +507,8 @@ impl TapTileFactory {
             rearm_epoch: Arc::new(AtomicU64::new(0)),
             disable_once_fault: Arc::new(AtomicBool::new(false)),
             scope: TileScope::scoped_disabled(),
-            eligibility: Arc::new(EligibilityCache::new_scoped()),
-            eligibility_select: Arc::new(EligibilityCache::new_scoped()),
-            facts: None,
+            admission: Arc::new(AdmissionCache::new_scoped()),
+            topology: None,
             drag_escape: None,
         })
     }
@@ -580,11 +551,12 @@ impl TapTileFactory {
         self
     }
 
-    /// Share the per-PID publisher facts store (tile wires this before
-    /// `Runtime::start`; `None` (default) denies scoped attests until wired).
+    /// Share the typed topology context store (tile wires this before
+    /// `Runtime::start`; `None` (default) keeps topology unknown, which
+    /// denies every armed chord until wired).
     #[must_use]
-    pub fn with_facts_store(mut self, store: Arc<EligibilityFactsStore>) -> Self {
-        self.facts = Some(store);
+    pub fn with_topology_store(mut self, store: Arc<TopologyContextStore>) -> Self {
+        self.topology = Some(store);
         self
     }
 
@@ -593,22 +565,15 @@ impl TapTileFactory {
     /// call this.
     #[must_use]
     pub fn with_unrestricted_test_gate(mut self) -> Self {
-        self.eligibility = Arc::new(EligibilityCache::new_unrestricted_test_gate());
-        self.eligibility_select = Arc::new(EligibilityCache::new_unrestricted_test_gate());
+        self.admission = Arc::new(AdmissionCache::new_unrestricted_test_gate());
         self
     }
 
-    /// Lock-free cached basic eligibility (owner-published, callback-read).
+    /// Lock-free cached admission for every armed chord (owner-published,
+    /// owner-read after suppression).
     #[must_use]
-    pub fn eligibility(&self) -> Arc<EligibilityCache> {
-        Arc::clone(&self.eligibility)
-    }
-
-    /// Lock-free cached select eligibility (owner-published, callback-read
-    /// for armed workspace-select chords only).
-    #[must_use]
-    pub fn eligibility_select(&self) -> Arc<EligibilityCache> {
-        Arc::clone(&self.eligibility_select)
+    pub fn admission(&self) -> Arc<AdmissionCache> {
+        Arc::clone(&self.admission)
     }
 
     /// Opt in to the fixture-only one-shot callback stall (see field docs).
@@ -741,13 +706,11 @@ impl InputSourceFactory for TapTileFactory {
             disable_once_fault: Arc::clone(&self.disable_once_fault),
             holding_direct: false,
             scope: self.scope.clone(),
-            eligibility: Arc::clone(&self.eligibility),
-            eligibility_select: Arc::clone(&self.eligibility_select),
-            facts: self.facts.clone(),
+            admission: Arc::clone(&self.admission),
+            topology: self.topology.clone(),
             last_attest: None,
             was_ineligible: false,
-            consumed_refused_basic: 0,
-            consumed_refused_select: 0,
+            consumed_refused: 0,
             drag_escape: self.drag_escape.clone(),
         }))
     }
@@ -779,9 +742,8 @@ struct TapTileSource {
     disable_once_fault: Arc<AtomicBool>,
     holding_direct: bool,
     scope: TileScope,
-    eligibility: Arc<EligibilityCache>,
-    eligibility_select: Arc<EligibilityCache>,
-    facts: Option<Arc<EligibilityFactsStore>>,
+    admission: Arc<AdmissionCache>,
+    topology: Option<Arc<TopologyContextStore>>,
     last_attest: Option<Instant>,
     /// True while the last loop observed the global release gate (lock
     /// screen, Secure Input, unknown session) with interception released.
@@ -792,38 +754,32 @@ struct TapTileSource {
     /// ineligibility never sets this: ineligible foregrounds consume, and
     /// each consumed hit refuses owner-side below without effects.
     was_ineligible: bool,
-    /// Consumed-then-refused KeyDown hits per category (owner-side, after
-    /// suppression): bounded evidence that ineligible foregrounds consume
-    /// without effects. Rate-limited logging in `note_consumed_refusal`
-    /// (static tokens and counts only — never keys, flags, or content).
-    consumed_refused_basic: u64,
-    consumed_refused_select: u64,
+    /// Consumed-then-refused KeyDown hits (owner-side, after suppression):
+    /// bounded evidence that denied foregrounds consume without effects.
+    /// Rate-limited logging in `note_consumed_refusal` (static tokens and
+    /// counts only — never keys, flags, or content).
+    consumed_refused: u64,
     /// Tile drag-preview Escape watch (cloned from the factory at
     /// creation; applied to every guard this owner installs, including
     /// fresh-guard recreations). `None` = unset.
     drag_escape: DragEscapeWiring,
 }
 
-/// Match one consumed hit back to its armed spec category (pure, no OS
-/// touch): `Some(select)` for an exact-chord hit, `None` for an event the
-/// callback should never have forwarded (drift: the caller forwards, never
-/// drops — the input owner re-matches exactly and ignores it, so an
-/// unowned key can never be swallowed here). Key code plus exact masked
-/// flags identify the chord, mirroring the callback's match loop (spec
-/// `want_code` equals the spec key code by construction).
+/// True when a consumed hit matches an armed exact chord (pure, no OS
+/// touch). Key code plus exact masked flags identify the chord, mirroring
+/// the callback's match loop (spec `want_code` equals the spec key code by
+/// construction). Unowned events are forwarded, never dropped, so the input
+/// owner re-matches exactly and ignores them; an unowned key can never be
+/// swallowed here.
 #[must_use]
-pub(crate) fn consumed_hit_category(
+pub(crate) fn consumed_hit_owned(
     specs: &[crate::ffi::TapChordSpec],
     key_code: u32,
     flags: u64,
-) -> Option<bool> {
-    specs.iter().find_map(|spec| {
-        if spec.key_code == key_code && (flags & spec.flags_mask) == spec.want_flags {
-            Some(spec.select)
-        } else {
-            None
-        }
-    })
+) -> bool {
+    specs
+        .iter()
+        .any(|spec| spec.key_code == key_code && (flags & spec.flags_mask) == spec.want_flags)
 }
 
 /// Pure drain decision for one consumed hit (no OS touch): exactly what
@@ -831,9 +787,9 @@ pub(crate) fn consumed_hit_category(
 /// (they release held presses downstream — dropping them would wedge the
 /// orientation hold); unowned events forward, never drop (the input owner
 /// re-matches exactly and ignores them, so nothing unowned is swallowed
-/// here); KeyDown hits dispatch or refuse per category
-/// (`consumed-refused-basic` / `consumed-refused-select`). Returns the
-/// static outcome token; `dispatch` (plus both forwards) means the hit
+/// here); owned KeyDown hits dispatch when admitted or refuse
+/// (`consumed-refused`) while the one admission cache reads denied. Returns
+/// the static outcome token; `dispatch` (plus both forwards) means the hit
 /// becomes a `RawKeyEvent`. Tokens only, never content.
 #[must_use]
 pub(crate) fn triage_consumed_hit(
@@ -841,17 +797,38 @@ pub(crate) fn triage_consumed_hit(
     key_code: u32,
     flags: u64,
     down: bool,
-    basic_eligible: bool,
-    select_eligible: Option<bool>,
+    admit: impl FnOnce() -> bool,
 ) -> &'static str {
     if !down {
         return "forward-up";
     }
-    let Some(select) = consumed_hit_category(specs, key_code, flags) else {
+    if !consumed_hit_owned(specs, key_code, flags) {
         return "forward-unowned";
-    };
-    crate::input_match::consumed_refusal(select, basic_eligible, select_eligible)
-        .unwrap_or("dispatch")
+    }
+    if admit() {
+        "dispatch"
+    } else {
+        "consumed-refused"
+    }
+}
+
+/// Admit a dequeued owned KeyDown (owner thread only, never the callback).
+/// A fresh grant must still name the live SLPS foreground and the typed
+/// topology must still be known. The unrestricted fixture gate bypasses
+/// the bind; its posts carry a strict per-edge oracle.
+#[must_use]
+pub(crate) fn dequeue_admission(
+    cache: &crate::input_eligibility::AdmissionCache,
+    live_slps: impl FnOnce() -> Option<u32>,
+    topology_known: impl FnOnce() -> bool,
+) -> bool {
+    if !cache.is_eligible() {
+        return false;
+    }
+    if cache.is_unrestricted() {
+        return true;
+    }
+    crate::input_eligibility::receipt_binds_grant(cache.owner_pid(), live_slps(), topology_known())
 }
 
 /// Pure channel-drain mapping for one received hit (no OS touch, no
@@ -953,37 +930,30 @@ impl TapTileSource {
     }
 
     /// Owner-side triage for one consumed hit (owner thread only, never the
-    /// callback): fresh per-category cache bits through the pure
-    /// [`triage_consumed_hit`]. Only `dispatch`, `forward-up`, and
-    /// `forward-unowned` become `RawKeyEvent`s; both refusal tokens drop
+    /// callback): the fresh single admission bit plus, for a production owned
+    /// KeyDown, a post-receipt bind to the attested grant — live SLPS must
+    /// still name the NSWorkspace frontmost PID the grant checked, and the
+    /// typed topology must still be known (a grant-left invalidation denies
+    /// even before the next cadence). Same-subject scope is the original
+    /// NSWorkspace grant; no AX here. Only `dispatch`, `forward-up`, and
+    /// `forward-unowned` become `RawKeyEvent`s; `consumed-refused` drops
     /// without effects (counted in [`Self::note_consumed_refusal`]).
     fn triage_drain_decision(&self, hit: &TapHit) -> &'static str {
-        triage_consumed_hit(
-            &self.specs,
-            hit.key_code,
-            hit.flags,
-            hit.down,
-            self.eligibility.is_eligible(),
-            Some(self.eligibility_select.is_eligible()),
-        )
+        triage_consumed_hit(&self.specs, hit.key_code, hit.flags, hit.down, || {
+            dequeue_admission(&self.admission, live_slps_pid, || {
+                self.topology.as_ref().is_some_and(|store| store.known())
+            })
+        })
     }
 
     /// Count one consumed-then-refused KeyDown hit with bounded logging:
-    /// the first sighting plus every 50th per category. Static tokens and
-    /// counts only — never keys, flags, bundles, or content.
+    /// the first sighting plus every 50th. Static tokens and counts only —
+    /// never keys, flags, bundles, or content.
     fn note_consumed_refusal(&mut self, reason: &'static str) {
-        let count = if reason == "consumed-refused-select" {
-            self.consumed_refused_select += 1;
-            self.consumed_refused_select
-        } else {
-            self.consumed_refused_basic += 1;
-            self.consumed_refused_basic
-        };
-        if count == 1 || count % 50 == 0 {
-            eprintln!(
-                "tiler-macos tile-tap: {reason} (consumed-refused-basic={} consumed-refused-select={})",
-                self.consumed_refused_basic, self.consumed_refused_select,
-            );
+        self.consumed_refused += 1;
+        let count = self.consumed_refused;
+        if count == 1 || count.is_multiple_of(50) {
+            eprintln!("tiler-macos tile-tap: {reason} (consumed-refused={count})");
         }
     }
 
@@ -1003,8 +973,7 @@ impl TapTileSource {
         self.rx = rx;
         drop(old);
         self.holding_direct = false;
-        self.eligibility.bump_epoch();
-        self.eligibility_select.bump_epoch();
+        self.admission.bump_epoch();
         self.publish_report();
         self.publish_direct_enabled();
     }
@@ -1092,11 +1061,11 @@ impl TapTileSource {
     /// after a lock / Secure Input / unknown-session interval the old guard
     /// drops WITHOUT a same-tap re-enable and a FRESH scoped source
     /// installs on this same thread (same chords, same placement, same
-    /// eligibility caches), with the eligibility epoch bumped. A recorded
+    /// admission cache), with the admission epoch bumped. A recorded
     /// hard refusal (for example a denied recreation) is never masked: when
     /// a refusal is already recorded this returns `Err` and the run fails
-    /// closed instead of auto-overriding it. Scoped ineligibility never
-    /// reaches this path (ineligible foregrounds consume, then refuse
+    /// closed instead of auto-overriding it. Scoped denial never
+    /// reaches this path (denied foregrounds consume, then refuse
     /// per-hit without effects).
     fn recreate_on_return_to_held(&mut self) -> Result<(), String> {
         if self
@@ -1181,19 +1150,18 @@ impl InputSource for TapTileSource {
                 self.was_ineligible = true;
                 continue;
             }
-            // Scoped eligibility AFTER suppression (consume-first): refresh
-            // both caches from cheap live reads plus a plain store snapshot
-            // (cadence-throttled; unknown/stale denies) but never park or
-            // release here — out-of-scope, wrong Space, stale/unknown
-            // facts and focus mismatches may consume and then refuse
-            // owner-side below. Known fullscreen is not a command veto.
-            // Only the global gate above releases interception. No AX runs
-            // here; per-app facts come from the AX owners' snapshots.
-            attest_tile_eligibility(
+            // Input admission AFTER suppression (consume-first): refresh
+            // the one cache from cheap live reads plus a plain typed
+            // topology read (cadence-throttled; unknown/stale denies) but
+            // never park or release here — out-of-scope, unknown topology,
+            // Secure Input, and foreground disagreement may consume and
+            // then refuse owner-side below. A known empty Space and an
+            // absent/lagging AX focus never deny an armed chord. Only the
+            // global gate above releases interception. No AX runs here.
+            attest_tile_admission(
                 &self.scope,
-                &self.eligibility,
-                &self.eligibility_select,
-                self.facts.as_ref(),
+                &self.admission,
+                self.topology.as_ref(),
                 &mut self.last_attest,
             );
             if self.was_ineligible {
@@ -1289,7 +1257,7 @@ impl InputSource for TapTileSource {
                     // alone: the notification name never proves consent
                     // revocation (the surveyed skhd tap-disabled restart
                     // re-enables both kinds). Recovery is
-                    // category-independent: the same tap re-enables with a
+                    // notification-kind-independent: the same tap re-enables
                     // readback regardless of scoped eligibility (consumed
                     // hits refuse per-hit without effects, so re-enabling
                     // into an ineligible foreground is harmless), while the
@@ -1332,11 +1300,11 @@ impl InputSource for TapTileSource {
             match self.rx.try_recv() {
                 Ok(hit) => {
                     // Consume-first owner refusal: a consumed hit triages on
-                    // the fresh per-category caches and only `dispatch`,
+                    // the fresh single admission cache and only `dispatch`,
                     // `forward-up`, and `forward-unowned` become actions —
-                    // refused hits (out-of-scope, stale/unknown facts, no
-                    // known current, focus/Space mismatch) drop here
-                    // without effects (see `drain_received_hit`).
+                    // refused hits (out-of-scope, unknown topology, Secure
+                    // Input, or foreground disagreement) drop here without
+                    // effects (see `drain_received_hit`).
                     let decision = self.triage_drain_decision(&hit);
                     match drain_received_hit(&hit, decision) {
                         Some(event) => return Some(event),

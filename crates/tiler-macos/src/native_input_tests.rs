@@ -393,13 +393,13 @@ fn stall_seam_is_probe_only_never_product() {
     // gate, no stall builder) always reads disarmed; only the explicit
     // probe builder arms it. Tile/dev code paths never call
     // `with_stall_once` (only `input_session` does).
-    use crate::input_eligibility::EligibilityFactsStore;
+    use crate::input_eligibility::TopologyContextStore;
     let production = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
         .with_scope(TileScope::Scoped(crate::scope::AppScope {
             allowed: vec!["com.apple.TextEdit".to_owned()],
         }))
-        .with_facts_store(Arc::new(EligibilityFactsStore::new()));
+        .with_topology_store(Arc::new(TopologyContextStore::new()));
     assert!(!production.stall_armed());
     let probe = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
@@ -441,26 +441,26 @@ fn factories_reject_empty_tables() {
 
 #[test]
 fn scoped_sources_start_ineligible_until_attested() {
-    // Normal tile path: scoped by default, ineligible until fresh
-    // scope/foreground/Space/showstate facts attest. The fixture uses an
+    // Normal tile path: scoped by default, denied until fresh
+    // session/foreground/scope/topology facts attest. The fixture uses an
     // explicit unrestricted test gate instead (known post targets with
     // strict per-edge oracle).
     let catalogue = tile_catalogue();
     let tap = TapTileFactory::new(ProbeModifier::Ctrl, catalogue).unwrap();
-    assert!(!tap.eligibility().is_eligible());
+    assert!(!tap.admission().is_eligible());
     let scoped = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
         .with_scope(TileScope::Scoped(crate::scope::AppScope {
             allowed: vec!["com.apple.TextEdit".to_owned()],
         }));
-    assert!(!scoped.eligibility().is_eligible());
+    assert!(!scoped.admission().is_eligible());
     // Fixture unrestricted gate: starts eligible (per-edge oracle still
     // enforced for posts; suppression bypass is explicit).
     let gate = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
         .with_unrestricted_test_gate();
-    assert!(gate.eligibility().is_unrestricted());
-    assert!(gate.eligibility().is_eligible());
+    assert!(gate.admission().is_unrestricted());
+    assert!(gate.admission().is_eligible());
 }
 
 #[test]
@@ -470,8 +470,8 @@ fn eligibility_cache_gates_and_rearms_on_flip() {
     // passthrough, which is exactly the point). Pin the cache invariant
     // explicitly: ineligible publishes deny, and re-enabling bumps the
     // epoch so the owner re-arms rather than trusting a stale guard.
-    use crate::input_eligibility::EligibilityCache;
-    let cache = EligibilityCache::new_unrestricted_test_gate();
+    use crate::input_eligibility::AdmissionCache;
+    let cache = AdmissionCache::new_unrestricted_test_gate();
     assert!(cache.is_eligible());
     cache.publish(false, 4242);
     assert!(!cache.is_eligible());
@@ -606,8 +606,8 @@ fn fresh_guard_reinstall_reuses_the_exact_same_chords() {
 #[test]
 fn workspace_tiling_toggle_catalogue_is_one_bare_ctrl_role_y_chord() {
     // Exactly one toggle binding: bare Y under the configured Ctrl role,
-    // no Shift/Alt/aux arms, and no select categorization (it rides the
-    // basic eligibility gate like the other toggles).
+    // no Shift/Alt/aux arms, and its admission is the one shared gate (no
+    // category; every armed chord is gated identically).
     let catalogue = tile_catalogue();
     assert_eq!(catalogue.len(), 36);
     let rows: Vec<_> = catalogue.iter().filter(|b| b.key_code == KEY_Y).collect();
@@ -623,51 +623,38 @@ fn workspace_tiling_toggle_catalogue_is_one_bare_ctrl_role_y_chord() {
     assert_eq!(y_specs[0].want_code, i64::from(KEY_Y));
     assert_eq!(y_specs[0].want_flags, want);
     assert_eq!(y_specs[0].flags_mask, mask);
-    assert!(!y_specs[0].select, "the toggle is not a select");
 }
 
 #[test]
-fn tap_specs_carry_select_category_per_action() {
-    // Wiring boundary: every spec names its gate category from the action
-    // (single home with `is_armed_select`) so the tap callback intercepts
-    // exactly the armed selects on the select cache and everything else on
-    // the basic cache. Basic tables carry no select chords at all.
-    use crate::workspace_input::is_armed_select;
-    for binding in tile_catalogue() {
-        assert!(!is_armed_select(&binding.action));
-    }
-    let specs = tap_specs_for(ProbeModifier::Ctrl, &tile_catalogue());
-    assert!(!specs.iter().any(|s| s.select));
+fn tap_specs_cover_every_armed_chord_through_one_gate() {
+    // Wiring boundary: every catalogue binding gets exactly one exact-chord
+    // spec; admission is a single owner-side bit, so no spec carries a
+    // category flag. Select actions still dispatch downstream unchanged.
     let mut product = tile_catalogue();
     product.extend(crate::workspace_select::bindings());
     product.extend(crate::workspace_send::bindings());
     let specs = tap_specs_for(ProbeModifier::Ctrl, &product);
     assert_eq!(specs.len(), 65);
-    assert_eq!(specs.iter().filter(|s| s.select).count(), 19);
     for (spec, binding) in specs.iter().zip(product.iter()) {
-        assert_eq!(spec.select, is_armed_select(&binding.action));
         assert_eq!(spec.key_code, binding.key_code);
+        assert_eq!(spec.want_code, i64::from(binding.key_code));
     }
-    // Full catalogue: only the 19 armed selects flag select (armed
-    // numbered sends ride the basic cache with the focus gate; stays,
-    // outputs, and trailing stay-0 stay basic-gated, refused
-    // downstream).
     let specs = tap_specs_for(
         ProbeModifier::Ctrl,
         &crate::workspace_input::workspace_bindings(),
     );
     assert_eq!(specs.len(), 45);
-    assert_eq!(specs.iter().filter(|s| s.select).count(), 19);
 }
 
 #[test]
-fn consume_first_triage_refuses_ineligible_without_effects() {
+fn consume_first_triage_refuses_denied_hits_without_effects() {
     // Consume-first parity: owned chords always consume in the callback;
-    // the owner triages each consumed hit here. Ineligible basics AND
-    // selects refuse (never become actions); eligible dispatch unchanged;
-    // unowned events forward (never swallowed here); ups always forward
-    // (hold release). Lock / Secure Input release is unchanged (see
-    // `gate_matrix`); the callback still suppresses exact pairs (see
+    // the owner triages each consumed hit here on the one admission bit.
+    // Denied downs never become actions (basic, select, send, and relative
+    // shapes alike); admitted downs dispatch unchanged; unowned events
+    // forward (never swallowed here); ups always forward (hold release).
+    // Lock / Secure Input release is unchanged (see `gate_matrix`); the
+    // callback still suppresses exact pairs (see
     // `paired_suppression_repeats_and_release`).
     use crate::input_policy::aux_flag_for;
     let basic_specs = tap_specs_for(ProbeModifier::Ctrl, &tile_catalogue());
@@ -676,95 +663,39 @@ fn consume_first_triage_refuses_ineligible_without_effects() {
     product.extend(crate::workspace_send::bindings());
     let product_specs = tap_specs_for(ProbeModifier::Ctrl, &product);
     let (ctrl_flags, _) = cg_flag_bits(ProbeModifier::Ctrl);
-    // Ineligible basic down refuses as basic (fullscreen/game,
-    // out-of-scope, stale/unknown facts, zero user currents, and
-    // focus/Space mismatch all deny the basic cache).
-    assert_eq!(
-        triage_consumed_hit(&basic_specs, KEY_H, ctrl_flags, true, false, Some(false)),
-        "consumed-refused-basic"
-    );
-    // Eligible basic down dispatches unchanged (select-cache state is
-    // irrelevant for basics).
-    assert_eq!(
-        triage_consumed_hit(&basic_specs, KEY_H, ctrl_flags, true, true, Some(false)),
-        "dispatch"
-    );
-    // Select digit Ctrl+2: exact flags land in the select category.
     let digit2 = crate::desktop_shortcuts::desktop_digit_keycode(2).unwrap();
-    assert_eq!(
-        consumed_hit_category(&product_specs, digit2, ctrl_flags),
-        Some(true)
-    );
-    assert_eq!(
-        triage_consumed_hit(&product_specs, digit2, ctrl_flags, true, false, Some(false)),
-        "consumed-refused-select"
-    );
-    // Select eligible while basic is not (empty Space): dispatches.
-    assert_eq!(
-        triage_consumed_hit(&product_specs, digit2, ctrl_flags, true, false, Some(true)),
-        "dispatch"
-    );
-    // Basic while only selects attest (empty Space): consumes yet refuses —
-    // never dispatches a stale hidden focus.
-    assert_eq!(
-        triage_consumed_hit(&product_specs, KEY_H, ctrl_flags, true, false, Some(true)),
-        "consumed-refused-basic"
-    );
-    // Relative-select (aux arm) triages as select too.
     let aux = aux_flag_for(ProbeModifier::Ctrl);
-    assert_eq!(
-        consumed_hit_category(&product_specs, KEY_H, ctrl_flags | aux),
-        Some(true)
-    );
-    assert_eq!(
-        triage_consumed_hit(
-            &product_specs,
-            KEY_H,
-            ctrl_flags | aux,
-            true,
-            true,
-            Some(false)
-        ),
-        "consumed-refused-select"
-    );
+    // A known empty Space has no focused window, so the old focused-window
+    // gate denied this Ctrl+Y; the one gate admits it on live facts.
+    for (specs, key, flags) in [
+        (&basic_specs, KEY_Y, ctrl_flags),
+        (&basic_specs, KEY_H, ctrl_flags),
+        (&product_specs, digit2, ctrl_flags),
+        (&product_specs, KEY_H, ctrl_flags | aux),
+        (&product_specs, digit2, ctrl_flags | CG_SHIFT_BIT),
+    ] {
+        assert!(consumed_hit_owned(specs, key, flags));
+        assert_eq!(
+            triage_consumed_hit(specs, key, flags, true, || false),
+            "consumed-refused"
+        );
+        assert_eq!(
+            triage_consumed_hit(specs, key, flags, true, || true),
+            "dispatch"
+        );
+        assert_eq!(
+            triage_consumed_hit(specs, key, flags, false, || panic!(
+                "up cannot reach admission"
+            )),
+            "forward-up"
+        );
+    }
     // Unowned key passes through (never swallowed here).
     assert_eq!(
-        triage_consumed_hit(&product_specs, 0x00, ctrl_flags, true, false, Some(false)),
+        triage_consumed_hit(&product_specs, 0x00, ctrl_flags, true, || {
+            panic!("unowned input cannot reach admission")
+        }),
         "forward-unowned"
-    );
-    // Armed send shape (Ctrl+Shift+digit): owned on the basic cache
-    // (focus-gated). Ineligible refuses as basic; eligible dispatches.
-    assert_eq!(
-        triage_consumed_hit(
-            &product_specs,
-            digit2,
-            ctrl_flags | CG_SHIFT_BIT,
-            true,
-            false,
-            Some(false)
-        ),
-        "consumed-refused-basic"
-    );
-    assert_eq!(
-        triage_consumed_hit(
-            &product_specs,
-            digit2,
-            ctrl_flags | CG_SHIFT_BIT,
-            true,
-            true,
-            Some(false)
-        ),
-        "dispatch"
-    );
-    // Ups always forward — both categories, any eligibility (hold release;
-    // dropping them would wedge the orientation hold).
-    assert_eq!(
-        triage_consumed_hit(&basic_specs, KEY_H, ctrl_flags, false, false, Some(false)),
-        "forward-up"
-    );
-    assert_eq!(
-        triage_consumed_hit(&product_specs, digit2, ctrl_flags, false, true, Some(true)),
-        "forward-up"
     );
 }
 
@@ -774,7 +705,7 @@ fn drain_wiring_never_escapes_refused_hits() {
     // the real triage helper into the real drain mapping — the exact
     // continue-vs-return `TapTileSource::next` applies after the pump.
     // Refused hits map to `None` (the caller counts and keeps pumping, so
-    // they can never escape as actions); eligible downs and all ups map to
+    // they can never escape as actions); admitted downs and all ups map to
     // the exact `RawKeyEvent` the input owner re-matches downstream.
     use crate::ffi::TapHit;
     use crate::runtime_backend::RawKeyEvent;
@@ -785,52 +716,43 @@ fn drain_wiring_never_escapes_refused_hits() {
     let product_specs = tap_specs_for(ProbeModifier::Ctrl, &product);
     let (ctrl_flags, _) = cg_flag_bits(ProbeModifier::Ctrl);
     let digit2 = crate::desktop_shortcuts::desktop_digit_keycode(2).unwrap();
-    let drain =
-        |specs: &[_], key_code: u32, flags: u64, down: bool, basic: bool, select: Option<bool>| {
-            let hit = TapHit {
-                key_code,
-                down,
-                flags,
-                tap_us: 0,
-            };
-            let decision = triage_consumed_hit(specs, key_code, flags, down, basic, select);
-            (decision, drain_received_hit(&hit, decision))
+    let drain = |specs: &[_], key_code: u32, flags: u64, down: bool, admitted: bool| {
+        let hit = TapHit {
+            key_code,
+            down,
+            flags,
+            tap_us: 0,
         };
-    // Refused basic down: no escape (out-of-scope, stale facts, and other
-    // basic denials).
-    let (decision, event) = drain(&basic_specs, KEY_H, ctrl_flags, true, false, Some(false));
-    assert_eq!(decision, "consumed-refused-basic");
-    assert_eq!(event, None);
-    // Refused select down: no escape.
-    let (decision, event) = drain(&product_specs, digit2, ctrl_flags, true, true, Some(false));
-    assert_eq!(decision, "consumed-refused-select");
-    assert_eq!(event, None);
-    // Eligible basic down escapes with the exact edge/flags/code.
-    let (decision, event) = drain(&basic_specs, KEY_H, ctrl_flags, true, true, Some(false));
-    assert_eq!(decision, "dispatch");
-    assert_eq!(
-        event,
-        Some(RawKeyEvent {
-            kind: TapKeyKind::KeyDown,
-            flags: ctrl_flags,
-            key_code: KEY_H,
-            tap_us: 0,
-        })
-    );
-    // Eligible select down escapes too.
-    let (decision, event) = drain(&product_specs, digit2, ctrl_flags, true, false, Some(true));
-    assert_eq!(decision, "dispatch");
-    assert_eq!(
-        event,
-        Some(RawKeyEvent {
-            kind: TapKeyKind::KeyDown,
-            flags: ctrl_flags,
-            key_code: digit2,
-            tap_us: 0,
-        })
-    );
-    // Ineligible up escapes as KeyUp (hold release downstream).
-    let (decision, event) = drain(&basic_specs, KEY_H, ctrl_flags, false, false, Some(false));
+        let decision = triage_consumed_hit(specs, key_code, flags, down, || admitted);
+        (decision, drain_received_hit(&hit, decision))
+    };
+    // Denied downs: no escape (out-of-scope, Secure Input, unknown
+    // topology, or foreground disagreement).
+    for (specs, key) in [
+        (&basic_specs, KEY_Y),
+        (&basic_specs, KEY_H),
+        (&product_specs, digit2),
+    ] {
+        let (decision, event) = drain(specs, key, ctrl_flags, true, false);
+        assert_eq!(decision, "consumed-refused");
+        assert_eq!(event, None);
+    }
+    // Admitted downs escape with the exact edge/flags/code (basic, select).
+    for (specs, key) in [(&basic_specs, KEY_H), (&product_specs, digit2)] {
+        let (decision, event) = drain(specs, key, ctrl_flags, true, true);
+        assert_eq!(decision, "dispatch");
+        assert_eq!(
+            event,
+            Some(RawKeyEvent {
+                kind: TapKeyKind::KeyDown,
+                flags: ctrl_flags,
+                key_code: key,
+                tap_us: 0,
+            })
+        );
+    }
+    // Denied up still escapes as KeyUp (hold release downstream).
+    let (decision, event) = drain(&basic_specs, KEY_H, ctrl_flags, false, false);
     assert_eq!(decision, "forward-up");
     assert_eq!(
         event,
@@ -843,27 +765,111 @@ fn drain_wiring_never_escapes_refused_hits() {
     );
     // Unowned down escapes (never swallowed here; the input owner
     // re-matches exactly and ignores it).
-    let (decision, event) = drain(&product_specs, 0x00, ctrl_flags, true, false, Some(false));
+    let (decision, event) = drain(&product_specs, 0x00, ctrl_flags, true, false);
     assert_eq!(decision, "forward-unowned");
     assert!(event.is_some());
 }
 
 #[test]
-fn factory_wires_two_distinct_caches() {
-    // Both caches start ineligible on the normal path (distinct handles —
-    // publishing one never moves the other); the fixture gate arms both.
+fn dequeue_owned_down_rebinds_fresh_slps_to_the_grant() {
+    // Every production owned KeyDown is re-bound at dequeue to the PID the
+    // admission grant checked: a fresh SLPS read must still name that
+    // NSWorkspace PID, and unreadable or reserved foregrounds deny. The
+    // bind is per-hit, not per-cache: the same still-fresh grant dispatches
+    // while SLPS agrees, then refuses the next queued down once the
+    // foreground moved. Configured unscoped runs take the same bind; only
+    // the unrestricted fixture/unit gate is exempt.
+    use std::cell::Cell;
+
+    use crate::input_eligibility::AdmissionCache;
+
+    let cache = AdmissionCache::new_scoped();
+    let reads = Cell::new(0u32);
+    // No grant yet: denied even with an agreeing foreground, and the
+    // denied cache never reads the OS.
+    assert!(!dequeue_admission(
+        &cache,
+        || {
+            reads.set(reads.get() + 1);
+            Some(4242)
+        },
+        || true,
+    ));
+    assert_eq!(reads.get(), 0, "denied cache reads no foreground");
+    cache.publish(true, 4242);
+    assert!(cache.is_eligible(), "grant still fresh at dequeue");
+    // Old eligible control: the grant's own foreground still dispatches.
+    assert!(dequeue_admission(&cache, || Some(4242), || true));
+    // Same fresh cache, foreground moved: the queued owned down refuses.
+    assert!(!dequeue_admission(&cache, || Some(9999), || true));
+    // Unreadable and reserved foregrounds never match a valid grant.
+    assert!(!dequeue_admission(&cache, || None, || true));
+    assert!(!dequeue_admission(&cache, || Some(0), || true));
+    assert!(!dequeue_admission(&cache, || Some(1), || true));
+    // A grant naming a reserved PID never authorizes an owned down.
+    let reserved = AdmissionCache::new_scoped();
+    reserved.publish(true, 1);
+    assert!(!dequeue_admission(&reserved, || Some(1), || true));
+    // The fresh read happens exactly once per dequeued owned down.
+    let reads = Cell::new(0u32);
+    assert!(!dequeue_admission(
+        &cache,
+        || {
+            reads.set(reads.get() + 1);
+            Some(9999)
+        },
+        || true,
+    ));
+    assert_eq!(reads.get(), 1);
+    // Grant-left topology invalidation denies at dequeue.
+    assert!(!dequeue_admission(&cache, || Some(4242), || false));
+    // The same decision drives the effect path: moved foreground refuses,
+    // agreeing foreground dispatches.
+    let specs = tap_specs_for(ProbeModifier::Ctrl, &tile_catalogue());
+    let (ctrl_flags, _) = cg_flag_bits(ProbeModifier::Ctrl);
+    let decision = |live_slps| {
+        triage_consumed_hit(&specs, KEY_H, ctrl_flags, true, || {
+            dequeue_admission(&cache, || live_slps, || true)
+        })
+    };
+    assert_eq!(decision(Some(9999)), "consumed-refused");
+    assert_eq!(decision(Some(4242)), "dispatch");
+    // Configured unscoped production runs take the same bind.
+    let unscoped = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
+        .unwrap()
+        .with_scope(TileScope::Unscoped { excluded: vec![] });
+    let unscoped_cache = unscoped.admission();
+    assert!(!unscoped_cache.is_unrestricted());
+    unscoped_cache.publish(true, 4242);
+    assert!(unscoped_cache.is_eligible(), "grant still fresh at dequeue");
+    assert!(!dequeue_admission(&unscoped_cache, || Some(9999), || true));
+    assert!(dequeue_admission(&unscoped_cache, || Some(4242), || true));
+    // The unrestricted fixture/unit gate is exempt, and therefore reads no
+    // foreground (its posts carry a strict per-edge oracle).
+    let gate = AdmissionCache::new_unrestricted_test_gate();
+    let reads = Cell::new(0u32);
+    assert!(dequeue_admission(
+        &gate,
+        || {
+            reads.set(reads.get() + 1);
+            None
+        },
+        || false,
+    ));
+    assert_eq!(reads.get(), 0, "fixture gate reads no foreground");
+}
+
+#[test]
+fn factory_wires_one_admission_cache() {
+    // The cutover: one cache for every armed chord, denied until attested;
+    // the fixture gate arms the same single cache.
     let tap = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue()).unwrap();
-    assert!(!tap.eligibility().is_eligible());
-    assert!(!tap.eligibility_select().is_eligible());
-    assert!(!Arc::ptr_eq(&tap.eligibility(), &tap.eligibility_select()));
-    tap.eligibility().publish(true, 4242);
-    assert!(tap.eligibility().is_eligible());
-    assert!(!tap.eligibility_select().is_eligible());
+    assert!(!tap.admission().is_eligible());
+    tap.admission().publish(true, 4242);
+    assert!(tap.admission().is_eligible());
     let gate = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
         .with_unrestricted_test_gate();
-    assert!(gate.eligibility().is_unrestricted());
-    assert!(gate.eligibility_select().is_unrestricted());
-    assert!(gate.eligibility().is_eligible());
-    assert!(gate.eligibility_select().is_eligible());
+    assert!(gate.admission().is_unrestricted());
+    assert!(gate.admission().is_eligible());
 }
