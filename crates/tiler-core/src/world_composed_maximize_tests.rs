@@ -3249,13 +3249,7 @@ fn composed_float_focus_single_output_retains() {
         overlay_fact.rect = Some(work_area());
         let (reply, settlements) = accepted_with_settlements(
             &mut engine,
-            &cmd(
-                5,
-                3,
-                vec![overlay_fact],
-                "win-a",
-                focus_dir("win-a", dir),
-            ),
+            &cmd(5, 3, vec![overlay_fact], "win-a", focus_dir("win-a", dir)),
         );
         assert_eq!(
             directional_outcome(&settlements),

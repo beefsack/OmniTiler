@@ -90,8 +90,7 @@ impl WorldLayout {
                 Ok(plan) => plan,
                 Err(PairOperationFailure::Layout(LayoutFailure::Semantics(
                     RefusalKind::Unchanged,
-                ))) if overlay_cross || matches!(direction, Direction::Left | Direction::Right) =>
-                {
+                ))) if overlay_cross || matches!(direction, Direction::Left | Direction::Right) => {
                     pair_cross_output_focus(
                         &pair,
                         subject,

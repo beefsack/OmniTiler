@@ -1446,9 +1446,7 @@ fn assert_float_fullscreen_cross(dir: &str, subject: (i32, i32), local: (i32, i3
             "win-sub",
             Some(12),
             Some(WorldCommand::Focus {
-                window: crate::directional::WindowSubject::Window(WindowId(
-                    "win-sub".to_owned(),
-                )),
+                window: crate::directional::WindowSubject::Window(WindowId("win-sub".to_owned())),
                 direction: None,
             }),
         ),
@@ -1570,10 +1568,15 @@ fn fullscreen_origin_tiled_no_adjacent_retains() {
             "no adjacent output retains focus ({dir})"
         );
         assert!(
-            !engine.world.settlement.retained.iter().any(|transfer| matches!(
-                &transfer.target.kind,
-                crate::world_report::TransferKind::Window(window) if window.0 == "win-a"
-            )),
+            !engine
+                .world
+                .settlement
+                .retained
+                .iter()
+                .any(|transfer| matches!(
+                    &transfer.target.kind,
+                    crate::world_report::TransferKind::Window(window) if window.0 == "win-a"
+                )),
             "no adjacent output transfers no origin ({dir})"
         );
         assert!(
@@ -1634,15 +1637,16 @@ fn fullscreen_origin_float_no_adjacent_retains() {
                 }),
             ),
         );
-        let outcome = settlements
-            .first()
-            .and_then(|s| s.result.as_ref())
-            .map(|result| match result {
-                crate::world_report::CommandResult::Directional { outcome, .. } => {
-                    outcome.as_str()
-                }
-                _ => "other",
-            });
+        let outcome =
+            settlements
+                .first()
+                .and_then(|s| s.result.as_ref())
+                .map(|result| match result {
+                    crate::world_report::CommandResult::Directional { outcome, .. } => {
+                        outcome.as_str()
+                    }
+                    _ => "other",
+                });
         assert_eq!(
             outcome,
             Some("focus-float-retained"),
