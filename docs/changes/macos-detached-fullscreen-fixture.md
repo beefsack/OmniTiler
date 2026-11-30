@@ -29,3 +29,20 @@ native-to-logical pager binding even without a Hold. The harness derives
 the expected home only from a windowed apply on that exact native Desktop
 and refuses conflicting mappings. The detached foreground proof still
 requires exact `proof_sid`, `proof_home`, and same-member evidence.
+
+## Signed retry
+
+The main case passed Entry, the pager oracles, and Redundant → Away →
+Return with dispatch counts 0/1/1 and independent focus on the original
+member. Retirement and exact restoration passed, so its receipt cleared
+and the non-main case began.
+
+The non-main case proved native Entry and focus, but the product first
+reported a covering absence for the exact subject without a proved
+detached SID. A later complete same-member apply cannot erase that
+record under the whole-tail context rule. The context proof refused;
+no non-main selection or trailing reuse ran. Both cases proved zero
+member writes through clean shutdown, retired their fullscreen Space,
+and restored the original ordered Space rows, currents, and pointer.
+The non-main receipt and failure evidence were retained. The full
+two-display regression is not natively accepted.
