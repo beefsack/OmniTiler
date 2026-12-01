@@ -353,6 +353,13 @@ pub struct TeardownReport {
     /// Absent for ordinary legs; `outcome` must be `proven` for a burst's
     /// blocking receipt to clear.
     pub shell_presentation: Option<serde_json::Value>,
+    /// Burst-only structured evidence of a later-stage refusal (proven setup
+    /// body, completed startup samplers, compact placement ledger). Kept
+    /// beside safety residue, never part of it: the residue artifact and the
+    /// failure envelope serialize it, and it cannot make a proved native
+    /// restoration unclean. Absent on successful legs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_evidence: Option<serde_json::Value>,
 }
 
 /// Receipt disposition for one teardown pipeline run. An explicit finish may
@@ -1106,10 +1113,16 @@ pub struct LiveLeg<'a, T: LegTransport> {
     /// restart controller on a refused or failed restart; a clean completed
     /// leg keeps the existing full removal instead.
     retain_product_evidence: bool,
-    /// Burst-only: require the post-teardown shell-presentation proof before
-    /// the blocking receipt may clear. Set by the controller's burst arms;
-    /// never by ordinary legs.
-    shell_presentation_required: bool,
+    /// Burst-only pre-setup shell presentation captured before the owned
+    /// Desktop exists. Its presence is the teardown gate; both checkpoints
+    /// compare against this exact join and ordinary legs leave it unset.
+    shell_presentation_baseline: Option<Vec<crate::fixture_presentation::DisplayPresentation>>,
+    /// Burst-only structured evidence noted when a later stage refuses, so
+    /// the teardown receipt, its on-disk residue artifact and the failure
+    /// envelope keep the calibration body and completed startup samplers.
+    /// It is evidence, not safety residue: a clean native restoration is not
+    /// made unclean by its presence. A successful leg never notes one.
+    burst_evidence: Option<serde_json::Value>,
 }
 
 impl<'a, T: LegTransport> std::fmt::Debug for LiveLeg<'a, T> {
@@ -1171,7 +1184,8 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             owned_pids: Vec::new(),
             product_outcome: None,
             retain_product_evidence: false,
-            shell_presentation_required: false,
+            shell_presentation_baseline: None,
+            burst_evidence: None,
         })
     }
 
@@ -1436,12 +1450,23 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         self.retain_product_evidence = true;
     }
 
-    /// Burst-only: require the post-teardown shell-presentation proof. The
-    /// logical restoration cannot prove the shell composited the restored
-    /// desktops, so a burst leg refuses to clear its receipt without it.
+    /// Burst-only: store the pre-setup baseline captured before any effect.
+    /// Its presence also requires the matching teardown proof.
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn require_shell_presentation(&mut self) {
-        self.shell_presentation_required = true;
+    pub(crate) fn set_shell_presentation_baseline(
+        &mut self,
+        baseline: Vec<crate::fixture_presentation::DisplayPresentation>,
+    ) {
+        self.shell_presentation_baseline = Some(baseline);
+    }
+
+    /// The pre-setup baseline both checkpoints compare against.
+    #[cfg(any(target_os = "macos", test))]
+    #[must_use]
+    pub(crate) fn shell_presentation_baseline(
+        &self,
+    ) -> Option<&[crate::fixture_presentation::DisplayPresentation]> {
+        self.shell_presentation_baseline.as_deref()
     }
 
     fn stop_product_cleanly(&mut self, unproven: &str) -> Result<(), String> {
@@ -1661,6 +1686,62 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 wid,
             });
         }
+    }
+
+    /// Burst-only: retain the structured refusal evidence (proven setup body,
+    /// completed startup samplers, compact placement ledger) on the leg. It
+    /// joins `TeardownReport::burst_evidence`, which the on-disk residue
+    /// artifact serializes; it never becomes safety residue, so a proved
+    /// native restoration stays clean.
+    pub(crate) fn note_burst_evidence(&mut self, evidence: serde_json::Value) {
+        self.burst_evidence = Some(evidence);
+    }
+
+    /// Close exactly one window this leg registered as its own through the
+    /// guarded nonce-bound socket, prove the native window is gone, and only
+    /// then drop the teardown registration so `finish` never closes it a
+    /// second time. A window that is not registered as owned refuses: this
+    /// helper never closes something this leg did not create.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn close_owned_window(&mut self, caller: &str, wid: u32) -> Result<(), String> {
+        let Some(index) = self
+            .owned_windows
+            .iter()
+            .position(|window| window.caller == caller && window.wid == wid)
+        else {
+            return Err(format!(
+                "close: caller {caller} wid {wid} is not registered as an owned window; refusing"
+            ));
+        };
+        let window = self.owned_windows[index].clone();
+        self.transport
+            .close_fixture_window(caller, window.pid, wid)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match crate::ffi::cg_window_list_basic() {
+                Ok(list)
+                    if !list
+                        .iter()
+                        .any(|entry| entry.pid == window.pid && entry.wid == wid) =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "close: absence of caller {caller} wid {wid} is unreadable ({error}); registration retained for teardown"
+                    ));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "close: caller {caller} wid {wid} is still in the native window list after the guarded close; registration retained for teardown"
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        self.owned_windows.remove(index);
+        Ok(())
     }
 
     /// Execute the pre-mutation return probe on the starting topology: a
@@ -2244,9 +2325,10 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         // per-display evidence and the blocking receipt stays.
         let mut shell_presentation = None;
         let mut presentation_proven = true;
-        if self.shell_presentation_required {
+        if let Some(baseline) = self.shell_presentation_baseline.as_deref() {
             match crate::fixture_presentation::check(
                 crate::fixture_presentation::Checkpoint::PostTeardown,
+                Some(baseline),
             ) {
                 Ok(evidence) => shell_presentation = Some(evidence),
                 Err((_, body)) => {
@@ -2305,6 +2387,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             product_outcome: self.product_outcome.clone(),
             evidence_retained,
             shell_presentation,
+            burst_evidence: self.burst_evidence.take().filter(|_| receipt_retained),
         };
         if !restored_clean || receipt_retained || !report.residue.is_empty() {
             report.receipt_retained = true;
@@ -2346,6 +2429,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                     "product_outcome": report.product_outcome,
                     "evidence_retained": report.evidence_retained,
                     "shell_presentation": report.shell_presentation,
+                    "burst_evidence": report.burst_evidence,
                 })
                 .to_string(),
             ));
@@ -3477,7 +3561,9 @@ mod tests {
     fn explicit_failed_finish_keeps_receipt_after_exact_restoration() {
         let dir = test_dir("failed-finish-retains");
         let mut transport = ScriptLeg::passing(dir.clone());
-        let leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+        let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
+        let setup = serde_json::json!({"post_setup": {"shell_presentation": {"outcome": "proven"}}});
+        leg.note_burst_evidence(setup.clone());
         let report = leg.finish_retaining_receipt("return: focused member proof refused");
         assert!(report.current_restored && report.caffeinate_reaped);
         assert!(report.mismatches.is_empty() && report.residue.is_empty());
@@ -3488,6 +3574,7 @@ mod tests {
         )
         .expect("residue parses");
         assert_eq!(on_disk["restoration_proven"], true);
+        assert_eq!(on_disk["burst_evidence"], setup);
         assert_eq!(
             on_disk["measurement_failure"],
             "return: focused member proof refused"
@@ -3545,6 +3632,7 @@ mod tests {
             product_outcome: None,
             evidence_retained: Vec::new(),
             shell_presentation: None,
+            burst_evidence: None,
         };
         let flat = serde_json::to_string(&report).expect("report flattens");
         for leaked in [

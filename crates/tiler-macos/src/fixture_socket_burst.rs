@@ -1,4 +1,6 @@
-//! Non-input frame bursts against one signed fixture on two owned Desktops.
+//! Non-input frame bursts against one signed fixture on owned Desktops:
+//! the two-display arm owns one per joined display, and the explicit
+//! `socket-burst-main` fallback owns exactly one on the main display.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -7,19 +9,48 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::fixture_owned_space::{EstablishedOwnedSpace, await_joined_on_owned_space};
-use crate::fixture_shared::{JoinedDisplay, join_two_displays, joined_fence, placement_on};
+use crate::fixture_owned_space::EstablishedOwnedSpace;
+use crate::fixture_post::{FixtureDriver, LiveTransport};
+use crate::fixture_shared::{
+    JoinedDisplay, join_two_displays, joined_fence, placement_on, spawn_join_placed,
+};
 use crate::live_leg::{FixtureRecord, LiveLeg, LiveLegTransport};
 
 const CADENCES_MS: [u64; 2] = [0, 25];
 
-pub(crate) struct Placement {
-    pub(crate) spaces: [EstablishedOwnedSpace; 2],
-    positions: [[i32; 2]; 2],
-    displays: [JoinedDisplay; 2],
+/// Which owned Desktop slot the fixture window at spawn index `index` must
+/// belong to. The two-display arm alternates the joined displays; the
+/// main-only fallback pins every window to the single main-owned Desktop, so
+/// it can never silently use the non-main display. Pure; unit-tested.
+fn owned_slot(main_only: bool, index: usize) -> usize {
+    if main_only { 0 } else { index % 2 }
 }
 
-pub(crate) fn prepare(leg: &mut LiveLeg<LiveLegTransport>) -> Result<Placement, (i32, String)> {
+fn partition_name(main_only: bool) -> &'static str {
+    if main_only { "main-only" } else { "two-display" }
+}
+
+pub(crate) struct Placement {
+    pub(crate) spaces: Vec<EstablishedOwnedSpace>,
+    positions: [[i32; 2]; 2],
+    displays: [JoinedDisplay; 2],
+    main_only: bool,
+    /// Main-only fallback: the non-main display's current captured before the
+    /// single owned Desktop existed. It must stay exactly this SID; the
+    /// two-display arm owns a Desktop there instead.
+    non_main_current: Option<u64>,
+    /// Calibration receipt (per-window CG bounds and exact expected/observed
+    /// SID) proven before the product launches.
+    receipt: Value,
+}
+
+/// Establish the owned Desktop(s). The two-display arm owns one on each
+/// joined display; the main-only fallback owns exactly one on the main
+/// display and leaves the non-main current untouched (fenced unchanged).
+pub(crate) fn prepare(
+    leg: &mut LiveLeg<LiveLegTransport>,
+    main_only: bool,
+) -> Result<Placement, (i32, String)> {
     use crate::ffi;
     let screens = ffi::ns_display_snapshot().map_err(fail)?;
     let rows = ffi::sls_display_rows().map_err(fail)?;
@@ -30,28 +61,53 @@ pub(crate) fn prepare(leg: &mut LiveLeg<LiveLegTransport>) -> Result<Placement, 
         core_graphics::display::CGDisplay::main().id,
     )
     .map_err(fail)?;
-    let positions = [
-        placement_on(&joined.main, &joined.non_main),
-        placement_on(&joined.non_main, &joined.main),
-    ];
-    let [Some(main), Some(non_main)] = positions else {
-        return Err(fail(
-            "no scale-safe fixture placement on both joined displays",
-        ));
+    let main_position = placement_on(&joined.main, &joined.non_main)
+        .ok_or_else(|| fail("no scale-safe fixture placement on the main joined display"))?;
+    let positions = if main_only {
+        // Every measured window must open on the single main-owned Desktop.
+        [main_position, main_position]
+    } else {
+        let non_main = placement_on(&joined.non_main, &joined.main)
+            .ok_or_else(|| fail("no scale-safe fixture placement on the non-main joined display"))?;
+        [main_position, non_main]
     };
     let displays = [joined.main, joined.non_main];
+    use crate::fixture_owned_space::append_post_only_owned_space_on;
+    if main_only {
+        leg.prove_return_on(displays[0].row)?;
+        let fresh = ffi::sls_display_rows().map_err(fail)?;
+        let non_main_current = fresh
+            .get(displays[1].row)
+            .and_then(|row| row.current)
+            .ok_or_else(|| {
+                fail("non-main joined display current unreadable; refusing the main-only fallback")
+            })?;
+        let spaces = vec![append_post_only_owned_space_on(leg, displays[0].row)?];
+        let placement = Placement {
+            spaces,
+            positions,
+            displays,
+            main_only: true,
+            non_main_current: Some(non_main_current),
+            receipt: Value::Null,
+        };
+        placement.check().map_err(fail)?;
+        return Ok(placement);
+    }
     for display in &displays {
         leg.prove_return_on(display.row)?;
     }
-    use crate::fixture_owned_space::append_post_only_owned_space_on;
-    let spaces = [
+    let spaces = vec![
         append_post_only_owned_space_on(leg, displays[0].row)?,
         append_post_only_owned_space_on(leg, displays[1].row)?,
     ];
     let placement = Placement {
         spaces,
-        positions: [main, non_main],
+        positions,
         displays,
+        main_only: false,
+        non_main_current: None,
+        receipt: Value::Null,
     };
     placement.check().map_err(fail)?;
     Ok(placement)
@@ -59,11 +115,222 @@ pub(crate) fn prepare(leg: &mut LiveLeg<LiveLegTransport>) -> Result<Placement, 
 
 impl Placement {
     fn check(&self) -> Result<(), String> {
-        for (display, owned) in self.displays.iter().zip(&self.spaces) {
-            joined_fence(display, owned.sid)?;
+        joined_fence(&self.displays[0], self.spaces[0].sid)?;
+        match self.non_main_current {
+            Some(current) => joined_fence(&self.displays[1], current),
+            None => joined_fence(&self.displays[1], self.spaces[1].sid),
+        }
+    }
+
+    /// The owned Desktop a window at spawn index `index` must join.
+    fn expected_sid(&self, index: usize) -> u64 {
+        self.spaces[owned_slot(self.main_only, index)].sid
+    }
+
+    /// The joined display that index is expected to open on.
+    fn display_for(&self, index: usize) -> &JoinedDisplay {
+        let slot = if self.main_only { 0 } else { owned_slot(false, index) };
+        &self.displays[slot]
+    }
+
+    fn position_for(&self, index: usize) -> [i32; 2] {
+        self.positions[if self.main_only { 0 } else { owned_slot(false, index) }]
+    }
+
+    /// The declared placement partition, written into both the success
+    /// report and every refusal body so a reader can prove which mapping ran.
+    fn declaration(&self) -> Value {
+        json!({
+            "arm": "socket-burst",
+            "mode": partition_name(self.main_only),
+            "main_only": self.main_only,
+            "main": {"row": self.displays[0].row, "cg_id": self.displays[0].cg_id, "uuid": self.displays[0].uuid},
+            "non_main": {"row": self.displays[1].row, "cg_id": self.displays[1].cg_id, "uuid": self.displays[1].uuid},
+            "owned_sids": self.spaces.iter().map(|space| space.sid).collect::<Vec<_>>(),
+            "non_main_fenced_current": self.non_main_current,
+        })
+    }
+
+    /// Calibrate the owned Desktops before the product launches: one fixture
+    /// window per owned Desktop through the shared spawn/place path, fenced
+    /// on every owned current, with an independent CG bounds plus exact SID
+    /// read per window. Calibrations are closed here through the guarded
+    /// nonce-bound socket and proved absent, so only measured startup windows
+    /// are alive when the product launches and teardown never double-closes.
+    pub(crate) fn calibrate(
+        &mut self,
+        leg: &mut LiveLeg<LiveLegTransport>,
+        fixture: &FixtureRecord,
+        nonce: &str,
+        driver: &FixtureDriver<'_, LiveTransport>,
+    ) -> Result<(), (i32, String)> {
+        let mut windows = Vec::new();
+        let mut spawned: Vec<(String, u32)> = Vec::new();
+        let mut failure: Option<String> = None;
+        for index in 0..self.spaces.len() {
+            let caller = format!("cal-{index}");
+            let sid = self.spaces[index].sid;
+            let display = self.display_for(index).clone();
+            let position = self.position_for(index);
+            let window = match spawn_join_placed(
+                leg,
+                fixture.pid,
+                &fixture.socket_path,
+                nonce,
+                &caller,
+                sid,
+                position,
+                driver,
+                || self.check(),
+            ) {
+                Ok(window) => window,
+                Err(error) => {
+                    // Stop forward effects here. Any window the shared path
+                    // already registered is closed by the ordinary teardown,
+                    // never by an improvised branch inside calibration.
+                    failure = Some(format!("calibration {caller}: {error}"));
+                    break;
+                }
+            };
+            spawned.push(window.clone());
+            let (name, wid) = window;
+            let membership = crate::ffi::sls_spaces_for_window(wid);
+            let bounds = cg_window_bounds(fixture.pid, wid);
+            let mut entry = json!({
+                "caller": name,
+                "wid": wid,
+                "display": {"row": display.row, "cg_id": display.cg_id, "uuid": display.uuid},
+                "expected_sid": sid,
+                "expected_display_bounds": display.bounds,
+                "expected_window_bounds": {"x": position[0], "y": position[1], "w": 400, "h": 300},
+            });
+            match (&membership, &bounds) {
+                (Ok(sids), Ok(bounds)) => {
+                    entry["observed_sids"] = json!(sids);
+                    entry["observed_cg_bounds"] = json!(bounds);
+                    if sids.as_slice() != [sid] {
+                        windows.push(entry);
+                        failure = Some(format!(
+                            "calibration window {caller} wid {wid} is on {sids:?}, expected exactly [{sid}]"
+                        ));
+                        break;
+                    }
+                    if !bounds_inside(&display, *bounds) {
+                        windows.push(entry);
+                        failure = Some(format!(
+                            "calibration window {caller} wid {wid} CG bounds are outside the joined display"
+                        ));
+                        break;
+                    }
+                }
+                (membership, bounds) => {
+                    if let Err(error) = membership {
+                        entry["membership_error"] = json!(error);
+                    }
+                    if let Err(error) = bounds {
+                        entry["cg_bounds_error"] = json!(error);
+                    }
+                    windows.push(entry);
+                    failure = Some(format!(
+                        "calibration window {caller} wid {wid} membership or CG bounds are unreadable"
+                    ));
+                    break;
+                }
+            }
+            windows.push(entry);
+        }
+        let mut close_errors = Vec::new();
+        let spawned_count = spawned.len();
+        if failure.is_none() {
+            // Only a proven calibration closes its windows here, through the
+            // guarded nonce-bound socket with an absence proof. A refused
+            // calibration leaves every registration to ordinary teardown.
+            for (caller, wid) in spawned {
+                if let Err(error) = leg.close_owned_window(&caller, wid) {
+                    close_errors.push(json!({"caller": caller, "wid": wid, "error": error}));
+                }
+            }
+        }
+        self.receipt = json!({
+            "mode": partition_name(self.main_only),
+            "main_only": self.main_only,
+            "windows": windows,
+            "closed_windows": if failure.is_none() { spawned_count - close_errors.len() } else { 0 },
+            "teardown_owned_windows": if failure.is_none() { 0 } else { spawned_count },
+            "close_errors": close_errors,
+        });
+        let refuse = |error: String| {
+            (
+                1,
+                json!({"stage": "socket-burst-calibration", "error": error, "calibration": self.receipt.clone()})
+                    .to_string(),
+            )
+        };
+        if let Some(error) = failure {
+            return Err(refuse(error));
+        }
+        if self.receipt["close_errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty())
+        {
+            return Err(refuse(
+                "calibration windows were not proved absent after the guarded close".to_owned(),
+            ));
         }
         Ok(())
     }
+
+    /// Compact failure ledger: expected and observed CG bounds plus the exact
+    /// SID each caller/wid was derived to need from the declared display
+    /// partition. Sampler arrays stay in the completed cadence reports only.
+    fn diagnostic(&self, pid: u32, gap_ms: u64, windows: &[(String, u32)]) -> Value {
+        let cg = crate::ffi::cg_window_list_basic().ok();
+        let observed: Vec<Value> = windows
+            .iter()
+            .enumerate()
+            .map(|(index, (caller, wid))| {
+                let display = self.display_for(index);
+                json!({
+                    "gap_ms": gap_ms,
+                    "caller": caller,
+                    "wid": wid,
+                    "display": {"row": display.row, "cg_id": display.cg_id},
+                    "expected_sid": self.expected_sid(index),
+                    "observed_sids": match crate::ffi::sls_spaces_for_window(*wid) {
+                        Ok(sids) => json!(sids),
+                        Err(error) => json!({"error": error}),
+                    },
+                    "expected_display_bounds": display.bounds,
+                    "observed_cg_bounds": cg
+                        .as_ref()
+                        .and_then(|list| list.iter().find(|entry| entry.pid == pid && entry.wid == *wid))
+                        .map(|entry| json!(entry.bounds)),
+                })
+            })
+            .collect();
+        json!({"mode": partition_name(self.main_only), "windows": observed})
+    }
+}
+
+fn cg_window_bounds(pid: u32, wid: u32) -> Result<crate::ffi::CgBounds, String> {
+    crate::ffi::cg_window_list_basic()
+        .map_err(|error| format!("CG window list unreadable ({error})"))?
+        .into_iter()
+        .find(|entry| entry.pid == pid && entry.wid == wid)
+        .map(|entry| entry.bounds)
+        .ok_or_else(|| "window absent from the CG window list".to_owned())
+}
+
+/// The observed window's centre must sit inside the joined display it was
+/// placed on. Integer placement origins are scale-safe for either joined
+/// scale, and CG bounds are read in the same top-left points as the join.
+fn bounds_inside(display: &JoinedDisplay, bounds: crate::ffi::CgBounds) -> bool {
+    let center_x = bounds.x + bounds.w / 2.0;
+    let center_y = bounds.y + bounds.h / 2.0;
+    center_x >= display.bounds.x
+        && center_x <= display.bounds.x + display.bounds.w
+        && center_y >= display.bounds.y
+        && center_y <= display.bounds.y + display.bounds.h
 }
 
 fn fail(error: impl std::fmt::Display) -> (i32, String) {
@@ -218,15 +485,72 @@ pub(crate) fn run(
     placement: &Placement,
     log: &Path,
     count: usize,
+    post_setup: Option<&Value>,
 ) -> Result<Value, (i32, String)> {
-    let mut reports = Vec::new();
+    let mut completed: Vec<Value> = Vec::new();
+    let mut last_joined: Vec<(String, u32)> = Vec::new();
+    let mut last_gap = 0;
+    if let Err(error) = run_cadences(
+        leg,
+        fixture,
+        nonce,
+        placement,
+        log,
+        count,
+        &mut completed,
+        &mut last_joined,
+        &mut last_gap,
+    ) {
+        // A later-stage refusal keeps the proven setup/calibration body, every
+        // completed startup sampler (with its samples) and one compact
+        // placement/CG-SLS ledger. The whole body is structured teardown
+        // evidence, serialized into the on-disk residue artifact and the
+        // failure envelope; it is not safety residue.
+        let ledger = placement.diagnostic(fixture.pid, last_gap, &last_joined);
+        let body = refusal_body(
+            placement.main_only,
+            &placement.receipt,
+            post_setup,
+            &completed,
+            &ledger,
+            &error,
+        );
+        leg.note_burst_evidence(body.clone());
+        return Err((1, body.to_string()));
+    }
+    Ok(json!({
+        "arm":"socket-burst",
+        "pid":fixture.pid,
+        "product_log":log,
+        "windows_per_cadence":count,
+        "placement":placement.declaration(),
+        "calibration":placement.receipt.clone(),
+        "bursts":completed,
+        "owned_spaces":placement.spaces.iter().map(|space| space.evidence.evidence()).collect::<Vec<_>>(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)] // one owned cadence state each
+fn run_cadences(
+    leg: &mut LiveLeg<LiveLegTransport>,
+    fixture: &FixtureRecord,
+    nonce: &str,
+    placement: &Placement,
+    log: &Path,
+    count: usize,
+    completed: &mut Vec<Value>,
+    last_joined: &mut Vec<(String, u32)>,
+    last_gap: &mut u64,
+) -> Result<(), String> {
     for (pass, ms) in CADENCES_MS.into_iter().enumerate() {
-        placement.check().map_err(fail)?;
+        *last_gap = ms;
+        last_joined.clear();
+        placement.check()?;
         let ids: Vec<_> = (0..count).map(|i| format!("base-{pass}-{i}")).collect();
         let startup: Vec<_> = ids
             .iter()
             .enumerate()
-            .map(|(idx, id)| spawn(id, placement.positions[idx % 2]))
+            .map(|(idx, id)| spawn(id, placement.position_for(idx)))
             .collect();
         let measure = |actions| {
             measure(fixture, log, || {
@@ -238,24 +562,44 @@ pub(crate) fn run(
                     placement,
                 )
             })
-            .map_err(fail)
+            .map_err(|error| format!("cadence {ms}ms dispatch: {error}"))
         };
-        let startup = measure(startup)?;
+        let startup = measure(startup).map_err(|error| format!("cadence {ms}ms startup: {error}"))?;
+        // Retain the sampler before any later stage can refuse.
+        let entry = completed.len();
+        completed.push(json!({"gap_ms":ms, "startup":startup}));
         let joined = crate::fixture_leg::join_fixture_windows(
             fixture.pid,
             &fixture.socket_path,
             nonce,
             &ids,
         )
-        .map_err(fail)?;
-        for (index, space) in placement.spaces.iter().enumerate() {
-            let windows: Vec<_> = joined.iter().skip(index).step_by(2).cloned().collect();
-            await_joined_on_owned_space(&windows, space.sid)
-                .map_err(|e| fail(format_args!("wrong opening membership: {e:?}")))?;
+        .map_err(|error| format!("cadence {ms}ms join: {error}"))?;
+        // Retain the joined identities before the membership proof so a
+        // refusal still names the exact caller/wid set it observed.
+        last_joined.clone_from(&joined);
+        completed[entry]["windows"] = json!(joined.clone());
+        // Exact singleton membership against the declared display mapping:
+        // both variants demand the expected SID independent of observation
+        // (contains() alone would accept a window spanning an extra Space).
+        for (index, (caller, wid)) in joined.iter().enumerate() {
+            let expected = placement.expected_sid(index);
+            crate::fixture_owned_space::await_window_on_owned_space(
+                *wid,
+                expected,
+                "socket-burst opening membership",
+                crate::fixture_shared::ENTRY_WAIT_MS,
+            )
+            .map_err(|error| {
+                format!(
+                    "cadence {ms}ms caller {caller} wid {wid} is not the exact singleton member of its expected Desktop {expected}: {error}"
+                )
+            })?;
         }
-        placement.check().map_err(fail)?;
-        let churn = measure(churn(&ids, placement.positions, pass))?;
-        reports.push(json!({"gap_ms":ms, "windows":joined, "startup":startup, "churn":churn}));
+        placement.check()?;
+        let churn = measure(churn(&ids, placement.positions, pass))
+            .map_err(|error| format!("cadence {ms}ms churn: {error}"))?;
+        completed[entry]["churn"] = churn;
         if ms == 0 {
             dispatch(
                 fixture,
@@ -264,21 +608,41 @@ pub(crate) fn run(
                 Duration::ZERO,
                 placement,
             )
-            .map_err(fail)?;
+            .map_err(|error| format!("cadence {ms}ms close: {error}"))?;
         } else {
             for (id, wid) in joined {
                 leg.note_owned_window(&id, fixture.pid, wid);
             }
         }
     }
-    Ok(json!({
-        "arm":"socket-burst",
-        "pid":fixture.pid,
-        "product_log":log,
-        "windows_per_cadence":count,
-        "bursts":reports,
-        "owned_spaces":placement.spaces.each_ref().map(|space| space.evidence.evidence()),
-    }))
+    Ok(())
+}
+
+/// The burst refusal body: the proven post-setup body (calibration plus the
+/// shell-presentation checkpoint), each completed cadence report including
+/// its startup sampler, and the compact expected/observed ledger. The
+/// success report carries the same evidence once (never duplicated here).
+fn refusal_body(
+    main_only: bool,
+    calibration: &Value,
+    post_setup: Option<&Value>,
+    completed: &[Value],
+    ledger: &Value,
+    error: &str,
+) -> Value {
+    json!({
+        "arm": "socket-burst",
+        "main_only": main_only,
+        "stage": "socket-burst",
+        "partition": partition_name(main_only),
+        "error": error,
+        "post_setup": {
+            "calibration": calibration,
+            "shell_presentation": post_setup.cloned().unwrap_or(Value::Null),
+        },
+        "completed": completed,
+        "diagnostic": ledger,
+    })
 }
 
 #[cfg(test)]
@@ -312,5 +676,57 @@ mod tests {
         assert!(accepted_reply(&set, 0, &["size_px"]));
         set["result"]["windows"][0]["fields"][0]["status"] = json!("unsupported");
         assert!(!accepted_reply(&set, 0, &["size_px"]));
+    }
+
+    #[test]
+    fn socket_burst_main_partition_pins_every_window_to_the_single_owned_desktop() {
+        for index in [0, 1, 2, 3, 5] {
+            assert_eq!(owned_slot(true, index), 0, "main-only index {index}");
+        }
+        assert_eq!(owned_slot(false, 0), 0);
+        assert_eq!(owned_slot(false, 1), 1);
+        assert_eq!(owned_slot(false, 2), 0);
+        let mut slots: Vec<usize> = (0..4).map(|index| owned_slot(false, index)).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots, vec![0, 1]);
+        assert!((0..4).all(|index| owned_slot(true, index) == 0));
+        assert_eq!(partition_name(true), "main-only");
+        assert_eq!(partition_name(false), "two-display");
+    }
+
+    #[test]
+    fn socket_burst_refusal_retains_calibration_and_completed_startup() {
+        let calibration = json!({
+            "mode": "two-display",
+            "windows": [{"caller": "cal-0", "wid": 11, "expected_sid": 608, "observed_sids": [607]}],
+            "close_errors": [],
+        });
+        let startup = json!({"gap_ms": 0, "samples": [{"wid": 1, "layer": 0}]});
+        let completed = vec![json!({"gap_ms": 0, "startup": startup})];
+        let ledger = json!({
+            "mode": "two-display",
+            "windows": [{"caller": "base-0-0", "wid": 1, "expected_sid": 608, "observed_sids": [607]}],
+        });
+        let presentation = json!({"outcome": "proven"});
+        let body = refusal_body(
+            false,
+            &calibration,
+            Some(&presentation),
+            &completed,
+            &ledger,
+            "wrong opening membership",
+        );
+        assert_eq!(body["arm"], "socket-burst");
+        assert_eq!(body["partition"], "two-display");
+        assert_eq!(body["post_setup"]["calibration"], calibration);
+        assert_eq!(body["post_setup"]["shell_presentation"]["outcome"], "proven");
+        assert_eq!(body["completed"][0]["startup"]["samples"][0]["wid"], 1);
+        assert_eq!(body["diagnostic"]["windows"][0]["expected_sid"], 608);
+        assert_eq!(body["diagnostic"]["windows"][0]["observed_sids"], json!([607]));
+        assert_eq!(body["error"], "wrong opening membership");
+        // No sampler array is duplicated into the ledger or the setup body.
+        assert!(body["post_setup"].get("samples").is_none());
+        assert!(body["diagnostic"].get("samples").is_none());
     }
 }

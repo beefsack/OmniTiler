@@ -2,20 +2,16 @@
 
 //! Burst-only shell-presentation checkpoint.
 //!
-//! The owned-Desktop proof establishes the logical current Space, window
-//! membership and focus only; it cannot show that the shell composited the
-//! desktop. This checkpoint reads the same exact wallpaper/Finder/menu-bar
-//! CG evidence as the pinned Mission Control presentation trace, per joined
-//! display, at the burst's post-setup and post-teardown boundaries.
-//!
-//! Only an onscreen exact wallpaper-agent window on the requested display
-//! is affirmative shell evidence. A main-display blackout can leave only
-//! Dock windows with the selected Desktop still reported current, so Finder
-//! icons and the menu bar are recorded but never required. Anything absent,
-//! offscreen, unreadable, or unmatched by a unique display join refuses; the
-//! leg's blocking receipt is retained on that safety failure.
-//!
-//! Read-only: no posts, no Space changes, no settings writes.
+//! The owned-Desktop proof covers logical current/membership/focus only. This
+//! reads the pinned trace's exact wallpaper/Finder/menu-bar CG evidence per
+//! exactly joined display at post-setup and post-teardown. Prove only when
+//! Mission Control is verified closed and every display shows an onscreen
+//! desktop surface (wallpaper OR Finder desktop) plus the menu bar wherever
+//! the pre-setup baseline had it; teardown also restores every
+//! baseline-onscreen surface. Wallpaper alone is not affirmative because a
+//! fresh owned Space can present Finder first; a Dock-only blackout refuses.
+//! Unreadable or unmatched evidence refuses but keeps its readable readings.
+//! Read-only.
 
 use serde_json::{Value, json};
 
@@ -28,9 +24,7 @@ pub(crate) const STAGE: &str = "shell-presentation";
 /// Which burst boundary this checkpoint proves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Checkpoint {
-    /// Owned-Desktop setup is complete and the burst is about to run.
     PostSetup,
-    /// Teardown restored and reaped everything; only the receipt is left.
     PostTeardown,
 }
 
@@ -64,6 +58,14 @@ impl DisplayPresentation {
             "finder": self.finder.token(),
             "menubar": self.menubar.token(),
         })
+    }
+
+    fn roles(&self) -> [(&'static str, ShellState); 3] {
+        [
+            ("wallpaper", self.wallpaper),
+            ("Finder desktop", self.finder),
+            ("menu bar", self.menubar),
+        ]
     }
 }
 
@@ -127,30 +129,121 @@ pub(crate) fn join_targets(
     Ok(targets)
 }
 
-/// Pure verdict: the session must be unlocked and every implicated display
-/// must show the wallpaper onscreen. The first failing display names its
-/// exact row/identity/state; Finder and menu bar never gate the proof.
-pub(crate) fn verdict(lock: &str, displays: &[DisplayPresentation]) -> Result<(), String> {
+/// Unreadable or locked pre-setup evidence can never satisfy the later
+/// comparison, so setup must not start.
+fn baseline_error(lock: &str, displays: &[DisplayPresentation]) -> Option<String> {
     if lock != "unlocked" {
-        return Err(format!(
-            "session lock is {lock}; shell presentation unprovable"
+        return Some(format!(
+            "session lock is {lock}; pre-setup shell presentation unprovable"
         ));
     }
     if displays.is_empty() {
-        return Err("no implicated display joined; shell presentation unprovable".to_owned());
+        return Some("no pre-setup display joined; baseline unprovable".to_owned());
     }
-    for display in displays {
-        if display.wallpaper != ShellState::Onscreen {
+    displays.iter().find_map(|display| {
+        display
+            .roles()
+            .into_iter()
+            .find(|(_, state)| *state == ShellState::Unreadable)
+            .map(|(role, _)| {
+                format!(
+                    "pre-setup baseline row {} (cg {}, uuid {}) {role} is unreadable",
+                    display.row, display.cg_id, display.uuid
+                )
+            })
+    })
+}
+
+/// Pure verdict for one checkpoint. `mission_control` is the verified-absence
+/// read: `Ok(true)` closed, `Ok(false)` open, `Err` unreadable. The first
+/// failure names its exact row/identity/state; row order alone is not.
+pub(crate) fn verdict(
+    checkpoint: Checkpoint,
+    lock: &str,
+    mission_control: &Result<bool, String>,
+    baseline: Option<&[DisplayPresentation]>,
+    current: &[DisplayPresentation],
+) -> Result<(), String> {
+    if lock != "unlocked" {
+        return Err(format!("session lock is {lock}; shell presentation unprovable"));
+    }
+    match mission_control {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err("Mission Control is open; its overlay covers the desktop".to_owned());
+        }
+        Err(error) => {
             return Err(format!(
-                "display row {} (cg {}, uuid {}) wallpaper is {}; only an onscreen wallpaper proves the shell desktop",
-                display.row,
-                display.cg_id,
-                display.uuid,
-                display.wallpaper.token()
+                "Mission Control unreadable ({error}); shell presentation unprovable"
             ));
         }
     }
+    let Some(baseline) = baseline else {
+        return Err("pre-setup shell-presentation baseline is missing".to_owned());
+    };
+    if baseline.len() != current.len() {
+        return Err("display join changed since the pre-setup baseline".to_owned());
+    }
+    for now in current {
+        let mut bases = baseline.iter().filter(|base| base.uuid == now.uuid);
+        let (Some(base), None) = (bases.next(), bases.next()) else {
+            return Err("display join changed since the pre-setup baseline".to_owned());
+        };
+        if base.cg_id != now.cg_id {
+            return Err(format!(
+                "display join changed since the pre-setup baseline: uuid {} joined cg {} then, cg {} now",
+                now.uuid, base.cg_id, now.cg_id
+            ));
+        }
+        let at = || format!("display row {} (cg {}, uuid {})", now.row, now.cg_id, now.uuid);
+        if let Some((role, _)) = now
+            .roles()
+            .into_iter()
+            .find(|(_, state)| *state == ShellState::Unreadable)
+        {
+            return Err(format!(
+                "{} {role} is unreadable; shell presentation unprovable",
+                at()
+            ));
+        }
+        if now.wallpaper != ShellState::Onscreen && now.finder != ShellState::Onscreen {
+            return Err(format!(
+                "{} has no onscreen desktop surface (wallpaper {}, Finder {}); the Dock alone cannot prove the desktop",
+                at(),
+                now.wallpaper.token(),
+                now.finder.token()
+            ));
+        }
+        for ((role, was), (_, is)) in base.roles().into_iter().zip(now.roles()) {
+            if was == ShellState::Onscreen
+                && is != ShellState::Onscreen
+                && (role == "menu bar" || checkpoint == Checkpoint::PostTeardown)
+            {
+                return Err(format!(
+                    "{} {role} is {} but the pre-setup baseline had it onscreen{}",
+                    at(),
+                    is.token(),
+                    if checkpoint == Checkpoint::PostTeardown {
+                        "; teardown did not restore the baseline shell surface"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+/// One read of the session join plus the shell roles; `error` retains the
+/// partial readings of a refused read.
+#[cfg(target_os = "macos")]
+struct ShellRead {
+    lock: &'static str,
+    row_count: usize,
+    screen_count: usize,
+    displays: Vec<DisplayPresentation>,
+    error: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -165,68 +258,51 @@ fn display_bounds(cg_id: u32) -> Option<CgBounds> {
     (rect.w > 0.0 && rect.h > 0.0).then_some(rect)
 }
 
-/// Read-only checkpoint over the whole session: join every managed display
-/// row to its screen, then classify the exact shell roles against one CG
-/// inventory. Success carries per-display evidence; refusal carries the same
-/// evidence plus the exact failing identity and is already a leg error body.
 #[cfg(target_os = "macos")]
-pub(crate) fn check(checkpoint: Checkpoint) -> Result<Value, (i32, String)> {
+fn read_shell() -> ShellRead {
     use crate::ffi;
     let lock = match ffi::session_state().lock {
         ffi::SessionLock::Unlocked => "unlocked",
         ffi::SessionLock::Locked => "locked",
         ffi::SessionLock::Unknown => "unreadable",
     };
-    let mut body = json!({
-        "stage": STAGE,
-        "checkpoint": checkpoint.name(),
-        "session_lock": lock,
-        "required_role": "wallpaper",
-        "row_count": 0,
-        "screen_count": 0,
-        "displays": [],
-    });
-    let refuse = |mut body: Value, error: String| {
-        body["outcome"] = json!("refused");
-        body["error"] = json!(error);
-        Err((1, body.to_string()))
+    let mut read = ShellRead {
+        lock,
+        row_count: 0,
+        screen_count: 0,
+        displays: Vec::new(),
+        error: None,
     };
-    let rows = match ffi::sls_display_rows() {
-        Ok(rows) => rows,
-        Err(error) => {
-            return refuse(body, format!("managed display rows unreadable ({error})"));
-        }
-    };
-    let screens = match ffi::ns_display_snapshot() {
-        Ok(screens) => screens,
-        Err(error) => return refuse(body, format!("display screens unreadable ({error})")),
-    };
-    body["row_count"] = rows.len().into();
-    body["screen_count"] = screens.len().into();
-    let targets = match join_targets(&rows, &screens) {
-        Ok(targets) => targets,
-        Err(error) => return refuse(body, error),
-    };
-    let inventory = match ffi::cg_window_list_basic() {
-        Ok(inventory) => inventory,
-        Err(error) => {
-            return refuse(body, format!("CG window inventory unreadable ({error})"));
-        }
-    };
-    let mut displays = Vec::with_capacity(targets.len());
+    if let Err(error) = fill_shell(&mut read) {
+        read.error = Some(error);
+    }
+    read
+}
+
+/// Fill the readable parts of `read`; a refusal leaves the counts and rows
+/// already collected in place.
+#[cfg(target_os = "macos")]
+fn fill_shell(read: &mut ShellRead) -> Result<(), String> {
+    use crate::ffi;
+    let rows = ffi::sls_display_rows()
+        .map_err(|error| format!("managed display rows unreadable ({error})"))?;
+    read.row_count = rows.len();
+    let screens = ffi::ns_display_snapshot()
+        .map_err(|error| format!("display screens unreadable ({error})"))?;
+    read.screen_count = screens.len();
+    let targets = join_targets(&rows, &screens)?;
+    let inventory = ffi::cg_window_list_basic()
+        .map_err(|error| format!("CG window inventory unreadable ({error})"))?;
     for target in targets {
-        let Some(bounds) = display_bounds(target.cg_id) else {
-            return refuse(
-                body,
-                format!(
-                    "display row {} (cg {}) bounds unreadable; shell presentation unprovable",
-                    target.row, target.cg_id
-                ),
-            );
-        };
+        let bounds = display_bounds(target.cg_id).ok_or_else(|| {
+            format!(
+                "display row {} (cg {}) bounds unreadable; shell presentation unprovable",
+                target.row, target.cg_id
+            )
+        })?;
         let (wallpaper, finder, menubar) =
             crate::mc_presentation_trace::shell_states_for(&inventory, bounds);
-        displays.push(DisplayPresentation {
+        read.displays.push(DisplayPresentation {
             row: target.row,
             cg_id: target.cg_id,
             uuid: target.uuid,
@@ -235,28 +311,102 @@ pub(crate) fn check(checkpoint: Checkpoint) -> Result<Value, (i32, String)> {
             menubar,
         });
     }
-    body["displays"] = Value::Array(displays.iter().map(DisplayPresentation::evidence).collect());
-    match verdict(lock, &displays) {
+    Ok(())
+}
+
+/// Receipt body plus the baseline, current readings and Mission Control read.
+/// Refusal keeps every readable field.
+fn shell_body(
+    checkpoint: &str,
+    read: &ShellRead,
+    baseline: Option<&[DisplayPresentation]>,
+) -> Value {
+    let evidence = |displays: &[DisplayPresentation]| {
+        displays
+            .iter()
+            .map(DisplayPresentation::evidence)
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "stage": STAGE,
+        "checkpoint": checkpoint,
+        "session_lock": read.lock,
+        "row_count": read.row_count,
+        "screen_count": read.screen_count,
+        "baseline": baseline.map(|displays| json!({"displays": evidence(displays)})),
+        "displays": evidence(&read.displays),
+    })
+}
+
+fn refuse(mut body: Value, error: String) -> (i32, String) {
+    body["outcome"] = json!("refused");
+    body["error"] = json!(error);
+    (1, body.to_string())
+}
+
+/// Capture the pre-setup baseline before any burst effect. Refusal is a
+/// receipt body retaining the readable readings.
+#[cfg(target_os = "macos")]
+pub(crate) fn baseline() -> Result<Vec<DisplayPresentation>, (i32, String)> {
+    let mut read = read_shell();
+    let error = read
+        .error
+        .take()
+        .or_else(|| baseline_error(read.lock, &read.displays));
+    match error {
+        Some(error) => Err(refuse(shell_body("pre-setup", &read, None), error)),
+        None => Ok(read.displays),
+    }
+}
+
+/// Read-only checkpoint against the pre-setup baseline.
+#[cfg(target_os = "macos")]
+pub(crate) fn check(
+    checkpoint: Checkpoint,
+    baseline: Option<&[DisplayPresentation]>,
+) -> Result<Value, (i32, String)> {
+    let mut read = read_shell();
+    let mission_control =
+        crate::mc_lifecycle::live::mc_closed_verified().map_err(|error| error.to_string());
+    let mut body = shell_body(checkpoint.name(), &read, baseline);
+    body["mission_control"] = json!(match &mission_control {
+        Ok(true) => "closed",
+        Ok(false) => "open",
+        Err(_) => "unreadable",
+    });
+    if let Err(error) = &mission_control {
+        body["mission_control_error"] = json!(error);
+    }
+    if let Some(error) = read.error.take() {
+        return Err(refuse(body, error));
+    }
+    match verdict(
+        checkpoint,
+        read.lock,
+        &mission_control,
+        baseline,
+        &read.displays,
+    ) {
         Ok(()) => {
             body["outcome"] = json!("proven");
             Ok(body)
         }
-        Err(error) => refuse(body, error),
+        Err(error) => Err(refuse(body, error)),
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn check(checkpoint: Checkpoint) -> Result<Value, (i32, String)> {
-    Err((
-        1,
-        json!({
-            "stage": STAGE,
-            "checkpoint": checkpoint.name(),
-            "outcome": "refused",
-            "error": "shell presentation needs macOS",
-        })
-        .to_string(),
-    ))
+pub(crate) fn check(
+    checkpoint: Checkpoint,
+    _baseline: Option<&[DisplayPresentation]>,
+) -> Result<Value, (i32, String)> {
+    let body = json!({
+        "stage": STAGE,
+        "checkpoint": checkpoint.name(),
+        "outcome": "refused",
+        "error": "shell presentation needs macOS",
+    });
+    Err((1, body.to_string()))
 }
 
 #[cfg(test)]
@@ -288,15 +438,41 @@ mod tests {
         }
     }
 
-    fn display(wallpaper: ShellState) -> DisplayPresentation {
+    fn display(
+        row: usize,
+        cg_id: u32,
+        uuid: &str,
+        wallpaper: ShellState,
+        finder: ShellState,
+        menubar: ShellState,
+    ) -> DisplayPresentation {
         DisplayPresentation {
-            row: 0,
-            cg_id: 1,
-            uuid: "uuid-1".to_owned(),
+            row,
+            cg_id,
+            uuid: uuid.to_owned(),
             wallpaper,
-            finder: ShellState::Absent,
-            menubar: ShellState::Absent,
+            finder,
+            menubar,
         }
+    }
+
+    fn healthy(row: usize, cg_id: u32, uuid: &str) -> DisplayPresentation {
+        display(
+            row,
+            cg_id,
+            uuid,
+            ShellState::Onscreen,
+            ShellState::Onscreen,
+            ShellState::Onscreen,
+        )
+    }
+
+    fn assess(
+        checkpoint: Checkpoint,
+        baseline: &[DisplayPresentation],
+        current: &[DisplayPresentation],
+    ) -> Result<(), String> {
+        verdict(checkpoint, "unlocked", &Ok(true), Some(baseline), current)
     }
 
     #[test]
@@ -325,13 +501,11 @@ mod tests {
 
     #[test]
     fn mismatched_joins_refuse_instead_of_guessing() {
-        // Missing screen: the row's UUID has no NSScreen.
         assert!(
             join_targets(&[row(Some("uuid-1"))], &[screen(1, Some("uuid-2"))])
                 .unwrap_err()
                 .contains("has no screen")
         );
-        // Duplicate screen UUID for one row is ambiguous.
         assert!(
             join_targets(
                 &[row(Some("uuid-1")), row(Some("uuid-2"))],
@@ -340,7 +514,6 @@ mod tests {
             .unwrap_err()
             .contains("matches several screens")
         );
-        // Two rows claiming one screen (duplicate row identifier) refuse.
         assert!(
             join_targets(
                 &[row(Some("uuid-1")), row(Some("uuid-1"))],
@@ -349,19 +522,16 @@ mod tests {
             .unwrap_err()
             .contains("reuses screen")
         );
-        // A row without an identifier cannot be homed.
         assert!(
             join_targets(&[row(None)], &[screen(1, Some("uuid-1"))])
                 .unwrap_err()
                 .contains("has no identifier")
         );
-        // A screen without a UUID can never satisfy the bijection.
         assert!(
             join_targets(&[row(Some("uuid-1"))], &[screen(1, None)])
                 .unwrap_err()
                 .contains("has no screen")
         );
-        // Display count changes refuse before any positional guess.
         assert!(
             join_targets(&[row(Some("uuid-1"))], &[])
                 .unwrap_err()
@@ -370,39 +540,159 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_onscreen_is_the_only_affirmative_state() {
-        for (state, expected) in [
-            (ShellState::Onscreen, true),
-            (ShellState::Offscreen, false),
-            (ShellState::Absent, false),
-            (ShellState::Unreadable, false),
+    fn desktop_surface_and_menu_bar_truth_table() {
+        let base = [healthy(0, 1, "uuid-1")];
+        for (wallpaper, finder, menubar, setup_ok, teardown_ok) in [
+            // Healthy mismatch: the owned Space presented Finder first.
+            (ShellState::Offscreen, ShellState::Onscreen, ShellState::Onscreen, true, false),
+            (ShellState::Onscreen, ShellState::Offscreen, ShellState::Onscreen, true, false),
+            (ShellState::Onscreen, ShellState::Onscreen, ShellState::Onscreen, true, true),
+            // Dock-only blackout: neither desktop surface is present.
+            (ShellState::Offscreen, ShellState::Offscreen, ShellState::Onscreen, false, false),
+            (ShellState::Absent, ShellState::Absent, ShellState::Onscreen, false, false),
+            // The baseline menu bar was onscreen and must stay onscreen.
+            (ShellState::Offscreen, ShellState::Onscreen, ShellState::Offscreen, false, false),
         ] {
-            let result = verdict("unlocked", &[display(state)]);
-            assert_eq!(result.is_ok(), expected, "{state:?}: {result:?}");
+            let current = [display(0, 1, "uuid-1", wallpaper, finder, menubar)];
+            let setup = assess(Checkpoint::PostSetup, &base, &current);
+            assert_eq!(
+                setup.is_ok(),
+                setup_ok,
+                "{wallpaper:?}/{finder:?}/{menubar:?}: {setup:?}"
+            );
+            let teardown = assess(Checkpoint::PostTeardown, &base, &current);
+            assert_eq!(
+                teardown.is_ok(),
+                teardown_ok,
+                "{wallpaper:?}/{finder:?}/{menubar:?}: {teardown:?}"
+            );
         }
-        // Finder icons and the menu bar are evidence, never a requirement.
-        assert!(verdict("unlocked", &[display(ShellState::Onscreen)]).is_ok());
-        // Any implicated display that fails refuses the whole checkpoint.
-        let mut failing = display(ShellState::Onscreen);
-        failing.row = 1;
-        failing.cg_id = 2;
-        failing.uuid = "uuid-2".to_owned();
-        failing.wallpaper = ShellState::Absent;
-        let error = verdict("unlocked", &[display(ShellState::Onscreen), failing]).unwrap_err();
-        assert!(error.contains("display row 1"), "{error}");
-        assert!(error.contains("cg 2"), "{error}");
-        assert!(error.contains("wallpaper is absent"), "{error}");
-        // Empty evidence is unprovable, never vacuously true.
-        assert!(verdict("unlocked", &[]).is_err());
+        // A hidden baseline menu bar is not a later requirement.
+        let hidden = [
+            display(
+                0,
+                1,
+                "uuid-1",
+                ShellState::Onscreen,
+                ShellState::Onscreen,
+                ShellState::Offscreen,
+            ),
+            display(
+                0,
+                1,
+                "uuid-1",
+                ShellState::Offscreen,
+                ShellState::Onscreen,
+                ShellState::Offscreen,
+            ),
+        ];
+        assert!(assess(Checkpoint::PostSetup, &hidden[..1], &hidden[1..]).is_ok());
     }
 
     #[test]
-    fn lock_state_gates_the_final_checkpoint_too() {
-        assert!(verdict("unlocked", &[display(ShellState::Onscreen)]).is_ok());
-        for lock in ["locked", "unreadable"] {
-            let error = verdict(lock, &[display(ShellState::Onscreen)]).unwrap_err();
-            assert!(error.contains(lock), "{error}");
+    fn mission_control_and_unreadable_evidence_refuse() {
+        let base = [healthy(0, 1, "uuid-1")];
+        let now = [display(
+            0,
+            1,
+            "uuid-1",
+            ShellState::Offscreen,
+            ShellState::Onscreen,
+            ShellState::Onscreen,
+        )];
+        for (mission_control, expected) in [
+            (&Ok(false), "Mission Control is open"),
+            (&Err("AX group unreadable".to_owned()), "AX group unreadable"),
+        ] {
+            let refusal =
+                verdict(Checkpoint::PostSetup, "unlocked", mission_control, Some(&base), &now)
+                    .unwrap_err();
+            assert!(refusal.contains(expected), "{refusal}");
         }
+        // An unreadable current role refuses even when another affirms.
+        for role in 0..3 {
+            let mut current = now[0].clone();
+            current.wallpaper = ShellState::Onscreen;
+            match role {
+                0 => current.wallpaper = ShellState::Unreadable,
+                1 => current.finder = ShellState::Unreadable,
+                _ => current.menubar = ShellState::Unreadable,
+            }
+            assert!(assess(Checkpoint::PostSetup, &base, &[current]).is_err());
+        }
+        assert!(
+            verdict(Checkpoint::PostSetup, "unlocked", &Ok(true), None, &now)
+                .unwrap_err()
+                .contains("baseline is missing")
+        );
+        for lock in ["locked", "unreadable"] {
+            assert!(
+                verdict(
+                    Checkpoint::PostSetup,
+                    lock,
+                    &Ok(true),
+                    Some(&base),
+                    &now
+                )
+                .unwrap_err()
+                .contains(lock)
+            );
+        }
+        // Baseline capture refuses an unreadable role before setup starts.
+        for role in 0..3 {
+            let mut base = healthy(0, 1, "uuid-1");
+            match role {
+                0 => base.wallpaper = ShellState::Unreadable,
+                1 => base.finder = ShellState::Unreadable,
+                _ => base.menubar = ShellState::Unreadable,
+            }
+            assert!(baseline_error("unlocked", &[base]).is_some());
+        }
+        assert!(baseline_error("locked", &[healthy(0, 1, "uuid-1")]).is_some());
+        assert!(baseline_error("unlocked", &[]).is_some());
+    }
+
+    #[test]
+    fn teardown_restores_baseline_and_join_identity() {
+        let base = [healthy(0, 1, "uuid-1"), healthy(1, 2, "uuid-2")];
+        // Exact baseline presentation is teardown success; reordered rows
+        // are the same identity join.
+        assert!(
+            assess(
+                Checkpoint::PostTeardown,
+                &base,
+                &[healthy(1, 2, "uuid-2"), healthy(0, 1, "uuid-1")]
+            )
+            .is_ok()
+        );
+        for current in [
+            vec![healthy(0, 1, "uuid-1")],
+            vec![
+                healthy(0, 1, "uuid-1"),
+                healthy(1, 2, "uuid-2"),
+                healthy(2, 3, "uuid-3"),
+            ],
+            vec![healthy(0, 1, "uuid-1"), healthy(1, 2, "uuid-9")],
+        ] {
+            assert!(assess(Checkpoint::PostTeardown, &base, &current).is_err());
+        }
+        // Every baseline-onscreen surface must return; setup still accepts
+        // the Finder-only healthy mismatch.
+        let single = [healthy(0, 1, "uuid-1")];
+        let mismatch = [display(
+            0,
+            1,
+            "uuid-1",
+            ShellState::Offscreen,
+            ShellState::Onscreen,
+            ShellState::Onscreen,
+        )];
+        assert!(assess(Checkpoint::PostSetup, &single, &mismatch).is_ok());
+        assert!(
+            assess(Checkpoint::PostTeardown, &single, &mismatch)
+                .unwrap_err()
+                .contains("teardown did not restore")
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -437,41 +727,49 @@ mod tests {
         let states = |windows: &[CgWindowBasic],
                       facts: &std::collections::BTreeMap<u32, OwnerFacts>| {
             let (wallpaper, finder, menubar) = shell_states_from(windows, TARGET, facts);
-            DisplayPresentation {
-                row: 0,
-                cg_id: 1,
-                uuid: "uuid-1".to_owned(),
-                wallpaper,
-                finder,
-                menubar,
-            }
+            display(0, 1, "uuid-1", wallpaper, finder, menubar)
         };
         let wallpaper_facts = facts(
             10,
             Some(crate::mc_presentation_trace::WALLPAPER_AGENT_BUNDLE),
             None,
         );
-        // Onscreen exact wallpaper agent: affirmed; no Finder/menu-bar window.
-        let proven = states(&[window(10, true)], &wallpaper_facts);
-        assert_eq!(proven.finder, ShellState::Absent);
-        assert_eq!(proven.menubar, ShellState::Absent);
-        assert!(verdict("unlocked", &[proven]).is_ok());
-        // Offscreen is not affirmative.
-        let offscreen = states(&[window(10, false)], &wallpaper_facts);
-        assert_eq!(offscreen.wallpaper, ShellState::Offscreen);
-        assert!(verdict("unlocked", &[offscreen]).is_err());
-        // A readable non-wallpaper owner leaves the role absent.
+        let base = [display(
+            0,
+            1,
+            "uuid-1",
+            ShellState::Onscreen,
+            ShellState::Absent,
+            ShellState::Absent,
+        )];
+        // Onscreen exact wallpaper agent is affirmative without Finder/menu
+        // bar windows; offscreen, absent, unreadable and other-display
+        // evidence never is.
+        assert!(
+            assess(
+                Checkpoint::PostSetup,
+                &base,
+                &[states(&[window(10, true)], &wallpaper_facts)]
+            )
+            .is_ok()
+        );
+        assert!(
+            assess(
+                Checkpoint::PostSetup,
+                &base,
+                &[states(&[window(10, false)], &wallpaper_facts)]
+            )
+            .is_err()
+        );
         let absent = states(
             &[window(11, true)],
             &facts(11, Some("com.example.other"), None),
         );
         assert_eq!(absent.wallpaper, ShellState::Absent);
-        assert!(verdict("unlocked", &[absent]).is_err());
-        // An unreadable owner on the display cannot prove the role absence.
+        assert!(assess(Checkpoint::PostSetup, &base, &[absent]).is_err());
         let unreadable = states(&[window(12, true)], &facts(12, None, None));
         assert_eq!(unreadable.wallpaper, ShellState::Unreadable);
-        assert!(verdict("unlocked", &[unreadable]).is_err());
-        // A wallpaper window on another display never contaminates this one.
+        assert!(assess(Checkpoint::PostSetup, &base, &[unreadable]).is_err());
         let mut other = window(10, true);
         other.bounds = CgBounds {
             x: 200.0,
@@ -481,6 +779,6 @@ mod tests {
         };
         let other_display = states(&[other], &wallpaper_facts);
         assert_eq!(other_display.wallpaper, ShellState::Absent);
-        assert!(verdict("unlocked", &[other_display]).is_err());
+        assert!(assess(Checkpoint::PostSetup, &base, &[other_display]).is_err());
     }
 }

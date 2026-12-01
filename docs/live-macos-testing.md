@@ -345,9 +345,11 @@ This arm does not prove crossing to a vertically adjacent display.
 Use `fixture-leg --chord socket-burst` alone for spawn, close and resize churn
 on two extended displays with separate Spaces. It launches a fixture-scoped
 product with input off, establishes an owned Desktop on each output and runs
-the same operations with zero and 25 ms dispatch gaps. Each burst uses one
-fixture connection; replies are checked after dispatch, not treated as
-completion. Use `socket-burst-wide` for the one higher-window-count variant.
+the same operations with zero and 25 ms dispatch gaps. Before launching the
+product, it proves a temporary fixture window can be placed on each owned
+Desktop and closes those windows. Each measured burst uses one fixture
+connection; replies are checked after dispatch, not treated as completion.
+Use `socket-burst-wide` for the one higher-window-count variant.
 
 After the signed fixture and product preflight, use the complete designated
 requirement from `fixture-verify`:
@@ -355,6 +357,13 @@ requirement from `fixture-verify`:
 ```sh
 mise exec -- just launch -- --timeout 180 -- fixture-leg --chord socket-burst --preset compatible --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
 ```
+
+`socket-burst-main` declares all measured windows on the main display's
+owned Desktop, with the other display's current Desktop unchanged. It is
+the single-display stimulus for per-application convergence when the
+two-display birth placement cannot be established. It does not count as
+two-display coverage; it neither weakens the membership gate nor allows
+bypassing a retained controller receipt.
 
 Use `fixture-leg --chord frame-burst` alone for guarded directional move
 chords. It stages multiple fixture windows on one owned Desktop and applies
@@ -373,10 +382,13 @@ retained product trace. A stable native frame is not necessarily an exact
 tile. Check per-leg fence causes, partial results, stale-observation replies,
 off-target or missing windows, overlap, and movement after first reaching a
 target. Treat clean restoration and frame convergence as separate results.
-Require affirmative shell presentation on every display after owned-Desktop
-setup and again after teardown; a matching current Space ID alone does not
-rule out a blank display. A setup, presentation, or restoration failure
-stops further legs.
+Require an exact display join and proof that Mission Control is closed at
+both checkpoints. After setup, each display must have onscreen wallpaper
+or an onscreen Finder desktop, and its menu bar must be onscreen if it was
+onscreen before setup. Teardown must also restore every shell surface
+that was onscreen before setup. Unreadable evidence refuses; a matching
+current Space ID alone does not rule out a blank display. A setup,
+presentation, or restoration failure stops further legs.
 
 ## TCC, Signing, And Permission Experiments
 

@@ -644,6 +644,7 @@ fn fixture_burst_usage_refuses_before_any_effect() {
     ];
     for chord in [
         "socket-burst",
+        "socket-burst-main",
         "socket-burst-wide",
         "frame-burst",
         "frame-burst-wide",

@@ -100,7 +100,10 @@ pub(crate) const DETACHED_FULLSCREEN_CHORD: &str = "detached-fullscreen";
 pub(crate) const DETACHED_FOCUS_STAY_CHORD: &str = "detached-focus-stay";
 
 pub(crate) enum BurstMode {
-    Socket(usize),
+    Socket {
+        windows: usize,
+        main_only: bool,
+    },
     Chords(usize, usize),
 }
 
@@ -109,8 +112,21 @@ pub(crate) fn burst_mode(chord: &str) -> Option<BurstMode> {
         BURST_ACTIONS, BURST_MAX_ACTIONS, BURST_MAX_WINDOWS, BURST_WINDOWS, FRAME_BURST_CHORD,
     };
     match chord {
-        "socket-burst" => Some(BurstMode::Socket(BURST_WINDOWS)),
-        "socket-burst-wide" => Some(BurstMode::Socket(BURST_MAX_WINDOWS)),
+        "socket-burst" => Some(BurstMode::Socket {
+            windows: BURST_WINDOWS,
+            main_only: false,
+        }),
+        // Explicit fallback arm: the default window count on the single
+        // main-owned Desktop, with the non-main current fenced unchanged.
+        // There is deliberately no wide alias for it.
+        "socket-burst-main" => Some(BurstMode::Socket {
+            windows: BURST_WINDOWS,
+            main_only: true,
+        }),
+        "socket-burst-wide" => Some(BurstMode::Socket {
+            windows: BURST_MAX_WINDOWS,
+            main_only: false,
+        }),
         FRAME_BURST_CHORD => Some(BurstMode::Chords(BURST_WINDOWS, BURST_ACTIONS)),
         "frame-burst-wide" => Some(BurstMode::Chords(BURST_MAX_WINDOWS, BURST_MAX_ACTIONS)),
         _ => None,
@@ -1041,7 +1057,6 @@ fn run_fixture_case(
     #[cfg(target_os = "macos")]
     if burst.is_some() {
         leg.keep_product_launch_evidence();
-        leg.require_shell_presentation();
     }
     // From here every failure runs the teardown: finish consumes the leg.
     let outcome = run_leg_body(&mut leg, opts, fixture_bundle, detached_role);
@@ -1538,13 +1553,21 @@ fn run_leg_body_macos(
     let detached = detached_role.is_some();
     let burst = burst_mode(&opts.chords[0]);
     let socket_windows = match burst {
-        Some(BurstMode::Socket(windows)) => Some(windows),
+        Some(BurstMode::Socket { windows, main_only }) => Some((windows, main_only)),
         _ => None,
     };
     let frame_burst = match burst {
         Some(BurstMode::Chords(windows, actions)) => Some((windows, actions)),
         _ => None,
     };
+    // Burst-only pre-setup shell presentation: captured before the owned
+    // Desktop, fixture launch or any effect, and compared at both
+    // checkpoints. Unreadable evidence refuses before setup and retains its
+    // readable readings in the failure body.
+    if burst.is_some() {
+        let presentation_baseline = crate::fixture_presentation::baseline()?;
+        leg.set_shell_presentation_baseline(presentation_baseline);
+    }
     if detached {
         // Capture the exact pre-arm pointer before fixture setup. The
         // any-display arm never moves it, including at teardown.
@@ -1691,14 +1714,33 @@ fn run_leg_body_macos(
     let mut owned_space: Option<PostOnlyOwnedSpace> = None;
     let mut pager_destination = None;
     let mut one_send: Option<OneSendSetup> = None;
-    let socket_placement = if socket_windows.is_some() {
-        let placement = crate::fixture_socket_burst::prepare(leg)?;
+    let mut socket_placement = if let Some((_, main_only)) = socket_windows {
+        let placement = crate::fixture_socket_burst::prepare(leg, main_only)?;
         owned_sids.extend(placement.spaces.iter().map(|space| space.sid));
         starting_sid = Some(placement.spaces[0].starting_sid);
         Some(placement)
     } else {
         None
     };
+    // Socket calibration before the post-setup checkpoint and product launch:
+    // bind the same driver the detached arms bind (one signature check), then
+    // prove one fixture window per owned Desktop through the shared
+    // spawn/place path with the nonce-gated frame setter, record each window's
+    // CG bounds and exact expected/observed SID, and close only those
+    // calibrations through the guarded socket. A wrong or unreadable placement
+    // refuses before the product exists; the receipt rides the report and any
+    // later refusal.
+    if let Some(placement) = socket_placement.as_mut() {
+        let admission = leg.admit(parsed.pid, None)?;
+        let driver = crate::fixture_post::FixtureDriver::bind(
+            &crate::fixture_post::LiveTransport,
+            &announcement,
+            &nonce,
+            &opts.signer,
+            admission,
+        )?;
+        placement.calibrate(leg, &fixture, &nonce, &driver)?;
+    }
     if apply_send {
         // One-send explicit-Apply arm: prove the return route, establish
         // and switch to a controller-owned source, append exactly one
@@ -1837,13 +1879,24 @@ fn run_leg_body_macos(
     }
     // Burst-only post-setup shell-presentation checkpoint: the owned-Desktop
     // proof above covers logical current/membership/focus only. Refuse
-    // before the product launches or the burst dispatches when the shell
-    // presentation on every joined display is not affirmatively readable.
-    // The blocking receipt is retained by the burst failure path.
+    // before the product launches or the burst dispatches when Mission
+    // Control is open or any exactly joined display lacks a readable
+    // onscreen desktop surface. The blocking receipt is retained by the
+    // burst failure path.
     let burst_presentation = if burst.is_some() {
-        Some(crate::fixture_presentation::check(
+        let baseline = leg.shell_presentation_baseline().ok_or_else(|| {
+            (
+                1,
+                "burst shell-presentation baseline is missing before the post-setup checkpoint"
+                    .to_owned(),
+            )
+        })?;
+        let proof = crate::fixture_presentation::check(
             crate::fixture_presentation::Checkpoint::PostSetup,
-        )?)
+            Some(baseline),
+        )?;
+        leg.note_burst_evidence(serde_json::json!({"post_setup": {"shell_presentation": &proof}}));
+        Some(proof)
     } else {
         None
     };
@@ -1951,7 +2004,7 @@ fn run_leg_body_macos(
             return Err((1, e));
         }
     }
-    if let (Some(placement), Some(windows)) = (socket_placement, socket_windows) {
+    if let (Some(placement), Some((windows, _))) = (socket_placement, socket_windows) {
         let mut report = crate::fixture_socket_burst::run(
             leg,
             &fixture,
@@ -1959,6 +2012,7 @@ fn run_leg_body_macos(
             &placement,
             &product_dir.join("stderr.log"),
             windows,
+            burst_presentation.as_ref(),
         )?;
         if let Some(presentation) = burst_presentation {
             report["shell_presentation"] = presentation;
