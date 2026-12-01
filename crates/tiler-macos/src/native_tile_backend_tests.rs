@@ -177,6 +177,7 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
                 (&LegOutcome::Applied, false),
                 (&LegOutcome::SkippedRedundant, false),
             ],
+            None,
         ),
         "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((0, 30, 1150, 1139)) outcome=applied exact=true elapsed_ms=12 now_ms=9100 position_fence=none size_fence=none",
     );
@@ -192,6 +193,7 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
             12,
             9100,
             [(&LegOutcome::Applied, false), (&LegOutcome::Applied, false)],
+            None,
         ),
         "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((10, 30, 1140, 1139)) outcome=applied exact=false elapsed_ms=12 now_ms=9100 position_fence=none size_fence=none",
     );
@@ -219,8 +221,31 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
                     false,
                 ),
             ],
+            None,
         ),
         "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=None outcome=partial-applied exact=false elapsed_ms=12 now_ms=9100 position_fence=frame-superseded size_fence=membership-unreadable",
+    );
+}
+
+#[test]
+fn frame_set_line_emits_only_the_bounded_authority_witness() {
+    // Mid-plan authority loss names a fixed old/new category, never a
+    // window title, bundle text, path, or formatted id.
+    assert_eq!(
+        format_frame_set_line(
+            4242,
+            7,
+            77,
+            (0, 30, 1150, 1139),
+            Some((0, 30, 1150, 1139)),
+            "applied",
+            true,
+            12,
+            9100,
+            [(&LegOutcome::Applied, false), (&LegOutcome::Applied, false)],
+            Some("controlled:held"),
+        ),
+        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((0, 30, 1150, 1139)) outcome=applied exact=true elapsed_ms=12 now_ms=9100 position_fence=none size_fence=none fence_witness=controlled:held",
     );
 }
 
@@ -241,6 +266,7 @@ fn frame_set_line_never_emits_raw_fence_or_setter_error_text() {
             (&LegOutcome::SkippedSafety(raw.clone()), false),
             (&LegOutcome::Refused(raw), false),
         ],
+        None,
     );
     assert!(line.ends_with("position_fence=failed-backend size_fence=none"));
     assert!(!line.contains("title-bearing"));
@@ -268,6 +294,7 @@ fn frame_set_line_distinguishes_pre_call_rejoin_from_setter_refusal() {
                 false,
             ),
         ],
+        None,
     );
     assert!(line.ends_with("position_fence=wid-not-joined size_fence=none"));
 }

@@ -1314,6 +1314,13 @@ pub struct FrameCommand {
     /// crosses displays mid-plan refuses the remaining legs instead of
     /// actuating outside its planned domain.
     pub domain: Option<DomainKey>,
+    /// True when this command comes from the core's controlled-layout lane
+    /// (`layout_frames`), false for explicit float placements. Together
+    /// with `operation` this is the command's feedback lane: a controlled
+    /// row correlates on the core Layout map, a tokenized row on the
+    /// placement map, and a tokenless non-controlled deferred reveal
+    /// correlates on neither.
+    pub controlled: bool,
     /// Explicit float-placement token that authorized this command, if any.
     /// A tokenized command is a one-shot imperative whose token is spent
     /// exactly at handoff (never before a live slot took it), so it must

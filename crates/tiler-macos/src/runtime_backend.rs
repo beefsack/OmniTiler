@@ -122,6 +122,14 @@ pub trait AxBackend {
     /// Apply one desired frame with a finite messaging timeout. Returns
     /// dispatch truth only, never verified state.
     fn apply_frame(&mut self, cmd: &FrameCommand) -> AxCompletion;
+    /// Apply one frame bound to the slot's single in-flight ticket
+    /// (worker path). The default ignores the ticket: backends without a
+    /// between-leg authority gate keep the plain apply. The scoped AX
+    /// backend re-reads the ticket each leg, so it must use this entry
+    /// point in production.
+    fn apply_frame_bound(&mut self, cmd: &FrameCommand, _ticket: u64) -> AxCompletion {
+        self.apply_frame(cmd)
+    }
     /// Poll the current window list with honest per-call bounds. `Ok` is a
     /// complete observation; `Err` names the cause (with requested vs
     /// observed vs failed counts for partial reads) and must preserve

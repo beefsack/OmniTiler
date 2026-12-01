@@ -42,7 +42,7 @@ use crate::runtime::{
     FocusRequest, FrameCommand, Shared, emit, lock_focus, lock_shared, parse_window_id,
 };
 use crate::runtime_core::RetainedCore;
-use crate::runtime_thread::{CoherencePending, FocusSlot, FrameSlot, Inbox};
+use crate::runtime_thread::{CoherencePending, FocusSlot, FrameSlot, FrameWithdrawal, Inbox};
 use crate::runtime_types::{CloseFocusBinding, ProvenArrivalStamp, TopologyMode};
 use crate::world_runtime::{
     DispatchContext, StaleDetachedInjection, WorldSession, build_dispatch_report,
@@ -209,6 +209,254 @@ fn explicit_float_authorizations(
         authorized.insert(row.lifetime.0.clone(), operation.to_owned());
     }
     authorized
+}
+
+/// Borrowed per-reply authority view handed to frame-slot publication.
+/// The slot evaluates it at most once, and only for the one window it has
+/// bound in flight whose write no newer command names; an accepted reply
+/// with no bound transaction never touches it and allocates nothing.
+struct ReplyFrameFence<'a> {
+    reply: &'a WorldReplyV4,
+    retained: &'a RetainedCore,
+    session: &'a WorldSession,
+    current: &'a BTreeSet<(String, String)>,
+    authorized: &'a BTreeMap<String, String>,
+    topology_revision: u64,
+}
+
+/// Typed withdrawal for a current-scope row that publishes no frame write
+/// authority for the bound transaction.
+fn row_withdrawal(row: &tiler_core::world_report::WindowDesire) -> FrameWithdrawal {
+    match row.frame_authority {
+        ScopeAuthority::Controlled => FrameWithdrawal::Unactuated,
+        ScopeAuthority::Hold(_) | ScopeAuthority::Untouched => FrameWithdrawal::Held,
+    }
+}
+
+/// Typed withdrawal for a one-shot placement whose exact published
+/// `(window, token)` pair is gone: a hold/untouched no-token row is a scope
+/// withdrawal, a different published token (or a Controlled row replacing
+/// the float) is a placement supersede.
+fn placement_withdrawal(row: &tiler_core::world_report::WindowDesire) -> FrameWithdrawal {
+    match row.frame_authority {
+        ScopeAuthority::Hold(_) => FrameWithdrawal::Held,
+        ScopeAuthority::Controlled => FrameWithdrawal::Placement,
+        ScopeAuthority::Untouched
+            if row.floating
+                && row
+                    .frame_operation
+                    .as_deref()
+                    .is_some_and(|operation| !operation.is_empty()) =>
+        {
+            FrameWithdrawal::Placement
+        }
+        ScopeAuthority::Untouched => FrameWithdrawal::Held,
+    }
+}
+
+impl ReplyFrameFence<'_> {
+    fn row_is_current(&self, row: &tiler_core::world_report::WindowDesire) -> bool {
+        self.current
+            .contains(&(row.output.0.clone(), row.workspace.clone()))
+    }
+
+    /// The effective write target this reply publishes for a one-shot
+    /// placement: the row's effective frame, or the adapter-remembered
+    /// durable target of a deferred fullscreen float (the same pair
+    /// `explicit_float_authorizations` accepts without a fresh command).
+    fn placement_target(&self, row: &tiler_core::world_report::WindowDesire) -> Option<Rect> {
+        let operation = row.frame_operation.as_deref()?;
+        row.effective_frame.or_else(|| {
+            self.session
+                .pending_fullscreen_float_placements
+                .get(&row.lifetime.0)
+                .filter(|stored| stored.operation == operation)
+                .map(|stored| stored.target)
+        })
+    }
+
+    /// Scope authority published for one scope (`None` when the reply has
+    /// no status row for it). Output-level rows cover every workspace on
+    /// the output.
+    fn covering_authority(
+        &self,
+        output: &tiler_core::directional::OutputId,
+        workspace: &str,
+    ) -> Option<ScopeAuthority> {
+        self.reply
+            .scopes
+            .iter()
+            .find(|status| status.scope.covers_workspace(output, workspace))
+            .map(|status| status.authority)
+    }
+
+    /// Logical scope of the bound write when the reply omits its window
+    /// row: join the write's native domain through this reply's workspace
+    /// `native_binding` rows, mirroring the `current` derivation (an
+    /// unmapped native falls back to its own id). `None` when the bound
+    /// write has no native domain (synthetic/unhomed) - an unjoined
+    /// omission proves nothing.
+    fn bound_logical_scope(
+        &self,
+        write: &crate::runtime_thread::FrameWrite,
+    ) -> Option<(tiler_core::directional::OutputId, String)> {
+        let domain = write.domain.as_ref()?;
+        let logical = self
+            .reply
+            .workspaces
+            .iter()
+            .find(|row| {
+                row.output == domain.output
+                    && row.native_binding.as_deref() == Some(domain.workspace.0.as_str())
+            })
+            .map(|row| row.id.clone())
+            .unwrap_or_else(|| domain.workspace.0.clone());
+        Some((domain.output.clone(), logical))
+    }
+}
+
+impl crate::runtime_thread::FrameFenceView for ReplyFrameFence<'_> {
+    fn cause(
+        &self,
+        pid: u32,
+        write: &crate::runtime_thread::FrameWrite,
+    ) -> Option<crate::runtime_thread::FrameFenceCause> {
+        use crate::runtime_thread::{FrameChangeField, FrameFenceCause};
+        let row = self.reply.windows.iter().find(|row| {
+            parse_window_id(&row.lifetime.0)
+                .is_some_and(|(wpid, wid)| wpid == pid && wid == write.wid)
+        });
+        let proven_gone = self
+            .retained
+            .apps
+            .get(&pid)
+            .is_some_and(|app| !app.roster_incomplete && !app.roster.contains_key(&write.wid));
+        let Some(row) = row else {
+            // The reply omits the window row. Join the bound native domain
+            // to the logical scope (the same live join the `current` set
+            // uses) so a covering Hold/Untouched can still withdraw it.
+            // A missing status row is not an authoritative absence: on a
+            // sparse reply it proves nothing, so an ordinary write stays
+            // current after the independent lifetime/topology/one-shot
+            // checks. A Controlled scope that does not enumerate the
+            // window still withdraws it.
+            if let Some((output, logical)) = self.bound_logical_scope(write) {
+                let authority = self.covering_authority(&output, &logical);
+                match authority {
+                    Some(ScopeAuthority::Hold(_)) => {
+                        return Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Held));
+                    }
+                    Some(ScopeAuthority::Untouched) => {
+                        return Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Unactuated));
+                    }
+                    Some(ScopeAuthority::Controlled) | None => {}
+                }
+                if proven_gone {
+                    return Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Gone));
+                }
+                if authority.is_none() {
+                    // No covering status row: neither the joined domain
+                    // nor its absence from `current` proves a withdrawal.
+                    if write.topology_revision != self.topology_revision {
+                        return Some(FrameFenceCause::Changed(FrameChangeField::Topology));
+                    }
+                    let operation = write.operation.as_deref();
+                    let published = self
+                        .authorized
+                        .get(crate::runtime_types::window_id(pid, write.wid).as_str())
+                        .map(String::as_str);
+                    if operation.is_some() && published != operation {
+                        return Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Placement));
+                    }
+                    return None;
+                }
+                if !self.current.contains(&(output.0.clone(), logical.clone())) {
+                    return Some(FrameFenceCause::Changed(FrameChangeField::Domain));
+                }
+                return Some(FrameFenceCause::Withdrawn(if write.operation.is_some() {
+                    FrameWithdrawal::Placement
+                } else {
+                    FrameWithdrawal::Unactuated
+                }));
+            }
+            if proven_gone {
+                return Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Gone));
+            }
+            return (write.operation.is_some())
+                .then_some(FrameFenceCause::Withdrawn(FrameWithdrawal::Placement));
+        };
+        if !self.row_is_current(row) {
+            // The exact window now publishes under a different output/
+            // workspace: its homing authority changed, so the bound write
+            // no longer names the current scope. Fence as a domain change
+            // rather than ignoring the row.
+            return Some(FrameFenceCause::Changed(FrameChangeField::Domain));
+        }
+        // The scope status applies even when the row claims a writable
+        // lane: a held covering scope authorizes nothing on this
+        // output/workspace (output-level rows cover every workspace).
+        // Untouched revokes ordinary tiled writes only; the exact explicit
+        // placement token stays legal there, as in
+        // `explicit_float_authorizations` (which rejects holds, not
+        // Untouched), and is checked below.
+        match self.covering_authority(&row.output, &row.workspace) {
+            Some(ScopeAuthority::Hold(_)) => {
+                return Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Held));
+            }
+            Some(ScopeAuthority::Untouched) if write.operation.is_none() => {
+                return Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Unactuated));
+            }
+            Some(ScopeAuthority::Untouched) | Some(ScopeAuthority::Controlled) | None => {}
+        }
+        match write.operation.as_deref() {
+            Some(operation) => {
+                // Exact spent one-shot: the published pair is its only
+                // authority. Absence means the reply withdrew the
+                // placement, even when no fresh command was emitted.
+                let published =
+                    self.authorized.get(&row.lifetime.0).map(String::as_str) == Some(operation);
+                if !published {
+                    return Some(FrameFenceCause::Withdrawn(placement_withdrawal(row)));
+                }
+                let target = self.placement_target(row);
+                if let Some(target) = target
+                    && (target.x, target.y, target.w, target.h)
+                        != (write.x, write.y, write.w, write.h)
+                {
+                    return Some(FrameFenceCause::Changed(FrameChangeField::Rect));
+                }
+                if self.retained.window_domains.get(&row.lifetime.0) != write.domain.as_ref() {
+                    return Some(FrameFenceCause::Changed(FrameChangeField::Domain));
+                }
+                if write.topology_revision != self.topology_revision {
+                    return Some(FrameFenceCause::Changed(FrameChangeField::Topology));
+                }
+                None
+            }
+            None => {
+                // Ordinary desired write: if it still publishes exactly
+                // this target (same rect/domain/topology), it stays
+                // current. Anything that no longer names a write is a
+                // typed withdrawal.
+                if row.frame_authority != ScopeAuthority::Controlled {
+                    return Some(FrameFenceCause::Withdrawn(row_withdrawal(row)));
+                }
+                let Some(frame) = row.effective_frame else {
+                    return Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Unactuated));
+                };
+                if (frame.x, frame.y, frame.w, frame.h) != (write.x, write.y, write.w, write.h) {
+                    return Some(FrameFenceCause::Changed(FrameChangeField::Rect));
+                }
+                if self.retained.window_domains.get(&row.lifetime.0) != write.domain.as_ref() {
+                    return Some(FrameFenceCause::Changed(FrameChangeField::Domain));
+                }
+                if write.topology_revision != self.topology_revision {
+                    return Some(FrameFenceCause::Changed(FrameChangeField::Topology));
+                }
+                None
+            }
+        }
+    }
 }
 
 /// Record-only half of the deferred fullscreen-float lane: an applied
@@ -3291,6 +3539,8 @@ fn consume_world_reply(
         pid,
         generation,
         seq,
+        reply,
+        &current,
     );
     settle_select_transfers(session, shared, reply, pid, generation, seq);
     dispatch_close_focus(
@@ -3332,6 +3582,8 @@ fn emit_world_frames(
     pid: u32,
     generation: u64,
     seq: u64,
+    reply: &WorldReplyV4,
+    current: &BTreeSet<(String, String)>,
 ) {
     let frame_op_by_window: BTreeMap<&str, &str> = frame_ops
         .iter()
@@ -3343,9 +3595,9 @@ fn emit_world_frames(
         overlay_skipped,
         seq,
     );
-    // Controlled commands are appended last for each app. Retain the
-    // boundary with the batch rather than allocating a second lookup.
-    let mut by_app: BTreeMap<u32, (Vec<FrameCommand>, Option<usize>)> = BTreeMap::new();
+    // Each command carries its own controlled-layout marker, so the
+    // feedback lane travels with it instead of a per-app index boundary.
+    let mut by_app: BTreeMap<u32, Vec<FrameCommand>> = BTreeMap::new();
     let mut unparseable = 0u64;
     for (window, rect, controlled) in frames
         .into_iter()
@@ -3376,10 +3628,7 @@ fn emit_world_frames(
         let operation = frame_op_by_window
             .get(window.as_str())
             .map(|&op| op.to_owned());
-        let (cmds, first_layout) = by_app.entry(wpid).or_default();
-        if controlled && first_layout.is_none() {
-            *first_layout = Some(cmds.len());
-        }
+        let cmds = by_app.entry(wpid).or_default();
         let domain = retained.window_domains.get(&window).cloned();
         cmds.push(FrameCommand {
             pid: wpid,
@@ -3393,6 +3642,7 @@ fn emit_world_frames(
             h: rect.h,
             topology_revision,
             domain,
+            controlled,
             operation,
         });
         // Stage timing binds this worker `cmd_id` (per-app counter, with
@@ -3426,14 +3676,28 @@ fn emit_world_frames(
             session.release_frame_op(cmd.pid, cmd.cmd_id, operation);
         }
     };
-    for (wpid, (cmds, first_layout)) in &by_app {
+    // Publish, then commit that app's session effects after the borrowed
+    // reply view ends. The view is a stack of references, not a
+    // materialized per-app map: a slot evaluates it only for its own bound
+    // in-flight write, and only when no newer command names it.
+    for (wpid, cmds) in &by_app {
         let Some((_, app_generation, slot, _)) = slots.iter().find(|(p, _, _, _)| *p == *wpid)
         else {
             dead += cmds.len() as u64;
             continue;
         };
-        let Some(update) = slot.set_latest(*wpid, cmds.clone(), authorized, *app_generation)
-        else {
+        let update = {
+            let view = ReplyFrameFence {
+                reply,
+                retained: &*retained,
+                session: &*session,
+                current,
+                authorized,
+                topology_revision,
+            };
+            slot.set_latest_scoped(*wpid, cmds.clone(), authorized, *app_generation, &view)
+        };
+        let Some(update) = update else {
             // A stopped slot never took the handoff: no spend, no
             // correlation, counted as invalidated queue instead.
             dead += cmds.len() as u64;
@@ -3445,17 +3709,21 @@ fn emit_world_frames(
         release_withdrawn(session, &update.withdrawn);
         // The slot accepted this set, so each command's spend is committed
         // here (never before a handoff) together with its write correlation
-        // (proven-outcome feedback, never false success). Explicit writes
-        // and Controlled writes correlate in separate maps; a tokenless
-        // deferred reveal has no protocol authority and stages neither.
-        for (index, cmd) in cmds.iter().enumerate() {
+        // (proven-outcome feedback, never false success). The command's own
+        // `controlled`/`operation` markers select the core map: explicit
+        // writes and controlled writes correlate separately, while a
+        // tokenless deferred reveal has no protocol authority and stages
+        // neither.
+        for cmd in cmds {
             let target = Rect {
                 x: cmd.x,
                 y: cmd.y,
                 w: cmd.w,
                 h: cmd.h,
             };
-            if let Some(operation) = cmd.operation.as_deref() {
+            if cmd.controlled {
+                track_layout_write(session, cmd.pid, cmd.cmd_id, &cmd.window, target);
+            } else if let Some(operation) = cmd.operation.as_deref() {
                 session.spend_frame_op(operation);
                 track_write(
                     session,
@@ -3465,8 +3733,6 @@ fn emit_world_frames(
                     target,
                     Some(operation),
                 );
-            } else if first_layout.is_some_and(|first| index >= first) {
-                track_layout_write(session, cmd.pid, cmd.cmd_id, &cmd.window, target);
             }
         }
     }
@@ -3474,12 +3740,24 @@ fn emit_world_frames(
     // windows in this reply converge to empty instead of actuating stale
     // frames, and owed one-shots the reply no longer authorizes are
     // cancelled (released above). Duplicates and refusals never reach here
-    // (no clobber).
+    // (no clobber). A whole-reply omission is evidence only when the app's
+    // roster is complete and the slot has a bound transaction.
     for (wpid, app_generation, slot, _) in slots {
-        if !by_app.contains_key(wpid)
-            && let Some(update) =
-                slot.set_latest(*wpid, Vec::new(), authorized, *app_generation)
-        {
+        if by_app.contains_key(wpid) {
+            continue;
+        }
+        let update = {
+            let view = ReplyFrameFence {
+                reply,
+                retained: &*retained,
+                session: &*session,
+                current,
+                authorized,
+                topology_revision,
+            };
+            slot.set_latest_scoped(*wpid, Vec::new(), authorized, *app_generation, &view)
+        };
+        if let Some(update) = update {
             coalesced += update.coalesced as u64;
             withdrawn += update.withdrawn.len() as u64;
             release_withdrawn(session, &update.withdrawn);
@@ -5551,6 +5829,267 @@ fn settle_select_transfers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_fence_joins_bound_domain_to_covering_scope_on_row_omission() {
+        use crate::runtime_thread::{
+            FrameChangeField, FrameFenceCause, FrameFenceView, FrameWrite,
+        };
+        use tiler_core::directional::WorkspaceId;
+        use tiler_core::session::DomainKey;
+        use tiler_core::world_report::{
+            AuthorityScope, HoldReason, ScopeStatus, TilingMode, WorkspaceDesire,
+        };
+        let session = focus_session();
+        let retained = RetainedCore::default();
+        let output = OutputId("out-a".to_owned());
+        let logical = WorkspaceId("ws-a".to_owned());
+        let native = WorkspaceId("space-a".to_owned());
+        let workspace_scope = AuthorityScope::Workspace {
+            output: output.clone(),
+            workspace: logical.clone(),
+        };
+        let write = FrameWrite {
+            wid: 7,
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            topology_revision: 0,
+            domain: Some(DomainKey {
+                output: output.clone(),
+                workspace: native.clone(),
+            }),
+            operation: None,
+        };
+        let mut reply = empty_reply();
+        reply.workspaces.push(WorkspaceDesire {
+            id: logical.0.clone(),
+            output: output.clone(),
+            native_binding: Some(native.0.clone()),
+            scope: workspace_scope.clone(),
+            order: 0,
+            tiling_mode: TilingMode::Tiled,
+            existence: true,
+            hold: None,
+            trailing: false,
+        });
+        reply.scopes.push(ScopeStatus {
+            scope: workspace_scope,
+            authority: ScopeAuthority::Hold(HoldReason::Minimized),
+        });
+        let current = BTreeSet::new();
+        let authorized = BTreeMap::new();
+        let fence =
+            |reply: &WorldReplyV4, current: &BTreeSet<(String, String)>, write: &FrameWrite| {
+                ReplyFrameFence {
+                    reply,
+                    retained: &retained,
+                    session: &session,
+                    current,
+                    authorized: &authorized,
+                    topology_revision: 0,
+                }
+                .cause(4242, write)
+            };
+        // Row omitted, covering workspace Hold: withdrawn, not "no row".
+        assert_eq!(
+            fence(&reply, &current, &write),
+            Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Held)),
+        );
+        // Output-level Hold covers every workspace on the output.
+        reply.scopes[0].scope = AuthorityScope::Output(output.clone());
+        assert_eq!(
+            fence(&reply, &current, &write),
+            Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Held)),
+        );
+        // Untouched scope authorizes no write on the joined scope.
+        reply.scopes[0].authority = ScopeAuthority::Untouched;
+        assert_eq!(
+            fence(&reply, &current, &write),
+            Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Unactuated)),
+        );
+        // Controlled scope but the joined scope is no longer current: the
+        // window's homing changed, so the bound write is fenced.
+        reply.scopes[0].authority = ScopeAuthority::Controlled;
+        assert_eq!(
+            fence(&reply, &current, &write),
+            Some(FrameFenceCause::Changed(FrameChangeField::Domain)),
+        );
+        // Joined current scope with the row omitted: no write authority.
+        let mut current = BTreeSet::new();
+        current.insert((output.0.clone(), logical.0.clone()));
+        assert_eq!(
+            fence(&reply, &current, &write),
+            Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Unactuated)),
+        );
+        // A bound write with no native domain is unjoined: a plain
+        // omission proves nothing and stays a no-op.
+        let unjoined = FrameWrite {
+            domain: None,
+            ..write
+        };
+        assert_eq!(fence(&reply, &current, &unjoined), None);
+    }
+
+    #[test]
+    fn reply_fence_no_covering_status_keeps_joined_ordinary_write() {
+        use crate::runtime_thread::{FrameFenceCause, FrameFenceView, FrameWrite};
+        use tiler_core::directional::WorkspaceId;
+        use tiler_core::session::DomainKey;
+        use tiler_core::world_report::{
+            AuthorityScope, HoldReason, ScopeStatus, TilingMode, WorkspaceDesire,
+        };
+        let session = focus_session();
+        let retained = RetainedCore::default();
+        let output = OutputId("out-a".to_owned());
+        let logical = WorkspaceId("ws-a".to_owned());
+        let native = WorkspaceId("space-a".to_owned());
+        let write = FrameWrite {
+            wid: 7,
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            topology_revision: 0,
+            domain: Some(DomainKey {
+                output: output.clone(),
+                workspace: native.clone(),
+            }),
+            operation: None,
+        };
+        let mut reply = empty_reply();
+        reply.workspaces.push(WorkspaceDesire {
+            id: logical.0.clone(),
+            output: output.clone(),
+            native_binding: Some(native.0.clone()),
+            scope: AuthorityScope::Workspace {
+                output: output.clone(),
+                workspace: logical.clone(),
+            },
+            order: 0,
+            tiling_mode: TilingMode::Tiled,
+            existence: true,
+            hold: None,
+            trailing: false,
+        });
+        let authorized = BTreeMap::new();
+        let fence = |reply: &WorldReplyV4, current: &BTreeSet<(String, String)>| {
+            ReplyFrameFence {
+                reply,
+                retained: &retained,
+                session: &session,
+                current,
+                authorized: &authorized,
+                topology_revision: 0,
+            }
+            .cause(4242, &write)
+        };
+        // Bound domain joins, but no status row: sparse omission proves
+        // nothing, even when the joined scope is absent from `current`.
+        let sparse = BTreeSet::new();
+        assert_eq!(fence(&reply, &sparse), None);
+        // Same bound domain is current; still no covering status.
+        let mut current = BTreeSet::new();
+        current.insert((output.0.clone(), logical.0.clone()));
+        assert_eq!(fence(&reply, &current), None);
+        // A status on another output cannot cover the bound scope.
+        reply.scopes.push(ScopeStatus {
+            scope: AuthorityScope::Output(OutputId("out-b".to_owned())),
+            authority: ScopeAuthority::Untouched,
+        });
+        assert_eq!(fence(&reply, &current), None);
+        // Covering Hold still revokes the omitted write.
+        reply.scopes[0].scope = AuthorityScope::Output(output.clone());
+        reply.scopes[0].authority = ScopeAuthority::Hold(HoldReason::Minimized);
+        assert_eq!(
+            fence(&reply, &current),
+            Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Held)),
+        );
+    }
+
+    #[test]
+    fn reply_fence_exact_float_token_inside_untouched_stays_current() {
+        use crate::runtime_thread::{FrameFenceCause, FrameFenceView, FrameWrite};
+        use tiler_core::directional::{WindowId, WorkspaceId};
+        use tiler_core::session::DomainKey;
+        use tiler_core::world_report::{AuthorityScope, HoldReason, ScopeStatus, WindowDesire};
+        let session = focus_session();
+        let output = OutputId("out-a".to_owned());
+        let logical = WorkspaceId("ws-a".to_owned());
+        let domain = DomainKey {
+            output: output.clone(),
+            workspace: WorkspaceId("space-a".to_owned()),
+        };
+        let mut retained = RetainedCore::default();
+        retained
+            .window_domains
+            .insert("4242_7".to_owned(), domain.clone());
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+        };
+        let write = FrameWrite {
+            wid: 7,
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+            topology_revision: 0,
+            domain: Some(domain),
+            operation: Some("op-7".to_owned()),
+        };
+        let mut reply = empty_reply();
+        reply.windows.push(WindowDesire {
+            lifetime: WindowId("4242_7".to_owned()),
+            output: output.clone(),
+            workspace: logical.0.clone(),
+            allocation: None,
+            effective_frame: Some(rect),
+            frame_authority: ScopeAuthority::Untouched,
+            membership_authority: ScopeAuthority::Untouched,
+            floating: true,
+            float_origin: None,
+            frame_operation: Some("op-7".to_owned()),
+            command_seq: None,
+            visibility: None,
+            visibility_authority: ScopeAuthority::Untouched,
+            state: Vec::new(),
+        });
+        reply.scopes.push(ScopeStatus {
+            scope: AuthorityScope::Workspace {
+                output: output.clone(),
+                workspace: logical.clone(),
+            },
+            authority: ScopeAuthority::Untouched,
+        });
+        let mut current = BTreeSet::new();
+        current.insert((output.0.clone(), logical.0.clone()));
+        let mut authorized = BTreeMap::new();
+        authorized.insert("4242_7".to_owned(), "op-7".to_owned());
+        let fence = |reply: &WorldReplyV4| {
+            ReplyFrameFence {
+                reply,
+                retained: &retained,
+                session: &session,
+                current: &current,
+                authorized: &authorized,
+                topology_revision: 0,
+            }
+            .cause(4242, &write)
+        };
+        // Untouched revokes ordinary tiled authority, not the still exact
+        // explicit placement token published by the same reply.
+        assert_eq!(fence(&reply), None);
+        // Hold still revokes every write, including the explicit token.
+        reply.scopes[0].authority = ScopeAuthority::Hold(HoldReason::Minimized);
+        assert_eq!(
+            fence(&reply),
+            Some(FrameFenceCause::Withdrawn(FrameWithdrawal::Held)),
+        );
+    }
 
     #[test]
     fn detached_apply_reports_existing_windowed_binding_without_hold() {

@@ -1,14 +1,14 @@
-# macOS convergence after a later frame-setter fence — review proposal
+# macOS frame-setter convergence
 
-- **Status:** diagnostics staged; recovery not implemented. The recommendation is for independent review, not an approved change to shared frame policy.
-- **Goal:** when a tiled frame transaction stops after a real setter call and leaves the same eligible window off target, obtain one newly authorized reconcile after the transient fence clears. No stale setter replay, fence weakening, application-specific timing, or retry loop. Explicit float placements and fullscreen behavior are outside the change.
+- **Status:** the adapter fix passed offline tests and the signed directional burst converged at both cadences. The depth-one feedback repair passed offline regression tests. Main-only socket resize churn still misses at 25 ms without frame supersession.
+- **Goal:** prevent unrelated replies from aborting a still-authorized frame transaction and deliver its attempt feedback with fresh owner facts. No stale setter replay, fence weakening, application-specific timing, or retry loop. Explicit float placement and fullscreen policies are unchanged.
 - **Companion:** [diagnostic implementation and offline evidence](macos-fenced-frame-convergence.md).
 
 ## Problem and evidence
 
 In an unscoped two-display development trace, a startup Firefox window received the size setter but stayed at its old origin underneath a Ghostty tile for about **67 seconds**. A Ghostty window showed the same later-leg refusal. A TextEdit window launched on the secondary display stayed off target for about **5 seconds**, and converged only after a user move. The trace showed, for the same opaque window identity, `kind=frame-size outcome=called`, followed by `kind=frame-position outcome=fenced-no-call` and `kind=frame-size outcome=fenced-no-call`. The resulting `frame-set` was `outcome=partial-applied exact=false`; the startup case retained the old origin even when the size matched the requested tile. The startup and launch cases each repeated the partial result before unchanged backstop reads stopped producing observations. A subsequent notification produced a fresh observation, new command, and an exact readback. These are native geometry observations, not proof of pixel presentation.
 
-## Current mechanics
+## Mechanics before the adapter fix
 
 1. **Native actuation.** [`native_tile_backend.rs:234–313`](../../crates/tiler-macos/src/native_tile_backend.rs#L234) checks worker/session safety, exact process identity and scope, CG ownership, topology revision, singleton current user-Space membership, and minimized/hidden/fullscreen state. [`apply_scoped_frame`, :334–555](../../crates/tiler-macos/src/native_tile_backend.rs#L334) runs SIZE → POSITION → SIZE, rechecking the fence before each later leg and retaining bounded per-leg AX readback. A fresh exact read can skip a redundant leg, but never bypasses a fence. A native setter also re-joins its exact AX element before making the native call ([`:2674–2765`](../../crates/tiler-macos/src/native_tile_backend.rs#L2674)). The entry fence yields `FencedNoCall`; a later-leg safety skip yields `PartialApplied` after the first setter path has run. The audit record, not `PartialApplied` alone, proves that a native call actually occurred in these traces.
 2. **Desired-state supersession.** [`FrameSlot::set_latest`, `runtime_thread.rs:724–777`](../../crates/tiler-macos/src/runtime_thread.rs#L724) advances the slot revision on every accepted handoff. [`world_dispatch.rs:3429–3486`](../../crates/tiler-macos/src/world_dispatch.rs#L3429) installs a whole desired set, including empty sets for live apps omitted by the reply. The native transaction pins the revision at entry ([`native_tile_backend.rs:1527`](../../crates/tiler-macos/src/native_tile_backend.rs#L1527)); `effect_alive` refuses on drift ([`:2553–2563`](../../crates/tiler-macos/src/native_tile_backend.rs#L2553)). This is stricter than checking only whether the rectangle changed.
@@ -21,6 +21,9 @@ In an unscoped two-display development trace, a startup Firefox window received 
 - **Leading hypothesis:** an accepted whole desired set superseded a live transaction between size and position. Startup replies overlapped the writes and adjacent pending commands were explicitly superseded. At launch, accepted observation replies also overlapped the transaction, including a reply emitting zero frames; the slot still advances. The archived trace lacks the refusal predicate. Native membership/homing, topology, show-state reads, and the setter's own AX rejoin remain alternatives. Similar requested rectangles and topology revisions do not refute slot supersession.
 - **Why a naïve one-shot is insufficient:** an equal observation force-published on the first one-second backstop can reach shared policy inside the backoff window after repeated partials. A reconcile can legitimately emit no frame; an adapter spending its only wake on that report then has nothing left when backoff expires. That is a design failure mode, not a claim that the old trace already contained a forced wake. Burst or coverage holds can also independently withhold authority.
 - **Next discriminator:** [`native_tile_backend.rs:1059–1078`](../../crates/tiler-macos/src/native_tile_backend.rs#L1059) adds fixed `position_fence=<token> size_fence=<token>` fields to the existing unconditional `frame-set` line. Examples: `frame-superseded`, `revision-drift`, `membership-unreadable`, `fullscreen-withheld`, `wid-not-joined`, and `none` (not fenced). Existing opt-in frame details use `leg1=safety:<cause>` / `leg2=safety:<cause>` for inter-leg safety skips. Correlate the new fields with accepted replies, reread triggers, and the next exact frame. This distinguishes slot invalidation from native refusal without extra native queries or titles.
+
+The diagnosis, options and verification plan above and below are historical;
+the [Review 7 outcome](#review-7-outcome-and-adapter-fix) supersedes them.
 
 ## Options
 
@@ -61,3 +64,70 @@ In an unscoped two-display development trace, a startup Firefox window received 
 
 - Locked macOS library suite: **2,020 passed, 3 ignored** before the diagnostic was extended to the setter's final AX rejoin. All **3** targeted formatter tests passed on the final implementation, covering independent leg causes, sanitization, and the difference between a pre-call rejoin refusal and a setter failure after a call.
 - The Clippy command (`cargo clippy --locked -p tiler-core -p tiler-protocol -p tiler-macos --all-targets -- -D warnings --force-warn dead_code --force-warn clippy::type_complexity`) returned 0 because those two categories were forced to warnings. It reported **48 unique warnings**, of which **10** matched the known baseline (nine Windows log-sink dead-code findings and one macOS restart-test type-complexity finding). The other 38 were in files outside the diagnostic patch; their historical baseline was not established, so this is not a clean strict-Clippy pass. No findings in the diagnostic files. No recovery tests or native/desktop tests were run.
+
+## Review 7 outcome and adapter fix
+
+Review 7 rejected a macOS-only core wake query and recovery sidecar. The
+confirmed adapter failures are app-wide revision churn that fences unchanged
+in-flight targets, and staged attempt feedback that can wait behind
+unchanged-observation deduplication.
+
+The adapter fix compares authority for the exact in-flight window, including
+real target changes, holds and withdrawals, and logs a bounded change witness.
+One ordinary observation report carries coalesced attempt feedback with fresh
+owner facts. Shared core, the protocol, native safety fences and one-shot
+authority stay unchanged. The adapter neither replays setters nor schedules
+backoff expiry. If traces show genuine timed holds still stalling, a shared
+wake deadline and finite core retry cap would need their own review.
+
+The adapter's nine focused checks passed, covering exact republish, sparse
+and unrelated updates, changed target or topology, hold and withdrawal,
+the exact explicit token, the title-free witness, and coalesced feedback
+with equal owner facts. The locked macOS library suite passed 2,045 tests
+with three ignored. Strict Clippy (`-D warnings -W dead_code -W
+clippy::type_complexity`, without `--force-warn`) exited 101 on the nine
+existing Windows log-sink dead-code errors; it is not a clean Clippy pass.
+
+Both signed bundles rebuilt and verified. The directional and main-only
+socket arms completed at both cadences using the [failing fixture baseline](archive/macos-frame-burst-baseline.md#failing-live-baseline)
+and the same geometry oracle. Both proved owned-Desktop isolation, shell
+presentation and clean restoration, reaped the product and awake companion,
+and cleared their receipts. The directional wrapper exited 1 solely for the
+known owned-fixture focus trace, as in the baseline; its completed JSON
+and reconciled 48 dispatches establish the run outcome. The two-display
+socket arm was not retried.
+
+All columns compare baseline → adapter fix. Exact settle is rounded to
+the nearest millisecond; `—` means not exact within the observation window.
+
+| Burst | Frame sets | Superseded partials | Stale replies | Off-target / overlaps | Exact settle (ms) | Bounce |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| Directional, 0 ms | 15 → 16 | 13 → 11 | 1 → 2 | 1 / 1 → 0 / 0 | — → 863 | 1 → 2 |
+| Directional, 25 ms | 16 → 15 | 12 → 9 | 1 → 2 | 0 / 0 → 0 / 0 | 121 → 103 | 4 → 11 |
+| Main-only socket, 0 ms startup | 6 → 6 | 0 → 0 | 0 → 0 | 0 / 0 → 0 / 0 | 560 → 638 | 0 → 0 |
+| Main-only socket, 0 ms churn | 6 → 6 | 0 → 0 | 0 → 0 | 0 / 0 → 0 / 0 | 427 → 466 | 12 → 12 |
+| Main-only socket, 25 ms startup | 6 → 6 | 0 → 0 | 0 → 0 | 0 / 0 → 0 / 0 | 682 → 1,772 | 0 → 0 |
+| Main-only socket, 25 ms churn | 14 → 9 | 0 → 0 | 0 → 0 | 1 / 0 → 3 / 0 | — → — | 13 → 12 |
+
+The 20 remaining directional superseded partials all have a witness:
+13 changed rects and seven controlled-to-held withdrawals. Neither
+directional run ended off target, but bounce and stale replies increased.
+The three socket misses were stable small rectangles at their tile origins,
+with exact setter readbacks earlier and no subsequent frame write after
+the resize. This is a post-resize convergence miss, not a later-leg fence;
+the trace does not establish why no new write was emitted. The socket
+startup slowdown at 25 ms likewise had no setter fences or partials.
+
+Independent review found no native authority blocker. At queue depth one,
+a real completion can now enter alongside its fresh owner read in one
+FIFO admission. When the inbox or worker buffer overflows, it keeps the
+newest correlated attempts per window and settlement lane. Pre-call
+refusals and tokenless reveals cannot displace correlated feedback. A
+failed owner read still leaves feedback waiting for fresh facts; it does
+not arm a retry or replay a setter.
+
+All six focused offline tests passed, including a depth-one core clamp
+settlement with post-write facts and newest-attempt overflow at both
+queue boundaries. The locked macOS library suite passed 2,049 tests
+with three ignored. Strict Clippy again stopped on the nine existing
+Windows log-sink dead-code errors. Live fixtures were not rerun.

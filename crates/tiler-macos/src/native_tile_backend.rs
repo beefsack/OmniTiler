@@ -1200,9 +1200,13 @@ pub fn format_scoped_reread_line(pid: u32, trigger: &str, now_ms: u64) -> String
 /// carry fixed diagnostic cause tokens, or `none` when that leg wasn't
 /// fenced. No titles, content, paths, or raw error text. Pure.
 /// `later_legs` pairs each outcome with whether the setter's own AX rejoin
-/// refused before making the native call.
+/// refused before making the native call. `fence_witness` is the bounded
+/// static authority-change token for the first mid-plan fence of this
+/// transaction (`None` when none): it names only fixed categories, never
+/// window names, titles, bundle text, paths, or formatted ids.
 // The attribution join needs request, readback, outcome, exact, clocks,
-// and identity together; callers pass literals, never user text.
+// identity, and fence cause together; callers pass literals, never user
+// text.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn format_frame_set_line(
@@ -1216,14 +1220,16 @@ pub fn format_frame_set_line(
     elapsed_ms: u64,
     now_ms: u64,
     later_legs: [(&LegOutcome, bool); 2],
+    fence_witness: Option<&str>,
 ) -> String {
     let [position_fence, size_fence] = later_legs.map(|(leg, rejoin_fenced)| match leg {
         LegOutcome::SkippedSafety(reason) => crate::diag_cause::diag_cause(reason),
         LegOutcome::Refused(reason) if rejoin_fenced => crate::diag_cause::diag_cause(reason),
         _ => "none",
     });
+    let (witness_key, witness) = fence_witness.map_or(("", ""), |token| (" fence_witness=", token));
     format!(
-        "tiler-macos tile frame-set pid={pid} wid={wid} revision={revision} requested={requested_xywh:?} readback={readback_xywh:?} outcome={outcome} exact={exact} elapsed_ms={elapsed_ms} now_ms={now_ms} position_fence={position_fence} size_fence={size_fence}"
+        "tiler-macos tile frame-set pid={pid} wid={wid} revision={revision} requested={requested_xywh:?} readback={readback_xywh:?} outcome={outcome} exact={exact} elapsed_ms={elapsed_ms} now_ms={now_ms} position_fence={position_fence} size_fence={size_fence}{witness_key}{witness}"
     )
 }
 
@@ -1667,14 +1673,21 @@ impl ScopedAxBackend {
 }
 
 impl AxBackend for ScopedAxBackend {
-    /// Frame actuation runs the fenced SIZE→POSITION→SIZE transaction
-    /// (never the legacy two-leg path, which cannot fence membership or
-    /// revision). The gates and setter are constructed fresh per command
-    /// on the owning thread; every leg is fenced and read back separately.
-    /// Refusals that happen before `apply_scoped_frame` (stale pid, missing
-    /// hook/context, non-macOS host) are typed pre-call outcomes, so they
-    /// contribute no attempt evidence to the core's write policy.
-    fn apply_frame(&mut self, cmd: &FrameCommand) -> AxCompletion {
+    fn apply_frame(&mut self, _cmd: &FrameCommand) -> AxCompletion {
+        AxCompletion::FencedNoCall {
+            reason: "scoped frame requires bound authority; refusing".to_owned(),
+        }
+    }
+
+    /// Worker path: `ticket` names the slot's single bound in-flight
+    /// transaction, checked between legs and before a setter rejoin. The
+    /// worker binds it immediately before this call and retires it when the
+    /// call returns, so no publication can land between the check and the
+    /// native transaction without latching a fence cause.
+    fn apply_frame_bound(&mut self, cmd: &FrameCommand, ticket: u64) -> AxCompletion {
+        // SIZE → POSITION → SIZE, with the complete native fences and
+        // fresh readback for each leg. A refusal before any AX setter
+        // contributes no attempt evidence.
         use std::time::Instant;
         let start = Instant::now();
         let elapsed_ms = || start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -1704,17 +1717,16 @@ impl AxBackend for ScopedAxBackend {
                     reason: "native context cleared; refusing".to_owned(),
                 };
             };
-            // Pin the slot revision at apply entry: a newer desired set
-            // landing mid-apply withholds the remaining legs below (the
-            // in-flight leg always finishes).
-            let taken = hook.frames.current_rev();
+            // The worker bound this transaction's ticket immediately before
+            // the call; the gates re-read its latched cause between legs.
+            // An unbound caller cannot enter this native actuation path.
             let gates = native::NativeGates::for_op(
                 self.pid,
                 cmd.wid,
                 &self.identity,
                 &hook,
                 cmd.domain.clone(),
-                Some(taken),
+                Some(ticket),
                 self.scope.is_unscoped(),
             );
             let mut setter = native::NativeSetter::new(self.pid, cmd.wid);
@@ -1761,6 +1773,7 @@ impl AxBackend for ScopedAxBackend {
                     elapsed_ms(),
                     crate::input_eligibility::now_ms(),
                     setter.later_legs(&report),
+                    gates.fence_witness(),
                 )
             );
             completion
@@ -1769,6 +1782,7 @@ impl AxBackend for ScopedAxBackend {
         {
             let _ = frame;
             let _ = elapsed_ms();
+            let _ = ticket;
             AxCompletion::FencedNoCall {
                 reason: "frame actuation is macOS-only".to_owned(),
             }
@@ -2648,16 +2662,19 @@ mod native {
     /// supersession from the worker hook, frontmost from the freshest
     /// main-thread evidence — so a topology update, terminate, or lock
     /// mid-plan fences the very next leg. `target` pins the engine-planned
-    /// domain (`None` derives live instead); `taken` pins the slot revision
-    /// at apply entry for mid-batch supersession checks (`None` checks stop
-    /// only, e.g. focus dispatch).
+    /// domain (`None` derives live instead); `inflight` names the slot's
+    /// single bound transaction so every leg re-reads its latched
+    /// authority-loss cause (`None` checks stop only, e.g. focus dispatch).
     pub struct NativeGates {
         pid: u32,
         wid: u32,
         identity: ProcessIdentity,
         hook: crate::runtime_backend::EffectHook,
         target: Option<tiler_core::session::DomainKey>,
-        taken: Option<u64>,
+        inflight: Option<u64>,
+        /// First mid-plan authority-loss witness for the frame-set line:
+        /// a bounded static token (`None` when no fence latched).
+        fence_witness: std::cell::Cell<Option<&'static str>>,
         /// Product mode for identity revalidation: unscoped admits
         /// Ghostty as an ordinary candidate (scoped keeps refusing).
         unscoped: bool,
@@ -2670,7 +2687,7 @@ mod native {
             identity: &ProcessIdentity,
             hook: &crate::runtime_backend::EffectHook,
             target: Option<tiler_core::session::DomainKey>,
-            taken: Option<u64>,
+            inflight: Option<u64>,
             unscoped: bool,
         ) -> Self {
             Self {
@@ -2679,9 +2696,17 @@ mod native {
                 identity: identity.clone(),
                 hook: hook.clone(),
                 target,
-                taken,
+                inflight,
+                fence_witness: std::cell::Cell::new(None),
                 unscoped,
             }
+        }
+
+        /// Bounded static token for the first authority fence of this
+        /// transaction, if any. Never contains window names, titles, bundle
+        /// text, paths, or formatted ids.
+        pub fn fence_witness(&self) -> Option<&'static str> {
+            self.fence_witness.get()
         }
 
         fn live_identity(&self) -> Result<crate::ffi::NsAppIdentity, String> {
@@ -2735,10 +2760,24 @@ mod native {
             if self.hook.stop.load(Ordering::SeqCst) {
                 return Err("worker stopped mid-plan; withholding".to_owned());
             }
-            if let Some(taken) = self.taken
-                && self.hook.frames.current_rev() != taken
-            {
-                return Err("superseded by a newer desired set mid-plan; withholding".to_owned());
+            if let Some(ticket) = self.inflight {
+                // Re-read the bound transaction's latched first cause. A
+                // retired ticket means the worker already returned or the
+                // slot stopped: fail closed rather than write a lifetime
+                // nobody owns.
+                match self.hook.frames.inflight_state(ticket) {
+                    crate::runtime_thread::InFlightState::Current => {}
+                    crate::runtime_thread::InFlightState::Lost(cause) => {
+                        self.fence_witness.set(Some(cause.witness()));
+                        return Err(
+                            "superseded by a newer desired set mid-plan; withholding".to_owned()
+                        );
+                    }
+                    crate::runtime_thread::InFlightState::Retired => {
+                        self.fence_witness.set(Some("retired"));
+                        return Err("frame transaction retired mid-plan; withholding".to_owned());
+                    }
+                }
             }
             Ok(())
         }

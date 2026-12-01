@@ -26,7 +26,10 @@ use crate::runtime_native::{
 use crate::runtime_observe::{BackendSnapshot, PendingObservation, merge_readback, stage_latest};
 use crate::runtime_shared::NativeContextCell;
 use crate::runtime_shared::close_focus_is_current;
-use crate::runtime_thread::{EngineJob, FocusSlot, FrameSlot, FrameWait, Inbox, WorkerDrainMark};
+use crate::runtime_thread::{
+    EngineJob, FocusSlot, FrameSlot, FrameWait, Inbox, WorkerDrainMark, is_real_frame_result,
+    select_frame_feedback,
+};
 use crate::runtime_types::{
     ArrivalCapture, BracketRead, CloseFocusBinding, FocusCommand, FocusEvidence,
     ScopedBackendSnapshot, TopologyMode, parse_window_id, window_id,
@@ -145,30 +148,67 @@ fn send_observation_scoped(
     }
 }
 
-fn send_unpaired_frame_results(
+/// Retain or drain buffered frame results after a publication attempt.
+///
+/// A report must never drain an attempt against pre-write facts, so real
+/// results are held until the next paired observation. Retention is bounded
+/// by `keep` and always prefers correlated attempts: core staging is
+/// latest-wins per window and lane, so a superseded row is discarded rather
+/// than spending a slot. Leftover slots then fill with the newest ancillary
+/// rows. A pre-call refusal (`FencedNoCall`) stages nothing: it never evicts
+/// a real attempt, is reported unpaired when the lane accepts it (honest
+/// dispatch accounting), and is dropped only when the lane is full. A
+/// tokenless uncorrelated real result also stages nothing, so it is
+/// ancillary too, but stays real for drop accounting.
+fn settle_buffered_frame_results(
     inbox: &Inbox,
     shared: &Arc<Mutex<Shared>>,
     pid: u32,
     generation: u64,
     completed_frames: &mut Vec<EngineJob>,
-    drop_overflow: bool,
+    keep: usize,
+    allow_unpaired: bool,
 ) {
-    for job in completed_frames.drain(..) {
-        let EngineJob::AxResult { cmd_id, .. } = &job else {
-            unreachable!("only frame results are buffered")
-        };
-        let cmd_id = *cmd_id;
-        if drop_overflow || !inbox.try_send_data(job) {
-            lock_shared(shared).diagnostics.result_dropped_full += 1;
-            emit(
-                shared,
-                pid,
-                generation,
-                cmd_id,
-                "ax-result",
-                "queue-full-dropped",
-                0,
-            );
+    fn frame_cmd_id(job: &EngineJob) -> u64 {
+        match job {
+            EngineJob::AxResult { cmd_id, .. } => *cmd_id,
+            _ => unreachable!("only frame results are buffered"),
+        }
+    }
+    fn count_dropped(shared: &Arc<Mutex<Shared>>, pid: u32, generation: u64, cmd_id: u64) {
+        lock_shared(shared).diagnostics.result_dropped_full += 1;
+        emit(
+            shared,
+            pid,
+            generation,
+            cmd_id,
+            "ax-result",
+            "queue-full-dropped",
+            0,
+        );
+    }
+    if allow_unpaired {
+        // No attempt owes a paired fresh read (pre-call refusals only):
+        // dispatch truth still rides unpaired as before.
+        for job in completed_frames.drain(..) {
+            let cmd_id = frame_cmd_id(&job);
+            if !inbox.try_send_data(job) {
+                count_dropped(shared, pid, generation, cmd_id);
+            }
+        }
+        return;
+    }
+    // The selected rows stay in place at the front of the reused buffer;
+    // discarded rows drain behind them.
+    let retained = select_frame_feedback(completed_frames, keep);
+    for job in completed_frames.drain(retained..) {
+        let cmd_id = frame_cmd_id(&job);
+        if is_real_frame_result(&job) {
+            count_dropped(shared, pid, generation, cmd_id);
+        } else if !inbox.try_send_data(job) {
+            // A refusal stages nothing, so an unpaired send can never drain
+            // a real attempt against stale facts; a full lane drops it.
+            count_dropped(shared, pid, generation, cmd_id);
         }
     }
 }
@@ -193,22 +233,41 @@ pub(crate) fn stamp_owner_focus(
 
 /// Stage one fresh scoped snapshot against the last SENT state and the
 /// retained pending state. Same exactly-one-outcome contract as
-/// [`stage_latest`]: equal-to-sent clears stale pending (no busy
-/// republish), otherwise the newest replaces. Equality ignores focus
+/// [`stage_latest`]: equal-to-sent clears stale pending unless this read
+/// owes a report carrying frame attempt feedback. Equality ignores focus
 /// evidence (stamped per send) so evidence refresh alone never republishes.
 fn stage_scoped(
     last: &Option<ScopedBackendSnapshot>,
     pending: &mut Option<ScopedBackendSnapshot>,
     snapshot: ScopedBackendSnapshot,
+    feedback_owed: bool,
 ) {
-    if last
-        .as_ref()
-        .is_some_and(|prev| crate::runtime_observe::scoped_snapshots_equal(prev, &snapshot))
+    if !feedback_owed
+        && last
+            .as_ref()
+            .is_some_and(|prev| crate::runtime_observe::scoped_snapshots_equal(prev, &snapshot))
     {
         *pending = None;
         return;
     }
     *pending = Some(snapshot);
+}
+
+fn stage_worker_observation(
+    last: &Option<BackendSnapshot>,
+    pending: &mut PendingObservation,
+    snapshot: BackendSnapshot,
+    feedback_owed: bool,
+) {
+    if feedback_owed {
+        pending.set(snapshot);
+    } else {
+        stage_latest(last, pending, snapshot);
+    }
+}
+
+fn has_frame_feedback(completions: &[EngineJob]) -> bool {
+    completions.iter().any(is_real_frame_result)
 }
 
 fn note_observation_failure(
@@ -1108,37 +1167,6 @@ pub(crate) fn handle_close_focus_command(
     }
 }
 
-/// Start fence for one taken frame command. A newer desired set supersedes
-/// the ordinary desired-state remainder wholesale; a one-shot explicit
-/// placement (`FrameCommand::operation`) leads the batch (see
-/// [`FrameSlot`]) and its spent token still owes exactly one native attempt,
-/// so a later batch for other windows never fences it. What does cancel it
-/// is authority: the owning slot keeps only the `(window, token)` pairs the
-/// latest accepted reply still publishes eligible, so a taken one-shot whose
-/// authorization stopped is cancelled before any native call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FrameFence {
-    Dispatch,
-    /// Ordinary rows: a newer desired set superseded the remainder.
-    Superseded,
-    /// A one-shot placement the latest accepted reply no longer authorizes.
-    Withdrawn,
-}
-
-fn fence_frame_command(
-    cmd: &crate::runtime_types::FrameCommand,
-    taken_rev: u64,
-    current_rev: u64,
-    authorized: bool,
-) -> FrameFence {
-    match cmd.operation {
-        Some(_) if !authorized => FrameFence::Withdrawn,
-        Some(_) => FrameFence::Dispatch,
-        None if current_rev != taken_rev => FrameFence::Superseded,
-        None => FrameFence::Dispatch,
-    }
-}
-
 /// Release one never-started explicit placement's spend (worker half): the
 /// token still owes its first attempt if a later accepted reply republishes
 /// it eligible. Control admission - a release must never be dropped. Never
@@ -1231,6 +1259,7 @@ pub(crate) fn app_worker_main(
     // either engine-processed or dropped.
     let mut sends_attempted: u64 = 0;
     let mut completed_frames = Vec::new();
+    let feedback_capacity = inbox.frame_feedback_capacity();
     // Slot revision drained through: taking a batch drains everything at or
     // below its revision (older untaken batches are superseded, never
     // actuated later); quiet passes drain through the observed current
@@ -1326,6 +1355,7 @@ pub(crate) fn app_worker_main(
         if stop.load(Ordering::SeqCst) || frames.is_stopped() {
             break;
         }
+        let feedback_owed = has_frame_feedback(&completed_frames);
         if native_mode {
             // Bounded read-only detached-membership service at the
             // existing multiplex trigger: at most one pending select-route
@@ -1351,7 +1381,7 @@ pub(crate) fn app_worker_main(
                             &mut snapshot,
                             lock_shared(&shared).focus_evidence.clone(),
                         );
-                        stage_scoped(&last_scoped, &mut pending_scoped, snapshot);
+                        stage_scoped(&last_scoped, &mut pending_scoped, snapshot, feedback_owed);
                     }
                     Err(reason) => {
                         note_observation_failure(&shared, pid, generation, seq + 1, &reason);
@@ -1397,7 +1427,9 @@ pub(crate) fn app_worker_main(
             // autonomous source" and "nothing new since the last pump").
             if let Some(result) = backend.poll_observation(&stop) {
                 match result {
-                    Ok(snapshot) => stage_latest(&last, &mut pending, snapshot),
+                    Ok(snapshot) => {
+                        stage_worker_observation(&last, &mut pending, snapshot, feedback_owed);
+                    }
                     Err(reason) => {
                         note_observation_failure(&shared, pid, generation, seq + 1, &reason);
                     }
@@ -1409,7 +1441,7 @@ pub(crate) fn app_worker_main(
         }
         // Flush the latest retained observation (backpressure: retained and
         // retried, never silently lost).
-        let has_snapshot = !pending.is_empty() || pending_scoped.is_some();
+        let mut sent_owner_facts = false;
         if native_mode {
             if let Some(mut snapshot) = pending_scoped.take() {
                 // Evidence stamps at send time (freshest), never at stage
@@ -1431,6 +1463,7 @@ pub(crate) fn app_worker_main(
                 ) {
                     focus_hint = snapshot.focused_wid;
                     last_scoped = Some(snapshot);
+                    sent_owner_facts = true;
                 } else {
                     pending_scoped = Some(snapshot);
                 }
@@ -1449,19 +1482,25 @@ pub(crate) fn app_worker_main(
             ) {
                 focus_hint = snapshot.focused_wid;
                 last = Some(snapshot);
+                sent_owner_facts = true;
             } else {
                 pending.set(snapshot);
             }
         }
-        // Only a paired enqueue can carry the results of a changed
-        // snapshot. On dedup the retained facts were already published.
-        send_unpaired_frame_results(
+        // Keep attempts off the engine until fresh facts can carry them.
+        // Never let a failed read or a full inbox grow an unbounded buffer.
+        settle_buffered_frame_results(
             &inbox,
             &shared,
             pid,
             generation,
             &mut completed_frames,
-            has_snapshot,
+            if feedback_owed && !sent_owner_facts {
+                feedback_capacity
+            } else {
+                0
+            },
+            !sent_owner_facts && !feedback_owed,
         );
         // Owner arrival capture for the current pending selection intent
         // (native mode only): at the existing multiplex triggers, notice a
@@ -1693,7 +1732,7 @@ pub(crate) fn app_worker_main(
                     generation,
                     drained,
                     sends_attempted,
-                    !pending.is_empty() || pending_scoped.is_some(),
+                    !pending.is_empty() || pending_scoped.is_some() || !completed_frames.is_empty(),
                 ));
                 continue;
             }
@@ -1709,6 +1748,7 @@ pub(crate) fn app_worker_main(
         // desired set (window removal) supersedes pending frame state, and
         // the readback below confirms the removal. It must flow through,
         // never short-circuit.
+        let completed_before_batch = completed_frames.len();
         for (index, cmd) in cmds.iter().enumerate() {
             // Fence every command including the first: a taken batch is not
             // inflight work, so nothing in it may start after stop or after
@@ -1731,20 +1771,18 @@ pub(crate) fn app_worker_main(
                 );
                 break;
             }
-            // A newer desired set supersedes the desired-state remainder
-            // wholesale: nothing in it starts after a superseding plan, and
-            // the next plan (or observation) converges instead. One-shot
-            // explicit placements lead the batch (see `FrameSlot`) and are
-            // fenced by authority instead: only the latest accepted reply
-            // can cancel an owed attempt. Cancelled before any native call,
-            // so the spend is released for a later eligible republish.
-            let authorized = cmd
-                .operation
-                .as_deref()
-                .is_none_or(|operation| frames.op_authorized(&cmd.window, operation));
-            match fence_frame_command(cmd, taken_rev, frames.current_rev(), authorized) {
-                FrameFence::Dispatch => {}
-                FrameFence::Superseded => {
+            // Start fence and bind in one slot-lock critical section: an
+            // ordinary desired-state row taken under an older revision is
+            // superseded wholesale by any accepted publication since the
+            // take (even an identical republish), so it can never resurrect
+            // after an intermediate revocation. A one-shot explicit
+            // placement leads the batch and is judged solely by the exact
+            // `(window, token)` the latest accepted reply still publishes;
+            // a never-started cancelled placement releases its spend. The
+            // bound ticket then fences the remaining native legs.
+            let ticket = match frames.begin_in_flight(cmd, taken_rev) {
+                crate::runtime_thread::FrameStart::Ready(ticket) => ticket,
+                crate::runtime_thread::FrameStart::Superseded => {
                     let skipped = (cmds.len() - index) as u64;
                     lock_shared(&shared).diagnostics.frames_coalesced += skipped;
                     emit(
@@ -1758,12 +1796,13 @@ pub(crate) fn app_worker_main(
                     );
                     break;
                 }
-                FrameFence::Withdrawn => {
+                crate::runtime_thread::FrameStart::Withdrawn => {
                     release_cancelled_frame_op(&inbox, &shared, pid, generation, cmd);
                     continue;
                 }
-            }
+            };
             if cmd.generation != generation || cmd.pid != pid {
+                frames.end_in_flight(ticket);
                 lock_shared(&shared).diagnostics.stale_dropped += 1;
                 emit(
                     &shared,
@@ -1785,6 +1824,7 @@ pub(crate) fn app_worker_main(
             // the next observation) converges instead. No retry here, but
             // never-started placements release their spend (nothing ran).
             if cmd.topology_revision != lock_shared(&shared).topology_revision {
+                frames.end_in_flight(ticket);
                 let skipped = (cmds.len() - index) as u64;
                 lock_shared(&shared).diagnostics.frames_coalesced += skipped;
                 emit(
@@ -1838,6 +1878,7 @@ pub(crate) fn app_worker_main(
                 // consumed (the desktop already shows the durable target, so
                 // the core is not withholding authority) and its spend is
                 // retained.
+                frames.end_in_flight(ticket);
                 {
                     let mut guard = lock_shared(&shared);
                     guard.diagnostics.frames_redundant_skipped += 1;
@@ -1882,7 +1923,11 @@ pub(crate) fn app_worker_main(
                 0 => None,
                 stamp => Some(stamp),
             };
-            let completion = backend.apply_frame(cmd);
+            let completion = backend.apply_frame_bound(cmd, ticket);
+            // Retire only this transaction; a stale ticket never clears a
+            // newer one. Authorization already latched inside the backend
+            // stays fenced for every remaining leg of this command.
+            frames.end_in_flight(ticket);
             if crate::stage_timing::enabled() {
                 crate::stage_timing::record_for(
                     &shared,
@@ -1898,6 +1943,12 @@ pub(crate) fn app_worker_main(
                 pid,
                 generation,
                 cmd_id: cmd.cmd_id,
+                wid: cmd.wid,
+                lane: if cmd.controlled {
+                    Some(false)
+                } else {
+                    cmd.operation.is_some().then_some(true)
+                },
                 completion,
                 attempt_ms,
             });
@@ -1906,13 +1957,11 @@ pub(crate) fn app_worker_main(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        // Post-apply readback: what the desktop actually shows after this
-        // batch — consumed even when the batch went partial (the fresh
-        // readback IS the partial truth converging, not a retry). Unchanged
-        // readbacks are skipped (a native clamp is not replayed endlessly);
-        // failures preserve retained state. The timer wraps the whole
-        // readback (one aggregate record per batch, never per window: the
-        // backend-internal per-window scan stays unlogged).
+        // One ordinary report carries the batch's attempted writes with
+        // fresh owner facts, even if every frame is unchanged. Once
+        // admitted, equal reads deduplicate as usual. This delivers
+        // feedback; it does not replay frame setters or arm a retry.
+        let feedback_owed = has_frame_feedback(&completed_frames);
         let observe_clock = crate::stage_timing::PhaseClock::start();
         let mut readback_ok = true;
         if native_mode {
@@ -1920,7 +1969,7 @@ pub(crate) fn app_worker_main(
                 Ok(snapshot) => {
                     let mut snapshot = snapshot;
                     stamp_owner_focus(&mut snapshot, lock_shared(&shared).focus_evidence.clone());
-                    stage_scoped(&last_scoped, &mut pending_scoped, snapshot);
+                    stage_scoped(&last_scoped, &mut pending_scoped, snapshot, feedback_owed);
                 }
                 Err(reason) => {
                     readback_ok = false;
@@ -1931,13 +1980,19 @@ pub(crate) fn app_worker_main(
             match backend.snapshot() {
                 Ok(windows) => {
                     let snapshot = merge_readback(windows, focus_hint);
-                    stage_latest(&last, &mut pending, snapshot);
+                    stage_worker_observation(&last, &mut pending, snapshot, feedback_owed);
                 }
                 Err(reason) => {
                     readback_ok = false;
                     note_observation_failure(&shared, pid, generation, seq + 1, &reason);
                 }
             }
+        }
+        if !readback_ok && has_frame_feedback(&completed_frames[completed_before_batch..]) {
+            // A snapshot retained under backpressure can predate these calls.
+            // Wait for an ordinary owner poll rather than pairing stale facts.
+            pending.take();
+            pending_scoped = None;
         }
         if crate::stage_timing::enabled() {
             let observe_outcome: &'static str = if readback_ok { "snapshot" } else { "failed" };
@@ -2009,13 +2064,14 @@ pub(crate) fn app_worker_main(
     }
     // Calls that returned during termination still owe an engine result
     // for lifetime rejection and accounting; there will be no owner read.
-    send_unpaired_frame_results(
+    settle_buffered_frame_results(
         &inbox,
         &shared,
         pid,
         generation,
         &mut completed_frames,
-        false,
+        0,
+        true,
     );
     // Final mark: teardown stops the slot, invalidating anything still
     // queued, so the frozen current revision is drained by definition and
@@ -2123,6 +2179,71 @@ mod tests {
             cg_alive: Vec::new(),
             revision: 9,
         }
+    }
+
+    #[test]
+    fn frame_feedback_coalesces_one_report_with_equal_owner_facts() {
+        use crate::runtime_types::AxCompletion;
+
+        let result = |cmd_id, completion| EngineJob::AxResult {
+            pid: 4242,
+            generation: 1,
+            cmd_id,
+            wid: cmd_id as u32,
+            lane: Some(false),
+            completion,
+            attempt_ms: Some(1),
+        };
+        let mut completed = vec![result(
+            1,
+            AxCompletion::FencedNoCall {
+                reason: "withdrawn".to_owned(),
+            },
+        )];
+        let last = Some(snapshot(None));
+        let mut pending = None;
+        let stage = |pending: &mut Option<_>, results: &[EngineJob]| {
+            stage_scoped(&last, pending, snapshot(None), has_frame_feedback(results));
+        };
+        stage(&mut pending, &completed);
+        assert!(pending.is_none(), "pre-call refusals owe no attempt");
+
+        completed.clear();
+        completed.extend((2..=3).map(|id| result(id, AxCompletion::Timeout { timeout_ms: 10 })));
+        for _ in 0..2 {
+            stage(&mut pending, &completed);
+        }
+        let inbox = Inbox::new(4);
+        assert!(
+            inbox.try_send_observation(
+                EngineJob::ScopedObservation {
+                    pid: 4242,
+                    generation: 1,
+                    seq: 2,
+                    snapshot: pending
+                        .take()
+                        .expect("equal fresh facts carry the attempts"),
+                    trace_id: 0,
+                    intake_us: 0,
+                    enqueue_us: 0,
+                },
+                &mut completed,
+            )
+        );
+        let stop = AtomicBool::new(false);
+        for id in 2..=3 {
+            assert!(
+                matches!(inbox.recv(&stop), Some(EngineJob::AxResult { cmd_id, .. }) if cmd_id == id)
+            );
+        }
+        assert!(matches!(
+            inbox.recv(&stop),
+            Some(EngineJob::ScopedObservation { seq: 2, .. })
+        ));
+        assert!(completed.is_empty());
+        stage(&mut pending, &completed);
+        assert!(pending.is_none(), "later equal facts do not report again");
+        assert_eq!(inbox.close_and_drain(), (0, 0));
     }
 
     fn evidence(ax_focus: Option<(u32, Option<u32>)>) -> FocusEvidence {
@@ -2236,51 +2357,129 @@ mod tests {
     }
 
     #[test]
-    fn frame_fence_spares_owed_placement_until_authority_stops() {
-        // A newer desired set supersedes the desired-state remainder taken
-        // under an older revision. A one-shot explicit placement carries a
-        // token already spent at handoff, so a batch for other windows is not
-        // a withdrawal of it: only the owning slot's authority (the latest
-        // accepted reply still publishing that exact `(window, token)`) can
-        // cancel it, and that cancellation is a release, never a refusal.
-        let cmd = |operation: Option<&str>| crate::runtime_types::FrameCommand {
+    fn frame_bind_compares_only_the_taken_write() {
+        use crate::runtime_thread::{
+            FrameChangeField, FrameFenceCause, FrameFenceView, FrameSlot, FrameStart,
+            FrameWithdrawal, FrameWrite, InFlightState,
+        };
+        // A not-yet-started ordinary command is cancelled by any accepted
+        // publication since its take (coarse last-wins), so it can never
+        // resurrect after an intermediate revocation. Once bound, only the
+        // write itself is compared: identical republishes stay current, a
+        // real change or a reply-proven withdrawal latches the first cause,
+        // and revoke-then-restore cannot clear it.
+        let cmd = |x: i32, operation: Option<&str>| crate::runtime_types::FrameCommand {
             pid: 7,
             generation: 1,
             cmd_id: 1,
             window: "7_1".to_owned(),
             wid: 1,
-            x: 0,
+            x,
             y: 0,
             w: 10,
             h: 10,
             topology_revision: 0,
             domain: None,
+            controlled: operation.is_none(),
             operation: operation.map(str::to_owned),
         };
+        let authorized = std::collections::BTreeMap::new();
+        let publish = |slot: &FrameSlot, cmds: Vec<_>| {
+            slot.set_latest(7, cmds, &authorized, 1)
+                .expect("slot not stopped")
+        };
+        // Stand-in for the engine's borrowed reply view: names a withdrawal
+        // for the bound window, as a held/withdrawn row would.
+        struct Withheld(std::collections::BTreeMap<u32, FrameWithdrawal>);
+        impl FrameFenceView for Withheld {
+            fn cause(&self, _pid: u32, write: &FrameWrite) -> Option<FrameFenceCause> {
+                self.0
+                    .get(&write.wid)
+                    .copied()
+                    .map(FrameFenceCause::Withdrawn)
+            }
+        }
+
+        // Taken under the old plan, then replaced before it started: the
+        // coarse revision fence supersedes it at bind.
+        let slot = FrameSlot::new();
+        publish(&slot, vec![cmd(10, None)]);
+        let taken = slot.current_rev();
+        publish(&slot, vec![cmd(11, None)]);
         assert_eq!(
-            fence_frame_command(&cmd(None), 3, 4, true),
-            FrameFence::Superseded,
-            "a newer desired set supersedes the desired-state remainder"
+            slot.begin_in_flight(&cmd(10, None), taken),
+            FrameStart::Superseded,
         );
+
+        // No publication since the take: bind, and an identical republish
+        // keeps the bound transaction current.
+        publish(&slot, vec![cmd(10, None)]);
+        let ready = slot.begin_in_flight(&cmd(10, None), slot.current_rev());
+        let FrameStart::Ready(ticket) = ready else {
+            panic!("unchanged batch must bind");
+        };
+        publish(&slot, vec![cmd(10, None)]);
+        assert_eq!(slot.inflight_state(ticket), InFlightState::Current);
+
+        // A real change latches once; a later identical publish cannot
+        // clear it.
+        publish(&slot, vec![cmd(11, None)]);
         assert_eq!(
-            fence_frame_command(&cmd(Some("op-2")), 3, 4, true),
-            FrameFence::Dispatch,
-            "the owed placement still owes its attempt despite a new batch"
+            slot.inflight_state(ticket),
+            InFlightState::Lost(FrameFenceCause::Changed(FrameChangeField::Rect)),
         );
+        publish(&slot, vec![cmd(10, None)]);
         assert_eq!(
-            fence_frame_command(&cmd(Some("op-2")), 3, 4, false),
-            FrameFence::Withdrawn,
-            "a reply that stopped authorizing cancels the never-started placement"
+            slot.inflight_state(ticket),
+            InFlightState::Lost(FrameFenceCause::Changed(FrameChangeField::Rect)),
+            "the first cause is latched, so revoke-then-restore stays fenced",
         );
+        slot.end_in_flight(ticket);
+        assert_eq!(slot.inflight_state(ticket), InFlightState::Retired);
+
+        // A proof-bearing reply that omits the window (no newer command)
+        // withdraws the bound transaction through the borrowed view.
+        publish(&slot, vec![cmd(10, None)]);
+        let FrameStart::Ready(ticket) = slot.begin_in_flight(&cmd(10, None), slot.current_rev())
+        else {
+            panic!("unchanged batch must bind");
+        };
+        let mut withheld = std::collections::BTreeMap::new();
+        withheld.insert(1, FrameWithdrawal::Held);
+        slot.set_latest_scoped(7, vec![], &authorized, 1, &Withheld(withheld))
+            .expect("slot not stopped");
         assert_eq!(
-            fence_frame_command(&cmd(None), 3, 3, true),
-            FrameFence::Dispatch,
-            "an unchanged revision dispatches desired-state rows"
+            slot.inflight_state(ticket),
+            InFlightState::Lost(FrameFenceCause::Withdrawn(FrameWithdrawal::Held)),
         );
+        slot.end_in_flight(ticket);
+
+        // One-shot placements lead the batch and are judged by their exact
+        // published token, not by whether a fresh command was emitted.
+        let slot = FrameSlot::new();
+        let mut owed = authorized.clone();
+        owed.insert("7_1".to_owned(), "op-2".to_owned());
+        slot.set_latest(7, vec![], &owed, 1)
+            .expect("slot not stopped");
+        let FrameStart::Ready(ticket) =
+            slot.begin_in_flight(&cmd(10, Some("op-2")), slot.current_rev())
+        else {
+            panic!("still-authorized owed placement must bind");
+        };
+        let mut withdrawn = std::collections::BTreeMap::new();
+        withdrawn.insert(1, FrameWithdrawal::Placement);
+        slot.set_latest_scoped(7, vec![], &authorized, 1, &Withheld(withdrawn))
+            .expect("slot not stopped");
         assert_eq!(
-            fence_frame_command(&cmd(Some("op-2")), 3, 3, true),
-            FrameFence::Dispatch,
-            "an unchanged revision dispatches the placement"
+            slot.inflight_state(ticket),
+            InFlightState::Lost(FrameFenceCause::Withdrawn(FrameWithdrawal::Placement)),
+            "a reply that stopped publishing the exact pair withdraws the placement",
+        );
+        slot.end_in_flight(ticket);
+        assert_eq!(
+            slot.begin_in_flight(&cmd(10, Some("op-2")), slot.current_rev()),
+            FrameStart::Withdrawn,
+            "a never-started revoked placement is released, not dispatched",
         );
     }
 }
@@ -2444,6 +2643,122 @@ mod arrival_capture_dedupe_tests {
             gesture_settlement: None,
             gesture_settlement_seq: 0,
         }))
+    }
+
+    #[test]
+    fn feedback_retention_keeps_newest_real_attempts_over_pre_call_refusals() {
+        use crate::runtime_types::AxCompletion;
+
+        let real = |cmd_id, wid| EngineJob::AxResult {
+            pid: 4242,
+            generation: 1,
+            cmd_id,
+            wid,
+            lane: Some(false),
+            completion: AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: Some((0, 0, 10, 10)),
+            },
+            attempt_ms: Some(1),
+        };
+        let uncorrelated = |cmd_id| EngineJob::AxResult {
+            pid: 4242,
+            generation: 1,
+            cmd_id,
+            wid: 0,
+            lane: None,
+            completion: AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: Some((0, 0, 10, 10)),
+            },
+            attempt_ms: Some(1),
+        };
+        let refusal = |cmd_id| EngineJob::AxResult {
+            pid: 4242,
+            generation: 1,
+            cmd_id,
+            wid: 0,
+            lane: None,
+            completion: AxCompletion::FencedNoCall {
+                reason: "withdrawn".to_owned(),
+            },
+            attempt_ms: None,
+        };
+        assert_eq!(Inbox::new(1).frame_feedback_capacity(), 1);
+        assert_eq!(Inbox::new(2).frame_feedback_capacity(), 1);
+        assert_eq!(Inbox::new(4).frame_feedback_capacity(), 3);
+        let shared = test_shared(pending_for("adapter-1", "gen-1"));
+        let inbox = Inbox::new(8);
+
+        // Bounded retention keeps the newest real attempt; a pre-call
+        // refusal never spends a slot, so both refusals still ride
+        // unpaired and only the older real attempt drops counted.
+        let mut completed = vec![refusal(1), real(2, 2), real(3, 3), refusal(4)];
+        settle_buffered_frame_results(&inbox, &shared, 4242, 1, &mut completed, 1, false);
+        assert_eq!(completed.len(), 1);
+        assert!(matches!(
+            &completed[0],
+            EngineJob::AxResult { cmd_id: 3, .. }
+        ));
+        assert_eq!(lock_shared(&shared).diagnostics.result_dropped_full, 1);
+        let stop = AtomicBool::new(false);
+        assert!(matches!(
+            inbox.recv(&stop),
+            Some(EngineJob::AxResult { cmd_id: 1, .. })
+        ));
+        assert!(matches!(
+            inbox.recv(&stop),
+            Some(EngineJob::AxResult { cmd_id: 4, .. })
+        ));
+        assert_eq!(inbox.close_and_drain(), (0, 0));
+
+        // A saturated lane drops the refusal rather than displacing the
+        // newest real attempt, which stays resident for the next pair.
+        let full = Inbox::new(1);
+        assert!(full.try_send_data(real(9, 9)));
+        let mut completed = vec![refusal(5), real(6, 6)];
+        settle_buffered_frame_results(&full, &shared, 4242, 1, &mut completed, 1, false);
+        assert_eq!(completed.len(), 1);
+        assert!(matches!(
+            &completed[0],
+            EngineJob::AxResult { cmd_id: 6, .. }
+        ));
+        assert_eq!(lock_shared(&shared).diagnostics.result_dropped_full, 2);
+        assert_eq!(full.close_and_drain(), (0, 1));
+
+        // Latest-per-window coalescing happens before the bound: for
+        // A-old, B, A-new with a two-result budget, A-old is superseded by
+        // A-new and B keeps the second slot. Ancillary rows (the refusal
+        // and the tokenless uncorrelated attempt) cannot evict either
+        // correlated attempt, even though the uncorrelated one is newer.
+        let shared = test_shared(pending_for("adapter-1", "gen-1"));
+        let inbox = Inbox::new(8);
+        let mut completed = vec![
+            real(11, 7),
+            real(12, 8),
+            real(13, 7),
+            refusal(14),
+            uncorrelated(15),
+        ];
+        settle_buffered_frame_results(&inbox, &shared, 4242, 1, &mut completed, 2, false);
+        assert_eq!(completed.len(), 2);
+        assert!(matches!(
+            &completed[0],
+            EngineJob::AxResult { cmd_id: 12, .. }
+        ));
+        assert!(matches!(
+            &completed[1],
+            EngineJob::AxResult { cmd_id: 13, .. }
+        ));
+        // A nonfenced uncorrelated result is still real for drop accounting:
+        // it is dropped as ancillary here, alongside the superseded real.
+        assert_eq!(lock_shared(&shared).diagnostics.result_dropped_full, 2);
+        // The refusal still rides unpaired when the lane has room.
+        assert!(matches!(
+            inbox.recv(&stop),
+            Some(EngineJob::AxResult { cmd_id: 14, .. })
+        ));
+        assert_eq!(inbox.close_and_drain(), (0, 0));
     }
 
     #[test]

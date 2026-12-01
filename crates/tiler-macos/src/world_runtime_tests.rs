@@ -2707,6 +2707,71 @@ fn controlled_layout_write_stages_one_attempt_for_core_policy() {
     );
 }
 
+/// One observed window row for worker-feedback pair tests.
+fn feedback_window(wid: u32, frame: Rect) -> ObservedWindow {
+    ObservedWindow {
+        wid,
+        x: frame.x,
+        y: frame.y,
+        w: frame.w,
+        h: frame.h,
+        floating: false,
+        fullscreen: false,
+        hints: tiler_core::size_hints::WindowSizeHints::none(),
+    }
+}
+
+/// One scoped owner read for pid 1001 carrying `frame`.
+fn feedback_read(seq: u64, frame: Rect) -> EngineJob {
+    EngineJob::ScopedObservation {
+        pid: 1001,
+        generation: 1,
+        seq,
+        snapshot: ScopedBackendSnapshot {
+            windows: vec![feedback_window(7, frame)],
+            focused_wid: Some(7),
+            focus_cg_owned: true,
+            focus_evidence: None,
+            sys_focus: None,
+            global_focus: None,
+            meta: Vec::new(),
+            excluded: 0,
+            excluded_reasons: Vec::new(),
+            cg_complete: true,
+            cg_owner_wids: vec![7],
+            cg_alive: Vec::new(),
+            revision: 1,
+        },
+        trace_id: 0,
+        intake_us: 0,
+        enqueue_us: 0,
+    }
+}
+
+/// One real applied frame completion whose readback is `readback`.
+fn feedback_completion(cmd_id: u64, readback: Rect) -> EngineJob {
+    EngineJob::AxResult {
+        pid: 1001,
+        generation: 1,
+        cmd_id,
+        wid: 7,
+        lane: Some(false),
+        completion: AxCompletion::Applied {
+            elapsed_ms: 3,
+            readback_xywh: Some((readback.x, readback.y, readback.w, readback.h)),
+        },
+        attempt_ms: Some(crate::input_eligibility::now_ms()),
+    }
+}
+
+fn feedback_cursor(seq: u64, owner: Option<(u32, u32)>) -> EngineJob {
+    EngineJob::CursorSample {
+        seq,
+        point: (5, 6),
+        owner,
+    }
+}
+
 #[test]
 fn pair_admission_keeps_the_clamp_ahead_of_interleaved_reports() {
     // The owning worker stages `EngineJob::AxResult` right after a native
@@ -2741,86 +2806,51 @@ fn pair_admission_keeps_the_clamp_ahead_of_interleaved_reports() {
         h: desired.h - 1,
         ..desired
     };
-    fn observed(wid: u32, frame: Rect) -> ObservedWindow {
-        ObservedWindow {
-            wid,
-            x: frame.x,
-            y: frame.y,
-            w: frame.w,
-            h: frame.h,
-            floating: false,
-            fullscreen: false,
-            hints: tiler_core::size_hints::WindowSizeHints::none(),
-        }
-    }
-    fn scoped_read(seq: u64, clamped: Rect) -> EngineJob {
-        EngineJob::ScopedObservation {
-            pid: 1001,
-            generation: 1,
-            seq,
-            snapshot: ScopedBackendSnapshot {
-                windows: vec![observed(7, clamped)],
-                focused_wid: Some(7),
-                focus_cg_owned: true,
-                focus_evidence: None,
-                sys_focus: None,
-                global_focus: None,
-                meta: Vec::new(),
-                excluded: 0,
-                excluded_reasons: Vec::new(),
-                cg_complete: true,
-                cg_owner_wids: vec![7],
-                cg_alive: Vec::new(),
-                revision: 1,
-            },
-            trace_id: 0,
-            intake_us: 0,
-            enqueue_us: 0,
-        }
-    }
-    fn completion(cmd_id: u64, clamped: Rect) -> EngineJob {
-        EngineJob::AxResult {
-            pid: 1001,
-            generation: 1,
-            cmd_id,
-            completion: AxCompletion::Applied {
-                elapsed_ms: 3,
-                readback_xywh: Some((clamped.x, clamped.y, clamped.w, clamped.h)),
-            },
-            attempt_ms: Some(crate::input_eligibility::now_ms()),
-        }
-    }
-    fn cursor(seq: u64, owner: Option<(u32, u32)>) -> EngineJob {
-        EngineJob::CursorSample {
-            seq,
-            point: (5, 6),
-            owner,
-        }
-    }
 
-    // Capacity pressure never reorders the pair: the read keeps the slot
-    // reserved for it and the excess feedback comes back to the worker.
+    // Capacity pressure never reorders the pair: the free slot budget
+    // reserves one slot for the read, so the newest attempt is admitted
+    // immediately before its fresh read (a newer same-window row
+    // supersedes the older one), while a saturated lane refuses the pair
+    // intact for the worker's bounded retention.
     let tight = Inbox::new(2);
-    let mut overflow = vec![completion(8, clamped), completion(9, clamped)];
-    assert!(tight.try_send_observation(scoped_read(2, clamped), &mut overflow));
-    assert_eq!(
-        overflow.len(),
-        1,
-        "the post-batch read reserves its slot; excess results return",
+    let mut completions = vec![
+        feedback_completion(8, clamped),
+        feedback_completion(9, clamped),
+    ];
+    assert!(tight.try_send_observation(feedback_read(2, clamped), &mut completions));
+    assert!(matches!(
+        completions.as_slice(),
+        [EngineJob::AxResult { cmd_id: 8, .. }]
+    ));
+    assert!(
+        !tight.try_send_data(feedback_cursor(10, None)),
+        "the admitted pair occupies the lane until it drains"
     );
+    assert!(matches!(
+        tight.recv(&std::sync::atomic::AtomicBool::new(false)),
+        Some(EngineJob::AxResult { cmd_id: 9, .. })
+    ));
+    let saturated = Inbox::new(1);
+    assert!(saturated.try_send_data(feedback_cursor(9, None)));
+    let mut refused = vec![
+        feedback_completion(8, clamped),
+        feedback_completion(9, clamped),
+    ];
+    assert!(!saturated.try_send_observation(feedback_read(2, clamped), &mut refused));
+    assert_eq!(refused.len(), 2, "a refused pair keeps its results");
 
     let inbox = Inbox::new(4);
     // An unrelated report is already queued before the pair.
-    assert!(inbox.try_send_data(cursor(1, Some((1001, 7)))));
+    assert!(inbox.try_send_data(feedback_cursor(1, Some((1001, 7)))));
     // The batch's completion and the read that proves it are admitted
     // together: results first, then the read, adjacent under one lock.
     let cmd_id = 1;
     track_layout_write(&mut session, 1001, cmd_id, "1001_7", desired);
-    let mut preceding = vec![completion(cmd_id, clamped)];
-    assert!(inbox.try_send_observation(scoped_read(2, clamped), &mut preceding));
-    assert!(preceding.is_empty(), "the pair admits every queued result");
+    let mut preceding = vec![feedback_completion(cmd_id, clamped)];
+    assert!(inbox.try_send_observation(feedback_read(2, clamped), &mut preceding));
+    assert!(preceding.is_empty(), "the pair admits its queued result");
     // A later unrelated report follows the pair.
-    assert!(inbox.try_send_data(cursor(2, None)));
+    assert!(inbox.try_send_data(feedback_cursor(2, None)));
 
     // Engine drain in strict FIFO order, through the real builder and core.
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -2935,6 +2965,122 @@ fn pair_admission_keeps_the_clamp_ahead_of_interleaved_reports() {
         desire_row(&reply, "1001_7").frame_authority,
         tiler_core::world_report::ScopeAuthority::Controlled,
         "a genuine observation change retries the write"
+    );
+}
+
+#[test]
+fn depth_one_pair_delivers_feedback_against_post_write_facts() {
+    // `engine_queue_depth` 1 is a supported floor. A completion and its
+    // post-batch owner read are one data admission, so both fit the single
+    // slot and the attempt drains against the app's clamped frame on the
+    // read's own report; a pre-write report never sees it.
+    let mut session = cursor_session();
+    let mut retained = retained_with_tiled(
+        1001,
+        7,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        },
+    );
+    let report = next_report(&mut session, &retained, 1);
+    let reply = accepted_reply(&mut session, &report);
+    let desired = desire_row(&reply, "1001_7")
+        .effective_frame
+        .expect("controlled frame");
+    let clamped = Rect {
+        h: desired.h - 1,
+        ..desired
+    };
+    let cmd_id = 1;
+    track_layout_write(&mut session, 1001, cmd_id, "1001_7", desired);
+
+    let inbox = Inbox::new(1);
+    let mut preceding = vec![feedback_completion(cmd_id, clamped)];
+    // A pre-existing data job saturates the lane: the pair is refused
+    // intact, so the attempt cannot be staged before its fresh read, and
+    // the retry admits both once the lane drains.
+    assert!(inbox.try_send_data(feedback_cursor(1, None)));
+    assert!(!inbox.try_send_observation(feedback_read(2, clamped), &mut preceding));
+    assert_eq!(preceding.len(), 1, "a refused pair keeps its attempt");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    assert!(matches!(
+        inbox.recv(&stop),
+        Some(EngineJob::CursorSample { seq: 1, .. })
+    ));
+    assert!(inbox.try_send_observation(feedback_read(2, clamped), &mut preceding));
+    assert!(
+        preceding.is_empty(),
+        "the depth-one slot carries the whole pair"
+    );
+
+    let queued = inbox.recv(&stop).expect("result queued");
+    let EngineJob::AxResult {
+        cmd_id: queued_cmd,
+        completion,
+        attempt_ms,
+        ..
+    } = queued
+    else {
+        panic!("the pair queues its result first");
+    };
+    assert_eq!(queued_cmd, cmd_id);
+    assert!(stage_write_feedback(
+        &mut session,
+        &retained,
+        1001,
+        1,
+        queued_cmd,
+        &completion,
+        attempt_ms,
+    ));
+
+    let queued = inbox.recv(&stop).expect("read queued");
+    let EngineJob::ScopedObservation {
+        seq,
+        snapshot: read,
+        ..
+    } = queued
+    else {
+        panic!("the read stays adjacent at depth one");
+    };
+    assert_eq!(seq, 2);
+    assert_eq!(
+        (
+            read.windows[0].x,
+            read.windows[0].y,
+            read.windows[0].w,
+            read.windows[0].h
+        ),
+        (clamped.x, clamped.y, clamped.w, clamped.h),
+        "the paired read carries the app's clamped frame"
+    );
+    apply_owner_observation(&mut retained, 1001, 7, clamped);
+
+    let report = next_report(&mut session, &retained, 2);
+    assert_eq!(
+        report.frames.len(),
+        1,
+        "depth one still delivers the attempt to the core"
+    );
+    assert_eq!(
+        report.frames[0].readback,
+        Some(clamped),
+        "the attempt drains against post-write facts"
+    );
+    assert_eq!(
+        report.frames[0].disposition,
+        tiler_core::world_report::FrameSetter::Accepted
+    );
+    let reply = accepted_reply(&mut session, &report);
+    assert_eq!(
+        desire_row(&reply, "1001_7").frame_authority,
+        tiler_core::world_report::ScopeAuthority::Hold(
+            tiler_core::world_report::HoldReason::ConstraintClamp
+        ),
+        "the clamp is learned from the depth-one pair"
     );
 }
 
