@@ -12094,29 +12094,29 @@ mod trailing_join_tests {
         );
     }
 
-    /// Production ingress for one KeyDown: the tile's own chord specs,
-    /// owner-triage on one admission bit (the exact drain decision), the
-    /// real channel mapping, and the real input-owner precomputed chord
-    /// table. Returns the action the live source would enqueue, or `None`
-    /// when the drain never yields an event (denied consumed hit).
+    use crate::input_eligibility::AdmissionRefusal;
+
+    /// Production ingress for one KeyDown: the tile's own chord specs, the
+    /// real drain helper with a test verdict, the real channel mapping, and
+    /// the real input-owner precomputed chord table. Returns the action the
+    /// live source would enqueue, or `None` when the drain refuses.
     fn ingress_action(
         modifier: crate::config::ProbeModifier,
         bindings: &[crate::runtime_types::TileBinding],
         key_code: u32,
-        admitted: bool,
+        verdict: Result<(), AdmissionRefusal>,
     ) -> Option<InputSemanticAction> {
-        use crate::native_input::{drain_received_hit, tap_specs_for, triage_consumed_hit};
+        use crate::native_input::{drain_received_hit, tap_specs_for};
         let table = crate::runtime_input::chord_table(modifier, bindings);
         let specs = tap_specs_for(modifier, bindings);
         let (flags, _) = crate::input::cg_flag_bits(modifier);
-        let decision = triage_consumed_hit(&specs, key_code, flags, true, || admitted);
         let hit = crate::ffi::TapHit {
             key_code,
             down: true,
             flags,
             tap_us: 0,
         };
-        let event = drain_received_hit(&hit, decision)?;
+        let event = drain_received_hit(&specs, &hit, || verdict).ok()?;
         crate::runtime_input::action_for_key_down(&table, event.flags, event.key_code)
     }
 
@@ -12151,11 +12151,16 @@ mod trailing_join_tests {
         let catalogue = crate::native_input::tile_catalogue();
         let modifier = crate::config::ProbeModifier::Ctrl;
         assert_eq!(
-            ingress_action(modifier, &catalogue, KEY_Y, false),
+            ingress_action(
+                modifier,
+                &catalogue,
+                KEY_Y,
+                Err(AdmissionRefusal::OutOfScope),
+            ),
             None,
             "denied admission never reaches the input owner's action"
         );
-        let action = ingress_action(modifier, &catalogue, KEY_Y, true)
+        let action = ingress_action(modifier, &catalogue, KEY_Y, Ok(()))
             .expect("admitted Ctrl+Y maps through the production chord table");
         assert_eq!(action, InputSemanticAction::ToggleWorkspaceTiling);
         let logical = {
@@ -12250,7 +12255,7 @@ mod trailing_join_tests {
                 crate::config::ProbeModifier::Ctrl,
                 &catalogue,
                 crate::input_policy::KEY_H,
-                true,
+                Ok(()),
             )
             .expect("admitted focus chord maps");
             assert_eq!(
@@ -12372,7 +12377,7 @@ mod trailing_join_tests {
             crate::config::ProbeModifier::Ctrl,
             &catalogue,
             crate::input_policy::KEY_G,
-            true,
+            Ok(()),
         )
         .expect("admitted float chord maps");
         assert_eq!(action, InputSemanticAction::ToggleFloat);
@@ -12445,7 +12450,7 @@ mod trailing_join_tests {
             crate::config::ProbeModifier::Ctrl,
             &catalogue,
             crate::input_policy::KEY_L,
-            true,
+            Ok(()),
         )
         .expect("admitted focus chord maps");
         process_job(
@@ -12685,7 +12690,7 @@ mod trailing_join_tests {
                 crate::config::ProbeModifier::Ctrl,
                 &catalogue,
                 key_code,
-                true,
+                Ok(()),
             )
             .unwrap_or_else(|| panic!("{label}: admitted chord maps"));
             assert_eq!(

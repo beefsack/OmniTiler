@@ -692,7 +692,7 @@ mod consume_first_match_tests {
         // consumes (matched + suppressed when armed) for both a basic and a
         // select shape, while unowned chords and own tagged switch chords
         // pass. Admission only moves the hit owner-side afterwards (see
-        // `native_input::triage_consumed_hit`).
+        // `native_input::drain_received_hit`).
         let basic = TapTuning {
             want_flags: SWITCH_CTRL_BIT,
             flags_mask: SWITCH_FLAGS_MASK,

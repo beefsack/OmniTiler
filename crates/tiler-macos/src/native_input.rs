@@ -73,11 +73,13 @@ use std::sync::{
 };
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::ProbeModifier;
 use crate::dev_selection::TileScope;
 use crate::ffi::{TapChordSpec, TapHit, TapPump, TapSource};
 use crate::input::cg_flag_bits;
-use crate::input_eligibility::{AdmissionCache, TopologyContextStore};
+use crate::input_eligibility::{AdmissionCache, AdmissionRefusal, TopologyContextStore};
 use crate::input_match::TapKeyKind;
 use crate::input_policy::{
     DisableAction, DisableKind, disable_action, unnotified_disable_action,
@@ -296,35 +298,34 @@ fn creation_gate() -> Result<(), String> {
 }
 
 /// Attest the one scoped input admission from cheap live reads OUTSIDE the
-/// callback and publish it to `cache`. Returns true when admitted; the
-/// caller never parks on false — denied foregrounds consume, and each
-/// consumed hit refuses owner-side (`triage_consumed_hit`) without effects.
+/// callback and publish the typed verdict to `cache`. The caller never
+/// parks on a denial: denied foregrounds consume, and each hit refuses
+/// owner-side at the drain without effects.
 /// No AX, no SLS, no logging anywhere on this path.
 ///
 /// The published owner PID is exactly the snapshot's NSWorkspace frontmost
 /// PID (0 when unreadable): the verdict and the cache grant share one
 /// foreground read, so a second read can never grant a PID the verdict did
 /// not check.
-pub fn attest_tile_admission(
+fn attest_tile_admission(
     scope: &TileScope,
     cache: &AdmissionCache,
     store: Option<&Arc<TopologyContextStore>>,
     last_attest: &mut Option<Instant>,
-) -> bool {
+) {
     if cache.is_unrestricted() {
-        return cache.is_eligible();
+        return;
     }
     if let Some(last) = *last_attest
         && last.elapsed() < crate::input_eligibility::ATTEST_CADENCE
     {
-        return cache.is_eligible();
+        return;
     }
     *last_attest = Some(Instant::now());
     let snapshot = attest_live(scope, store);
     let pid = snapshot.frontmost_pid.unwrap_or(0);
-    let admitted = crate::input_eligibility::attest_verdict(&snapshot).is_ok();
-    cache.publish(admitted, pid);
-    admitted
+    let verdict = crate::input_eligibility::attest_verdict(&snapshot);
+    cache.publish(verdict, pid);
 }
 
 /// Live SLPS front PID as a plain u32 (owner thread only; read for the
@@ -397,6 +398,61 @@ type DragEscapeWiring = Option<(
     Arc<AtomicU32>,
 )>;
 
+/// One fixed-reason row in the terminal consumed-refusal tally. `reason`
+/// serializes to its fixed kebab-case token; no keys, flags, or free-form
+/// text ever appear in the row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumedRefusalCount {
+    pub reason: AdmissionRefusal,
+    pub count: u64,
+}
+
+/// Fixed-width per-run tally of consumed owned KeyDowns refused owner-side.
+/// The factory and every guard it installs share one tally, so counts stay
+/// cumulative across guard recreations and survive the owner's retirement.
+/// Nothing logs per row; the owner keeps its own bounded first/50th line.
+#[derive(Debug)]
+pub struct ConsumedRefusalTally {
+    counts: [AtomicU64; AdmissionRefusal::ALL.len()],
+}
+
+impl Default for ConsumedRefusalTally {
+    fn default() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl ConsumedRefusalTally {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count one refused hit; return this reason's cumulative count for the
+    /// owner's bounded log stride.
+    pub(crate) fn record(&self, reason: AdmissionRefusal) -> u64 {
+        self.counts[reason as usize].fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Settled snapshot in fixed reason order, zero classes omitted. Rows
+    /// carry the typed reason (no per-reason `String` allocation).
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<ConsumedRefusalCount> {
+        AdmissionRefusal::ALL
+            .iter()
+            .filter_map(|reason| {
+                let count = self.counts[*reason as usize].load(Ordering::SeqCst);
+                (count > 0).then_some(ConsumedRefusalCount {
+                    reason: *reason,
+                    count,
+                })
+            })
+            .collect()
+    }
+}
+
 pub struct TapTileFactory {
     modifier: ProbeModifier,
     bindings: Vec<TileBinding>,
@@ -463,12 +519,13 @@ pub struct TapTileFactory {
     /// plain data, consulted outside the callback only.
     topology: Option<Arc<TopologyContextStore>>,
     /// Consumed exact-chord KeyDowns refused owner-side after suppression
-    /// (never actions, never effects). Rate-limited logging stays in
-    /// `note_consumed_refusal`; this shared total is the exact stop count.
-    consumed_refused: Arc<AtomicU64>,
+    /// (never actions, never effects), tallied by exact reason. Rate-limited
+    /// logging stays in `note_consumed_refusal`; this shared tally is the
+    /// exact stop count across every guard recreation.
+    consumed_refusals: Arc<ConsumedRefusalTally>,
     /// Matched tap edges left in an owner channel when a guard was retired
-    /// or the source stopped (never triaged). Read with the consumed-refused
-    /// total so every matched edge has exactly one terminal bucket.
+    /// or the source stopped (never triaged). Read with the consumed-refusal
+    /// rows so every matched edge has exactly one terminal bucket.
     unhandled_edges: Arc<AtomicU64>,
     /// Tile drag-preview Escape watch (`None` = unset: every non-drag
     /// caller): while the flag reads true, an otherwise-unmatched Escape
@@ -494,7 +551,7 @@ impl TapTileFactory {
             bindings,
             refusal: Arc::new(Mutex::new(None)),
             gated_ms: Arc::new(AtomicU64::new(0)),
-            consumed_refused: Arc::new(AtomicU64::new(0)),
+            consumed_refusals: Arc::new(ConsumedRefusalTally::new()),
             unhandled_edges: Arc::new(AtomicU64::new(0)),
             stall_once_ms: 0,
             report: Arc::new(Mutex::new(crate::ffi::TapSourceReport {
@@ -671,13 +728,13 @@ impl TapTileFactory {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Exact consumed-then-refused KeyDown edges (owner-side, after
-    /// suppression): cumulative across guard recreations and readable after
-    /// the input owner retires. Counts only; the bounded per-event log
-    /// stays in `note_consumed_refusal`.
+    /// Nonzero consumed-refusal rows (owner-side, after suppression),
+    /// cumulative across guard recreations and readable after the input
+    /// owner retires. The stop summary samples this once; the bounded
+    /// per-reason log stays in `note_consumed_refusal`.
     #[must_use]
-    pub fn consumed_refused(&self) -> u64 {
-        self.consumed_refused.load(Ordering::SeqCst)
+    pub fn consumed_refusals(&self) -> Vec<ConsumedRefusalCount> {
+        self.consumed_refusals.snapshot()
     }
 
     /// Matched tap edges left in an owner channel when a guard was retired
@@ -713,7 +770,7 @@ impl InputSourceFactory for TapTileFactory {
             refusal: Arc::clone(&self.refusal),
             gated_ms: Arc::clone(&self.gated_ms),
             report: Arc::clone(&self.report),
-            consumed_refused: Arc::clone(&self.consumed_refused),
+            consumed_refusals: Arc::clone(&self.consumed_refusals),
             unhandled_edges: Arc::clone(&self.unhandled_edges),
             carried: crate::ffi::TapSourceReport {
                 matched: 0,
@@ -779,10 +836,10 @@ struct TapTileSource {
     /// each consumed hit refuses owner-side below without effects.
     was_ineligible: bool,
     /// Consumed-then-refused KeyDown hits (owner-side, after suppression):
-    /// exactly one shared total per refused edge, with bounded logging in
-    /// [`Self::note_consumed_refusal`] (first sighting plus every 50th;
-    /// static tokens and counts only — never keys, flags, or content).
-    consumed_refused: Arc<AtomicU64>,
+    /// exactly one tally row per refused edge, with bounded per-reason
+    /// logging in [`Self::note_consumed_refusal`] (first sighting plus every
+    /// 50th; static tokens and counts only — never keys, flags, or content).
+    consumed_refusals: Arc<ConsumedRefusalTally>,
     /// Matched tap edges left in a retired guard's channel (or this
     /// source's channel at stop) without owner-side triage. Exactly one
     /// shared total, readable after the owner retires.
@@ -810,80 +867,51 @@ pub(crate) fn consumed_hit_owned(
         .any(|spec| spec.key_code == key_code && (flags & spec.flags_mask) == spec.want_flags)
 }
 
-/// Pure drain decision for one consumed hit (no OS touch): exactly what
-/// `TapTileSource::next` applies after the pump. KeyUp hits always forward
-/// (they release held presses downstream — dropping them would wedge the
-/// orientation hold); unowned events forward, never drop (the input owner
-/// re-matches exactly and ignores them, so nothing unowned is swallowed
-/// here); owned KeyDown hits dispatch when admitted or refuse
-/// (`consumed-refused`) while the one admission cache reads denied. Returns
-/// the static outcome token; `dispatch` (plus both forwards) means the hit
-/// becomes a `RawKeyEvent`. Tokens only, never content.
-#[must_use]
-pub(crate) fn triage_consumed_hit(
-    specs: &[crate::ffi::TapChordSpec],
-    key_code: u32,
-    flags: u64,
-    down: bool,
-    admit: impl FnOnce() -> bool,
-) -> &'static str {
-    if !down {
-        return "forward-up";
-    }
-    if !consumed_hit_owned(specs, key_code, flags) {
-        return "forward-unowned";
-    }
-    if admit() {
-        "dispatch"
-    } else {
-        "consumed-refused"
-    }
-}
-
 /// Admit a dequeued owned KeyDown (owner thread only, never the callback).
+/// The cached verdict comes first; a refusal here reads no native state.
 /// A fresh grant must still name the live SLPS foreground and the typed
 /// topology must still be known. The unrestricted fixture gate bypasses
 /// the bind; its posts carry a strict per-edge oracle.
-#[must_use]
 pub(crate) fn dequeue_admission(
-    cache: &crate::input_eligibility::AdmissionCache,
+    cache: &AdmissionCache,
     live_slps: impl FnOnce() -> Option<u32>,
     topology_known: impl FnOnce() -> bool,
-) -> bool {
-    if !cache.is_eligible() {
-        return false;
-    }
+) -> Result<(), AdmissionRefusal> {
+    cache.verdict()?;
     if cache.is_unrestricted() {
-        return true;
+        return Ok(());
     }
-    crate::input_eligibility::receipt_binds_grant(cache.owner_pid(), live_slps(), topology_known())
+    crate::input_eligibility::receipt_grant_verdict(
+        cache.owner_pid(),
+        live_slps(),
+        topology_known(),
+    )
 }
 
 /// Pure channel-drain mapping for one received hit (no OS touch, no
 /// logging): the exact continue-vs-return `TapTileSource::next` applies
-/// after triage. Refused tokens drop (`None`: the caller counts the refusal
-/// and keeps pumping), while `dispatch`, `forward-up`, and `forward-unowned`
-/// become the `RawKeyEvent` the input owner re-matches exactly downstream —
-/// so a refused channel input can never escape as an action, and eligible
-/// downs plus all ups always do.
-#[must_use]
+/// after the pump. Every up and every unowned down becomes the exact
+/// `RawKeyEvent` the input owner re-matches downstream without calling
+/// admission; an owned down calls `admit` once and propagates its refusal,
+/// so a refused channel input can never escape as an action.
 pub(crate) fn drain_received_hit(
-    hit: &crate::ffi::TapHit,
-    decision: &'static str,
-) -> Option<RawKeyEvent> {
-    match decision {
-        "dispatch" | "forward-up" | "forward-unowned" => Some(RawKeyEvent {
-            kind: if hit.down {
-                TapKeyKind::KeyDown
-            } else {
-                TapKeyKind::KeyUp
-            },
-            flags: hit.flags,
-            key_code: hit.key_code,
-            tap_us: hit.tap_us,
-        }),
-        _ => None,
+    specs: &[TapChordSpec],
+    hit: &TapHit,
+    admit: impl FnOnce() -> Result<(), AdmissionRefusal>,
+) -> Result<RawKeyEvent, AdmissionRefusal> {
+    if hit.down && consumed_hit_owned(specs, hit.key_code, hit.flags) {
+        admit()?;
     }
+    Ok(RawKeyEvent {
+        kind: if hit.down {
+            TapKeyKind::KeyDown
+        } else {
+            TapKeyKind::KeyUp
+        },
+        flags: hit.flags,
+        key_code: hit.key_code,
+        tap_us: hit.tap_us,
+    })
 }
 
 /// Count and discard every hit still queued on a retired owner channel
@@ -1014,31 +1042,17 @@ impl TapTileSource {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(reason);
     }
 
-    /// Owner-side triage for one consumed hit (owner thread only, never the
-    /// callback): the fresh single admission bit plus, for a production owned
-    /// KeyDown, a post-receipt bind to the attested grant — live SLPS must
-    /// still name the NSWorkspace frontmost PID the grant checked, and the
-    /// typed topology must still be known (a grant-left invalidation denies
-    /// even before the next cadence). Same-subject scope is the original
-    /// NSWorkspace grant; no AX here. Only `dispatch`, `forward-up`, and
-    /// `forward-unowned` become `RawKeyEvent`s; `consumed-refused` drops
-    /// without effects (counted in [`Self::note_consumed_refusal`]).
-    fn triage_drain_decision(&self, hit: &TapHit) -> &'static str {
-        triage_consumed_hit(&self.specs, hit.key_code, hit.flags, hit.down, || {
-            dequeue_admission(&self.admission, live_slps_pid, || {
-                self.topology.as_ref().is_some_and(|store| store.known())
-            })
-        })
-    }
-
     /// Count one consumed-then-refused KeyDown hit with bounded logging:
-    /// the first sighting plus every 50th. Static tokens and counts only —
-    /// never keys, flags, bundles, or content. The shared total is exact
-    /// (every refusal), independent of the log stride.
-    fn note_consumed_refusal(&self, reason: &'static str) {
-        let count = self.consumed_refused.fetch_add(1, Ordering::SeqCst) + 1;
+    /// the first sighting of each reason plus every 50th. Static tokens and
+    /// per-reason counts only — never keys, flags, bundles, or content. The
+    /// shared tally is exact, independent of the log stride.
+    fn note_consumed_refusal(&self, reason: AdmissionRefusal) {
+        let count = self.consumed_refusals.record(reason);
         if count == 1 || count.is_multiple_of(50) {
-            eprintln!("tiler-macos tile-tap: {reason} (consumed-refused={count})");
+            eprintln!(
+                "tiler-macos tile-tap: consumed-refused reason={} consumed-refused-reason-count={count}",
+                reason.token()
+            );
         }
     }
 
@@ -1401,17 +1415,18 @@ impl InputSource for TapTileSource {
             }
             match self.rx.try_recv() {
                 Ok(hit) => {
-                    // Consume-first owner refusal: a consumed hit triages on
-                    // the fresh single admission cache and only `dispatch`,
-                    // `forward-up`, and `forward-unowned` become actions —
-                    // refused hits (out-of-scope, unknown topology, Secure
-                    // Input, or foreground disagreement) drop here without
-                    // effects (see `drain_received_hit`).
-                    let decision = self.triage_drain_decision(&hit);
-                    match drain_received_hit(&hit, decision) {
-                        Some(event) => return Some(event),
-                        None => {
-                            self.note_consumed_refusal(decision);
+                    // Consume-first owner refusal: a consumed hit drains on
+                    // the one admission cache; ups and unowned downs forward
+                    // unchanged, while an owned down with a refusal drops
+                    // here without effects (see `drain_received_hit`).
+                    match drain_received_hit(&self.specs, &hit, || {
+                        dequeue_admission(&self.admission, live_slps_pid, || {
+                            self.topology.as_ref().is_some_and(|store| store.known())
+                        })
+                    }) {
+                        Ok(event) => return Some(event),
+                        Err(reason) => {
+                            self.note_consumed_refusal(reason);
                             continue;
                         }
                     }

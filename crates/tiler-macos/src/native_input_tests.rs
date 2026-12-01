@@ -445,22 +445,29 @@ fn scoped_sources_start_ineligible_until_attested() {
     // session/foreground/scope/topology facts attest. The fixture uses an
     // explicit unrestricted test gate instead (known post targets with
     // strict per-edge oracle).
+    use crate::input_eligibility::AdmissionRefusal;
     let catalogue = tile_catalogue();
     let tap = TapTileFactory::new(ProbeModifier::Ctrl, catalogue).unwrap();
-    assert!(!tap.admission().is_eligible());
+    assert_eq!(
+        tap.admission().verdict(),
+        Err(AdmissionRefusal::NoAttestation)
+    );
     let scoped = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
         .with_scope(TileScope::Scoped(crate::scope::AppScope {
             allowed: vec!["com.apple.TextEdit".to_owned()],
         }));
-    assert!(!scoped.admission().is_eligible());
+    assert_eq!(
+        scoped.admission().verdict(),
+        Err(AdmissionRefusal::NoAttestation)
+    );
     // Fixture unrestricted gate: starts eligible (per-edge oracle still
     // enforced for posts; suppression bypass is explicit).
     let gate = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
         .with_unrestricted_test_gate();
     assert!(gate.admission().is_unrestricted());
-    assert!(gate.admission().is_eligible());
+    assert_eq!(gate.admission().verdict(), Ok(()));
 }
 
 #[test]
@@ -469,13 +476,13 @@ fn eligibility_cache_refuses_and_resumes_triage() {
     // (consumed hits refuse without effects — dropping them never restores
     // passthrough, which is exactly the point). A fresh eligible publish
     // resumes owner-side triage.
-    use crate::input_eligibility::AdmissionCache;
+    use crate::input_eligibility::{AdmissionCache, AdmissionRefusal};
     let cache = AdmissionCache::new_unrestricted_test_gate();
-    assert!(cache.is_eligible());
-    cache.publish(false, 4242);
-    assert!(!cache.is_eligible());
-    cache.publish(true, 4242);
-    assert!(cache.is_eligible());
+    assert_eq!(cache.verdict(), Ok(()));
+    cache.publish(Err(AdmissionRefusal::OutOfScope), 4242);
+    assert_eq!(cache.verdict(), Err(AdmissionRefusal::OutOfScope));
+    cache.publish(Ok(()), 4242);
+    assert_eq!(cache.verdict(), Ok(()));
 }
 
 #[test]
@@ -713,16 +720,19 @@ fn tap_specs_cover_every_armed_chord_through_one_gate() {
 }
 
 #[test]
-fn consume_first_triage_refuses_denied_hits_without_effects() {
+fn consume_first_drain_refuses_denied_hits_without_effects() {
     // Consume-first parity: owned chords always consume in the callback;
-    // the owner triages each consumed hit here on the one admission bit.
+    // the owner drains each consumed hit here on the one admission cache.
     // Denied downs never become actions (basic, select, send, and relative
     // shapes alike); admitted downs dispatch unchanged; unowned events
     // forward (never swallowed here); ups always forward (hold release).
     // Lock / Secure Input release is unchanged (see `gate_matrix`); the
     // callback still suppresses exact pairs (see
     // `paired_suppression_repeats_and_release`).
+    use crate::ffi::TapHit;
+    use crate::input_eligibility::AdmissionRefusal;
     use crate::input_policy::aux_flag_for;
+    use crate::runtime_backend::RawKeyEvent;
     let basic_specs = tap_specs_for(ProbeModifier::Ctrl, &tile_catalogue());
     let mut product = tile_catalogue();
     product.extend(crate::workspace_select::bindings());
@@ -741,39 +751,62 @@ fn consume_first_triage_refuses_denied_hits_without_effects() {
         (&product_specs, digit2, ctrl_flags | CG_SHIFT_BIT),
     ] {
         assert!(consumed_hit_owned(specs, key, flags));
+        let down = TapHit {
+            key_code: key,
+            down: true,
+            flags,
+            tap_us: 0,
+        };
+        let up = TapHit {
+            down: false,
+            ..down
+        };
         assert_eq!(
-            triage_consumed_hit(specs, key, flags, true, || false),
-            "consumed-refused"
+            drain_received_hit(specs, &down, || Err(AdmissionRefusal::OutOfScope)),
+            Err(AdmissionRefusal::OutOfScope)
         );
+        assert!(drain_received_hit(specs, &down, || Ok(())).is_ok());
+        // Ups short circuit before any admission read.
         assert_eq!(
-            triage_consumed_hit(specs, key, flags, true, || true),
-            "dispatch"
-        );
-        assert_eq!(
-            triage_consumed_hit(specs, key, flags, false, || panic!(
-                "up cannot reach admission"
-            )),
-            "forward-up"
+            drain_received_hit(specs, &up, || panic!("up cannot reach admission")),
+            Ok(RawKeyEvent {
+                kind: TapKeyKind::KeyUp,
+                flags,
+                key_code: key,
+                tap_us: 0,
+            })
         );
     }
     // Unowned key passes through (never swallowed here).
+    let unowned = TapHit {
+        key_code: 0x00,
+        down: true,
+        flags: ctrl_flags,
+        tap_us: 0,
+    };
     assert_eq!(
-        triage_consumed_hit(&product_specs, 0x00, ctrl_flags, true, || {
+        drain_received_hit(&product_specs, &unowned, || {
             panic!("unowned input cannot reach admission")
         }),
-        "forward-unowned"
+        Ok(RawKeyEvent {
+            kind: TapKeyKind::KeyDown,
+            flags: ctrl_flags,
+            key_code: 0x00,
+            tap_us: 0,
+        })
     );
 }
 
 #[test]
 fn drain_wiring_never_escapes_refused_hits() {
     // Production drain/channel wiring: a received channel hit flows through
-    // the real triage helper into the real drain mapping — the exact
-    // continue-vs-return `TapTileSource::next` applies after the pump.
-    // Refused hits map to `None` (the caller counts and keeps pumping, so
-    // they can never escape as actions); admitted downs and all ups map to
-    // the exact `RawKeyEvent` the input owner re-matches downstream.
+    // the real drain helper into the exact continue-vs-return
+    // `TapTileSource::next` applies after the pump. A refusal propagates
+    // (the caller counts and keeps pumping, so it can never escape as an
+    // action); admitted downs and all ups map to the exact `RawKeyEvent`
+    // the input owner re-matches downstream.
     use crate::ffi::TapHit;
+    use crate::input_eligibility::AdmissionRefusal;
     use crate::runtime_backend::RawKeyEvent;
     let basic_specs = tap_specs_for(ProbeModifier::Ctrl, &tile_catalogue());
     let mut product = tile_catalogue();
@@ -782,15 +815,14 @@ fn drain_wiring_never_escapes_refused_hits() {
     let product_specs = tap_specs_for(ProbeModifier::Ctrl, &product);
     let (ctrl_flags, _) = cg_flag_bits(ProbeModifier::Ctrl);
     let digit2 = crate::desktop_shortcuts::desktop_digit_keycode(2).unwrap();
-    let drain = |specs: &[_], key_code: u32, flags: u64, down: bool, admitted: bool| {
+    let drain = |specs: &[_], key_code: u32, flags: u64, down: bool, verdict| {
         let hit = TapHit {
             key_code,
             down,
             flags,
             tap_us: 0,
         };
-        let decision = triage_consumed_hit(specs, key_code, flags, down, || admitted);
-        (decision, drain_received_hit(&hit, decision))
+        drain_received_hit(specs, &hit, || verdict)
     };
     // Denied downs: no escape (out-of-scope, Secure Input, unknown
     // topology, or foreground disagreement).
@@ -799,17 +831,22 @@ fn drain_wiring_never_escapes_refused_hits() {
         (&basic_specs, KEY_H),
         (&product_specs, digit2),
     ] {
-        let (decision, event) = drain(specs, key, ctrl_flags, true, false);
-        assert_eq!(decision, "consumed-refused");
-        assert_eq!(event, None);
+        assert_eq!(
+            drain(
+                specs,
+                key,
+                ctrl_flags,
+                true,
+                Err(AdmissionRefusal::OutOfScope)
+            ),
+            Err(AdmissionRefusal::OutOfScope)
+        );
     }
     // Admitted downs escape with the exact edge/flags/code (basic, select).
     for (specs, key) in [(&basic_specs, KEY_H), (&product_specs, digit2)] {
-        let (decision, event) = drain(specs, key, ctrl_flags, true, true);
-        assert_eq!(decision, "dispatch");
         assert_eq!(
-            event,
-            Some(RawKeyEvent {
+            drain(specs, key, ctrl_flags, true, Ok(())),
+            Ok(RawKeyEvent {
                 kind: TapKeyKind::KeyDown,
                 flags: ctrl_flags,
                 key_code: key,
@@ -818,11 +855,15 @@ fn drain_wiring_never_escapes_refused_hits() {
         );
     }
     // Denied up still escapes as KeyUp (hold release downstream).
-    let (decision, event) = drain(&basic_specs, KEY_H, ctrl_flags, false, false);
-    assert_eq!(decision, "forward-up");
     assert_eq!(
-        event,
-        Some(RawKeyEvent {
+        drain(
+            &basic_specs,
+            KEY_H,
+            ctrl_flags,
+            false,
+            Err(AdmissionRefusal::OutOfScope)
+        ),
+        Ok(RawKeyEvent {
             kind: TapKeyKind::KeyUp,
             flags: ctrl_flags,
             key_code: KEY_H,
@@ -831,9 +872,14 @@ fn drain_wiring_never_escapes_refused_hits() {
     );
     // Unowned down escapes (never swallowed here; the input owner
     // re-matches exactly and ignores it).
-    let (decision, event) = drain(&product_specs, 0x00, ctrl_flags, true, false);
-    assert_eq!(decision, "forward-unowned");
-    assert!(event.is_some());
+    let unowned = drain(
+        &product_specs,
+        0x00,
+        ctrl_flags,
+        true,
+        Err(AdmissionRefusal::OutOfScope),
+    );
+    assert!(unowned.is_ok());
 }
 
 #[test]
@@ -847,81 +893,137 @@ fn dequeue_owned_down_rebinds_fresh_slps_to_the_grant() {
     // the unrestricted fixture/unit gate is exempt.
     use std::cell::Cell;
 
-    use crate::input_eligibility::AdmissionCache;
+    use crate::ffi::TapHit;
+    use crate::input_eligibility::{AdmissionCache, AdmissionRefusal};
+    use crate::runtime_backend::RawKeyEvent;
 
     let cache = AdmissionCache::new_scoped();
     let reads = Cell::new(0u32);
     // No grant yet: denied even with an agreeing foreground, and the
     // denied cache never reads the OS.
-    assert!(!dequeue_admission(
-        &cache,
-        || {
-            reads.set(reads.get() + 1);
-            Some(4242)
-        },
-        || true,
-    ));
+    assert_eq!(
+        dequeue_admission(
+            &cache,
+            || {
+                reads.set(reads.get() + 1);
+                Some(4242)
+            },
+            || true,
+        ),
+        Err(AdmissionRefusal::NoAttestation)
+    );
     assert_eq!(reads.get(), 0, "denied cache reads no foreground");
-    cache.publish(true, 4242);
-    assert!(cache.is_eligible(), "grant still fresh at dequeue");
+    cache.publish(Ok(()), 4242);
+    assert_eq!(cache.verdict(), Ok(()), "grant still fresh at dequeue");
     // Old eligible control: the grant's own foreground still dispatches.
-    assert!(dequeue_admission(&cache, || Some(4242), || true));
+    assert_eq!(dequeue_admission(&cache, || Some(4242), || true), Ok(()));
     // Same fresh cache, foreground moved: the queued owned down refuses.
-    assert!(!dequeue_admission(&cache, || Some(9999), || true));
+    assert_eq!(
+        dequeue_admission(&cache, || Some(9999), || true),
+        Err(AdmissionRefusal::ReceiptForegroundChanged)
+    );
     // Unreadable and reserved foregrounds never match a valid grant.
-    assert!(!dequeue_admission(&cache, || None, || true));
-    assert!(!dequeue_admission(&cache, || Some(0), || true));
-    assert!(!dequeue_admission(&cache, || Some(1), || true));
+    assert_eq!(
+        dequeue_admission(&cache, || None, || true),
+        Err(AdmissionRefusal::ReceiptForegroundUnknown)
+    );
+    assert_eq!(
+        dequeue_admission(&cache, || Some(0), || true),
+        Err(AdmissionRefusal::ReceiptForegroundUnknown)
+    );
+    assert_eq!(
+        dequeue_admission(&cache, || Some(1), || true),
+        Err(AdmissionRefusal::ReceiptForegroundUnknown)
+    );
     // A grant naming a reserved PID never authorizes an owned down.
     let reserved = AdmissionCache::new_scoped();
-    reserved.publish(true, 1);
-    assert!(!dequeue_admission(&reserved, || Some(1), || true));
+    reserved.publish(Ok(()), 1);
+    assert_eq!(
+        dequeue_admission(&reserved, || Some(1), || true),
+        Err(AdmissionRefusal::ReceiptGrantPidInvalid)
+    );
     // The fresh read happens exactly once per dequeued owned down.
     let reads = Cell::new(0u32);
-    assert!(!dequeue_admission(
-        &cache,
-        || {
-            reads.set(reads.get() + 1);
-            Some(9999)
-        },
-        || true,
-    ));
+    assert_eq!(
+        dequeue_admission(
+            &cache,
+            || {
+                reads.set(reads.get() + 1);
+                Some(9999)
+            },
+            || true,
+        ),
+        Err(AdmissionRefusal::ReceiptForegroundChanged)
+    );
     assert_eq!(reads.get(), 1);
     // Grant-left topology invalidation denies at dequeue.
-    assert!(!dequeue_admission(&cache, || Some(4242), || false));
+    assert_eq!(
+        dequeue_admission(&cache, || Some(4242), || false),
+        Err(AdmissionRefusal::ReceiptTopologyUnknown)
+    );
     // The same decision drives the effect path: moved foreground refuses,
     // agreeing foreground dispatches.
     let specs = tap_specs_for(ProbeModifier::Ctrl, &tile_catalogue());
     let (ctrl_flags, _) = cg_flag_bits(ProbeModifier::Ctrl);
+    let hit = TapHit {
+        key_code: KEY_H,
+        down: true,
+        flags: ctrl_flags,
+        tap_us: 0,
+    };
     let decision = |live_slps| {
-        triage_consumed_hit(&specs, KEY_H, ctrl_flags, true, || {
+        drain_received_hit(&specs, &hit, || {
             dequeue_admission(&cache, || live_slps, || true)
         })
     };
-    assert_eq!(decision(Some(9999)), "consumed-refused");
-    assert_eq!(decision(Some(4242)), "dispatch");
+    assert_eq!(
+        decision(Some(9999)),
+        Err(AdmissionRefusal::ReceiptForegroundChanged)
+    );
+    assert_eq!(
+        decision(Some(4242)),
+        Ok(RawKeyEvent {
+            kind: TapKeyKind::KeyDown,
+            flags: ctrl_flags,
+            key_code: KEY_H,
+            tap_us: 0,
+        })
+    );
     // Configured unscoped production runs take the same bind.
     let unscoped = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
         .with_scope(TileScope::Unscoped { excluded: vec![] });
     let unscoped_cache = unscoped.admission();
     assert!(!unscoped_cache.is_unrestricted());
-    unscoped_cache.publish(true, 4242);
-    assert!(unscoped_cache.is_eligible(), "grant still fresh at dequeue");
-    assert!(!dequeue_admission(&unscoped_cache, || Some(9999), || true));
-    assert!(dequeue_admission(&unscoped_cache, || Some(4242), || true));
+    unscoped_cache.publish(Ok(()), 4242);
+    assert_eq!(
+        unscoped_cache.verdict(),
+        Ok(()),
+        "grant still fresh at dequeue"
+    );
+    assert_eq!(
+        dequeue_admission(&unscoped_cache, || Some(9999), || true),
+        Err(AdmissionRefusal::ReceiptForegroundChanged)
+    );
+    assert_eq!(
+        dequeue_admission(&unscoped_cache, || Some(4242), || true),
+        Ok(())
+    );
     // The unrestricted fixture/unit gate is exempt, and therefore reads no
     // foreground (its posts carry a strict per-edge oracle).
     let gate = AdmissionCache::new_unrestricted_test_gate();
     let reads = Cell::new(0u32);
-    assert!(dequeue_admission(
-        &gate,
-        || {
-            reads.set(reads.get() + 1);
-            None
-        },
-        || false,
-    ));
+    assert_eq!(
+        dequeue_admission(
+            &gate,
+            || {
+                reads.set(reads.get() + 1);
+                None
+            },
+            || false,
+        ),
+        Ok(())
+    );
     assert_eq!(reads.get(), 0, "fixture gate reads no foreground");
 }
 
@@ -929,13 +1031,115 @@ fn dequeue_owned_down_rebinds_fresh_slps_to_the_grant() {
 fn factory_wires_one_admission_cache() {
     // The cutover: one cache for every armed chord, denied until attested;
     // the fixture gate arms the same single cache.
+    use crate::input_eligibility::AdmissionRefusal;
     let tap = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue()).unwrap();
-    assert!(!tap.admission().is_eligible());
-    tap.admission().publish(true, 4242);
-    assert!(tap.admission().is_eligible());
+    assert_eq!(
+        tap.admission().verdict(),
+        Err(AdmissionRefusal::NoAttestation)
+    );
+    tap.admission().publish(Ok(()), 4242);
+    assert_eq!(tap.admission().verdict(), Ok(()));
     let gate = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
         .unwrap()
         .with_unrestricted_test_gate();
     assert!(gate.admission().is_unrestricted());
-    assert!(gate.admission().is_eligible());
+    assert_eq!(gate.admission().verdict(), Ok(()));
+}
+
+#[test]
+fn typed_consumed_refusals_split_shared_tally_and_join_partition() {
+    // Rejection reasons survive the real drain/dequeue path and the real
+    // shared tally: repeated cache denials and one changed foreground stay
+    // distinct rows, with fixed JSON tokens and one edge-count partition.
+    use crate::ffi::TapHit;
+    use crate::input_eligibility::{AdmissionCache, AdmissionRefusal};
+    use crate::native_input::{ConsumedRefusalCount, ConsumedRefusalTally, TapEdgeTally};
+
+    let specs = tap_specs_for(ProbeModifier::Ctrl, &tile_catalogue());
+    let (ctrl_flags, _) = cg_flag_bits(ProbeModifier::Ctrl);
+    let down = TapHit {
+        key_code: KEY_H,
+        down: true,
+        flags: ctrl_flags,
+        tap_us: 0,
+    };
+    let tally = ConsumedRefusalTally::new();
+
+    let denied = AdmissionCache::new_scoped();
+    denied.publish_at_ms(Err(AdmissionRefusal::OutOfScope), 4242, 0);
+    for _ in 0..2 {
+        let reason = drain_received_hit(&specs, &down, || {
+            dequeue_admission(
+                &denied,
+                || panic!("denied cache cannot read SLPS"),
+                || panic!("denied cache cannot read topology"),
+            )
+        })
+        .expect_err("owned down with a cached refusal");
+        tally.record(reason);
+    }
+
+    let granted = AdmissionCache::new_scoped();
+    granted.publish(Ok(()), 4242);
+    let reason = drain_received_hit(&specs, &down, || {
+        dequeue_admission(&granted, || Some(9999), || true)
+    })
+    .expect_err("foreground moved since the grant");
+    tally.record(reason);
+
+    let rows = tally.snapshot();
+    assert_eq!(
+        rows,
+        vec![
+            ConsumedRefusalCount {
+                reason: AdmissionRefusal::OutOfScope,
+                count: 2,
+            },
+            ConsumedRefusalCount {
+                reason: AdmissionRefusal::ReceiptForegroundChanged,
+                count: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        serde_json::to_string(&rows).unwrap(),
+        "[{\"reason\":\"out-of-scope\",\"count\":2},{\"reason\":\"receipt-foreground-changed\",\"count\":1}]"
+    );
+
+    // Ups and unowned downs still forward without reaching admission or the
+    // tally; independent channel loss remains a separate partition bucket.
+    let up = TapHit {
+        down: false,
+        ..down
+    };
+    assert!(drain_received_hit(&specs, &up, || panic!("up cannot reach admission")).is_ok());
+    let unowned = TapHit {
+        key_code: 0x00,
+        ..down
+    };
+    assert!(
+        drain_received_hit(&specs, &unowned, || {
+            panic!("unowned down cannot reach admission")
+        })
+        .is_ok()
+    );
+    assert_eq!(tally.snapshot(), rows);
+
+    let consumed_refused = rows
+        .iter()
+        .fold(0u64, |total, row| total.saturating_add(row.count));
+    assert_eq!(consumed_refused, 3);
+    let channel_dropped = 4u64;
+    let joined = TapEdgeTally {
+        matched: 9 + 7 + consumed_refused + channel_dropped,
+        dispatched: 9,
+        ignored: 7,
+        consumed_refused,
+        channel_dropped,
+        unhandled: 0,
+        dispatch_closed: 0,
+    };
+    assert!(joined.reconciled());
+    assert_eq!(joined.consumed_refused, consumed_refused);
+    assert_eq!(joined.channel_dropped, 4);
 }

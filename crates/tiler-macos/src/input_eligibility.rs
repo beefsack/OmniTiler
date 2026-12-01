@@ -58,9 +58,11 @@
 
 use std::sync::{
     LazyLock, Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 /// How often the owner re-attests (upper bound between cheap attest reads).
 pub const ATTEST_CADENCE: Duration = Duration::from_millis(250);
@@ -71,6 +73,72 @@ pub const STALE_AFTER: Duration = Duration::from_millis(500);
 /// input admission gate: an absent or lagging publisher cannot deny an
 /// armed chord.
 pub const FACTS_TTL: Duration = Duration::from_millis(2000);
+
+/// Bounded reason one consumed owned KeyDown is refused at cached attest,
+/// owner dequeue, or receipt bind. Fixed diagnostic vocabulary: no key,
+/// flag, bundle, PID, or free-form error text ever appears in a log or a
+/// serialized tally row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u8)]
+pub enum AdmissionRefusal {
+    NoAttestation,
+    GrantExpired,
+    SessionNotUnlocked,
+    SecureInputActive,
+    LockScreen,
+    FrontmostUnknown,
+    ForegroundDisagreement,
+    OutOfScope,
+    TopologyUnknown,
+    ReceiptGrantPidInvalid,
+    ReceiptForegroundUnknown,
+    ReceiptForegroundChanged,
+    ReceiptTopologyUnknown,
+}
+
+impl AdmissionRefusal {
+    /// Every reason in fixed discriminant/tally order.
+    pub const ALL: [Self; 13] = [
+        Self::NoAttestation,
+        Self::GrantExpired,
+        Self::SessionNotUnlocked,
+        Self::SecureInputActive,
+        Self::LockScreen,
+        Self::FrontmostUnknown,
+        Self::ForegroundDisagreement,
+        Self::OutOfScope,
+        Self::TopologyUnknown,
+        Self::ReceiptGrantPidInvalid,
+        Self::ReceiptForegroundUnknown,
+        Self::ReceiptForegroundChanged,
+        Self::ReceiptTopologyUnknown,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Fixed sanitized token for the bounded log line and serialized rows.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::NoAttestation => "no-attestation",
+            Self::GrantExpired => "grant-expired",
+            Self::SessionNotUnlocked => "session-not-unlocked",
+            Self::SecureInputActive => "secure-input-active",
+            Self::LockScreen => "lock-screen",
+            Self::FrontmostUnknown => "frontmost-unknown",
+            Self::ForegroundDisagreement => "foreground-disagreement",
+            Self::OutOfScope => "out-of-scope",
+            Self::TopologyUnknown => "topology-unknown",
+            Self::ReceiptGrantPidInvalid => "receipt-grant-pid-invalid",
+            Self::ReceiptForegroundUnknown => "receipt-foreground-unknown",
+            Self::ReceiptForegroundChanged => "receipt-foreground-changed",
+            Self::ReceiptTopologyUnknown => "receipt-topology-unknown",
+        }
+    }
+}
 
 /// Immutable monotonic origin for cache deadlines and publisher timestamps.
 fn origin() -> &'static Instant {
@@ -118,38 +186,38 @@ pub struct AttestSnapshot {
     pub topology_known: bool,
 }
 
-/// Pure admission verdict over one snapshot. Denies (all with static
-/// tokens): locked/unknown session, known-active Secure Input, lock screen,
+/// Pure admission verdict over one snapshot. Denies with fixed reasons:
+/// locked/unknown session, known-active Secure Input, lock screen,
 /// unreadable frontmost identity, SLPS/NSWorkspace disagreement,
 /// out-of-scope, and unknown topology. Known fullscreen, empty current
 /// Spaces, and an absent/lagging AX focus do not deny an armed chord.
-pub fn attest_verdict(s: &AttestSnapshot) -> Result<(), &'static str> {
+pub fn attest_verdict(s: &AttestSnapshot) -> Result<(), AdmissionRefusal> {
     if !s.session_unlocked {
-        return Err("session-not-unlocked");
+        return Err(AdmissionRefusal::SessionNotUnlocked);
     }
     if s.secure_active == Some(true) {
-        return Err("secure-input-active");
+        return Err(AdmissionRefusal::SecureInputActive);
     }
     if s.lock_screen {
-        return Err("lock-screen");
+        return Err(AdmissionRefusal::LockScreen);
     }
-    let frontmost = s.frontmost_pid.ok_or("frontmost-unknown")?;
+    let frontmost = s.frontmost_pid.ok_or(AdmissionRefusal::FrontmostUnknown)?;
     if frontmost <= 1 || !s.frontmost_bundle_known {
-        return Err("frontmost-unknown");
+        return Err(AdmissionRefusal::FrontmostUnknown);
     }
     if s.slps_pid != Some(frontmost) {
-        return Err("foreground-disagreement");
+        return Err(AdmissionRefusal::ForegroundDisagreement);
     }
     if frontmost == s.own_pid || !s.scope_allowed {
-        return Err("out-of-scope");
+        return Err(AdmissionRefusal::OutOfScope);
     }
     if !s.topology_known {
-        return Err("topology-unknown");
+        return Err(AdmissionRefusal::TopologyUnknown);
     }
     Ok(())
 }
 
-/// Owner-side post-receipt bind for one scoped consumed owned KeyDown
+/// Owner-side post-receipt verdict for one scoped consumed owned KeyDown
 /// (no AX, owner thread only): the cache grant names the NSWorkspace
 /// frontmost PID whose bundle passed `allows_effect` at attest time, and
 /// the live SLPS front PID must still agree with that SAME grant. A queued
@@ -158,13 +226,25 @@ pub fn attest_verdict(s: &AttestSnapshot) -> Result<(), &'static str> {
 /// topology invalidation also denies at receipt even while the cache is
 /// still fresh, until the next readable publication republishes.
 /// The unrestricted fixture gate bypasses this bind (per-edge oracle).
-#[must_use]
-pub fn receipt_binds_grant(
+pub fn receipt_grant_verdict(
     granted_pid: u32,
     live_slps_pid: Option<u32>,
     topology_known: bool,
-) -> bool {
-    granted_pid > 1 && live_slps_pid == Some(granted_pid) && topology_known
+) -> Result<(), AdmissionRefusal> {
+    if granted_pid <= 1 {
+        return Err(AdmissionRefusal::ReceiptGrantPidInvalid);
+    }
+    match live_slps_pid {
+        None | Some(0..=1) => return Err(AdmissionRefusal::ReceiptForegroundUnknown),
+        Some(pid) if pid != granted_pid => {
+            return Err(AdmissionRefusal::ReceiptForegroundChanged);
+        }
+        Some(_) => {}
+    }
+    if !topology_known {
+        return Err(AdmissionRefusal::ReceiptTopologyUnknown);
+    }
+    Ok(())
 }
 
 /// Typed current-topology store shared by the tile loop (publisher), the
@@ -233,33 +313,38 @@ impl TopologyContextStore {
 /// Lock-free admission cache published by the input owner from fresh
 /// attests and read back owner-side after suppression (the tap callback
 /// never touches it; only the owner thread and tests read it). Starts
-/// denied until attested. `unrestricted_test_gate` (input-session fixture
-/// only) bypasses scope/topology for known post targets with a strict
-/// per-edge oracle; normal tile never sets it.
+/// denied with [`AdmissionRefusal::NoAttestation`] until attested.
+/// `unrestricted_test_gate` (input-session fixture only) bypasses scope,
+/// topology, and deadline for known post targets with a strict per-edge
+/// oracle; normal tile never sets it.
 ///
-/// Owner-triage contract: [`is_eligible`] performs atomics plus one
+/// Owner-triage contract: [`Self::verdict`] performs atomics plus one
 /// monotonic clock read only — no `Mutex`, no allocation, no OS/AX/NS
 /// calls, no logging. Publish ordering is deny-first / release-last:
-/// revoking stores `eligible=false` BEFORE the deadline/PID, while granting
-/// stores the PID and deadline BEFORE `eligible=true`, so triage never
-/// observes a torn eligible PID/deadline.
+/// revoking stores the refusal index BEFORE the deadline/PID, while
+/// granting stores the PID and deadline BEFORE the grant sentinel, so
+/// triage never observes a torn eligible PID/deadline.
 #[derive(Debug)]
 pub struct AdmissionCache {
-    eligible: AtomicBool,
+    /// `u8::MAX` while granted; otherwise an `AdmissionRefusal` ALL index.
+    state: AtomicU8,
     owner_pid: AtomicU32,
     /// Absolute monotonic deadline (ms since the eligibility origin) while
-    /// granted; 0 while denied. Written before `eligible=true` on grant and
-    /// after `eligible=false` on revoke.
+    /// granted; 0 while denied. Written before the grant sentinel and
+    /// after a refusal state store.
     expires_ms: AtomicU64,
     unrestricted_test_gate: bool,
 }
 
 impl AdmissionCache {
-    /// Normal scoped source: starts denied (deadline 0) until attested.
+    /// Sentinel reserved for a grant (never an ALL index).
+    const GRANT: u8 = u8::MAX;
+
+    /// Normal scoped source: starts denied until attested.
     #[must_use]
     pub fn new_scoped() -> Self {
         Self {
-            eligible: AtomicBool::new(false),
+            state: AtomicU8::new(AdmissionRefusal::NoAttestation.index() as u8),
             owner_pid: AtomicU32::new(0),
             expires_ms: AtomicU64::new(0),
             unrestricted_test_gate: false,
@@ -267,12 +352,12 @@ impl AdmissionCache {
     }
 
     /// Fixture-only unrestricted test gate (input-session known post targets
-    /// with strict per-edge oracle). Starts eligible; normal tile must never
+    /// with strict per-edge oracle). Starts granted; normal tile must never
     /// use this.
     #[must_use]
     pub fn new_unrestricted_test_gate() -> Self {
         Self {
-            eligible: AtomicBool::new(true),
+            state: AtomicU8::new(Self::GRANT),
             owner_pid: AtomicU32::new(0),
             // No deadline needed (bypasses staleness), but keep it fresh.
             expires_ms: AtomicU64::new(u64::MAX),
@@ -286,50 +371,56 @@ impl AdmissionCache {
         self.unrestricted_test_gate
     }
 
-    /// Publish a fresh attest at the current clock (owner thread only).
-    /// Deny-first: revoking clears `eligible` BEFORE the deadline/PID;
-    /// granting stores PID and deadline BEFORE `eligible`.
-    pub fn publish(&self, eligible: bool, pid: u32) {
-        self.publish_at_ms(eligible, pid, now_ms());
+    /// Publish a fresh attest verdict at the current clock (owner thread
+    /// only). Deny-first: a refusal clears the grant BEFORE deadline/PID;
+    /// a grant stores PID and deadline BEFORE the grant sentinel.
+    pub fn publish(&self, verdict: Result<(), AdmissionRefusal>, pid: u32) {
+        self.publish_at_ms(verdict, pid, now_ms());
     }
 
     /// Publish at an explicit millisecond clock (deterministic tests and
     /// single-publisher owner attests; same deny-first/release-last order).
-    pub fn publish_at_ms(&self, eligible: bool, pid: u32, now_ms: u64) {
-        if !eligible {
-            self.eligible.store(false, Ordering::SeqCst);
-            self.owner_pid.store(pid, Ordering::SeqCst);
-            self.expires_ms.store(0, Ordering::SeqCst);
-        } else {
-            self.owner_pid.store(pid, Ordering::SeqCst);
-            self.expires_ms.store(
-                now_ms.saturating_add(STALE_AFTER.as_millis() as u64),
-                Ordering::SeqCst,
-            );
-            self.eligible.store(true, Ordering::SeqCst);
+    pub fn publish_at_ms(&self, verdict: Result<(), AdmissionRefusal>, pid: u32, now_ms: u64) {
+        match verdict {
+            Err(reason) => {
+                self.state.store(reason.index() as u8, Ordering::SeqCst);
+                self.owner_pid.store(pid, Ordering::SeqCst);
+                self.expires_ms.store(0, Ordering::SeqCst);
+            }
+            Ok(()) => {
+                self.owner_pid.store(pid, Ordering::SeqCst);
+                self.expires_ms.store(
+                    now_ms.saturating_add(STALE_AFTER.as_millis() as u64),
+                    Ordering::SeqCst,
+                );
+                self.state.store(Self::GRANT, Ordering::SeqCst);
+            }
         }
     }
 
-    /// Owner-triage read at the current clock: eligible AND unexpired.
+    /// Owner-triage verdict at the current clock: grant only while unexpired.
     /// Atomics plus one monotonic clock read only. The unrestricted test
     /// gate bypasses the deadline (fixture posts are per-edge oracle-gated).
-    #[must_use]
-    pub fn is_eligible(&self) -> bool {
-        self.is_eligible_at_ms(now_ms())
+    pub fn verdict(&self) -> Result<(), AdmissionRefusal> {
+        self.verdict_at_ms(now_ms())
     }
 
-    /// Eligibility read at an explicit millisecond clock (fake-clock
-    /// testable, no sleeps; owner triage uses [`Self::is_eligible`]).
-    #[must_use]
-    pub fn is_eligible_at_ms(&self, now_ms: u64) -> bool {
-        if self.unrestricted_test_gate {
-            return self.eligible.load(Ordering::SeqCst);
+    /// Verdict at an explicit millisecond clock (fake-clock testable, no
+    /// sleeps; owner triage uses [`Self::verdict`]).
+    pub fn verdict_at_ms(&self, now_ms: u64) -> Result<(), AdmissionRefusal> {
+        let state = self.state.load(Ordering::SeqCst);
+        if state != Self::GRANT {
+            return Err(AdmissionRefusal::ALL[usize::from(state)]);
         }
-        if !self.eligible.load(Ordering::SeqCst) {
-            return false;
+        if self.unrestricted_test_gate {
+            return Ok(());
         }
         let expires = self.expires_ms.load(Ordering::SeqCst);
-        expires != 0 && now_ms <= expires
+        if expires != 0 && now_ms <= expires {
+            Ok(())
+        } else {
+            Err(AdmissionRefusal::GrantExpired)
+        }
     }
 
     /// Owner PID of the last attest (0 when never attested).
@@ -378,33 +469,39 @@ mod tests {
         let store = TopologyContextStore::new();
         let mut s = snapshot();
         s.topology_known = store.known();
-        assert_eq!(attest_verdict(&s).unwrap_err(), "topology-unknown");
+        assert_eq!(
+            attest_verdict(&s).unwrap_err(),
+            AdmissionRefusal::TopologyUnknown
+        );
         store.publish_context(vec![11, 22], 9);
         s.topology_known = store.known();
         assert!(attest_verdict(&s).is_ok());
         store.invalidate_context();
         s.topology_known = store.known();
-        assert_eq!(attest_verdict(&s).unwrap_err(), "topology-unknown");
+        assert_eq!(
+            attest_verdict(&s).unwrap_err(),
+            AdmissionRefusal::TopologyUnknown
+        );
         // The revision survives invalidation (dependants see the same
         // topology epoch until a good snapshot republishes).
         assert_eq!(store.context(), (Vec::new(), 9));
     }
 
     #[test]
-    fn unsafe_live_contexts_deny() {
+    fn unsafe_live_contexts_deny_with_exact_reasons() {
         // Locked/unknown session, known-active Secure Input, lock screen,
         // unreadable or disagreeing foreground identity, and out-of-scope
-        // frontmost all deny the one admission verdict.
-        for name in [
-            "session",
-            "secure",
-            "lock",
-            "frontmost-none",
-            "frontmost-low",
-            "bundle-unknown",
-            "slps",
-            "scope",
-            "own-process",
+        // frontmost all deny with their own fixed reason.
+        for (name, reason) in [
+            ("session", AdmissionRefusal::SessionNotUnlocked),
+            ("secure", AdmissionRefusal::SecureInputActive),
+            ("lock", AdmissionRefusal::LockScreen),
+            ("frontmost-none", AdmissionRefusal::FrontmostUnknown),
+            ("frontmost-low", AdmissionRefusal::FrontmostUnknown),
+            ("bundle-unknown", AdmissionRefusal::FrontmostUnknown),
+            ("slps", AdmissionRefusal::ForegroundDisagreement),
+            ("scope", AdmissionRefusal::OutOfScope),
+            ("own-process", AdmissionRefusal::OutOfScope),
         ] {
             let mut s = snapshot();
             match name {
@@ -419,63 +516,113 @@ mod tests {
                 "own-process" => s.own_pid = 4242,
                 _ => unreachable!("admission denial case"),
             }
-            assert!(attest_verdict(&s).is_err(), "{name}");
+            assert_eq!(attest_verdict(&s), Err(reason), "{name}");
         }
         // Unknown Secure Input proceeds (existing contract); known full
         // screen is not a veto on an explicit command.
         let mut s = snapshot();
         s.secure_active = None;
-        assert!(attest_verdict(&s).is_ok());
+        assert_eq!(attest_verdict(&s), Ok(()));
     }
 
     #[test]
-    fn queued_hit_after_foreground_change_fails_receipt_bind() {
+    fn queued_hit_after_foreground_change_fails_receipt_grant() {
         // Grant published for NSWorkspace PID 4242 at t0; the hit is
         // received while the cache is still fresh (no cadence refresh), but
-        // SLPS now fronts 9999. The receipt bind must deny it — the old
+        // SLPS now fronts 9999. The receipt verdict must deny it — the old
         // subject's scope cannot authorize the new foreground.
         let cache = AdmissionCache::new_scoped();
-        cache.publish_at_ms(true, 4242, 10_000);
-        assert!(cache.is_eligible_at_ms(10_100), "within STALE_AFTER");
+        cache.publish_at_ms(Ok(()), 4242, 10_000);
+        assert_eq!(cache.verdict_at_ms(10_100), Ok(()), "within STALE_AFTER");
         assert_eq!(cache.owner_pid(), 4242);
-        assert!(receipt_binds_grant(cache.owner_pid(), Some(4242), true));
-        assert!(
-            !receipt_binds_grant(cache.owner_pid(), Some(9999), true),
+        assert_eq!(
+            receipt_grant_verdict(cache.owner_pid(), Some(4242), true),
+            Ok(())
+        );
+        assert_eq!(
+            receipt_grant_verdict(cache.owner_pid(), Some(9999), true),
+            Err(AdmissionRefusal::ReceiptForegroundChanged),
             "foreground changed since grant: no second subject"
         );
-        assert!(
-            !receipt_binds_grant(cache.owner_pid(), None, true),
+        assert_eq!(
+            receipt_grant_verdict(cache.owner_pid(), None, true),
+            Err(AdmissionRefusal::ReceiptForegroundUnknown),
             "unreadable live foreground denies"
         );
+        assert_eq!(
+            receipt_grant_verdict(cache.owner_pid(), Some(1), true),
+            Err(AdmissionRefusal::ReceiptForegroundUnknown),
+            "reserved live foreground denies"
+        );
         // Topology invalidated after the grant (cache still fresh): deny.
-        assert!(
-            !receipt_binds_grant(cache.owner_pid(), Some(4242), false),
+        assert_eq!(
+            receipt_grant_verdict(cache.owner_pid(), Some(4242), false),
+            Err(AdmissionRefusal::ReceiptTopologyUnknown),
             "grant-left topology invalidation denies at receipt"
         );
-        // No usable grant PID.
-        assert!(!receipt_binds_grant(0, Some(0), true));
-        assert!(!receipt_binds_grant(1, Some(1), true));
+        // No usable grant PID (checked before the live foreground).
+        assert_eq!(
+            receipt_grant_verdict(0, None, false),
+            Err(AdmissionRefusal::ReceiptGrantPidInvalid)
+        );
+        assert_eq!(
+            receipt_grant_verdict(1, Some(9999), false),
+            Err(AdmissionRefusal::ReceiptGrantPidInvalid)
+        );
     }
 
     #[test]
     fn cache_starts_denied_and_fake_clock_staleness_denies_without_sleeps() {
         let cache = AdmissionCache::new_scoped();
-        assert!(!cache.is_eligible_at_ms(1_000));
-        cache.publish_at_ms(true, 4242, 1_000);
-        assert!(cache.is_eligible_at_ms(1_000));
-        assert!(cache.is_eligible_at_ms(1_499));
+        assert_eq!(
+            cache.verdict_at_ms(1_000),
+            Err(AdmissionRefusal::NoAttestation),
+            "no attest yet"
+        );
+        cache.publish_at_ms(Ok(()), 4242, 1_000);
+        assert_eq!(cache.verdict_at_ms(1_000), Ok(()));
+        assert_eq!(cache.verdict_at_ms(1_499), Ok(()));
         // Past the 500ms gate the same publish denies — no sleep needed.
-        assert!(!cache.is_eligible_at_ms(1_501));
+        assert_eq!(
+            cache.verdict_at_ms(1_501),
+            Err(AdmissionRefusal::GrantExpired)
+        );
         assert_eq!(cache.owner_pid(), 4242);
         // Fresh evidence for the same PID recovers an expired grant.
-        cache.publish_at_ms(true, 4242, 1_100);
-        assert!(cache.is_eligible_at_ms(1_501));
-        cache.publish_at_ms(false, 4242, 1_100);
-        assert!(!cache.is_eligible_at_ms(1_100));
-        // Unrestricted test gate starts eligible and bypasses the deadline.
+        cache.publish_at_ms(Ok(()), 4242, 1_100);
+        assert_eq!(cache.verdict_at_ms(1_501), Ok(()));
+        // A refused attest publishes its exact reason and clears the grant.
+        cache.publish_at_ms(Err(AdmissionRefusal::OutOfScope), 4242, 1_100);
+        assert_eq!(
+            cache.verdict_at_ms(1_100),
+            Err(AdmissionRefusal::OutOfScope)
+        );
+        // Unrestricted test gate starts granted and bypasses the deadline.
         let gate = AdmissionCache::new_unrestricted_test_gate();
         assert!(gate.is_unrestricted());
-        assert!(gate.is_eligible_at_ms(u64::MAX));
+        assert_eq!(gate.verdict_at_ms(u64::MAX), Ok(()));
+        gate.publish_at_ms(Err(AdmissionRefusal::SecureInputActive), 0, 0);
+        assert_eq!(
+            gate.verdict_at_ms(u64::MAX),
+            Err(AdmissionRefusal::SecureInputActive),
+            "fixture gate still reports an explicitly published reason"
+        );
+    }
+
+    #[test]
+    fn refusal_tokens_match_fixed_json_vocabulary() {
+        assert_eq!(AdmissionRefusal::ALL.len(), 13);
+        for (index, reason) in AdmissionRefusal::ALL.iter().enumerate() {
+            assert_eq!(reason.index(), index);
+            assert_eq!(
+                serde_json::to_string(reason).unwrap(),
+                format!("\"{}\"", reason.token())
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&AdmissionRefusal::ReceiptForegroundChanged).unwrap(),
+            "\"receipt-foreground-changed\""
+        );
     }
 
     #[test]

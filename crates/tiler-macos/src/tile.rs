@@ -515,6 +515,11 @@ pub struct TileOutcome {
     pub input_dispatched: u64,
     /// Consumed exact-chord KeyDowns refused owner-side (edge count).
     pub input_consumed_refused: u64,
+    /// Consumed-refused edge count split by exact fixed reason, in reason
+    /// order (zero rows omitted). Empty when no tap route ran or the run
+    /// refused before owner triage; the aggregate above is the saturating
+    /// sum of these rows from one settled snapshot.
+    pub input_consumed_refused_by_reason: Vec<crate::native_input::ConsumedRefusalCount>,
     /// Matched edges lost when the bounded tap callback channel was full
     /// (or already closed at teardown).
     pub input_tap_dropped: u64,
@@ -600,6 +605,7 @@ impl TileOutcome {
             input_matched: 0,
             input_dispatched: 0,
             input_consumed_refused: 0,
+            input_consumed_refused_by_reason: Vec::new(),
             input_tap_dropped: 0,
             input_tap_unhandled: 0,
             input_dispatch_closed: 0,
@@ -4851,16 +4857,26 @@ mod native {
             ),
             InputGuard::Off(_) => (0, early_refusal.clone(), None),
         };
-        let (input_matched, input_consumed_refused, input_tap_dropped, input_tap_unhandled) =
-            match (&input, tap_report) {
-                (InputGuard::Tap(factory), Some(report)) => (
-                    u64::from(report.matched),
-                    factory.consumed_refused(),
-                    u64::from(report.dropped),
-                    factory.unhandled_edges(),
-                ),
-                _ => (0, 0, 0, 0),
-            };
+        let consumed_refusals = if early_refusal.is_some() {
+            Vec::new()
+        } else {
+            match &input {
+                InputGuard::Tap(factory) => factory.consumed_refusals(),
+                InputGuard::Off(_) => Vec::new(),
+            }
+        };
+        let input_consumed_refused = consumed_refusals
+            .iter()
+            .fold(0u64, |total, row| total.saturating_add(row.count));
+        let (input_matched, input_tap_dropped, input_tap_unhandled) = match (&input, tap_report) {
+            (InputGuard::Tap(factory), Some(report)) => (
+                u64::from(report.matched),
+                u64::from(report.dropped),
+                factory.unhandled_edges(),
+            ),
+            _ => (0, 0, 0),
+        };
+
         let input_tally = crate::native_input::TapEdgeTally {
             matched: input_matched,
             dispatched: diagnostics.input_dispatched,
@@ -4939,6 +4955,7 @@ mod native {
             input_matched,
             input_dispatched: diagnostics.input_dispatched,
             input_consumed_refused,
+            input_consumed_refused_by_reason: consumed_refusals,
             input_tap_dropped,
             input_tap_unhandled,
             input_dispatch_closed: diagnostics.input_dispatch_closed,
