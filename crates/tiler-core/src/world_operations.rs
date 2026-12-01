@@ -818,7 +818,7 @@ impl WorldTransaction<'_> {
             || matches!(direction, Direction::Left | Direction::Right))
         .then(|| self.core_topology_target(&source_key.output, direction))
         .flatten();
-        if composed_overlay {
+        if composed_overlay && !fullscreen_subject {
             // Composed maximized subject (tiled or float/sticky): same-output
             // siblings never win, so the local leg is bypassed entirely across
             // all four directions. With an adjacent output, float/sticky

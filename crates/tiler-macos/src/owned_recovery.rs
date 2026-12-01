@@ -44,7 +44,7 @@ pub const WINDOWMANAGER_EXE: &str =
 pub const FINDER_BUNDLE_ID: &str = "com.apple.finder";
 /// Exact Finder executable for that surface.
 pub const FINDER_EXE: &str = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder";
-const FINDER_DESKTOP_LAYER: i32 = -2_147_483_603;
+pub(crate) const FINDER_DESKTOP_LAYER: i32 = -2_147_483_603;
 /// Exact Dock executable (never a bundle-only match).
 pub const DOCK_EXE: &str = "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock";
 

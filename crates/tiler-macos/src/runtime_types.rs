@@ -1676,6 +1676,16 @@ pub struct RuntimeDiagnostics {
     pub terminated_invalidated: u64,
     pub input_forwarded: u64,
     pub input_ignored: u64,
+    /// Exact-chord KeyDown edges accepted by the engine control lane (edge
+    /// count, not actions: `input_forwarded` counts processed actions and
+    /// also includes non-tap routes). Partitions matched tap edges with
+    /// `input_ignored`, the tap report's `dropped`, the owner's
+    /// consumed-refused and unhandled totals, and the closed-lane count.
+    pub input_dispatched: u64,
+    /// Matched edges drained by the input owner whose action could not be
+    /// enqueued because the control lane had already closed at shutdown.
+    /// Counted, never replayed.
+    pub input_dispatch_closed: u64,
     pub input_refused_no_focus: u64,
     /// Recognized-but-unarmed workspace actions refused for missing product
     /// execution (trailing select-0, all sends/stays, all outputs - see

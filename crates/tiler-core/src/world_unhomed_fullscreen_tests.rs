@@ -437,3 +437,82 @@ fn native_exit_removes_the_slot_and_refuses_the_old_grant() {
         "the old grant never survives the exit observation"
     );
 }
+
+#[test]
+fn unproven_second_output_withholds_the_capture_even_without_a_slot() {
+    let mut engine = engine();
+    let mut first = observation(
+        1,
+        vec![detached_fact("win-fs", "out-a", "surf-a", 100)],
+        vec![
+            detached_row("out-a", &["n-one"], "surf-a"),
+            desktop_row("out-b", &["n-two"], "n-two"),
+        ],
+    );
+    first.screens.push(screen("out-b", 800));
+    accepted(&mut engine, &first);
+    let snapshot = engine
+        .unhomed_fullscreen_snapshot()
+        .expect("both physical currents are proven");
+    assert_eq!(snapshot.outputs.len(), 1);
+    assert_eq!(snapshot.outputs[0].output, out("out-a"));
+
+    let mut second = observation(2, first.windows, first.native);
+    second.screens = first.screens;
+    second.native[1].current_known = false;
+    second.native[1].current_native = None;
+    accepted(&mut engine, &second);
+    assert!(engine.unhomed_fullscreen_snapshot().is_none());
+}
+
+#[test]
+fn raw_fullscreen_rows_cannot_supply_slots_for_closed_or_held_lifetimes() {
+    let mut engine = engine();
+    let reply = accepted(
+        &mut engine,
+        &observation(
+            1,
+            vec![detached_fact("win-fs", "out-a", "surf-a", 100)],
+            vec![detached_row("out-a", &["n-one"], "surf-a")],
+        ),
+    );
+    let capture = |engine: &WorldEngine| {
+        crate::world_unhomed_fullscreen::capture(
+            &engine.world,
+            &std::collections::BTreeSet::new(),
+            true,
+            &reply,
+        )
+        .snapshot()
+        .expect("the capture and its physical current stay proven")
+    };
+    assert_eq!(capture(&engine).outputs[0].slots.len(), 1);
+
+    // A positive close can coexist with a raw fullscreen fact.
+    let window = WindowId("win-fs".to_owned());
+    engine.world.staged.closes.insert(window.clone());
+    assert!(capture(&engine).outputs.is_empty());
+    engine.world.staged.closes.remove(&window);
+
+    // An intrinsic fact hold cannot prove the surface even though the raw
+    // fullscreen and native identity still match the complete output.
+    let mut held = detached_fact("win-fs", "out-a", "surf-a", 100);
+    held.minimized = None;
+    accepted(
+        &mut engine,
+        &observation(
+            2,
+            vec![held],
+            vec![detached_row("out-a", &["n-one"], "surf-a")],
+        ),
+    );
+    let derived = engine.world.staged.derived[&window];
+    assert!(derived.hold && !derived.hold_for_missing_detached_home);
+    assert!(
+        engine
+            .unhomed_fullscreen_snapshot()
+            .expect("physical current stays proven")
+            .outputs
+            .is_empty()
+    );
+}

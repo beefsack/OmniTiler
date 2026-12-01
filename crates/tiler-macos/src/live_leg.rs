@@ -1411,14 +1411,11 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         self.owned_product.as_ref()
     }
 
-    /// Keep this leg's exact product launch evidence (stdout, stderr and the
-    /// terminal outcome when present) for both product lifetimes on every
-    /// restart outcome, pass or refusal, as auditable non-native evidence.
-    /// Teardown still reports the files and removes the private store once
-    /// product absence is proven; a clean restoration removes the blocking
-    /// receipt while leaving this factual evidence record. Every other leg
-    /// keeps its previous whole-directory cleanup.
-    pub fn retain_restart_product_evidence(&mut self) {
+    /// Preserve exact product stdout, stderr and terminal outcome as audit
+    /// evidence, whether the measurement passes or refuses. A clean
+    /// restoration still clears the blocking receipt and private store.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn keep_product_launch_evidence(&mut self) {
         self.retain_product_evidence = true;
     }
 
@@ -4058,7 +4055,7 @@ mod tests {
         let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
         leg.register_fixture(fixture_for_run(&run))
             .expect("fixture registers");
-        leg.retain_restart_product_evidence();
+        leg.keep_product_launch_evidence();
         let report = leg
             .finish()
             .expect("a factual evidence record is not an unclean restoration");
@@ -4105,7 +4102,7 @@ mod tests {
         let mut transport = ScriptLeg::passing(dir.clone());
         transport.shutdown = remove_owned_run_dir_after_absence(&run, true, true);
         let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
-        leg.retain_restart_product_evidence();
+        leg.keep_product_launch_evidence();
         leg.register_fixture(fixture_for_run(&run))
             .expect("fixture registers");
         let err = leg.finish().expect_err("cleanup residue cannot clean");

@@ -267,7 +267,7 @@ pub fn run_fixture_restart(opts: FixtureRestartOpts) -> Result<String, (i32, Str
                 // and terminal outcome as auditable non-native evidence on
                 // every outcome, pass or refusal. The flag is set before the
                 // first launch so no later failure can delete it.
-                leg.retain_restart_product_evidence();
+                leg.keep_product_launch_evidence();
                 orchestration::run_restart_body_macos(leg, &opts)
             }
         },

@@ -172,9 +172,13 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
             "applied",
             true,
             12,
-            9100
+            9100,
+            [
+                (&LegOutcome::Applied, false),
+                (&LegOutcome::SkippedRedundant, false),
+            ],
         ),
-        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((0, 30, 1150, 1139)) outcome=applied exact=true elapsed_ms=12 now_ms=9100",
+        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((0, 30, 1150, 1139)) outcome=applied exact=true elapsed_ms=12 now_ms=9100 position_fence=none size_fence=none",
     );
     assert_eq!(
         format_frame_set_line(
@@ -186,9 +190,10 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
             "applied",
             false,
             12,
-            9100
+            9100,
+            [(&LegOutcome::Applied, false), (&LegOutcome::Applied, false)],
         ),
-        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((10, 30, 1140, 1139)) outcome=applied exact=false elapsed_ms=12 now_ms=9100",
+        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((10, 30, 1140, 1139)) outcome=applied exact=false elapsed_ms=12 now_ms=9100 position_fence=none size_fence=none",
     );
     // Unreadable readback renders explicit (never guessed).
     assert_eq!(
@@ -201,10 +206,70 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
             "partial-applied",
             false,
             12,
-            9100
+            9100,
+            [
+                (
+                    &LegOutcome::SkippedSafety(
+                        "superseded by a newer desired set mid-plan; withholding".to_owned(),
+                    ),
+                    false,
+                ),
+                (
+                    &LegOutcome::SkippedSafety("Space membership unreadable; refusing".to_owned()),
+                    false,
+                ),
+            ],
         ),
-        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=None outcome=partial-applied exact=false elapsed_ms=12 now_ms=9100",
+        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=None outcome=partial-applied exact=false elapsed_ms=12 now_ms=9100 position_fence=frame-superseded size_fence=membership-unreadable",
     );
+}
+
+#[test]
+fn frame_set_line_never_emits_raw_fence_or_setter_error_text() {
+    let raw = "unrecognized title-bearing error".to_owned();
+    let line = format_frame_set_line(
+        4242,
+        7,
+        77,
+        (0, 30, 1150, 1139),
+        None,
+        "partial-applied",
+        false,
+        12,
+        9100,
+        [
+            (&LegOutcome::SkippedSafety(raw.clone()), false),
+            (&LegOutcome::Refused(raw), false),
+        ],
+    );
+    assert!(line.ends_with("position_fence=failed-backend size_fence=none"));
+    assert!(!line.contains("title-bearing"));
+}
+
+#[test]
+fn frame_set_line_distinguishes_pre_call_rejoin_from_setter_refusal() {
+    let line = format_frame_set_line(
+        4242,
+        7,
+        77,
+        (0, 30, 1150, 1139),
+        None,
+        "partial-applied",
+        false,
+        12,
+        9100,
+        [
+            (
+                &LegOutcome::Refused("pid 4242 wid 7: not joined to owned pid".to_owned()),
+                true,
+            ),
+            (
+                &LegOutcome::Refused("size: kAXErrorCannotComplete".to_owned()),
+                false,
+            ),
+        ],
+    );
+    assert!(line.ends_with("position_fence=wid-not-joined size_fence=none"));
 }
 
 #[test]
@@ -1054,4 +1119,342 @@ mod retained_membership_tests {
             Ok(false)
         );
     }
+}
+
+// --- Native tile identity-binding refusal reasons and production tally ---
+
+const IDENTITY_PID: u32 = 4242;
+const IDENTITY_EXE: &str = "/Applications/TextEdit.app/Contents/MacOS/TextEdit";
+const IDENTITY_START: &str = "launch-token";
+
+fn identity_scope() -> TileScope {
+    TileScope::Scoped(AppScope {
+        allowed: vec!["com.apple.TextEdit".to_owned()],
+    })
+}
+
+#[test]
+fn identity_refusal_reasons_cover_every_validation_predicate() {
+    let scope = identity_scope();
+    let textedit = Some("com.apple.TextEdit");
+    // PID range comes first and carries the exact legacy message.
+    assert_eq!(
+        classify_identity_triple(
+            &scope,
+            0,
+            textedit,
+            Some(IDENTITY_EXE),
+            Some(IDENTITY_START)
+        ),
+        Err(IdentityRefusalReason::PidOutOfRange)
+    );
+    assert_eq!(
+        validate_identity_triple(
+            &scope,
+            0,
+            textedit,
+            Some(IDENTITY_EXE),
+            Some(IDENTITY_START)
+        )
+        .unwrap_err(),
+        "refusing out-of-range pid 0"
+    );
+    // Own-process suppression keeps its message and reason.
+    assert_eq!(
+        classify_identity_triple(
+            &scope,
+            std::process::id(),
+            textedit,
+            Some(IDENTITY_EXE),
+            Some(IDENTITY_START),
+        ),
+        Err(IdentityRefusalReason::OwnProcess)
+    );
+    assert_eq!(
+        validate_identity_triple(
+            &scope,
+            std::process::id(),
+            textedit,
+            Some(IDENTITY_EXE),
+            Some(IDENTITY_START),
+        )
+        .unwrap_err(),
+        "refusing own-process identity"
+    );
+    // Scoped selection predicates each stay distinct.
+    for (bundle, reason, message) in [
+        (
+            "com.mitchellh.ghostty",
+            IdentityRefusalReason::GhosttyScoped,
+            "refusing Ghostty identity",
+        ),
+        (
+            crate::BUNDLE_ID,
+            IdentityRefusalReason::OwnBundleScoped,
+            "refusing own-bundle identity",
+        ),
+        (
+            crate::HELPER_BUNDLE_ID,
+            IdentityRefusalReason::OwnHelperBundleScoped,
+            "refusing own helper-bundle identity (unscoped product run; scoped fixtures list it explicitly)",
+        ),
+        (
+            "com.apple.Calculator",
+            IdentityRefusalReason::OutOfScope,
+            "out of scope: refusing owner",
+        ),
+    ] {
+        assert_eq!(
+            classify_identity_triple(
+                &scope,
+                IDENTITY_PID,
+                Some(bundle),
+                Some(IDENTITY_EXE),
+                Some(IDENTITY_START),
+            ),
+            Err(reason)
+        );
+        assert_eq!(
+            validate_identity_triple(
+                &scope,
+                IDENTITY_PID,
+                Some(bundle),
+                Some(IDENTITY_EXE),
+                Some(IDENTITY_START),
+            )
+            .unwrap_err(),
+            message
+        );
+    }
+    // Missing bundle (unknown provenance) is distinct from out of scope.
+    assert_eq!(
+        classify_identity_triple(
+            &scope,
+            IDENTITY_PID,
+            None,
+            Some(IDENTITY_EXE),
+            Some(IDENTITY_START),
+        ),
+        Err(IdentityRefusalReason::UnknownBundle)
+    );
+    assert_eq!(
+        validate_identity_triple(
+            &scope,
+            IDENTITY_PID,
+            None,
+            Some(IDENTITY_EXE),
+            Some(IDENTITY_START),
+        )
+        .unwrap_err(),
+        "unknown bundle: refusing owner"
+    );
+    // Missing executable and missing launch date stay distinct.
+    assert_eq!(
+        classify_identity_triple(&scope, IDENTITY_PID, textedit, None, Some(IDENTITY_START)),
+        Err(IdentityRefusalReason::MissingExecutable)
+    );
+    assert_eq!(
+        classify_identity_triple(
+            &scope,
+            IDENTITY_PID,
+            textedit,
+            Some(""),
+            Some(IDENTITY_START)
+        ),
+        Err(IdentityRefusalReason::MissingExecutable)
+    );
+    assert_eq!(
+        validate_identity_triple(&scope, IDENTITY_PID, textedit, None, Some(IDENTITY_START))
+            .unwrap_err(),
+        "refusing identity without an executable path"
+    );
+    assert_eq!(
+        classify_identity_triple(&scope, IDENTITY_PID, textedit, Some(IDENTITY_EXE), None),
+        Err(IdentityRefusalReason::MissingLaunchDate)
+    );
+    assert_eq!(
+        classify_identity_triple(&scope, IDENTITY_PID, textedit, Some(IDENTITY_EXE), Some("")),
+        Err(IdentityRefusalReason::MissingLaunchDate)
+    );
+    assert_eq!(
+        validate_identity_triple(&scope, IDENTITY_PID, textedit, Some(IDENTITY_EXE), None)
+            .unwrap_err(),
+        "refusing identity without a launch date (no PID-reuse protection)"
+    );
+    // The complete triple binds through the typed path exactly as before.
+    assert!(
+        classify_identity_triple(
+            &scope,
+            IDENTITY_PID,
+            textedit,
+            Some(IDENTITY_EXE),
+            Some(IDENTITY_START),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn unscoped_finder_is_ordinary_and_provenance_gaps_are_distinct() {
+    let unscoped = TileScope::Unscoped { excluded: vec![] };
+    let finder = "com.apple.finder";
+    let finder_exe = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder";
+    let start = "finder-launch-token";
+    // Finder is an ordinary unscoped candidate, not a refusal class: the
+    // production discovery predicate and the binding gate both admit it.
+    assert!(unscoped.allows_effect(Some(finder)));
+    assert!(crate::dev_selection::launchable(
+        &unscoped,
+        IDENTITY_PID,
+        finder
+    ));
+    let identity = classify_identity_triple(
+        &unscoped,
+        IDENTITY_PID,
+        Some(finder),
+        Some(finder_exe),
+        Some(start),
+    )
+    .expect("a complete Finder triple binds unscoped");
+    assert_eq!(identity.bundle.as_deref(), Some(finder));
+    assert_eq!(identity.pid, IDENTITY_PID);
+    assert!(
+        validate_identity_triple(
+            &unscoped,
+            IDENTITY_PID,
+            Some(finder),
+            Some(finder_exe),
+            Some(start),
+        )
+        .is_ok()
+    );
+    // Each missing provenance leg is its own reason: unknown bundle is not
+    // folded into out-of-scope, and neither missing exe nor missing launch
+    // date is folded into unknown bundle.
+    assert_eq!(
+        classify_identity_triple(&unscoped, IDENTITY_PID, None, Some(finder_exe), Some(start)),
+        Err(IdentityRefusalReason::UnknownBundle)
+    );
+    assert_eq!(
+        classify_identity_triple(&unscoped, IDENTITY_PID, Some(finder), None, Some(start)),
+        Err(IdentityRefusalReason::MissingExecutable)
+    );
+    assert_eq!(
+        classify_identity_triple(
+            &unscoped,
+            IDENTITY_PID,
+            Some(finder),
+            Some(finder_exe),
+            None
+        ),
+        Err(IdentityRefusalReason::MissingLaunchDate)
+    );
+    // An explicit exclusion is out of scope, not missing provenance.
+    let excluded = TileScope::Unscoped {
+        excluded: vec![finder.to_owned()],
+    };
+    assert_eq!(
+        classify_identity_triple(
+            &excluded,
+            IDENTITY_PID,
+            Some(finder),
+            Some(finder_exe),
+            Some(start),
+        ),
+        Err(IdentityRefusalReason::OutOfScope)
+    );
+    // Scoped mode refuses an unlisted Finder by scope with the SAME
+    // complete provenance: never misreported as a missing leg.
+    assert_eq!(
+        classify_identity_triple(
+            &identity_scope(),
+            IDENTITY_PID,
+            Some(finder),
+            Some(finder_exe),
+            Some(start),
+        ),
+        Err(IdentityRefusalReason::OutOfScope)
+    );
+    assert_eq!(
+        IdentityRefusalReason::UnknownBundle.token(),
+        "identity-unknown-bundle"
+    );
+    assert_eq!(
+        IdentityRefusalReason::OutOfScope.token(),
+        "identity-out-of-scope"
+    );
+}
+
+#[test]
+fn identity_refusal_reason_tokens_are_bounded_and_unique() {
+    let mut tokens = IdentityRefusalReason::ALL
+        .iter()
+        .map(|reason| reason.token())
+        .collect::<Vec<_>>();
+    assert_eq!(tokens.len(), 10);
+    for token in &tokens {
+        assert!(!token.is_empty());
+        assert!(
+            token
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "token {token} is fixed lowercase vocabulary"
+        );
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    assert_eq!(tokens.len(), 10, "every reason has its own token");
+}
+
+#[test]
+fn identity_refusal_tally_counts_repeated_attempts_in_fixed_order() {
+    let tally = IdentityRefusalTally::new();
+    assert!(tally.snapshot().is_empty());
+    tally.record(IdentityRefusalReason::OwnBundleScoped);
+    tally.record(IdentityRefusalReason::OwnBundleScoped);
+    tally.record(IdentityRefusalReason::MissingLaunchDate);
+    assert_eq!(
+        tally.snapshot(),
+        vec![
+            IdentityRefusalCount {
+                reason: "identity-own-bundle".to_owned(),
+                count: 2,
+            },
+            IdentityRefusalCount {
+                reason: "identity-no-launch-date".to_owned(),
+                count: 1,
+            },
+        ],
+        "repeated generations tally separately in fixed reason order"
+    );
+}
+
+#[test]
+fn factory_records_each_actual_identity_refusal_once() {
+    use crate::runtime_backend::AxBackendFactory;
+    use std::sync::Arc;
+
+    let tally = Arc::new(IdentityRefusalTally::new());
+    let factory = ScopedAxFactory::new(AppScope {
+        allowed: vec!["com.apple.TextEdit".to_owned()],
+    })
+    .expect("scope validates")
+    .with_identity_refusal_tally(Arc::clone(&tally));
+    // Reserved PIDs refuse before any live AppKit read, so this exercises
+    // the real factory refusal path on every platform.
+    for pid in [0u32, 1, 1] {
+        let reason = match factory.create(pid) {
+            Ok(_) => panic!("reserved pid {pid} must refuse"),
+            Err(reason) => reason,
+        };
+        assert_eq!(reason, format!("refusing out-of-range pid {pid}"));
+    }
+    assert_eq!(
+        tally.snapshot(),
+        vec![IdentityRefusalCount {
+            reason: "pid-out-of-range".to_owned(),
+            count: 3,
+        }],
+        "each failed create records exactly once, repeated attempts included"
+    );
 }

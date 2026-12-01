@@ -298,6 +298,7 @@ pub(crate) fn classify_stage(
                 .get(&fact.window)
                 .is_none_or(|member| member.home.output != surface.output)
         }) {
+            classified.hold_for_missing_detached_home = !classified.hold;
             classified.hold = true;
         }
         if classified.own_excluded {

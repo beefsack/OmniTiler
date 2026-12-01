@@ -125,6 +125,7 @@ impl WorldTransaction<'_> {
                 sticky: false,
                 hidden: false,
                 hold: true,
+                hold_for_missing_detached_home: false,
                 excluded: true,
                 own_excluded: false,
                 border_only: false,

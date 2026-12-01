@@ -33,6 +33,22 @@ pub(super) fn domain_observed_known_match(
     observed: &[ObservedWindow],
     fixed_admission: bool,
 ) -> bool {
+    domain_observed_known_match_except_fullscreen_origin(
+        key,
+        domain,
+        observed,
+        fixed_admission,
+        None,
+    )
+}
+
+pub(super) fn domain_observed_known_match_except_fullscreen_origin(
+    key: &DomainKey,
+    domain: &DomainLayout,
+    observed: &[ObservedWindow],
+    fixed_admission: bool,
+    fullscreen_origin: Option<&WindowId>,
+) -> bool {
     let by_id: BTreeMap<&WindowId, &ObservedWindow> =
         observed.iter().map(|w| (&w.window, w)).collect();
     for id in domain.leaves.keys() {
@@ -58,7 +74,12 @@ pub(super) fn domain_observed_known_match(
             return false;
         }
         if fixed_admission {
-            if entry.floating != exception.flags.floating {
+            // A born-fullscreen origin has the floating placeholder but
+            // truthful non-floating fullscreen observation. Focus may
+            // leave that origin without treating it as a movable float.
+            if entry.floating != exception.flags.floating
+                && !(fullscreen_origin == Some(id) && entry.fullscreen && !entry.floating)
+            {
                 return false;
             }
         } else if entry.flags() != exception.flags {

@@ -22,7 +22,7 @@
 //!   checked (no second NSWorkspace read, no AX), and a grant-left topology
 //!   invalidation denies even before the next cadence.
 //! - After a global-release interval only, the owner drops its old guard
-//!   and installs a FRESH guard on return to held interception (new epoch)
+//!   and installs a fresh guard on return to held interception
 //!   to avoid a disabled sticky cycle. Scoped denial never releases the
 //!   tap (denied foregrounds consume, then refuse per-hit). A recorded hard
 //!   creation denial still fails closed and is never auto-overridden;
@@ -35,8 +35,9 @@
 //! Admission facts (plain data; unknown/stale denies):
 //! - session: unlocked, Secure Input not active, frontmost readable and not
 //!   the lock screen;
-//! - exact scope: the frontmost bundle passes `allows_effect` (Ghostty, own
-//!   bundle, protected terminals, unknown never pass);
+//! - exact scope: the foreground is not our own process and the bundle
+//!   passes `allows_effect` (Ghostty, own bundle, protected terminals and
+//!   unknown never pass);
 //! - live foreground identity: the NSWorkspace frontmost PID is readable
 //!   and the SLPS front PID agrees with it;
 //! - readable typed topology: the tile has published at least one typed
@@ -71,9 +72,7 @@ pub const STALE_AFTER: Duration = Duration::from_millis(500);
 /// armed chord.
 pub const FACTS_TTL: Duration = Duration::from_millis(2000);
 
-/// Immutable monotonic origin for all eligibility millisecond clocks (cache
-/// deadlines and store timestamps share it, so fake-clock tests stay honest
-/// without sleeps).
+/// Immutable monotonic origin for cache deadlines and publisher timestamps.
 fn origin() -> &'static Instant {
     static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
     &ORIGIN
@@ -94,10 +93,9 @@ pub fn is_fresh_at(updated_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
     now_ms >= updated_ms && now_ms.saturating_sub(updated_ms) <= ttl_ms
 }
 
-/// Pure admission snapshot (no OS calls anywhere on this path): cheap live
-/// session/foreground outcomes plus one plain topology store read. The
-/// input owner gathers these outside the callback; tests use fake
-/// snapshots with an explicit `now_ms` — no blocking, no sleeps.
+/// Pure admission snapshot: cheap live session/foreground outcomes plus one
+/// typed topology-store read. The input owner gathers these outside the tap
+/// callback; tests supply the same facts without OS reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttestSnapshot {
     pub session_unlocked: bool,
@@ -105,8 +103,10 @@ pub struct AttestSnapshot {
     pub lock_screen: bool,
     /// NSWorkspace frontmost PID (None when unreadable).
     pub frontmost_pid: Option<u32>,
-    /// NSWorkspace frontmost bundle (None when unreadable).
-    pub frontmost_bundle: Option<String>,
+    /// Whether NSWorkspace returned a nonempty foreground bundle identity.
+    pub frontmost_bundle_known: bool,
+    /// The tiler's own process is not an input-admission subject.
+    pub own_pid: u32,
     /// SLPS front PID (None when unreadable; must agree with the
     /// NSWorkspace frontmost PID).
     pub slps_pid: Option<u32>,
@@ -116,7 +116,6 @@ pub struct AttestSnapshot {
     /// Whether the tile published a readable typed topology snapshot since
     /// the last failed read. A known-empty topology admits.
     pub topology_known: bool,
-    pub now_ms: u64,
 }
 
 /// Pure admission verdict over one snapshot. Denies (all with static
@@ -135,13 +134,13 @@ pub fn attest_verdict(s: &AttestSnapshot) -> Result<(), &'static str> {
         return Err("lock-screen");
     }
     let frontmost = s.frontmost_pid.ok_or("frontmost-unknown")?;
-    if frontmost <= 1 || s.frontmost_bundle.is_none() {
+    if frontmost <= 1 || !s.frontmost_bundle_known {
         return Err("frontmost-unknown");
     }
     if s.slps_pid != Some(frontmost) {
         return Err("foreground-disagreement");
     }
-    if !s.scope_allowed {
+    if frontmost == s.own_pid || !s.scope_allowed {
         return Err("out-of-scope");
     }
     if !s.topology_known {
@@ -191,12 +190,6 @@ impl TopologyContextStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Current monotonic milliseconds on the shared eligibility clock.
-    #[must_use]
-    pub fn now_ms(&self) -> u64 {
-        now_ms()
     }
 
     /// Publish typed current user Spaces from a fresh native snapshot. A
@@ -249,12 +242,11 @@ impl TopologyContextStore {
 /// calls, no logging. Publish ordering is deny-first / release-last:
 /// revoking stores `eligible=false` BEFORE the deadline/PID, while granting
 /// stores the PID and deadline BEFORE `eligible=true`, so triage never
-/// observes a torn eligible PID/epoch.
+/// observes a torn eligible PID/deadline.
 #[derive(Debug)]
 pub struct AdmissionCache {
     eligible: AtomicBool,
     owner_pid: AtomicU32,
-    epoch: AtomicU64,
     /// Absolute monotonic deadline (ms since the eligibility origin) while
     /// granted; 0 while denied. Written before `eligible=true` on grant and
     /// after `eligible=false` on revoke.
@@ -269,7 +261,6 @@ impl AdmissionCache {
         Self {
             eligible: AtomicBool::new(false),
             owner_pid: AtomicU32::new(0),
-            epoch: AtomicU64::new(0),
             expires_ms: AtomicU64::new(0),
             unrestricted_test_gate: false,
         }
@@ -283,7 +274,6 @@ impl AdmissionCache {
         Self {
             eligible: AtomicBool::new(true),
             owner_pid: AtomicU32::new(0),
-            epoch: AtomicU64::new(0),
             // No deadline needed (bypasses staleness), but keep it fresh.
             expires_ms: AtomicU64::new(u64::MAX),
             unrestricted_test_gate: true,
@@ -298,8 +288,7 @@ impl AdmissionCache {
 
     /// Publish a fresh attest at the current clock (owner thread only).
     /// Deny-first: revoking clears `eligible` BEFORE the deadline/PID;
-    /// granting stores PID and deadline BEFORE `eligible`. Bumps the epoch
-    /// on every flip.
+    /// granting stores PID and deadline BEFORE `eligible`.
     pub fn publish(&self, eligible: bool, pid: u32) {
         self.publish_at_ms(eligible, pid, now_ms());
     }
@@ -307,7 +296,6 @@ impl AdmissionCache {
     /// Publish at an explicit millisecond clock (deterministic tests and
     /// single-publisher owner attests; same deny-first/release-last order).
     pub fn publish_at_ms(&self, eligible: bool, pid: u32, now_ms: u64) {
-        let prev = self.eligible.load(Ordering::SeqCst);
         if !eligible {
             self.eligible.store(false, Ordering::SeqCst);
             self.owner_pid.store(pid, Ordering::SeqCst);
@@ -319,9 +307,6 @@ impl AdmissionCache {
                 Ordering::SeqCst,
             );
             self.eligible.store(true, Ordering::SeqCst);
-        }
-        if prev != eligible {
-            self.epoch.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -347,22 +332,10 @@ impl AdmissionCache {
         expires != 0 && now_ms <= expires
     }
 
-    /// Fresh-source epoch: bumped on every eligibility flip plus every tap
-    /// guard recreation on return to eligible.
-    #[must_use]
-    pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
-    }
-
     /// Owner PID of the last attest (0 when never attested).
     #[must_use]
     pub fn owner_pid(&self) -> u32 {
         self.owner_pid.load(Ordering::SeqCst)
-    }
-
-    /// Bump the epoch on tap guard recreation (owner thread only).
-    pub fn bump_epoch(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -376,11 +349,11 @@ mod tests {
             secure_active: Some(false),
             lock_screen: false,
             frontmost_pid: Some(4242),
-            frontmost_bundle: Some("com.apple.TextEdit".to_owned()),
+            frontmost_bundle_known: true,
+            own_pid: 4243,
             slps_pid: Some(4242),
             scope_allowed: true,
             topology_known: true,
-            now_ms: 10_000,
         }
     }
 
@@ -428,9 +401,10 @@ mod tests {
             "lock",
             "frontmost-none",
             "frontmost-low",
-            "bundle-none",
+            "bundle-unknown",
             "slps",
             "scope",
+            "own-process",
         ] {
             let mut s = snapshot();
             match name {
@@ -439,9 +413,10 @@ mod tests {
                 "lock" => s.lock_screen = true,
                 "frontmost-none" => s.frontmost_pid = None,
                 "frontmost-low" => s.frontmost_pid = Some(1),
-                "bundle-none" => s.frontmost_bundle = None,
+                "bundle-unknown" => s.frontmost_bundle_known = false,
                 "slps" => s.slps_pid = Some(9999),
                 "scope" => s.scope_allowed = false,
+                "own-process" => s.own_pid = 4242,
                 _ => unreachable!("admission denial case"),
             }
             assert!(attest_verdict(&s).is_err(), "{name}");
@@ -486,20 +461,17 @@ mod tests {
     fn cache_starts_denied_and_fake_clock_staleness_denies_without_sleeps() {
         let cache = AdmissionCache::new_scoped();
         assert!(!cache.is_eligible_at_ms(1_000));
-        assert_eq!(cache.epoch(), 0);
         cache.publish_at_ms(true, 4242, 1_000);
         assert!(cache.is_eligible_at_ms(1_000));
         assert!(cache.is_eligible_at_ms(1_499));
         // Past the 500ms gate the same publish denies — no sleep needed.
         assert!(!cache.is_eligible_at_ms(1_501));
         assert_eq!(cache.owner_pid(), 4242);
-        let epoch = cache.epoch();
-        // Same value republishes without an epoch bump; a flip bumps.
+        // Fresh evidence for the same PID recovers an expired grant.
         cache.publish_at_ms(true, 4242, 1_100);
-        assert_eq!(cache.epoch(), epoch);
+        assert!(cache.is_eligible_at_ms(1_501));
         cache.publish_at_ms(false, 4242, 1_100);
         assert!(!cache.is_eligible_at_ms(1_100));
-        assert_eq!(cache.epoch(), epoch + 1);
         // Unrestricted test gate starts eligible and bypasses the deadline.
         let gate = AdmissionCache::new_unrestricted_test_gate();
         assert!(gate.is_unrestricted());

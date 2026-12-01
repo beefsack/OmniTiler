@@ -957,6 +957,35 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
             "{error}"
         );
     }
+    for arm in [
+        "socket-burst",
+        "socket-burst-wide",
+        "frame-burst",
+        "frame-burst-wide",
+    ] {
+        let args = [
+            "fixture-leg",
+            "--chord",
+            arm,
+            "--signer",
+            "designated => test",
+        ];
+        let burst = parse_args(&argv(&args)).unwrap();
+        assert!(matches!(
+            burst.command,
+            Command::FixtureLeg { ref chords, .. } if chords.as_slice() == [arm]
+        ));
+        for extra in [
+            &["--chord", "focus-h"][..],
+            &["--hover-probe"][..],
+            &["--corrupt-intent-store"][..],
+            &["--focus-follows-cursor"][..],
+        ] {
+            let mut invalid = args.to_vec();
+            invalid.extend_from_slice(extra);
+            assert!(parse_args(&argv(&invalid)).is_err(), "{arm} {extra:?}");
+        }
+    }
     // Defaults: 90 seconds, Compatible preset (no holder writes).
     let r = parse_args(&argv(&[
         "fixture-leg",

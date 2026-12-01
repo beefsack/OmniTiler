@@ -23,7 +23,10 @@ use crate::directional::OutputId;
 use crate::ids::NativeWorkspaceId;
 use crate::session::DomainKey;
 use crate::world_engine::WorldState;
-use crate::world_report::{DetachedRef, HoldReason, NativeWorkspaceFact, ViewRef, WorldReplyV4};
+use crate::world_report::{
+    DetachedRef, HoldReason, NativeWorkspaceFact, ViewRef, WindowFact, WorldReplyV4,
+};
+use crate::world_staged::StagedReport;
 use crate::world_workspace_state::WorkspaceState;
 
 /// One detached surface with grounded fullscreen facts and no retained
@@ -189,26 +192,25 @@ pub(crate) fn capture(
             return UnhomedHomeState::default();
         }
     }
+    // The snapshot's proof is capture-wide. No row can be treated as
+    // proven empty until all reported outputs have a typed current.
+    if rows.len() != staged.screens.len() {
+        return UnhomedHomeState::default();
+    }
 
     let mut outputs = Vec::new();
     for (output, row) in rows {
         if !screen_proven(&staged.screens, output) || output_held(hold_reasons, held_scopes, output)
         {
-            continue;
+            return UnhomedHomeState::default();
         }
-        let slots = unhomed_slots(
-            &staged.observation.raw_windows,
-            &staged.excluded,
-            workspace,
-            output,
-            row,
-        );
+        let Some(current) = accepted_current(row) else {
+            return UnhomedHomeState::default();
+        };
+        let slots = unhomed_slots(staged, workspace, output, row);
         if slots.is_empty() {
             continue;
         }
-        let Some(current) = accepted_current(row) else {
-            continue;
-        };
         outputs.push(UnhomedFullscreenOutput {
             output: output.clone(),
             current,
@@ -263,25 +265,61 @@ fn output_held(
         || held_scopes.iter().any(|key| &key.output == output)
 }
 
-/// Grounded detached surfaces for one proven output. Every matching fact must
-/// be clean; any homed peer suppresses the whole surface.
+/// Prove an exact unhomed source and an existing Desktop on the same fresh
+/// native row. Unlike the indicator snapshot this only authorizes one output;
+/// the caller already proved a fresh physical current for it. Reclassify
+/// against this command's observation rather than a previous render.
+pub(crate) fn proves_bound_desktop_return(
+    staged: &StagedReport,
+    workspace: &WorkspaceState,
+    source: &DetachedRef,
+    binding: &str,
+) -> bool {
+    if !staged.held_windows.is_empty() {
+        return false;
+    }
+    let mut rows = staged
+        .observation
+        .native
+        .iter()
+        .filter(|row| row.output == source.output);
+    let Some(row) = rows.next() else {
+        return false;
+    };
+    if rows.next().is_some()
+        || !row.current_known
+        || row.current_native.is_some()
+        || row.detached_current.as_ref() != Some(source)
+        || !row.native_order.iter().any(|native| native == binding)
+    {
+        return false;
+    }
+    let mut candidates = staged.observation.raw_windows.iter().filter(|fact| {
+        fact.detached_surface.as_ref() == Some(source) && slot_candidate(staged, workspace, fact)
+    });
+    candidates.next().is_some_and(|fact| {
+        grounded(fact, source, workspace)
+            && candidates.all(|fact| grounded(fact, source, workspace))
+    })
+}
+
+/// Grounded detached surfaces for one proven output. A hold solely for lack
+/// of a Home still permits native Space selection, not window actuation.
+/// Every matching candidate must be clean; any live homed peer suppresses
+/// the whole surface, even when the peer cannot itself prove a slot.
 fn unhomed_slots(
-    facts: &[crate::world_report::WindowFact],
-    excluded: &BTreeSet<crate::directional::WindowId>,
+    staged: &StagedReport,
     workspace: &WorkspaceState,
     output: &OutputId,
     row: &crate::world_report::NativeObservation,
 ) -> Vec<UnhomedFullscreenSlot> {
     let mut surfaces: BTreeMap<&crate::ids::DetachedSurfaceId, (&DetachedRef, bool)> =
         BTreeMap::new();
-    for fact in facts {
-        if excluded.contains(&fact.window) {
-            continue;
-        }
+    for fact in &staged.observation.raw_windows {
         let Some(surface) = fact.detached_surface.as_ref() else {
             continue;
         };
-        if &surface.output != output {
+        if &surface.output != output || !slot_candidate(staged, workspace, fact) {
             continue;
         }
         let entry = surfaces.entry(&surface.surface).or_insert((surface, false));
@@ -299,11 +337,17 @@ fn unhomed_slots(
         .collect()
 }
 
-fn grounded(
-    fact: &crate::world_report::WindowFact,
-    surface: &DetachedRef,
-    workspace: &WorkspaceState,
-) -> bool {
+fn slot_candidate(staged: &StagedReport, workspace: &WorkspaceState, fact: &WindowFact) -> bool {
+    !staged.excluded.contains(&fact.window)
+        && !staged.closes.contains(&fact.window)
+        && (staged
+            .derived
+            .get(&fact.window)
+            .is_some_and(|row| !row.hold || row.hold_for_missing_detached_home)
+            || workspace.members.contains_key(&fact.window))
+}
+
+fn grounded(fact: &WindowFact, surface: &DetachedRef, workspace: &WorkspaceState) -> bool {
     fact.output.as_ref() == Some(&surface.output)
         && fact.fullscreen == Some(true)
         && fact.native_workspace == NativeWorkspaceFact::Null

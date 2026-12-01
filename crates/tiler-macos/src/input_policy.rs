@@ -39,10 +39,10 @@
 //! [`unnotified_disable_action`] exhaustively; counters ride
 //! [`crate::ffi::TapSourceReport`].
 //!
-//! Eligibility gating (scoped foreground/Space/show-state) and the no-raw-key
-//! rule (counters and static tokens only, never key codes/flags/titles) are
-//! unchanged and live in [`crate::native_input`]; this module only selects
-//! which catalogue chords arm.
+//! Input admission (session, foreground scope/identity and typed topology)
+//! and the no-raw-key rule (counters and static tokens only, never key
+//! codes/flags/titles) live in [`crate::native_input`]; this module only
+//! selects which catalogue chords arm.
 
 use serde::{Deserialize, Serialize};
 

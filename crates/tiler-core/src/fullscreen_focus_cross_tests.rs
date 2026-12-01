@@ -1405,6 +1405,56 @@ fn fullscreen_origin_tiled_crosses_down() {
     assert_tiled_fullscreen_cross("down");
 }
 
+#[test]
+fn born_fullscreen_exception_crosses_in_all_four_directions() {
+    let origin = WindowId("win-a".to_owned());
+    for dir in ["left", "right", "up", "down"] {
+        let screens = screens_in(dir);
+        let (tx, ty) = target_xy(dir);
+        let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+        let windows = || {
+            vec![
+                WindowFact {
+                    fullscreen: Some(true),
+                    ..fact("win-a", "out-a", 100)
+                },
+                fact("win-b", "out-a", 200),
+                fact_at("win-c", "out-b", tx, ty),
+            ]
+        };
+        accepted(
+            &mut engine,
+            &report(1, screens.clone(), windows(), "win-a", None, None),
+        );
+        let key = engine
+            .world
+            .staged
+            .homing
+            .get(&origin)
+            .expect("born fullscreen Home");
+        assert!(engine.world.layout.is_exception(key, &origin));
+        let classified = engine.world.staged.derived[&origin];
+        assert!(classified.overlay_fullscreen && !classified.floating);
+        let reply = accepted(
+            &mut engine,
+            &report(
+                2,
+                screens,
+                windows(),
+                "win-a",
+                Some(11),
+                Some(WorldCommand::FocusDirectional {
+                    window: crate::world_report::FocusDirectionalSubject::Window(origin.clone()),
+                    direction: Direction::parse_wire(dir).expect("direction"),
+                }),
+            ),
+        );
+        expect_explicit_focus(&reply, "win-c", 11, 2);
+        assert_eq!(staged_fullscreen(&engine, "win-a"), Some(true));
+        assert_no_native_focus_writes(&reply, &engine, "win-a", dir);
+    }
+}
+
 fn assert_float_fullscreen_cross(dir: &str, subject: (i32, i32), local: (i32, i32)) {
     let screens = screens_in(dir);
     let (tx, ty) = target_xy(dir);

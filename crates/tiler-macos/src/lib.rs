@@ -54,6 +54,7 @@ pub mod drag_native;
 pub mod drag_session;
 pub mod engine;
 pub mod ffi;
+mod fixture_burst;
 mod fixture_corrupt_store;
 #[cfg(target_os = "macos")]
 mod fixture_detached_away;
@@ -73,6 +74,8 @@ pub mod fixture_restart;
 pub mod fixture_sample;
 #[cfg(target_os = "macos")]
 mod fixture_shared;
+#[cfg(target_os = "macos")]
+mod fixture_socket_burst;
 pub mod fixture_zoom;
 pub mod focus;
 pub mod focus_diagnose;
@@ -93,6 +96,9 @@ pub mod live_leg;
 pub mod mc_lifecycle;
 pub mod mc_members;
 pub mod mc_observe;
+// macOS-only presentation trace; unused by the non-macOS lifecycle stubs.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod mc_presentation_trace;
 pub mod mc_probe;
 #[cfg(test)]
 mod mc_probe_tests;

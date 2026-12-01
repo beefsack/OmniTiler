@@ -17,6 +17,13 @@ use crate::world_engine::{
 };
 use crate::world_report::{OneShotEffect, TilingMode, TransferKind, TransferTarget};
 
+#[derive(PartialEq, Eq)]
+enum ViewIntent {
+    Ordinary,
+    Selection,
+    ExplicitDesktop,
+}
+
 /// Frozen per-output view plan for one eligible selection command, computed
 /// atomically from the pre-command observations. `destination` is the exact
 /// detached surface plus intended member the adapter is granted, `None` for
@@ -386,7 +393,7 @@ impl WorldTransaction<'_> {
             workspace,
             held_scopes,
             by_id,
-            false,
+            ViewIntent::Ordinary,
         )
     }
 
@@ -403,7 +410,34 @@ impl WorldTransaction<'_> {
         held_scopes: &BTreeSet<DomainKey>,
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
     ) -> CommandApplied {
-        self.retain_view_planned(command_seq, output, workspace, held_scopes, by_id, true)
+        self.retain_view_planned(
+            command_seq,
+            output,
+            workspace,
+            held_scopes,
+            by_id,
+            ViewIntent::Selection,
+        )
+    }
+
+    /// An exact-id or numbered choice can also leave a proved unhomed
+    /// fullscreen source for the already-logical Desktop's existing binding.
+    pub(crate) fn retain_explicit_view(
+        &mut self,
+        command_seq: u64,
+        output: &OutputId,
+        workspace: &str,
+        held_scopes: &BTreeSet<DomainKey>,
+        by_id: &BTreeMap<&WindowId, &EngineWindow>,
+    ) -> CommandApplied {
+        self.retain_view_planned(
+            command_seq,
+            output,
+            workspace,
+            held_scopes,
+            by_id,
+            ViewIntent::ExplicitDesktop,
+        )
     }
 
     /// Retain one view target for selection/switch commands. The output must
@@ -428,7 +462,7 @@ impl WorldTransaction<'_> {
         workspace: &str,
         held_scopes: &BTreeSet<DomainKey>,
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
-        detached_eligible: bool,
+        intent: ViewIntent,
     ) -> CommandApplied {
         if !self.world.workspace.mapping.contains_key(&output.0) {
             return CommandApplied::Rejected {
@@ -487,6 +521,7 @@ impl WorldTransaction<'_> {
         // home, intended member, exact physical refs, capability, and
         // liveness are frozen here; later reports never add or retarget an
         // override.
+        let detached_eligible = intent != ViewIntent::Ordinary;
         let detached_capable = detached_eligible && self.connection.detached_fullscreen_view();
         let plan = if detached_capable {
             self.selection_view_plan(&affected, workspace)
@@ -588,11 +623,29 @@ impl WorldTransaction<'_> {
                         retired.push((output.clone(), parent));
                     }
                 }
-            } else if matches!(
-                self.physical_current_ref(output),
-                Some(crate::world_report::ViewRef::Native { .. })
-            ) {
-                // Desktop redundant select keeps today's staged flight.
+            } else if plan
+                .targets
+                .get(output)
+                .is_some_and(|target| match &target.preimage {
+                    Some(crate::world_report::ViewRef::Native { .. }) => true,
+                    Some(crate::world_report::ViewRef::Detached(source))
+                        if intent == ViewIntent::ExplicitDesktop =>
+                    {
+                        self.native_binding_for(&output.0, workspace)
+                            .is_some_and(|binding| {
+                                crate::world_unhomed_fullscreen::proves_bound_desktop_return(
+                                    &self.world.staged,
+                                    &self.world.workspace,
+                                    source,
+                                    &binding,
+                                )
+                            })
+                    }
+                    _ => false,
+                })
+            {
+                // A native Desktop redundant select or a proved physical
+                // return to the same logical Desktop needs only a View flight.
                 self.retain_view_inner(
                     output,
                     workspace,

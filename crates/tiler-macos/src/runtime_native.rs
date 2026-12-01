@@ -340,19 +340,17 @@ pub(crate) fn proven_windowless(pid: u32, snapshot: &ScopedBackendSnapshot) -> b
         == Some(sys_pid)
 }
 
-/// Fresh-frontmost contradiction over already-read evidence: true when the
-/// retained global focus names a pid `r` and the worker-stamped frontmost
-/// names a different valid pid `f` (`f > 1`; reserved frontmost reads as
-/// unknown, never a contradiction). A background app-local unknown never
-/// contradicts on its own — frontmost agreeing with retained, or absent,
-/// preserves — while an affirmative frontmost move clears even when the
-/// selected oracle is unknown, unbound, or foreign. No new reads: only the
-/// retained focus and the stamped frontmost leg.
+/// Fresh foreground evidence invalidates a retained observed window owned
+/// by another app, even before an AX publisher can respond. Absent or
+/// reserved foreground PIDs do not prove a contradiction.
 #[must_use]
 pub(crate) fn frontmost_contradicts_retained(
     retained: &RetainedCore,
-    snapshot: &ScopedBackendSnapshot,
+    frontmost: Option<u32>,
 ) -> bool {
+    let Some(frontmost) = frontmost.filter(|pid| *pid > 1) else {
+        return false;
+    };
     use crate::runtime_types::parse_window_id as parse_id;
     let Some(retained_pid) = retained
         .observed_focus
@@ -362,14 +360,7 @@ pub(crate) fn frontmost_contradicts_retained(
     else {
         return false;
     };
-    let Some(frontmost) = snapshot
-        .focus_evidence
-        .as_ref()
-        .and_then(|evidence| evidence.frontmost_pid)
-    else {
-        return false;
-    };
-    frontmost > 1 && frontmost != retained_pid
+    frontmost != retained_pid
 }
 
 /// Unknown/read-failure ingress for one unpromoted snapshot (no candidate,
@@ -392,17 +383,17 @@ pub(crate) fn apply_unpromoted_focus(
         .and_then(|w| parse_id(&w.0))
         .is_some_and(|(fpid, _)| fpid == pid);
     clear_focus_into(retained, pid);
-    let frontmost_is_self = snapshot
+    let frontmost = snapshot
         .focus_evidence
         .as_ref()
-        .and_then(|evidence| evidence.frontmost_pid)
-        == Some(pid);
+        .and_then(|evidence| evidence.frontmost_pid);
+    let frontmost_is_self = frontmost == Some(pid);
     if had_inside
         || (retained.observed_focus.is_none() && frontmost_is_self && snapshot.sys_focus.is_none())
     {
         retained.observed_focus_known = false;
     }
-    if frontmost_contradicts_retained(retained, snapshot) {
+    if frontmost_contradicts_retained(retained, frontmost) {
         retained.observed_focus = None;
         retained.observed_focus_known = false;
     }
@@ -413,11 +404,7 @@ pub(crate) fn apply_unpromoted_focus(
     // reaches this unpromoted path, and proven bound focus is untouched.
     if retained.observed_focus.is_none()
         && retained.observed_focus_known
-        && snapshot
-            .focus_evidence
-            .as_ref()
-            .and_then(|evidence| evidence.frontmost_pid)
-            .is_some_and(|frontmost| frontmost > 1)
+        && frontmost.is_some_and(|pid| pid > 1)
     {
         retained.observed_focus_known = false;
     }

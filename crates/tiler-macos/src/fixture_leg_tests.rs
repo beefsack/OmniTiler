@@ -634,3 +634,33 @@ fn apply_send_usage_refuses_before_any_effect() {
         Some(crate::live_leg::AdmissionScope::SpaceMutating)
     );
 }
+
+#[test]
+fn fixture_burst_usage_refuses_before_any_effect() {
+    let setters: [fn(&mut FixtureLegOpts); 3] = [
+        |opts| opts.hover_probe = true,
+        |opts| opts.corrupt_intent_store = true,
+        |opts| opts.focus_follows_cursor = true,
+    ];
+    for chord in [
+        "socket-burst",
+        "socket-burst-wide",
+        "frame-burst",
+        "frame-burst-wide",
+    ] {
+        let mixed = run_fixture_leg(test_opts(vec![chord, "focus-h"])).unwrap_err();
+        assert_eq!(mixed.0, 2);
+        assert!(mixed.1.contains("only --chord"), "{mixed:?}");
+        for set in setters {
+            let mut opts = test_opts(vec![chord]);
+            set(&mut opts);
+            let err = run_fixture_leg(opts).unwrap_err();
+            assert_eq!(err.0, 2, "{err:?}");
+            assert!(err.1.contains("refuses"), "{err:?}");
+        }
+        assert_eq!(crate::live_leg::required_scope(chord), None);
+        assert!(crate::fixture_post::resolve_fixture_chord(chord).is_none());
+    }
+    assert!(crate::fixture_post::resolve_fixture_chord("move-right").is_some());
+    assert!(crate::fixture_post::resolve_fixture_chord("move-left").is_some());
+}

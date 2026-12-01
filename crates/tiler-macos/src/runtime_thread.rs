@@ -10378,7 +10378,7 @@ mod trailing_join_tests {
             tool_window: None,
             owned: None,
             transient: None,
-            modal: None,
+            modal: Some(false),
             resizable: Some(true),
             above: None,
             below: None,
@@ -10662,6 +10662,265 @@ mod trailing_join_tests {
             &focus_queue,
             fullscreen_action(&reused, "fullscreen-900"),
         );
+    }
+
+    /// Observe Desktop 1 first, then a born-fullscreen lifetime with no Home.
+    fn mount_current_unhomed_fullscreen(
+        session: &mut WorldSession,
+        retained: &mut RetainedCore,
+        shared: &Arc<Mutex<Shared>>,
+        inbox: &Arc<Inbox>,
+        focus_queue: &Arc<Mutex<Vec<FocusRequest>>>,
+    ) {
+        // First observe the ordinary Desktop 1 topology so the core adopts
+        // the logical ring and current view through the production path.
+        let desktop = ctx();
+        bootstrap_observation(session, retained, shared, inbox, focus_queue, &desktop);
+        // Then replace the physical current with an unhomed fullscreen
+        // surface while keeping every user Desktop known (all non-current).
+        let fullscreen = Arc::new(NativeContext {
+            revision: 10,
+            domains: vec![domain(1, false), domain(277, false)],
+            skipped: Vec::new(),
+            detached_spaces: BTreeMap::from([(900u64, (1u32, true))]),
+        });
+        let mut window = observed(9);
+        window.fullscreen = true;
+        window.x = 0;
+        window.y = 0;
+        window.w = 1440;
+        window.h = 900;
+        let mut entry = roster_entry(window, Vec::new());
+        entry.fullscreen_meta = true;
+        entry.detached_membership = Some((fullscreen.revision, 900));
+        *retained = RetainedCore::default();
+        retained.apps.insert(
+            5000,
+            RetainedApp {
+                generation: 1,
+                seq_last: 1,
+                cmd_counter: 0,
+                windows: vec![window],
+                focused_wid: None,
+                roster: BTreeMap::from([(9, entry)]),
+                roster_incomplete: false,
+                roster_cause: String::new(),
+            },
+        );
+        {
+            let mut guard = lock_shared(shared);
+            guard.native_context = Some(Arc::clone(&fullscreen));
+            guard.topology_revision = fullscreen.revision;
+        }
+        bootstrap_observation(session, retained, shared, inbox, focus_queue, &fullscreen);
+    }
+
+    /// Prove the reproduction setup before asserting the select outcome:
+    /// the accepted observation names the unhomed fullscreen as the exact
+    /// physical current, and the core's logical view is still Desktop 1
+    /// (`ws-1`, bound natively to `space-1`).
+    fn assert_current_unhomed_desktop1(session: &mut WorldSession) {
+        let snapshot = session
+            .engine_mut()
+            .unhomed_fullscreen_snapshot()
+            .expect("the complete accepted observation proves the snapshot");
+        assert_eq!(snapshot.outputs.len(), 1, "{snapshot:?}");
+        assert_eq!(snapshot.outputs[0].output, output());
+        assert_eq!(snapshot.outputs[0].slots.len(), 1, "{snapshot:?}");
+        assert!(
+            snapshot.outputs[0].slots[0].current,
+            "the fullscreen surface is the physically current Space"
+        );
+        assert_eq!(
+            snapshot.outputs[0].slots[0].surface.surface.as_str(),
+            "fullscreen-900"
+        );
+        assert_eq!(
+            session.engine_mut().logical_view("macos-display-1"),
+            Some("ws-1".to_owned()),
+            "the core still treats Desktop 1 as the logical current"
+        );
+        assert_eq!(
+            session.engine_mut().preview_selection(
+                &tiler_core::world_report::WorldCommand::SelectNumbered {
+                    output: None,
+                    index: 1,
+                }
+            ),
+            tiler_core::world_engine::SelectionResolution::Existing {
+                output: output(),
+                workspace: "ws-1".to_owned(),
+            },
+            "numbered 1 resolves to the same logical Desktop 1"
+        );
+        assert_eq!(
+            session
+                .engine_mut()
+                .native_selection_binding(&DomainKey {
+                    output: output(),
+                    workspace: WorkspaceId("ws-1".to_owned()),
+                })
+                .as_deref(),
+            Some("space-1"),
+            "the existing Desktop 1 binding is live"
+        );
+    }
+
+    /// Two separate displays for the grouped/pinned submit seam. The main
+    /// display physically shows the detached fullscreen Space (current 900)
+    /// while its user Desktop row still holds Desktop 1; the secondary
+    /// display is an ordinary Desktop.
+    fn desktop_return_publication() -> (
+        crate::runtime_shared::PublishedDisplayInputs,
+        Vec<crate::ffi::SlsDisplayRow>,
+    ) {
+        let published = crate::runtime_shared::PublishedDisplayInputs {
+            displays: vec![
+                crate::topology::DisplayGeometry {
+                    cg_id: 1,
+                    uuid: Some("display-a".to_owned()),
+                    cg_bounds: None,
+                    visible: None,
+                    scale: 2.0,
+                },
+                crate::topology::DisplayGeometry {
+                    cg_id: 2,
+                    uuid: Some("display-b".to_owned()),
+                    cg_bounds: None,
+                    visible: None,
+                    scale: 2.0,
+                },
+            ],
+            separate: Some(true),
+        };
+        let rows = vec![
+            crate::ffi::SlsDisplayRow {
+                identifier: Some("display-a".to_owned()),
+                spaces: vec![1, 277, 900],
+                current: Some(900),
+            },
+            crate::ffi::SlsDisplayRow {
+                identifier: Some("display-b".to_owned()),
+                spaces: vec![11, 12],
+                current: Some(11),
+            },
+        ];
+        (published, rows)
+    }
+
+    fn assert_current_unhomed_desktop_return(input: ClaimedSelect) {
+        use crate::workspace_select::{SelectGates, SelectionState, drain_claimed_select_with};
+
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(ctx(), RetainedCore::default());
+        mount_current_unhomed_fullscreen(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+        );
+        assert_current_unhomed_desktop1(&mut session);
+
+        let indicator = input.expected_sid.is_some();
+        handle_select_action_with(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            input,
+            true,
+        );
+        let claim = lock_shared(&shared)
+            .select_pending
+            .pop_front()
+            .expect("the explicit selection stages one claim");
+        assert!(
+            claim.operation_id.is_some(),
+            "the applied select carries its operation identity"
+        );
+        assert_eq!(
+            (
+                claim.select_target_output.as_deref(),
+                claim.select_target_workspace.as_deref(),
+                claim.select_native_binding.as_deref(),
+                claim.select_baseline,
+            ),
+            (
+                Some("macos-display-1"),
+                Some("ws-1"),
+                Some("space-1"),
+                Some(SelectPhysical::Detached(900)),
+            ),
+            "the applied claim keeps the exact Desktop 1 target (operation {:?}, expected_sid {:?}, revision {:?})",
+            claim.operation_id,
+            claim.expected_sid,
+            claim.topology_revision,
+        );
+        assert_current_unhomed_desktop1(&mut session);
+        let reply = session.sequencer().last_reply().expect("select reply");
+        assert!(
+            reply.focus_request.is_none(),
+            "same logical view cannot mint focus"
+        );
+        assert!(
+            reply.windows.is_empty(),
+            "no Home or writes for the fullscreen window"
+        );
+
+        let (published, rows) = desktop_return_publication();
+        let pinned = if indicator {
+            crate::select_owner::multi_indicator_submit_display(&claim, &published, &rows)
+        } else {
+            crate::select_owner::multi_keyboard_submit_display(&claim, &published, &rows)
+        };
+        assert_eq!(pinned, Ok((0, 1, "display-a".to_owned())));
+        let mut backend = FakeBackend::new(&[1, 277], 900, &[]);
+        backend.revision = 10;
+        let success = drain_claimed_select_with(
+            &mut SelectionState::default(),
+            &mut backend,
+            claim,
+            &SelectGates {
+                session_unlocked: true,
+                secure_active: false,
+                lock_screen: false,
+            },
+            true,
+        )
+        .expect("the pinned route returns from the fullscreen to Desktop 1");
+        assert_eq!(success.setter, FrameSetter::Accepted);
+        assert_eq!(success.effect.from, 900);
+        assert_eq!(success.effect.target, 1);
+        assert_eq!(success.pre, Some(SelectPhysical::Detached(900)));
+        assert_eq!(success.post, Some(SelectPhysical::Desktop(1)));
+        assert_eq!(backend.selects, vec![1]);
+        assert_eq!(
+            backend.detached_selects, 1,
+            "use the pinned fullscreen route"
+        );
+    }
+
+    #[test]
+    fn current_unhomed_verified_desktop_indicator_click_returns_to_bound_desktop() {
+        assert_current_unhomed_desktop_return(ClaimedSelect::indicator(
+            InputSemanticAction::IndicatorSelectWorkspace {
+                output: "macos-display-1".to_owned(),
+                workspace: "ws-1".to_owned(),
+            },
+            1,
+            1,
+            10,
+        ));
+    }
+
+    #[test]
+    fn current_unhomed_numbered_chord_returns_to_bound_desktop() {
+        assert_current_unhomed_desktop_return(ClaimedSelect::tap(
+            InputSemanticAction::WorkspaceSelect { index: 1 },
+        ));
     }
 
     #[test]
@@ -11046,6 +11305,73 @@ mod trailing_join_tests {
     }
 
     #[test]
+    fn admitted_float_chord_cannot_target_the_previous_frontmost_app() {
+        use tiler_core::world_report::{CommandDisposition, CommandRejectKind};
+
+        let ctx = ctx();
+        let mut seed = retained_send_subject();
+        seed.observed_focus_known = true;
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&ctx), seed);
+        lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        let publish_frontmost = |pid| {
+            lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
+                frontmost_pid: Some(pid),
+                frontmost_bundle: None,
+                ax_focus: None,
+            });
+        };
+        publish_frontmost(4242);
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+        );
+        assert_fixture_admitted(&session, &retained);
+        assert_eq!(
+            retained.observed_focus,
+            Some(WindowId(crate::runtime::window_id(4242, 7))),
+        );
+
+        // The workspace changed its foreground PID, but no AX observation
+        // from the new frontmost app has reached the engine.
+        publish_frontmost(4243);
+        let catalogue = crate::native_input::tile_catalogue();
+        let action = ingress_action(
+            crate::config::ProbeModifier::Ctrl,
+            &catalogue,
+            crate::input_policy::KEY_G,
+            true,
+        )
+        .expect("admitted float chord maps");
+        assert_eq!(action, InputSemanticAction::ToggleFloat);
+        process_job(
+            EngineJob::InputAction {
+                action,
+                trace_id: 0,
+                intake_us: 0,
+                enqueue_us: 0,
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(session.last_dispositions.len(), 1);
+        assert_eq!(
+            session.last_dispositions[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown),
+        );
+        assert!(retained.observed_focus.is_none());
+        assert!(!retained.observed_focus_known);
+    }
+
+    #[test]
     fn focus_effect_on_native_unhomed_target_is_refused_before_actuation() {
         // Admission is not target attestation: the chord is genuine, but
         // the target has no live native domain in the next observation.
@@ -11090,7 +11416,7 @@ mod trailing_join_tests {
         let action = ingress_action(
             crate::config::ProbeModifier::Ctrl,
             &catalogue,
-            crate::input_policy::KEY_H,
+            crate::input_policy::KEY_L,
             true,
         )
         .expect("admitted focus chord maps");
@@ -11107,6 +11433,13 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
+        );
+        assert_eq!(session.last_dispositions.len(), 1);
+        assert_eq!(
+            session.last_dispositions[0].disposition,
+            tiler_core::world_report::CommandDisposition::Refused(
+                tiler_core::world_report::CommandRejectKind::ScopeHeld
+            ),
         );
         let reply = session
             .sequencer()
@@ -13002,6 +13335,7 @@ mod trailing_join_tests {
         occupied: BTreeSet<u64>,
         next_sid: u64,
         selects: Vec<u64>,
+        detached_selects: usize,
         creates: usize,
         /// Scripted native display count for the multi-display admission
         /// tests (production takes fresh rows); 1 keeps every other test
@@ -13021,6 +13355,7 @@ mod trailing_join_tests {
                 occupied: occupied.iter().copied().collect(),
                 next_sid: spaces.iter().copied().max().unwrap_or(0) + 1,
                 selects: Vec::new(),
+                detached_selects: 0,
                 creates: 0,
                 displays: 1,
                 multi_keyboard: false,
@@ -13091,6 +13426,20 @@ mod trailing_join_tests {
             self.current = sid;
             self.revision += 1;
             Ok(())
+        }
+
+        fn select_detached_view(
+            &mut self,
+            before: &SelectionSnapshot,
+            target: SelectPhysical,
+        ) -> Result<(), crate::workspace_select::DispatchError> {
+            if !before.detached_selector_target_proven(target) {
+                return Err(crate::workspace_select::DispatchError::refused(
+                    "scripted detached target is no longer proven",
+                ));
+            }
+            self.detached_selects += 1;
+            self.select(before, target.sid())
         }
     }
 

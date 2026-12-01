@@ -1021,9 +1021,13 @@ pub(crate) fn drain_claimed_select_with(
                     .to_owned(),
             ));
         };
-        if let Some(live) = backend.revision()
-            && (live == 0 || live != want_revision)
-        {
+        let Some(live) = backend.revision().filter(|revision| *revision != 0) else {
+            return Err(refused_bare(
+                "fullscreen slot select refuses: live topology revision unproven; no actuation"
+                    .to_owned(),
+            ));
+        };
+        if live != want_revision {
             return Err(refused_bare(format!(
                 "stale fullscreen slot select discarded: topology revision moved between render and drain ({want_revision} != {live}); no select dispatched"
             )));

@@ -1,5 +1,5 @@
-//! Typed directional pair focus (local-first then `Unchanged`-only cross
-//! fallback, plus float-origin cross-output focus) over `WorldLayout`.
+//! Typed directional pair focus: local-first with an edge fallback, or
+//! direct cross-output focus from a floating or slotless fullscreen origin.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +15,7 @@ use super::outcome::{LayoutFailure, PairFocusOutcome, PairOperationFailure};
 use super::pair::{PairAssemblyFailure, PairCandidate};
 use super::pair_operation::{
     PairOperationContext, hints_from_observed, opposite_direction, pair_geometry_covers_domains,
-    pair_known_windows, pair_observed_known_match, project_pair_geometry,
+    pair_known_windows, pair_observed_known_match_except_fullscreen_origin, project_pair_geometry,
     settle_pair_focus_and_prune,
 };
 use super::state::{DomainLayout, WorldLayout};
@@ -34,7 +34,7 @@ struct PlannedPairFocus {
 impl WorldLayout {
     /// Converge both domains of a canonical pair, then plan and commit one
     /// directional focus transition (local-first with `Unchanged`-only cross
-    /// fallback, or float-origin cross-output focus).
+    /// fallback, or direct crossing from a floating or slotless fullscreen origin).
     ///
     /// Convergence is installed nonconsumingly before any command refusal.
     pub(crate) fn run_directional_pair_focus(
@@ -52,22 +52,22 @@ impl WorldLayout {
 
         let source_key = pair.source_key();
         let target_key = pair.target_key();
-        let overlay_cross = observed
-            .iter()
-            .any(|entry| entry.window == *subject && (entry.maximized || entry.fullscreen));
+        let origin = observed.iter().find(|entry| &entry.window == subject);
+        let overlay_cross = origin.is_some_and(|entry| entry.maximized || entry.fullscreen);
+        let slotless_fullscreen = pair.source.exceptions.contains_key(subject)
+            && origin.is_some_and(|entry| entry.fullscreen);
 
-        let planned = if float_subject {
+        let planned = if float_subject || slotless_fullscreen {
             if !(overlay_cross || matches!(direction, Direction::Left | Direction::Right)) {
                 return Err(LayoutFailure::Semantics(RefusalKind::Unchanged).into());
             }
             if subject != ctx.observed_focus {
                 return Err(LayoutFailure::Semantics(RefusalKind::FocusMismatch).into());
             }
-            if !observed.iter().any(|entry| {
-                entry.window == *subject
-                    && entry.output == source_key.output
+            if !origin.is_some_and(|entry| {
+                entry.output == source_key.output
                     && entry.workspace == source_key.workspace
-                    && entry.floating
+                    && (entry.floating || entry.sticky || slotless_fullscreen)
             }) {
                 return Err(LayoutFailure::Semantics(RefusalKind::FocusMismatch).into());
             }
@@ -77,7 +77,7 @@ impl WorldLayout {
                 direction,
                 &observed,
                 self.config.fixed_size_admission,
-                true,
+                float_subject,
             )?
         } else {
             match pair_local_focus(
@@ -154,6 +154,7 @@ fn validate_pair_focus_observation(
     subject: &WindowId,
     observed: &[ObservedWindow],
     fixed_admission: bool,
+    fullscreen_origin: Option<&WindowId>,
 ) -> Result<(), PairOperationFailure> {
     let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
     if !pair.validate_pair_topology() {
@@ -178,7 +179,12 @@ fn validate_pair_focus_observation(
     if observed_ids != known {
         return Err(refuse(RefusalKind::PartialObservation));
     }
-    if !pair_observed_known_match(pair, observed, fixed_admission) {
+    if !pair_observed_known_match_except_fullscreen_origin(
+        pair,
+        observed,
+        fixed_admission,
+        fullscreen_origin,
+    ) {
         return Err(refuse(RefusalKind::PartialObservation));
     }
     if !known.contains(subject) {
@@ -195,7 +201,7 @@ fn pair_local_focus(
     fixed_admission: bool,
 ) -> Result<PlannedPairFocus, PairOperationFailure> {
     let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
-    validate_pair_focus_observation(pair, subject, observed, fixed_admission)?;
+    validate_pair_focus_observation(pair, subject, observed, fixed_admission, None)?;
 
     if pair.source.exceptions.contains_key(subject) || pair.target.exceptions.contains_key(subject)
     {
@@ -291,26 +297,29 @@ fn pair_cross_output_focus(
     float_subject: bool,
 ) -> Result<PlannedPairFocus, PairOperationFailure> {
     let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
-    let overlay_cross = observed
-        .iter()
-        .any(|entry| entry.window == *subject && (entry.maximized || entry.fullscreen));
+    let origin = observed.iter().find(|entry| &entry.window == subject);
+    let overlay_cross = origin.is_some_and(|entry| entry.maximized || entry.fullscreen);
     if !(overlay_cross || matches!(direction, Direction::Left | Direction::Right)) {
         return Err(refuse(RefusalKind::Unchanged));
     }
 
-    validate_pair_focus_observation(pair, subject, observed, fixed_admission)?;
+    let fullscreen_origin =
+        (!float_subject && origin.is_some_and(|entry| entry.fullscreen)).then_some(subject);
+    validate_pair_focus_observation(pair, subject, observed, fixed_admission, fullscreen_origin)?;
 
     let source_key = pair.source_key();
     let target_key = pair.target_key();
 
-    let focused_leaf: Option<NodeId> = if float_subject {
-        if !pair.source.exceptions.contains_key(subject) {
-            return Err(refuse(RefusalKind::FocusMismatch));
-        }
-        let Some(entry) = observed.iter().find(|entry| &entry.window == subject) else {
+    let focused_leaf: Option<NodeId> = if pair.source.exceptions.contains_key(subject) {
+        let Some(entry) = origin else {
             return Err(refuse(RefusalKind::PartialObservation));
         };
-        if !(entry.floating || entry.sticky)
+        let valid_origin = if float_subject {
+            entry.floating || entry.sticky
+        } else {
+            entry.fullscreen
+        };
+        if !valid_origin
             || entry.output != source_key.output
             || entry.workspace != source_key.workspace
         {
@@ -318,9 +327,10 @@ fn pair_cross_output_focus(
         }
         None
     } else {
-        if pair.source.exceptions.contains_key(subject)
-            || pair.target.exceptions.contains_key(subject)
-        {
+        if float_subject {
+            return Err(refuse(RefusalKind::FocusMismatch));
+        }
+        if pair.target.exceptions.contains_key(subject) {
             return Err(refuse(RefusalKind::NotTiled));
         }
         let (Some(focused_domain), Some(focused_leaf)) = (&pair.focused_domain, &pair.focused_leaf)
@@ -341,10 +351,7 @@ fn pair_cross_output_focus(
         if subject != &focused_window {
             return Err(refuse(RefusalKind::FocusMismatch));
         }
-        let overlay_subject = observed
-            .iter()
-            .any(|entry| entry.window == *subject && (entry.maximized || entry.fullscreen));
-        if !overlay_subject {
+        if !overlay_cross {
             let Some(tree) = pair.source.tree.as_ref() else {
                 return Err(refuse(RefusalKind::FocusMismatch));
             };
@@ -402,16 +409,20 @@ fn pair_cross_output_focus(
     let target_leaf = if float_subject {
         float_target.expect("remembered leaf checked above")
     } else {
-        let Some(ref focused_id) = focused_leaf else {
-            return Err(refuse(RefusalKind::FocusMismatch));
-        };
-        let Some(source_rect) = geometry.iter().find_map(|entry| {
-            (entry.output == source_key.output
-                && entry.workspace == source_key.workspace
-                && entry.leaf == *focused_id)
-                .then_some(entry.rect)
-        }) else {
-            return Err(refuse(RefusalKind::MalformedTopology));
+        // A slotless fullscreen origin has no leaf geometry to project.
+        // Use the source's canonical usable-area span, not its native frame.
+        let source_rect = if let Some(focused_id) = &focused_leaf {
+            geometry
+                .iter()
+                .find_map(|entry| {
+                    (entry.output == source_key.output
+                        && entry.workspace == source_key.workspace
+                        && entry.leaf == *focused_id)
+                        .then_some(entry.rect)
+                })
+                .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?
+        } else {
+            pair.source_domain.bounds
         };
         let source_perp = match direction {
             Direction::Left | Direction::Right => (

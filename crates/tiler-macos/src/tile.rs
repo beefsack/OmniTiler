@@ -460,6 +460,18 @@ pub struct TileOutcome {
     pub terminated: u64,
     pub workers_ready: u64,
     pub workers_failed: u64,
+    /// Actual per-worker backend identity-binding refusals recorded inside
+    /// the factory (bounded reason tokens; repeated generations of the
+    /// same PID count separately). Taken as one settled snapshot after the
+    /// bounded runtime shutdown; unrelated spawn refusals stay in
+    /// `launch_refused`.
+    pub identity_refusals: Vec<crate::native_tile_backend::IdentityRefusalCount>,
+    /// True when the tally is complete for the run: no runtime started (no
+    /// worker could have attempted a binding), or the bounded shutdown
+    /// ended clean with nothing retained. False marks the snapshot as a
+    /// lower bound only (unclean shutdown; retained workers may still
+    /// refuse later).
+    pub identity_refusals_complete: bool,
     pub topology_updates: u64,
     pub topology_failures: u64,
     pub display_events: u64,
@@ -494,6 +506,27 @@ pub struct TileOutcome {
     pub shutdown_clean: bool,
     pub input_forwarded: u64,
     pub input_ignored: u64,
+    /// Matched tap edges that entered the pipeline (tap report `matched`;
+    /// 0 when no tap route ran). Edge counts partition into the buckets
+    /// below; `input_forwarded` is a processed-action count and is not the
+    /// edge dispatch bucket.
+    pub input_matched: u64,
+    /// Matched edges accepted by the engine control lane (edge count).
+    pub input_dispatched: u64,
+    /// Consumed exact-chord KeyDowns refused owner-side (edge count).
+    pub input_consumed_refused: u64,
+    /// Matched edges lost when the bounded tap callback channel was full
+    /// (or already closed at teardown).
+    pub input_tap_dropped: u64,
+    /// Matched edges still queued when a guard retired or the source stopped
+    /// (never triaged).
+    pub input_tap_unhandled: u64,
+    /// Matched edges drained at shutdown whose action could not enter the
+    /// already-closed control lane.
+    pub input_dispatch_closed: u64,
+    /// True when `input_matched` equals the sum of the six terminal edge
+    /// buckets (or no tap route ran). False is honest unaccounted input.
+    pub input_reconciled: bool,
     pub input_refused_no_focus: u64,
     /// Armed select-only actions handed to the main-thread drain.
     pub input_select_enqueued: u64,
@@ -541,6 +574,10 @@ impl TileOutcome {
             terminated: 0,
             workers_ready: 0,
             workers_failed: 0,
+            // No runtime started, so no per-worker binding was attempted:
+            // the empty tally is complete for this refused run.
+            identity_refusals: Vec::new(),
+            identity_refusals_complete: true,
             topology_updates: 0,
             topology_failures: 0,
             display_events: 0,
@@ -560,6 +597,13 @@ impl TileOutcome {
             shutdown_clean: false,
             input_forwarded: 0,
             input_ignored: 0,
+            input_matched: 0,
+            input_dispatched: 0,
+            input_consumed_refused: 0,
+            input_tap_dropped: 0,
+            input_tap_unhandled: 0,
+            input_dispatch_closed: 0,
+            input_reconciled: true,
             input_refused_no_focus: 0,
             input_select_enqueued: 0,
             input_select_refused: 0,
@@ -663,7 +707,14 @@ pub fn run_tile(request: TileRequest) -> Result<String, (i32, String)> {
     let run_dir = request.run_dir.clone();
     #[cfg(target_os = "macos")]
     {
-        let result = native::run(request);
+        // The presentation trace is armed for exactly the native run and
+        // only when the foreground log level is `trace`; every entry point
+        // checks this process flag before any identity or native work.
+        let result = {
+            let _trace_scope =
+                crate::mc_presentation_trace::scope(request.log == TileLogLevel::Trace);
+            native::run(request)
+        };
         match &result {
             Ok(body) => write_run_outcome(&run_dir, body),
             Err((_, body)) => write_run_outcome(&run_dir, body),
@@ -733,7 +784,7 @@ mod native {
 
     use crate::input_policy::effective_bindings;
     use crate::native_input::{OffTileFactory, TapTileFactory, interception_gate};
-    use crate::native_tile_backend::ScopedAxFactory;
+    use crate::native_tile_backend::{IdentityRefusalTally, ScopedAxFactory};
     use crate::runtime::{
         FocusEvidence, IntentStoreMode, Runtime, RuntimeConfig, TopologyMode, WorkerReadiness,
     };
@@ -1252,11 +1303,10 @@ mod native {
         /// still ends the run through the bounded stopped shutdown.
         stop_file: Option<std::path::PathBuf>,
         icons: std::collections::HashMap<String, objc2::rc::Retained<objc2_app_kit::NSImage>>,
-        driver: crate::workspace_indicator::IndicatorDriver,
-        /// True while a mixed-capture hold left the existing status item
-        /// painted but disarmed. The next coherent accepted paint re-arms
-        /// it (a rebuild) even when the render content itself dedups.
-        inputs_disarmed: bool,
+        /// Pure controller state: driver, disarmed latch, and the bounded
+        /// startup clock. Every admission decision delegates here so the
+        /// re-arm and startup-deadline sequences stay offline-testable.
+        controller: crate::workspace_indicator::IndicatorController,
     }
 
     /// One-line per-output trace of the render the item actually received:
@@ -1335,14 +1385,14 @@ mod native {
             mtm: objc2::MainThreadMarker,
             options: crate::workspace_indicator::IndicatorOptions,
         ) -> Self {
-            let driver = crate::workspace_indicator::IndicatorDriver::new(options.mode);
-            let (tx, rx) = if driver.armed() {
+            let controller = crate::workspace_indicator::IndicatorController::new(options.mode);
+            let (tx, rx) = if controller.armed() {
                 let (tx, rx) = std::sync::mpsc::sync_channel(16);
                 (Some(tx), Some(rx))
             } else {
                 (None, None)
             };
-            let (toggle_tx, toggle_rx) = if driver.armed() {
+            let (toggle_tx, toggle_rx) = if controller.armed() {
                 let (tx, rx) = std::sync::mpsc::sync_channel(16);
                 (Some(tx), Some(rx))
             } else {
@@ -1358,8 +1408,7 @@ mod native {
                 handle: None,
                 stop_file: None,
                 icons: std::collections::HashMap::new(),
-                driver,
-                inputs_disarmed: false,
+                controller,
             }
         }
 
@@ -1372,7 +1421,7 @@ mod native {
         }
 
         fn armed(&self) -> bool {
-            self.driver.armed()
+            self.controller.armed()
         }
 
         /// Whether a fresh revision/observation pair, the live accent, or a
@@ -1381,7 +1430,9 @@ mod native {
         /// engine round-trip and no extra reads on a steady cadence; the
         /// accent rides so a resolved-colour change repaints too, and the
         /// indicator revision repaints a toggle reply's checkmark before
-        /// any topology tick).
+        /// any topology tick). A disarmed item always schedules a tick so
+        /// its matching capture can re-arm it even when the topology
+        /// revision reverts to the cached render's own revision.
         fn needs_tick(
             &self,
             revision: u64,
@@ -1389,16 +1440,16 @@ mod native {
             accent: Option<crate::active_border::SystemAccent>,
             indicator_revision: u64,
         ) -> bool {
-            self.driver
-                .needs_tick_with_revision(revision, observations, accent, indicator_revision)
+            self.controller
+                .needs_tick(revision, observations, accent, indicator_revision)
         }
 
         fn updates(&self) -> u64 {
-            self.driver.updates()
+            self.controller.updates()
         }
 
         fn clicks(&self) -> u64 {
-            self.driver.clicks()
+            self.controller.clicks()
         }
 
         /// Explicit teardown: remove the status item and forget the cached
@@ -1411,8 +1462,7 @@ mod native {
             if let Some(handle) = self.handle.take() {
                 handle.destroy(self.mtm);
             }
-            self.driver.teardown();
-            self.inputs_disarmed = false;
+            self.controller.teardown();
         }
 
         /// Discard queued click bindings without dispatching (lock, Secure
@@ -1478,39 +1528,77 @@ mod native {
             accent: Option<crate::active_border::SystemAccent>,
             indicator_revision: u64,
         ) -> bool {
-            if !self.driver.needs_tick_with_revision(
-                revision,
-                observations,
-                accent,
-                indicator_revision,
-            ) {
+            if !self.needs_tick(revision, observations, accent, indicator_revision) {
                 return false;
             }
             // Join the three captures before projecting anything: the
             // occupancy report and the pager snapshot must name the same
             // consumed accepted reply, and that reply must have observed
             // exactly this live topology revision. Before settlement an
-            // incomplete inventory defers (no transient unknown paint);
-            // after settlement a torn pull holds the existing item and
-            // disarms its inputs instead of removing or mispainting it. A
-            // coherent render may still hide truthfully below (a real
-            // safety hide removes the item).
-            let capture_verdict = crate::workspace_indicator::decide_indicator_capture(
-                self.driver.settled(),
+            // incomplete inventory defers (no transient unknown paint)
+            // until the bounded startup deadline, after which it paints
+            // truthful `Unknown` rows; after settlement a torn pull holds
+            // the existing item and disarms its inputs instead of removing
+            // or mispainting it. A live topology with no reportable
+            // Desktop is stable loss, not join lag: hide the stale item.
+            let space_type = |sid: u64| crate::ffi::sls_space_type(sid).ok();
+            let topology =
+                crate::workspace_indicator::indicator_topology_evidence(rows, &space_type);
+            let capture_verdict = self.controller.capture_verdict(
                 report.as_ref(),
                 render_capture,
                 revision,
+                topology,
             );
-            if capture_verdict != crate::workspace_indicator::IndicatorCaptureVerdict::Paint {
-                if let Some(handle) = self.handle.as_ref() {
-                    handle.disarm_inputs();
-                    self.inputs_disarmed = true;
+            match capture_verdict {
+                crate::workspace_indicator::IndicatorCaptureVerdict::Paint => {}
+                crate::workspace_indicator::IndicatorCaptureVerdict::Defer
+                | crate::workspace_indicator::IndicatorCaptureVerdict::Hold => {
+                    if let Some(handle) = self.handle.as_ref() {
+                        handle.disarm_inputs();
+                        self.controller.disarm();
+                    }
+                    self.discard_clicks();
+                    return false;
                 }
-                self.discard_clicks();
-                return false;
+                crate::workspace_indicator::IndicatorCaptureVerdict::Hide => {
+                    // The live topology is provably unreportable and no
+                    // coherent capture describes it. Replace the stale
+                    // render with a hidden projection (the push below
+                    // removes the native item) instead of holding a dead
+                    // disarmed status item forever.
+                    let hidden = crate::workspace_indicator::IndicatorProjection {
+                        visible: false,
+                        hidden_reason: Some(
+                            "current topology has no reportable desktop domain; hiding instead of holding a stale item"
+                                .to_owned(),
+                        ),
+                        title: String::new(),
+                        rows: Vec::new(),
+                        tiling: None,
+                    };
+                    return match self.controller.apply_with_revision(
+                        hidden,
+                        None,
+                        Vec::new(),
+                        revision,
+                        observations,
+                        accent,
+                        indicator_revision,
+                    ) {
+                        crate::workspace_indicator::DriverApply::Applied(generation) => {
+                            self.push_native(generation, revision, None, &[]);
+                            true
+                        }
+                        crate::workspace_indicator::DriverApply::Duplicate
+                        | crate::workspace_indicator::DriverApply::Disarmed => false,
+                    };
+                }
             }
-            let settled_before = self.driver.settled();
-            self.driver.note_core_generation(core_generation);
+            let settled_before = self.controller.driver().settled();
+            self.controller
+                .driver_mut()
+                .note_core_generation(core_generation);
             let trailing: Option<(
                 crate::workspace_indicator::TrailingSlot,
                 crate::workspace_indicator::SpaceOccupancy,
@@ -1565,7 +1653,6 @@ mod native {
             // path, where unproven output-to-Space scope safe-hides that
             // group instead of guessing.
             let ns_displays = crate::ffi::ns_display_snapshot();
-            let space_type = |sid: u64| crate::ffi::sls_space_type(sid).ok();
             let single_display = ns_displays
                 .as_ref()
                 .is_ok_and(|ns| ns.len() == 1 && rows.len() == 1);
@@ -1728,7 +1815,7 @@ mod native {
                     (row.position, minis)
                 })
                 .collect();
-            match self.driver.apply_with_revision(
+            match self.controller.apply_with_revision(
                 projection,
                 trailing.map(|(slot, occupancy, _)| (slot, occupancy)),
                 pager,
@@ -1738,13 +1825,13 @@ mod native {
                 indicator_revision,
             ) {
                 crate::workspace_indicator::DriverApply::Applied(generation) => {
-                    self.inputs_disarmed = false;
                     self.push_native(generation, revision, trailing, &icons);
                     if !settled_before {
-                        // The verdict admitted this tick only as a coherent
-                        // accepted COMPLETE inventory capture; startup ends
-                        // here, never on an occupancy Unknown count.
-                        self.driver.mark_settled();
+                        // The verdict admitted this tick as a coherent
+                        // accepted COMPLETE inventory capture or past the
+                        // bounded startup deadline; startup ends here,
+                        // never on an occupancy Unknown count.
+                        self.controller.driver_mut().mark_settled();
                     }
                     true
                 }
@@ -1755,14 +1842,14 @@ mod native {
                     // apply dedups, so re-arm the surviving handle from the
                     // cached render explicitly; otherwise the item would
                     // stay inert until its content changed.
-                    if self.inputs_disarmed
-                        && self
-                            .driver
-                            .last()
-                            .is_some_and(|projection| projection.visible)
-                    {
-                        self.inputs_disarmed = false;
-                        self.push_native(self.driver.generation(), revision, trailing, &icons);
+                    if self.controller.should_rearm_duplicate() {
+                        self.controller.rearm();
+                        self.push_native(
+                            self.controller.driver().generation(),
+                            revision,
+                            trailing,
+                            &icons,
+                        );
                         true
                     } else {
                         false
@@ -1849,7 +1936,7 @@ mod native {
             )>,
             icons: &[Option<objc2::rc::Retained<objc2_app_kit::NSImage>>],
         ) {
-            let Some(projection) = self.driver.last().cloned() else {
+            let Some(projection) = self.controller.driver().last().cloned() else {
                 return;
             };
             if !projection.visible {
@@ -1885,7 +1972,7 @@ mod native {
                         // from scratch (the generation still advances, so
                         // nothing queued can validate against a render that
                         // never reached the bar).
-                        self.driver.teardown();
+                        self.controller.forget_render();
                         return;
                     }
                 }
@@ -1897,7 +1984,7 @@ mod native {
             let rows = assemble_segment_rows(
                 &projection.rows,
                 trailing,
-                self.driver.last_pager(),
+                self.controller.driver().last_pager(),
                 icons,
                 generation,
                 revision,
@@ -1968,15 +2055,22 @@ mod native {
             let Some(rx) = self.rx.as_ref() else {
                 return;
             };
-            if self.driver.last().is_none() {
+            // A mixed-capture hold disarmed the item: queued clicks were
+            // accepted against a render the live topology no longer
+            // matches, so drop them instead of dispatching under it.
+            if self.controller.inputs_disarmed() {
                 self.discard_clicks();
                 return;
             }
-            let current_generation = self.driver.generation();
+            if self.controller.driver().last().is_none() {
+                self.discard_clicks();
+                return;
+            }
+            let current_generation = self.controller.driver().generation();
             while let Ok(click) = rx.try_recv() {
                 let position = click.position;
                 let kind = click.kind.as_str();
-                let rendered = self.driver.last().and_then(|projection| {
+                let rendered = self.controller.driver().last().and_then(|projection| {
                     // A hidden render carries no clickable rows: refuse every
                     // queued click instead of falling back to a positional
                     // native select under a game/pause.
@@ -2032,6 +2126,27 @@ mod native {
                         },
                     }
                 };
+                // A current unhomed fullscreen slot is a benign no-op
+                // exactly like a current Desktop row: the engine issues no
+                // grant for the surface already current, so consume the
+                // verified click without an engine round-trip (the
+                // verifier above still fenced position, SID, generation,
+                // revision, and the live fullscreen identity).
+                if rendered.fullscreen.is_some() && rendered.current {
+                    match action {
+                        Ok(_) => eprintln!(
+                            "tiler-macos dev indicator click action=unhomed-fullscreen-select position={} current=true noop=true",
+                            position,
+                        ),
+                        Err(reason) => eprintln!(
+                            "tiler-macos dev indicator click kind={} position={} discarded reason={}",
+                            kind,
+                            position,
+                            crate::workspace_indicator::bound_click_discard_reason(&reason),
+                        ),
+                    }
+                    continue;
+                }
                 match action {
                     Ok(action) => {
                         let id = crate::workspace_input::workspace_action_id(&action)
@@ -2043,7 +2158,7 @@ mod native {
                             click.topology_revision,
                         ) {
                             crate::runtime::SubmitOutcome::Accepted => {
-                                self.driver.click_submitted();
+                                self.controller.driver_mut().click_submitted();
                                 eprintln!(
                                     "tiler-macos dev indicator click action={} position={} submitted=true",
                                     id, position,
@@ -2082,26 +2197,38 @@ mod native {
             let Some(rx) = self.toggle_rx.as_ref() else {
                 return;
             };
-            if self.driver.last().is_none() {
+            // A disarmed item must not toggle either: the render's
+            // generation still matches but the live topology does not.
+            if self.controller.inputs_disarmed() {
+                self.discard_clicks();
+                return;
+            }
+            if self.controller.driver().last().is_none() {
                 self.discard_clicks();
                 return;
             }
             if !self
-                .driver
+                .controller
+                .driver()
                 .last()
                 .is_some_and(|projection| projection.visible)
             {
                 self.discard_clicks();
                 return;
             }
-            let current_generation = self.driver.generation();
+            let current_generation = self.controller.driver().generation();
             let mut submit = |action: crate::runtime_types::InputSemanticAction| -> bool {
                 matches!(
                     runtime.submit_input_action(action),
                     crate::runtime::SubmitOutcome::Accepted
                 )
             };
-            let _ = drain_toggle_clicks(&mut self.driver, rx, current_generation, &mut submit);
+            let _ = drain_toggle_clicks(
+                self.controller.driver_mut(),
+                rx,
+                current_generation,
+                &mut submit,
+            );
         }
 
         /// Verify one unhomed fullscreen slot click against the render plus
@@ -2187,7 +2314,7 @@ mod native {
                 rendered,
                 current_generation,
                 fresh_revision,
-                self.driver.last_core_generation(),
+                self.controller.driver().last_core_generation(),
                 &presentation,
                 &desires,
                 &snapshot_generation,
@@ -2641,14 +2768,21 @@ mod native {
     /// unreadable/malformed topology invalidates the context instead:
     /// admission denies until the next good snapshot republishes, and no
     /// current is guessed.
-    fn publish_snapshot_context(
+    pub(super) fn refresh_snapshot_context(
+        poll: &mut TopologyPoll,
         store: &crate::input_eligibility::TopologyContextStore,
         snapshot: &TopologySnapshot,
-    ) {
-        match snapshot_user_context(snapshot, &|sid| crate::ffi::sls_space_type(sid).ok()) {
-            Some(users) => store.publish_context(users, snapshot.revision),
-            None => store.invalidate_context(),
+        space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
+    ) -> bool {
+        let changed = !matches!(poll.poll(snapshot), crate::topology::PollOutcome::Unchanged);
+        // Space-type reads can recover without changing the snapshot hash.
+        if changed || !store.known() {
+            match snapshot_user_context(snapshot, space_type) {
+                Some(users) => store.publish_context(users, snapshot.revision),
+                None => store.invalidate_context(),
+            }
         }
+        changed
     }
 
     pub(super) fn run(request: TileRequest) -> Result<String, (i32, String)> {
@@ -2772,6 +2906,10 @@ mod native {
         // run: exactly one rendered trailing binding loops back, then the
         // normal drain fences it fresh).
         let mut diag_trailing_injected = false;
+        // Unhomed fullscreen claims have no core operation id. The select
+        // controller refuses overlap until its sole completion is polled,
+        // so the submitted route can label that completion.
+        let mut select_inflight_action: Option<&'static str> = None;
         // Drag-preview Escape watch (tap route with the startup switch
         // on only): the keyboard tap forwards otherwise-unmatched Escape
         // edges unsuppressed on this channel while the arm lives, so the
@@ -2965,13 +3103,21 @@ mod native {
             super::write_run_outcome(&request.run_dir, &body);
             return Err((1, body));
         }
+        // Production-only identity-refusal observer: the factory records
+        // and emits each actual per-worker binding refusal (bounded token,
+        // numeric PID) as it happens; the terminal report snapshots the
+        // tally once after shutdown.
+        let identity_refusal_tally = Arc::new(IdentityRefusalTally::new());
         let ax_factory = Arc::new(
             if request.unscoped {
                 ScopedAxFactory::unscoped(request.excluded.clone())
             } else {
                 ScopedAxFactory::new(request.scope())
             }
-            .map(|f| f.with_border_store(Arc::clone(&border_store)))
+            .map(|f| {
+                f.with_border_store(Arc::clone(&border_store))
+                    .with_identity_refusal_tally(Arc::clone(&identity_refusal_tally))
+            })
             .map_err(|reason| (2, reason))?,
         );
         let handle = Runtime::start(config, ax_factory, input_factory).map_err(|failure| {
@@ -3169,8 +3315,9 @@ mod native {
         match snapshot_live() {
             Ok((snapshot, ns)) => {
                 log_topology_visible_frames(&ns);
-                poll.poll(&snapshot);
-                publish_snapshot_context(&topology_store, &snapshot);
+                refresh_snapshot_context(&mut poll, &topology_store, &snapshot, &|sid| {
+                    crate::ffi::sls_space_type(sid).ok()
+                });
                 handle.publish_display_inputs(&snapshot);
                 if let Ok(row) = crate::workspace_select::user_row_from_rows(&snapshot.rows, 0) {
                     trailing_lifecycle =
@@ -3528,12 +3675,10 @@ mod native {
                             );
                         }
                     }
-                    if !matches!(
-                        poll.poll(&snapshot),
-                        crate::topology::PollOutcome::Unchanged
-                    ) {
+                    if refresh_snapshot_context(&mut poll, &topology_store, &snapshot, &|sid| {
+                        crate::ffi::sls_space_type(sid).ok()
+                    }) {
                         log_topology_visible_frames(&ns);
-                        publish_snapshot_context(&topology_store, &snapshot);
                         handle.update_topology_with(snapshot, &|sid| {
                             crate::ffi::sls_space_type(sid).ok()
                         });
@@ -3797,6 +3942,11 @@ mod native {
             // claim's operation identity.
             if let Some((completion, reaped)) = select_controller.poll() {
                 had_terminal = true;
+                // Consume the submit-time label for this exact completion:
+                // an unhomed fullscreen slot has no core operation id, so
+                // its drain label names the route instead of the generic
+                // fallback.
+                let select_action = select_inflight_action.take();
                 if let Some(op) = completion.operation_id.as_deref()
                     && let Some(report) = select_controller.take_native_report()
                 {
@@ -3823,6 +3973,7 @@ mod native {
                             completion
                                 .operation_id
                                 .as_deref()
+                                .or(select_action)
                                 .unwrap_or("unknown-select"),
                             success.effect.changed,
                             reaped,
@@ -3844,6 +3995,7 @@ mod native {
                             completion
                                 .operation_id
                                 .as_deref()
+                                .or(select_action)
                                 .unwrap_or("unknown-select"),
                             failure.reason,
                         );
@@ -4067,6 +4219,8 @@ mod native {
                         &claim.action,
                         crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
                     );
+                    let fullscreen_labels =
+                        unhomed_fullscreen_route.then_some((id, "mc-pinned-fullscreen"));
                     // Pinned keyboard selection takes the per-output route on
                     // any published count only when the reply already bound a
                     // target output: numbered/relative/previous and
@@ -4115,6 +4269,7 @@ mod native {
                                                 crate::workspace_input::TRAILING_CAPABILITY_ENABLED,
                                             membership: Some(membership.clone()),
                                             wake: &wake,
+                                            fullscreen_labels: None,
                                         },
                                     )
                                 }
@@ -4142,6 +4297,7 @@ mod native {
                                                 crate::workspace_input::TRAILING_CAPABILITY_ENABLED,
                                             membership: Some(membership.clone()),
                                             wake: &wake,
+                                            fullscreen_labels,
                                         },
                                     )
                                 }
@@ -4169,6 +4325,7 @@ mod native {
                                                 crate::workspace_input::TRAILING_CAPABILITY_ENABLED,
                                             membership: Some(membership.clone()),
                                             wake: &wake,
+                                            fullscreen_labels: None,
                                         },
                                     )
                                 }
@@ -4199,6 +4356,7 @@ mod native {
                                             crate::workspace_input::TRAILING_CAPABILITY_ENABLED,
                                         membership: Some(membership.clone()),
                                         wake: &wake,
+                                        fullscreen_labels: None,
                                     },
                                 ),
                                 _ => Err(
@@ -4215,18 +4373,19 @@ mod native {
                     handle.release_select_after_drain();
                     match submit {
                         Ok(()) => {
+                            select_inflight_action =
+                                unhomed_fullscreen_route.then_some("unhomed-fullscreen-select");
+                            let route = if grouped_route {
+                                "mc-pinned"
+                            } else if let Some((_, route)) = fullscreen_labels {
+                                route
+                            } else if pinned_keyboard_route {
+                                "dock-swipe-pinned"
+                            } else {
+                                "dock-swipe"
+                            };
                             eprintln!(
-                                "tiler-macos dev select action={} submitted route={} output={} complete=false",
-                                id,
-                                if grouped_route {
-                                    "mc-pinned"
-                                } else if unhomed_fullscreen_route {
-                                    "mc-pinned-fullscreen"
-                                } else if pinned_keyboard_route {
-                                    "dock-swipe-pinned"
-                                } else {
-                                    "dock-swipe"
-                                },
+                                "tiler-macos dev select action={id} submitted route={route} output={} complete=false",
                                 claim.select_target_output.as_deref().unwrap_or("none"),
                             );
                         }
@@ -4386,14 +4545,6 @@ mod native {
                 WorkerReadiness::Pending | WorkerReadiness::UnknownPid => {}
             }
         }
-        let (gated_ms, input_refusal, tap_report) = match &input {
-            InputGuard::Tap(factory) => (
-                factory.gated_ms(),
-                early_refusal.clone().or_else(|| factory.refusal()),
-                Some(factory.latest_report()),
-            ),
-            InputGuard::Off(_) => (0, early_refusal.clone(), None),
-        };
         // Drag-preview teardown: disarm the Escape watch, stop exactly
         // the owned tap thread (own flag plus join), and publish its
         // final report. A tap-thread refusal parks the arm with its
@@ -4666,7 +4817,48 @@ mod native {
             observer.stop();
         }
         let report = handle.shutdown(SHUTDOWN_BOUND);
+        // One settled snapshot after the bounded runtime shutdown: identity
+        // refusals were recorded at the factory as each generation failed,
+        // so exited/replaced PIDs stay represented. A clean, fully joined
+        // shutdown is required for completeness; an unclean one leaves the
+        // tally an explicit lower bound (retained workers may still fail).
+        let identity_refusals = identity_refusal_tally.snapshot();
+        let identity_refusals_complete =
+            report.outcome == crate::runtime::ShutdownOutcome::Clean && report.retained == 0;
         let diagnostics = handle.diagnostics();
+        // Final input-owner evidence is read AFTER the bounded shutdown/join:
+        // the tap source's Drop drains its last channel into the unhandled
+        // total and republishes the cumulative report, so the stop summary
+        // never rides an earlier pump-slice snapshot. A retained input owner
+        // is already unclean and is reported by `shutdown_retained`.
+        let (gated_ms, input_refusal, tap_report) = match &input {
+            InputGuard::Tap(factory) => (
+                factory.gated_ms(),
+                early_refusal.clone().or_else(|| factory.refusal()),
+                Some(factory.latest_report()),
+            ),
+            InputGuard::Off(_) => (0, early_refusal.clone(), None),
+        };
+        let (input_matched, input_consumed_refused, input_tap_dropped, input_tap_unhandled) =
+            match (&input, tap_report) {
+                (InputGuard::Tap(factory), Some(report)) => (
+                    u64::from(report.matched),
+                    factory.consumed_refused(),
+                    u64::from(report.dropped),
+                    factory.unhandled_edges(),
+                ),
+                _ => (0, 0, 0, 0),
+            };
+        let input_tally = crate::native_input::TapEdgeTally {
+            matched: input_matched,
+            dispatched: diagnostics.input_dispatched,
+            ignored: diagnostics.input_ignored,
+            consumed_refused: input_consumed_refused,
+            channel_dropped: input_tap_dropped,
+            unhandled: input_tap_unhandled,
+            dispatch_closed: diagnostics.input_dispatch_closed,
+        };
+        let input_reconciled = tap_report.is_none() || input_tally.reconciled();
         // The hard lifetime is met on bounded runs: cancel the watchdog
         // before reporting (unbounded runs armed none). The stop-file
         // watcher disarms here on the normal path; its forced exit only
@@ -4711,6 +4903,8 @@ mod native {
             terminated,
             workers_ready,
             workers_failed,
+            identity_refusals,
+            identity_refusals_complete,
             topology_updates,
             topology_failures,
             display_events,
@@ -4730,6 +4924,13 @@ mod native {
             shutdown_clean,
             input_forwarded: diagnostics.input_forwarded,
             input_ignored: diagnostics.input_ignored,
+            input_matched,
+            input_dispatched: diagnostics.input_dispatched,
+            input_consumed_refused,
+            input_tap_dropped,
+            input_tap_unhandled,
+            input_dispatch_closed: diagnostics.input_dispatch_closed,
+            input_reconciled,
             input_refused_no_focus: diagnostics.input_refused_no_focus,
             input_select_enqueued: diagnostics.input_select_enqueued,
             input_select_refused: diagnostics.input_select_refused,
@@ -5576,6 +5777,31 @@ mod tests {
             );
         }
         assert_eq!(native::snapshot_user_context(&known, &|_| None), None);
+
+        // A type read can fail once without changing the physical snapshot.
+        let store = crate::input_eligibility::TopologyContextStore::new();
+        let mut poll = crate::topology::TopologyPoll::new();
+        assert!(native::refresh_snapshot_context(
+            &mut poll,
+            &store,
+            &known,
+            &|_| None
+        ));
+        assert!(!store.known());
+        assert!(!native::refresh_snapshot_context(
+            &mut poll, &store, &known, &user
+        ));
+        assert!(
+            store.known(),
+            "the unchanged snapshot recovers typed admission"
+        );
+        assert_eq!(store.context(), (vec![11], known.revision));
+        assert!(!native::refresh_snapshot_context(
+            &mut poll,
+            &store,
+            &known,
+            &|_| { panic!("steady known context needs no type read") }
+        ));
     }
 
     #[test]
@@ -6022,6 +6248,18 @@ mod tests {
         let body = serde_json::to_string(&outcome).unwrap();
         assert!(body.contains("\"outcome\":\"refused\""));
         assert!(body.contains("locked"));
+    }
+
+    #[test]
+    fn refused_outcome_carries_empty_complete_identity_tally() {
+        // No runtime started, so no per-worker binding could refuse; the
+        // terminal schema still carries the tally as complete and empty.
+        let outcome = TileOutcome::refused(&request(&["com.apple.TextEdit"]), "locked".to_owned());
+        assert!(outcome.identity_refusals.is_empty());
+        assert!(outcome.identity_refusals_complete);
+        let body = serde_json::to_string(&outcome).unwrap();
+        assert!(body.contains("\"identity_refusals\":[]"));
+        assert!(body.contains("\"identity_refusals_complete\":true"));
     }
 
     #[test]

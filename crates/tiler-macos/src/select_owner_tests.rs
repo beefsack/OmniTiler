@@ -55,6 +55,7 @@ fn submit_legs<'a>(
         trailing_enabled: trailing,
         membership: None,
         wake,
+        fullscreen_labels: None,
     }
 }
 
@@ -1565,7 +1566,6 @@ fn fullscreen_claim(sid: u64) -> ClaimedSelect {
         5,
         9,
     );
-    claim.operation_id = Some("op-fs".to_owned());
     claim.select_target_output = Some(output.to_owned());
     claim.select_baseline = Some(crate::runtime_types::SelectPhysical::Desktop(21));
     claim.select_unhomed_fullscreen = Some(

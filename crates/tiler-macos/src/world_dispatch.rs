@@ -798,6 +798,7 @@ pub(crate) fn dispatch_gesture_report(
     if let Some(hook) = hook {
         hook();
     }
+    withhold_stale_observed_focus(retained, shared);
     let Some(report) = build_dispatch_report(
         session,
         retained,
@@ -1467,6 +1468,20 @@ fn refuse_stale_detached_anchor(
     }
 }
 
+/// An app switch can reach the main-thread evidence before either AX owner
+/// emits its next observation. Do not build a known foreground report for
+/// the previous app during that gap.
+fn withhold_stale_observed_focus(retained: &mut RetainedCore, shared: &Arc<Mutex<Shared>>) {
+    let frontmost = lock_shared(shared)
+        .focus_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.frontmost_pid);
+    if crate::runtime_native::frontmost_contradicts_retained(retained, frontmost) {
+        retained.observed_focus = None;
+        retained.observed_focus_known = false;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_ticket_inner(
     session: &mut WorldSession,
@@ -1509,6 +1524,7 @@ fn dispatch_ticket_inner(
     if let Some(injection) = stale_fence.injection.as_ref() {
         session.attach_stale_detached_injection(injection.clone());
     }
+    withhold_stale_observed_focus(retained, shared);
     let report_clock = crate::stage_timing::PhaseClock::start();
     let Some(report) = build_dispatch_report(
         session,

@@ -320,8 +320,7 @@ pub fn attest_tile_admission(
         return cache.is_eligible();
     }
     *last_attest = Some(Instant::now());
-    let now = crate::input_eligibility::now_ms();
-    let snapshot = attest_live(scope, store, now);
+    let snapshot = attest_live(scope, store);
     let pid = snapshot.frontmost_pid.unwrap_or(0);
     let admitted = crate::input_eligibility::attest_verdict(&snapshot).is_ok();
     cache.publish(admitted, pid);
@@ -343,7 +342,6 @@ fn live_slps_pid() -> Option<u32> {
 fn attest_live(
     scope: &TileScope,
     store: Option<&Arc<TopologyContextStore>>,
-    now_ms: u64,
 ) -> crate::input_eligibility::AttestSnapshot {
     use crate::input_eligibility::AttestSnapshot;
     let session_unlocked = matches!(
@@ -352,29 +350,25 @@ fn attest_live(
     );
     let secure_active = crate::ffi::secure_input_known();
     let frontmost = crate::ffi::frontmost_app();
-    let (frontmost_pid, frontmost_bundle) = match frontmost {
-        Some((pid, bundle)) if pid > 1 => (Some(pid as u32), Some(bundle)),
-        _ => (None, None),
-    };
+    let frontmost_pid = frontmost.as_ref().map(|(pid, _)| *pid as u32);
+    let frontmost_bundle = frontmost
+        .as_ref()
+        .map(|(_, bundle)| bundle.as_str())
+        .filter(|bundle| !bundle.is_empty());
     let slps_pid = live_slps_pid();
-    let lock_screen = frontmost_bundle
-        .as_deref()
-        .is_some_and(crate::focus::is_loginwindow_bundle);
-    let scope_allowed = match frontmost_bundle.as_deref() {
-        Some(bundle) => scope.allows_effect(Some(bundle)),
-        None => false,
-    };
+    let lock_screen = frontmost_bundle.is_some_and(crate::focus::is_loginwindow_bundle);
+    let scope_allowed = scope.allows_effect(frontmost_bundle);
     let topology_known = store.is_some_and(|store| store.known());
     AttestSnapshot {
         session_unlocked,
         secure_active,
         lock_screen,
         frontmost_pid,
-        frontmost_bundle,
+        frontmost_bundle_known: frontmost_bundle.is_some(),
+        own_pid: std::process::id(),
         slps_pid,
         scope_allowed,
         topology_known,
-        now_ms,
     }
 }
 
@@ -468,6 +462,14 @@ pub struct TapTileFactory {
     /// input; `None` = unknown topology, which denies). Plain `Mutex` plus
     /// plain data, consulted outside the callback only.
     topology: Option<Arc<TopologyContextStore>>,
+    /// Consumed exact-chord KeyDowns refused owner-side after suppression
+    /// (never actions, never effects). Rate-limited logging stays in
+    /// `note_consumed_refusal`; this shared total is the exact stop count.
+    consumed_refused: Arc<AtomicU64>,
+    /// Matched tap edges left in an owner channel when a guard was retired
+    /// or the source stopped (never triaged). Read with the consumed-refused
+    /// total so every matched edge has exactly one terminal bucket.
+    unhandled_edges: Arc<AtomicU64>,
     /// Tile drag-preview Escape watch (`None` = unset: every non-drag
     /// caller): while the flag reads true, an otherwise-unmatched Escape
     /// KeyDown forwards unsuppressed on the escape channel so the client
@@ -492,11 +494,14 @@ impl TapTileFactory {
             bindings,
             refusal: Arc::new(Mutex::new(None)),
             gated_ms: Arc::new(AtomicU64::new(0)),
+            consumed_refused: Arc::new(AtomicU64::new(0)),
+            unhandled_edges: Arc::new(AtomicU64::new(0)),
             stall_once_ms: 0,
             report: Arc::new(Mutex::new(crate::ffi::TapSourceReport {
                 matched: 0,
                 suppressed: 0,
                 deliveries: 0,
+                dropped: 0,
                 reenables_after_timeout: 0,
                 user_disables: 0,
                 unnotified_disables: 0,
@@ -665,6 +670,23 @@ impl TapTileFactory {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
+
+    /// Exact consumed-then-refused KeyDown edges (owner-side, after
+    /// suppression): cumulative across guard recreations and readable after
+    /// the input owner retires. Counts only; the bounded per-event log
+    /// stays in `note_consumed_refusal`.
+    #[must_use]
+    pub fn consumed_refused(&self) -> u64 {
+        self.consumed_refused.load(Ordering::SeqCst)
+    }
+
+    /// Matched tap edges left in an owner channel when a guard was retired
+    /// or the source stopped (never triaged into an action or an ignore).
+    /// The stop summary adds the engine-side closed-lane count separately.
+    #[must_use]
+    pub fn unhandled_edges(&self) -> u64 {
+        self.unhandled_edges.load(Ordering::SeqCst)
+    }
 }
 
 impl InputSourceFactory for TapTileFactory {
@@ -691,10 +713,13 @@ impl InputSourceFactory for TapTileFactory {
             refusal: Arc::clone(&self.refusal),
             gated_ms: Arc::clone(&self.gated_ms),
             report: Arc::clone(&self.report),
+            consumed_refused: Arc::clone(&self.consumed_refused),
+            unhandled_edges: Arc::clone(&self.unhandled_edges),
             carried: crate::ffi::TapSourceReport {
                 matched: 0,
                 suppressed: 0,
                 deliveries: 0,
+                dropped: 0,
                 reenables_after_timeout: 0,
                 user_disables: 0,
                 unnotified_disables: 0,
@@ -710,7 +735,6 @@ impl InputSourceFactory for TapTileFactory {
             topology: self.topology.clone(),
             last_attest: None,
             was_ineligible: false,
-            consumed_refused: 0,
             drag_escape: self.drag_escape.clone(),
         }))
     }
@@ -724,7 +748,7 @@ struct TapTileSource {
     tap: TapSource,
     rx: mpsc::Receiver<TapHit>,
     /// Same-chord specs for an EXPLICIT fresh re-arm (same chords and tap
-    /// placement, new guard and new epoch). Cloned at creation; never mutated.
+    /// placement, new guard). Cloned at creation; never mutated.
     specs: Vec<TapChordSpec>,
     refusal: Arc<Mutex<Option<String>>>,
     gated_ms: Arc<AtomicU64>,
@@ -755,10 +779,14 @@ struct TapTileSource {
     /// each consumed hit refuses owner-side below without effects.
     was_ineligible: bool,
     /// Consumed-then-refused KeyDown hits (owner-side, after suppression):
-    /// bounded evidence that denied foregrounds consume without effects.
-    /// Rate-limited logging in `note_consumed_refusal` (static tokens and
-    /// counts only — never keys, flags, or content).
-    consumed_refused: u64,
+    /// exactly one shared total per refused edge, with bounded logging in
+    /// [`Self::note_consumed_refusal`] (first sighting plus every 50th;
+    /// static tokens and counts only — never keys, flags, or content).
+    consumed_refused: Arc<AtomicU64>,
+    /// Matched tap edges left in a retired guard's channel (or this
+    /// source's channel at stop) without owner-side triage. Exactly one
+    /// shared total, readable after the owner retires.
+    unhandled_edges: Arc<AtomicU64>,
     /// Tile drag-preview Escape watch (cloned from the factory at
     /// creation; applied to every guard this owner installs, including
     /// fresh-guard recreations). `None` = unset.
@@ -858,6 +886,20 @@ pub(crate) fn drain_received_hit(
     }
 }
 
+/// Count and discard every hit still queued on a retired owner channel
+/// (pure channel operation; no OS, logging, or scheduling change). Each
+/// queued hit was already counted as `matched` by the tap callback, so the
+/// caller adds this exact count to the unhandled-edge total instead of
+/// letting the receiver drop silently.
+#[must_use]
+pub(crate) fn drain_queued_hits(rx: &mpsc::Receiver<crate::ffi::TapHit>) -> u64 {
+    let mut drained = 0u64;
+    while rx.try_recv().is_ok() {
+        drained += 1;
+    }
+    drained
+}
+
 /// Pure cumulative tap report: fold one retired guard's final snapshot into
 /// the running total (saturating per field). Fresh guards start their own
 /// counters at zero, so without this fold every recreation would reset the
@@ -873,6 +915,7 @@ pub(crate) fn accumulate_tap_report(
         matched: total.matched.saturating_add(add.matched),
         suppressed: total.suppressed.saturating_add(add.suppressed),
         deliveries: total.deliveries.saturating_add(add.deliveries),
+        dropped: total.dropped.saturating_add(add.dropped),
         reenables_after_timeout: total
             .reenables_after_timeout
             .saturating_add(add.reenables_after_timeout),
@@ -880,6 +923,48 @@ pub(crate) fn accumulate_tap_report(
         unnotified_disables: total
             .unnotified_disables
             .saturating_add(add.unnotified_disables),
+    }
+}
+
+/// Exact stop-summary reconciliation for matched tap edges. Each matched
+/// edge ends in exactly one terminal bucket:
+///
+/// `matched = dispatched + ignored + consumed_refused + channel_dropped
+///            + unhandled + dispatch_closed`
+///
+/// These are edge counts, deliberately distinct from `input_forwarded`
+/// (processed engine actions, which also include non-tap routes such as
+/// mouse gestures and indicator selections) and from `tap_report.suppressed`
+/// (a suppression decision, not a terminal destination). `dispatched`
+/// counts edges accepted by the engine control lane; downstream job
+/// invalidation at shutdown is action accounting, not lost tap edges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TapEdgeTally {
+    pub(crate) matched: u64,
+    pub(crate) dispatched: u64,
+    pub(crate) ignored: u64,
+    pub(crate) consumed_refused: u64,
+    pub(crate) channel_dropped: u64,
+    pub(crate) unhandled: u64,
+    pub(crate) dispatch_closed: u64,
+}
+
+impl TapEdgeTally {
+    /// Sum of the terminal buckets (saturating, matching the report fold).
+    #[must_use]
+    pub(crate) fn accounted(&self) -> u64 {
+        self.dispatched
+            .saturating_add(self.ignored)
+            .saturating_add(self.consumed_refused)
+            .saturating_add(self.channel_dropped)
+            .saturating_add(self.unhandled)
+            .saturating_add(self.dispatch_closed)
+    }
+
+    /// True only when every matched edge has exactly one terminal bucket.
+    #[must_use]
+    pub(crate) fn reconciled(&self) -> bool {
+        self.matched == self.accounted()
     }
 }
 
@@ -948,32 +1033,46 @@ impl TapTileSource {
 
     /// Count one consumed-then-refused KeyDown hit with bounded logging:
     /// the first sighting plus every 50th. Static tokens and counts only —
-    /// never keys, flags, bundles, or content.
-    fn note_consumed_refusal(&mut self, reason: &'static str) {
-        self.consumed_refused += 1;
-        let count = self.consumed_refused;
+    /// never keys, flags, bundles, or content. The shared total is exact
+    /// (every refusal), independent of the log stride.
+    fn note_consumed_refusal(&self, reason: &'static str) {
+        let count = self.consumed_refused.fetch_add(1, Ordering::SeqCst) + 1;
         if count == 1 || count.is_multiple_of(50) {
             eprintln!("tiler-macos tile-tap: {reason} (consumed-refused={count})");
+        }
+    }
+
+    /// Drain a retired owner channel into the unhandled-edge total. Every
+    /// queued hit was already counted as matched by the tap callback, so
+    /// dropping the receiver without this count would break the stop-summary
+    /// partition. Bounded by the channel capacity; owner-thread only.
+    fn count_unhandled_hits(&self, rx: &mpsc::Receiver<TapHit>) {
+        let drained = drain_queued_hits(rx);
+        if drained > 0 {
+            self.unhandled_edges.fetch_add(drained, Ordering::SeqCst);
         }
     }
 
     /// Swap in a freshly installed guard on this same owner thread: fold the
     /// retired guard's final snapshot into the cumulative counters FIRST
     /// (terminal evidence survives the recreation with kinds intact), then
-    /// replace the guard and channel, bump the eligibility epoch, and
-    /// republish. Shared by every fresh-guard install (gate return,
-    /// timeout recovery, explicit re-arm) so no path resets the counters.
+    /// replace the guard and channel and republish. Shared by every
+    /// fresh-guard install (gate return, timeout recovery, explicit re-arm)
+    /// so no path resets the counters.
     fn swap_fresh_guard(&mut self, new_tap: TapSource, rx: mpsc::Receiver<TapHit>) {
         // Bounded overlap: the fresh guard installs before the old guard
         // drops; no synthetic posts flow during the window (callers gate
-        // posts on the epoch/readback), so no chord is observed twice and
+        // posts on the replacement readback), so no chord is observed twice and
         // no hit is claimed from the transition itself.
         self.carried = accumulate_tap_report(self.carried, self.tap.report());
         let old = std::mem::replace(&mut self.tap, new_tap);
-        self.rx = rx;
+        let old_rx = std::mem::replace(&mut self.rx, rx);
         drop(old);
+        // Queued hits were already counted as matched by the retired guard;
+        // they can no longer reach owner triage, so they join the exact
+        // unhandled total instead of vanishing with the old receiver.
+        self.count_unhandled_hits(&old_rx);
         self.holding_direct = false;
-        self.admission.bump_epoch();
         self.publish_report();
         self.publish_direct_enabled();
     }
@@ -981,8 +1080,8 @@ impl TapTileSource {
     /// EXPLICIT fresh re-arm when requested (owner thread only): drops the old
     /// tap guard WITHOUT a same-tap re-enable and installs a FRESH `TapSource`
     /// over the same chord specs (same placement, `HeadInsertEventTap`,
-    /// session tap, exact suppression armed), then clears the DIRECT hold and
-    /// bumps the epoch. Returns `Ok(true)` once per completed re-arm.
+    /// session tap, exact suppression armed), then clears the DIRECT hold.
+    /// Returns `Ok(true)` once per completed re-arm.
     /// A recreation refusal (for example revoked consent) is recorded
     /// truthfully and returns `Err` — never masked, never a fake callback.
     fn maybe_rearm(&mut self) -> Result<bool, String> {
@@ -1086,6 +1185,9 @@ impl TapTileSource {
 
 impl Drop for TapTileSource {
     fn drop(&mut self) {
+        // Hits still queued at stop were counted as matched by the callback
+        // but never reached triage: count them before the receiver drops.
+        self.count_unhandled_hits(&self.rx);
         // Final counters before the tap port invalidates: terminal evidence
         // survives the source (the factory slot outlives the owner thread).
         self.publish_report();

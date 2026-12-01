@@ -2319,7 +2319,6 @@ fn fullscreen_claim(sid: u64, revision: u64) -> ClaimedSelect {
         7,
         revision,
     );
-    claim.operation_id = Some("op-fs".to_owned());
     claim.select_target_output = Some(output.to_owned());
     claim.select_baseline = Some(SelectPhysical::Desktop(21));
     claim.select_unhomed_fullscreen = Some(UnhomedFullscreenGrant {
@@ -2377,6 +2376,24 @@ fn grant_claim_selects_the_exact_detached_target_without_a_logical_update() {
     assert_eq!(fake.selects, vec![900]);
     assert_eq!(fake.creates, 0);
     assert!(state.take_trailing_proof().is_none());
+}
+
+#[test]
+fn fullscreen_grant_refuses_an_unproven_live_revision_without_posting() {
+    for revision in [None, Some(0)] {
+        let mut fake = fullscreen_fake();
+        fake.revision = revision;
+        let failure = drain_claimed_select_with(
+            &mut SelectionState::default(),
+            &mut fake,
+            fullscreen_claim(900, 9),
+            &open_gates(),
+            true,
+        )
+        .expect_err("a rendered revision alone cannot authorize a live switch");
+        assert!(failure.reason.contains("live topology revision unproven"));
+        assert!(fake.selects.is_empty());
+    }
 }
 
 #[test]

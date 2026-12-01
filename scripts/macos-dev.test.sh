@@ -36,6 +36,7 @@ MANIFEST="$WORK/owner-manifest"
 PASS=0
 FAIL=0
 EXIT=0
+unset TILER_MACOS_STAGE_TIMING
 
 COMMON_ENV="OMNITILER_DEV_STATE_BASE=$BASE OMNITILER_DEV_STARTUP_GRACE=10 OMNITILER_DEV_STOP_WAIT=8"
 
@@ -167,9 +168,9 @@ spawn_tagged_owner() {
 cat >"$MOCK" <<'MOCK_EOF'
 #!/usr/bin/env bash
 # Mock LaunchServices opener + mock tile owner.
-# Args: $1=OUT $2=ERR, then `-- tile args...`. Reads OMNITILER_DEV_RUN_ID /
-# OMNITILER_DEV_RUN_DIR / MOCK_BEHAVIOR. The graceful behaviors observe
-# `$RUN_DIR/stop-requested` and publish `$RUN_DIR/outcome.json` exactly
+# Args: $1=OUT $2=ERR, then `[--env KEY=VALUE] -- tile args...`.
+# Reads OMNITILER_DEV_RUN_ID / OMNITILER_DEV_RUN_DIR / MOCK_BEHAVIOR.
+# Graceful behaviors observe `$RUN_DIR/stop-requested` and publish the outcome
 # like the real tile; no signals involved.
 set -uo pipefail
 OUT="$1"
@@ -333,6 +334,26 @@ assert_contains "$WORK/mock-args" "com.example.skip" "exclusion value forwarded"
 assert_contains "$WORK/mock-args" "--run-dir" "run dir passed"
 assert_contains "$OUTPUT" "run directory:" "run dir printed at start"
 assert_contains "$OUTPUT" "end paths:" "end paths printed"
+if [[ "$(awk 'NR == 3 { print; exit }' "$WORK/mock-args")" == "--" ]]; then
+  pass
+else
+  fail "timing unset" "unexpected open option before --"
+fi
+
+TILER_MACOS_STAGE_TIMING="" MOCK_ARGS="$WORK/mock-args-empty" run_dev 0 "timing empty"
+if [[ "$(awk 'NR == 3 { print; exit }' "$WORK/mock-args-empty")" == "--" ]]; then
+  pass
+else
+  fail "timing empty" "unexpected open option before --"
+fi
+
+TILER_MACOS_STAGE_TIMING=1 MOCK_ARGS="$WORK/mock-args-timing" run_dev 0 "timing opt-in" trace
+if [[ "$(awk 'NR >= 3 && NR <= 5 { print }' "$WORK/mock-args-timing")" \
+    == $'--env\nTILER_MACOS_STAGE_TIMING=1\n--' ]]; then
+  pass
+else
+  fail "timing opt-in" "expected --env assignment before --"
+fi
 
 # ---- Part 2: concurrent refusal without cross-talk + --stop -------------------
 MOCK_BEHAVIOR=hang-stop run_dev_bg "A"

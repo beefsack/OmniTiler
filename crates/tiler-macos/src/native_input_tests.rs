@@ -464,23 +464,18 @@ fn scoped_sources_start_ineligible_until_attested() {
 }
 
 #[test]
-fn eligibility_cache_gates_and_rearms_on_flip() {
+fn eligibility_cache_refuses_and_resumes_triage() {
     // Consume-first: an ineligible publish denies owner-side triage
     // (consumed hits refuse without effects — dropping them never restores
-    // passthrough, which is exactly the point). Pin the cache invariant
-    // explicitly: ineligible publishes deny, and re-enabling bumps the
-    // epoch so the owner re-arms rather than trusting a stale guard.
+    // passthrough, which is exactly the point). A fresh eligible publish
+    // resumes owner-side triage.
     use crate::input_eligibility::AdmissionCache;
     let cache = AdmissionCache::new_unrestricted_test_gate();
     assert!(cache.is_eligible());
     cache.publish(false, 4242);
     assert!(!cache.is_eligible());
-    // Re-enabled: normal cached exact chords resume (epoch bumped on
-    // flip, so the owner re-arms rather than trusting a stale guard).
-    let epoch = cache.epoch();
     cache.publish(true, 4242);
     assert!(cache.is_eligible());
-    assert!(cache.epoch() > epoch);
 }
 
 #[test]
@@ -536,6 +531,7 @@ fn tap_reports_accumulate_across_fresh_guard_recreations() {
         matched: 0,
         suppressed: 0,
         deliveries: 0,
+        dropped: 0,
         reenables_after_timeout: 0,
         user_disables: 0,
         unnotified_disables: 0,
@@ -544,6 +540,7 @@ fn tap_reports_accumulate_across_fresh_guard_recreations() {
         matched: 2,
         suppressed: 2,
         deliveries: 9,
+        dropped: 1,
         reenables_after_timeout: 1,
         user_disables: 1,
         unnotified_disables: 0,
@@ -554,6 +551,7 @@ fn tap_reports_accumulate_across_fresh_guard_recreations() {
         matched: 2,
         suppressed: 2,
         deliveries: 4,
+        dropped: 2,
         reenables_after_timeout: 0,
         user_disables: 0,
         unnotified_disables: 1,
@@ -565,6 +563,7 @@ fn tap_reports_accumulate_across_fresh_guard_recreations() {
             matched: 4,
             suppressed: 4,
             deliveries: 13,
+            dropped: 3,
             reenables_after_timeout: 1,
             user_disables: 1,
             unnotified_disables: 1,
@@ -575,12 +574,79 @@ fn tap_reports_accumulate_across_fresh_guard_recreations() {
         matched: u32::MAX,
         suppressed: u32::MAX,
         deliveries: u32::MAX,
+        dropped: u32::MAX,
         reenables_after_timeout: u32::MAX,
         user_disables: u32::MAX,
         unnotified_disables: u32::MAX,
     };
     let total = accumulate_tap_report(total, hot);
     assert_eq!(total, hot);
+}
+
+#[test]
+fn matched_tap_edges_partition_exactly_across_terminal_buckets() {
+    use crate::native_input::TapEdgeTally;
+    // One possible partition of the recorded 196 matched edges. The old
+    // trace did not have the counters to distinguish this from a partition
+    // that included channel or retirement drops.
+    let recorded = TapEdgeTally {
+        matched: 196,
+        dispatched: 81,
+        ignored: 98,
+        consumed_refused: 17,
+        channel_dropped: 0,
+        unhandled: 0,
+        dispatch_closed: 0,
+    };
+    assert!(recorded.reconciled());
+    assert_eq!(recorded.accounted(), recorded.matched);
+    // Queue loss, retirement leftovers, and shutdown-closed enqueues keep
+    // the same exact partition.
+    let lossy = TapEdgeTally {
+        matched: 41,
+        dispatched: 9,
+        ignored: 7,
+        consumed_refused: 5,
+        channel_dropped: 11,
+        unhandled: 6,
+        dispatch_closed: 3,
+    };
+    assert!(lossy.reconciled());
+    // An edge in no bucket is visible, never rounded away.
+    let missing = TapEdgeTally {
+        matched: lossy.matched + 1,
+        ..lossy
+    };
+    assert!(!missing.reconciled());
+    assert_eq!(missing.accounted(), lossy.accounted());
+}
+
+#[test]
+fn retired_tap_channel_drains_exact_queued_hits() {
+    use crate::ffi::TapHit;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TapHit>(4);
+    let hit = TapHit {
+        key_code: KEY_H,
+        down: true,
+        flags: 0,
+        tap_us: 0,
+    };
+    for _ in 0..3 {
+        tx.try_send(hit).expect("queue has capacity");
+    }
+    assert_eq!(drain_queued_hits(&rx), 3);
+    assert_eq!(
+        drain_queued_hits(&rx),
+        0,
+        "a drained hit is never recounted"
+    );
+    // Bounded queue loss: at capacity the callback's try_send fails (the
+    // source reports that as `dropped`); every queued hit stays countable.
+    for _ in 0..4 {
+        tx.try_send(hit).expect("queue has capacity");
+    }
+    assert!(tx.try_send(hit).is_err(), "full queue refuses the send");
+    assert_eq!(drain_queued_hits(&rx), 4);
 }
 
 #[test]

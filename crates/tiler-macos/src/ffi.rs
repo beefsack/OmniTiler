@@ -9634,6 +9634,10 @@ mod macos {
         pub matched: u32,
         pub suppressed: u32,
         pub deliveries: u32,
+        /// Exact-chord hits the callback could not enqueue because the
+        /// bounded owner channel was full (or, during teardown, closed).
+        /// Matched edges lost before owner-side triage; never replayed.
+        pub dropped: u32,
         pub reenables_after_timeout: u32,
         /// Observed `TapDisabledByUserInput` notifications (each one is a
         /// logged recoverable state, released while gated and resumed or
@@ -9725,6 +9729,9 @@ mod macos {
         matched: AtomicU32,
         suppressed: AtomicU32,
         deliveries: AtomicU32,
+        /// Exact-chord hits lost to a full (or teardown-closed) owner
+        /// channel; counted in the same report as the match they lost.
+        dropped: AtomicU32,
         /// Disable cause observed by the callback: 0 none, 1 timeout
         /// (recovered inside `pump`), 2 user (refused by the caller).
         disable_kind: AtomicU32,
@@ -9743,13 +9750,9 @@ mod macos {
         /// is released without destroying the tap; clearing resumes
         /// narrowly. The tap `enable()` wrapper has no disable leg, so the
         /// gate lives here instead of in the port state.
+        /// While held, the callback consumes owned chords without consulting
+        /// admission; the owner can refuse a consumed hit without effects.
         gated: AtomicBool,
-        /// Consume-first note: scoped input eligibility (scope, foreground,
-        /// Space, showstate) is deliberately NOT consulted here. The
-        /// callback always consumes owned exact chords while interception
-        /// is held; the input owner refuses consumed hits after suppression
-        /// (see `consumed_refusal`). Only the global `gated` release above
-        /// passes events untouched from inside the callback.
         /// Fixture-only one-shot callback stall (milliseconds, 0 = off):
         /// the first exact-match KeyDown after creation sleeps this long
         /// INSIDE the tap callback to provoke a REAL OS
@@ -9870,11 +9873,11 @@ mod macos {
         /// Scoped tile tap over `chords`: consume-first — an owned exact
         /// chord always consumes (suppresses when armed, forwards the hit
         /// to the owner) while interception is held, regardless of scoped
-        /// eligibility. The input owner attests fresh scope/foreground/
-        /// Space/showstate facts outside the callback and refuses consumed
-        /// hits without effects (see `consumed_refusal`); unknown/stale
-        /// denies there. Only the global lock / Secure Input / unknown-
-        /// session release passes events untouched from inside the callback.
+        /// admission. The input owner attests session, foreground identity
+        /// and scope, and typed topology outside the callback; unknown or
+        /// stale evidence refuses the consumed hit without effects. Only the
+        /// global lock, Secure Input, or unknown-session release passes owned
+        /// chords untouched from inside the callback.
         /// Normal tile path; the fixture uses explicit unrestricted test
         /// gates at the owner instead.
         pub fn create_scoped(
@@ -9925,6 +9928,7 @@ mod macos {
                 matched: AtomicU32::new(0),
                 suppressed: AtomicU32::new(0),
                 deliveries: AtomicU32::new(0),
+                dropped: AtomicU32::new(0),
                 disable_kind: AtomicU32::new(0),
                 reenables: AtomicU32::new(0),
                 user_disables: AtomicU32::new(0),
@@ -9954,8 +9958,7 @@ mod macos {
                     // NEVER consulted inside the callback. Owned exact chords
                     // always consume (suppress when armed, forward the hit)
                     // while interception is held; the input owner refuses
-                    // consumed hits after suppression without effects (see
-                    // `consumed_refusal`) if another eligibility gate
+                    // consumed hits without effects if input admission
                     // denies. Known fullscreen is not a reason to refuse
                     // an armed command. Only the global `gated` release
                     // above passes the exact chord untouched.
@@ -10049,15 +10052,24 @@ mod macos {
                     ) {
                         Some((key_code, suppress)) => {
                             callback_shared.matched.fetch_add(1, Ordering::SeqCst);
-                            let _ = callback_shared.tx.try_send(TapHit {
-                                key_code,
-                                down: matches!(tap_kind, TapKeyKind::KeyDown),
-                                flags,
-                                // Receipt stamp at delivery (before channel,
-                                // pump, and mapping): one flag load plus one
-                                // clock read when enabled, never a log call.
-                                tap_us: crate::stage_timing::intake_stamp(),
-                            });
+                            if callback_shared
+                                .tx
+                                .try_send(TapHit {
+                                    key_code,
+                                    down: matches!(tap_kind, TapKeyKind::KeyDown),
+                                    flags,
+                                    // Receipt stamp at delivery (before channel,
+                                    // pump, and mapping): one flag load plus one
+                                    // clock read when enabled, never a log call.
+                                    tap_us: crate::stage_timing::intake_stamp(),
+                                })
+                                .is_err()
+                            {
+                                // Bounded owner channel full (or closed at
+                                // teardown): this matched edge never reaches
+                                // owner triage, so count it beside the match.
+                                callback_shared.dropped.fetch_add(1, Ordering::SeqCst);
+                            }
                             // Fixture-only one-shot stall: the first
                             // exact-match KeyDown sleeps inside the callback
                             // (consumed atomically, so exactly once) to
@@ -10210,6 +10222,7 @@ mod macos {
                 matched: self.shared.matched.load(Ordering::SeqCst),
                 suppressed: self.shared.suppressed.load(Ordering::SeqCst),
                 deliveries: self.shared.deliveries.load(Ordering::SeqCst),
+                dropped: self.shared.dropped.load(Ordering::SeqCst),
                 reenables_after_timeout: self.shared.reenables.load(Ordering::SeqCst),
                 user_disables: self.shared.user_disables.load(Ordering::SeqCst),
                 unnotified_disables: self.shared.unnotified.load(Ordering::SeqCst),
@@ -10463,6 +10476,9 @@ mod macos {
                 matched: self.shared.matched.load(Ordering::SeqCst),
                 suppressed: self.shared.suppressed.load(Ordering::SeqCst),
                 deliveries: self.shared.deliveries.load(Ordering::SeqCst),
+                // The mouse tap's channel is unbounded; a failed send is a
+                // teardown refusal, not a matched-edge queue loss.
+                dropped: 0,
                 reenables_after_timeout: self.shared.reenables.load(Ordering::SeqCst),
                 user_disables: self.shared.user_disables.load(Ordering::SeqCst),
                 unnotified_disables: self.shared.unnotified.load(Ordering::SeqCst),
@@ -11414,6 +11430,9 @@ mod stub {
         pub matched: u32,
         pub suppressed: u32,
         pub deliveries: u32,
+        /// Exact-chord hits lost before owner-side triage (full or closed
+        /// bounded owner channel). Zero off-macOS (no live tap exists).
+        pub dropped: u32,
         pub reenables_after_timeout: u32,
         pub user_disables: u32,
         pub unnotified_disables: u32,
@@ -11485,6 +11504,7 @@ mod stub {
                 matched: 0,
                 suppressed: 0,
                 deliveries: 0,
+                dropped: 0,
                 reenables_after_timeout: 0,
                 user_disables: 0,
                 unnotified_disables: 0,
@@ -11554,6 +11574,7 @@ mod stub {
                 matched: 0,
                 suppressed: 0,
                 deliveries: 0,
+                dropped: 0,
                 reenables_after_timeout: 0,
                 user_disables: 0,
                 unnotified_disables: 0,

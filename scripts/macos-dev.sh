@@ -39,7 +39,7 @@
 # stop (never restored).
 #
 # Offline harness seams (environment only): OMNITILER_DEV_MOCK_OPEN runs
-# instead of `open` as `$MOCK_OPEN "$OUT" "$ERR" -- <tile args...>` with
+# instead of `open` as `$MOCK_OPEN "$OUT" "$ERR" [--env KEY=VALUE] -- <tile args...>` with
 # OMNITILER_DEV_RUN_ID / OMNITILER_DEV_RUN_DIR exported;
 # OMNITILER_DEV_STATE_BASE overrides the state base directory;
 # OMNITILER_DEV_EXE_PATTERN overrides the owner executable match;
@@ -588,13 +588,17 @@ if [[ "$INTERRUPTED" -ne 0 ]]; then
   exit 130
 fi
 LAUNCH_ATTEMPTED=1
+OPEN_ENV=()
+if [[ -n "${TILER_MACOS_STAGE_TIMING:-}" ]]; then
+  OPEN_ENV=(--env "TILER_MACOS_STAGE_TIMING=$TILER_MACOS_STAGE_TIMING")
+fi
 if [[ -n "$MOCK_OPEN" ]]; then
   OMNITILER_DEV_RUN_ID="$RUN_ID" OMNITILER_DEV_RUN_DIR="$RUN_DIR" \
-    "$MOCK_OPEN" "$OUT" "$ERR" -- tile "${TILE_ARGS[@]}" \
+    "$MOCK_OPEN" "$OUT" "$ERR" "${OPEN_ENV[@]+"${OPEN_ENV[@]}"}" -- tile "${TILE_ARGS[@]}" \
     || die "mock open failed"
 else
   # New LS instance per invocation; never reuses (or disturbs) a running one.
-  open -n -o "$OUT" --stderr "$ERR" "$APP" --args tile "${TILE_ARGS[@]}" \
+  open -n -o "$OUT" --stderr "$ERR" "${OPEN_ENV[@]+"${OPEN_ENV[@]}"}" "$APP" --args tile "${TILE_ARGS[@]}" \
     || die "open failed for $APP"
 fi
 OPEN_DONE=1

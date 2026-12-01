@@ -513,6 +513,16 @@ pub(crate) fn establish_post_only_owned_space_on(
     display: usize,
 ) -> Result<EstablishedOwnedSpace, (i32, String)> {
     leg.prove_return_on(display)?;
+    append_post_only_owned_space_on(leg, display)
+}
+
+/// Call only after proving the return on this row. A two-display leg must
+/// prove both returns before changing either current from the baseline.
+#[cfg(target_os = "macos")]
+pub(crate) fn append_post_only_owned_space_on(
+    leg: &mut LiveLeg<LiveLegTransport>,
+    display: usize,
+) -> Result<EstablishedOwnedSpace, (i32, String)> {
     let before = leg.transport_mut().space_snapshot().map_err(|e| {
         (
             1,
@@ -558,12 +568,21 @@ pub(crate) fn establish_post_only_owned_space_on(
             format!("fixture-leg: post-only owned Space creation: {shortfall}"),
         ));
     }
-    leg.transport_mut().space_goto(display, sid).map_err(|e| {
+    leg.transport_mut().space_require_empty(sid).map_err(|e| {
+        (
+            1,
+            format!("fixture-leg: post-only owned Space was not proved empty ({e})"),
+        )
+    })?;
+    let switch = leg.transport_mut().space_goto(display, sid).map_err(|e| {
         (
             1,
             format!("fixture-leg: post-only owned Space switch refused ({e})"),
         )
     })?;
+    if let Some(shortfall) = switch.shortfall_text("post-only owned Space switch") {
+        return Err((1, shortfall));
+    }
     let after = leg.transport_mut().space_snapshot().map_err(|e| {
         (
             1,

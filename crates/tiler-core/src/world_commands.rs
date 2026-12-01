@@ -550,11 +550,11 @@ impl WorldTransaction<'_> {
                         };
                     }
                 }
-                self.retain_selection_view(command_seq, output, &workspace.0, held_scopes, by_id)
+                self.retain_explicit_view(command_seq, output, &workspace.0, held_scopes, by_id)
             }
             WorldCommand::SelectNumbered { .. } => {
                 match self.resolve_positional_selection(command) {
-                    SelectionTarget::Existing { output, workspace } => self.retain_selection_view(
+                    SelectionTarget::Existing { output, workspace } => self.retain_explicit_view(
                         command_seq,
                         &output,
                         &workspace,

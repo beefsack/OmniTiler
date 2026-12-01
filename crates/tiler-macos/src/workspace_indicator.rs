@@ -711,9 +711,12 @@ fn merge_fullscreen_rows(
                 current: placement.current,
                 detached_current: false,
                 occupancy: SpaceOccupancy::Occupied,
-                // The current surface is already there: authorization
-                // yields no grant, so the current slot is not actionable.
-                selectable: !placement.current,
+                // Current slots stay selectable, exactly like a current
+                // Desktop row: the render keeps full contrast and truthful
+                // copy, and the drain consumes the verified click as a
+                // benign no-op because the engine authorizes no route to
+                // the surface already current.
+                selectable: true,
                 representative: None,
                 core: None,
                 fullscreen: Some(FullscreenSlotTarget {
@@ -1152,6 +1155,14 @@ fn project_core_screen_rows(
         let detached_current = matches!(detached, DetachedScreen::Homed(home) if home.workspace == workspace.id);
         let current = workspace.current || detached_current;
         if mode == IndicatorMode::Current && !current && !spare {
+            continue;
+        }
+        // Under a current unhomed fullscreen surface the one `⛶` slot is
+        // the group's current row. An unbound trailing spare would render
+        // beside it as a disabled `N?`, implying a Desktop slot that does
+        // not exist on this display; omit it in `Current` (it stays a
+        // designated slot in `All`).
+        if mode == IndicatorMode::Current && spare && matches!(detached, DetachedScreen::Unhomed) {
             continue;
         }
         let (anchor, row_occupancy, row_representative) = if bound {
@@ -1902,7 +1913,7 @@ pub fn verify_fullscreen_slot_click(
     }
     if !rendered.selectable {
         return Err(format!(
-            "stale fullscreen slot click discarded: rendered slot {} is already current or unavailable; no select dispatched",
+            "stale fullscreen slot click discarded: rendered slot {} is unavailable; no select dispatched",
             rendered.position
         ));
     }
@@ -2659,9 +2670,10 @@ pub fn fullscreen_segment_title() -> String {
 pub fn fullscreen_segment_tooltip(current: bool, enabled: bool) -> String {
     let mut tip = FULLSCREEN_SLOT_LABEL.to_owned();
     if current {
+        // The current surface is already there: clicking it is a benign
+        // no-op, so no missing-route wording may suggest it is broken.
         tip.push_str(", current");
-    }
-    if !enabled {
+    } else if !enabled {
         tip.push_str(", no armed select route");
     }
     tip
@@ -2863,7 +2875,9 @@ pub fn indicator_accessibility_description(slots: &[AccessibleSlot]) -> String {
                     SpaceOccupancy::Unknown => ", unknown",
                 });
             }
-            if !slot.enabled {
+            // A current fullscreen slot is the surface already on screen:
+            // its click is a benign no-op, never unavailable copy.
+            if !slot.enabled && !(slot.fullscreen && slot.current) {
                 out.push_str(", unavailable");
             }
             index += 1;
@@ -2893,30 +2907,101 @@ pub enum DriverApply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicatorCaptureVerdict {
     /// Apply the projected render. Before settlement this requires a
-    /// coherent accepted COMPLETE inventory capture; after settlement a
+    /// coherent accepted COMPLETE inventory capture, or the bounded
+    /// startup deadline past any coherent capture; after settlement a
     /// coherent incomplete capture paints truthful `Unknown` too.
     Paint,
-    /// Not settled and not a coherent complete capture: publish nothing
-    /// (startup must not flash a transient unknown/mixed render).
+    /// Not settled, not past the startup deadline, and not a coherent
+    /// complete capture: publish nothing (startup must not flash a
+    /// transient unknown/mixed render).
     Defer,
     /// Settled but the occupancy, pager, and live topology do not name the
     /// same accepted capture: keep any existing item painted, disarm its
     /// inputs, and wait for the matching accepted paint.
     Hold,
+    /// The live topology itself is provably unreportable (no display has a
+    /// user-Desktop current) and no coherent capture describes it: hide
+    /// the stale item instead of holding a dead one forever. This is
+    /// stable loss, not a transient join lag.
+    Hide,
+}
+
+/// Bounded startup settlement: startup defers incomplete captures for at
+/// most this long (a few cadence periods past the normal first accepted
+/// reply), then paints truthful steady-state rows. Without the bound a
+/// single hung/AX-untrusted scoped app, a skipped display, an unreadable
+/// Space, or a display showing only a fullscreen Space would keep
+/// `inventory_complete` false for the whole session and the menu-bar item
+/// would never appear. After the deadline, incomplete or missing reports
+/// contribute no retained occupancy: any available workspace rows show
+/// `Unknown`, never fabricated empty. With no safe rows, the item stays hidden.
+pub const STARTUP_SETTLEMENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Live topology evidence available to one capture decision: does any
+/// display currently show a user Desktop (which yields a reportable
+/// domain), or is every current Space a fullscreen surface (the core
+/// builds no dispatch report for that topology)?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndicatorTopologyEvidence {
+    /// At least one display's current Space is a user Desktop.
+    Reportable,
+    /// Every readable display's current Space is a fullscreen surface.
+    Unreportable,
+    /// Rows or Space types are missing/mixed: no proof either way.
+    Unknown,
+}
+
+/// Classify the live native rows with the same typed Space read the
+/// projection uses: every display must prove a current Space typed user
+/// or fullscreen, otherwise the topology is unknown (never guessed). An
+/// all-fullscreen current set is a known, legitimate empty desktop set.
+#[must_use]
+pub fn indicator_topology_evidence(
+    rows: &[crate::ffi::SlsDisplayRow],
+    space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
+) -> IndicatorTopologyEvidence {
+    if rows.is_empty() {
+        return IndicatorTopologyEvidence::Unknown;
+    }
+    let mut reportable = false;
+    for row in rows {
+        let Some(current) = row.current else {
+            return IndicatorTopologyEvidence::Unknown;
+        };
+        match space_type(current) {
+            Some(crate::ffi::SlsSpaceType::User) => reportable = true,
+            Some(crate::ffi::SlsSpaceType::Fullscreen) => {}
+            _ => return IndicatorTopologyEvidence::Unknown,
+        }
+    }
+    if reportable {
+        IndicatorTopologyEvidence::Reportable
+    } else {
+        IndicatorTopologyEvidence::Unreportable
+    }
 }
 
 /// Decide whether one tick may paint from the capture identity its three
-/// inputs carry. Coherence means the occupancy report and the pager
-/// snapshot were stamped from the same consumed accepted reply (equal
-/// provenance) and that reply observed exactly the live topology revision.
-/// Completeness is the report's own inventory proof, never an `Unknown`
-/// count: a complete capture may lack a domain and still paint.
+/// inputs carry plus the live topology evidence. Coherence means the
+/// occupancy report and the pager snapshot were stamped from the same
+/// consumed accepted reply (equal provenance) and that reply observed
+/// exactly the live topology revision. Completeness is the report's own
+/// inventory proof, never an `Unknown` count: a complete capture may lack
+/// a domain and still paint.
+///
+/// An unreportable live topology with no coherent capture is stable loss,
+/// not join lag: the core builds no report for a display whose only
+/// current Space is fullscreen, so holding the previous item would leave
+/// a stale, dead status item forever. Hide it; the next reportable
+/// topology paints normally.
 #[must_use]
 pub fn decide_indicator_capture(
     settled: bool,
     report: Option<&crate::runtime::WorkspaceOccupancyReport>,
     render: Option<&crate::runtime::IndicatorCaptureProvenance>,
     live_revision: u64,
+    topology: IndicatorTopologyEvidence,
+    startup_expired: bool,
 ) -> IndicatorCaptureVerdict {
     let coherent = report.zip(render).and_then(|(report, render)| {
         let provenance = report.provenance.as_ref()?;
@@ -2926,14 +3011,23 @@ pub fn decide_indicator_capture(
             && report.context_revision == live_revision)
             .then_some(provenance)
     });
+    if coherent.is_none() && topology == IndicatorTopologyEvidence::Unreportable {
+        return IndicatorCaptureVerdict::Hide;
+    }
     let Some(provenance) = coherent else {
         return if settled {
             IndicatorCaptureVerdict::Hold
+        } else if startup_expired {
+            // The bounded startup deadline passed without a coherent
+            // complete capture. Paint the best truthful projection: a
+            // matching report yields its proven domains, while a missing
+            // or stale report yields `Unknown` throughout (never empty).
+            IndicatorCaptureVerdict::Paint
         } else {
             IndicatorCaptureVerdict::Defer
         };
     };
-    if settled || provenance.inventory_complete {
+    if settled || provenance.inventory_complete || startup_expired {
         IndicatorCaptureVerdict::Paint
     } else {
         IndicatorCaptureVerdict::Defer
@@ -3254,6 +3348,186 @@ impl IndicatorDriver {
     /// `Accepted` only; refusals and discards never count).
     pub fn toggle_submitted(&mut self) {
         self.toggles += 1;
+    }
+}
+
+/// Controller-level indicator state: the pure [`IndicatorDriver`] plus the
+/// disarmed latch and the bounded startup clock. The native guard delegates
+/// every admission decision here, so the `R1 → R2 (Hold/disarm) → R1
+/// (re-arm)` sequence and the startup-settlement deadline stay offline
+/// testable without AppKit. The latch belongs here (not only in the guard)
+/// because it is state-machine truth: a disarmed item must schedule a tick
+/// even when the topology revision reverts to the render's own revision
+/// and the driver's content trigger stays quiet.
+#[derive(Debug, Clone)]
+pub struct IndicatorController {
+    driver: IndicatorDriver,
+    inputs_disarmed: bool,
+    startup_started: std::time::Instant,
+    startup_deadline: std::time::Duration,
+}
+
+impl IndicatorController {
+    /// Production controller with the documented bounded startup
+    /// settlement.
+    pub fn new(mode: IndicatorMode) -> Self {
+        Self::with_startup_deadline(mode, STARTUP_SETTLEMENT_DEADLINE)
+    }
+
+    /// Explicit startup deadline (production passes
+    /// [`STARTUP_SETTLEMENT_DEADLINE`]; tests pass zero to exercise the
+    /// expired steady state or a long value to exercise startup gating).
+    pub fn with_startup_deadline(
+        mode: IndicatorMode,
+        startup_deadline: std::time::Duration,
+    ) -> Self {
+        Self {
+            driver: IndicatorDriver::new(mode),
+            inputs_disarmed: false,
+            startup_started: std::time::Instant::now(),
+            startup_deadline,
+        }
+    }
+
+    #[must_use]
+    pub fn driver(&self) -> &IndicatorDriver {
+        &self.driver
+    }
+
+    pub fn driver_mut(&mut self) -> &mut IndicatorDriver {
+        &mut self.driver
+    }
+
+    #[must_use]
+    pub fn armed(&self) -> bool {
+        self.driver.armed()
+    }
+
+    #[must_use]
+    pub fn updates(&self) -> u64 {
+        self.driver.updates()
+    }
+
+    #[must_use]
+    pub fn clicks(&self) -> u64 {
+        self.driver.clicks()
+    }
+
+    /// True while a mixed-capture hold left the existing status item
+    /// painted but disarmed; the matching coherent capture re-arms it even
+    /// when its render dedups.
+    #[must_use]
+    pub const fn inputs_disarmed(&self) -> bool {
+        self.inputs_disarmed
+    }
+
+    pub fn disarm(&mut self) {
+        self.inputs_disarmed = true;
+    }
+
+    pub fn rearm(&mut self) {
+        self.inputs_disarmed = false;
+    }
+
+    /// Whether this tick must run: a disarmed item always schedules one
+    /// (it needs the matching coherent capture to re-arm, even after the
+    /// topology reverted to the cached render's own revision).
+    #[must_use]
+    pub fn needs_tick(
+        &self,
+        revision: u64,
+        observations: u64,
+        accent: Option<crate::active_border::SystemAccent>,
+        indicator_revision: u64,
+    ) -> bool {
+        self.inputs_disarmed
+            || self.driver.needs_tick_with_revision(
+                revision,
+                observations,
+                accent,
+                indicator_revision,
+            )
+    }
+
+    /// Whether the bounded startup settlement deadline has passed.
+    #[must_use]
+    pub fn startup_expired(&self) -> bool {
+        self.startup_started.elapsed() >= self.startup_deadline
+    }
+
+    /// One capture verdict over the driver's settlement state plus the
+    /// live topology evidence and the startup deadline.
+    #[must_use]
+    pub fn capture_verdict(
+        &self,
+        report: Option<&crate::runtime::WorkspaceOccupancyReport>,
+        render: Option<&crate::runtime::IndicatorCaptureProvenance>,
+        live_revision: u64,
+        topology: IndicatorTopologyEvidence,
+    ) -> IndicatorCaptureVerdict {
+        decide_indicator_capture(
+            self.driver.settled(),
+            report,
+            render,
+            live_revision,
+            topology,
+            self.startup_expired(),
+        )
+    }
+
+    /// Apply one computed render. A successful apply is the re-arm point
+    /// for an item a held capture disarmed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_revision(
+        &mut self,
+        projection: IndicatorProjection,
+        trailing: Option<(TrailingSlot, SpaceOccupancy)>,
+        pager: Vec<(usize, Vec<crate::pager::MiniatureDraw>)>,
+        revision: u64,
+        observations: u64,
+        accent: Option<crate::active_border::SystemAccent>,
+        indicator_revision: u64,
+    ) -> DriverApply {
+        let apply = self.driver.apply_with_revision(
+            projection,
+            trailing,
+            pager,
+            revision,
+            observations,
+            accent,
+            indicator_revision,
+        );
+        if matches!(apply, DriverApply::Applied(_)) {
+            self.inputs_disarmed = false;
+        }
+        apply
+    }
+
+    /// Whether a duplicate apply must still re-arm the surviving item: a
+    /// held mixed capture disarmed it, and the matching capture left the
+    /// render identical, so the native handle needs the explicit rebuild
+    /// push (the driver cache never went away).
+    #[must_use]
+    pub fn should_rearm_duplicate(&self) -> bool {
+        self.inputs_disarmed
+            && self
+                .driver
+                .last()
+                .is_some_and(|projection| projection.visible)
+    }
+
+    /// Lifecycle/gate teardown: forget the cached render and the latch.
+    pub fn teardown(&mut self) {
+        self.driver.teardown();
+        self.inputs_disarmed = false;
+    }
+
+    /// Native create/rebuild failure: forget the render so the next
+    /// cadence retries from scratch. Queued clicks stay orphaned by the
+    /// monotonic generation.
+    pub fn forget_render(&mut self) {
+        self.driver.teardown();
+        self.inputs_disarmed = false;
     }
 }
 
@@ -4453,6 +4727,8 @@ mod tests {
             Some(&incomplete_report),
             Some(&incomplete),
             9,
+            IndicatorTopologyEvidence::Reportable,
+            false,
         );
         assert_eq!(
             verdict,
@@ -4481,6 +4757,8 @@ mod tests {
                 Some(&settled_report),
                 Some(&settled_stamp),
                 10,
+                IndicatorTopologyEvidence::Reportable,
+                false,
             ),
             IndicatorCaptureVerdict::Defer,
             "a pre-settlement capture from another topology revision must defer"
@@ -4491,6 +4769,8 @@ mod tests {
                 Some(&settled_report),
                 Some(&settled_stamp),
                 9,
+                IndicatorTopologyEvidence::Reportable,
+                false,
             ),
             IndicatorCaptureVerdict::Paint,
             "the first coherent accepted complete capture may paint"
@@ -4508,6 +4788,8 @@ mod tests {
                 Some(&settled_report),
                 Some(&newer_pager),
                 9,
+                IndicatorTopologyEvidence::Reportable,
+                false,
             ),
             IndicatorCaptureVerdict::Hold,
             "occupancy and pager from different accepted captures must hold the live item"
@@ -4525,6 +4807,8 @@ mod tests {
                 Some(&settled_report),
                 Some(&settled_stamp),
                 10,
+                IndicatorTopologyEvidence::Reportable,
+                false,
             ),
             IndicatorCaptureVerdict::Hold,
             "a capture from another topology revision must hold, never paint"
@@ -4536,6 +4820,8 @@ mod tests {
                 Some(&settled_report),
                 Some(&settled_stamp),
                 9,
+                IndicatorTopologyEvidence::Reportable,
+                false,
             ),
             IndicatorCaptureVerdict::Paint,
             "the matching accepted capture resumes painting"
@@ -4554,6 +4840,8 @@ mod tests {
                 )),
                 Some(&later_incomplete),
                 9,
+                IndicatorTopologyEvidence::Reportable,
+                false,
             ),
             IndicatorCaptureVerdict::Paint,
             "after settlement a coherent incomplete capture paints truthful unknown"
@@ -4565,6 +4853,8 @@ mod tests {
                 Some(&report_for(&sparse, Vec::new())),
                 Some(&sparse),
                 9,
+                IndicatorTopologyEvidence::Reportable,
+                false,
             ),
             IndicatorCaptureVerdict::Paint,
             "a complete capture may lack a domain; intrinsic unknown still paints"
@@ -4576,6 +4866,290 @@ mod tests {
         assert!(
             driver.settled(),
             "teardown must not restart startup suppression"
+        );
+    }
+
+    fn capture_stamp(
+        seq: u64,
+        revision: u64,
+        complete: bool,
+    ) -> crate::runtime::IndicatorCaptureProvenance {
+        crate::runtime::IndicatorCaptureProvenance {
+            capture_seq: seq,
+            topology_revision: Some(revision),
+            observation_seq: seq,
+            core_generation: format!("gen-{seq}"),
+            inventory_complete: complete,
+        }
+    }
+
+    fn capture_report(
+        provenance: &crate::runtime::IndicatorCaptureProvenance,
+        domains: Vec<crate::runtime::WorkspaceOccupancyDomain>,
+    ) -> crate::runtime::WorkspaceOccupancyReport {
+        crate::runtime::WorkspaceOccupancyReport {
+            context_present: true,
+            context_revision: provenance.topology_revision.unwrap_or(0),
+            domains,
+            provenance: Some(provenance.clone()),
+        }
+    }
+
+    fn capture_occupied_domain(workspace: &str) -> crate::runtime::WorkspaceOccupancyDomain {
+        crate::runtime::WorkspaceOccupancyDomain {
+            workspace: workspace.to_owned(),
+            current: true,
+            members: vec![(100, 1)],
+        }
+    }
+
+    #[test]
+    fn controller_rearms_after_topology_revert_while_disarmed() {
+        let mut controller = IndicatorController::with_startup_deadline(
+            IndicatorMode::All,
+            STARTUP_SETTLEMENT_DEADLINE,
+        );
+        let visible = projected(&[20, 3], 20);
+        assert_eq!(
+            controller.apply_with_revision(visible.clone(), None, Vec::new(), 9, 0, None, 0),
+            DriverApply::Applied(1)
+        );
+        controller.driver_mut().mark_settled();
+        assert!(
+            !controller.needs_tick(9, 0, None, 0),
+            "a steady applied render is quiet"
+        );
+
+        // R2 is live but no accepted capture has observed it: Hold/disarm.
+        let r1 = capture_stamp(1, 9, true);
+        let r1_report = capture_report(&r1, vec![capture_occupied_domain("space-20")]);
+        assert_eq!(
+            controller.capture_verdict(
+                Some(&r1_report),
+                Some(&r1),
+                10,
+                IndicatorTopologyEvidence::Reportable,
+            ),
+            IndicatorCaptureVerdict::Hold
+        );
+        controller.disarm();
+        // Topology reverts to R1 before any new reply. The driver's content
+        // trigger is quiet (cached render == R1), but a disarmed item must
+        // still schedule the tick that consumes the matching capture.
+        assert!(
+            controller.needs_tick(9, 0, None, 0),
+            "disarmed item always schedules its re-arm tick"
+        );
+        assert_eq!(
+            controller.capture_verdict(
+                Some(&r1_report),
+                Some(&r1),
+                9,
+                IndicatorTopologyEvidence::Reportable,
+            ),
+            IndicatorCaptureVerdict::Paint,
+            "the reverted R1 topology admits the matching capture"
+        );
+        // The matching capture leaves the render identical, so the driver
+        // dedups; the guard pushes the surviving handle explicitly and the
+        // controller clears the latch.
+        assert_eq!(
+            controller.apply_with_revision(visible, None, Vec::new(), 9, 0, None, 0),
+            DriverApply::Duplicate
+        );
+        assert!(controller.should_rearm_duplicate());
+        controller.rearm();
+        assert!(!controller.should_rearm_duplicate());
+        assert!(
+            !controller.needs_tick(9, 0, None, 0),
+            "re-armed and steady once more"
+        );
+    }
+
+    #[test]
+    fn controller_bounded_startup_deadline_paints_incomplete_capture() {
+        let incomplete = capture_stamp(1, 9, false);
+        let incomplete_report =
+            capture_report(&incomplete, vec![capture_occupied_domain("space-20")]);
+
+        // Before the deadline an incomplete startup capture still defers.
+        let gated = IndicatorController::with_startup_deadline(
+            IndicatorMode::All,
+            std::time::Duration::from_secs(3600),
+        );
+        assert_eq!(
+            gated.capture_verdict(
+                Some(&incomplete_report),
+                Some(&incomplete),
+                9,
+                IndicatorTopologyEvidence::Reportable,
+            ),
+            IndicatorCaptureVerdict::Defer,
+            "startup must not flash a transient unknown render"
+        );
+        // A coherent COMPLETE capture may paint before the deadline.
+        let complete = capture_stamp(2, 9, true);
+        let complete_report = capture_report(&complete, vec![capture_occupied_domain("space-20")]);
+        assert_eq!(
+            gated.capture_verdict(
+                Some(&complete_report),
+                Some(&complete),
+                9,
+                IndicatorTopologyEvidence::Reportable,
+            ),
+            IndicatorCaptureVerdict::Paint
+        );
+        // Past the deadline the same coherent incomplete capture paints
+        // truthful steady-state Unknown rows instead of wedging startup.
+        let expired = IndicatorController::with_startup_deadline(
+            IndicatorMode::All,
+            std::time::Duration::ZERO,
+        );
+        assert!(expired.startup_expired());
+        assert_eq!(
+            expired.capture_verdict(
+                Some(&incomplete_report),
+                Some(&incomplete),
+                9,
+                IndicatorTopologyEvidence::Reportable,
+            ),
+            IndicatorCaptureVerdict::Paint,
+            "a hung app or skipped display cannot wedge startup forever"
+        );
+        // Even with no report at all the deadline paints (the projection
+        // renders Unknown from the live rows; the missing report is never
+        // treated as a proven-empty domain).
+        assert_eq!(
+            expired.capture_verdict(None, None, 9, IndicatorTopologyEvidence::Unknown),
+            IndicatorCaptureVerdict::Paint
+        );
+    }
+
+    #[test]
+    fn controller_hides_stable_unreportable_topology_but_holds_join_lag() {
+        let mut controller = IndicatorController::with_startup_deadline(
+            IndicatorMode::All,
+            STARTUP_SETTLEMENT_DEADLINE,
+        );
+        let r1 = capture_stamp(1, 9, true);
+        let r1_report = capture_report(&r1, vec![capture_occupied_domain("space-20")]);
+        assert_eq!(
+            controller.apply_with_revision(
+                projected(&[20, 3], 20),
+                None,
+                Vec::new(),
+                9,
+                0,
+                None,
+                0
+            ),
+            DriverApply::Applied(1)
+        );
+        controller.driver_mut().mark_settled();
+
+        // Stable loss: the live topology has no user-Desktop current (a
+        // display showing only a fullscreen Space), and the core builds no
+        // report for it. Hide instead of holding the stale item forever.
+        assert_eq!(
+            controller.capture_verdict(
+                Some(&r1_report),
+                Some(&r1),
+                10,
+                IndicatorTopologyEvidence::Unreportable,
+            ),
+            IndicatorCaptureVerdict::Hide
+        );
+        // Transient join lag: the live topology is still reportable, the
+        // matching capture simply has not arrived yet. Keep the existing
+        // item painted but disarmed.
+        assert_eq!(
+            controller.capture_verdict(
+                Some(&r1_report),
+                Some(&r1),
+                10,
+                IndicatorTopologyEvidence::Reportable,
+            ),
+            IndicatorCaptureVerdict::Hold
+        );
+        // Unreadable/mixed topology is no evidence either way: hold, never
+        // fabricate a hide or a paint.
+        assert_eq!(
+            controller.capture_verdict(
+                Some(&r1_report),
+                Some(&r1),
+                10,
+                IndicatorTopologyEvidence::Unknown,
+            ),
+            IndicatorCaptureVerdict::Hold
+        );
+        // Before settlement an unreportable topology is already truthful
+        // to hide: there is no Desktop row to show.
+        let startup = IndicatorController::with_startup_deadline(
+            IndicatorMode::All,
+            std::time::Duration::from_secs(3600),
+        );
+        assert_eq!(
+            startup.capture_verdict(None, None, 10, IndicatorTopologyEvidence::Unreportable),
+            IndicatorCaptureVerdict::Hide
+        );
+    }
+
+    #[test]
+    fn live_topology_evidence_requires_every_current_to_type() {
+        use crate::ffi::SlsSpaceType;
+        let types = |sid: u64| match sid {
+            21 => Some(SlsSpaceType::User),
+            900 => Some(SlsSpaceType::Fullscreen),
+            _ => None,
+        };
+        assert_eq!(
+            indicator_topology_evidence(&[], &types),
+            IndicatorTopologyEvidence::Unknown
+        );
+        assert_eq!(
+            indicator_topology_evidence(
+                &[crate::ffi::SlsDisplayRow {
+                    identifier: None,
+                    spaces: vec![21],
+                    current: Some(21),
+                }],
+                &types,
+            ),
+            IndicatorTopologyEvidence::Reportable
+        );
+        assert_eq!(
+            indicator_topology_evidence(
+                &[crate::ffi::SlsDisplayRow {
+                    identifier: None,
+                    spaces: vec![900],
+                    current: Some(900),
+                }],
+                &types,
+            ),
+            IndicatorTopologyEvidence::Unreportable
+        );
+        assert_eq!(
+            indicator_topology_evidence(
+                &[crate::ffi::SlsDisplayRow {
+                    identifier: None,
+                    spaces: vec![21],
+                    current: Some(77),
+                }],
+                &types,
+            ),
+            IndicatorTopologyEvidence::Unknown,
+            "an unreadable current Space is never guessed"
+        );
+        assert_eq!(
+            indicator_topology_evidence(
+                &[crate::ffi::SlsDisplayRow {
+                    identifier: None,
+                    spaces: vec![21],
+                    current: None,
+                }],
+                &types,
+            ),
+            IndicatorTopologyEvidence::Unknown
         );
     }
 
@@ -6882,7 +7456,10 @@ mod tests {
         );
         let current_slot = &detached_all.rows[1];
         assert!(current_slot.current);
-        assert!(!current_slot.selectable);
+        assert!(
+            current_slot.selectable,
+            "the current slot renders at full contrast and accepts a benign no-op click"
+        );
         assert!(detached_all.rows[2].selectable);
         assert!(!detached_all.rows[2].current);
         for row in [0usize, 2] {
@@ -6957,6 +7534,71 @@ mod tests {
                 .collect::<Vec<_>>(),
             [21, 22]
         );
+    }
+
+    #[test]
+    fn current_unhomed_projection_omits_the_disabled_trailing_spare() {
+        use crate::ffi::SlsSpaceType;
+        let screens = vec![core_screen(
+            "out-a",
+            vec![
+                core_workspace("ws-a1", 1, false, true, false),
+                core_workspace("ws-spare", 2, false, false, true),
+            ],
+        )];
+        let desires = vec![
+            core_desire("ws-a1", "out-a", Some("space-21"), false, 0),
+            core_desire("ws-spare", "out-a", None, true, 1),
+        ];
+        let types = |sid: u64| match sid {
+            900 => Some(SlsSpaceType::Fullscreen),
+            21 | 22 => Some(SlsSpaceType::User),
+            _ => None,
+        };
+        let live = detached_row("display-a", &[21, 22], 900);
+        let full = [21u64, 900, 22];
+        let snapshot = unhomed_snapshot(&[("out-a", 21, &[(900, true)])]);
+        let all = project_core_indicator_with_unhomed(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+            &full,
+            Some(&snapshot),
+            &types,
+        )
+        .expect("all mode keeps the designated spare");
+        assert!(
+            all.rows
+                .iter()
+                .any(|row| row.core.as_ref().is_some_and(|core| core.spare)),
+            "All keeps the explicit trailing spare"
+        );
+        let current = project_core_indicator_with_unhomed(
+            &screens,
+            &desires,
+            1,
+            IndicatorMode::Current,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &live,
+            &[],
+            &full,
+            Some(&snapshot),
+            &types,
+        )
+        .expect("current mode shows only the current fullscreen slot");
+        assert_eq!(
+            current.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            [900],
+            "no disabled N? spare beside the current glyph"
+        );
+        assert!(current.rows[0].current);
+        assert!(current.rows[0].fullscreen.is_some());
     }
 
     #[test]
@@ -7115,7 +7757,10 @@ mod tests {
         );
         assert!(current.rows[0].current);
         assert!(current.rows[0].fullscreen.is_some());
-        assert!(!current.rows[0].selectable);
+        assert!(
+            current.rows[0].selectable,
+            "the current fullscreen slot is enabled like a current Desktop row"
+        );
         assert!(current.rows[1].current);
         assert!(current.rows[1].fullscreen.is_none());
     }
@@ -7153,6 +7798,23 @@ mod tests {
                 surface: "fullscreen-900".to_owned(),
                 stamp: Some(unhomed_stamp()),
             }
+        );
+        // A current slot verifies exactly like any other slot so the drain
+        // can consume it as a benign no-op; the exact-surface action is
+        // never submitted to the engine for the surface already current.
+        let mut current = row.clone();
+        current.current = true;
+        assert_eq!(
+            verify_fullscreen_slot_click(
+                good,
+                &current,
+                7,
+                9,
+                &fresh,
+                Some(SlsSpaceType::Fullscreen),
+            )
+            .expect("a current slot verifies for the benign no-op path"),
+            action,
         );
         let refusals: Vec<(&str, Result<InputSemanticAction, String>)> = vec![
             (
@@ -7291,7 +7953,12 @@ mod tests {
         assert_eq!(fullscreen_segment_tooltip(false, true), "Fullscreen Space");
         assert_eq!(
             fullscreen_segment_tooltip(true, false),
-            "Fullscreen Space, current, no armed select route"
+            "Fullscreen Space, current",
+            "the current surface is a benign no-op, never unavailable copy"
+        );
+        assert_eq!(
+            fullscreen_segment_tooltip(false, false),
+            "Fullscreen Space, no armed select route"
         );
         let description = indicator_accessibility_description(&[AccessibleSlot {
             group: 1,
@@ -7303,7 +7970,7 @@ mod tests {
         }]);
         assert_eq!(
             description,
-            "OmniTiler workspaces. Fullscreen Space, current, unavailable."
+            "OmniTiler workspaces. Fullscreen Space, current."
         );
     }
 }

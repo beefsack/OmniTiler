@@ -109,7 +109,7 @@ pub struct ClassifyInput<'a> {
 
 /// Core-derived per-window carrier. The first eight fields feed the
 /// existing session/consume lanes under their established meanings;
-/// the last four drive engine hold/exclusion behavior.
+/// the remaining fields drive engine hold/exclusion behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClassifiedWindow {
     /// Float membership: explicit float, float origin (transient, modal,
@@ -135,6 +135,9 @@ pub struct ClassifiedWindow {
     /// classification: the engine keeps the retained home with no managed
     /// geometry.
     pub hold: bool,
+    /// The only hold is that a grounded detached surface has no Home.
+    /// It cannot authorize window effects, but can identify its native Space.
+    pub(crate) hold_for_missing_detached_home: bool,
     /// Membership refusal: never a tile or float member.
     pub excluded: bool,
     /// Own-process window: known process equality with this connection.
@@ -335,6 +338,7 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
             sticky,
             hidden,
             hold: false,
+            hold_for_missing_detached_home: false,
             excluded: true,
             own_excluded,
             border_only,
@@ -479,6 +483,7 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
             sticky,
             hidden,
             hold: true,
+            hold_for_missing_detached_home: false,
             excluded: false,
             own_excluded,
             border_only,
@@ -537,6 +542,7 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
         sticky,
         hidden,
         hold: false,
+        hold_for_missing_detached_home: false,
         excluded: false,
         own_excluded,
         border_only,

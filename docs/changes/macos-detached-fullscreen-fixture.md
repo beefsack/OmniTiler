@@ -64,4 +64,5 @@ Non-main acceptance is blocked on the product fix; no non-main selection
 or trailing reuse ran. Both cases proved zero member writes through
 clean shutdown, retired their fullscreen Space, and restored the
 original ordered Space rows, currents, and pointer. The non-main
-receipt and failure evidence were retained.
+receipt was archived with its evidence: the cause was diagnosed, but the
+transition defect remains open.

@@ -3231,6 +3231,88 @@ fn composed_tiled_focus_crosses_adjacent_output() {
     }
 }
 
+#[test]
+fn fullscreen_over_composed_maximize_uses_leaf_span_for_vertical_crossing() {
+    let mut engine = engine();
+    let screens = two_screens_dir("down");
+    let mut windows = vec![
+        cfact("win-a", "out-a", 100),
+        cfact("win-b", "out-a", 600),
+        cfact_at("win-c", "out-b", 100, 700),
+        cfact_at("win-d", "out-b", 600, 700),
+    ];
+    let initial = accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            screens.clone(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let frame = |id| desire(&initial, id).effective_frame.expect("tiled frame");
+    let (a, b, c, d) = (
+        frame("win-a"),
+        frame("win-b"),
+        frame("win-c"),
+        frame("win-d"),
+    );
+    assert_ne!(a.x, b.x, "source leaves span different horizontal halves");
+    assert_eq!(c.y, d.y, "both targets touch the vertical entry edge");
+    assert_ne!(c.x, d.x, "the entry edge has two candidates");
+    let (origin, index) = if a.x > b.x {
+        ("win-a", 0)
+    } else {
+        ("win-b", 1)
+    };
+    let target = if c.x > d.x { "win-c" } else { "win-d" };
+    let (toggled, settlements) = accepted_with_settlements(
+        &mut engine,
+        &report_full(
+            2,
+            2,
+            screens.clone(),
+            windows.clone(),
+            vec![],
+            origin,
+            Some(1),
+            Some(toggle(origin)),
+        ),
+    );
+    assert_eq!(maximize_result(&settlements), (true, false, false));
+    assert_eq!(desire(&toggled, origin).effective_frame, Some(work_area()));
+
+    windows[index].fullscreen = Some(true);
+    let reply = accepted(
+        &mut engine,
+        &report_full(
+            3,
+            3,
+            screens,
+            windows,
+            vec![],
+            origin,
+            Some(2),
+            Some(focus_dir(origin, "down")),
+        ),
+    );
+    // The origin's right leaf favors the right entry-edge candidate.
+    // The composed fast path uses the whole area and ties at the left leaf.
+    expect_explicit_focus(&reply, target, 2);
+    let row = desire(&reply, origin);
+    assert_eq!(
+        row.frame_authority,
+        crate::world_report::ScopeAuthority::Untouched
+    );
+    assert!(row.frame_operation.is_none());
+    assert!(row.state.is_empty());
+    assert!(reply.transfers.is_empty());
+}
+
 // Float-origin composed-maximize focus below is an explicitly requested
 // ASSUMPTION for later reversal: ordinary floats stay local, while a
 // composed-maximized float origin skips the lattice and crosses (or

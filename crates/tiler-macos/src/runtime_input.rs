@@ -128,6 +128,8 @@ pub(crate) fn input_main_bound(
     let mut orientation_held = false;
     let mut maximize_held = false;
     let mut workspace_tiling_held = false;
+    let mut dispatched = 0;
+    let mut dispatch_closed = 0;
     // The source is destroyed here on thread exit.
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -203,8 +205,9 @@ pub(crate) fn input_main_bound(
         }
         // Bump before enqueue (see `invalidate_clock` in runtime): the
         // engine may dequeue the instant the job lands. User intent rides
-        // the control lane (never silently dropped on saturation); a
-        // closed inbox only happens at teardown, when the loop exits.
+        // the control lane (never dropped to data-lane saturation); a
+        // closed inbox only happens at teardown and is counted as a closed
+        // edge below, never silently ignored.
         // The span carries the receipt stamp above (never the mapping
         // time): INTAKE names arrival, INPUT_MAP names the chord decision.
         crate::runtime::invalidate_clock(&shared);
@@ -231,12 +234,24 @@ pub(crate) fn input_main_bound(
                 (span.id, span.t0_us, enqueue_us)
             })
             .unwrap_or((0, 0, 0));
-        let _ = inbox.send_control(EngineJob::InputAction {
+        let sent = inbox.send_control(EngineJob::InputAction {
             action,
             trace_id,
             intake_us,
             enqueue_us,
         });
+        if sent {
+            dispatched += 1;
+        } else {
+            dispatch_closed += 1;
+        }
+    }
+    // Only the stop summary reads these owner-local counters. Publish once
+    // on exit rather than taking the runtime lock for every accepted chord.
+    {
+        let mut guard = lock_shared(&shared);
+        guard.diagnostics.input_dispatched += dispatched;
+        guard.diagnostics.input_dispatch_closed += dispatch_closed;
     }
     InputExit::Done
 }

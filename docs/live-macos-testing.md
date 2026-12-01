@@ -207,6 +207,7 @@ experiment.
   wait for its bounded teardown before starting another probe. Inspect terminal
   JSON rather than inferring success from wrapper exit status.
 - Working latency-measurement route: [user-run stage-timing captures](changes/macos-responsiveness-investigation.md#user-run-bounded-captures) with `TILER_MACOS_STAGE_TIMING=1`.
+- For a main-display blackout after a fullscreen-to-Desktop selection, run `just dev trace` and read the [pinned Mission Control presentation records](../crates/tiler-macos/src/mc_presentation_trace.rs) around the blackout.
 - Current [physical procedure](changes/archive/macos-dogfood-hardening.md#user-run-physical-script)
   covers timeout recovery, manual Space transfers and the same-application
   focus/gap/logging dogfood recheck. Its Carbon delivery step is retired: the
@@ -248,10 +249,10 @@ experiment.
   exclude auxiliary offscreen AppKit CG entries from caller-window counts.
 - The existing `owned-post`/`owned-focus` diagnostic controls still authenticate
   legacy probe/helper records only; stay/trailing injections are TextEdit-only.
-  They are not fixture input routes. Product focus/move chords and managed
-  select/send/trailing need physical fixture checks or a separately verified
-   fixture-aware ownership contract in the diagnostic harness. Socket focus and
-   resize, or a clean tap lifetime without deliveries, do not prove those actions.
+  They are not fixture input routes. The guarded `fixture-leg` controller
+  owns fixture chord and workspace automation for its documented cases.
+  Socket focus and resize, or a clean tap lifetime without deliveries, do
+  not establish coverage of product chords outside those cases.
 - The development-only `fixture-leg` controller is the guarded automation
   entrypoint; standalone `fixture-post`/`fixture-focus` refuse. It checks
   the fixture bundle and signing requirement before creating its receipt,
@@ -264,9 +265,11 @@ experiment.
   An offline-accepted controller still needs its first native proof. A missing
   owned preimage, probe failure, permission shortfall, residue or mismatch stops the
   leg; never remove a pending receipt merely to retry.
-  Cleanup keeps the receipt unless explicit finish proves restoration and
-  reaps the awake companion. Unwind cleanup keeps the receipt even when
-  best-effort restoration succeeds. The residue lists every owned Space
+  Successful cleanup clears the receipt only after explicit finish proves
+  restoration and reaps the awake companion. Unwind cleanup retains the
+  receipt even if best-effort restoration succeeds, and a failed detached
+  fullscreen measurement retains its receipt even after proved restoration.
+  The residue lists every owned Space
   whose removal was not proved, including those skipped after a refusal.
   A retained receipt may be archived manually when its cause is diagnosed,
   the mechanism that caused it has been removed, or an open backlog item
@@ -336,6 +339,41 @@ fullscreen membership and CG bounds before and after both chords, no writes
 to the fullscreen member through product EOF, exact restoration, and a
 cleared baseline receipt. The same receipt retention rules apply on failure.
 This arm does not prove crossing to a vertically adjacent display.
+
+### Frame-convergence bursts
+
+Use `fixture-leg --chord socket-burst` alone for spawn, close and resize churn
+on two extended displays with separate Spaces. It launches a fixture-scoped
+product with input off, establishes an owned Desktop on each output and runs
+the same operations with zero and 25 ms dispatch gaps. Each burst uses one
+fixture connection; replies are checked after dispatch, not treated as
+completion. Use `socket-burst-wide` for the one higher-window-count variant.
+
+After the signed fixture and product preflight, use the complete designated
+requirement from `fixture-verify`:
+
+```sh
+mise exec -- just launch -- --timeout 180 -- fixture-leg --chord socket-burst --preset compatible --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
+```
+
+Use `fixture-leg --chord frame-burst` alone for guarded directional move
+chords. It stages multiple fixture windows on one owned Desktop and applies
+the same two cadences without waiting for one chord's effect before posting
+the next. Guard overhead is part of the observed cadence; the zero-gap case
+does not remove the normal pre-post proofs. Use `frame-burst-wide` for the
+one higher-window-count and higher-action-count variant. Neither burst arm
+posts product workspace, fullscreen or pointer actions.
+
+```sh
+mise exec -- just launch -- --timeout 180 -- fixture-leg --chord frame-burst --preset compatible --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
+```
+
+Compare the title-free native CG frame samples with the tile targets in the
+retained product trace. A stable native frame is not necessarily an exact
+tile. Check per-leg fence causes, partial results, stale-observation replies,
+off-target or missing windows, overlap, and movement after first reaching a
+target. Treat clean restoration and frame convergence as separate results.
+A setup, presentation, or restoration failure stops further legs.
 
 ## TCC, Signing, And Permission Experiments
 

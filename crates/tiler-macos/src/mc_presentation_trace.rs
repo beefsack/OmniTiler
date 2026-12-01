@@ -1,0 +1,1136 @@
+#![forbid(unsafe_code)]
+
+//! Opt-in trace-only record for one pinned Mission Control activation.
+//!
+//! The gate is the actual foreground log level: `TileRequest.log ==
+//! TileLogLevel::Trace`, armed by `run_tile` as a process flag for the
+//! duration of `native::run`. Disabled every entry point returns on one
+//! cached flag load: no identity clone, no native probe, no worker, and no
+//! output. Enabled, records ride the existing `tiler-diag` stderr schema
+//! with a process-monotonic millisecond stamp and the submitted operation
+//! (`op=op-N`) or, for operation-less fullscreen slot claims, the exact
+//! submitted action identity (`action=indicator-select-fullscreen`).
+//!
+//! The sampler is a detached per-press worker: the serialized select lane
+//! only starts it immediately before an AX press and never sleeps, joins, or
+//! changes a decision. The first native arrival observed by any lane (the
+//! immediate post-press SLS read, the awaited arrival predicate, or the
+//! sampler) is recorded once at that read's own instant; samples then run
+//! for two seconds after it, or stop at the existing eight-second action
+//! bound when no arrival is observed. Each press gets its own bounded
+//! off-lane window, so a later selection never skips its own diagnostics.
+
+use std::cell::RefCell;
+#[cfg(target_os = "macos")]
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::{Arc, Mutex};
+
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+
+use crate::mc_probe::TopologySnapshot;
+
+const STAGE: &str = "mc-presentation";
+/// Nominal cadence for the passive presentation samples.
+const SAMPLE_MS: u64 = 250;
+/// Keep sampling this long after the first observed native target arrival.
+const AFTER_ARRIVAL_MS: u64 = 2_000;
+/// Exact wallpaper agent bundle and executable; owner names and titles are
+/// never read. The executable covers builds where the agent is not in the
+/// running-application table.
+const WALLPAPER_AGENT_BUNDLE: &str = "com.apple.wallpaper.agent";
+const WALLPAPER_AGENT_EXE: &str =
+    "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent";
+
+/// Process-wide gate armed by the macOS `run_tile` entry for the duration of
+/// `native::run` from the exact `TileLogLevel::Trace` decision. This replaces
+/// the stage-timing environment switch for this trace, which is a product
+/// foreground diagnostic, not a timing instrument.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the presentation trace is armed for this run.
+#[must_use]
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+
+/// Scope the trace switch to one native run; the guard restores the previous
+/// value so sequential/nested runs (tests) never leak it.
+pub(crate) fn scope(armed: bool) -> Scope {
+    let previous = ENABLED.swap(armed, Ordering::SeqCst);
+    Scope { previous }
+}
+
+/// Restores [`ENABLED`] when the native run ends.
+pub(crate) struct Scope {
+    previous: bool,
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        ENABLED.store(self.previous, Ordering::SeqCst);
+    }
+}
+
+/// Which submitted identity keys a record: a core operation or the exact
+/// action token submitted for an operation-less fullscreen slot.
+#[derive(Debug, Clone)]
+enum Identity {
+    Operation(String),
+    Action(&'static str),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IdentityRef<'a> {
+    Operation(&'a str),
+    Action(&'static str),
+}
+
+impl Identity {
+    fn view(&self) -> IdentityRef<'_> {
+        match self {
+            Self::Operation(operation) => IdentityRef::Operation(operation),
+            Self::Action(action) => IdentityRef::Action(action),
+        }
+    }
+}
+
+impl<'a> IdentityRef<'a> {
+    fn field(self) -> (&'static str, &'a str) {
+        match self {
+            Self::Operation(operation) => ("op", operation),
+            Self::Action(action) => ("action", action),
+        }
+    }
+}
+
+thread_local! {
+    /// Identity of the selection currently executing on this thread. Only
+    /// written when diagnostics are enabled; cleared when a job has no
+    /// operation and no exact action identity.
+    static SELECT_IDENTITY: RefCell<Option<Identity>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Active press shared by the select lane's existing SLS reads and the
+    /// sampler, without a second trace object or additional lane reads.
+    static ACTIVE_PRESS: RefCell<Option<PressTrace>> = const { RefCell::new(None) };
+}
+
+/// Record the identity of the selection job about to execute on this
+/// thread. Disabled: one flag load, no allocation.
+pub(crate) fn begin_select(operation_id: Option<&str>, action: Option<&'static str>) {
+    if !enabled() {
+        return;
+    }
+    let identity = match operation_id {
+        Some(operation) if !operation.is_empty() => Some(Identity::Operation(operation.to_owned())),
+        _ => action.map(Identity::Action),
+    };
+    SELECT_IDENTITY.with(|cell| *cell.borrow_mut() = identity);
+}
+
+/// Clear the identity once the job's synchronous phase ends. The detached
+/// sampler owns a clone, so post-job samples keep their key; later non-select
+/// work on this thread is never misattributed. Disabled: one flag load.
+pub(crate) fn end_select() {
+    if !enabled() {
+        return;
+    }
+    SELECT_IDENTITY.with(|cell| *cell.borrow_mut() = None);
+    #[cfg(target_os = "macos")]
+    ACTIVE_PRESS.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn with_identity(f: impl FnOnce(IdentityRef<'_>)) {
+    if !enabled() {
+        return;
+    }
+    SELECT_IDENTITY.with(|cell| {
+        let slot = cell.borrow();
+        if let Some(identity) = slot.as_ref() {
+            f(identity.view());
+        }
+    });
+}
+
+fn scoped_identity() -> Option<Identity> {
+    if !enabled() {
+        return None;
+    }
+    SELECT_IDENTITY.with(|cell| cell.borrow().clone())
+}
+
+fn monotonic_ms() -> u64 {
+    crate::stage_timing::now_us() / 1_000
+}
+
+// Record grammar (one line per event, all on the common monotonic clock):
+//   tiler-diag stage=mc-presentation ms=<u64> op=op-N|action=<id> event=<...>
+// Use press_ms to join repeated operation-less actions: every press-attempt,
+// arrival, and sampler line carries the press instant.
+// Events and their fields:
+//   launch-attempt phase=open|close
+//   launch-result  phase=open|close sent=0|1
+//   press-attempt  target=<SID> display=<CG display id> uuid=<pinned UUID>
+//                  press_ms=<u64>
+//   press-result   result=ok | result=refused cause=<kAXError token>
+//   close-decision verified=0|1 present=present|absent|unreadable|skipped
+//                  choice=done|toggle|await
+//   dismiss        result=verified|timeout
+//   relaunch       choice=toggle|none|unreadable
+//   verified-close site=relaunch|retry (the exact successful read site; no
+//                  new native read)
+//   finish         mc_open=0|1 close_error=0|1
+//   arrival        sid=<SID> display=<CG display id> since_press_ms=<u64>
+//                  press_ms=<u64> (recorded once, by whichever lane read the
+//                  target as current first, at that read's instant)
+//   sample         display=<CG display id> since_press_ms=<u64>
+//                  since_arrival_ms=none|<u64> press_ms=<u64>
+//                  ax=present|absent|unreadable (pinned display's mc.display)
+//                  owner=<surface owning a present tree, else last verified>
+//                  owner=windowmanager|dock|unknown
+//                  wm=present|absent|unreadable (exact WindowManager PID,
+//                  layer>=0, intersecting the pinned display)
+//                  wm_windows=<wid:onscreen,...>|none (exact matches; the
+//                  CG basic inventory is ALL windows, so onscreen is the
+//                  kCGWindowIsOnscreen flag, never assumed)
+//                  wallpaper|finder|menubar=onscreen|offscreen|absent|unreadable
+//                  native=arrived|pending|unreadable
+//   sampler        result=unavailable reason=spawn-failed |
+//                  result=closed reason=display-bounds|after-arrival|no-arrival
+//                  display=<CG display id> press_ms=<u64> [samples=<u64>]
+//                  [soft_timeout=0|1] (a sample started inside the post-arrival
+//                  window but returned after it)
+// The worker exists so the select lane never sleeps or blocks for
+// presentation evidence: it only observes read-only AX/CG/SLS state, keeps
+// target-display windows only, and never posts, retries, or decides. Each
+// press owns its sampler, so a later selection never skips because an
+// earlier two-second window is still open.
+fn emit(identity: IdentityRef<'_>, event: &str, fields: std::fmt::Arguments<'_>) {
+    emit_at(monotonic_ms(), identity, event, fields);
+}
+
+fn emit_at(ms: u64, identity: IdentityRef<'_>, event: &str, fields: std::fmt::Arguments<'_>) {
+    let (key, value) = identity.field();
+    eprintln!("tiler-diag stage={STAGE} ms={ms} {key}={value} event={event}{fields}");
+}
+
+/// An NSWorkspace Mission Control launch is about to be attempted.
+pub(crate) fn launch_attempt(phase: &'static str) {
+    with_identity(|identity| emit(identity, "launch-attempt", format_args!(" phase={phase}")));
+}
+
+/// The launch call returned: `sent` is the actual boolean result.
+pub(crate) fn launch_result(phase: &'static str, sent: bool) {
+    with_identity(|identity| {
+        emit(
+            identity,
+            "launch-result",
+            format_args!(" phase={phase} sent={}", u8::from(sent)),
+        )
+    });
+}
+
+/// The post-press close decision and the presence evidence behind it.
+pub(crate) fn close_decision(verified: bool, present: Option<bool>, choice: &'static str) {
+    with_identity(|identity| {
+        let present = match (verified, present) {
+            (true, _) => "skipped",
+            (false, Some(true)) => "present",
+            (false, Some(false)) => "absent",
+            (false, None) => "unreadable",
+        };
+        emit(
+            identity,
+            "close-decision",
+            format_args!(
+                " verified={} present={present} choice={choice}",
+                u8::from(verified)
+            ),
+        )
+    });
+}
+
+/// The dismissal lane ended: verified absence sample or the 2 s timeout.
+pub(crate) fn dismissal(result: &'static str) {
+    with_identity(|identity| emit(identity, "dismiss", format_args!(" result={result}")));
+}
+
+/// The close lane's relaunch choice after a dismissal timeout.
+pub(crate) fn relaunch(choice: &'static str) {
+    with_identity(|identity| emit(identity, "relaunch", format_args!(" choice={choice}")));
+}
+
+/// A close was verified absent at the exact successful read site: the
+/// post-timeout relaunch's close or the terminal re-read after a failed
+/// close attempt. No native read is issued here; the caller just observed
+/// the verdict.
+pub(crate) fn verified_close(site: &'static str) {
+    with_identity(|identity| emit(identity, "verified-close", format_args!(" site={site}")));
+}
+
+/// Terminal `finish_press` outcome.
+pub(crate) fn finish(mc_open: bool, close_error: bool) {
+    with_identity(|identity| {
+        emit(
+            identity,
+            "finish",
+            format_args!(
+                " mc_open={} close_error={}",
+                u8::from(mc_open),
+                u8::from(close_error)
+            ),
+        )
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Present,
+    Absent,
+    Unreadable,
+}
+
+impl Presence {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Absent => "absent",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellState {
+    Onscreen,
+    Offscreen,
+    Absent,
+    Unreadable,
+}
+
+impl ShellState {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Onscreen => "onscreen",
+            Self::Offscreen => "offscreen",
+            Self::Absent => "absent",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeState {
+    Arrived,
+    Pending,
+    Unreadable,
+}
+
+impl NativeState {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Arrived => "arrived",
+            Self::Pending => "pending",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellRole {
+    Wallpaper,
+    FinderDesktop,
+    MenuBar,
+}
+
+/// Plain-data window evidence kept target-display only. `role` is the exact
+/// owner/layer proof; `owner_unreadable` means neither the bundle nor the
+/// executable could be read, so absence of the role cannot be proven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShellWindowSample {
+    role: Option<ShellRole>,
+    on_target: bool,
+    onscreen: bool,
+    owner_unreadable: bool,
+}
+
+fn shell_state(windows: &[ShellWindowSample], wanted: ShellRole) -> ShellState {
+    let mut found = false;
+    let mut onscreen = false;
+    let mut unknown_owner = false;
+    for window in windows.iter().filter(|window| window.on_target) {
+        if window.role == Some(wanted) {
+            found = true;
+            onscreen |= window.onscreen;
+        } else if window.role.is_none() && window.owner_unreadable {
+            unknown_owner = true;
+        }
+    }
+    if found {
+        if onscreen {
+            ShellState::Onscreen
+        } else {
+            ShellState::Offscreen
+        }
+    } else if unknown_owner {
+        ShellState::Unreadable
+    } else {
+        ShellState::Absent
+    }
+}
+
+/// First observed native target SID on the exact pinned display row. A
+/// missing or duplicated UUID row is unreadable evidence, never a guess.
+fn target_arrival(snapshot: &TopologySnapshot, uuid: &str, sid: u64) -> NativeState {
+    let mut rows = snapshot
+        .displays
+        .iter()
+        .filter(|display| display.identifier.as_deref() == Some(uuid));
+    let Some(row) = rows.next() else {
+        return NativeState::Unreadable;
+    };
+    if rows.next().is_some() {
+        return NativeState::Unreadable;
+    }
+    match row.current {
+        Some(current) if current == sid => NativeState::Arrived,
+        Some(_) => NativeState::Pending,
+        None => NativeState::Unreadable,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Rect {
+    fn intersects(self, other: Self) -> bool {
+        let left = self.x.max(other.x);
+        let right = (self.x + self.w).min(other.x + other.w);
+        let top = self.y.max(other.y);
+        let bottom = (self.y + self.h).min(other.y + other.h);
+        right > left && bottom > top
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<crate::ffi::CgBounds> for Rect {
+    fn from(bounds: crate::ffi::CgBounds) -> Self {
+        Self {
+            x: bounds.x,
+            y: bounds.y,
+            w: bounds.w,
+            h: bounds.h,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<Rect> for crate::ffi::CgBounds {
+    fn from(rect: Rect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+        }
+    }
+}
+
+struct Sample {
+    ax: Presence,
+    owner: &'static str,
+    wm: Presence,
+    /// Exact WindowManager windows on the pinned display: `(wid, onscreen)`.
+    wm_windows: Vec<(u32, bool)>,
+    wallpaper: ShellState,
+    finder: ShellState,
+    menubar: ShellState,
+    native: NativeState,
+}
+
+/// Pure sampler pacing: no-arrival keeps sampling until the existing action
+/// bound; once arrival is known the post-arrival window is never extended by
+/// starting another sample. A sample started inside the window but returning
+/// after it is an in-flight soft timeout, reported once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SamplerStep {
+    Sample,
+    Close {
+        reason: &'static str,
+        soft_timeout: bool,
+    },
+}
+
+fn sampler_step(
+    now_ms: u64,
+    start_ms: u64,
+    first_arrival_ms: Option<u64>,
+    last_sample: Option<(u64, u64)>,
+) -> SamplerStep {
+    match first_arrival_ms {
+        Some(arrival) => {
+            let deadline = arrival.saturating_add(AFTER_ARRIVAL_MS);
+            if now_ms < deadline {
+                SamplerStep::Sample
+            } else {
+                let soft_timeout = last_sample
+                    .is_some_and(|(started, ended)| started < deadline && ended > deadline);
+                SamplerStep::Close {
+                    reason: "after-arrival",
+                    soft_timeout,
+                }
+            }
+        }
+        None => {
+            if now_ms.saturating_sub(start_ms) < crate::mc_probe::MC_ACTION_TIMEOUT_MS {
+                SamplerStep::Sample
+            } else {
+                SamplerStep::Close {
+                    reason: "no-arrival",
+                    soft_timeout: false,
+                }
+            }
+        }
+    }
+}
+
+/// First-arrival cell shared by the select lane and the detached sampler for
+/// one press. `first_ms` is set once, by whichever observer read the target
+/// as current first, at that read's own instant.
+#[cfg(target_os = "macos")]
+struct ArrivalCell {
+    identity: Identity,
+    target_sid: u64,
+    cgid: u32,
+    uuid: String,
+    start_ms: u64,
+    first_ms: Mutex<Option<u64>>,
+}
+
+/// One AX press about to be attempted; holds what the result line and the
+/// detached sampler need without borrowing thread-local state.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct PressTrace {
+    cell: Arc<ArrivalCell>,
+}
+
+#[cfg(target_os = "macos")]
+impl PressTrace {
+    fn record_arrival(&self, state: NativeState, at_ms: u64) {
+        if state != NativeState::Arrived {
+            return;
+        }
+        let mut first = self
+            .cell
+            .first_ms
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if first.is_some() {
+            return;
+        }
+        *first = Some(at_ms);
+        drop(first);
+        emit_at(
+            at_ms,
+            self.cell.identity.view(),
+            "arrival",
+            format_args!(
+                " sid={} display={} since_press_ms={} press_ms={}",
+                self.cell.target_sid,
+                self.cell.cgid,
+                at_ms.saturating_sub(self.cell.start_ms),
+                self.cell.start_ms
+            ),
+        );
+    }
+
+    fn first_arrival_ms(&self) -> Option<u64> {
+        *self
+            .cell
+            .first_ms
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// Observe one lane SLS snapshot for the active press without reading
+/// anything new. The first arrival wins at this read's instant; later
+/// observations are no-ops.
+#[cfg(target_os = "macos")]
+pub(crate) fn observe_arrival(snapshot: &TopologySnapshot) {
+    if !enabled() {
+        return;
+    }
+    ACTIVE_PRESS.with(|cell| {
+        let active = cell.borrow();
+        let Some(trace) = active.as_ref() else {
+            return;
+        };
+        let at_ms = monotonic_ms();
+        let state = target_arrival(snapshot, &trace.cell.uuid, trace.cell.target_sid);
+        trace.record_arrival(state, at_ms);
+    });
+}
+
+/// Emit the AX press attempt and start this press's passive sampler.
+/// Disabled or unscoped: no probe, no thread, no allocation, `None`.
+#[cfg(target_os = "macos")]
+pub(crate) fn start_press(target_sid: u64, cgid: u32, uuid: &str) -> Option<PressTrace> {
+    let identity = scoped_identity()?;
+    let start_ms = monotonic_ms();
+    emit(
+        identity.view(),
+        "press-attempt",
+        format_args!(" target={target_sid} display={cgid} uuid={uuid} press_ms={start_ms}"),
+    );
+    let trace = PressTrace {
+        cell: Arc::new(ArrivalCell {
+            identity,
+            target_sid,
+            cgid,
+            uuid: uuid.to_owned(),
+            start_ms,
+            first_ms: Mutex::new(None),
+        }),
+    };
+    ACTIVE_PRESS.with(|cell| *cell.borrow_mut() = Some(trace.clone()));
+    let worker = trace.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mc-presentation-sample".to_owned())
+        .spawn(move || worker.run());
+    if spawned.is_err() {
+        emit(
+            trace.cell.identity.view(),
+            "sampler",
+            format_args!(
+                " result=unavailable reason=spawn-failed display={} press_ms={}",
+                trace.cell.cgid, trace.cell.start_ms
+            ),
+        );
+    }
+    Some(trace)
+}
+
+/// Emit the actual AX result. `None` on success, the exact AX error code on
+/// refusal.
+#[cfg(target_os = "macos")]
+pub(crate) fn press_result(trace: Option<&PressTrace>, code: Option<i32>) {
+    let Some(trace) = trace else {
+        return;
+    };
+    match code {
+        None => emit(
+            trace.cell.identity.view(),
+            "press-result",
+            format_args!(" result=ok"),
+        ),
+        Some(code) => {
+            let cause = crate::ffi::ax_error_name(code);
+            emit(
+                trace.cell.identity.view(),
+                "press-result",
+                format_args!(" result=refused cause={cause}"),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn owner_token(owner: Option<crate::mc_probe::McSurface>) -> &'static str {
+    match owner {
+        Some(crate::mc_probe::McSurface::WindowManager) => "windowmanager",
+        Some(crate::mc_probe::McSurface::Dock) => "dock",
+        None => "unknown",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn target_display_rect(cgid: u32) -> Option<Rect> {
+    let bounds = objc2_core_graphics::CGDisplayBounds(cgid);
+    let rect = Rect {
+        x: bounds.origin.x,
+        y: bounds.origin.y,
+        w: bounds.size.width,
+        h: bounds.size.height,
+    };
+    (rect.w > 0.0 && rect.h > 0.0).then_some(rect)
+}
+
+#[cfg(target_os = "macos")]
+fn menu_bar_layer() -> i32 {
+    use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
+    CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey)
+}
+
+/// Exact owner evidence for one on-target window. The bundle is read for
+/// every owner; the executable is read only when the bundle is unreadable
+/// (the WindowServer menu bar has no bundle), and normalized only for the
+/// exact compositor identity.
+#[cfg(target_os = "macos")]
+struct OwnerFacts {
+    bundle: Option<String>,
+    exe: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn classify_shell_window(
+    layer: i32,
+    facts: &OwnerFacts,
+    menu_level: i32,
+) -> (Option<ShellRole>, bool) {
+    let wallpaper = facts.bundle.as_deref() == Some(WALLPAPER_AGENT_BUNDLE)
+        || facts.exe.as_deref() == Some(WALLPAPER_AGENT_EXE);
+    if wallpaper && layer < 0 {
+        (Some(ShellRole::Wallpaper), false)
+    } else if facts.bundle.as_deref() == Some(crate::owned_recovery::FINDER_BUNDLE_ID)
+        && layer == crate::owned_recovery::FINDER_DESKTOP_LAYER
+    {
+        (Some(ShellRole::FinderDesktop), false)
+    } else if facts.exe.as_deref() == Some(crate::mc_probe::WINDOWSERVER_EXE) && layer == menu_level
+    {
+        (Some(ShellRole::MenuBar), false)
+    } else {
+        let unknown = facts.bundle.is_none() && facts.exe.is_none();
+        (None, unknown)
+    }
+}
+
+/// Classify only windows intersecting the targeted display, so a same-role
+/// window on another display never contaminates the state. A CG read
+/// failure is unreadable for all three roles; a readable list with an
+/// unreadable owner and no exact match stays unreadable rather than absent.
+#[cfg(target_os = "macos")]
+fn shell_states(
+    windows: &[crate::ffi::CgWindowBasic],
+    display: Rect,
+) -> (ShellState, ShellState, ShellState) {
+    let on_target: Vec<&crate::ffi::CgWindowBasic> = windows
+        .iter()
+        .filter(|window| display.intersects(Rect::from(window.bounds)))
+        .collect();
+    let pids: BTreeSet<u32> = on_target.iter().map(|window| window.pid).collect();
+    let bundles: BTreeMap<i32, String> = crate::ffi::running_apps()
+        .into_iter()
+        .filter(|(_, bundle)| !bundle.is_empty())
+        .collect();
+    let mut facts: BTreeMap<u32, OwnerFacts> = BTreeMap::new();
+    for pid in pids {
+        let bundle = bundles.get(&(pid as i32)).cloned();
+        let exe = if bundle.is_none() {
+            crate::ffi::process_executable_path(pid as i32)
+                .filter(|path| !path.is_empty())
+                .and_then(|path| crate::mc_probe::normalize_windowserver_alias(Some(path)).0)
+        } else {
+            None
+        };
+        facts.insert(pid, OwnerFacts { bundle, exe });
+    }
+    let menu_level = menu_bar_layer();
+    let samples: Vec<ShellWindowSample> = on_target
+        .iter()
+        .filter_map(|window| {
+            let facts = facts.get(&window.pid)?;
+            let (role, owner_unreadable) = classify_shell_window(window.layer, facts, menu_level);
+            Some(ShellWindowSample {
+                role,
+                on_target: true,
+                onscreen: window.onscreen,
+                owner_unreadable,
+            })
+        })
+        .collect();
+    (
+        shell_state(&samples, ShellRole::Wallpaper),
+        shell_state(&samples, ShellRole::FinderDesktop),
+        shell_state(&samples, ShellRole::MenuBar),
+    )
+}
+
+#[cfg(target_os = "macos")]
+impl PressTrace {
+    fn sample(&self, display: Rect) -> Sample {
+        // Native first and stamped immediately: a slow AX read must not
+        // postpone the arrival instant or the post-arrival sampling window.
+        // Any lane may be first; the shared cell records the actual reader.
+        let native = match crate::mc_lifecycle::live::fresh_snapshot() {
+            Ok(snapshot) => target_arrival(&snapshot, &self.cell.uuid, self.cell.target_sid),
+            Err(_) => NativeState::Unreadable,
+        };
+        let native_ms = monotonic_ms();
+        self.record_arrival(native, native_ms);
+        let ax_owner = crate::mc_lifecycle::live::mc_display_presence(self.cell.cgid);
+        let (ax, sampled_owner) = match ax_owner {
+            Ok(Some(owner)) => (Presence::Present, Some(owner)),
+            Ok(None) => (Presence::Absent, None),
+            Err(_) => (Presence::Unreadable, None),
+        };
+        let owner = owner_token(sampled_owner.or_else(crate::mc_probe::mc_owner));
+        // One shared CG basic inventory serves the WindowManager presentation
+        // read and the shell roles. The list is ALL windows, so onscreen is
+        // read per matching window, never assumed.
+        let cg = crate::mc_lifecycle::live::cg_presentation_sample(display.into());
+        let (wm, wm_windows) = match cg.windowmanager {
+            Some(windows) if !windows.is_empty() => (Presence::Present, windows),
+            Some(_) => (Presence::Absent, Vec::new()),
+            None => (Presence::Unreadable, Vec::new()),
+        };
+        let (wallpaper, finder, menubar) = match &cg.inventory {
+            Ok(windows) => shell_states(windows, display),
+            Err(_) => (
+                ShellState::Unreadable,
+                ShellState::Unreadable,
+                ShellState::Unreadable,
+            ),
+        };
+        Sample {
+            ax,
+            owner,
+            wm,
+            wm_windows,
+            wallpaper,
+            finder,
+            menubar,
+            native,
+        }
+    }
+
+    fn emit_sample(&self, sample: &Sample, since_press_ms: u64, since_arrival: Option<u64>) {
+        let since_arrival = since_arrival.map_or_else(|| "none".to_owned(), |ms| ms.to_string());
+        let wm_windows = if sample.wm_windows.is_empty() {
+            "none".to_owned()
+        } else {
+            sample
+                .wm_windows
+                .iter()
+                .map(|(wid, onscreen)| format!("{wid}:{}", u8::from(*onscreen)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        emit(
+            self.cell.identity.view(),
+            "sample",
+            format_args!(
+                " display={} since_press_ms={since_press_ms} since_arrival_ms={since_arrival} press_ms={} ax={} owner={} wm={} wm_windows={wm_windows} wallpaper={} finder={} menubar={} native={}",
+                self.cell.cgid,
+                self.cell.start_ms,
+                sample.ax.token(),
+                sample.owner,
+                sample.wm.token(),
+                sample.wallpaper.token(),
+                sample.finder.token(),
+                sample.menubar.token(),
+                sample.native.token(),
+            ),
+        );
+    }
+
+    fn run(self) {
+        let Some(display) = target_display_rect(self.cell.cgid) else {
+            emit(
+                self.cell.identity.view(),
+                "sampler",
+                format_args!(
+                    " result=closed reason=display-bounds display={} press_ms={}",
+                    self.cell.cgid, self.cell.start_ms
+                ),
+            );
+            return;
+        };
+        let mut samples = 0_u64;
+        let mut last_sample: Option<(u64, u64)> = None;
+        loop {
+            let now = monotonic_ms();
+            match sampler_step(
+                now,
+                self.cell.start_ms,
+                self.first_arrival_ms(),
+                last_sample,
+            ) {
+                SamplerStep::Sample => {}
+                SamplerStep::Close {
+                    reason,
+                    soft_timeout,
+                } => {
+                    emit(
+                        self.cell.identity.view(),
+                        "sampler",
+                        format_args!(
+                            " result=closed reason={reason} display={} press_ms={} samples={samples} soft_timeout={}",
+                            self.cell.cgid,
+                            self.cell.start_ms,
+                            u8::from(soft_timeout)
+                        ),
+                    );
+                    return;
+                }
+            }
+            let started = monotonic_ms();
+            let sample = self.sample(display);
+            let ended = monotonic_ms();
+            samples += 1;
+            let first = self.first_arrival_ms();
+            self.emit_sample(
+                &sample,
+                ended.saturating_sub(self.cell.start_ms),
+                first.map(|arrival| ended.saturating_sub(arrival)),
+            );
+            last_sample = Some((started, ended));
+            // Never sleep past the window this sampler may close on; the
+            // next loop top stops starting samples at the deadline.
+            let now = monotonic_ms();
+            match first {
+                Some(arrival) => {
+                    let after = now.saturating_sub(arrival);
+                    if after < AFTER_ARRIVAL_MS {
+                        std::thread::sleep(Duration::from_millis(
+                            (AFTER_ARRIVAL_MS - after).min(SAMPLE_MS),
+                        ));
+                    }
+                }
+                None => {
+                    if now.saturating_sub(self.cell.start_ms)
+                        < crate::mc_probe::MC_ACTION_TIMEOUT_MS
+                    {
+                        std::thread::sleep(Duration::from_millis(SAMPLE_MS));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        NativeState, Rect, SamplerStep, ShellRole, ShellState, ShellWindowSample, sampler_step,
+        shell_state, target_arrival,
+    };
+    use crate::mc_probe::{DisplaySpaces, TopologySnapshot};
+
+    fn window(
+        role: Option<ShellRole>,
+        on_target: bool,
+        onscreen: bool,
+        owner_unreadable: bool,
+    ) -> ShellWindowSample {
+        ShellWindowSample {
+            role,
+            on_target,
+            onscreen,
+            owner_unreadable,
+        }
+    }
+
+    #[test]
+    fn shell_state_separates_absent_unreadable_offscreen_and_other_display() {
+        let windows = [
+            window(Some(ShellRole::Wallpaper), true, true, false),
+            window(Some(ShellRole::FinderDesktop), true, false, false),
+        ];
+        assert_eq!(
+            shell_state(&windows, ShellRole::Wallpaper),
+            ShellState::Onscreen
+        );
+        assert_eq!(
+            shell_state(&windows, ShellRole::FinderDesktop),
+            ShellState::Offscreen
+        );
+        assert_eq!(
+            shell_state(&windows, ShellRole::MenuBar),
+            ShellState::Absent
+        );
+
+        // A matching window on the other display never contaminates this one.
+        let other_display = [window(Some(ShellRole::MenuBar), false, true, false)];
+        assert_eq!(
+            shell_state(&other_display, ShellRole::MenuBar),
+            ShellState::Absent
+        );
+
+        // An unreadable owner on this display cannot prove absence.
+        let unreadable = [window(None, true, true, true)];
+        assert_eq!(
+            shell_state(&unreadable, ShellRole::MenuBar),
+            ShellState::Unreadable
+        );
+
+        // A readable non-matching owner stays a proven absence.
+        let known_other = [window(None, true, true, false)];
+        assert_eq!(
+            shell_state(&known_other, ShellRole::MenuBar),
+            ShellState::Absent
+        );
+    }
+
+    #[test]
+    fn touching_display_edges_do_not_count_as_intersection() {
+        let primary = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 2240.0,
+            h: 1260.0,
+        };
+        let secondary_edge = Rect {
+            x: 2240.0,
+            y: 0.0,
+            w: 2240.0,
+            h: 1260.0,
+        };
+        assert!(!primary.intersects(secondary_edge));
+        let straddling = Rect {
+            x: 2200.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+        };
+        assert!(primary.intersects(straddling));
+    }
+
+    #[test]
+    fn sampler_stops_starting_at_deadline_and_marks_in_flight_soft_timeout() {
+        // No arrival: sample until the existing eight-second action bound.
+        assert_eq!(sampler_step(7_999, 0, None, None), SamplerStep::Sample);
+        assert_eq!(
+            sampler_step(8_000, 0, None, None),
+            SamplerStep::Close {
+                reason: "no-arrival",
+                soft_timeout: false,
+            }
+        );
+
+        // Inside the two-second post-arrival window, sample.
+        assert_eq!(
+            sampler_step(2_999, 100, Some(1_000), None),
+            SamplerStep::Sample
+        );
+
+        // At the deadline no new sample starts. A sample that returned
+        // before the deadline is not a soft timeout; one started inside the
+        // window but returned after it is.
+        assert_eq!(
+            sampler_step(3_000, 100, Some(1_000), Some((2_500, 2_900))),
+            SamplerStep::Close {
+                reason: "after-arrival",
+                soft_timeout: false,
+            }
+        );
+        assert_eq!(
+            sampler_step(3_050, 100, Some(1_000), Some((2_900, 3_010))),
+            SamplerStep::Close {
+                reason: "after-arrival",
+                soft_timeout: true,
+            }
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn shell_role_requires_the_exact_owner_and_layer() {
+        let wallpaper = super::OwnerFacts {
+            bundle: Some(super::WALLPAPER_AGENT_BUNDLE.to_owned()),
+            exe: None,
+        };
+        assert_eq!(
+            super::classify_shell_window(-2_147_483_625, &wallpaper, 24),
+            (Some(ShellRole::Wallpaper), false)
+        );
+        assert_eq!(
+            super::classify_shell_window(0, &wallpaper, 24),
+            (None, false)
+        );
+        let finder = super::OwnerFacts {
+            bundle: Some(crate::owned_recovery::FINDER_BUNDLE_ID.to_owned()),
+            exe: None,
+        };
+        assert_eq!(
+            super::classify_shell_window(crate::owned_recovery::FINDER_DESKTOP_LAYER, &finder, 24),
+            (Some(ShellRole::FinderDesktop), false)
+        );
+        assert_eq!(super::classify_shell_window(-1, &finder, 24), (None, false));
+        let window_server = super::OwnerFacts {
+            bundle: None,
+            exe: Some(crate::mc_probe::WINDOWSERVER_EXE.to_owned()),
+        };
+        assert_eq!(
+            super::classify_shell_window(24, &window_server, 24),
+            (Some(ShellRole::MenuBar), false)
+        );
+        assert_eq!(
+            super::classify_shell_window(23, &window_server, 24),
+            (None, false)
+        );
+        // A readable owner that is not one of the three exact identities is a
+        // proven absence; only an owner read failure is unreadable.
+        assert_eq!(
+            super::classify_shell_window(24, &wallpaper, 24),
+            (None, false)
+        );
+        assert_eq!(
+            super::classify_shell_window(
+                24,
+                &super::OwnerFacts {
+                    bundle: None,
+                    exe: None
+                },
+                24
+            ),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn arrival_needs_the_unique_pinned_row_and_exact_current() {
+        let snapshot = |identifier: &str, current: Option<u64>| TopologySnapshot {
+            displays: vec![DisplaySpaces {
+                identifier: Some(identifier.to_owned()),
+                spaces: vec![1, 308],
+                current,
+            }],
+        };
+        assert_eq!(
+            target_arrival(&snapshot("main", Some(308)), "main", 308),
+            NativeState::Arrived
+        );
+        assert_eq!(
+            target_arrival(&snapshot("main", Some(1)), "main", 308),
+            NativeState::Pending
+        );
+        assert_eq!(
+            target_arrival(&snapshot("other", Some(308)), "main", 308),
+            NativeState::Unreadable
+        );
+        assert_eq!(
+            target_arrival(&snapshot("main", None), "main", 308),
+            NativeState::Unreadable
+        );
+        let duplicated = TopologySnapshot {
+            displays: vec![
+                DisplaySpaces {
+                    identifier: Some("main".to_owned()),
+                    spaces: vec![308],
+                    current: Some(308),
+                },
+                DisplaySpaces {
+                    identifier: Some("main".to_owned()),
+                    spaces: vec![1],
+                    current: Some(1),
+                },
+            ],
+        };
+        assert_eq!(
+            target_arrival(&duplicated, "main", 308),
+            NativeState::Unreadable
+        );
+    }
+}

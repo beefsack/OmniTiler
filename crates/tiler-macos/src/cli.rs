@@ -723,7 +723,13 @@ pub fn help_text() -> String {
               \x20 \x20 for two separately restored main/non-main fullscreen\n\
               \x20 \x20 cases and trailing Desktop reuse on both displays;\n\
               \x20 \x20 use --chord detached-focus-stay alone under Authentic\n\
-              \x20 \x20 for main-display Up/Down retention without a vertical neighbor)\n\
+              \x20 \x20 for main-display Up/Down retention without a vertical neighbor;\n\
+              \x20 \x20 use socket-burst alone for two-display fixture churn with no tap,\n\
+              \x20 \x20 or frame-burst alone for guarded directional move chords;\n\
+              \x20 \x20 both use 0ms and 25ms dispatch gaps, independent native\n\
+              \x20 \x20 frame sampling and retained product trace. The -wide variants\n\
+              \x20 \x20 increase the window count. Burst arms refuse --hover-probe,\n\
+              \x20 \x20 --corrupt-intent-store and --focus-follows-cursor)\n\
               \x20 fixture-restart --mode m3|m4 --signer REQUIREMENT [--windows N] [--floats N] [--seconds N] [--preset compatible|authentic]\n\
               \x20 \x20 (development-only guarded two-launch controller: one\n\
               \x20 \x20 authenticated fixture instance, its owned windows and one\n\
@@ -2354,6 +2360,10 @@ pub fn parse_args(argv: &[String]) -> Result<CliRequest, String> {
             if chords.is_empty() {
                 return Err("fixture-leg needs at least one --chord".to_owned());
             }
+            crate::fixture_leg::validate_burst_options(
+                &chords,
+                hover_probe || corrupt_intent_store || focus_follows_cursor,
+            )?;
             if hover_probe && chords.len() < crate::fixture_hover::HOVER_MIN_WINDOWS {
                 return Err(format!(
                     "fixture-leg --hover-probe needs at least {} --chord values (one tall anchor plus a stacked pair), got {}",
@@ -2366,7 +2376,8 @@ pub fn parse_args(argv: &[String]) -> Result<CliRequest, String> {
                     chord.as_str(),
                     crate::fixture_leg::DETACHED_FULLSCREEN_CHORD
                         | crate::fixture_leg::DETACHED_FOCUS_STAY_CHORD
-                ) && crate::live_leg::required_scope(chord).is_none()
+                ) && crate::fixture_leg::burst_mode(chord).is_none()
+                    && crate::live_leg::required_scope(chord).is_none()
                 {
                     return Err(format!("fixture-leg: unknown --chord '{chord}'"));
                 }

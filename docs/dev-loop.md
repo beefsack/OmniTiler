@@ -17,6 +17,14 @@ remain present, but their consumers need the [v3 ports](porting/world-contract-v
 before current-core build/runtime acceptance. The platform workflow and earlier
 native evidence below are not a claim that those ports are complete.
 
+## macOS
+
+Use `TILER_MACOS_STAGE_TIMING=1 just dev trace` to capture tap receipt and
+stage timing in the development run's stderr log. The launcher passes the
+nonempty switch through LaunchServices; omit it for the default timing-off
+run. For a responsiveness sample, use a short focus/move burst and follow
+the log outside a managed terminal so its output does not affect the sample.
+
 ## Windows
 
 Run from the repository root with mise-managed tools:

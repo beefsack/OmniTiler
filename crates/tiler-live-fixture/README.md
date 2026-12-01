@@ -197,8 +197,9 @@ Integrated coverage is listed below.
 For the detached fullscreen regression, use the guarded
 [`fixture-leg --chord detached-fullscreen` procedure](../../docs/live-macos-testing.md#detached-fullscreen-regression).
 It launches its own signed fixture and product for each case; do not start a
-standalone fixture for it. The two cases cover main and non-main fullscreen
-selection and exercise trailing Desktop reuse on each display once.
+standalone fixture for it. The arm exercises both display roles and trailing
+Desktop reuse once per output. The main case is accepted; the non-main case
+and trailing reuse are still pending native acceptance.
 
 ### macOS standalone evidence (2026-10-20)
 
@@ -657,8 +658,9 @@ it as fixture cloak coverage or as game-behavior evidence.
   supplies bundle identity and launch date; read-only scope inspection
   classified its standard windows `Tile`. Fixture-scoped live tiling with
   the tap passed one-to-three admission, socket/native geometry, exact native
-  focus, close/reflow and clean teardown. Chord-driven and managed-workspace
-  coverage remains open. Direct launch still lacks bundle identity.
+  focus, close/reflow and clean teardown. The guarded `fixture-leg` controller
+  now covers documented chord and managed-workspace cases; this standalone
+  smoke did not establish them. Direct launch still lacks bundle identity.
   See the macOS evidence above and the
   [macOS guide](../../docs/live-macos-testing.md#fixture-first-live-tests).
 - Linux Rust `tiler-macos` failures (`AX_ATTRIBUTE_UNSUPPORTED`,

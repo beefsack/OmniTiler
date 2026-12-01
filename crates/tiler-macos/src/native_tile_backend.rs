@@ -588,6 +588,88 @@ pub fn route_display_domain(
     crate::topology::select_domain(snapshot, cg_id, memberships, space_type)
 }
 
+/// Bounded reason one live identity triple is refused at backend binding.
+/// Tokens are fixed diagnostic vocabulary: no bundle id, executable path,
+/// launch token, or free-form error text ever appears in a tally row or the
+/// per-failure line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityRefusalReason {
+    PidOutOfRange,
+    OwnProcess,
+    GhosttyScoped,
+    OwnBundleScoped,
+    OwnHelperBundleScoped,
+    OutOfScope,
+    UnknownBundle,
+    MissingExecutable,
+    MissingLaunchDate,
+    /// Bounded fallback for a [`ProcessIdentity`] bind refusal (the shared
+    /// bind predicates are prechecked above, so this is unreachable in the
+    /// current validation order; it still never forwards error text).
+    BindRefused,
+}
+
+impl IdentityRefusalReason {
+    /// Every reason in terminal-tally order.
+    pub const ALL: [Self; 10] = [
+        Self::PidOutOfRange,
+        Self::OwnProcess,
+        Self::GhosttyScoped,
+        Self::OwnBundleScoped,
+        Self::OwnHelperBundleScoped,
+        Self::OutOfScope,
+        Self::UnknownBundle,
+        Self::MissingExecutable,
+        Self::MissingLaunchDate,
+        Self::BindRefused,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Fixed sanitized token for the per-failure line and the terminal
+    /// per-reason tally.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::PidOutOfRange => "pid-out-of-range",
+            Self::OwnProcess => "identity-own-process",
+            Self::GhosttyScoped => "identity-ghostty",
+            Self::OwnBundleScoped => "identity-own-bundle",
+            Self::OwnHelperBundleScoped => "identity-helper-bundle",
+            Self::OutOfScope => "identity-out-of-scope",
+            Self::UnknownBundle => "identity-unknown-bundle",
+            Self::MissingExecutable => "identity-no-exe",
+            Self::MissingLaunchDate => "identity-no-launch-date",
+            Self::BindRefused => "identity-bind-refused",
+        }
+    }
+
+    /// Legacy free-form message kept only for the string-returning wrapper
+    /// (worker readiness carries it unchanged). Never emitted as a
+    /// sanitized diagnostic line.
+    fn message(self, pid: u32) -> String {
+        match self {
+            Self::PidOutOfRange => format!("refusing out-of-range pid {pid}"),
+            Self::OwnProcess => "refusing own-process identity".to_owned(),
+            Self::GhosttyScoped => "refusing Ghostty identity".to_owned(),
+            Self::OwnBundleScoped => "refusing own-bundle identity".to_owned(),
+            Self::OwnHelperBundleScoped => {
+                "refusing own helper-bundle identity (unscoped product run; scoped fixtures list it explicitly)"
+                    .to_owned()
+            }
+            Self::OutOfScope => "out of scope: refusing owner".to_owned(),
+            Self::UnknownBundle => "unknown bundle: refusing owner".to_owned(),
+            Self::MissingExecutable => "refusing identity without an executable path".to_owned(),
+            Self::MissingLaunchDate => {
+                "refusing identity without a launch date (no PID-reuse protection)".to_owned()
+            }
+            Self::BindRefused => "refusing identity bind".to_owned(),
+        }
+    }
+}
+
 /// Validate one live identity triple for backend admission (pure): PID
 /// range, selection at the boundary, and launch currency. Scoped mode
 /// refuses Ghostty, the own bundle, protected terminals, and unknown
@@ -604,45 +686,112 @@ pub fn validate_identity_triple(
     exe: Option<&str>,
     launch_date: Option<&str>,
 ) -> Result<ProcessIdentity, String> {
+    classify_identity_triple(scope, pid, bundle, exe, launch_date)
+        .map_err(|reason| reason.message(pid))
+}
+
+/// Typed twin of [`validate_identity_triple`] for production diagnostics:
+/// the exact refusing predicate arrives as a bounded
+/// [`IdentityRefusalReason`], so callers can tally and emit a sanitized
+/// token without formatting or matching error text. Binds exactly like the
+/// string wrapper.
+pub fn classify_identity_triple(
+    scope: &TileScope,
+    pid: u32,
+    bundle: Option<&str>,
+    exe: Option<&str>,
+    launch_date: Option<&str>,
+) -> Result<ProcessIdentity, IdentityRefusalReason> {
     if pid <= 1 || pid > i32::MAX as u32 {
-        return Err(format!("refusing out-of-range pid {pid}"));
+        return Err(IdentityRefusalReason::PidOutOfRange);
     }
     // M1 own-process-only suppression: the current process never binds,
     // even unscoped. Same bundle in a different process stays eligible.
     if pid == std::process::id() {
-        return Err("refusing own-process identity".to_owned());
+        return Err(IdentityRefusalReason::OwnProcess);
     }
     match bundle {
         Some(id) if scope.allows_effect(Some(id)) => {}
         Some(id) if is_ghostty_bundle(id) && !scope.is_unscoped() => {
-            return Err("refusing Ghostty identity".to_owned());
+            return Err(IdentityRefusalReason::GhosttyScoped);
         }
         Some(id) if id == crate::BUNDLE_ID && !scope.is_unscoped() => {
-            return Err("refusing own-bundle identity".to_owned());
+            return Err(IdentityRefusalReason::OwnBundleScoped);
         }
         Some(id) if TileScope::is_product_bundle(id) && !scope.is_unscoped() => {
-            return Err(
-                "refusing own helper-bundle identity (unscoped product run; scoped fixtures list it explicitly)"
-                    .to_owned(),
-            );
+            return Err(IdentityRefusalReason::OwnHelperBundleScoped);
         }
-        Some(_) => return Err("out of scope: refusing owner".to_owned()),
-        None => return Err("unknown bundle: refusing owner".to_owned()),
+        Some(_) => return Err(IdentityRefusalReason::OutOfScope),
+        None => return Err(IdentityRefusalReason::UnknownBundle),
     }
     let exe = exe.unwrap_or_default();
     if exe.is_empty() {
-        return Err("refusing identity without an executable path".to_owned());
+        return Err(IdentityRefusalReason::MissingExecutable);
     }
     let Some(start) = launch_date.filter(|s| !s.is_empty()) else {
-        return Err("refusing identity without a launch date (no PID-reuse protection)".to_owned());
+        return Err(IdentityRefusalReason::MissingLaunchDate);
     };
     // Unscoped product mode binds Ghostty as an ordinary candidate (only
     // the scoped mode refuses it); every other lifetime check
     // is identical, and scoped keeps the refusing bind.
     if scope.is_unscoped() {
         ProcessIdentity::bind_unscoped(pid, bundle, exe, start)
+            .map_err(|_| IdentityRefusalReason::BindRefused)
     } else {
         ProcessIdentity::bind(pid, bundle, exe, start)
+            .map_err(|_| IdentityRefusalReason::BindRefused)
+    }
+}
+
+/// One fixed-reason row in the terminal identity-refusal tally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityRefusalCount {
+    pub reason: String,
+    pub count: u64,
+}
+
+/// Fixed-width per-run tally of actual backend identity-binding refusals.
+/// Production attaches one observer to its [`ScopedAxFactory`]: every
+/// failed worker generation records exactly once inside `create`, so
+/// exited or replaced PIDs neither disappear nor double count. Nothing
+/// polls it; the terminal report takes one settled snapshot.
+#[derive(Debug)]
+pub struct IdentityRefusalTally {
+    counts: [std::sync::atomic::AtomicU64; IdentityRefusalReason::ALL.len()],
+}
+
+impl Default for IdentityRefusalTally {
+    fn default() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+}
+
+impl IdentityRefusalTally {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count one actual factory refusal; repeated attempts count separately.
+    pub(crate) fn record(&self, reason: IdentityRefusalReason) {
+        self.counts[reason.index()].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Settled snapshot in fixed reason order, zero classes omitted.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<IdentityRefusalCount> {
+        IdentityRefusalReason::ALL
+            .iter()
+            .filter_map(|reason| {
+                let count = self.counts[reason.index()].load(std::sync::atomic::Ordering::SeqCst);
+                (count > 0).then(|| IdentityRefusalCount {
+                    reason: reason.token().to_owned(),
+                    count,
+                })
+            })
+            .collect()
     }
 }
 
@@ -1047,8 +1196,11 @@ pub fn format_scoped_reread_line(pid: u32, trigger: &str, now_ms: u64) -> String
 /// guessed), and whether the readback names the request exactly. A posted
 /// dispatch is never read as arrival: `outcome` is the dispatch truth
 /// (`applied` only when every leg reported success) while `exact` is the
-/// observed truth (readback equals request). IDs and geometry only -
-/// never titles, content, or paths. Pure.
+/// observed truth (readback equals request). The two later-leg fence fields
+/// carry fixed diagnostic cause tokens, or `none` when that leg wasn't
+/// fenced. No titles, content, paths, or raw error text. Pure.
+/// `later_legs` pairs each outcome with whether the setter's own AX rejoin
+/// refused before making the native call.
 // The attribution join needs request, readback, outcome, exact, clocks,
 // and identity together; callers pass literals, never user text.
 #[allow(clippy::too_many_arguments)]
@@ -1063,9 +1215,15 @@ pub fn format_frame_set_line(
     exact: bool,
     elapsed_ms: u64,
     now_ms: u64,
+    later_legs: [(&LegOutcome, bool); 2],
 ) -> String {
+    let [position_fence, size_fence] = later_legs.map(|(leg, rejoin_fenced)| match leg {
+        LegOutcome::SkippedSafety(reason) => crate::diag_cause::diag_cause(reason),
+        LegOutcome::Refused(reason) if rejoin_fenced => crate::diag_cause::diag_cause(reason),
+        _ => "none",
+    });
     format!(
-        "tiler-macos tile frame-set pid={pid} wid={wid} revision={revision} requested={requested_xywh:?} readback={readback_xywh:?} outcome={outcome} exact={exact} elapsed_ms={elapsed_ms} now_ms={now_ms}"
+        "tiler-macos tile frame-set pid={pid} wid={wid} revision={revision} requested={requested_xywh:?} readback={readback_xywh:?} outcome={outcome} exact={exact} elapsed_ms={elapsed_ms} now_ms={now_ms} position_fence={position_fence} size_fence={size_fence}"
     )
 }
 
@@ -1317,6 +1475,10 @@ pub struct ScopedAxFactory {
     /// AX/CG/app facts plus Space membership) from already-read snapshots.
     /// `None` disables border publishing.
     border: Option<Arc<crate::border_runtime::BorderFactsStore>>,
+    /// Production-only identity-refusal observer: each failed `create`
+    /// records once here (and emits one bounded line). `None` keeps other
+    /// factory uses silent.
+    identity_refusals: Option<Arc<IdentityRefusalTally>>,
 }
 
 impl ScopedAxFactory {
@@ -1326,6 +1488,7 @@ impl ScopedAxFactory {
         Ok(Self {
             scope: selection,
             border: None,
+            identity_refusals: None,
         })
     }
 
@@ -1338,6 +1501,7 @@ impl ScopedAxFactory {
         Ok(Self {
             scope: selection,
             border: None,
+            identity_refusals: None,
         })
     }
 
@@ -1350,6 +1514,16 @@ impl ScopedAxFactory {
         store: Arc<crate::border_runtime::BorderFactsStore>,
     ) -> Self {
         self.border = Some(store);
+        self
+    }
+
+    /// Attach the production per-run identity-refusal tally. Each actual
+    /// factory refusal records exactly once and emits one bounded line
+    /// (numeric PID plus the fixed reason token); without it the factory
+    /// stays silent. Never polled.
+    #[must_use]
+    pub fn with_identity_refusal_tally(mut self, tally: Arc<IdentityRefusalTally>) -> Self {
+        self.identity_refusals = Some(tally);
         self
     }
 
@@ -1367,13 +1541,28 @@ impl AxBackendFactory for ScopedAxFactory {
         // state; every other AppKit/UI read stays main-thread-only).
         // Failure fails closed before any AX element exists.
         let live = crate::ffi::ns_app_identity_for_pid(pid as i32);
-        let identity = validate_identity_triple(
+        let identity = match classify_identity_triple(
             &self.scope,
             pid,
             live.bundle.as_deref(),
             live.exe.as_deref(),
             live.launch_date.as_deref(),
-        )?;
+        ) {
+            Ok(identity) => identity,
+            Err(reason) => {
+                // Record at the actual refusal, never by rereading a
+                // tracked PID later: exited/replaced attempts stay counted,
+                // and each generation records exactly once.
+                if let Some(tally) = self.identity_refusals.as_ref() {
+                    tally.record(reason);
+                    eprintln!(
+                        "tiler-macos: identity binding refused pid={pid} reason={}",
+                        reason.token(),
+                    );
+                }
+                return Err(reason.message(pid));
+            }
+        };
         Ok(Box::new(ScopedAxBackend::bind(
             pid,
             self.scope.clone(),
@@ -1547,7 +1736,7 @@ impl AxBackend for ScopedAxBackend {
             // is observed truth (readback equals the request). A dispatch success with
             // `exact=false` (or an unreadable readback) is not arrival -
             // arrival is proven only by a later owned-snapshot join.
-            // Token-only: IDs, revision, geometry, static outcome.
+            // Token-only: IDs, revision, geometry, outcome and fence causes.
             let requested_xywh = (cmd.x, cmd.y, cmd.w, cmd.h);
             let readback_xywh = report
                 .readback
@@ -1571,6 +1760,7 @@ impl AxBackend for ScopedAxBackend {
                     readback_xywh == Some(requested_xywh),
                     elapsed_ms(),
                     crate::input_eligibility::now_ms(),
+                    setter.later_legs(&report),
                 )
             );
             completion
@@ -2667,11 +2857,28 @@ mod native {
     pub struct NativeSetter {
         pid: u32,
         wid: u32,
+        position_rejoin_fenced: bool,
+        size_rejoin_fenced: bool,
     }
 
     impl NativeSetter {
         pub fn new(pid: u32, wid: u32) -> Self {
-            Self { pid, wid }
+            Self {
+                pid,
+                wid,
+                position_rejoin_fenced: false,
+                size_rejoin_fenced: false,
+            }
+        }
+
+        pub fn later_legs<'a>(
+            &self,
+            report: &'a super::PartialWriteReport,
+        ) -> [(&'a LegOutcome, bool); 2] {
+            [
+                (&report.position, self.position_rejoin_fenced),
+                (&report.size, self.size_rejoin_fenced),
+            ]
         }
 
         fn join(&self) -> Result<AxElement, String> {
@@ -2687,6 +2894,7 @@ mod native {
             let window = match self.join() {
                 Ok(window) => window,
                 Err(reason) => {
+                    self.position_rejoin_fenced = true;
                     emit_native_window_write(
                         self.pid,
                         self.wid,
@@ -2712,9 +2920,13 @@ mod native {
             if wid != self.wid {
                 return Err("setter target mismatch; refusing".to_owned());
             }
+            // This setter also runs the first size leg. Attribute a rejoin
+            // failure only to the size call recorded by the later leg.
+            self.size_rejoin_fenced = false;
             let window = match self.join() {
                 Ok(window) => window,
                 Err(reason) => {
+                    self.size_rejoin_fenced = true;
                     emit_native_window_write(
                         self.pid,
                         self.wid,

@@ -102,6 +102,8 @@ pub struct SelectSubmit<'a> {
     /// (`None` on lanes without a runtime owner).
     pub(crate) membership: Option<crate::detached_membership::MembershipProbe>,
     pub wake: &'a SpaceSelectWake,
+    /// Submitted action and route for a pinned fullscreen slot (no core op).
+    pub(crate) fullscreen_labels: Option<(&'static str, &'static str)>,
 }
 
 /// Core's exact-current detached marker binds only the output, typed
@@ -580,6 +582,12 @@ impl SelectHandoff {
 /// The trailing proof is taken on BOTH outcomes so the main side adopts an
 /// append even when its post-create select failed.
 pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) -> SelectCompletion {
+    if crate::mc_presentation_trace::enabled() {
+        crate::mc_presentation_trace::begin_select(
+            job.claim.operation_id.as_deref(),
+            crate::workspace_input::workspace_action_id(&job.claim.action),
+        );
+    }
     let mut gate_reads = LiveGateReads;
     let fresh = gate_reads.read_gates();
     let legs = PinnedLegs {
@@ -610,7 +618,7 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
         job.trailing_enabled,
     );
     let proof = state.take_trailing_proof();
-    SelectCompletion {
+    let completion = SelectCompletion {
         operation_id: job.claim.operation_id.clone(),
         target_output: job
             .claim
@@ -620,7 +628,9 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
         result,
         proof,
         base: job.submitted_at,
-    }
+    };
+    crate::mc_presentation_trace::end_select();
+    completion
 }
 
 /// Terminal cancelled completion for a job the owner never actuated
@@ -867,6 +877,20 @@ pub struct SelectController {
 #[derive(Debug, Clone)]
 struct SelectInflight {
     operation_id: Option<String>,
+    fullscreen_labels: Option<(&'static str, &'static str)>,
+}
+
+impl SelectInflight {
+    fn observed_labels(&self) -> (&str, &'static str) {
+        // Preserve the operation-correlated observation consumed by the
+        // detached fixture's oracle. Slot clicks have no operation.
+        match self.operation_id.as_deref() {
+            Some(op) => (op, "dock-swipe"),
+            None => self
+                .fullscreen_labels
+                .unwrap_or(("unknown-select", "dock-swipe")),
+        }
+    }
 }
 
 impl SelectController {
@@ -963,6 +987,7 @@ impl SelectController {
         thread.submit(job).map_err(|e| e.to_owned())?;
         self.inflight = Some(SelectInflight {
             operation_id: claim.operation_id.clone(),
+            fullscreen_labels: legs.fullscreen_labels,
         });
         self.awake = Some(held);
         Ok(())
@@ -979,12 +1004,9 @@ impl SelectController {
         debug_assert_eq!(completion.operation_id, inflight.operation_id);
         let reaped = self.awake.as_mut().map(|a| a.stop()).unwrap_or(true);
         let _ = self.awake.take();
+        let (action, route) = inflight.observed_labels();
         eprintln!(
-            "tiler-macos dev select action={} observed route=dock-swipe complete={} observed_ms={}",
-            completion
-                .operation_id
-                .as_deref()
-                .unwrap_or("unknown-select"),
+            "tiler-macos dev select action={action} observed route={route} complete={} observed_ms={}",
             completion.result.is_ok(),
             completion
                 .base
@@ -1057,5 +1079,22 @@ impl SelectController {
             return Some(false);
         }
         self.thread.as_mut()?.try_reap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SelectInflight;
+
+    #[test]
+    fn observation_uses_submitted_fullscreen_labels_without_a_core_operation() {
+        let fullscreen_labels = ("indicator-select-fullscreen", "mc-pinned-fullscreen");
+        let mut inflight = SelectInflight {
+            operation_id: None,
+            fullscreen_labels: Some(fullscreen_labels),
+        };
+        assert_eq!(inflight.observed_labels(), fullscreen_labels);
+        inflight.operation_id = Some("op-1".to_owned());
+        assert_eq!(inflight.observed_labels(), ("op-1", "dock-swipe"));
     }
 }

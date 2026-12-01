@@ -1098,6 +1098,7 @@ mod live {
                 matched: 0,
                 suppressed: 0,
                 deliveries: 0,
+                dropped: 0,
                 reenables_after_timeout: 0,
                 user_disables: 0,
                 unnotified_disables: 0,

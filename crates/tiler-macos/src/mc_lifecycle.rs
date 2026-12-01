@@ -528,6 +528,42 @@ pub(crate) mod live {
         Ok(selected)
     }
 
+    /// Read-only presence of the pinned display's `mc.display` node plus the
+    /// surface owning it, WITHOUT updating the process-global close-owner
+    /// cache. Trace sampling must never change what a concurrent close
+    /// verification reads; another display's tree is not this display's
+    /// presence, and an unreadable display identifier stays unreadable.
+    pub(crate) fn mc_display_presence(cgid: u32) -> Result<Option<McSurface>, McError> {
+        let probe = |surface| {
+            let McSurfaceExposure::Present(displays) = probe_surface(surface)? else {
+                return Ok(None);
+            };
+            let mut unreadable = false;
+            for display in displays {
+                match crate::ffi::ax_display_id(&display) {
+                    Ok(Some(id)) if id == i64::from(cgid) => return Ok(Some(surface)),
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => unreadable = true,
+                }
+            }
+            if unreadable {
+                Err(McError::System(
+                    "Mission Control AXDisplayID unreadable".into(),
+                ))
+            } else {
+                Ok(None)
+            }
+        };
+        let wm = probe(McSurface::WindowManager);
+        if matches!(wm, Ok(Some(_))) {
+            return wm;
+        }
+        match probe(McSurface::Dock) {
+            Ok(None) => wm,
+            dock => dock,
+        }
+    }
+
     /// Read-only MC-group presence: `mc.display` under the preferred surface
     /// (WindowManager direct, else the Dock `mc` root).
     pub fn mc_group_present() -> Result<bool, McError> {
@@ -640,6 +676,54 @@ pub(crate) mod live {
         Ok(windows.iter().any(|w| w.pid == pid_u32 && w.layer >= 0))
     }
 
+    pub(crate) struct CgPresentationSample {
+        pub inventory: Result<Vec<crate::ffi::CgWindowBasic>, String>,
+        pub windowmanager: Option<Vec<(u32, bool)>>,
+    }
+
+    /// One title-free inventory fenced by WindowManager's exact PID. A
+    /// failed owner read does not discard the independent shell evidence.
+    pub(crate) fn cg_presentation_sample(display: crate::ffi::CgBounds) -> CgPresentationSample {
+        let before = exact_surface_pid(McSurface::WindowManager);
+        let inventory = crate::ffi::cg_window_list_basic();
+        let windowmanager = match (before, &inventory) {
+            (Ok(Some(pid)), Ok(windows))
+                if exact_surface_pid(McSurface::WindowManager).ok() == Some(Some(pid)) =>
+            {
+                Some(
+                    windows
+                        .iter()
+                        .filter(|w| {
+                            w.pid == pid as u32
+                                && w.layer >= 0
+                                && bounds_intersect(w.bounds, display)
+                        })
+                        .map(|w| (w.wid, w.onscreen))
+                        .collect(),
+                )
+            }
+            (Ok(None), Ok(_))
+                if matches!(exact_surface_pid(McSurface::WindowManager), Ok(None)) =>
+            {
+                Some(Vec::new())
+            }
+            _ => None,
+        };
+        CgPresentationSample {
+            inventory,
+            windowmanager,
+        }
+    }
+
+    /// Strict screen-bounds intersection: touching edges do not count.
+    fn bounds_intersect(a: crate::ffi::CgBounds, b: crate::ffi::CgBounds) -> bool {
+        let left = a.x.max(b.x);
+        let right = (a.x + a.w).min(b.x + b.w);
+        let top = a.y.max(b.y);
+        let bottom = (a.y + a.h).min(b.y + b.h);
+        right > left && bottom > top
+    }
+
     /// Verified Mission Control absence: the AX presence group is absent AND
     /// no MC-surface presentation window remains above the subnormal desktop
     /// seam on the WindowManager route (Dock fallback: presence alone; see
@@ -669,7 +753,10 @@ pub(crate) mod live {
             return Ok(false);
         }
         action_gates()?;
-        if !crate::ffi::mc_launch_toggle() {
+        crate::mc_presentation_trace::launch_attempt("open");
+        let sent = crate::ffi::mc_launch_toggle();
+        crate::mc_presentation_trace::launch_result("open", sent);
+        if !sent {
             return Err(McError::System(
                 "Mission Control launch not sent (NSWorkspace refused)".to_owned(),
             ));
@@ -698,7 +785,10 @@ pub(crate) mod live {
         }
         action_gates()?;
         let launched = std::time::Instant::now();
-        if !crate::ffi::mc_launch_toggle() {
+        crate::mc_presentation_trace::launch_attempt("open");
+        let sent = crate::ffi::mc_launch_toggle();
+        crate::mc_presentation_trace::launch_result("open", sent);
+        if !sent {
             return Err(McError::System(
                 "Mission Control launch not sent (NSWorkspace refused)".to_owned(),
             ));
@@ -734,7 +824,10 @@ pub(crate) mod live {
     pub fn mc_close() -> Result<bool, McError> {
         if mc_group_present()? {
             action_gates()?;
-            if !crate::ffi::mc_launch_toggle() {
+            crate::mc_presentation_trace::launch_attempt("close");
+            let sent = crate::ffi::mc_launch_toggle();
+            crate::mc_presentation_trace::launch_result("close", sent);
+            if !sent {
                 return Err(McError::System(
                     "Mission Control close launch not sent (NSWorkspace refused)".to_owned(),
                 ));
@@ -928,11 +1021,17 @@ pub(crate) mod live {
             }
             Err(e) => {
                 // Re-read once: the surface may have settled while the
-                // bounded attempt was failing.
-                outcome.mc_open = !mc_closed_verified().unwrap_or(false);
+                // bounded attempt was failing. A verified close here is the
+                // terminal retry's own read, recorded without a new read.
+                let closed = mc_closed_verified().unwrap_or(false);
+                outcome.mc_open = !closed;
                 outcome.close_error = outcome.mc_open.then(|| e.to_string());
+                if closed {
+                    crate::mc_presentation_trace::verified_close("retry");
+                }
             }
         }
+        crate::mc_presentation_trace::finish(outcome.mc_open, outcome.close_error.is_some());
         outcome
     }
 
@@ -948,19 +1047,46 @@ pub(crate) mod live {
         } else {
             mc_group_present().ok()
         };
-        match super::decide_close(dismissal, verified, present) {
-            super::CloseDecision::Done => Ok(()),
+        let decision = super::decide_close(dismissal, verified, present);
+        let choice = match decision {
+            super::CloseDecision::Done => "done",
+            super::CloseDecision::Toggle => "toggle",
+            super::CloseDecision::Await => "await",
+        };
+        crate::mc_presentation_trace::close_decision(verified, present, choice);
+        match decision {
+            super::CloseDecision::Done => {
+                crate::mc_presentation_trace::dismissal("verified");
+                Ok(())
+            }
             super::CloseDecision::Toggle => mc_close().map(|_| ()),
             super::CloseDecision::Await => {
                 if await_mc_closed() {
+                    crate::mc_presentation_trace::dismissal("verified");
                     return Ok(());
                 }
+                crate::mc_presentation_trace::dismissal("timeout");
                 // The post-press AX surface may have re-rendered after the
                 // transient: only a presence-true read justifies one
                 // presence-checked close from here.
-                if mc_group_present()? {
-                    mc_close().map(|_| ())
+                let present = match mc_group_present() {
+                    Ok(present) => present,
+                    Err(error) => {
+                        crate::mc_presentation_trace::relaunch("unreadable");
+                        return Err(error);
+                    }
+                };
+                if present {
+                    crate::mc_presentation_trace::relaunch("toggle");
+                    let closed = mc_close();
+                    if closed.is_ok() {
+                        // The relaunch's verified-close read succeeded; the
+                        // record joins this press without another read.
+                        crate::mc_presentation_trace::verified_close("relaunch");
+                    }
+                    closed.map(|_| ())
                 } else {
+                    crate::mc_presentation_trace::relaunch("none");
                     Err(McError::System(format!(
                         "Mission Control presence is absent but its presentation windows remained for {MC_GROUP_POLL_MS}ms; not toggling (would reopen)"
                     )))
@@ -1355,14 +1481,27 @@ pub(crate) mod live {
                     crate::space_synthetic_gate::detached_surface_exact,
                 )
                 .map_err(|e| McError::Blocked(format!("MC selection refused: {e}")))?;
-                crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS).map_err(|code| {
+                let trace = crate::mc_presentation_trace::start_press(sid, cgid, pinned_uuid);
+                let pressed = crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS);
+                crate::mc_presentation_trace::press_result(
+                    trace.as_ref(),
+                    pressed.as_ref().err().copied(),
+                );
+                pressed.map_err(|code| {
                     McError::Dispatch(format!(
                         "pinned goto press refused: {}",
                         crate::ffi::ax_error_name(code)
                     ))
                 })?;
+                // Share this exact post-press SLS read with the trace: the
+                // first observer of the target's arrival wins, at its own
+                // read instant.
+                let after = fresh_snapshot().ok();
+                if let Some(snapshot) = after.as_ref() {
+                    crate::mc_presentation_trace::observe_arrival(snapshot);
+                }
                 Ok(super::PressOutcome {
-                    after: fresh_snapshot().ok(),
+                    after,
                     mc_open: true,
                     close_error: None,
                 })
@@ -1447,11 +1586,13 @@ pub(crate) mod live {
         want: &dyn Fn(&TopologySnapshot) -> bool,
     ) -> Result<TopologySnapshot, McError> {
         let mut latest = fresh_snapshot()?;
+        crate::mc_presentation_trace::observe_arrival(&latest);
         if want(&latest) {
             return Ok(latest);
         }
         poll_until_ms(MC_ACTION_TIMEOUT_MS, 200, || match fresh_snapshot() {
             Ok(s) => {
+                crate::mc_presentation_trace::observe_arrival(&s);
                 let done = want(&s);
                 latest = s;
                 done.then_some(())

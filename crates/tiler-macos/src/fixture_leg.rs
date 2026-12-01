@@ -99,6 +99,42 @@ pub(crate) const DETACHED_FULLSCREEN_CHORD: &str = "detached-fullscreen";
 /// Main-display fullscreen directional focus with no vertical neighbor.
 pub(crate) const DETACHED_FOCUS_STAY_CHORD: &str = "detached-focus-stay";
 
+pub(crate) enum BurstMode {
+    Socket(usize),
+    Chords(usize, usize),
+}
+
+pub(crate) fn burst_mode(chord: &str) -> Option<BurstMode> {
+    use crate::fixture_burst::{
+        BURST_ACTIONS, BURST_MAX_ACTIONS, BURST_MAX_WINDOWS, BURST_WINDOWS, FRAME_BURST_CHORD,
+    };
+    match chord {
+        "socket-burst" => Some(BurstMode::Socket(BURST_WINDOWS)),
+        "socket-burst-wide" => Some(BurstMode::Socket(BURST_MAX_WINDOWS)),
+        FRAME_BURST_CHORD => Some(BurstMode::Chords(BURST_WINDOWS, BURST_ACTIONS)),
+        "frame-burst-wide" => Some(BurstMode::Chords(BURST_MAX_WINDOWS, BURST_MAX_ACTIONS)),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_burst_options(
+    chords: &[String],
+    incompatible_probe: bool,
+) -> Result<(), String> {
+    let Some(chord) = chords.iter().find(|chord| burst_mode(chord).is_some()) else {
+        return Ok(());
+    };
+    if chords.len() != 1 {
+        return Err(format!("{chord} must be the only --chord"));
+    }
+    if incompatible_probe {
+        return Err(format!(
+            "{chord} refuses --hover-probe, --corrupt-intent-store and --focus-follows-cursor"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetachedDisplayRole {
     Main,
@@ -834,11 +870,17 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
             ),
         ));
     }
+    validate_burst_options(
+        &opts.chords,
+        opts.hover_probe || opts.corrupt_intent_store || opts.focus_follows_cursor,
+    )
+    .map_err(|e| (2, e))?;
     for chord in &opts.chords {
         if !matches!(
             chord.as_str(),
             DETACHED_FULLSCREEN_CHORD | DETACHED_FOCUS_STAY_CHORD
-        ) && crate::live_leg::required_scope(chord).is_none()
+        ) && burst_mode(chord).is_none()
+            && crate::live_leg::required_scope(chord).is_none()
         {
             return Err((
                 2,
@@ -988,9 +1030,18 @@ fn run_fixture_case(
             "fixture-leg: interrupted before starting case".to_owned(),
         ));
     }
+    let burst = opts.chords.first().and_then(|chord| burst_mode(chord));
+    #[cfg(target_os = "macos")]
+    if burst.is_some() && crate::ffi::session_state().lock != crate::ffi::SessionLock::Unlocked {
+        return Err((1, "fixture burst: session locked or unreadable".to_owned()));
+    }
     // LiveLeg's native baseline uses the AppKit-initializing mode getter.
     let mut transport = LiveLegTransport::new();
     let mut leg = LiveLeg::begin(&mut transport, opts.seconds.saturating_add(60))?;
+    #[cfg(target_os = "macos")]
+    if burst.is_some() {
+        leg.keep_product_launch_evidence();
+    }
     // From here every failure runs the teardown: finish consumes the leg.
     let outcome = run_leg_body(&mut leg, opts, fixture_bundle, detached_role);
     match outcome {
@@ -1041,7 +1092,7 @@ fn run_fixture_case(
             }
         }
         Err(error) => {
-            if detached_role.is_some() {
+            if detached_role.is_some() || burst.is_some() {
                 // Keep the primary stop and the final restoration proof
                 // together even when the measured sequence failed.
                 let failure = serde_json::from_str::<serde_json::Value>(&error.1)
@@ -1050,7 +1101,7 @@ fn run_fixture_case(
                     .get("error")
                     .and_then(serde_json::Value::as_str)
                     .or_else(|| failure.as_str())
-                    .unwrap_or("detached setup or measurement proof refused");
+                    .unwrap_or("fixture setup or measurement proof refused");
                 let teardown = leg.finish_retaining_receipt(failed_proof);
                 return Err((
                     error.0,
@@ -1484,6 +1535,15 @@ fn run_leg_body_macos(
 ) -> Result<LegReports, (i32, String)> {
     use crate::live_leg::PendingLaunch;
     let detached = detached_role.is_some();
+    let burst = burst_mode(&opts.chords[0]);
+    let socket_windows = match burst {
+        Some(BurstMode::Socket(windows)) => Some(windows),
+        _ => None,
+    };
+    let frame_burst = match burst {
+        Some(BurstMode::Chords(windows, actions)) => Some((windows, actions)),
+        _ => None,
+    };
     if detached {
         // Capture the exact pre-arm pointer before fixture setup. The
         // any-display arm never moves it, including at teardown.
@@ -1565,13 +1625,26 @@ fn run_leg_body_macos(
             "fixture-leg: nonce mismatch (stale or foreign run); refusing".to_owned(),
         ));
     }
-    leg.register_fixture(FixtureRecord {
+    if socket_windows.is_some()
+        && (std::path::Path::new(&parsed.socket) != run_dir.join("fixture.sock")
+            || !std::fs::canonicalize(&exe).is_ok_and(|actual| {
+                std::fs::canonicalize(fixture_bundle.join(FIXTURE_EXE_REL))
+                    .is_ok_and(|expected| expected == actual)
+            }))
+    {
+        return Err((
+            1,
+            "socket-burst: fixture launch identity did not join".to_owned(),
+        ));
+    }
+    let fixture = FixtureRecord {
         pid: parsed.pid,
         exe,
         launch,
         socket_path: parsed.socket.clone(),
         run_dir: run_dir.clone(),
-    })?;
+    };
+    leg.register_fixture(fixture.clone())?;
     leg.transport_mut()
         .set_fixture_control(parsed.socket.clone(), run_dir.clone());
     if let Some(role) = detached_role {
@@ -1589,7 +1662,8 @@ fn run_leg_body_macos(
     // Owned windows: one caller per chord, spawned through the control
     // socket, then joined to native window IDs before anything posts.
     // Registration precedes action: unjoined callers refuse with no posts.
-    let callers: Vec<String> = (0..opts.chords.len()).map(|i| format!("w{i}")).collect();
+    let window_count = frame_burst.map_or(opts.chords.len(), |(windows, _)| windows);
+    let callers: Vec<String> = (0..window_count).map(|i| format!("w{i}")).collect();
     let apply_send = opts.chords.as_slice() == [APPLY_SEND_CHORD];
     let needs_probe = !apply_send
         && opts
@@ -1602,16 +1676,28 @@ fn run_leg_body_macos(
     // proves the teardown restore), then the fresh row/inventory, the single
     // append, and the switch. Mixed or space-mutating legs keep the existing
     // ordering below exactly.
-    let post_only = !opts.chords.is_empty()
-        && opts
-            .chords
-            .iter()
-            .all(|chord| required_scope(chord) == Some(AdmissionScope::PostOnly));
+    // The controller-only frame-burst alias is not in the post vocabulary:
+    // it is a post-only arm by construction (every action is a directional
+    // move chord, which the driver admits under the same PostOnly scope).
+    let post_only = frame_burst.is_some()
+        || (!opts.chords.is_empty()
+            && opts
+                .chords
+                .iter()
+                .all(|chord| required_scope(chord) == Some(AdmissionScope::PostOnly)));
     let mut owned_sids: Vec<u64> = Vec::new();
     let mut starting_sid: Option<u64> = None;
     let mut owned_space: Option<PostOnlyOwnedSpace> = None;
     let mut pager_destination = None;
     let mut one_send: Option<OneSendSetup> = None;
+    let socket_placement = if socket_windows.is_some() {
+        let placement = crate::fixture_socket_burst::prepare(leg)?;
+        owned_sids.extend(placement.spaces.iter().map(|space| space.sid));
+        starting_sid = Some(placement.spaces[0].starting_sid);
+        Some(placement)
+    } else {
+        None
+    };
     if apply_send {
         // One-send explicit-Apply arm: prove the return route, establish
         // and switch to a controller-owned source, append exactly one
@@ -1696,8 +1782,12 @@ fn run_leg_body_macos(
             pager_destination = Some((established.sid, created.sid));
         }
     }
-    let joined = spawn_join_owned_windows(leg, parsed.pid, &parsed.socket, &nonce, &callers)
-        .map_err(|e| (1, e))?;
+    let joined = if socket_placement.is_some() {
+        Vec::new()
+    } else {
+        spawn_join_owned_windows(leg, parsed.pid, &parsed.socket, &nonce, &callers)
+            .map_err(|e| (1, e))?
+    };
     // Post-only placement is proven before the product launches: every
     // joined window must be readable on the owned Space, so no later chord
     // can post on a user Space.
@@ -1812,7 +1902,7 @@ fn run_leg_body_macos(
     // attribution for the TCC grant; never a direct executable spawn).
     // The leg seconds ride verbatim (always within the product bound by
     // the entry validation above: the exact flag is accepted).
-    let argv = product_argv(
+    let mut argv = product_argv(
         opts.seconds,
         opts.preset,
         opts.modifier,
@@ -1821,6 +1911,18 @@ fn run_leg_body_macos(
         &owned_sids,
         starting_sid,
     );
+    // The diagnostic arm needs the raw product trace (frame-set fence tokens
+    // plus cause/stage records); adapter argv only, never a settings write.
+    if burst.is_some() {
+        argv.extend(crate::fixture_burst::PRODUCT_TRACE_ARGV.map(str::to_owned));
+    }
+    if socket_placement.is_some() {
+        let input = argv
+            .iter()
+            .position(|arg| arg == "--input")
+            .expect("fixture product argv includes input mode");
+        argv[input + 1] = "off".to_owned();
+    }
     let store_dir = product_dir.join(ISOLATED_STORE_LEAF);
     match launch_product_ls(
         &product_bundle,
@@ -1828,13 +1930,29 @@ fn run_leg_body_macos(
         &store_dir,
         &argv,
         &run_id,
-        opts.hover_probe,
+        opts.hover_probe || burst.is_some(),
     ) {
         Ok(product) => leg.register_product_ls(product)?,
         Err(e) => {
             let _ = leg.resolve_pending_absence("product");
             return Err((1, e));
         }
+    }
+    if let (Some(placement), Some(windows)) = (socket_placement, socket_windows) {
+        let report = crate::fixture_socket_burst::run(
+            leg,
+            &fixture,
+            &nonce,
+            &placement,
+            &product_dir.join("stderr.log"),
+            windows,
+        )?;
+        return Ok(LegReports {
+            chords: vec![report],
+            hover_probe: None,
+            owned_space: None,
+            corrupt_store: None,
+        });
     }
     // One admission covering the widest chord scope, one driver bind
     // (single bind-time signature verification), then the repeated posts,
@@ -1912,6 +2030,27 @@ fn run_leg_body_macos(
     if let Some((source, destination)) = pager_destination {
         let report =
             crate::fixture_pager::run(leg, source, destination, &product_dir.join("stderr.log"))?;
+        return Ok(LegReports {
+            chords: vec![report],
+            hover_probe: None,
+            owned_space: owned_space.map(|evidence| evidence.evidence()),
+            corrupt_store: None,
+        });
+    }
+    // Diagnostic frame burst: six owned windows, two bounded move series,
+    // independent title-free CG readback, raw trace offsets in the report.
+    // Any refusal inside the arm stops without retry; the leg teardown still
+    // owns the Space, windows, product stop and source restore.
+    if let Some((windows, actions)) = frame_burst {
+        let report = crate::fixture_burst::run(
+            &driver,
+            parsed.pid,
+            &joined,
+            &product_dir,
+            opts.modifier,
+            windows,
+            actions,
+        )?;
         return Ok(LegReports {
             chords: vec![report],
             hover_probe: None,
