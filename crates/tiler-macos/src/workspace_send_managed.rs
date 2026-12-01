@@ -86,9 +86,10 @@ use crate::space_drag_transfer::{DragBackend, DragStep, LegError, LegOk, PostCou
 use crate::workspace_select::{CreationReport, PendingCreation, SelectionSnapshot};
 use crate::workspace_send::{SendGates, TrailingPrepFailure};
 use crate::workspace_send_effect::{
-    BlindRoot, ManagedSendTarget, SendCompletion, SendEffectHandoff, SendEffectOutcome,
-    SendFreshEvidence, SendProofRefusal, SendRequest, TrailingCompletionProof, TrailingPrepPins,
-    TrailingPrepProof, TrailingSendRequest, prove_managed_send,
+    BlindRoot, ManagedSendTarget, OwnerRefusalObservation, PreCallDisplayRefusal, SendCompletion,
+    SendEffectHandoff, SendEffectOutcome, SendFreshEvidence, SendProofRefusal, SendRequest,
+    TrailingCompletionProof, TrailingPrepPins, TrailingPrepProof, TrailingSendRequest,
+    prove_managed_send,
 };
 use tiler_core::directional::OutputId;
 use tiler_core::world_report::FrameSetter;
@@ -109,6 +110,21 @@ pub trait ManagedSendBackend: Send {
     fn snapshot(&mut self) -> Result<SelectionSnapshot, String>;
     /// Fresh native display-row count (product single-display rule).
     fn display_count(&mut self) -> Result<usize, String>;
+    /// Fresh no-call observation for the pre-input display-gate refusal:
+    /// prove that the exact pinned subject is still homed to its pinned
+    /// source with exactly one fresh native Space on the pinned source
+    /// output (fresh engine generation, native membership, and exact
+    /// output/row joins). Nothing is posted, no revision must survive, and
+    /// the verdict never invents the requested destination. `None` means
+    /// unknown/unreadable/ambiguous and defaults unreported so scripted
+    /// backends never fabricate one.
+    fn owner_refusal_observation(
+        &mut self,
+        target: &ManagedSendTarget,
+    ) -> Option<OwnerRefusalObservation> {
+        let _ = target;
+        None
+    }
     /// Fresh Desktop-N holder read (never a settings write here).
     fn read_holder(&mut self, symbolic_id: u32) -> Result<ShortcutEntry, String>;
     /// Fresh proof evidence for one pinned target (single fresh read set,
@@ -552,6 +568,27 @@ pub(crate) fn format_proof_refusal_reason(
     }
 }
 
+/// One bounded reason for the display gate's pre-input refusal: the rule
+/// and fresh count plus the distinguishable no-call refusal. `Observed`
+/// renders the exact pinned-source proof; `Unknown` renders the same
+/// zero-call refusal with unreadable/ambiguous proof. Never a native call
+/// receipt and never a destination claim. Pure (no logging).
+#[must_use]
+pub(crate) fn format_display_refusal_reason(
+    displays: usize,
+    refusal: &PreCallDisplayRefusal,
+) -> String {
+    match refusal {
+        PreCallDisplayRefusal::Observed(observation) => format!(
+            "single-display rule: {displays} displays; owner-refusal=still-at-source window={} generation={} space={} output={}",
+            observation.window, observation.app_generation, observation.space, observation.output.0,
+        ),
+        PreCallDisplayRefusal::Unknown => {
+            format!("single-display rule: {displays} displays; owner-refusal=unknown")
+        }
+    }
+}
+
 /// One bounded single-line rendering of a non-applied effect settlement
 /// for the dedicated owner log: outcome token, pinned target SID,
 /// operation identity, refusing stage, sanitized reason, and
@@ -634,6 +671,12 @@ pub(crate) struct SendEffect {
     pub outcome: SendEffectOutcome,
     pub leg: Option<LegOk>,
     pub setter: FrameSetter,
+    /// Distinguishable pre-call display-gate refusal (`Some` only when the
+    /// display gate refused before any post). Carries the typed pinned-source
+    /// proof when readable, or `Unknown` for the same zero-call refusal with
+    /// unreadable proof. The owner carries this through completion and drain;
+    /// the tile suppresses the legacy member and follow-view receipts for it.
+    pub display_refusal: Option<PreCallDisplayRefusal>,
 }
 
 /// Proven-refusal terminal for [`execute_managed_send`]: logs the single
@@ -660,6 +703,7 @@ fn refuse_proven(
         outcome: SendEffectOutcome::RefusedProven,
         leg: None,
         setter: FrameSetter::Refused,
+        display_refusal: None,
     }
 }
 
@@ -727,13 +771,19 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
     match backend.display_count() {
         Ok(1) => {}
         Ok(other) => {
-            return refuse_proven(
+            let refusal = PreCallDisplayRefusal::from_observation(
+                backend.owner_refusal_observation(target),
+                target,
+            );
+            let mut effect = refuse_proven(
                 target,
                 "display",
-                &format!("single-display rule: {other} displays"),
+                &format_display_refusal_reason(other, &refusal),
                 start_counts,
                 backend.counts(),
             );
+            effect.display_refusal = Some(refusal);
+            return effect;
         }
         Err(detail) => {
             return refuse_proven(
@@ -866,6 +916,7 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
             // The actuating chord post reported success; arrival is proven
             // by the leg readback, never by this setter alone.
             setter: FrameSetter::Accepted,
+            display_refusal: None,
         },
         Err(LegError::Refused { stage, reason }) if stage != "readback" => {
             // A stop or proof refusal after the chord started is uncertain:
@@ -890,6 +941,7 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
                 outcome,
                 leg: None,
                 setter,
+                display_refusal: None,
             }
         }
         Err(other) => {
@@ -927,6 +979,7 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
                 outcome: SendEffectOutcome::PossiblyExecuted,
                 leg: None,
                 setter,
+                display_refusal: None,
             }
         }
     }
@@ -1018,6 +1071,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 outcome: SendEffectOutcome::PossiblyExecuted,
                 leg: None,
                 setter: FrameSetter::Threw,
+                display_refusal: None,
             };
         }
         return refuse_proven(
@@ -1050,6 +1104,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
             // reported success, so the setter stays `Accepted` even
             // though arrival is unproven.
             setter: FrameSetter::Accepted,
+            display_refusal: None,
         };
     }
     if let Err(detail) = backend.select_destination(goal) {
@@ -1070,6 +1125,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
             // reported success, so the setter stays `Accepted` even
             // though arrival is unproven.
             setter: FrameSetter::Accepted,
+            display_refusal: None,
         };
     }
     // Settle the async completion: one immediate exact readback, then the
@@ -1101,6 +1157,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 // reported success, so the setter stays `Accepted` even
                 // though arrival is unproven.
                 setter: FrameSetter::Accepted,
+                display_refusal: None,
             };
         }
         match (backend.read_membership(), backend.read_current()) {
@@ -1131,6 +1188,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 // reported success, so the setter stays `Accepted` even
                 // though arrival is unproven.
                 setter: FrameSetter::Accepted,
+                display_refusal: None,
             };
         }
         if crate::stage_timing::enabled() {
@@ -1164,6 +1222,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 // reported success, so the setter stays `Accepted` even
                 // though arrival is unproven.
                 setter: FrameSetter::Accepted,
+                display_refusal: None,
             };
         }
     };
@@ -1184,6 +1243,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
             // reported success, so the setter stays `Accepted` even
             // though arrival is unproven.
             setter: FrameSetter::Accepted,
+            display_refusal: None,
         };
     }
     match backend.read_focused() {
@@ -1205,6 +1265,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 // reported success, so the setter stays `Accepted` even
                 // though arrival is unproven.
                 setter: FrameSetter::Accepted,
+                display_refusal: None,
             };
         }
     }
@@ -1220,6 +1281,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
         // success; arrival is proven by the readback, never by this setter
         // alone.
         setter: FrameSetter::Accepted,
+        display_refusal: None,
     }
 }
 
@@ -1527,6 +1589,7 @@ pub(crate) fn execute_managed_send_stay<B: ManagedSendBackend>(
             counts: backend.counts(),
         }),
         setter: forward_setter,
+        display_refusal: None,
     }
 }
 
@@ -1557,6 +1620,7 @@ fn hold_stay_return(
         outcome: SendEffectOutcome::PossiblyExecuted,
         leg: None,
         setter,
+        display_refusal: None,
     }
 }
 
@@ -1583,20 +1647,23 @@ pub(crate) fn completion_for(
     outcome: SendEffectOutcome,
     trailing: Option<TrailingCompletionProof>,
 ) -> SendCompletion {
-    completion_for_with_reads(target, setter, outcome, trailing, None, None, None, None)
+    completion_for_with_reads(
+        target, setter, outcome, None, trailing, None, None, None, None,
+    )
 }
 
 /// Completion with the owner's genuine reads around the dispatch (see
 /// [`SendCompletion`] fields). Pure constructor; the threaded owner below
 /// captures the reads around [`execute_managed_send`] and forwards them
 /// here so the main thread stages raw attempt evidence without inventing
-/// verdicts. Eight explicit legs stay readable at the two call sites; no
+/// verdicts. Nine explicit legs stay readable at the two call sites; no
 /// bundling struct is introduced for the single owner lane.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn completion_for_with_reads(
     target: &ManagedSendTarget,
     setter: FrameSetter,
     outcome: SendEffectOutcome,
+    display_refusal: Option<PreCallDisplayRefusal>,
     trailing: Option<TrailingCompletionProof>,
     pre_member: Option<u64>,
     post_member: Option<u64>,
@@ -1610,6 +1677,7 @@ pub(crate) fn completion_for_with_reads(
         follow: target.follow(),
         setter,
         outcome,
+        display_refusal,
         trailing,
         pre_member,
         post_member,
@@ -1759,6 +1827,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
                 outcome: SendEffectOutcome::RefusedProven,
                 leg: None,
                 setter: FrameSetter::Refused,
+                display_refusal: None,
             },
             None,
             None,
@@ -1793,6 +1862,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
                     outcome,
                     leg: None,
                     setter,
+                    display_refusal: None,
                 },
                 None,
                 None,
@@ -1858,6 +1928,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
                     outcome: SendEffectOutcome::PossiblyExecuted,
                     leg: None,
                     setter: FrameSetter::Refused,
+                    display_refusal: None,
                 },
                 None,
                 proof(),
@@ -1879,6 +1950,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
                 outcome,
                 leg: None,
                 setter: FrameSetter::Refused,
+                display_refusal: None,
             },
             Some(target),
             proof(),
@@ -1891,6 +1963,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
             outcome: effect.outcome,
             leg: None,
             setter: effect.setter,
+            display_refusal: effect.display_refusal,
         },
         Some(target),
         proof(),
@@ -1997,16 +2070,29 @@ impl ManagedSendThread {
                                         &thread_handoff,
                                     )
                                 };
-                                let (post_member, post_view) = match effect.leg.as_ref() {
-                                    Some(leg) => (
-                                        single_sid(Some(leg.membership.clone())),
-                                        Some(leg.current),
-                                    ),
-                                    None => (
-                                        single_sid(backend.read_membership()),
-                                        backend.read_current(),
-                                    ),
-                                };
+                                let (pre_member, pre_view, post_member, post_view) =
+                                    if effect.display_refusal.is_some() {
+                                        // The display gate refused before any
+                                        // post: there is no member call and no
+                                        // follow View call to read back or
+                                        // stage. Drop the pre-read values too
+                                        // so no legacy receipt survives; the
+                                        // typed refusal alone rides the
+                                        // completion.
+                                        (None, None, None, None)
+                                    } else {
+                                        let (post_member, post_view) = match effect.leg.as_ref() {
+                                            Some(leg) => (
+                                                single_sid(Some(leg.membership.clone())),
+                                                Some(leg.current),
+                                            ),
+                                            None => (
+                                                single_sid(backend.read_membership()),
+                                                backend.read_current(),
+                                            ),
+                                        };
+                                        (pre_member, pre_view, post_member, post_view)
+                                    };
                                 // Report BEFORE finish (the main thread polls the
                                 // completion first): a completion staged before its
                                 // report would let a prompt poll observe the settle
@@ -2030,6 +2116,7 @@ impl ManagedSendThread {
                                     &target,
                                     effect.setter,
                                     effect.outcome,
+                                    effect.display_refusal,
                                     None,
                                     pre_member,
                                     post_member,
@@ -2056,13 +2143,27 @@ impl ManagedSendThread {
                                 let pre_view = backend.read_current();
                                 let (effect, target, proof) =
                                     execute_trailing_send(&request, &mut backend, &thread_handoff);
-                                let post_member = single_sid(backend.read_membership());
-                                let post_view = backend.read_current();
+                                let (pre_member, pre_view, post_member, post_view) =
+                                    if effect.display_refusal.is_some() {
+                                        // Pre-call display refusal: no member
+                                        // call and no follow View call fired,
+                                        // so stage no legacy reads; the typed
+                                        // refusal rides the completion.
+                                        (None, None, None, None)
+                                    } else {
+                                        (
+                                            pre_member,
+                                            pre_view,
+                                            single_sid(backend.read_membership()),
+                                            backend.read_current(),
+                                        )
+                                    };
                                 let completion = match target {
                                     Some(target) => completion_for_with_reads(
                                         &target,
                                         effect.setter,
                                         effect.outcome,
+                                        effect.display_refusal,
                                         proof,
                                         pre_member,
                                         post_member,
@@ -2079,6 +2180,7 @@ impl ManagedSendThread {
                                         follow: true,
                                         setter: effect.setter,
                                         outcome: effect.outcome,
+                                        display_refusal: effect.display_refusal,
                                         trailing: proof,
                                         pre_member: None,
                                         post_member: None,

@@ -52,6 +52,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tiler_core::directional::OutputId;
 use tiler_core::session::DomainKey;
 use tiler_core::world_report::FrameSetter;
 
@@ -604,6 +605,68 @@ pub enum SendEffectOutcome {
     PossiblyExecuted,
 }
 
+/// Fresh no-call observation captured when the display gate refuses a
+/// managed send before any input: the exact admission-pinned subject
+/// (window identity plus lifetime generation) still names exactly one
+/// native Space, and that Space is the admission-pinned source Space on
+/// the pinned source output's exact fresh row. It is never a native call
+/// receipt, never a destination claim, and deliberately carries no
+/// topology revision (the display race that triggered the refusal may
+/// itself move it). `None` from a backend means unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerRefusalObservation {
+    /// Exact pinned `"<pid>_<wid>"` subject identity.
+    pub window: String,
+    /// Fresh engine lifetime generation, equal to the pinned generation.
+    pub app_generation: u64,
+    /// The subject's sole fresh native Space ID.
+    pub space: u64,
+    /// The pinned source output that exact fresh rows attribute it to.
+    pub output: OutputId,
+}
+
+impl OwnerRefusalObservation {
+    /// Adapter-boundary fence: only the exact admission-pinned window,
+    /// lifetime, source Space, and source output count as this refusal's
+    /// proof. A previous operation's subject, a relaunched lifetime, a
+    /// destination (or foreign) output, or a zero Space stays unknown.
+    fn proves(&self, target: &ManagedSendTarget) -> bool {
+        self.space != 0
+            && self.window == target.window()
+            && self.app_generation == target.app_generation()
+            && crate::topology::workspace_key(self.space) == target.source().workspace.0
+            && self.output == target.source().output
+    }
+}
+
+/// Distinguishable pre-call display-gate refusal carried from the effect
+/// boundary through completion and drain: the gate refused before any
+/// native post, so there is no member call and no follow View call to
+/// stage. `Observed` carries the exact pinned-source proof; `Unknown` is
+/// the same zero-call refusal with unreadable/ambiguous proof. Neither is
+/// a native call receipt nor a destination claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreCallDisplayRefusal {
+    Observed(OwnerRefusalObservation),
+    Unknown,
+}
+
+impl PreCallDisplayRefusal {
+    /// Adapter-boundary constructor: fence a backend observation against
+    /// exactly the pinned target. A stale/foreign/unreadable observation
+    /// stays the distinguishable `Unknown` refusal, never a guessed proof.
+    #[must_use]
+    pub(crate) fn from_observation(
+        observation: Option<OwnerRefusalObservation>,
+        target: &ManagedSendTarget,
+    ) -> Self {
+        match observation.filter(|observation| observation.proves(target)) {
+            Some(observation) => Self::Observed(observation),
+            None => Self::Unknown,
+        }
+    }
+}
+
 /// One effect-owner completion for a submitted target: fenced by the same
 /// operation identity plus lifetime generation, topology revision, and
 /// follow intent. A completion naming another operation, lifetime,
@@ -625,6 +688,12 @@ pub struct SendCompletion {
     /// derived from the arrival outcome.
     pub setter: FrameSetter,
     pub outcome: SendEffectOutcome,
+    /// Distinguishable pre-call display-gate refusal (`Some` only when the
+    /// effect refused at the display gate before any post). The tile
+    /// suppresses the legacy member and follow-view receipts for this
+    /// zero-call case; `Observed` carries the typed pinned-source proof,
+    /// `Unknown` carries the same refusal with unreadable proof.
+    pub display_refusal: Option<PreCallDisplayRefusal>,
     pub trailing: Option<TrailingCompletionProof>,
     /// Genuine pre-write window homing read around the dispatch (`Some`
     /// only when the owner's membership read named exactly one nonzero
@@ -1598,6 +1667,7 @@ mod tests {
             follow: pinned.follow(),
             setter,
             outcome,
+            display_refusal: None,
             trailing: None,
             pre_member: None,
             post_member: None,

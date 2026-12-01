@@ -748,6 +748,13 @@ pub struct SendSettle {
     /// boundary. The drain stages it verbatim; it is never derived from
     /// the arrival outcome.
     pub setter: tiler_core::world_report::FrameSetter,
+    /// Distinguishable pre-call display-gate refusal carried from the
+    /// owner completion (`Some` only when the display gate refused before
+    /// any post). The tile's staging boundary suppresses the legacy member
+    /// and follow-view receipts for this zero-call case; `Observed`
+    /// carries the typed pinned-source proof, `Unknown` the same refusal
+    /// with unreadable proof.
+    pub display_refusal: Option<crate::workspace_send_effect::PreCallDisplayRefusal>,
     /// Reply-published follow view flight identity for `follow=true`
     /// sends (read from the reply's own transfers at dispatch). The drain
     /// stages the follow view attempt under exactly this identity; `None`
@@ -1056,6 +1063,7 @@ impl LiveSendController {
                     follow,
                     outcome: completion.outcome,
                     setter: completion.setter,
+                    display_refusal: completion.display_refusal,
                     follow_view_operation: pinned.follow_view_operation,
                     trailing: None,
                     pre_member: completion.pre_member,
@@ -1099,6 +1107,7 @@ impl LiveSendController {
                     follow: true,
                     outcome: completion.outcome,
                     setter: completion.setter,
+                    display_refusal: completion.display_refusal,
                     // The trailing owner path carries no reply-published
                     // view identity to the main thread (unbound trailing
                     // binds none): no view is staged and none is invented.
@@ -1261,6 +1270,10 @@ impl LiveSendController {
                     follow: pinned.target.follow(),
                     outcome,
                     setter,
+                    // Shutdown settles a still-inflight send without an
+                    // effect result: no display gate ran, so no pre-call
+                    // display refusal exists to carry.
+                    display_refusal: None,
                     follow_view_operation: pinned.follow_view_operation.clone(),
                     trailing: None,
                     pre_member: None,

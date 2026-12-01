@@ -3588,8 +3588,29 @@ fn handle_select_action_with(
 /// counter - one pending slot for both lanes - never dispatched, never
 /// replayed).
 fn refuse_send_claim(shared: &Arc<Mutex<Shared>>, token: &'static str) {
+    refuse_send_claim_with_count(shared, token, 0);
+}
+
+/// [`refuse_send_claim`] with a numeric rule detail on the existing input
+/// feedback ring/log line (count is numbers only; e.g. the proven display
+/// row count for the single-display refusal).
+fn refuse_send_claim_with_count(shared: &Arc<Mutex<Shared>>, token: &'static str, count: u64) {
     lock_shared(shared).diagnostics.input_select_refused += 1;
-    emit(shared, 0, 0, 0, "input", token, 0);
+    emit(shared, 0, 0, 0, "input", token, count);
+}
+
+/// Cached display-row count for the pre-admission single-display send
+/// rule, or `None` when the cache is absent or stale and therefore proves
+/// nothing. Both the published snapshot and the derived native context
+/// must carry the live revision. The count is the SLS display rows - the
+/// product's display-row rule used by the effect-side gate - never the
+/// per-Space domain count (several domains can live on one display, and a
+/// unified row can span several displays).
+fn cached_send_display_rows(guard: &Shared) -> Option<usize> {
+    let topology = guard.topology.as_ref()?;
+    let context = guard.native_context.as_ref()?;
+    (context.revision == guard.topology_revision && topology.revision == guard.topology_revision)
+        .then_some(topology.rows.len())
 }
 
 /// Pin the core-proven post-send source focus into a stay claim after
@@ -3690,9 +3711,13 @@ fn pin_send_subject(
 }
 
 /// Armed-send lane (numbered sends 1..9 product path plus the
-/// capability-gated trailing send-0 follow): admission, a positional
-/// planner-owned `SendNumbered` world command for the core-owned implicit
-/// source, and when the reply applies, or when a stale-observation refusal
+/// capability-gated trailing send-0 follow). A fresh cached topology that
+/// proves more than one display refuses before any core command
+/// submission (the effect owner's single-display send rule would
+/// otherwise strand a transfer already admitted core-side). Then
+/// admission, a positional planner-owned `SendNumbered` world command for
+/// the core-owned implicit source, and when the reply applies, or when a
+/// stale-observation refusal
 /// proves the command already executed core-side — one bound pending claim
 /// for the main-thread send drain. Other core refusals drop the claim (never
 /// actuated, never replayed). The subject is core's execution-time focus:
@@ -3772,10 +3797,30 @@ fn handle_send_action_with(
             return;
         }
     };
-    let Some(ctx) = lock_shared(shared).native_context.clone() else {
+    let (ctx, cached_rows) = {
+        let guard = lock_shared(shared);
+        (
+            guard.native_context.clone(),
+            cached_send_display_rows(&guard),
+        )
+    };
+    let Some(ctx) = ctx else {
         refuse_send_claim(shared, "refused-send-no-topology");
         return;
     };
+    // Pre-admission single-display send rule: when the fresh cached
+    // topology proves more than one display row, the effect owner would
+    // refuse after core already admitted a send-and-follow transfer and
+    // strand it `transfer-in-flight`. Refuse before any command
+    // submission, from the cache alone (no native input-path read). An
+    // absent/stale cache proves nothing and keeps the existing route; the
+    // effect owner keeps its own fresh display gate.
+    if let Some(displays) = cached_rows
+        && displays > 1
+    {
+        refuse_send_claim_with_count(shared, "refused-send-single-display", displays as u64);
+        return;
+    }
     // The subject is the execution-time core focus: the command below
     // carries the closed current-focus marker and core resolves it from its
     // logical cursor or eligible observed foreground. No observed-focus
@@ -4468,6 +4513,7 @@ mod trailing_join_tests {
     type ArrivalCaptureAttemptKey = (String, u64, String, String, u64, u64, u64, u64);
 
     const UUID_1: &str = "A1B2C3D4-E5F6-47A8-B9C0-D1E2F3A4B5C6";
+    const UUID_2: &str = "B2C3D4E5-F6A7-48B9-C0D1-E2F3A4B5C6D7";
 
     fn output() -> OutputId {
         OutputId(crate::topology::output_key(1))
@@ -4504,6 +4550,51 @@ mod trailing_join_tests {
             skipped: Vec::new(),
             detached_spaces: std::collections::BTreeMap::new(),
         })
+    }
+
+    /// Cached topology shape for the send admission tests: one display row,
+    /// or two rows on two displays. The pinned revision matches the test
+    /// native context so the cache is fresh; nothing here reads native
+    /// state.
+    fn display_snapshot(two_displays: bool, revision: u64) -> crate::topology::TopologySnapshot {
+        use crate::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
+        let screen = |cg_id: u32, uuid: &str, x: f64| NsDisplay {
+            cg_id,
+            uuid: Some(uuid.to_owned()),
+            frame: DisplayRect {
+                x,
+                y: 0.0,
+                w: 1440.0,
+                h: 900.0,
+            },
+            visible: DisplayRect {
+                x,
+                y: 25.0,
+                w: 1440.0,
+                h: 875.0,
+            },
+            scale: 2.0,
+        };
+        let row = |uuid: &str, spaces: &[u64], current: u64| SlsDisplayRow {
+            identifier: Some(uuid.to_owned()),
+            spaces: spaces.to_vec(),
+            current: Some(current),
+        };
+        let mut snapshot = if two_displays {
+            crate::topology::build_snapshot(
+                &[screen(1, UUID_1, 0.0), screen(2, UUID_2, 1440.0)],
+                &[row(UUID_1, &[1], 1), row(UUID_2, &[277], 277)],
+                Some(true),
+            )
+        } else {
+            crate::topology::build_snapshot(
+                &[screen(1, UUID_1, 0.0)],
+                &[row(UUID_1, &[1, 277], 1)],
+                Some(true),
+            )
+        };
+        snapshot.revision = revision;
+        snapshot
     }
 
     fn test_shared(ctx: Arc<NativeContext>) -> Arc<Mutex<Shared>> {
@@ -11797,6 +11888,149 @@ mod trailing_join_tests {
             !lock_shared(&shared).select_pending.is_empty(),
             "armed production stores the trailing send claim"
         );
+    }
+
+    #[test]
+    fn cached_two_display_topology_refuses_send_before_core_with_one_display_control() {
+        // Dev trace 2026-12-01: Ctrl+Shift+2 on two displays was admitted
+        // by core as a send-and-follow transfer, then refused by the
+        // effect-side single-display rule, stranding it `transfer-in-flight`.
+        // The fresh cached display rows must refuse before command
+        // submission; one display still sends.
+        let send = || InputSemanticAction::WorkspaceSend {
+            index: 2,
+            follow: true,
+        };
+
+        // Positive control: one cached display row reaches the core.
+        {
+            let ctx = ctx();
+            let (mut session, mut retained, shared, inbox, focus_queue) =
+                harness(Arc::clone(&ctx), retained_send_subject());
+            bootstrap_observation(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                &ctx,
+            );
+            lock_shared(&shared).topology = Some(display_snapshot(false, ctx.revision));
+            let replies_before = lock_shared(&shared).diagnostics.core_replies.clone();
+            process_job(
+                EngineJob::InputAction {
+                    action: send(),
+                    trace_id: 0,
+                    intake_us: 0,
+                    enqueue_us: 0,
+                },
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            let guard = lock_shared(&shared);
+            assert_ne!(
+                guard.diagnostics.core_replies, replies_before,
+                "one cached display row still submits a core command"
+            );
+            assert!(
+                !guard
+                    .log
+                    .iter()
+                    .any(|entry| entry.outcome == "refused-send-single-display"),
+                "the single-display refusal never fires for one row"
+            );
+        }
+
+        // Two fresh cached display rows: refuse before the core sees the
+        // command, and report the rule plus the proven display count.
+        {
+            let ctx = ctx();
+            let (mut session, mut retained, shared, inbox, focus_queue) =
+                harness(Arc::clone(&ctx), retained_send_subject());
+            bootstrap_observation(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                &ctx,
+            );
+            let snapshot = display_snapshot(true, ctx.revision);
+            let (two_display_ctx, skipped) =
+                NativeContext::derive(&snapshot, &|_| Some(crate::ffi::SlsSpaceType::User));
+            assert!(
+                skipped.is_empty(),
+                "both displays derive usable domains: {skipped:?}"
+            );
+            {
+                let mut guard = lock_shared(&shared);
+                guard.topology = Some(snapshot);
+                guard.native_context = Some(Arc::new(two_display_ctx));
+            }
+            let (replies_before, refused_before, enqueued_before, transfers_before) = {
+                let guard = lock_shared(&shared);
+                (
+                    guard.diagnostics.core_replies.clone(),
+                    guard.diagnostics.input_select_refused,
+                    guard.diagnostics.input_select_enqueued,
+                    session.engine_mut().retained_transfers().len(),
+                )
+            };
+            process_job(
+                EngineJob::InputAction {
+                    action: send(),
+                    trace_id: 0,
+                    intake_us: 0,
+                    enqueue_us: 0,
+                },
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            let guard = lock_shared(&shared);
+            assert_eq!(
+                guard.diagnostics.core_replies, replies_before,
+                "the refusal precedes any core command submission"
+            );
+            assert_eq!(
+                guard.diagnostics.input_select_refused,
+                refused_before + 1,
+                "the single-display refusal is counted"
+            );
+            assert_eq!(
+                guard.diagnostics.input_select_enqueued, enqueued_before,
+                "no send claim is enqueued for the drain"
+            );
+            assert!(
+                guard.select_pending.is_empty(),
+                "no claim reaches the drain"
+            );
+            assert!(!guard.select_claim_pending, "no drain wake is published");
+            let entry = guard
+                .log
+                .iter()
+                .rev()
+                .find(|entry| entry.outcome == "refused-send-single-display")
+                .expect("the specific single-display refusal is logged");
+            assert_eq!(entry.kind, "input");
+            assert_eq!(
+                entry.count, 2,
+                "the log carries the proven display-row count"
+            );
+            drop(guard);
+            assert_eq!(
+                session.engine_mut().retained_transfers().len(),
+                transfers_before,
+                "no core transfer starts for the refused send"
+            );
+        }
     }
 
     /// The adapter no longer substitutes observed foreground or refuses an

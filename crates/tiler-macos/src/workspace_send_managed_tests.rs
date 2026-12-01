@@ -24,14 +24,15 @@ use crate::space_drag_transfer::{DragStep, PostCounts};
 use crate::workspace_select::SelectionSnapshot;
 use crate::workspace_send::{SendGates, bindings};
 use crate::workspace_send_effect::{
-    BlindRoot, ManagedSendTarget, SendEffectHandoff, SendEffectOutcome, SendFreshEvidence,
-    SendProofRefusal, TrailingPrepPins, TrailingPrepProof, TrailingSendRequest, prove_managed_send,
+    BlindRoot, ManagedSendTarget, OwnerRefusalObservation, PreCallDisplayRefusal,
+    SendEffectHandoff, SendEffectOutcome, SendFreshEvidence, SendProofRefusal, TrailingPrepPins,
+    TrailingPrepProof, TrailingSendRequest, prove_managed_send,
 };
 use crate::workspace_send_managed::{
     EFFECT_REFUSAL_DETAIL_CHARS, ManagedPostPermit, ManagedSendBackend, ManagedSendThread,
     authorize_managed_edge, classify_holder_chord_error, completion_for, execute_managed_send,
-    execute_managed_send_stay, execute_trailing_send, format_effect_refusal_line,
-    format_proof_refusal_reason, sanitize_refusal_detail,
+    execute_managed_send_stay, execute_trailing_send, format_display_refusal_reason,
+    format_effect_refusal_line, format_proof_refusal_reason, sanitize_refusal_detail,
 };
 
 const CG_CTRL: u64 = 0x0004_0000;
@@ -97,6 +98,10 @@ fn enabled_entry(desktop: u32) -> ShortcutEntry {
 struct FakeManaged {
     gates: SendGates,
     displays: Result<usize, String>,
+    /// Scripted display-gate no-call observation plus the exact
+    /// `(window, generation)` pins each observation read was made for.
+    owner_refusal: Option<OwnerRefusalObservation>,
+    owner_refusal_reads: Vec<(String, u64)>,
     snapshot: Result<SelectionSnapshot, String>,
     holders: HashMap<u32, ShortcutEntry>,
     fail_holder_reads: Vec<u32>,
@@ -207,6 +212,8 @@ impl FakeManaged {
         Self {
             gates: open_gates(),
             displays: Ok(1),
+            owner_refusal: None,
+            owner_refusal_reads: Vec::new(),
             snapshot: Ok(row()),
             holders,
             fail_holder_reads: Vec::new(),
@@ -318,6 +325,14 @@ impl ManagedSendBackend for FakeManaged {
             return next;
         }
         self.displays.clone()
+    }
+    fn owner_refusal_observation(
+        &mut self,
+        target: &ManagedSendTarget,
+    ) -> Option<OwnerRefusalObservation> {
+        self.owner_refusal_reads
+            .push((target.window().to_owned(), target.app_generation()));
+        self.owner_refusal.clone()
     }
     fn read_holder(&mut self, symbolic_id: u32) -> Result<ShortcutEntry, String> {
         if self.fail_holder_reads.contains(&symbolic_id) {
@@ -1052,6 +1067,145 @@ fn managed_holder_display_and_sid_refusals_post_nothing() {
 }
 
 #[test]
+fn managed_display_race_refusal_observes_exact_pinned_subject_with_zero_writes() {
+    // Dev race: core already admitted the send, then the fresh display read
+    // proves more than one row before any input. The gate still refuses, but
+    // the adapter must surface the backend's no-call observation only for
+    // the exact pinned window/lifetime/source, post nothing, and never turn
+    // it into a called receipt or a follow View call.
+    let pinned = target();
+    let exact = OwnerRefusalObservation {
+        window: "4242_7".to_owned(),
+        app_generation: 1,
+        space: 20,
+        output: OutputId("macos-display-1".to_owned()),
+    };
+    assert_eq!(
+        format_display_refusal_reason(
+            2,
+            &PreCallDisplayRefusal::from_observation(Some(exact.clone()), &pinned)
+        ),
+        "single-display rule: 2 displays; owner-refusal=still-at-source window=4242_7 generation=1 space=20 output=macos-display-1"
+    );
+
+    // Exact observation for the pinned subject: proven refusal, truthful
+    // uncalled setter, zero posts, and the read named exactly the pin. The
+    // typed marker rides the effect result (not only the log).
+    let handoff = SendEffectHandoff::new();
+    let mut backend = FakeManaged::new();
+    backend.displays = Ok(2);
+    backend.owner_refusal = Some(exact.clone());
+    let effect = execute_managed_send(&pinned, &mut backend, &handoff);
+    assert_eq!(effect.outcome, SendEffectOutcome::RefusedProven);
+    assert!(
+        effect.leg.is_none(),
+        "the raced refusal proves no arrival leg"
+    );
+    assert_eq!(
+        effect.setter,
+        FrameSetter::Refused,
+        "no native call is claimed"
+    );
+    assert_eq!(
+        effect.display_refusal,
+        Some(PreCallDisplayRefusal::Observed(exact.clone())),
+        "the effect carries the exact pinned-source refusal"
+    );
+    assert_eq!(backend.counts.total(), 0, "the raced refusal posts nothing");
+    assert_eq!(
+        backend.owner_refusal_reads,
+        vec![("4242_7".to_owned(), 1)],
+        "the observation is read for exactly the pinned subject and lifetime"
+    );
+
+    // Unknown stays unknown: no observation at all, then every wrong pin
+    // (previous operation's subject, relaunched lifetime, another Space, a
+    // foreign/destination output) is refused as proof and still writes zero.
+    assert_eq!(
+        format_display_refusal_reason(2, &PreCallDisplayRefusal::Unknown),
+        "single-display rule: 2 displays; owner-refusal=unknown"
+    );
+    for wrong in [
+        OwnerRefusalObservation {
+            window: "4242_9".to_owned(),
+            ..exact.clone()
+        },
+        OwnerRefusalObservation {
+            app_generation: 2,
+            ..exact.clone()
+        },
+        OwnerRefusalObservation {
+            space: 21,
+            ..exact.clone()
+        },
+        OwnerRefusalObservation {
+            output: OutputId("macos-display-2".to_owned()),
+            ..exact.clone()
+        },
+    ] {
+        assert_eq!(
+            format_display_refusal_reason(
+                2,
+                &PreCallDisplayRefusal::from_observation(Some(wrong.clone()), &pinned)
+            ),
+            "single-display rule: 2 displays; owner-refusal=unknown",
+            "a wrong or stale observation can never be this refusal's proof"
+        );
+        let handoff = SendEffectHandoff::new();
+        let mut backend = FakeManaged::new();
+        backend.displays = Ok(2);
+        backend.owner_refusal = Some(wrong);
+        let effect = execute_managed_send(&pinned, &mut backend, &handoff);
+        assert_eq!(effect.outcome, SendEffectOutcome::RefusedProven);
+        assert_eq!(effect.setter, FrameSetter::Refused);
+        assert_eq!(
+            effect.display_refusal,
+            Some(PreCallDisplayRefusal::Unknown),
+            "unreadable/foreign proof stays a distinguishable unknown refusal"
+        );
+        assert_eq!(backend.counts.total(), 0);
+    }
+    // No observation read exactly once even when the backend scripts none.
+    let handoff = SendEffectHandoff::new();
+    let mut backend = FakeManaged::new();
+    backend.displays = Ok(2);
+    let effect = execute_managed_send(&pinned, &mut backend, &handoff);
+    assert_eq!(effect.outcome, SendEffectOutcome::RefusedProven);
+    assert_eq!(
+        effect.display_refusal,
+        Some(PreCallDisplayRefusal::Unknown),
+        "no observation is still a distinguishable pre-call refusal"
+    );
+    assert_eq!(backend.counts.total(), 0);
+    assert_eq!(backend.owner_refusal_reads.len(), 1);
+
+    // The owner completion carries the same typed marker and drops the
+    // legacy member/view reads: the tile's staging boundary suppresses
+    // both receipts on exactly this marker (no called receipt, no follow
+    // View call), while normal completion/reread still stands.
+    let completion =
+        send_join_tests::execute_captured(&pinned, &mut FakeManaged::new(), |backend| {
+            backend.displays = Ok(2);
+            backend.owner_refusal = Some(exact.clone());
+        });
+    assert_eq!(
+        completion.display_refusal,
+        Some(PreCallDisplayRefusal::Observed(exact.clone())),
+        "the owner completion carries the typed pre-call refusal"
+    );
+    assert_eq!(
+        (
+            completion.pre_member,
+            completion.post_member,
+            completion.pre_view,
+            completion.post_view,
+        ),
+        (None, None, None, None),
+        "a pre-call display refusal stages no legacy member/view reads"
+    );
+}
+
+#[test]
 fn managed_mid_leg_focus_swap_stops_before_chord() {
     // Per-edge re-proof: leg-setup, move, down and dragged pass, then the
     // chord-down proof names a foreign window.
@@ -1415,6 +1569,7 @@ fn managed_second_operation_on_reused_backend_classifies_fresh() {
         outcome: first,
         leg,
         setter: first_setter,
+        ..
     } = execute_managed_send(&pinned, &mut backend, &handoff);
     assert_eq!(first, SendEffectOutcome::Applied);
     assert!(leg.is_some());
@@ -1430,6 +1585,7 @@ fn managed_second_operation_on_reused_backend_classifies_fresh() {
         outcome: second,
         leg,
         setter: second_setter,
+        ..
     } = execute_managed_send(&pinned, &mut backend, &handoff);
     assert_eq!(
         second,
@@ -2292,6 +2448,7 @@ fn stay_cancel_before_return_holds_without_select() {
         outcome,
         leg,
         setter,
+        ..
     } = execute_managed_send_stay(&pinned, STAY_SOURCE, Some("4242_7"), &mut backend, &handoff);
     assert!(handoff.cancel_requested(), "stop landed mid-settle");
     assert_eq!(outcome, SendEffectOutcome::PossiblyExecuted);
@@ -3957,7 +4114,7 @@ mod send_join_tests {
     /// runs after the pre-capture and before the effect, so a test can
     /// script mid-effect native behavior (delayed arrival, post-write
     /// unreadability) without disturbing the pre-write baseline.
-    fn execute_captured(
+    pub(super) fn execute_captured(
         target: &ManagedSendTarget,
         backend: &mut FakeManaged,
         arm: impl FnOnce(&mut FakeManaged),
@@ -3968,17 +4125,25 @@ mod send_join_tests {
         arm(backend);
         let lane = SendEffectHandoff::new();
         let effect = execute_managed_send(target, backend, &lane);
-        let (post_member, post_view) = match effect.leg.as_ref() {
-            Some(leg) => (single_sid(Some(leg.membership.clone())), Some(leg.current)),
-            None => (
-                single_sid(backend.read_membership()),
-                backend.read_current(),
-            ),
+        let (pre_member, pre_view, post_member, post_view) = if effect.display_refusal.is_some() {
+            // Mirror the owner: a pre-call display refusal has no member or
+            // follow-view call to read back, so stage no legacy reads.
+            (None, None, None, None)
+        } else {
+            let (post_member, post_view) = match effect.leg.as_ref() {
+                Some(leg) => (single_sid(Some(leg.membership.clone())), Some(leg.current)),
+                None => (
+                    single_sid(backend.read_membership()),
+                    backend.read_current(),
+                ),
+            };
+            (pre_member, pre_view, post_member, post_view)
         };
         completion_for_with_reads(
             target,
             effect.setter,
             effect.outcome,
+            effect.display_refusal,
             None,
             pre_member,
             post_member,

@@ -3894,19 +3894,26 @@ mod native {
                 );
                 // The setter is the owner's raw write-boundary truth, staged
                 // verbatim — never re-derived here from the arrival outcome.
-                handle.report_send_outcome(
-                    settle.target.operation_id(),
-                    Some(settle.target.source().output.0.as_str()),
-                    settle.setter,
-                    settle.pre_member,
-                    settle.post_member,
-                    settle.pre_view,
-                    settle.post_view,
-                    settle
-                        .baseline
-                        .map(crate::runtime_types::SelectPhysical::Desktop),
-                    settle.follow_view_operation.as_deref(),
-                );
+                // A distinguishable pre-call display refusal means the gate
+                // refused before any native post: there is no member call and
+                // no follow View call, so suppress both legacy receipts at
+                // this staging boundary. The typed refusal already rides the
+                // settle; normal completion/reread above still stands.
+                if settle.display_refusal.is_none() {
+                    handle.report_send_outcome(
+                        settle.target.operation_id(),
+                        Some(settle.target.source().output.0.as_str()),
+                        settle.setter,
+                        settle.pre_member,
+                        settle.post_member,
+                        settle.pre_view,
+                        settle.post_view,
+                        settle
+                            .baseline
+                            .map(crate::runtime_types::SelectPhysical::Desktop),
+                        settle.follow_view_operation.as_deref(),
+                    );
+                }
             }
             // Proof-less trailing completions (preparation refused or was
             // cancelled before binding): feedback-only settlement under the
@@ -4683,19 +4690,26 @@ mod native {
                         settle.target.target_sid(),
                         outcome,
                     );
-                    handle.report_send_outcome(
-                        settle.target.operation_id(),
-                        Some(settle.target.source().output.0.as_str()),
-                        settle.setter,
-                        settle.pre_member,
-                        settle.post_member,
-                        settle.pre_view,
-                        settle.post_view,
-                        settle
-                            .baseline
-                            .map(crate::runtime_types::SelectPhysical::Desktop),
-                        settle.follow_view_operation.as_deref(),
-                    );
+                    // A distinguishable pre-call display refusal means the
+                    // gate refused before any native post: no member call and
+                    // no follow View call fired, so suppress both legacy
+                    // receipts at this staging boundary too. The typed refusal
+                    // rides the settle; local trailing adoption above stands.
+                    if settle.display_refusal.is_none() {
+                        handle.report_send_outcome(
+                            settle.target.operation_id(),
+                            Some(settle.target.source().output.0.as_str()),
+                            settle.setter,
+                            settle.pre_member,
+                            settle.post_member,
+                            settle.pre_view,
+                            settle.post_view,
+                            settle
+                                .baseline
+                                .map(crate::runtime_types::SelectPhysical::Desktop),
+                            settle.follow_view_operation.as_deref(),
+                        );
+                    }
                 }
                 crate::workspace_send::ShutdownOutcome::TrailingRefusal(refusal) => {
                     // Preparation never bound a target: feedback-only
@@ -5621,6 +5635,7 @@ mod native {
                     follow: pinned.follow(),
                     setter: tiler_core::world_report::FrameSetter::Accepted,
                     outcome: crate::workspace_send_effect::SendEffectOutcome::Applied,
+                    display_refusal: None,
                     trailing: None,
                     pre_member: None,
                     post_member: None,

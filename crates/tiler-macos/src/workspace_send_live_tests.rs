@@ -2354,6 +2354,7 @@ fn fixture_gate_denied_drag_destination_refuses_with_zero_posts() {
         outcome,
         leg,
         setter,
+        ..
     } = execute_managed_send(&target, &mut backend, &lane);
     assert_eq!(outcome, SendEffectOutcome::RefusedProven);
     assert!(leg.is_none());

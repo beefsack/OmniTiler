@@ -34,7 +34,8 @@ use crate::synth::HidMouseKind;
 use crate::workspace_select::SelectionSnapshot;
 use crate::workspace_send::SendGates;
 use crate::workspace_send_effect::{
-    BlindRoot, ManagedSendTarget, SendFreshEvidence, TrailingPrepPins, TrailingPrepProof,
+    BlindRoot, ManagedSendTarget, OwnerRefusalObservation, SendFreshEvidence, TrailingPrepPins,
+    TrailingPrepProof,
 };
 use crate::workspace_send_managed::{ManagedPostPermit, ManagedSendBackend, ManagedSendThread};
 
@@ -102,6 +103,20 @@ pub trait SendNativeReaders: Send {
     fn read_holder(&mut self, symbolic_id: u32) -> Result<ShortcutEntry, String>;
     /// Fresh SLS Space membership for one window id (`Err` = unknown).
     fn subject_spaces(&mut self, wid: u32) -> Result<Vec<u64>, String>;
+    /// Fresh no-call observation for the pre-input display-gate refusal:
+    /// the exact pinned subject's engine generation and homing source must
+    /// equal admission, its native membership must be exactly its pinned
+    /// source Space, and that Space must sit exactly once in the pinned
+    /// source output's fresh row (unique display UUID join). Nothing is
+    /// written and no revision must survive (the display race may move
+    /// it). Default unknown so scripted readers never fabricate one.
+    fn owner_refusal_observation(
+        &mut self,
+        target: &ManagedSendTarget,
+    ) -> Option<OwnerRefusalObservation> {
+        let _ = target;
+        None
+    }
     /// Fresh AX subject state (frame, fullscreen, minimized).
     fn subject_ax(&mut self, pid: u32, wid: u32) -> AxSubjectState;
     /// Fresh selected-focus identity (PID plus focused window, if any).
@@ -325,6 +340,56 @@ impl SendNativeReaders for OsSendReaders {
     }
     fn subject_spaces(&mut self, wid: u32) -> Result<Vec<u64>, String> {
         crate::spaces::window_spaces(wid).map_err(|e| e.to_string())
+    }
+    fn owner_refusal_observation(
+        &mut self,
+        target: &ManagedSendTarget,
+    ) -> Option<OwnerRefusalObservation> {
+        // Engine authority first: the exact subject lifetime and its homing
+        // source must still be the admission pins. The retained revision is
+        // deliberately ignored - a display race can move it without the
+        // subject leaving its source.
+        let crate::runtime_core::EngineFactsRead::Managed(facts) =
+            self.engine_facts(target.window())
+        else {
+            return None;
+        };
+        if facts.generation != target.app_generation() || facts.source != *target.source() {
+            return None;
+        }
+        // Native membership must name exactly the pinned source Space.
+        let spaces = self.subject_spaces(target.wid()).ok()?;
+        let [space] = spaces.as_slice() else {
+            return None;
+        };
+        if crate::topology::workspace_key(*space) != target.source().workspace.0 {
+            return None;
+        }
+        // Output attribution over the published display geometries plus
+        // exact fresh rows: one display for the pinned source output, one
+        // row for its managed UUID, and that row carrying the Space once.
+        // Absent/unreadable/ambiguous attribution stays unknown.
+        let published = self.handle.published_display_inputs()?;
+        if published.separate != Some(true) {
+            return None;
+        }
+        let rows = crate::ffi::sls_display_rows().ok()?;
+        let (index, _, _) = crate::topology::display_index_for_output(
+            &published.displays,
+            &rows,
+            target.source().output.0.as_str(),
+        )
+        .ok()?;
+        let row = rows.get(index)?;
+        if row.spaces.iter().filter(|sid| **sid == *space).count() != 1 {
+            return None;
+        }
+        Some(OwnerRefusalObservation {
+            window: target.window().to_owned(),
+            app_generation: facts.generation,
+            space: *space,
+            output: target.source().output.clone(),
+        })
     }
     fn subject_ax(&mut self, pid: u32, wid: u32) -> AxSubjectState {
         read_ax_subject_state(pid, wid)
@@ -1208,6 +1273,15 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
     }
     fn display_count(&mut self) -> Result<usize, String> {
         self.readers.display_count()
+    }
+    fn owner_refusal_observation(
+        &mut self,
+        target: &ManagedSendTarget,
+    ) -> Option<OwnerRefusalObservation> {
+        // Read for exactly the passed pin, never the retained `subject`
+        // (set only by `fresh_evidence`, possibly absent or a previous
+        // operation's). The display gate runs before any evidence read.
+        self.readers.owner_refusal_observation(target)
     }
     fn read_holder(&mut self, symbolic_id: u32) -> Result<ShortcutEntry, String> {
         self.readers.read_holder(symbolic_id)
