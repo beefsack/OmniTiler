@@ -1041,6 +1041,7 @@ fn run_fixture_case(
     #[cfg(target_os = "macos")]
     if burst.is_some() {
         leg.keep_product_launch_evidence();
+        leg.require_shell_presentation();
     }
     // From here every failure runs the teardown: finish consumes the leg.
     let outcome = run_leg_body(&mut leg, opts, fixture_bundle, detached_role);
@@ -1834,6 +1835,18 @@ fn run_leg_body_macos(
             .to_string(),
         ));
     }
+    // Burst-only post-setup shell-presentation checkpoint: the owned-Desktop
+    // proof above covers logical current/membership/focus only. Refuse
+    // before the product launches or the burst dispatches when the shell
+    // presentation on every joined display is not affirmatively readable.
+    // The blocking receipt is retained by the burst failure path.
+    let burst_presentation = if burst.is_some() {
+        Some(crate::fixture_presentation::check(
+            crate::fixture_presentation::Checkpoint::PostSetup,
+        )?)
+    } else {
+        None
+    };
     // Executed return probe before any space-mutating chord, and before
     // the product starts (fewer moving parts during the proof; the holder
     // baseline captured at begin still precedes the Authentic ensure).
@@ -1939,7 +1952,7 @@ fn run_leg_body_macos(
         }
     }
     if let (Some(placement), Some(windows)) = (socket_placement, socket_windows) {
-        let report = crate::fixture_socket_burst::run(
+        let mut report = crate::fixture_socket_burst::run(
             leg,
             &fixture,
             &nonce,
@@ -1947,6 +1960,9 @@ fn run_leg_body_macos(
             &product_dir.join("stderr.log"),
             windows,
         )?;
+        if let Some(presentation) = burst_presentation {
+            report["shell_presentation"] = presentation;
+        }
         return Ok(LegReports {
             chords: vec![report],
             hover_probe: None,
@@ -2042,7 +2058,7 @@ fn run_leg_body_macos(
     // Any refusal inside the arm stops without retry; the leg teardown still
     // owns the Space, windows, product stop and source restore.
     if let Some((windows, actions)) = frame_burst {
-        let report = crate::fixture_burst::run(
+        let mut report = crate::fixture_burst::run(
             &driver,
             parsed.pid,
             &joined,
@@ -2051,6 +2067,9 @@ fn run_leg_body_macos(
             windows,
             actions,
         )?;
+        if let Some(presentation) = burst_presentation {
+            report["shell_presentation"] = presentation;
+        }
         return Ok(LegReports {
             chords: vec![report],
             hover_probe: None,

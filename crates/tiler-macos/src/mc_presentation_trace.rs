@@ -40,7 +40,7 @@ const AFTER_ARRIVAL_MS: u64 = 2_000;
 /// Exact wallpaper agent bundle and executable; owner names and titles are
 /// never read. The executable covers builds where the agent is not in the
 /// running-application table.
-const WALLPAPER_AGENT_BUNDLE: &str = "com.apple.wallpaper.agent";
+pub(crate) const WALLPAPER_AGENT_BUNDLE: &str = "com.apple.wallpaper.agent";
 const WALLPAPER_AGENT_EXE: &str =
     "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent";
 
@@ -306,7 +306,7 @@ impl Presence {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellState {
+pub(crate) enum ShellState {
     Onscreen,
     Offscreen,
     Absent,
@@ -314,7 +314,7 @@ enum ShellState {
 }
 
 impl ShellState {
-    fn token(self) -> &'static str {
+    pub(crate) fn token(self) -> &'static str {
         match self {
             Self::Onscreen => "onscreen",
             Self::Offscreen => "offscreen",
@@ -678,9 +678,9 @@ fn menu_bar_layer() -> i32 {
 /// (the WindowServer menu bar has no bundle), and normalized only for the
 /// exact compositor identity.
 #[cfg(target_os = "macos")]
-struct OwnerFacts {
-    bundle: Option<String>,
-    exe: Option<String>,
+pub(crate) struct OwnerFacts {
+    pub(crate) bundle: Option<String>,
+    pub(crate) exe: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -715,11 +715,20 @@ fn shell_states(
     windows: &[crate::ffi::CgWindowBasic],
     display: Rect,
 ) -> (ShellState, ShellState, ShellState) {
-    let on_target: Vec<&crate::ffi::CgWindowBasic> = windows
+    let facts = owner_facts(windows, display);
+    shell_states_from(windows, display.into(), &facts)
+}
+
+/// Read-only owner facts for the windows intersecting one display. Bundle
+/// first; the executable only when the bundle is unreadable (the
+/// WindowServer menu bar has no bundle).
+#[cfg(target_os = "macos")]
+fn owner_facts(windows: &[crate::ffi::CgWindowBasic], display: Rect) -> BTreeMap<u32, OwnerFacts> {
+    let pids: BTreeSet<u32> = windows
         .iter()
         .filter(|window| display.intersects(Rect::from(window.bounds)))
+        .map(|window| window.pid)
         .collect();
-    let pids: BTreeSet<u32> = on_target.iter().map(|window| window.pid).collect();
     let bundles: BTreeMap<i32, String> = crate::ffi::running_apps()
         .into_iter()
         .filter(|(_, bundle)| !bundle.is_empty())
@@ -736,6 +745,23 @@ fn shell_states(
         };
         facts.insert(pid, OwnerFacts { bundle, exe });
     }
+    facts
+}
+
+/// Pure classification over an already-read inventory plus exact per-PID
+/// owner facts. Offline tests supply both directly; the live path uses the
+/// same function through [`owner_facts`].
+#[cfg(target_os = "macos")]
+pub(crate) fn shell_states_from(
+    windows: &[crate::ffi::CgWindowBasic],
+    display: crate::ffi::CgBounds,
+    facts: &BTreeMap<u32, OwnerFacts>,
+) -> (ShellState, ShellState, ShellState) {
+    let display = Rect::from(display);
+    let on_target: Vec<&crate::ffi::CgWindowBasic> = windows
+        .iter()
+        .filter(|window| display.intersects(Rect::from(window.bounds)))
+        .collect();
     let menu_level = menu_bar_layer();
     let samples: Vec<ShellWindowSample> = on_target
         .iter()
@@ -755,6 +781,16 @@ fn shell_states(
         shell_state(&samples, ShellRole::FinderDesktop),
         shell_state(&samples, ShellRole::MenuBar),
     )
+}
+
+/// Live shell-role read for one display against one shared inventory: the
+/// exact reader the pinned trace uses, without the sampler.
+#[cfg(target_os = "macos")]
+pub(crate) fn shell_states_for(
+    windows: &[crate::ffi::CgWindowBasic],
+    display: crate::ffi::CgBounds,
+) -> (ShellState, ShellState, ShellState) {
+    shell_states(windows, Rect::from(display))
 }
 
 #[cfg(target_os = "macos")]

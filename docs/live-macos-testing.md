@@ -373,7 +373,10 @@ retained product trace. A stable native frame is not necessarily an exact
 tile. Check per-leg fence causes, partial results, stale-observation replies,
 off-target or missing windows, overlap, and movement after first reaching a
 target. Treat clean restoration and frame convergence as separate results.
-A setup, presentation, or restoration failure stops further legs.
+Require affirmative shell presentation on every display after owned-Desktop
+setup and again after teardown; a matching current Space ID alone does not
+rule out a blank display. A setup, presentation, or restoration failure
+stops further legs.
 
 ## TCC, Signing, And Permission Experiments
 

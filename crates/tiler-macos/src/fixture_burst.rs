@@ -197,7 +197,7 @@ fn read_population(pid: u32, population: &OwnedPopulation) -> Result<Vec<BurstWi
                 bounds: list
                     .iter()
                     .find(|window| window.wid == *wid && window.pid == pid)
-                    .map(&frame),
+                    .map(frame),
             })
             .collect()),
         OwnedPopulation::OpenLayerZeroOnscreen => {

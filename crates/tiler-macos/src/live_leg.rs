@@ -348,6 +348,11 @@ pub struct TeardownReport {
     /// receipt. Empty when the clean completed leg removed the run directory
     /// or when no evidence file exists.
     pub evidence_retained: Vec<String>,
+    /// Burst-only post-teardown shell-presentation checkpoint: per-display
+    /// wallpaper/Finder/menu-bar evidence plus the session lock and outcome.
+    /// Absent for ordinary legs; `outcome` must be `proven` for a burst's
+    /// blocking receipt to clear.
+    pub shell_presentation: Option<serde_json::Value>,
 }
 
 /// Receipt disposition for one teardown pipeline run. An explicit finish may
@@ -1101,6 +1106,10 @@ pub struct LiveLeg<'a, T: LegTransport> {
     /// restart controller on a refused or failed restart; a clean completed
     /// leg keeps the existing full removal instead.
     retain_product_evidence: bool,
+    /// Burst-only: require the post-teardown shell-presentation proof before
+    /// the blocking receipt may clear. Set by the controller's burst arms;
+    /// never by ordinary legs.
+    shell_presentation_required: bool,
 }
 
 impl<'a, T: LegTransport> std::fmt::Debug for LiveLeg<'a, T> {
@@ -1162,6 +1171,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             owned_pids: Vec::new(),
             product_outcome: None,
             retain_product_evidence: false,
+            shell_presentation_required: false,
         })
     }
 
@@ -1424,6 +1434,14 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     pub(crate) fn note_detached_acceptance(&mut self) {
         self.detached_acceptance_cleanup = true;
         self.retain_product_evidence = true;
+    }
+
+    /// Burst-only: require the post-teardown shell-presentation proof. The
+    /// logical restoration cannot prove the shell composited the restored
+    /// desktops, so a burst leg refuses to clear its receipt without it.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn require_shell_presentation(&mut self) {
+        self.shell_presentation_required = true;
     }
 
     fn stop_product_cleanly(&mut self, unproven: &str) -> Result<(), String> {
@@ -2219,6 +2237,32 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 ));
             }
         }
+        // 8b. Burst-only shell presentation: the logical restore above
+        // cannot prove the shell composited the restored desktops. This is
+        // the final checkpoint, so it re-reads the session lock as well.
+        // A refusal is safety residue: the report keeps its exact
+        // per-display evidence and the blocking receipt stays.
+        let mut shell_presentation = None;
+        let mut presentation_proven = true;
+        if self.shell_presentation_required {
+            match crate::fixture_presentation::check(
+                crate::fixture_presentation::Checkpoint::PostTeardown,
+            ) {
+                Ok(evidence) => shell_presentation = Some(evidence),
+                Err((_, body)) => {
+                    let value = serde_json::from_str::<serde_json::Value>(&body)
+                        .unwrap_or(serde_json::Value::String(body));
+                    let detail = value
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("shell presentation refused")
+                        .to_owned();
+                    residue.push(format!("shell presentation post-teardown: {detail}"));
+                    shell_presentation = Some(value);
+                    presentation_proven = false;
+                }
+            }
+        }
         // 9. Receipt and evidence: a clean full restoration (including the
         // reaped awake companion) removes the blocking receipt. Non-evidence
         // cleanup runs first, so a cleanup refusal leaves real residue *and*
@@ -2233,6 +2277,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             && pointer_restored != Some(false)
             && !mismatches.iter().any(BaselineMismatch::is_blocking)
             && caffeinate_reaped
+            && presentation_proven
             && residue.is_empty();
         let mut receipt_retained = true;
         if receipt_policy == ReceiptPolicy::RemoveWhenRestored && restored_clean {
@@ -2259,6 +2304,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             receipt_retained,
             product_outcome: self.product_outcome.clone(),
             evidence_retained,
+            shell_presentation,
         };
         if !restored_clean || receipt_retained || !report.residue.is_empty() {
             report.receipt_retained = true;
@@ -2279,6 +2325,9 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             && !report.mismatches.iter().any(BaselineMismatch::is_blocking)
             && report.caffeinate_reaped
             && report.residue.is_empty()
+            && report.shell_presentation.as_ref().is_none_or(|evidence| {
+                evidence.get("outcome").and_then(serde_json::Value::as_str) == Some("proven")
+            })
             && !report.receipt_retained;
         if !clean {
             return Err((
@@ -2296,6 +2345,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                     "receipt_retained": report.receipt_retained,
                     "product_outcome": report.product_outcome,
                     "evidence_retained": report.evidence_retained,
+                    "shell_presentation": report.shell_presentation,
                 })
                 .to_string(),
             ));
@@ -3494,6 +3544,7 @@ mod tests {
             receipt_retained: true,
             product_outcome: None,
             evidence_retained: Vec::new(),
+            shell_presentation: None,
         };
         let flat = serde_json::to_string(&report).expect("report flattens");
         for leaked in [
