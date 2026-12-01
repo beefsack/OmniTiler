@@ -21,6 +21,7 @@
 //! driver path lives here.
 
 use crate::config::ProbeModifier;
+use crate::fixture_burst::BurstKind;
 use crate::fixture_owned_space::{
     OneSendPin, PlacementWait, PostOnlyOwnedSpace, WindowMembership, await_joined_on_owned_space,
     establish_post_only_owned_space, pin_one_send, plan_owned_destinations,
@@ -104,12 +105,17 @@ pub(crate) enum BurstMode {
         windows: usize,
         main_only: bool,
     },
-    Chords(usize, usize),
+    Chords {
+        kind: BurstKind,
+        windows: usize,
+        actions: usize,
+    },
 }
 
 pub(crate) fn burst_mode(chord: &str) -> Option<BurstMode> {
     use crate::fixture_burst::{
-        BURST_ACTIONS, BURST_MAX_ACTIONS, BURST_MAX_WINDOWS, BURST_WINDOWS, FRAME_BURST_CHORD,
+        BURST_ACTIONS, BURST_MAX_ACTIONS, BURST_MAX_WINDOWS, BURST_WINDOWS, FOCUS_BURST_CHORD,
+        FRAME_BURST_CHORD,
     };
     match chord {
         "socket-burst" => Some(BurstMode::Socket {
@@ -127,8 +133,21 @@ pub(crate) fn burst_mode(chord: &str) -> Option<BurstMode> {
             windows: BURST_MAX_WINDOWS,
             main_only: false,
         }),
-        FRAME_BURST_CHORD => Some(BurstMode::Chords(BURST_WINDOWS, BURST_ACTIONS)),
-        "frame-burst-wide" => Some(BurstMode::Chords(BURST_MAX_WINDOWS, BURST_MAX_ACTIONS)),
+        FRAME_BURST_CHORD => Some(BurstMode::Chords {
+            kind: BurstKind::Move,
+            windows: BURST_WINDOWS,
+            actions: BURST_ACTIONS,
+        }),
+        FOCUS_BURST_CHORD => Some(BurstMode::Chords {
+            kind: BurstKind::Focus,
+            windows: BURST_WINDOWS,
+            actions: BURST_ACTIONS,
+        }),
+        "frame-burst-wide" => Some(BurstMode::Chords {
+            kind: BurstKind::Move,
+            windows: BURST_MAX_WINDOWS,
+            actions: BURST_MAX_ACTIONS,
+        }),
         _ => None,
     }
 }
@@ -1557,7 +1576,11 @@ fn run_leg_body_macos(
         _ => None,
     };
     let frame_burst = match burst {
-        Some(BurstMode::Chords(windows, actions)) => Some((windows, actions)),
+        Some(BurstMode::Chords {
+            kind,
+            windows,
+            actions,
+        }) => Some((kind, windows, actions)),
         _ => None,
     };
     // Burst-only pre-setup shell presentation: captured before the owned
@@ -1686,7 +1709,7 @@ fn run_leg_body_macos(
     // Owned windows: one caller per chord, spawned through the control
     // socket, then joined to native window IDs before anything posts.
     // Registration precedes action: unjoined callers refuse with no posts.
-    let window_count = frame_burst.map_or(opts.chords.len(), |(windows, _)| windows);
+    let window_count = frame_burst.map_or(opts.chords.len(), |(_, windows, _)| windows);
     let callers: Vec<String> = (0..window_count).map(|i| format!("w{i}")).collect();
     let apply_send = opts.chords.as_slice() == [APPLY_SEND_CHORD];
     let needs_probe = !apply_send
@@ -1700,9 +1723,9 @@ fn run_leg_body_macos(
     // proves the teardown restore), then the fresh row/inventory, the single
     // append, and the switch. Mixed or space-mutating legs keep the existing
     // ordering below exactly.
-    // The controller-only frame-burst alias is not in the post vocabulary:
-    // it is a post-only arm by construction (every action is a directional
-    // move chord, which the driver admits under the same PostOnly scope).
+    // The controller-only burst aliases are not in the post vocabulary:
+    // they are post-only arms by construction (every action is a directional
+    // chord, which the driver admits under the same PostOnly scope).
     let post_only = frame_burst.is_some()
         || (!opts.chords.is_empty()
             && opts
@@ -2107,12 +2130,14 @@ fn run_leg_body_macos(
             corrupt_store: None,
         });
     }
-    // Diagnostic frame burst: six owned windows, two bounded move series,
+    // Diagnostic frame burst: six owned windows, two bounded directional
+    // series (moves, or guarded focus with one typed pre-edge reselection),
     // independent title-free CG readback, raw trace offsets in the report.
     // Any refusal inside the arm stops without retry; the leg teardown still
     // owns the Space, windows, product stop and source restore.
-    if let Some((windows, actions)) = frame_burst {
+    if let Some((kind, windows, actions)) = frame_burst {
         let mut report = crate::fixture_burst::run(
+            kind,
             &driver,
             parsed.pid,
             &joined,

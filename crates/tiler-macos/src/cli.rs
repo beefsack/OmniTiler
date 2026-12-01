@@ -725,10 +725,12 @@ pub fn help_text() -> String {
               \x20 \x20 use --chord detached-focus-stay alone under Authentic\n\
               \x20 \x20 for main-display Up/Down retention without a vertical neighbor;\n\
               \x20 \x20 use socket-burst alone for two-display fixture churn with no tap,\n\
-              \x20 \x20 or frame-burst alone for guarded directional move chords;\n\
-              \x20 \x20 both use 0ms and 25ms dispatch gaps, independent native\n\
-              \x20 \x20 frame sampling and retained product trace. The -wide variants\n\
-              \x20 \x20 increase the window count. Burst arms refuse --hover-probe,\n\
+              \x20 \x20 frame-burst alone for guarded directional move chords, or\n\
+              \x20 \x20 focus-burst alone for guarded directional focus with one\n\
+              \x20 \x20 typed pre-edge reselection on a same-lifetime focus handoff;\n\
+              \x20 \x20 both chord bursts use 0ms and 25ms dispatch gaps, independent\n\
+              \x20 \x20 native frame sampling and retained product trace. The -wide\n\
+              \x20 \x20 variants increase the window count. Burst arms refuse --hover-probe,\n\
               \x20 \x20 --corrupt-intent-store and --focus-follows-cursor)\n\
               \x20 fixture-restart --mode m3|m4 --signer REQUIREMENT [--windows N] [--floats N] [--seconds N] [--preset compatible|authentic]\n\
               \x20 \x20 (development-only guarded two-launch controller: one\n\

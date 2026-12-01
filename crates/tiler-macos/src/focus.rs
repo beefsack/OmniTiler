@@ -85,6 +85,52 @@ impl std::fmt::Display for FocusError {
 
 impl std::error::Error for FocusError {}
 
+/// Crate-private typed result of one selected-oracle read. Public
+/// [`read_agreement`] maps both variants back to the exact `FocusError` it
+/// always returned; only the fixture controller consumes the typed WID
+/// mismatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FocusReadError {
+    /// Pure same-PID selected-WID handoff: every other agreement gate held
+    /// (workspace/SLPS/AX PID equality and the requested target's CG
+    /// ownership) while the direct selected window is this observed
+    /// nonzero WID, different from the requested one.
+    WidMismatch {
+        observed_wid: u32,
+        disagreement: FocusError,
+    },
+    /// Every other refusal, unchanged.
+    Refused(FocusError),
+}
+
+impl FocusReadError {
+    pub(crate) fn into_focus_error(self) -> FocusError {
+        match self {
+            Self::WidMismatch { disagreement, .. } | Self::Refused(disagreement) => disagreement,
+        }
+    }
+}
+
+/// Pure typed classification of a selected-oracle disagreement over plain
+/// data. Returns the observed WID only when every non-selected agreement
+/// gate held (same workspace/SLPS/AX PID, requested WID CG-owned) and the
+/// selected WID is a different nonzero value. Any other disagreement stays
+/// untyped. Unit-tested; no desktop effect.
+fn typed_wid_mismatch(
+    want_pid: i32,
+    want_wid: u32,
+    ws_pid: i32,
+    slps_pid: i32,
+    ax_pid: i32,
+    ax_wid: Option<u32>,
+    cg_owned: bool,
+) -> Option<u32> {
+    if ws_pid != want_pid || slps_pid != want_pid || ax_pid != want_pid || !cg_owned {
+        return None;
+    }
+    ax_wid.filter(|observed| *observed != 0 && *observed != want_wid)
+}
+
 /// One SLPS dispatch (actuation only, never effect evidence).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FocusDispatch {
@@ -392,26 +438,45 @@ pub fn verify_original_currency(original: &OriginalPreimage) -> Result<(), Focus
 /// CG ownership; otherwise `Err` naming the mismatch. The system-wide AX
 /// read never participates; `AXFrontmost` never gates.
 pub fn read_agreement(want_pid: u32, want_wid: u32) -> Result<FocusAgreement, FocusError> {
+    read_agreement_typed(want_pid, want_wid).map_err(FocusReadError::into_focus_error)
+}
+
+/// One canonical selected-oracle read returning the public error unchanged
+/// for every caller, plus the crate-private typed WID mismatch used by the
+/// fixture focus burst. Native reads and their ordering are identical to
+/// [`read_agreement`]; no extra probe is added.
+pub(crate) fn read_agreement_typed(
+    want_pid: u32,
+    want_wid: u32,
+) -> Result<FocusAgreement, FocusReadError> {
     if want_pid <= 1 {
-        return Err(FocusError::Invalid(format!(
+        return Err(FocusReadError::Refused(FocusError::Invalid(format!(
             "refusing reserved pid {want_pid}"
-        )));
+        ))));
     }
     if want_wid == 0 {
-        return Err(FocusError::Invalid("refusing window id 0".to_owned()));
+        return Err(FocusReadError::Refused(FocusError::Invalid(
+            "refusing window id 0".to_owned(),
+        )));
     }
     // Exact comparison without a lossy `u32 as i32` cast.
-    let want_pid_i32 = i32::try_from(want_pid)
-        .map_err(|_| FocusError::Invalid(format!("pid {want_pid} out of range")))?;
-    let (ws_pid, ws_bundle) = crate::ffi::frontmost_app()
-        .ok_or_else(|| FocusError::System("frontmost unreadable".to_owned()))?;
+    let want_pid_i32 = i32::try_from(want_pid).map_err(|_| {
+        FocusReadError::Refused(FocusError::Invalid(format!("pid {want_pid} out of range")))
+    })?;
+    let (ws_pid, ws_bundle) = crate::ffi::frontmost_app().ok_or_else(|| {
+        FocusReadError::Refused(FocusError::System("frontmost unreadable".to_owned()))
+    })?;
     // Selected production read: SLPS foreground plus the direct per-app
     // window legs. The experimental diagnostic fallback (behind
     // `focus-diagnose --fallback`) and the raw system-wide read never feed
     // agreement.
-    let slps_pid = crate::ffi::slps_front_pid().map_err(FocusError::System)?;
-    let selected = crate::ffi::ax_selected_focus_evidence()
-        .map_err(|cause| FocusError::System(format!("selected focus unreadable ({cause})")))?;
+    let slps_pid =
+        crate::ffi::slps_front_pid().map_err(|e| FocusReadError::Refused(FocusError::System(e)))?;
+    let selected = crate::ffi::ax_selected_focus_evidence().map_err(|cause| {
+        FocusReadError::Refused(FocusError::System(format!(
+            "selected focus unreadable ({cause})"
+        )))
+    })?;
     let (ax_pid, ax_wid) = (selected.pid, selected.wid);
     let evidence_route = selected.route.as_str().to_owned();
     let cg_owned = crate::cg::verify_wid_owned_by_pid(want_pid, want_wid).is_ok()
@@ -440,9 +505,24 @@ pub fn read_agreement(want_pid: u32, want_wid: u32) -> Result<FocusAgreement, Fo
     if agreed {
         Ok(agreement)
     } else {
-        Err(FocusError::Disagreement(format!(
+        let disagreement = FocusError::Disagreement(format!(
             "want pid {want_pid} wid {want_wid}, have slps {slps_pid} workspace {ws_pid} AX ({ax_pid},{ax_wid:?}) cg_owned={cg_owned} route={evidence_route}"
-        )))
+        ));
+        match typed_wid_mismatch(
+            want_pid_i32,
+            want_wid,
+            ws_pid,
+            slps_pid,
+            ax_pid,
+            ax_wid,
+            cg_owned,
+        ) {
+            Some(observed_wid) => Err(FocusReadError::WidMismatch {
+                observed_wid,
+                disagreement,
+            }),
+            None => Err(FocusReadError::Refused(disagreement)),
+        }
     }
 }
 
@@ -1399,6 +1479,55 @@ mod tests {
             read_agreement(4242, 0).unwrap_err(),
             FocusError::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn typed_wid_mismatch_requires_every_other_gate_and_a_different_wid() {
+        // Pure classification only; no FFI, no desktop effect.
+        assert_eq!(
+            typed_wid_mismatch(4242, 7, 4242, 4242, 4242, Some(9), true),
+            Some(9)
+        );
+        assert_eq!(
+            typed_wid_mismatch(4242, 7, 9, 4242, 4242, Some(9), true),
+            None
+        );
+        assert_eq!(
+            typed_wid_mismatch(4242, 7, 4242, 9, 4242, Some(9), true),
+            None
+        );
+        assert_eq!(
+            typed_wid_mismatch(4242, 7, 4242, 4242, 9, Some(9), true),
+            None
+        );
+        assert_eq!(
+            typed_wid_mismatch(4242, 7, 4242, 4242, 4242, Some(9), false),
+            None
+        );
+        assert_eq!(
+            typed_wid_mismatch(4242, 7, 4242, 4242, 4242, Some(7), true),
+            None
+        );
+        assert_eq!(
+            typed_wid_mismatch(4242, 7, 4242, 4242, 4242, Some(0), true),
+            None
+        );
+        assert_eq!(
+            typed_wid_mismatch(4242, 7, 4242, 4242, 4242, None, true),
+            None
+        );
+    }
+
+    #[test]
+    fn read_agreement_typed_preserves_public_invalid_errors() {
+        // The typed variant is crate-private; the canonical public error
+        // remains byte-for-byte the same for pre-FFI validation refusals.
+        for (pid, wid) in [(0, 7), (1, 7), (4242, 0)] {
+            let public = read_agreement(pid, wid).unwrap_err();
+            let typed = read_agreement_typed(pid, wid).unwrap_err();
+            assert!(matches!(&typed, FocusReadError::Refused(_)));
+            assert_eq!(typed.into_focus_error(), public);
+        }
     }
 
     #[test]

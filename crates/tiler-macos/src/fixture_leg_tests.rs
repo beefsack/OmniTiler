@@ -647,6 +647,7 @@ fn fixture_burst_usage_refuses_before_any_effect() {
         "socket-burst-main",
         "socket-burst-wide",
         "frame-burst",
+        "focus-burst",
         "frame-burst-wide",
     ] {
         let mixed = run_fixture_leg(test_opts(vec![chord, "focus-h"])).unwrap_err();
@@ -664,4 +665,31 @@ fn fixture_burst_usage_refuses_before_any_effect() {
     }
     assert!(crate::fixture_post::resolve_fixture_chord("move-right").is_some());
     assert!(crate::fixture_post::resolve_fixture_chord("move-left").is_some());
+}
+
+#[test]
+fn focus_burst_uses_move_defaults_without_a_wide_variant() {
+    // The focus arm reuses the six-window/24-action default and both
+    // cadences; it adds no wide variant and no fullscreen/workspace chord.
+    assert!(matches!(
+        burst_mode(crate::fixture_burst::FOCUS_BURST_CHORD),
+        Some(BurstMode::Chords {
+            kind: crate::fixture_burst::BurstKind::Focus,
+            windows: crate::fixture_burst::BURST_WINDOWS,
+            actions: crate::fixture_burst::BURST_ACTIONS,
+        })
+    ));
+    assert!(burst_mode("focus-burst-wide").is_none());
+    assert!(matches!(
+        burst_mode(crate::fixture_burst::FRAME_BURST_CHORD),
+        Some(BurstMode::Chords {
+            kind: crate::fixture_burst::BurstKind::Move,
+            ..
+        })
+    ));
+    // Both focus chords resolve through the owned-post vocabulary; the
+    // burst alias itself stays controller-only.
+    assert!(crate::fixture_post::resolve_fixture_chord("focus-right").is_some());
+    assert!(crate::fixture_post::resolve_fixture_chord("focus-left").is_some());
+    assert!(crate::fixture_post::resolve_fixture_chord("focus-burst").is_none());
 }

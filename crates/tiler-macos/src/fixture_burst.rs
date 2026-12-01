@@ -1,15 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! Diagnostic frame-burst arm for `fixture-leg --chord frame-burst`.
+//! Diagnostic frame-burst arm for `fixture-leg --chord frame-burst`
+//! (directional moves) and `--chord focus-burst` (directional focus).
 //!
 //! Six owned fixture windows receive two bounded series of 24 directional
-//! move chords through the product tap: back-to-back, then with a 25 ms
-//! scheduled gap. The selected window is resolved fresh before every action
-//! through the existing direct focused/main attribution (never a previous
-//! post result and never a re-focus), so a layout move that hands selection
-//! to a neighbor keeps the same series going. The driver's own post guards
-//! stay intact; a refusal, lock, or Secure Input condition stops the series
-//! without retry.
+//! chords through the product tap: back-to-back, then with a 25 ms scheduled
+//! gap. The selected window is resolved fresh before every action through the
+//! existing direct focused/main attribution (never a previous post result and
+//! never a re-focus), so a layout move or focus handoff keeps the same series
+//! going. The move arm keeps the fixed-target post (a mismatch refuses). The
+//! focus arm alone may make ONE pre-edge reselection when a typed fresh
+//! selection read names a different joined owned WID of the same verified
+//! foreground lifetime; the driver then reruns full/selected/commit and
+//! refuses any second mismatch. Every other fence - lock, admission,
+//! incarnation, ownership and every post-edge guard - stays intact, and no
+//! refusal is retried after an edge.
 //!
 //! Readback is independent of the action flow: a background sampler thread
 //! reads title-free CG frames for every joined window on the shared host
@@ -39,8 +44,10 @@ use serde::Serialize;
 use crate::fixture_leg::{FOCUS_SETTLE_MS, settle_hold};
 use crate::fixture_post::{FixtureDriver, LiveTransport};
 
-/// Controller-only chord name for this diagnostic arm.
+/// Controller-only chord name for the directional move arm.
 pub(crate) const FRAME_BURST_CHORD: &str = "frame-burst";
+/// Controller-only chord name for the guarded directional focus arm.
+pub(crate) const FOCUS_BURST_CHORD: &str = "focus-burst";
 /// Product argv for the raw trace level (fence tokens and cause records).
 pub(crate) const PRODUCT_TRACE_ARGV: [&str; 2] = ["--log", "trace"];
 /// Default staged owned windows and per-series actions.
@@ -52,7 +59,37 @@ pub(crate) const BURST_MAX_ACTIONS: usize = 32;
 /// The two series cadences (ms): back-to-back, then scheduled gaps.
 pub(crate) const BURST_GAPS_MS: [u64; 2] = [0, 25];
 /// Alternating horizontal moves churn the tiling under the selected window.
-const BURST_CHORDS: [&str; 2] = ["move-right", "move-left"];
+#[cfg(any(target_os = "macos", test))]
+const MOVE_BURST_CHORDS: [&str; 2] = ["move-right", "move-left"];
+/// Alternating horizontal focus chords hand selection between neighbors.
+#[cfg(any(target_os = "macos", test))]
+const FOCUS_BURST_CHORDS: [&str; 2] = ["focus-l", "focus-h"];
+
+/// Which directional series the arm drives. Only the focus arm admits the
+/// driver's one-step pre-edge reselection; the move arm keeps the unchanged
+/// fixed-target post.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BurstKind {
+    Move,
+    Focus,
+}
+
+impl BurstKind {
+    pub(crate) const fn arm(self) -> &'static str {
+        match self {
+            Self::Move => FRAME_BURST_CHORD,
+            Self::Focus => FOCUS_BURST_CHORD,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn chords(self) -> &'static [&'static str; 2] {
+        match self {
+            Self::Move => &MOVE_BURST_CHORDS,
+            Self::Focus => &FOCUS_BURST_CHORDS,
+        }
+    }
+}
 const SAMPLE_INTERVAL_MS: u64 = 10;
 const SAMPLE_CAP: usize = 4096;
 /// Unconditional sampling tail after every series; the oracle owns settle.
@@ -238,7 +275,9 @@ pub(crate) fn wall_ms() -> u64 {
 /// any refusal stops without retry and returns the partial series/actions
 /// plus the captured samples.
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
+    kind: BurstKind,
     driver: &FixtureDriver<'_, LiveTransport>,
     pid: u32,
     joined: &[(String, u32)],
@@ -256,8 +295,8 @@ pub(crate) fn run(
     {
         return Err((
             1,
-            json!({"arm": "frame-burst", "pid": pid, "stage": "frame-burst",
-                "error": "frame-burst shape refuses", "windows": joined.len(),
+            json!({"arm": kind.arm(), "pid": pid, "stage": kind.arm(),
+                "error": format!("{} shape refuses", kind.arm()), "windows": joined.len(),
                 "expected_windows": windows, "actions": action_count,
                 "product_log": product_log})
             .to_string(),
@@ -270,7 +309,7 @@ pub(crate) fn run(
     let focus = driver.focus(&caller, wid).map_err(|(code, error)| {
         (
             code,
-            json!({"arm": "frame-burst", "pid": pid, "stage": "frame-burst",
+            json!({"arm": kind.arm(), "pid": pid, "stage": kind.arm(),
                 "error": "fixture focus refused", "detail": error,
                 "product_log": product_log})
             .to_string(),
@@ -283,28 +322,28 @@ pub(crate) fn run(
         FrameSampler::start(pid, Population::Wids(&wids), SAMPLE_INTERVAL_MS).map_err(|error| {
             (
                 1,
-                json!({"arm": "frame-burst", "pid": pid, "stage": "frame-burst",
+                json!({"arm": kind.arm(), "pid": pid, "stage": kind.arm(),
                     "error": error, "product_log": product_log})
                 .to_string(),
             )
         })?;
-    let outcome = run_series(driver, pid, joined, modifier, action_count, &log);
+    let outcome = run_series(kind, driver, pid, joined, modifier, action_count, &log);
     let samples = sampler.stop();
     let trace_done = trace_offset(&log);
     let series: Value = outcome.map_err(|partial| {
         (
             1,
-            json!({"arm": "frame-burst", "pid": pid, "stage": "frame-burst",
+            json!({"arm": kind.arm(), "pid": pid, "stage": kind.arm(),
                 "error": "frame burst stopped; no retry", "partial": partial,
                 "product_log": product_log, "trace_from": trace_from,
                 "trace_done": trace_done, "samples": samples})
             .to_string(),
         )
     })?;
-    Ok(json!({
-        "arm": "frame-burst",
+    let mut report = json!({
+        "arm": kind.arm(),
         "pid": pid,
-        "chord": FRAME_BURST_CHORD,
+        "chord": kind.arm(),
         "product_log": product_log,
         "product_trace_argv": PRODUCT_TRACE_ARGV,
         "stage_timing_env": crate::fixture_hover::STAGE_TIMING_ENV,
@@ -320,11 +359,17 @@ pub(crate) fn run(
         "trace_done": trace_done,
         "series": series,
         "samples": samples,
-    }))
+    });
+    if kind == BurstKind::Focus {
+        report["chords"] = json!(kind.chords());
+    }
+    Ok(report)
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
+    kind: BurstKind,
     _driver: &FixtureDriver<'_, LiveTransport>,
     pid: u32,
     _joined: &[(String, u32)],
@@ -335,8 +380,8 @@ pub(crate) fn run(
 ) -> Result<serde_json::Value, (i32, String)> {
     Err((
         2,
-        serde_json::json!({"arm": "frame-burst", "pid": pid,
-            "error": "frame-burst needs macOS"})
+        serde_json::json!({"arm": kind.arm(), "pid": pid,
+            "error": format!("{} needs macOS", kind.arm())})
         .to_string(),
     ))
 }
@@ -345,6 +390,7 @@ pub(crate) fn run(
 /// first-settle, terminal-settle, geometry and bounce verdicts.
 #[cfg(target_os = "macos")]
 fn run_series(
+    kind: BurstKind,
     driver: &FixtureDriver<'_, LiveTransport>,
     pid: u32,
     joined: &[(String, u32)],
@@ -354,6 +400,7 @@ fn run_series(
 ) -> Result<serde_json::Value, serde_json::Value> {
     use serde_json::{Value, json};
     let refuse = |error: &str, gap_ms: u64, series: &[Value], actions: &[Value]| json!({"error": error, "gap_ms": gap_ms, "series": series, "actions": actions});
+    let chords = kind.chords();
     let mut series = Vec::with_capacity(BURST_GAPS_MS.len());
     for gap_ms in BURST_GAPS_MS {
         let trace_from = trace_offset(log);
@@ -371,24 +418,47 @@ fn run_series(
             }
             let (target, selected_wid) = resolve_selected(pid, joined)
                 .map_err(|error| refuse(&error, gap_ms, &series, &actions))?;
-            let chord = BURST_CHORDS[index % BURST_CHORDS.len()];
+            let chord = chords[index % chords.len()];
             let attempted_ns = crate::ffi::host_now_ns();
             let trace_before = trace_offset(log);
-            if let Err((_, error)) = driver.post(&target, selected_wid, chord, modifier) {
-                actions.push(json!({"chord": chord, "error": error}));
-                return Err(refuse(
-                    "move chord refused; stopping",
-                    gap_ms,
-                    &series,
-                    &actions,
-                ));
+            // Only the focus arm may take the driver's one-step typed
+            // reselection; the move arm keeps the fixed-target post.
+            let outcome = match kind {
+                BurstKind::Move => driver
+                    .post(&target, selected_wid, chord, modifier)
+                    .map(|_| None),
+                BurstKind::Focus => driver
+                    .post_reselecting(&target, selected_wid, chord, modifier, joined)
+                    .map(Some),
+            };
+            match outcome {
+                Ok(report) => {
+                    let mut action = json!({
+                        "index": index, "caller": target, "selected_wid": selected_wid,
+                        "chord": chord, "attempted_ns": attempted_ns,
+                        "returned_ns": crate::ffi::host_now_ns(), "trace_before": trace_before,
+                        "trace_done": trace_offset(log),
+                    });
+                    if let Some(report) = report {
+                        action["posted_caller"] = json!(report.caller);
+                        action["posted_wid"] = json!(report.wid);
+                        action["down_at_ns"] = json!(report.down_at_ns);
+                        action["down_post_us"] = json!(report.down_post_us);
+                        action["up_post_us"] = json!(report.up_post_us);
+                        action["reselected"] = json!(report.reselection.is_some());
+                        action["reselection"] = json!(report.reselection);
+                    }
+                    actions.push(action);
+                }
+                Err((_, error)) => {
+                    actions.push(json!({"chord": chord, "error": error}));
+                    let reason = match kind {
+                        BurstKind::Move => "move chord refused; stopping",
+                        BurstKind::Focus => "focus chord refused; stopping",
+                    };
+                    return Err(refuse(reason, gap_ms, &series, &actions));
+                }
             }
-            actions.push(
-                json!({"index": index, "caller": target, "selected_wid": selected_wid,
-                "chord": chord, "attempted_ns": attempted_ns,
-                "returned_ns": crate::ffi::host_now_ns(), "trace_before": trace_before,
-                "trace_done": trace_offset(log)}),
-            );
         }
         let Some(series_end_ns) = crate::ffi::host_now_ns() else {
             return Err(refuse(
@@ -457,4 +527,37 @@ fn observe(deadline_ns: u64) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(25));
     }
     Err("host monotonic clock unreadable during the observation window".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_burst_uses_only_the_focus_arm_at_both_cadences() {
+        assert_eq!(BURST_GAPS_MS, [0, 25]);
+        assert_eq!(BurstKind::Focus.arm(), FOCUS_BURST_CHORD);
+        assert_eq!(BurstKind::Focus.chords(), &["focus-l", "focus-h"]);
+        assert_eq!(BurstKind::Move.arm(), FRAME_BURST_CHORD);
+        assert_eq!(BurstKind::Move.chords(), &["move-right", "move-left"]);
+        // The focus arm drives only product-armed directional focus chords:
+        // no workspace select/send and no fullscreen entry.
+        for chord in BurstKind::Focus.chords() {
+            assert!(chord.starts_with("focus-"), "{chord}");
+            assert!(!chord.contains("fullscreen"), "{chord}");
+            assert!(!chord.starts_with("select-"), "{chord}");
+            assert!(!chord.starts_with("send-"), "{chord}");
+            let resolved = crate::fixture_post::resolve_fixture_chord(chord)
+                .unwrap_or_else(|| panic!("{chord} must resolve"));
+            assert_eq!(resolved.action, "focus", "{chord}");
+            assert!(!resolved.shift && !resolved.alt && !resolved.aux, "{chord}");
+        }
+        // The move arm keeps its existing defaults unchanged.
+        for chord in BurstKind::Move.chords() {
+            let resolved = crate::fixture_post::resolve_fixture_chord(chord)
+                .unwrap_or_else(|| panic!("{chord} must resolve"));
+            assert_eq!(resolved.action, "move", "{chord}");
+            assert!(resolved.shift, "{chord}");
+        }
+    }
 }

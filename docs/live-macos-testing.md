@@ -393,6 +393,24 @@ that was onscreen before setup. Unreadable evidence refuses; a matching
 current Space ID alone does not rule out a blank display. A setup,
 presentation, or restoration failure stops further legs.
 
+### Directional focus burst
+
+Use `fixture-leg --chord focus-burst` alone for directional focus. It uses
+the same owned-Desktop setup, the same presentation and restoration gates,
+and two 24-post series at nominal 0 and 25 ms gaps. It alternates Ctrl+L/H
+with the default modifier. Product stage timing is enabled by the arm.
+
+```sh
+mise exec -- just launch -- --timeout 180 -- fixture-leg --chord focus-burst --preset compatible --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
+```
+
+Only this arm may reselect once before key-down when the exact selected
+oracle identifies a different joined window of the same verified fixture
+lifetime. It repeats full authentication, the exact selected-window proof
+and final commit on the new window. Any further disagreement refuses the
+post; no action is retried after an edge. Use actual post spacing for cadence
+analysis; a product receipt is not proof the window was painted.
+
 ## TCC, Signing, And Permission Experiments
 
 - Request only the TCC services the approved experiment needs

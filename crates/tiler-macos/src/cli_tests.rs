@@ -962,6 +962,7 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
         "socket-burst-main",
         "socket-burst-wide",
         "frame-burst",
+        "focus-burst",
         "frame-burst-wide",
     ] {
         let args = [

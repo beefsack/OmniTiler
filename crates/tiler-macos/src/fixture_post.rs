@@ -108,10 +108,16 @@
 //! subprocess per action, no intentional pacing); [`FixtureDriver::post`]
 //! and [`FixtureDriver::focus`] drive one target window each, with a full
 //! proof outside any held key and a cheap commit immediately before each
-//! input. A future in-process sequential/burst driver reuses this type
-//! with its own pacing; no stress runner is built here. Guard microseconds
-//! report beside dispatch microseconds (proof cost vs delivery cost, never
-//! conflated, never claimed zero).
+//! input. The focus burst alone uses
+//! [`FixtureDriver::post_reselecting`]: only a typed WID mismatch from the
+//! exact selected proof permits one fresh snapshot, which must corroborate
+//! that same observed WID under the same verified foreground lifetime;
+//! full/selected/commit then rerun on that joined owned target, and any
+//! further mismatch, generic selected failure, or lock refuses. Fixed
+//! callers never pass a joined set. A future in-process sequential/burst
+//! driver reuses this type with its own pacing; no stress runner is built
+//! here. Guard microseconds report beside dispatch microseconds (proof cost
+//! vs delivery cost, never conflated, never claimed zero).
 //!
 //! Diagnostic route only: reachable solely through the `fixture-post` /
 //! `fixture-focus` CLI commands. No product path and no parked scaffold
@@ -1319,6 +1325,49 @@ pub(crate) struct CommitReads {
     pub front_pid: Option<i32>,
 }
 
+/// Typed fresh-selection snapshot for the focus-burst pre-edge reselection
+/// guard: the live foreground identity read in one pass plus the direct
+/// selected WID and its CG ownership. Gathered outside any held key; never a
+/// proof on its own, and only [`check_reselection`] may turn it into one
+/// bounded retry. Every field is metadata (PIDs, WIDs, executable identity);
+/// no title or content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FreshSelection {
+    pub front_pid: Option<i32>,
+    pub slps_pid: Option<i32>,
+    pub ax_pid: Option<i32>,
+    pub selected_wid: Option<u32>,
+    pub exe: Option<String>,
+    pub launch: Option<String>,
+    pub cg_owned: bool,
+}
+
+/// Typed refusal from the exact selected-window proof. `Mismatch` is the
+/// only retry trigger: it names the observed selected WID read in that same
+/// single pass (never a follow-up poll), and the observed WID must be
+/// different from the refused target. Every other refusal - unreadable
+/// focus, a PID disagreement, lost CG ownership, a lock/gate error - stays
+/// `Refused` and never authorizes a reselection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectedProofError {
+    Mismatch { observed_wid: u32, detail: String },
+    Refused(String),
+}
+
+impl SelectedProofError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Mismatch { detail, .. } | Self::Refused(detail) => detail,
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Mismatch { detail, .. } | Self::Refused(detail) => detail,
+        }
+    }
+}
+
 /// Injected live boundary for the harness pipeline. The production
 /// implementation ([`LiveTransport`]) performs the real OS/socket reads;
 /// tests inject scripted reads to prove refusal ordering, release-once
@@ -1339,14 +1388,22 @@ pub(crate) trait FixtureTransport {
     fn full_reads(&self, sess: &BoundSession, caller: &str, wid: u32) -> Result<FullReads, String>;
     /// Exact selected-window attribution for `(pid, wid)` via the selected
     /// oracle, sampled AFTER all blocking full reads and immediately
-    /// before the cheap down commit. Down path only: never while a key is
-    /// held, never on the focus-acquisition path.
-    fn selected_agreement(&self, pid: u32, wid: u32) -> Result<(), String>;
+    /// before the cheap down commit. A different selected WID under the
+    /// same verified PID/ownership is returned as a typed
+    /// [`SelectedProofError::Mismatch`] carrying that observed WID from the
+    /// same pass; every other refusal is `Refused`. Down path only: never
+    /// while a key is held, never on the focus-acquisition path.
+    fn selected_agreement(&self, pid: u32, wid: u32) -> Result<(), SelectedProofError>;
     /// Cheap commit reads in one fresh pass (identity continuity, CG
     /// entry, frontmost read last). The only proof that runs immediately
     /// before each post, including while a key is held: no socket, no AX
     /// enumeration, no subprocess.
     fn commit_reads(&self, sess: &BoundSession, wid: u32) -> Result<CommitReads, String>;
+    /// Typed fresh-selection snapshot for the pre-edge reselection guard
+    /// (foreground PIDs, direct selected WID with CG ownership, and the
+    /// live executable/launch lifetime). Read only outside any held key;
+    /// its decision is [`check_reselection`], never the snapshot itself.
+    fn fresh_selection(&self, sess: &BoundSession) -> Result<FreshSelection, String>;
     /// One raw session-stream post (dispatch cost only, never delivery).
     fn post_key(&self, pid: u32, key: u16, flags: u64, down: bool) -> Result<u64, String>;
     /// Latched-interrupt check at explicit sequence points.
@@ -1403,15 +1460,31 @@ impl FixtureTransport for LiveTransport {
         })
     }
 
-    fn selected_agreement(&self, pid: u32, wid: u32) -> Result<(), String> {
+    fn selected_agreement(&self, pid: u32, wid: u32) -> Result<(), SelectedProofError> {
         // Exact attribution sampled after every blocking full read has
         // completed (a pre-inventory sample could name a window the later
         // AX enumeration outlasts). Spans a CG inventory plus the
         // selected-focus legs, so down path only - never while held.
-        crate::focus::read_agreement(pid, wid)
+        // `read_agreement_typed` is the one canonical read: public
+        // `read_agreement` maps it back to the unchanged prior error, and
+        // only the focus burst consumes the typed WID mismatch.
+        crate::focus::read_agreement_typed(pid, wid)
             .map(|_| ())
-            .map_err(|e| {
-                format!("refusing fixture post: selected oracle disagrees on pid {pid} wid {wid} ({e}); refusing")
+            .map_err(|error| match error {
+                crate::focus::FocusReadError::WidMismatch {
+                    observed_wid,
+                    disagreement,
+                } => SelectedProofError::Mismatch {
+                    observed_wid,
+                    detail: format!(
+                        "refusing fixture post: selected oracle disagrees on pid {pid} wid {wid} ({disagreement}); refusing"
+                    ),
+                },
+                crate::focus::FocusReadError::Refused(error) => {
+                    SelectedProofError::Refused(format!(
+                        "refusing fixture post: selected oracle disagrees on pid {pid} wid {wid} ({error}); refusing"
+                    ))
+                }
             })
     }
 
@@ -1437,6 +1510,36 @@ impl FixtureTransport for LiveTransport {
             launch: identity.launch_date,
             cg_entry,
             front_pid,
+        })
+    }
+
+    fn fresh_selection(&self, sess: &BoundSession) -> Result<FreshSelection, String> {
+        // Gates first: a locked or unreadable session never authorizes a
+        // retry. Then one fresh foreground/identity pass plus the direct
+        // per-app selected read. CG ownership mirrors the selected oracle
+        // (both the all-list join and the basic list the full proof uses).
+        session_gates().map_err(|e| format!("fresh-selection: {e}"))?;
+        let pid = i32::try_from(sess.pid)
+            .map_err(|_| format!("fresh-selection: pid {} out of range", sess.pid))?;
+        let front_pid = crate::ffi::frontmost_app().map(|(pid, _)| pid);
+        let slps_pid = crate::ffi::slps_front_pid().ok();
+        let selected = crate::ffi::ax_direct_focused_read(pid);
+        let identity = crate::ffi::ns_app_identity_for_pid(pid);
+        let cg_owned = selected.selected_wid.is_some_and(|wid| {
+            wid != 0
+                && crate::cg::verify_wid_owned_by_pid(sess.pid, wid).is_ok()
+                && crate::ffi::cg_window_list_basic()
+                    .map(|list| list.iter().any(|w| w.wid == wid && w.pid == sess.pid))
+                    .unwrap_or(false)
+        });
+        Ok(FreshSelection {
+            front_pid,
+            slps_pid,
+            ax_pid: selected.ax_pid,
+            selected_wid: selected.selected_wid,
+            exe: identity.exe,
+            launch: identity.launch_date,
+            cg_owned,
         })
     }
 
@@ -1558,6 +1661,80 @@ pub(crate) fn check_commit_reads(
         front_verdict(reads.front_pid, sess.pid)?;
     }
     Ok(())
+}
+
+/// Pure typed reselection verdict over one fresh selection snapshot (no OS
+/// touch). The typed trigger must name a different nonzero observed WID,
+/// and admission requires ALL of: the workspace, SLPS and AX foreground
+/// PIDs still equal the bound fixture PID; the live executable and launch
+/// date equal the values bound at bind (same verified foreground lifetime);
+/// the fresh selected WID equals the trigger's observed WID exactly (an
+/// A->B->C handoff across the two reads refuses); that WID differs from
+/// `want_wid` and is CG-owned; and it is one of the caller-supplied joined
+/// owned windows with a valid caller id. Any other outcome refuses, so an
+/// unreadable foreground, a changed lifetime, a foreign/unjoined window, a
+/// generic selected failure, or an unchanged selection never retries.
+/// Unit-tested; no desktop effect.
+fn check_reselection<'a>(
+    sess: &BoundSession,
+    want_wid: u32,
+    observed_wid: u32,
+    joined: &'a [(String, u32)],
+    fresh: &FreshSelection,
+) -> Result<&'a str, String> {
+    if observed_wid == 0 || observed_wid == want_wid {
+        return Err(
+            "refusing reselect: typed trigger did not name a different selected window"
+                .to_owned(),
+        );
+    }
+    let want_pid = i32::try_from(sess.pid)
+        .map_err(|_| "refusing reselect: bound pid out of range".to_owned())?;
+    if fresh.front_pid != Some(want_pid)
+        || fresh.slps_pid != Some(want_pid)
+        || fresh.ax_pid != Some(want_pid)
+    {
+        return Err(
+            "refusing reselect: fresh selection is not the verified fixture foreground"
+                .to_owned(),
+        );
+    }
+    if fresh.exe.as_deref() != Some(sess.exe.as_str())
+        || fresh.launch.as_deref() != Some(sess.launch.as_str())
+    {
+        return Err(
+            "refusing reselect: fixture foreground lifetime changed after bind".to_owned(),
+        );
+    }
+    let selected_wid = fresh
+        .selected_wid
+        .filter(|wid| *wid != 0)
+        .ok_or_else(|| "refusing reselect: fresh selected window unreadable".to_owned())?;
+    if selected_wid == want_wid {
+        return Err(
+            "refusing reselect: fresh selected window still matches the refused target".to_owned(),
+        );
+    }
+    if selected_wid != observed_wid {
+        return Err(format!(
+            "refusing reselect: fresh selected wid {selected_wid} does not corroborate observed wid {observed_wid}"
+        ));
+    }
+    if !fresh.cg_owned {
+        return Err(format!(
+            "refusing reselect: fresh selected wid {selected_wid} is not owned by the fixture pid"
+        ));
+    }
+    joined
+        .iter()
+        .find(|(_, wid)| *wid == selected_wid)
+        .filter(|(caller, _)| caller_id_valid(caller))
+        .map(|(caller, _)| caller.as_str())
+        .ok_or_else(|| {
+            format!(
+                "refusing reselect: fresh selected wid {selected_wid} is not a joined owned window"
+            )
+        })
 }
 
 /// Bound fixture session: announced PID/socket/nonce plus the live
@@ -1823,10 +2000,23 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
     /// the full proof's blocking reads complete and before the cheap down
     /// commit runs. A same-PID focus move to another fixture window after
     /// the full proof refuses here, before the window server is touched.
-    fn prove_selected(&self, wid: u32, edge: &str) -> Result<(), String> {
+    /// The typed mismatch keeps the observed WID from that same read; it is
+    /// always prefixed with the edge for evidence.
+    fn prove_selected(&self, wid: u32, edge: &str) -> Result<(), SelectedProofError> {
         self.transport
             .selected_agreement(self.session.pid, wid)
-            .map_err(|e| format!("{edge}: {e}"))
+            .map_err(|error| match error {
+                SelectedProofError::Mismatch {
+                    observed_wid,
+                    detail,
+                } => SelectedProofError::Mismatch {
+                    observed_wid,
+                    detail: format!("{edge}: {detail}"),
+                },
+                SelectedProofError::Refused(detail) => {
+                    SelectedProofError::Refused(format!("{edge}: {detail}"))
+                }
+            })
     }
 
     /// Cheap commit check through the transport (gates plus fresh
@@ -1890,13 +2080,15 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
     }
 
     /// Post ONE product-armed chord down/up to the exact fixture window.
-    /// Exit codes: 2 usage/validation, 1 gate/proof/post failure with
-    /// evidence. Proof microseconds (guard cost) report separately from
-    /// dispatch microseconds. Every refusal is logged to stderr as metadata
-    /// (stages and IDs only). Once the down edge has posted, every return
-    /// path releases through the guard exactly once (gateless
-    /// cleared-modifier key-up); unwinding through the guard releases via
-    /// `Drop`.
+    /// Fixed-target callers keep this strict shape: the exact selected
+    /// attribution must already name `wid`, and any mismatch refuses with
+    /// nothing posted. Exit codes: 2 usage/validation, 1 gate/proof/post
+    /// failure with evidence. Proof microseconds (guard cost) report
+    /// separately from dispatch microseconds. Every refusal is logged to
+    /// stderr as metadata (stages and IDs only). Once the down edge has
+    /// posted, every return path releases through the guard exactly once
+    /// (gateless cleared-modifier key-up); unwinding through the guard
+    /// releases via `Drop`.
     pub fn post(
         &self,
         caller: &str,
@@ -1904,6 +2096,39 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         chord_name: &str,
         modifier: ProbeModifier,
     ) -> Result<String, (i32, String)> {
+        self.post_with(caller, wid, chord_name, modifier, None)
+            .and_then(|report| serde_json::to_string(&report).map_err(|e| (1, e.to_string())))
+    }
+
+    /// Focus-burst-only variant: when (and only when) the exact selected
+    /// proof returns a typed WID mismatch, consult one fresh-selection
+    /// snapshot that must corroborate that same observed WID under the same
+    /// verified foreground lifetime. At most ONE pre-edge retry runs on that
+    /// joined owned WID; it reruns full, selected and commit on the new
+    /// caller/window. A second mismatch, a generic selected failure, a
+    /// changed lifetime, a foreign/unjoined window, a lock, or any other
+    /// refusal stops with nothing posted. There is never a retry after an
+    /// edge or a follow-up poll after a generic failure. Fixed-target
+    /// callers must keep using [`post`](Self::post).
+    pub(crate) fn post_reselecting(
+        &self,
+        caller: &str,
+        wid: u32,
+        chord_name: &str,
+        modifier: ProbeModifier,
+        joined: &[(String, u32)],
+    ) -> Result<FixturePostReport, (i32, String)> {
+        self.post_with(caller, wid, chord_name, modifier, Some(joined))
+    }
+
+    fn post_with(
+        &self,
+        caller: &str,
+        wid: u32,
+        chord_name: &str,
+        modifier: ProbeModifier,
+        joined: Option<&[(String, u32)]>,
+    ) -> Result<FixturePostReport, (i32, String)> {
         let err_json = |stage: &str, error: String| -> (i32, String) {
             (
                 1,
@@ -1968,31 +2193,92 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         // selected attribution sampled after every blocking read, then the
         // cheap commit immediately before the post. A latched interrupt
         // before the post refuses with nothing held. `down_proof_us`
-        // covers full plus selected plus commit (guard cost, never
-        // conflated with dispatch cost); `up_proof_us` covers the held-key
-        // commit alone.
+        // covers the whole pre-edge proof sequence, including any one
+        // typed reselection (guard cost, never conflated with dispatch
+        // cost); `up_proof_us` covers the held-key commit alone.
         let down_start = std::time::Instant::now();
-        if let Err(error) = self.prove_full(caller, wid, "edge-down") {
-            return Err((
-                1,
-                serde_json::json!({"stage": "proof-down", "error": error, "released_bypass": false})
+        let mut target_caller = caller;
+        let mut target_wid = wid;
+        let mut reselect_started = None;
+        loop {
+            if let Err(error) = self.prove_full(target_caller, target_wid, "edge-down") {
+                return Err((
+                    1,
+                    serde_json::json!({"stage": "proof-down", "error": error, "released_bypass": false})
+                        .to_string(),
+                ));
+            }
+            if let Err(error) = self.prove_selected(target_wid, "edge-down") {
+                // A single retry is authorized only when THIS selected proof
+                // returned a typed WID mismatch, before any edge, and only
+                // through the typed decision over one fresh selection
+                // snapshot. Generic selected failures and the fixed-target
+                // path (`joined = None`) never poll or retry.
+                let mut retry = None;
+                if let SelectedProofError::Mismatch { observed_wid, .. } = &error
+                    && reselect_started.is_none()
+                    && let Some(joined) = joined
+                {
+                        let started = std::time::Instant::now();
+                        let fresh = self
+                            .transport
+                            .fresh_selection(&self.session)
+                            .map_err(|fresh_error| {
+                                (
+                                    1,
+                                    serde_json::json!({"stage": "proof-down",
+                                        "error": error.message(),
+                                        "reselection_error": fresh_error,
+                                        "released_bypass": false})
+                                    .to_string(),
+                                )
+                            })?;
+                        match check_reselection(
+                            &self.session,
+                            target_wid,
+                            *observed_wid,
+                            joined,
+                            &fresh,
+                        ) {
+                            Ok(new_caller) => {
+                                retry = Some((new_caller, *observed_wid, started));
+                            }
+                            Err(reselect_error) => {
+                                return Err((
+                                    1,
+                                    serde_json::json!({"stage": "proof-down",
+                                        "error": error.message(),
+                                        "reselection_error": reselect_error,
+                                        "released_bypass": false})
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                }
+                if let Some((new_caller, new_wid, started)) = retry {
+                    target_caller = new_caller;
+                    target_wid = new_wid;
+                    reselect_started = Some(started);
+                    continue;
+                }
+                return Err((
+                    1,
+                    serde_json::json!({"stage": "proof-down", "error": error.into_message(),
+                        "released_bypass": false})
                     .to_string(),
-            ));
+                ));
+            }
+            if let Err(error) = self.prove_commit(target_caller, target_wid, "commit-down", true) {
+                return Err((
+                    1,
+                    serde_json::json!({"stage": "proof-down", "error": error, "released_bypass": false})
+                        .to_string(),
+                ));
+            }
+            break;
         }
-        if let Err(error) = self.prove_selected(wid, "edge-down") {
-            return Err((
-                1,
-                serde_json::json!({"stage": "proof-down", "error": error, "released_bypass": false})
-                    .to_string(),
-            ));
-        }
-        if let Err(error) = self.prove_commit(caller, wid, "commit-down", true) {
-            return Err((
-                1,
-                serde_json::json!({"stage": "proof-down", "error": error, "released_bypass": false})
-                    .to_string(),
-            ));
-        }
+        let reselection_cost_us = reselect_started
+            .map(|start| start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
         let down_proof_us = down_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         if self.transport.interrupted() {
             return Err((
@@ -2001,6 +2287,14 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
                     .to_string(),
             ));
         }
+        // Focus-arm only: stamp the down dispatch immediately before the
+        // post so consecutive actions expose the actual down-to-down
+        // spacing. Fixed-target callers add no clock read.
+        let down_at_ns = if joined.is_some() {
+            crate::ffi::host_now_ns()
+        } else {
+            None
+        };
         let down_post_us = self
             .transport
             .post_key(pid, key_code, want_flags, true)
@@ -2023,7 +2317,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         if self.transport.interrupted() {
             let (released_bypass, release_error) = held_release(&mut guard);
             eprintln!(
-                "fixture-post interrupted after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={wid} caller={caller})"
+                "fixture-post interrupted after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={target_wid} caller={target_caller})"
             );
             return Err((
                 1,
@@ -2035,10 +2329,10 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         // socket, no AX enumeration, no subprocess); then the gated up
         // disarms the guard. A lost commit releases unconditionally.
         let up_start = std::time::Instant::now();
-        if let Err(error) = self.prove_commit(caller, wid, "commit-up", true) {
+        if let Err(error) = self.prove_commit(target_caller, target_wid, "commit-up", true) {
             let (released_bypass, release_error) = held_release(&mut guard);
             eprintln!(
-                "fixture-post up commit failed after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={wid} caller={caller})"
+                "fixture-post up commit failed after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={target_wid} caller={target_caller})"
             );
             return Err((
                 1,
@@ -2050,7 +2344,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         if self.transport.interrupted() {
             let (released_bypass, release_error) = held_release(&mut guard);
             eprintln!(
-                "fixture-post interrupted after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={wid} caller={caller})"
+                "fixture-post interrupted after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={target_wid} caller={target_caller})"
             );
             return Err((
                 1,
@@ -2061,30 +2355,37 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         match self.transport.post_key(pid, key_code, want_flags, false) {
             Ok(up_post_us) => {
                 guard.note_released();
-                let report = FixturePostReport {
+                Ok(FixturePostReport {
                     outcome: "posted".to_owned(),
                     pid,
-                    wid,
-                    caller: caller.to_owned(),
+                    wid: target_wid,
+                    caller: target_caller.to_owned(),
+                    reselection: reselection_cost_us.map(|cost_us| ReselectionReport {
+                        from_caller: caller.to_owned(),
+                        from_wid: wid,
+                        to_caller: target_caller.to_owned(),
+                        to_wid: target_wid,
+                        cost_us,
+                    }),
                     chord: chord_name.to_owned(),
                     action: action_label.to_owned(),
                     key_code: key_code_u32,
                     flags: want_flags,
                     down_proof_us,
                     down_post_us,
+                    down_at_ns,
                     up_proof_us,
                     up_post_us,
                     released_bypass: false,
                     synthetic: true,
                     note: "development-only synthetic CG session-stream post of a product-armed chord to the exact signed-fixture window (never physical hardware, never helper input); delivery is proven harness-side by the tile effect plus the tap counters, never this dispatch receipt"
                         .to_owned(),
-                };
-                serde_json::to_string(&report).map_err(|e| (1, e.to_string()))
+                })
             }
             Err(e) => {
                 let (released_bypass, release_error) = held_release(&mut guard);
                 eprintln!(
-                    "fixture-post up post failed after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={wid} caller={caller})"
+                    "fixture-post up post failed after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={target_wid} caller={target_caller})"
                 );
                 Err((
                     1,
@@ -2163,21 +2464,42 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
     }
 }
 
+/// One pre-edge reselection actually performed by the focus burst: the
+/// refused target, the joined owned target the typed snapshot moved to, and
+/// the extra guard cost (typed fresh-selection read plus the rerun of full,
+/// selected and commit) in microseconds. No native dispatch happens in this
+/// interval; the post edges follow it.
 #[derive(Debug, Clone, Serialize)]
-struct FixturePostReport {
+pub(crate) struct ReselectionReport {
+    from_caller: String,
+    from_wid: u32,
+    to_caller: String,
+    to_wid: u32,
+    cost_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FixturePostReport {
     outcome: String,
     pid: u32,
-    wid: u32,
-    caller: String,
+    pub(crate) wid: u32,
+    pub(crate) caller: String,
     chord: String,
     action: String,
     key_code: u32,
     flags: u64,
     down_proof_us: u64,
-    down_post_us: u64,
+    pub(crate) down_post_us: u64,
+    /// Host monotonic timestamp sampled immediately before the down
+    /// dispatch, focus-arm only (`post_reselecting`). Fixed-target posts
+    /// omit it. Consecutive values give the actual down-to-down spacing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) down_at_ns: Option<u64>,
     up_proof_us: u64,
-    up_post_us: u64,
+    pub(crate) up_post_us: u64,
     released_bypass: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reselection: Option<ReselectionReport>,
     synthetic: bool,
     note: String,
 }
@@ -2279,13 +2601,22 @@ mod tests {
     }
 
     fn socket_reply_handle(pid: u32, title: &str, handle: &str) -> serde_json::Value {
+        socket_reply_for(pid, "a", title, handle)
+    }
+
+    fn socket_reply_for(
+        pid: u32,
+        caller: &str,
+        title: &str,
+        handle: &str,
+    ) -> serde_json::Value {
         serde_json::json!({
             "v": 1,
             "request_id": SOCKET_REQUEST_ID,
             "ok": true,
             "result": {"windows": [
-                {"id": "a", "ok": true,
-                 "snapshot": {"id": "a", "pid": pid, "backend": "macos",
+                {"id": caller, "ok": true,
+                 "snapshot": {"id": caller, "pid": pid, "backend": "macos",
                               "native_handle": handle, "title": title,
                               "requested": {}, "configured": {},
                               "observed": {}, "unsupported": [], "settled": true},
@@ -2294,24 +2625,59 @@ mod tests {
         })
     }
 
-    fn good_full() -> FullReads {
+    fn full_for(caller: &str, handle: &str) -> FullReads {
+        let title = format!("OmniTilerTestWindow:{caller}:run-live");
         FullReads {
-            socket_reply: socket_reply(4242, "OmniTilerTestWindow:a:run-live"),
+            socket_reply: socket_reply_for(4242, caller, &title, handle),
             bundle: Some(FIXTURE_BUNDLE.to_owned()),
             exe: Some("/live-exe".to_owned()),
             launch: Some("launch-live".to_owned()),
-            cg_entry: Some((4242, Some("OmniTilerTestWindow:a:run-live".to_owned()))),
+            cg_entry: Some((4242, Some(title))),
             ax_contains: true,
         }
     }
 
-    fn good_commit() -> CommitReads {
+    fn commit_for(caller: &str) -> CommitReads {
         CommitReads {
             exe: Some("/live-exe".to_owned()),
             launch: Some("launch-live".to_owned()),
-            cg_entry: Some((4242, Some("OmniTilerTestWindow:a:run-live".to_owned()))),
+            cg_entry: Some((
+                4242,
+                Some(format!("OmniTilerTestWindow:{caller}:run-live")),
+            )),
             front_pid: Some(4242),
         }
+    }
+
+    fn good_full() -> FullReads {
+        full_for("a", "handle-live-1")
+    }
+
+    fn good_commit() -> CommitReads {
+        commit_for("a")
+    }
+
+    fn fresh_selection_for(wid: u32) -> FreshSelection {
+        FreshSelection {
+            front_pid: Some(4242),
+            slps_pid: Some(4242),
+            ax_pid: Some(4242),
+            selected_wid: Some(wid),
+            exe: Some("/live-exe".to_owned()),
+            launch: Some("launch-live".to_owned()),
+            cg_owned: true,
+        }
+    }
+
+    fn selected_mismatch(observed_wid: u32, detail: &str) -> SelectedProofError {
+        SelectedProofError::Mismatch {
+            observed_wid,
+            detail: detail.to_owned(),
+        }
+    }
+
+    fn selected_refused(detail: &str) -> SelectedProofError {
+        SelectedProofError::Refused(detail.to_owned())
     }
 
     fn good_session() -> BoundSession {
@@ -2348,8 +2714,11 @@ mod tests {
         full_first: Result<FullReads, String>,
         full_rest: Option<Result<FullReads, String>>,
         full_calls: RefCell<u32>,
-        selected: Result<(), String>,
+        selected: Result<(), SelectedProofError>,
+        selected_rest: Option<Result<(), SelectedProofError>>,
         selected_calls: RefCell<u32>,
+        fresh: Result<FreshSelection, String>,
+        fresh_calls: RefCell<u32>,
         commit_first: Result<CommitReads, String>,
         commit_rest: Option<Result<CommitReads, String>>,
         commit_calls: RefCell<u32>,
@@ -2380,7 +2749,10 @@ mod tests {
                 full_rest: None,
                 full_calls: RefCell::new(0),
                 selected: Ok(()),
+                selected_rest: None,
                 selected_calls: RefCell::new(0),
+                fresh: Ok(fresh_selection_for(9)),
+                fresh_calls: RefCell::new(0),
                 commit_first: Ok(good_commit()),
                 commit_rest: None,
                 commit_calls: RefCell::new(0),
@@ -2422,10 +2794,21 @@ mod tests {
             }
             self.full_first.clone()
         }
-        fn selected_agreement(&self, _pid: u32, _wid: u32) -> Result<(), String> {
-            *self.selected_calls.borrow_mut() += 1;
+        fn selected_agreement(&self, _pid: u32, _wid: u32) -> Result<(), SelectedProofError> {
+            let mut calls = self.selected_calls.borrow_mut();
+            *calls += 1;
             self.order.borrow_mut().push("selected");
+            if *calls >= 2
+                && let Some(rest) = self.selected_rest.clone()
+            {
+                return rest;
+            }
             self.selected.clone()
+        }
+        fn fresh_selection(&self, _sess: &BoundSession) -> Result<FreshSelection, String> {
+            *self.fresh_calls.borrow_mut() += 1;
+            self.order.borrow_mut().push("fresh");
+            self.fresh.clone()
         }
         fn commit_reads(&self, _sess: &BoundSession, _wid: u32) -> Result<CommitReads, String> {
             let mut calls = self.commit_calls.borrow_mut();
@@ -3315,6 +3698,9 @@ mod tests {
         assert_eq!(value["wid"], 7);
         assert_eq!(value["chord"], "focus-h");
         assert_eq!(value["released_bypass"], false);
+        assert!(value.get("reselected").is_none());
+        assert!(value.get("reselection").is_none());
+        assert!(value.get("down_at_ns").is_none());
         assert!(value.get("down_proof_us").is_some());
         assert!(value.get("up_proof_us").is_some());
         // Exactly two posts: down then up, same key/flags, cleared never
@@ -3356,10 +3742,10 @@ mod tests {
         // sampled after the blocking reads refuses at proof-down with
         // nothing posted and no commit reached.
         let mut moved = ScriptTransport::passing();
-        moved.selected = Err(
-            "refusing fixture post: selected oracle disagrees on pid 4242 wid 7; refusing"
-                .to_owned(),
-        );
+        moved.selected = Err(selected_mismatch(
+            9,
+            "refusing fixture post: selected oracle disagrees on pid 4242 wid 7; refusing",
+        ));
         let driver = FixtureDriver::bind(
             &moved,
             &announcement(NONCE),
@@ -3381,6 +3767,388 @@ mod tests {
         assert!(moved.posts.borrow().is_empty());
         assert_eq!(*moved.order.borrow(), vec!["full", "selected",]);
         assert_eq!(*moved.commit_calls.borrow(), 0);
+    }
+
+    fn bind_scripted(transport: &ScriptTransport) -> FixtureDriver<'_, ScriptTransport> {
+        FixtureDriver::bind(
+            transport,
+            &announcement(NONCE),
+            NONCE,
+            SIGNER,
+            test_admission(),
+        )
+        .expect("binds")
+    }
+
+    #[test]
+    fn reselection_retries_once_on_same_lifetime_fresh_selection() {
+        // The focus burst's reported race: the previous focus chord selects
+        // the other joined owned window after the target was sampled. The
+        // first exact selection proof refuses, one typed fresh snapshot names
+        // the new joined owned WID under the same verified foreground
+        // lifetime, and the whole full/selected/commit proof reruns on it.
+        let mut transport = ScriptTransport::passing();
+        transport.selected = Err(selected_mismatch(
+            9,
+            "refusing fixture post: selected oracle disagrees on pid 4242 wid 7; refusing",
+        ));
+        transport.selected_rest = Some(Ok(()));
+        transport.full_rest = Some(Ok(full_for("b", "handle-live-2")));
+        transport.commit_first = Ok(commit_for("b"));
+        transport.fresh = Ok(fresh_selection_for(9));
+        let driver = bind_scripted(&transport);
+        let joined = [("a".to_owned(), 7), ("b".to_owned(), 9)];
+        let report = driver
+            .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, &joined)
+            .expect("posts on the reselected target");
+        let value = serde_json::to_value(report).expect("report serializes");
+        assert_eq!(value["outcome"], "posted");
+        assert_eq!(value["caller"], "b");
+        assert_eq!(value["wid"], 9);
+        assert_eq!(value["chord"], "focus-right");
+        assert_eq!(value["reselection"]["from_caller"], "a");
+        assert_eq!(value["reselection"]["from_wid"], 7);
+        assert_eq!(value["reselection"]["to_caller"], "b");
+        assert_eq!(value["reselection"]["to_wid"], 9);
+        assert!(
+            value["reselection"]["cost_us"].as_u64().is_some(),
+            "reselection cost must be captured: {value}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            value["down_at_ns"].as_u64().is_some(),
+            "focus down dispatch timestamp must be captured: {value}"
+        );
+        assert_eq!(
+            *transport.posts.borrow(),
+            vec![
+                (4242, 0x7C, 0x0004_0000, true),
+                (4242, 0x7C, 0x0004_0000, false),
+            ]
+        );
+        assert_eq!(*transport.designated_calls.borrow(), 1);
+        assert_eq!(*transport.full_calls.borrow(), 2);
+        assert_eq!(*transport.selected_calls.borrow(), 2);
+        assert_eq!(*transport.fresh_calls.borrow(), 1);
+        assert_eq!(*transport.commit_calls.borrow(), 2);
+        assert_eq!(
+            *transport.order.borrow(),
+            vec![
+                "full",
+                "selected",
+                "fresh",
+                "full",
+                "selected",
+                "commit",
+                "post-down",
+                "commit",
+                "post-up",
+            ]
+        );
+    }
+
+    #[test]
+    fn reselection_refuses_changed_foreground_pid_or_lifetime() {
+        let mut changed_pid = fresh_selection_for(9);
+        changed_pid.front_pid = Some(9999);
+        let mut changed_slps = fresh_selection_for(9);
+        changed_slps.slps_pid = Some(9999);
+        let mut changed_ax = fresh_selection_for(9);
+        changed_ax.ax_pid = Some(9999);
+        let mut changed_exe = fresh_selection_for(9);
+        changed_exe.exe = Some("/other-exe".to_owned());
+        let mut changed_launch = fresh_selection_for(9);
+        changed_launch.launch = Some("other-launch".to_owned());
+        for (label, fresh) in [
+            ("front pid", changed_pid),
+            ("slps pid", changed_slps),
+            ("ax pid", changed_ax),
+            ("exe", changed_exe),
+            ("launch", changed_launch),
+        ] {
+            let mut transport = ScriptTransport::passing();
+            transport.selected = Err(selected_mismatch(9, "injected selection disagreement"));
+            transport.fresh = Ok(fresh);
+            let driver = bind_scripted(&transport);
+            let joined = [("a".to_owned(), 7), ("b".to_owned(), 9)];
+            let err = driver
+                .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, &joined)
+                .unwrap_err();
+            assert_eq!(err.0, 1, "{label}");
+            assert!(
+                err.1.contains("\"stage\":\"proof-down\""),
+                "{label}: {}",
+                err.1
+            );
+            assert!(err.1.contains("refusing reselect"), "{label}: {}", err.1);
+            assert!(transport.posts.borrow().is_empty(), "{label}");
+            assert_eq!(*transport.commit_calls.borrow(), 0, "{label}");
+            assert_eq!(*transport.fresh_calls.borrow(), 1, "{label}");
+            assert_eq!(
+                *transport.order.borrow(),
+                vec!["full", "selected", "fresh"],
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn reselection_refuses_fresh_read_error_without_posting() {
+        // Lock/isolation/unreadable gates surface as a fresh-read refusal,
+        // not as a retry: the original strict selection refusal stands.
+        let mut transport = ScriptTransport::passing();
+        transport.selected = Err(selected_mismatch(9, "fixed-target selection disagreement"));
+        transport.fresh = Err("fresh-selection: session locked".to_owned());
+        let driver = bind_scripted(&transport);
+        let joined = [("a".to_owned(), 7), ("b".to_owned(), 9)];
+        let err = driver
+            .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, &joined)
+            .unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(
+            err.1.contains("\"stage\":\"proof-down\""),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(
+            err.1.contains("reselection_error") && err.1.contains("session locked"),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(transport.posts.borrow().is_empty());
+        assert_eq!(*transport.full_calls.borrow(), 1);
+        assert_eq!(*transport.selected_calls.borrow(), 1);
+        assert_eq!(*transport.fresh_calls.borrow(), 1);
+        assert_eq!(*transport.commit_calls.borrow(), 0);
+        assert_eq!(*transport.order.borrow(), vec!["full", "selected", "fresh"]);
+    }
+
+    #[test]
+    fn reselection_refuses_unowned_unjoined_or_unchanged_selection() {
+        let unjoined = fresh_selection_for(9);
+        let mut unowned = fresh_selection_for(9);
+        unowned.cg_owned = false;
+        let unchanged = fresh_selection_for(7);
+        let joined_all = [("a".to_owned(), 7), ("b".to_owned(), 9)];
+        let joined_without_b = [("a".to_owned(), 7)];
+        for (label, fresh, joined, needle) in [
+            (
+                "unjoined",
+                unjoined,
+                &joined_without_b[..],
+                "is not a joined owned window",
+            ),
+            (
+                "unowned",
+                unowned,
+                &joined_all[..],
+                "is not owned by the fixture pid",
+            ),
+            (
+                "unchanged",
+                unchanged,
+                &joined_all[..],
+                "still matches the refused target",
+            ),
+        ] {
+            let mut transport = ScriptTransport::passing();
+            transport.selected = Err(selected_mismatch(9, "injected selection disagreement"));
+            transport.fresh = Ok(fresh);
+            let driver = bind_scripted(&transport);
+            let err = driver
+                .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, joined)
+                .unwrap_err();
+            assert_eq!(err.0, 1, "{label}");
+            assert!(err.1.contains(needle), "{label}: {}", err.1);
+            assert!(transport.posts.borrow().is_empty(), "{label}");
+            assert_eq!(*transport.commit_calls.borrow(), 0, "{label}");
+            assert_eq!(*transport.full_calls.borrow(), 1, "{label}");
+            assert_eq!(*transport.selected_calls.borrow(), 1, "{label}");
+            assert_eq!(*transport.fresh_calls.borrow(), 1, "{label}");
+            assert_eq!(
+                *transport.order.borrow(),
+                vec!["full", "selected", "fresh"],
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn reselection_never_follows_a_generic_selected_failure() {
+        // Only the typed WID mismatch may trigger the fresh read. A generic
+        // selected failure (read/gate/ownership) refuses immediately with
+        // no follow-up polling and no post.
+        let mut transport = ScriptTransport::passing();
+        transport.selected = Err(selected_refused("selected oracle read unreadable"));
+        transport.fresh = Ok(fresh_selection_for(9));
+        let driver = bind_scripted(&transport);
+        let joined = [("a".to_owned(), 7), ("b".to_owned(), 9)];
+        let err = driver
+            .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, &joined)
+            .unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(
+            err.1.contains("selected oracle read unreadable"),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(!err.1.contains("reselection_error"), "unexpected: {}", err.1);
+        assert!(transport.posts.borrow().is_empty());
+        assert_eq!(*transport.fresh_calls.borrow(), 0);
+        assert_eq!(*transport.full_calls.borrow(), 1);
+        assert_eq!(*transport.selected_calls.borrow(), 1);
+        assert_eq!(*transport.commit_calls.borrow(), 0);
+        assert_eq!(*transport.order.borrow(), vec!["full", "selected"]);
+    }
+
+    #[test]
+    fn reselection_refuses_a_third_wid_between_the_two_reads() {
+        // The typed trigger observed B=9; the fresh snapshot names C=11
+        // (even a joined owned window). Corroboration must be the exact
+        // observed B, so A->B->C refuses without a second fresh read.
+        let mut transport = ScriptTransport::passing();
+        transport.selected = Err(selected_mismatch(9, "first selection disagreement"));
+        transport.fresh = Ok(fresh_selection_for(11));
+        let driver = bind_scripted(&transport);
+        let joined = [
+            ("a".to_owned(), 7),
+            ("b".to_owned(), 9),
+            ("c".to_owned(), 11),
+        ];
+        let err = driver
+            .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, &joined)
+            .unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(
+            err.1.contains("does not corroborate observed wid 9"),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(transport.posts.borrow().is_empty());
+        assert_eq!(*transport.fresh_calls.borrow(), 1);
+        assert_eq!(*transport.full_calls.borrow(), 1);
+        assert_eq!(*transport.selected_calls.borrow(), 1);
+        assert_eq!(*transport.commit_calls.borrow(), 0);
+        assert_eq!(*transport.order.borrow(), vec!["full", "selected", "fresh"]);
+    }
+
+    #[test]
+    fn reselection_second_mismatch_refuses_without_another_retry() {
+        let mut transport = ScriptTransport::passing();
+        transport.selected = Err(selected_mismatch(9, "first selection disagreement"));
+        transport.selected_rest = Some(Err(selected_mismatch(11, "second selection disagreement")));
+        transport.full_rest = Some(Ok(full_for("b", "handle-live-2")));
+        transport.fresh = Ok(fresh_selection_for(9));
+        let driver = bind_scripted(&transport);
+        let joined = [("a".to_owned(), 7), ("b".to_owned(), 9)];
+        let err = driver
+            .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, &joined)
+            .unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(
+            err.1.contains("\"stage\":\"proof-down\""),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(
+            err.1.contains("second selection disagreement"),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(transport.posts.borrow().is_empty());
+        assert_eq!(*transport.commit_calls.borrow(), 0);
+        assert_eq!(*transport.full_calls.borrow(), 2);
+        assert_eq!(*transport.selected_calls.borrow(), 2);
+        assert_eq!(*transport.fresh_calls.borrow(), 1);
+        assert_eq!(
+            *transport.order.borrow(),
+            vec!["full", "selected", "fresh", "full", "selected"]
+        );
+    }
+
+    #[test]
+    fn reselection_never_runs_after_a_full_proof_failure() {
+        // Reselection authorizes only the exact selected-attribution
+        // mismatch: an authority/incarnation/gate refusal on the first full
+        // proof stops with no fresh read and no post.
+        let mut transport = ScriptTransport::passing();
+        transport.full_first = Err("injected full-proof disagreement".to_owned());
+        transport.fresh = Ok(fresh_selection_for(9));
+        let driver = bind_scripted(&transport);
+        let joined = [("a".to_owned(), 7), ("b".to_owned(), 9)];
+        let err = driver
+            .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, &joined)
+            .unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(
+            err.1.contains("injected full-proof disagreement"),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(transport.posts.borrow().is_empty());
+        assert_eq!(*transport.fresh_calls.borrow(), 0);
+        assert_eq!(*transport.selected_calls.borrow(), 0);
+        assert_eq!(*transport.commit_calls.borrow(), 0);
+        assert_eq!(*transport.order.borrow(), vec!["full"]);
+    }
+
+    #[test]
+    fn reselection_new_target_full_or_commit_refusal_stops_without_a_second_fresh() {
+        for (label, full_rest, commit_first, order) in [
+            (
+                "full",
+                Some(Err("new target full disagreement".to_owned())),
+                Ok(commit_for("b")),
+                vec!["full", "selected", "fresh", "full"],
+            ),
+            (
+                "commit",
+                Some(Ok(full_for("b", "handle-live-2"))),
+                Err("new target commit disagreement".to_owned()),
+                vec!["full", "selected", "fresh", "full", "selected", "commit"],
+            ),
+        ] {
+            let mut transport = ScriptTransport::passing();
+            transport.selected = Err(selected_mismatch(9, "first selection disagreement"));
+            transport.selected_rest = Some(Ok(()));
+            transport.full_rest = full_rest;
+            transport.commit_first = commit_first;
+            transport.fresh = Ok(fresh_selection_for(9));
+            let driver = bind_scripted(&transport);
+            let joined = [("a".to_owned(), 7), ("b".to_owned(), 9)];
+            let err = driver
+                .post_reselecting("a", 7, "focus-right", ProbeModifier::Ctrl, &joined)
+                .unwrap_err();
+            assert_eq!(err.0, 1, "{label}");
+            assert!(err.1.contains("new target"), "{label}: {}", err.1);
+            assert!(transport.posts.borrow().is_empty(), "{label}");
+            assert_eq!(*transport.fresh_calls.borrow(), 1, "{label}");
+            assert_eq!(*transport.order.borrow(), order, "{label}");
+        }
+    }
+
+    #[test]
+    fn fixed_target_post_never_consults_fresh_selection() {
+        let mut transport = ScriptTransport::passing();
+        transport.selected = Err(selected_mismatch(9, "fixed-target selection disagreement"));
+        transport.fresh = Ok(fresh_selection_for(9));
+        let driver = bind_scripted(&transport);
+        let err = driver
+            .post("a", 7, "focus-right", ProbeModifier::Ctrl)
+            .unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(
+            err.1.contains("\"stage\":\"proof-down\""),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(!err.1.contains("reselection_error"), "unexpected: {}", err.1);
+        assert!(transport.posts.borrow().is_empty());
+        assert_eq!(*transport.fresh_calls.borrow(), 0);
+        assert_eq!(*transport.full_calls.borrow(), 1);
+        assert_eq!(*transport.selected_calls.borrow(), 1);
+        assert_eq!(*transport.commit_calls.borrow(), 0);
+        assert_eq!(*transport.order.borrow(), vec!["full", "selected"]);
     }
 
     #[test]
@@ -4091,9 +4859,11 @@ mod tests {
             flags: 0x0004_0000,
             down_proof_us: 900,
             down_post_us: 9,
+            down_at_ns: None,
             up_proof_us: 901,
             up_post_us: 11,
             released_bypass: false,
+            reselection: None,
             synthetic: true,
             note: "n".to_owned(),
         };

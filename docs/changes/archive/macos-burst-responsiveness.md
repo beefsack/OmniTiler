@@ -61,6 +61,15 @@ focus results applied at the engine. A successful attempt or a stale
 receipt is not a painted result. The second unscoped trace recorded five
 stale focus results.
 
+A post hoc join of the partial capture found that measured same-owner
+frame/readback work overlapped bind-to-dispatch by more than 2 ms
+for seven of the ten stale receipts with a native attempt (four at
+0 ms, three at 25 ms), but overlapped native-end-to-receipt for
+only one. Neither of the two applied receipts had that overlap.
+One stale receipt did not join to a measured action. The timestamps
+are millisecond-resolution; co-occurrence does not show that the owner
+caused stale reception or missed a wake.
+
 The move arm completed both cadences. The focus arm completed the zero-gap
 series and posted 22 chords at the 25 ms gap. The next post refused before
 key-down: the fixture's fresh selected-window oracle saw a different
@@ -86,13 +95,22 @@ The existing
 `selected_loss_after_full_refuses_before_any_post` regression pins that
 behavior.
 
-For a future focus-only burst, keep the fixed-target API unchanged.
-Allow at most one pre-post reselection only when a typed oracle says
-the same verified foreground lifetime selected a different joined
-owned window. Re-run full/selected/commit on the new caller and window;
-refuse any disagreement on that pass, unknown or foreign ownership,
-lock, or any error other than the typed change. Never retry after
-posting an edge. Record the actual post interval and reselection cost.
+The receipt was archived under the live macOS guide's diagnosed-cause
+rule. No product or fixture controller was active, both advisory locks
+were available, and both originals matched their checksummed evidence
+copies. The failed run proved presentation and current-Desktop restoration,
+reaped the product and awake companion, and left no owned residue or
+non-benign mismatch. The residue was moved first and the blocking
+baseline last; both archived originals were verified.
+
+The signed `focus-burst` arm allows one pre-edge reselection. A typed
+selected-window mismatch must name a different joined owned window, and a
+fresh read must corroborate that exact WID and the bound foreground
+lifetime. The driver reruns full authentication, exact selection and final
+commit on the new window. A further disagreement, lock, unknown ownership
+or any other failure refuses the post. Fixed-target callers cannot
+reselect, and no key edge is retried. The focus report records down-edge
+dispatch time and reselection cost separately from the interval schedule.
 
 | Arm | Matched | Dispatched | Ignored | Consumed refused | Tap-channel dropped | Unhandled | Dispatch closed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
