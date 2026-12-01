@@ -2663,6 +2663,11 @@ pub(crate) fn process_job(
                 crate::stage_timing::finish(shared, span, crate::stage_timing::outcome::DISPATCHED);
                 return;
             }
+            // Main-thread foreground can move before either AX owner's
+            // next observation. Withhold a contradicted observed focus
+            // before resolving any input subject so a command can never
+            // target the previous app (dispatch rechecks the same proof).
+            crate::world_dispatch::withhold_stale_observed_focus(retained, shared);
             // The subject is the execution-time core focus: the command
             // carries the closed current-focus marker and core resolves it
             // from its logical cursor or eligible observed foreground after
@@ -5268,6 +5273,112 @@ mod trailing_join_tests {
         assert!(
             !lock_shared(&shared).last_desired.is_empty(),
             "re-enabling republishes plan geometry"
+        );
+    }
+
+    #[test]
+    fn workspace_tiling_toggle_withholds_stale_observed_focus_before_mapping() {
+        // Main-thread foreground can move before the next AX observation.
+        // The retained observed window still homes to a current readable
+        // bound domain, so an unguarded mapping would flip the previous
+        // app's workspace. With two current readable domains there is no
+        // unique fallback: the stale subject must be withheld before
+        // mapping so Ctrl+Y refuses instead of forwarding.
+        let ctx = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&ctx), retained_send_subject());
+        lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        // Bootstrap first so the stale home has a genuine core binding.
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+        );
+        assert_fixture_admitted(&session, &retained);
+        assert_eq!(
+            retained
+                .observed_focus
+                .as_ref()
+                .map(|window| window.0.as_str()),
+            Some("4242_7"),
+            "the stale subject is still retained when the press arrives"
+        );
+        let logical = {
+            let guard = lock_shared(&shared);
+            guard
+                .last_pager_bindings
+                .iter()
+                .find(|row| row.output == output().0 && row.native.as_deref() == Some("space-1"))
+                .expect("bootstrap binds the stale home")
+                .workspace
+                .clone()
+        };
+        let mut second = domain(2, true);
+        second.cg_id = 2;
+        second.output = OutputId(crate::topology::output_key(2));
+        second.uuid = None;
+        second.bounds.x += second.bounds.w;
+        second.visible.x += second.visible.w;
+        let mut two_outputs = (*ctx).clone();
+        two_outputs.domains.push(second);
+        {
+            let mut guard = lock_shared(&shared);
+            guard.native_context = Some(Arc::new(two_outputs));
+            // Fresh main-thread evidence contradicts that retained subject;
+            // installed after bootstrap so admission keeps its own truth.
+            guard.focus_evidence = Some(crate::runtime_types::FocusEvidence {
+                frontmost_pid: Some(4243),
+                frontmost_bundle: None,
+                ax_focus: None,
+            });
+        }
+        let forwarded = lock_shared(&shared).diagnostics.input_forwarded;
+        let refused = lock_shared(&shared).diagnostics.input_refused_no_focus;
+        process_job(
+            EngineJob::InputAction {
+                action: InputSemanticAction::ToggleWorkspaceTiling,
+                trace_id: 0,
+                intake_us: 0,
+                enqueue_us: 0,
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(
+            lock_shared(&shared).diagnostics.input_forwarded,
+            forwarded,
+            "the stale subject never forwards a command"
+        );
+        assert_eq!(
+            lock_shared(&shared).diagnostics.input_refused_no_focus,
+            refused + 1,
+            "two current readable domains refuse with no unique subject"
+        );
+        assert_eq!(
+            session
+                .sequencer()
+                .last_reply()
+                .and_then(|reply| {
+                    reply
+                        .workspaces
+                        .iter()
+                        .find(|row| row.output == output() && row.id == logical)
+                        .map(|row| row.tiling_mode)
+                })
+                .expect("bootstrap reply carries the bound workspace"),
+            tiler_core::world_report::TilingMode::Tiled,
+            "the stale home stays tiled"
+        );
+        assert!(
+            retained.observed_focus.is_none(),
+            "the contradicted observed focus is withheld before mapping"
         );
     }
 

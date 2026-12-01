@@ -208,6 +208,9 @@ experiment.
   JSON rather than inferring success from wrapper exit status.
 - Working latency-measurement route: [user-run stage-timing captures](changes/macos-responsiveness-investigation.md#user-run-bounded-captures) with `TILER_MACOS_STAGE_TIMING=1`.
 - For a main-display blackout after a fullscreen-to-Desktop selection, run `just dev trace` and read the [pinned Mission Control presentation records](../crates/tiler-macos/src/mc_presentation_trace.rs) around the blackout.
+  A refused press records its result but starts no sampler. A subsequent
+  successful press supersedes the prior sampling window, so correlate
+  samples using `press_ms`, not the presence or absence of later log lines.
 - Current [physical procedure](changes/archive/macos-dogfood-hardening.md#user-run-physical-script)
   covers timeout recovery, manual Space transfers and the same-application
   focus/gap/logging dogfood recheck. Its Carbon delivery step is retired: the

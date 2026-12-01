@@ -1534,13 +1534,11 @@ mod native {
             // Join the three captures before projecting anything: the
             // occupancy report and the pager snapshot must name the same
             // consumed accepted reply, and that reply must have observed
-            // exactly this live topology revision. Before settlement an
-            // incomplete inventory defers (no transient unknown paint)
-            // until the bounded startup deadline, after which it paints
-            // truthful `Unknown` rows; after settlement a torn pull holds
-            // the existing item and disarms its inputs instead of removing
-            // or mispainting it. A live topology with no reportable
-            // Desktop is stable loss, not join lag: hide the stale item.
+            // exactly this live topology revision. The startup deadline
+            // lets a coherent but incomplete capture paint `Unknown` rows;
+            // it never lets a torn pull paint. After settlement a torn pull
+            // holds the item with inputs disarmed unless the live topology
+            // has no retainable Desktop domain, in which case we hide it.
             let space_type = |sid: u64| crate::ffi::sls_space_type(sid).ok();
             let topology =
                 crate::workspace_indicator::indicator_topology_evidence(rows, &space_type);

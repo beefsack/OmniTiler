@@ -5587,6 +5587,47 @@ mod macos {
         }
     }
 
+    /// Fresh `(pid, executable path)` pairs from libproc's process table.
+    /// Read-only OS evidence: no AppKit/NSWorkspace table, no UID filter,
+    /// no titles, no owner names. A PID whose path could not be read keeps
+    /// its entry with `None`, so callers can refuse to prove absence from an
+    /// incomplete table instead of mistaking unreadability for absence. The
+    /// buffer grows when processes appear between the size query and the
+    /// fill.
+    pub fn process_executables() -> Result<Vec<(i32, Option<String>)>, String> {
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if count <= 0 {
+            return Err(format!("proc_listallpids size query returned {count}"));
+        }
+        let mut capacity = (count as usize).saturating_add(64).max(64);
+        for _ in 0..4 {
+            let buffer_bytes = capacity
+                .checked_mul(std::mem::size_of::<libc::pid_t>())
+                .and_then(|bytes| i32::try_from(bytes).ok())
+                .ok_or_else(|| "process table buffer too large".to_owned())?;
+            let mut pids = vec![0 as libc::pid_t; capacity];
+            // SAFETY: `pids` owns `capacity` pid-sized slots and
+            // `buffer_bytes` describes exactly that allocation; the call
+            // only writes PIDs into it.
+            let written = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), buffer_bytes) };
+            if written < 0 {
+                return Err(format!("proc_listallpids returned {written}"));
+            }
+            let written = written as usize;
+            if written >= capacity {
+                capacity = capacity.saturating_mul(2);
+                continue;
+            }
+            pids.truncate(written);
+            return Ok(pids
+                .into_iter()
+                .filter(|pid| *pid > 1)
+                .map(|pid| (pid, process_executable_path(pid)))
+                .collect());
+        }
+        Err("process table kept filling during enumeration".to_owned())
+    }
+
     pub fn process_exists(pid: i32) -> bool {
         if pid <= 1 {
             return false;
@@ -11331,10 +11372,10 @@ pub use macos::{
     mach_absolute_time_ticks, macos_major, mc_launch_toggle, mouse_buttons_pressed,
     mouse_counts_snapshot, natural_scrolling_preference, ns_app_identity_for_pid,
     ns_display_snapshot, ns_image_for_bundle, ns_separate_spaces, own_bundle_id,
-    process_executable_path, process_exists, pump_runloop_once, resolve_hotkey_spi,
-    run_event_tap_bounded, run_owned_probe_window, runloop_present, running_apps,
-    secure_input_known, session_state, slps_available, slps_front_available, slps_front_pid,
-    slps_post_event, slps_psn_for_pid, slps_set_front, sls_bridged_availability,
+    process_executable_path, process_executables, process_exists, pump_runloop_once,
+    resolve_hotkey_spi, run_event_tap_bounded, run_owned_probe_window, runloop_present,
+    running_apps, secure_input_known, session_state, slps_available, slps_front_available,
+    slps_front_pid, slps_post_event, slps_psn_for_pid, slps_set_front, sls_bridged_availability,
     sls_connection_available, sls_display_rows, sls_display_spaces, sls_main_connection_id,
     sls_move_symbols, sls_move_windows_bridged, sls_move_windows_direct, sls_order_available,
     sls_order_below, sls_order_below_txn, sls_order_txn_available, sls_space_front_available,

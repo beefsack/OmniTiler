@@ -11,21 +11,31 @@
 //! (`op=op-N`) or, for operation-less fullscreen slot claims, the exact
 //! submitted action identity (`action=indicator-select-fullscreen`).
 //!
-//! The sampler is a detached per-press worker: the serialized select lane
-//! only starts it immediately before an AX press and never sleeps, joins, or
-//! changes a decision. The first native arrival observed by any lane (the
-//! immediate post-press SLS read, the awaited arrival predicate, or the
-//! sampler) is recorded once at that read's own instant; samples then run
-//! for two seconds after it, or stop at the existing eight-second action
-//! bound when no arrival is observed. Each press gets its own bounded
-//! off-lane window, so a later selection never skips its own diagnostics.
+//! The sampler is one trace-owned off-lane worker, started only after an
+//! accepted AX press and cancelled/joined before the next accepted press or
+//! when the trace scope exits. The serialized select lane only records the
+//! press attempt before the AX call; a refused press starts no worker. The
+//! first native arrival observed by any lane (the immediate post-press SLS
+//! read, the awaited arrival predicate, or the sampler) is recorded once at
+//! that read's own instant; samples then run for two seconds after it, or
+//! stop at the existing eight-second action bound when no arrival is
+//! observed. Each accepted press gets its own bounded off-lane window, so a
+//! later selection never skips its own diagnostics.
+//!
+//! Sampling reads only SLS/CG/AX/OS process evidence (libproc executable
+//! paths plus exact executable constants). It never calls
+//! `NSWorkspace.runningApplications`, directly or through a probe helper, so
+//! the worker is AppKit-free off the main thread. Regular operational
+//! Mission Control routing is unchanged.
 
 use std::cell::RefCell;
 #[cfg(target_os = "macos")]
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(target_os = "macos")]
+use std::thread::JoinHandle;
 
 #[cfg(target_os = "macos")]
 use std::time::Duration;
@@ -57,20 +67,27 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Scope the trace switch to one native run; the guard restores the previous
-/// value so sequential/nested runs (tests) never leak it.
+/// value so sequential/nested runs (tests) never leak it, and an armed scope
+/// stops and joins its owned sampler on exit.
 pub(crate) fn scope(armed: bool) -> Scope {
     let previous = ENABLED.swap(armed, Ordering::SeqCst);
-    Scope { previous }
+    Scope { previous, armed }
 }
 
-/// Restores [`ENABLED`] when the native run ends.
+/// Restores [`ENABLED`] and stops the trace's sampler when the native run
+/// ends.
 pub(crate) struct Scope {
     previous: bool,
+    armed: bool,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
         ENABLED.store(self.previous, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        if self.armed {
+            stop_active_sampler();
+        }
     }
 }
 
@@ -168,6 +185,156 @@ fn monotonic_ms() -> u64 {
     crate::stage_timing::now_us() / 1_000
 }
 
+/// Stop/wake pair shared by the sampler slot and the one worker it owns.
+/// The worker checks it at the loop top and waits on it between samples, so
+/// cancellation wakes a timed wait instead of burning the full cadence.
+#[cfg(target_os = "macos")]
+struct SamplerStop {
+    stopped: Mutex<bool>,
+    wake: Condvar,
+}
+
+#[cfg(target_os = "macos")]
+impl SamplerStop {
+    fn new() -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn request_stop(&self) {
+        *self
+            .stopped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
+        self.wake.notify_all();
+    }
+
+    fn stopped(&self) -> bool {
+        *self
+            .stopped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Wait up to `timeout` for a stop; true when one was requested.
+    fn wait(&self, timeout: Duration) -> bool {
+        let mut stopped = self
+            .stopped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !*stopped {
+            let (guard, _) = self
+                .wake
+                .wait_timeout(stopped, timeout)
+                .unwrap_or_else(|error| error.into_inner());
+            stopped = guard;
+        }
+        *stopped
+    }
+}
+
+/// The trace owns at most one sampler across presses and until scope exit.
+#[cfg(target_os = "macos")]
+struct SamplerHandle {
+    stop: Arc<SamplerStop>,
+    join: Option<JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+impl SamplerHandle {
+    fn stop_and_join(&mut self) {
+        self.stop.request_stop();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SamplerHandle {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+/// Single-slot ownership of the trace's sampler. One gate serializes replace
+/// and scope stop, including their stop/join; the worker never acquires it,
+/// so cancellation cannot deadlock on state the sampler must take. Holding
+/// the gate across replace's join/spawn is what makes slot handoff total.
+#[cfg(target_os = "macos")]
+struct SamplerSlot {
+    active: Mutex<Option<SamplerHandle>>,
+}
+
+#[cfg(target_os = "macos")]
+impl SamplerSlot {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(None),
+        }
+    }
+
+    /// Retire the previous worker, then spawn and install this press's
+    /// worker, all under the slot gate. The worker never acquires the gate,
+    /// so holding it across the stop/join cannot deadlock and scope exit can
+    /// never observe a half-replaced slot. `armed` is re-checked under the
+    /// gate after the spawn so a scope exit either owns this handle or
+    /// prevents it.
+    fn replace(
+        &self,
+        mut armed: impl FnMut() -> bool,
+        spawn: impl FnOnce(Arc<SamplerStop>) -> std::io::Result<JoinHandle<()>>,
+    ) -> std::io::Result<()> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !armed() {
+            return Ok(());
+        }
+        if let Some(mut previous) = active.take() {
+            // Join before spawning so two trace workers never overlap. The
+            // join latency is one in-flight bounded AX/CG/SLS read.
+            previous.stop_and_join();
+        }
+        let stop = Arc::new(SamplerStop::new());
+        let join = spawn(Arc::clone(&stop))?;
+        let mut handle = SamplerHandle {
+            stop,
+            join: Some(join),
+        };
+        if !armed() {
+            handle.stop_and_join();
+            return Ok(());
+        }
+        *active = Some(handle);
+        Ok(())
+    }
+
+    /// Scope exit: take the owned worker out of the slot before stopping and
+    /// joining it. Holding the gate here makes the handoff with a concurrent
+    /// [`replace`] total: the worker itself never touches it.
+    fn stop_all(&self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(mut previous) = active.take() {
+            previous.stop_and_join();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+static ACTIVE_SAMPLER: SamplerSlot = SamplerSlot::new();
+
+#[cfg(target_os = "macos")]
+fn stop_active_sampler() {
+    ACTIVE_SAMPLER.stop_all();
+}
+
 // Record grammar (one line per event, all on the common monotonic clock):
 //   tiler-diag stage=mc-presentation ms=<u64> op=op-N|action=<id> event=<...>
 // Use press_ms to join repeated operation-less actions: every press-attempt,
@@ -201,15 +368,17 @@ fn monotonic_ms() -> u64 {
 //                  wallpaper|finder|menubar=onscreen|offscreen|absent|unreadable
 //                  native=arrived|pending|unreadable
 //   sampler        result=unavailable reason=spawn-failed |
-//                  result=closed reason=display-bounds|after-arrival|no-arrival
+//                  result=closed reason=display-bounds|cancelled|after-arrival|no-arrival
 //                  display=<CG display id> press_ms=<u64> [samples=<u64>]
 //                  [soft_timeout=0|1] (a sample started inside the post-arrival
-//                  window but returned after it)
-// The worker exists so the select lane never sleeps or blocks for
-// presentation evidence: it only observes read-only AX/CG/SLS state, keeps
-// target-display windows only, and never posts, retries, or decides. Each
-// press owns its sampler, so a later selection never skips because an
-// earlier two-second window is still open.
+//                  window but returned after it; `cancelled` is a replaced
+//                  press or trace-scope exit)
+// The worker exists so the select lane does not sample: it only observes
+// read-only AX/CG/SLS/OS state, keeps target-display windows only, and never
+// posts, retries, or decides. The select lane records the attempt, presses,
+// and only then starts/replaces the one owned worker, so a refused press
+// starts none. Each accepted press gets its own bounded window; a later
+// press cancels and joins the previous worker before its own starts.
 fn emit(identity: IdentityRef<'_>, event: &str, fields: std::fmt::Arguments<'_>) {
     emit_at(monotonic_ms(), identity, event, fields);
 }
@@ -527,6 +696,19 @@ pub(crate) struct PressTrace {
 
 #[cfg(target_os = "macos")]
 impl PressTrace {
+    fn new(identity: Identity, target_sid: u64, cgid: u32, uuid: &str, start_ms: u64) -> Self {
+        Self {
+            cell: Arc::new(ArrivalCell {
+                identity,
+                target_sid,
+                cgid,
+                uuid: uuid.to_owned(),
+                start_ms,
+                first_ms: Mutex::new(None),
+            }),
+        }
+    }
+
     fn record_arrival(&self, state: NativeState, at_ms: u64) {
         if state != NativeState::Arrived {
             return;
@@ -562,6 +744,30 @@ impl PressTrace {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
+
+    /// Start this press's sampler after the AX press was accepted. A refused
+    /// press never reaches here, so it allocates nothing and spawns nothing.
+    fn start_sampler(&self) {
+        if !enabled() {
+            return;
+        }
+        let worker = self.clone();
+        let result = ACTIVE_SAMPLER.replace(enabled, |stop| {
+            std::thread::Builder::new()
+                .name("mc-presentation-sample".to_owned())
+                .spawn(move || worker.run(stop))
+        });
+        if result.is_err() {
+            emit(
+                self.cell.identity.view(),
+                "sampler",
+                format_args!(
+                    " result=unavailable reason=spawn-failed display={} press_ms={}",
+                    self.cell.cgid, self.cell.start_ms
+                ),
+            );
+        }
+    }
 }
 
 /// Observe one lane SLS snapshot for the active press without reading
@@ -583,7 +789,8 @@ pub(crate) fn observe_arrival(snapshot: &TopologySnapshot) {
     });
 }
 
-/// Emit the AX press attempt and start this press's passive sampler.
+/// Emit the AX press attempt and remember this press for arrival evidence.
+/// The sampler starts only from [`press_result`] on an accepted press.
 /// Disabled or unscoped: no probe, no thread, no allocation, `None`.
 #[cfg(target_os = "macos")]
 pub(crate) fn start_press(target_sid: u64, cgid: u32, uuid: &str) -> Option<PressTrace> {
@@ -594,47 +801,38 @@ pub(crate) fn start_press(target_sid: u64, cgid: u32, uuid: &str) -> Option<Pres
         "press-attempt",
         format_args!(" target={target_sid} display={cgid} uuid={uuid} press_ms={start_ms}"),
     );
-    let trace = PressTrace {
-        cell: Arc::new(ArrivalCell {
-            identity,
-            target_sid,
-            cgid,
-            uuid: uuid.to_owned(),
-            start_ms,
-            first_ms: Mutex::new(None),
-        }),
-    };
+    let trace = PressTrace::new(identity, target_sid, cgid, uuid, start_ms);
     ACTIVE_PRESS.with(|cell| *cell.borrow_mut() = Some(trace.clone()));
-    let worker = trace.clone();
-    let spawned = std::thread::Builder::new()
-        .name("mc-presentation-sample".to_owned())
-        .spawn(move || worker.run());
-    if spawned.is_err() {
-        emit(
-            trace.cell.identity.view(),
-            "sampler",
-            format_args!(
-                " result=unavailable reason=spawn-failed display={} press_ms={}",
-                trace.cell.cgid, trace.cell.start_ms
-            ),
-        );
-    }
     Some(trace)
 }
 
 /// Emit the actual AX result. `None` on success, the exact AX error code on
-/// refusal.
+/// refusal. Only an accepted press starts the sampler.
 #[cfg(target_os = "macos")]
 pub(crate) fn press_result(trace: Option<&PressTrace>, code: Option<i32>) {
+    press_result_with(trace, code, PressTrace::start_sampler);
+}
+
+/// Testable seam for the accepted/refused split: the spawn action runs only
+/// for `code == None`, so a refusal is proven to start no worker.
+#[cfg(target_os = "macos")]
+fn press_result_with(
+    trace: Option<&PressTrace>,
+    code: Option<i32>,
+    start: impl FnOnce(&PressTrace),
+) {
     let Some(trace) = trace else {
         return;
     };
     match code {
-        None => emit(
-            trace.cell.identity.view(),
-            "press-result",
-            format_args!(" result=ok"),
-        ),
+        None => {
+            emit(
+                trace.cell.identity.view(),
+                "press-result",
+                format_args!(" result=ok"),
+            );
+            start(trace);
+        }
         Some(code) => {
             let cause = crate::ffi::ax_error_name(code);
             emit(
@@ -693,7 +891,8 @@ fn classify_shell_window(
         || facts.exe.as_deref() == Some(WALLPAPER_AGENT_EXE);
     if wallpaper && layer < 0 {
         (Some(ShellRole::Wallpaper), false)
-    } else if facts.bundle.as_deref() == Some(crate::owned_recovery::FINDER_BUNDLE_ID)
+    } else if (facts.bundle.as_deref() == Some(crate::owned_recovery::FINDER_BUNDLE_ID)
+        || facts.exe.as_deref() == Some(crate::owned_recovery::FINDER_EXE))
         && layer == crate::owned_recovery::FINDER_DESKTOP_LAYER
     {
         (Some(ShellRole::FinderDesktop), false)
@@ -711,19 +910,34 @@ fn classify_shell_window(
 /// failure is unreadable for all three roles; a readable list with an
 /// unreadable owner and no exact match stays unreadable rather than absent.
 #[cfg(target_os = "macos")]
-fn shell_states(
+fn shell_states_with_processes(
     windows: &[crate::ffi::CgWindowBasic],
     display: Rect,
+    processes: &crate::mc_lifecycle::live::ProcessIdentityTable,
 ) -> (ShellState, ShellState, ShellState) {
-    let facts = owner_facts(windows, display);
+    let facts = owner_facts_processes(windows, display, processes);
     shell_states_from(windows, display.into(), &facts)
 }
 
-/// Read-only owner facts for the windows intersecting one display. Bundle
-/// first; the executable only when the bundle is unreadable (the
-/// WindowServer menu bar has no bundle).
+/// Fixture shell-role read: the preserved bundle-first owner lookup over the
+/// running-application table. It shares only the pure classification with
+/// the trace, so fixture acceptance keeps its original evidence source.
 #[cfg(target_os = "macos")]
-fn owner_facts(windows: &[crate::ffi::CgWindowBasic], display: Rect) -> BTreeMap<u32, OwnerFacts> {
+fn shell_states_bundles(
+    windows: &[crate::ffi::CgWindowBasic],
+    display: Rect,
+) -> (ShellState, ShellState, ShellState) {
+    let facts = owner_facts_bundles(windows, display);
+    shell_states_from(windows, display.into(), &facts)
+}
+
+/// Original bundle-first owner facts. The executable is read only when the
+/// bundle is unreadable (the WindowServer menu bar has no bundle).
+#[cfg(target_os = "macos")]
+fn owner_facts_bundles(
+    windows: &[crate::ffi::CgWindowBasic],
+    display: Rect,
+) -> BTreeMap<u32, OwnerFacts> {
     let pids: BTreeSet<u32> = windows
         .iter()
         .filter(|window| display.intersects(Rect::from(window.bounds)))
@@ -748,9 +962,43 @@ fn owner_facts(windows: &[crate::ffi::CgWindowBasic], display: Rect) -> BTreeMap
     facts
 }
 
+/// Owner facts for the windows intersecting one display, from the same
+/// fresh libproc executable table the sample already holds. No AppKit or
+/// NSWorkspace read: a PID missing from the table stays unreadable, so its
+/// role is never reported as absent.
+#[cfg(target_os = "macos")]
+fn owner_facts_processes(
+    windows: &[crate::ffi::CgWindowBasic],
+    display: Rect,
+    processes: &crate::mc_lifecycle::live::ProcessIdentityTable,
+) -> BTreeMap<u32, OwnerFacts> {
+    windows
+        .iter()
+        .filter(|window| display.intersects(Rect::from(window.bounds)))
+        .map(|window| window.pid)
+        .collect::<BTreeSet<u32>>()
+        .into_iter()
+        .map(|pid| {
+            let exe = processes.executable(pid as i32).map(|path| {
+                // Only the compositor's versioned alias needs a canonical
+                // match; every other PID keeps its exact libproc path with
+                // no filesystem touch on the sampler thread.
+                if path.contains("WindowServer") {
+                    crate::mc_probe::normalize_windowserver_alias(Some(path.to_owned())).0
+                } else {
+                    Some(path.to_owned())
+                }
+            });
+            let exe = exe.flatten();
+            (pid, OwnerFacts { bundle: None, exe })
+        })
+        .collect()
+}
+
 /// Pure classification over an already-read inventory plus exact per-PID
-/// owner facts. Offline tests supply both directly; the live path uses the
-/// same function through [`owner_facts`].
+/// owner facts. Offline tests supply both directly; the live fixture path
+/// fills facts bundle-first and the trace fills them from libproc, sharing
+/// only this function.
 #[cfg(target_os = "macos")]
 pub(crate) fn shell_states_from(
     windows: &[crate::ffi::CgWindowBasic],
@@ -784,18 +1032,19 @@ pub(crate) fn shell_states_from(
 }
 
 /// Live shell-role read for one display against one shared inventory: the
-/// exact reader the pinned trace uses, without the sampler.
+/// exact reader the fixture uses. The trace sampler uses its own
+/// executable-table lookup and shares only the pure classification.
 #[cfg(target_os = "macos")]
 pub(crate) fn shell_states_for(
     windows: &[crate::ffi::CgWindowBasic],
     display: crate::ffi::CgBounds,
 ) -> (ShellState, ShellState, ShellState) {
-    shell_states(windows, Rect::from(display))
+    shell_states_bundles(windows, Rect::from(display))
 }
 
 #[cfg(target_os = "macos")]
 impl PressTrace {
-    fn sample(&self, display: Rect) -> Sample {
+    fn sample(&self, display: Rect, stop: &SamplerStop) -> Option<Sample> {
         // Native first and stamped immediately: a slow AX read must not
         // postpone the arrival instant or the post-arrival sampling window.
         // Any lane may be first; the shared cell records the actual reader.
@@ -805,31 +1054,72 @@ impl PressTrace {
         };
         let native_ms = monotonic_ms();
         self.record_arrival(native, native_ms);
-        let ax_owner = crate::mc_lifecycle::live::mc_display_presence(self.cell.cgid);
+        if stop.stopped() {
+            return None;
+        }
+
+        // One libproc snapshot and one title-free CG inventory serve the AX
+        // owner, WindowManager presentation, and shell roles. Every identity
+        // read is OS/CG/AX evidence; no NSWorkspace table is touched.
+        let processes = crate::mc_lifecycle::live::trace_process_executables();
+        let inventory = crate::ffi::cg_window_list_basic();
+        let window_pids: BTreeSet<u32> = match &inventory {
+            Ok(windows) => windows.iter().map(|window| window.pid).collect(),
+            Err(_) => BTreeSet::new(),
+        };
+        if stop.stopped() {
+            return None;
+        }
+        let ax_owner = match &processes {
+            Ok(processes) => crate::mc_lifecycle::live::mc_display_presence(
+                self.cell.cgid,
+                processes,
+                &window_pids,
+            ),
+            Err(_) => Err(crate::mc_probe::McError::Unsupported(
+                "process executable table unreadable".to_owned(),
+            )),
+        };
         let (ax, sampled_owner) = match ax_owner {
             Ok(Some(owner)) => (Presence::Present, Some(owner)),
             Ok(None) => (Presence::Absent, None),
             Err(_) => (Presence::Unreadable, None),
         };
         let owner = owner_token(sampled_owner.or_else(crate::mc_probe::mc_owner));
-        // One shared CG basic inventory serves the WindowManager presentation
-        // read and the shell roles. The list is ALL windows, so onscreen is
-        // read per matching window, never assumed.
-        let cg = crate::mc_lifecycle::live::cg_presentation_sample(display.into());
-        let (wm, wm_windows) = match cg.windowmanager {
-            Some(windows) if !windows.is_empty() => (Presence::Present, windows),
-            Some(_) => (Presence::Absent, Vec::new()),
-            None => (Presence::Unreadable, Vec::new()),
+        if stop.stopped() {
+            return None;
+        }
+        // The list is ALL windows, so onscreen is read per matching window,
+        // never assumed.
+        let (wm, wm_windows) = match (&processes, &inventory) {
+            (Ok(processes), Ok(windows)) => {
+                match crate::mc_lifecycle::live::windowmanager_presentation_trace(
+                    display.into(),
+                    processes,
+                    windows,
+                    &window_pids,
+                ) {
+                    Some(windows) if !windows.is_empty() => (Presence::Present, windows),
+                    Some(_) => (Presence::Absent, Vec::new()),
+                    None => (Presence::Unreadable, Vec::new()),
+                }
+            }
+            _ => (Presence::Unreadable, Vec::new()),
         };
-        let (wallpaper, finder, menubar) = match &cg.inventory {
-            Ok(windows) => shell_states(windows, display),
-            Err(_) => (
+        if stop.stopped() {
+            return None;
+        }
+        let (wallpaper, finder, menubar) = match (&inventory, &processes) {
+            (Ok(windows), Ok(processes)) => {
+                shell_states_with_processes(windows, display, processes)
+            }
+            _ => (
                 ShellState::Unreadable,
                 ShellState::Unreadable,
                 ShellState::Unreadable,
             ),
         };
-        Sample {
+        Some(Sample {
             ax,
             owner,
             wm,
@@ -838,7 +1128,7 @@ impl PressTrace {
             finder,
             menubar,
             native,
-        }
+        })
     }
 
     fn emit_sample(&self, sample: &Sample, since_press_ms: u64, since_arrival: Option<u64>) {
@@ -871,7 +1161,20 @@ impl PressTrace {
         );
     }
 
-    fn run(self) {
+    fn emit_sampler_closed(&self, reason: &'static str, samples: u64, soft_timeout: bool) {
+        emit(
+            self.cell.identity.view(),
+            "sampler",
+            format_args!(
+                " result=closed reason={reason} display={} press_ms={} samples={samples} soft_timeout={}",
+                self.cell.cgid,
+                self.cell.start_ms,
+                u8::from(soft_timeout)
+            ),
+        );
+    }
+
+    fn run(self, stop: Arc<SamplerStop>) {
         let Some(display) = target_display_rect(self.cell.cgid) else {
             emit(
                 self.cell.identity.view(),
@@ -883,9 +1186,27 @@ impl PressTrace {
             );
             return;
         };
+        self.run_loop(&stop, display, |trace, display| {
+            trace.sample(display, &stop)
+        });
+    }
+
+    /// One bounded per-press window. The stop token is checked before every
+    /// sample and between its native/AX/CG phases, and the inter-sample wait
+    /// is a wakeable timed wait, so cancellation never waits out a cadence.
+    fn run_loop(
+        &self,
+        stop: &SamplerStop,
+        display: Rect,
+        mut sample: impl FnMut(&Self, Rect) -> Option<Sample>,
+    ) {
         let mut samples = 0_u64;
         let mut last_sample: Option<(u64, u64)> = None;
         loop {
+            if stop.stopped() {
+                self.emit_sampler_closed("cancelled", samples, false);
+                return;
+            }
             let now = monotonic_ms();
             match sampler_step(
                 now,
@@ -898,21 +1219,15 @@ impl PressTrace {
                     reason,
                     soft_timeout,
                 } => {
-                    emit(
-                        self.cell.identity.view(),
-                        "sampler",
-                        format_args!(
-                            " result=closed reason={reason} display={} press_ms={} samples={samples} soft_timeout={}",
-                            self.cell.cgid,
-                            self.cell.start_ms,
-                            u8::from(soft_timeout)
-                        ),
-                    );
+                    self.emit_sampler_closed(reason, samples, soft_timeout);
                     return;
                 }
             }
             let started = monotonic_ms();
-            let sample = self.sample(display);
+            let Some(sample) = sample(self, display) else {
+                self.emit_sampler_closed("cancelled", samples, false);
+                return;
+            };
             let ended = monotonic_ms();
             samples += 1;
             let first = self.first_arrival_ms();
@@ -925,22 +1240,20 @@ impl PressTrace {
             // Never sleep past the window this sampler may close on; the
             // next loop top stops starting samples at the deadline.
             let now = monotonic_ms();
-            match first {
+            let wait_ms = match first {
                 Some(arrival) => {
                     let after = now.saturating_sub(arrival);
-                    if after < AFTER_ARRIVAL_MS {
-                        std::thread::sleep(Duration::from_millis(
-                            (AFTER_ARRIVAL_MS - after).min(SAMPLE_MS),
-                        ));
-                    }
+                    (after < AFTER_ARRIVAL_MS).then(|| (AFTER_ARRIVAL_MS - after).min(SAMPLE_MS))
                 }
-                None => {
-                    if now.saturating_sub(self.cell.start_ms)
-                        < crate::mc_probe::MC_ACTION_TIMEOUT_MS
-                    {
-                        std::thread::sleep(Duration::from_millis(SAMPLE_MS));
-                    }
-                }
+                None => (now.saturating_sub(self.cell.start_ms)
+                    < crate::mc_probe::MC_ACTION_TIMEOUT_MS)
+                    .then_some(SAMPLE_MS),
+            };
+            if let Some(ms) = wait_ms
+                && stop.wait(Duration::from_millis(ms))
+            {
+                self.emit_sampler_closed("cancelled", samples, false);
+                return;
             }
         }
     }
@@ -1094,6 +1407,18 @@ mod tests {
             (Some(ShellRole::FinderDesktop), false)
         );
         assert_eq!(super::classify_shell_window(-1, &finder, 24), (None, false));
+        let finder_exe = super::OwnerFacts {
+            bundle: None,
+            exe: Some(crate::owned_recovery::FINDER_EXE.to_owned()),
+        };
+        assert_eq!(
+            super::classify_shell_window(
+                crate::owned_recovery::FINDER_DESKTOP_LAYER,
+                &finder_exe,
+                24
+            ),
+            (Some(ShellRole::FinderDesktop), false)
+        );
         let window_server = super::OwnerFacts {
             bundle: None,
             exe: Some(crate::mc_probe::WINDOWSERVER_EXE.to_owned()),
@@ -1168,5 +1493,141 @@ mod tests {
             target_arrival(&duplicated, "main", 308),
             NativeState::Unreadable
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refused_press_starts_no_sampler_and_accepted_press_starts_one() {
+        let trace = super::PressTrace::new(
+            super::Identity::Action("indicator-select-fullscreen"),
+            308,
+            1,
+            "uuid",
+            0,
+        );
+        let mut starts = 0_usize;
+        super::press_result_with(Some(&trace), Some(-25_204), |_| starts += 1);
+        assert_eq!(starts, 0, "a refused AX press must not start a worker");
+        super::press_result_with(Some(&trace), None, |_| starts += 1);
+        assert_eq!(starts, 1, "an accepted AX press starts exactly one worker");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_for(mut condition: impl FnMut() -> bool, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fake_sampler(
+        stop: std::sync::Arc<super::SamplerStop>,
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ticks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("test-mc-sampler".to_owned())
+            .spawn(move || {
+                live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                peak.fetch_max(
+                    live.load(std::sync::atomic::Ordering::SeqCst),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                while !stop.wait(std::time::Duration::from_millis(20)) {
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sampler_slot_joins_previous_before_replace_and_scope_stop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slot = super::SamplerSlot::new();
+        let live = std::sync::Arc::new(AtomicUsize::new(0));
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        slot.replace(
+            || true,
+            |stop| fake_sampler(stop, live.clone(), ticks.clone(), peak.clone()),
+        )
+        .expect("first worker spawns");
+        wait_for(|| live.load(Ordering::SeqCst) == 1, "first worker live");
+        wait_for(|| ticks.load(Ordering::SeqCst) > 0, "first worker ticks");
+        let first_ticks = ticks.load(Ordering::SeqCst);
+
+        // Replacement joins the previous worker before spawning, so two
+        // trace samplers never overlap.
+        slot.replace(
+            || true,
+            |stop| fake_sampler(stop, live.clone(), ticks.clone(), peak.clone()),
+        )
+        .expect("replacement worker spawns");
+        wait_for(
+            || ticks.load(Ordering::SeqCst) > first_ticks,
+            "replacement worker ticks",
+        );
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "samplers never overlap");
+
+        // Scope exit wakes the timed wait and joins the current worker.
+        let started = std::time::Instant::now();
+        slot.stop_all();
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sampler_loop_stops_with_fake_work_between_samples() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let trace = super::PressTrace::new(
+            super::Identity::Action("indicator-select-fullscreen"),
+            308,
+            1,
+            "uuid",
+            super::monotonic_ms(),
+        );
+        let stop = std::sync::Arc::new(super::SamplerStop::new());
+        let thread_stop = std::sync::Arc::clone(&stop);
+        let samples = std::sync::Arc::new(AtomicUsize::new(0));
+        let thread_samples = std::sync::Arc::clone(&samples);
+        let join = std::thread::spawn(move || {
+            trace.run_loop(
+                &thread_stop,
+                super::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 100.0,
+                },
+                move |_, _| {
+                    thread_samples.fetch_add(1, Ordering::SeqCst);
+                    Some(super::Sample {
+                        ax: super::Presence::Absent,
+                        owner: "unknown",
+                        wm: super::Presence::Unreadable,
+                        wm_windows: Vec::new(),
+                        wallpaper: super::ShellState::Unreadable,
+                        finder: super::ShellState::Unreadable,
+                        menubar: super::ShellState::Unreadable,
+                        native: super::NativeState::Pending,
+                    })
+                },
+            );
+        });
+        wait_for(|| samples.load(Ordering::SeqCst) > 0, "first fake sample");
+        stop.request_stop();
+        join.join().expect("sampler loop joins after a stop");
+        assert!(samples.load(Ordering::SeqCst) >= 1);
     }
 }

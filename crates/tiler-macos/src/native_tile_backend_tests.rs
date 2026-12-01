@@ -175,11 +175,12 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
             9100,
             [
                 (&LegOutcome::Applied, false),
+                (&LegOutcome::Applied, false),
                 (&LegOutcome::SkippedRedundant, false),
             ],
             None,
         ),
-        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((0, 30, 1150, 1139)) outcome=applied exact=true elapsed_ms=12 now_ms=9100 position_fence=none size_fence=none",
+        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((0, 30, 1150, 1139)) outcome=applied exact=true elapsed_ms=12 now_ms=9100 size_first_fence=none position_fence=none size_fence=none",
     );
     assert_eq!(
         format_frame_set_line(
@@ -192,10 +193,10 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
             false,
             12,
             9100,
-            [(&LegOutcome::Applied, false), (&LegOutcome::Applied, false)],
+            [(&LegOutcome::Applied, false); 3],
             None,
         ),
-        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((10, 30, 1140, 1139)) outcome=applied exact=false elapsed_ms=12 now_ms=9100 position_fence=none size_fence=none",
+        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((10, 30, 1140, 1139)) outcome=applied exact=false elapsed_ms=12 now_ms=9100 size_first_fence=none position_fence=none size_fence=none",
     );
     // Unreadable readback renders explicit (never guessed).
     assert_eq!(
@@ -210,6 +211,7 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
             12,
             9100,
             [
+                (&LegOutcome::Applied, false),
                 (
                     &LegOutcome::SkippedSafety(
                         "superseded by a newer desired set mid-plan; withholding".to_owned(),
@@ -223,7 +225,7 @@ fn frame_set_line_reports_actual_readback_not_the_request() {
             ],
             None,
         ),
-        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=None outcome=partial-applied exact=false elapsed_ms=12 now_ms=9100 position_fence=frame-superseded size_fence=membership-unreadable",
+        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=None outcome=partial-applied exact=false elapsed_ms=12 now_ms=9100 size_first_fence=none position_fence=frame-superseded size_fence=membership-unreadable",
     );
 }
 
@@ -242,10 +244,10 @@ fn frame_set_line_emits_only_the_bounded_authority_witness() {
             true,
             12,
             9100,
-            [(&LegOutcome::Applied, false), (&LegOutcome::Applied, false)],
+            [(&LegOutcome::Applied, false); 3],
             Some("controlled:held"),
         ),
-        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((0, 30, 1150, 1139)) outcome=applied exact=true elapsed_ms=12 now_ms=9100 position_fence=none size_fence=none fence_witness=controlled:held",
+        "tiler-macos tile frame-set pid=4242 wid=7 revision=77 requested=(0, 30, 1150, 1139) readback=Some((0, 30, 1150, 1139)) outcome=applied exact=true elapsed_ms=12 now_ms=9100 size_first_fence=none position_fence=none size_fence=none fence_witness=controlled:held",
     );
 }
 
@@ -263,6 +265,7 @@ fn frame_set_line_never_emits_raw_fence_or_setter_error_text() {
         12,
         9100,
         [
+            (&LegOutcome::Applied, false),
             (&LegOutcome::SkippedSafety(raw.clone()), false),
             (&LegOutcome::Refused(raw), false),
         ],
@@ -289,6 +292,7 @@ fn frame_set_line_distinguishes_pre_call_rejoin_from_setter_refusal() {
                 &LegOutcome::Refused("pid 4242 wid 7: not joined to owned pid".to_owned()),
                 true,
             ),
+            (&LegOutcome::SkippedRedundant, false),
             (
                 &LegOutcome::Refused("size: kAXErrorCannotComplete".to_owned()),
                 false,
@@ -296,7 +300,7 @@ fn frame_set_line_distinguishes_pre_call_rejoin_from_setter_refusal() {
         ],
         None,
     );
-    assert!(line.ends_with("position_fence=wid-not-joined size_fence=none"));
+    assert!(line.ends_with("size_first_fence=wid-not-joined position_fence=none size_fence=none"));
 }
 
 #[test]

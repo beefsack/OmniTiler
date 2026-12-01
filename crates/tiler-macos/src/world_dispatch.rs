@@ -1719,7 +1719,10 @@ fn refuse_stale_detached_anchor(
 /// An app switch can reach the main-thread evidence before either AX owner
 /// emits its next observation. Do not build a known foreground report for
 /// the previous app during that gap.
-fn withhold_stale_observed_focus(retained: &mut RetainedCore, shared: &Arc<Mutex<Shared>>) {
+pub(crate) fn withhold_stale_observed_focus(
+    retained: &mut RetainedCore,
+    shared: &Arc<Mutex<Shared>>,
+) {
     let frontmost = lock_shared(shared)
         .focus_evidence
         .as_ref()

@@ -387,6 +387,124 @@ pub(crate) mod live {
         }
     }
 
+    /// Exact executable for one MC surface, as an OS process identity.
+    fn surface_executable(surface: McSurface) -> &'static str {
+        match surface {
+            McSurface::WindowManager => crate::owned_recovery::WINDOWMANAGER_EXE,
+            McSurface::Dock => crate::owned_recovery::DOCK_EXE,
+        }
+    }
+
+    /// One fresh libproc snapshot for the passive trace.
+    pub(crate) struct ProcessIdentityTable {
+        executables: std::collections::BTreeMap<i32, String>,
+        complete: bool,
+    }
+
+    impl ProcessIdentityTable {
+        pub(crate) fn executable(&self, pid: i32) -> Option<&str> {
+            self.executables.get(&pid).map(String::as_str)
+        }
+    }
+
+    /// One fresh libproc process table for the passive trace: exact
+    /// executable paths plus whether every enumerated PID's path was
+    /// readable. No AppKit/NSWorkspace read, so it is safe on the sampler
+    /// thread. An incomplete table can never prove a surface absent.
+    pub(crate) fn trace_process_executables() -> Result<ProcessIdentityTable, McError> {
+        let entries = crate::ffi::process_executables().map_err(|error| {
+            McError::Unsupported(format!("process executable table unreadable: {error}"))
+        })?;
+        let mut complete = true;
+        let mut executables = std::collections::BTreeMap::new();
+        for (pid, path) in entries {
+            match path {
+                Some(path) => {
+                    executables.insert(pid, path);
+                }
+                None => complete = false,
+            }
+        }
+        Ok(ProcessIdentityTable {
+            executables,
+            complete,
+        })
+    }
+
+    /// Exact executable-verified PID for one MC surface from a fresh process
+    /// table. `None` only when the table is complete and no exact match is
+    /// running. When another logged-in session runs the same exact
+    /// executable, only a unique owner of a window in the current CG
+    /// inventory resolves the identity; otherwise the read degrades to an
+    /// ambiguity refusal instead of guessing or claiming absence.
+    fn exact_surface_pid_os(
+        processes: &ProcessIdentityTable,
+        surface: McSurface,
+        window_pids: &std::collections::BTreeSet<u32>,
+    ) -> Result<Option<i32>, McError> {
+        let exe = surface_executable(surface);
+        let mut matched = None;
+        let mut count = 0_usize;
+        let mut session = None;
+        let mut session_count = 0_usize;
+        for (pid, path) in &processes.executables {
+            if path != exe {
+                continue;
+            }
+            count += 1;
+            matched.get_or_insert(*pid);
+            if u32::try_from(*pid).is_ok_and(|pid| window_pids.contains(&pid)) {
+                session_count += 1;
+                session.get_or_insert(*pid);
+            }
+        }
+        if count == 0 {
+            return if processes.complete {
+                Ok(None)
+            } else {
+                Err(McError::Unsupported(format!(
+                    "{} executable table incomplete; absence unprovable",
+                    surface.bundle_id()
+                )))
+            };
+        }
+        if count == 1 {
+            return Ok(matched);
+        }
+        match (session_count, session) {
+            (1, Some(pid)) => Ok(Some(pid)),
+            _ => Err(McError::Blocked(format!(
+                "ambiguous {} executable identity ({count} candidates, {session_count} owning current windows); refusing to guess",
+                surface.bundle_id()
+            ))),
+        }
+    }
+
+    /// Executable-verified `mc.display` nodes for one surface. `Absent`
+    /// covers a surface not running or exposing no `mc.display`; an
+    /// unresolved multi-session identity is an error (unreadable), never
+    /// absence.
+    fn probe_surface_os(
+        surface: McSurface,
+        processes: &ProcessIdentityTable,
+        window_pids: &std::collections::BTreeSet<u32>,
+    ) -> Result<McSurfaceExposure<Vec<crate::ffi::AxElement>>, McError> {
+        let Some(pid) = exact_surface_pid_os(processes, surface, window_pids)? else {
+            return Ok(McSurfaceExposure::Absent);
+        };
+        if crate::ffi::process_executable_path(pid).as_deref() != Some(surface_executable(surface))
+        {
+            return Err(McError::Blocked(format!(
+                "{} executable identity changed during the trace read; refusing",
+                surface.bundle_id()
+            )));
+        }
+        let Some(app) = ax_application_element(surface, pid)? else {
+            return Ok(McSurfaceExposure::Absent);
+        };
+        surface_displays_from_application(surface, app)
+    }
+
     /// Owning surface identity for inspection: the surface that actually
     /// owns a present `mc.display` tree, else a running surface when no
     /// tree is present. WindowManager merely running is never reported as
@@ -418,6 +536,18 @@ pub(crate) mod live {
     ) -> Result<Option<crate::ffi::AxElement>, McError> {
         let bundle = crate::ffi::bundle_id_for_pid(pid).unwrap_or_default();
         super::require_mc_surface_bundle(surface, &bundle)?;
+        ax_application_element(surface, pid)
+    }
+
+    /// Application element plus a finite messaging timeout before any read.
+    /// Identity verification (bundle or executable) is the caller's step, so
+    /// the operational and passive-trace routes share this setup exactly.
+    /// `None` only when the verified process has no addressable application
+    /// element (surface absent).
+    fn ax_application_element(
+        surface: McSurface,
+        pid: i32,
+    ) -> Result<Option<crate::ffi::AxElement>, McError> {
         let Some(element) = crate::ffi::AxElement::application(pid) else {
             return Ok(None);
         };
@@ -497,6 +627,16 @@ pub(crate) mod live {
         let Some(app) = surface_element(surface, pid)? else {
             return Ok(McSurfaceExposure::Absent);
         };
+        surface_displays_from_application(surface, app)
+    }
+
+    /// Traverse one already-identity-verified application element to its
+    /// `mc.display` nodes. Shared by the bundle-verified operational route
+    /// and the executable-verified trace route so both read the same shape.
+    fn surface_displays_from_application(
+        surface: McSurface,
+        app: crate::ffi::AxElement,
+    ) -> Result<McSurfaceExposure<Vec<crate::ffi::AxElement>>, McError> {
         let owner = if surface.direct_display() {
             app
         } else {
@@ -530,12 +670,20 @@ pub(crate) mod live {
 
     /// Read-only presence of the pinned display's `mc.display` node plus the
     /// surface owning it, WITHOUT updating the process-global close-owner
-    /// cache. Trace sampling must never change what a concurrent close
-    /// verification reads; another display's tree is not this display's
-    /// presence, and an unreadable display identifier stays unreadable.
-    pub(crate) fn mc_display_presence(cgid: u32) -> Result<Option<McSurface>, McError> {
+    /// cache. Exact surface identity comes from a fresh libproc executable
+    /// table plus the current CG inventory's owner PIDs, never from
+    /// NSWorkspace/AppKit. Another display's tree is not this display's
+    /// presence; an unreadable display identifier or an unresolved
+    /// multi-session identity stays unreadable, never absent.
+    pub(crate) fn mc_display_presence(
+        cgid: u32,
+        processes: &ProcessIdentityTable,
+        window_pids: &std::collections::BTreeSet<u32>,
+    ) -> Result<Option<McSurface>, McError> {
         let probe = |surface| {
-            let McSurfaceExposure::Present(displays) = probe_surface(surface)? else {
+            let McSurfaceExposure::Present(displays) =
+                probe_surface_os(surface, processes, window_pids)?
+            else {
                 return Ok(None);
             };
             let mut unreadable = false;
@@ -676,46 +824,36 @@ pub(crate) mod live {
         Ok(windows.iter().any(|w| w.pid == pid_u32 && w.layer >= 0))
     }
 
-    pub(crate) struct CgPresentationSample {
-        pub inventory: Result<Vec<crate::ffi::CgWindowBasic>, String>,
-        pub windowmanager: Option<Vec<(u32, bool)>>,
-    }
-
-    /// One title-free inventory fenced by WindowManager's exact PID. A
-    /// failed owner read does not discard the independent shell evidence.
-    pub(crate) fn cg_presentation_sample(display: crate::ffi::CgBounds) -> CgPresentationSample {
-        let before = exact_surface_pid(McSurface::WindowManager);
-        let inventory = crate::ffi::cg_window_list_basic();
-        let windowmanager = match (before, &inventory) {
-            (Ok(Some(pid)), Ok(windows))
-                if exact_surface_pid(McSurface::WindowManager).ok() == Some(Some(pid)) =>
-            {
-                Some(
-                    windows
-                        .iter()
-                        .filter(|w| {
-                            w.pid == pid as u32
-                                && w.layer >= 0
-                                && bounds_intersect(w.bounds, display)
-                        })
-                        .map(|w| (w.wid, w.onscreen))
-                        .collect(),
-                )
-            }
-            (Ok(None), Ok(_))
-                if matches!(exact_surface_pid(McSurface::WindowManager), Ok(None)) =>
-            {
-                Some(Vec::new())
-            }
-            _ => None,
+    /// Trace-only WindowManager presentation read: the exact executable
+    /// identity from the same fresh libproc table and CG inventory the
+    /// passive sample already holds, with no NSWorkspace/AppKit read. `None`
+    /// means the identity could not be resolved (unreadable), never absence;
+    /// `Some(empty)` is a proven no-presentation-window result.
+    pub(crate) fn windowmanager_presentation_trace(
+        display: crate::ffi::CgBounds,
+        processes: &ProcessIdentityTable,
+        windows: &[crate::ffi::CgWindowBasic],
+        window_pids: &std::collections::BTreeSet<u32>,
+    ) -> Option<Vec<(u32, bool)>> {
+        let pid = match exact_surface_pid_os(processes, McSurface::WindowManager, window_pids) {
+            Ok(Some(pid)) => pid,
+            Ok(None) => return Some(Vec::new()),
+            Err(_) => return None,
         };
-        CgPresentationSample {
-            inventory,
-            windowmanager,
-        }
+        let pid = u32::try_from(pid).ok()?;
+        Some(
+            windows
+                .iter()
+                .filter(|window| {
+                    window.pid == pid
+                        && window.layer >= 0
+                        && bounds_intersect(window.bounds, display)
+                })
+                .map(|window| (window.wid, window.onscreen))
+                .collect(),
+        )
     }
 
-    /// Strict screen-bounds intersection: touching edges do not count.
     fn bounds_intersect(a: crate::ffi::CgBounds, b: crate::ffi::CgBounds) -> bool {
         let left = a.x.max(b.x);
         let right = (a.x + a.w).min(b.x + b.w);

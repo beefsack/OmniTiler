@@ -2906,46 +2906,50 @@ pub enum DriverApply {
 /// consumed-accepted capture identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicatorCaptureVerdict {
-    /// Apply the projected render. Before settlement this requires a
-    /// coherent accepted COMPLETE inventory capture, or the bounded
-    /// startup deadline past any coherent capture; after settlement a
-    /// coherent incomplete capture paints truthful `Unknown` too.
+    /// Apply the projected render from one coherent accepted capture.
+    /// Before settlement this requires a COMPLETE inventory; after the
+    /// bounded startup deadline a coherent incomplete capture also paints
+    /// truthful `Unknown`, as does any coherent capture once settled.
+    /// A missing or torn capture identity never paints.
     Paint,
-    /// Not settled, not past the startup deadline, and not a coherent
-    /// complete capture: publish nothing (startup must not flash a
-    /// transient unknown/mixed render).
+    /// No coherent accepted capture describes this topology, or (before
+    /// settlement) a coherent capture whose inventory is incomplete and
+    /// the deadline has not passed: publish nothing instead of flashing a
+    /// transient unknown/mixed render.
     Defer,
     /// Settled but the occupancy, pager, and live topology do not name the
     /// same accepted capture: keep any existing item painted, disarm its
     /// inputs, and wait for the matching accepted paint.
     Hold,
-    /// The live topology itself is provably unreportable (no display has a
-    /// user-Desktop current) and no coherent capture describes it: hide
+    /// The live topology itself is provably unreportable (no display row
+    /// retains a Space) and no coherent capture describes it: hide
     /// the stale item instead of holding a dead one forever. This is
     /// stable loss, not a transient join lag.
     Hide,
 }
 
-/// Bounded startup settlement: startup defers incomplete captures for at
-/// most this long (a few cadence periods past the normal first accepted
-/// reply), then paints truthful steady-state rows. Without the bound a
-/// single hung/AX-untrusted scoped app, a skipped display, an unreadable
-/// Space, or a display showing only a fullscreen Space would keep
-/// `inventory_complete` false for the whole session and the menu-bar item
-/// would never appear. After the deadline, incomplete or missing reports
-/// contribute no retained occupancy: any available workspace rows show
-/// `Unknown`, never fabricated empty. With no safe rows, the item stays hidden.
+/// Bounded startup settlement: startup defers coherent but incomplete
+/// captures for at most this long (a few cadence periods past the normal
+/// first accepted reply), then paints their truthful steady-state rows.
+/// Without the bound a single hung/AX-untrusted scoped app, a skipped
+/// display, or an unreadable Space would keep `inventory_complete` false
+/// for the whole session and the menu-bar item would never appear. After
+/// the deadline an incomplete COHERENT capture contributes no retained
+/// occupancy: available workspace rows show `Unknown`, never fabricated
+/// empty; a missing or torn capture still defers (or holds when settled).
 pub const STARTUP_SETTLEMENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Live topology evidence available to one capture decision: does any
-/// display currently show a user Desktop (which yields a reportable
-/// domain), or is every current Space a fullscreen surface (the core
-/// builds no dispatch report for that topology)?
+/// display row contain a Space the core retains as a domain (which yields a
+/// reportable occupancy report), or do all rows contain only Spaces the core
+/// omits? A display whose current Space is fullscreen can still retain a
+/// user or hidden Space in its row, and that topology is reportable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicatorTopologyEvidence {
-    /// At least one display's current Space is a user Desktop.
+    /// At least one display row holds a retainable Space (proven user or
+    /// homed-but-unreadable hidden): the core derives an occupancy domain.
     Reportable,
-    /// Every readable display's current Space is a fullscreen surface.
+    /// Every row holds only proven non-user Spaces (the core omits them).
     Unreportable,
     /// Rows or Space types are missing/mixed: no proof either way.
     Unknown,
@@ -2953,8 +2957,13 @@ pub enum IndicatorTopologyEvidence {
 
 /// Classify the live native rows with the same typed Space read the
 /// projection uses: every display must prove a current Space typed user
-/// or fullscreen, otherwise the topology is unknown (never guessed). An
-/// all-fullscreen current set is a known, legitimate empty desktop set.
+/// or fullscreen, otherwise the topology is unknown (never guessed). The
+/// retain/omit test then mirrors [`crate::runtime_types::NativeContext::derive`]:
+/// a homed Space is retained unless its type reads proven non-user, while an
+/// unreadable Space is retained hidden. Any such Space on any display makes
+/// the topology reportable, even when that display's current Space is
+/// fullscreen; an all-fullscreen current set with only omitted Spaces is a
+/// known, legitimate empty desktop set.
 #[must_use]
 pub fn indicator_topology_evidence(
     rows: &[crate::ffi::SlsDisplayRow],
@@ -2969,9 +2978,19 @@ pub fn indicator_topology_evidence(
             return IndicatorTopologyEvidence::Unknown;
         };
         match space_type(current) {
+            // Derive retains a user current even when it is absent from
+            // the homed row.
             Some(crate::ffi::SlsSpaceType::User) => reportable = true,
             Some(crate::ffi::SlsSpaceType::Fullscreen) => {}
             _ => return IndicatorTopologyEvidence::Unknown,
+        }
+        if !reportable {
+            // Derive retains a homed Space unless it is proven non-user.
+            // The current SID was already proved fullscreen.
+            reportable = row.spaces.iter().any(|&sid| {
+                sid != current
+                    && matches!(space_type(sid), None | Some(crate::ffi::SlsSpaceType::User))
+            });
         }
     }
     if reportable {
@@ -2989,11 +3008,13 @@ pub fn indicator_topology_evidence(
 /// inventory proof, never an `Unknown` count: a complete capture may lack
 /// a domain and still paint.
 ///
-/// An unreportable live topology with no coherent capture is stable loss,
-/// not join lag: the core builds no report for a display whose only
-/// current Space is fullscreen, so holding the previous item would leave
-/// a stale, dead status item forever. Hide it; the next reportable
-/// topology paints normally.
+/// A coherent capture is required for every paint; the deadline only
+/// relaxes its completeness, never its identity. Settled torn captures hold
+/// the live item. An unreportable live topology with no coherent capture is
+/// stable loss, not join lag: the core builds no report for a display whose
+/// only Spaces are proven non-user, so holding the previous item would leave
+/// a stale, dead status item forever. Hide it; the next reportable topology
+/// paints normally.
 #[must_use]
 pub fn decide_indicator_capture(
     settled: bool,
@@ -3015,14 +3036,10 @@ pub fn decide_indicator_capture(
         return IndicatorCaptureVerdict::Hide;
     }
     let Some(provenance) = coherent else {
+        // The deadline relaxes completeness, never capture identity: a
+        // missing, stale, or torn pair never yields occupancy evidence.
         return if settled {
             IndicatorCaptureVerdict::Hold
-        } else if startup_expired {
-            // The bounded startup deadline passed without a coherent
-            // complete capture. Paint the best truthful projection: a
-            // matching report yields its proven domains, while a missing
-            // or stale report yields `Unknown` throughout (never empty).
-            IndicatorCaptureVerdict::Paint
         } else {
             IndicatorCaptureVerdict::Defer
         };
@@ -5016,12 +5033,24 @@ mod tests {
             IndicatorCaptureVerdict::Paint,
             "a hung app or skipped display cannot wedge startup forever"
         );
-        // Even with no report at all the deadline paints (the projection
-        // renders Unknown from the live rows; the missing report is never
-        // treated as a proven-empty domain).
+        // The deadline never supplies a capture identity: an absent report
+        // or a report/pager pair from different captures still cannot paint.
         assert_eq!(
             expired.capture_verdict(None, None, 9, IndicatorTopologyEvidence::Unknown),
-            IndicatorCaptureVerdict::Paint
+            IndicatorCaptureVerdict::Defer,
+            "no capture identity never paints, even past the deadline"
+        );
+        let other = capture_stamp(3, 9, true);
+        let torn_report = capture_report(&other, vec![capture_occupied_domain("space-20")]);
+        assert_eq!(
+            expired.capture_verdict(
+                Some(&torn_report),
+                Some(&incomplete),
+                9,
+                IndicatorTopologyEvidence::Reportable,
+            ),
+            IndicatorCaptureVerdict::Defer,
+            "a torn report/pager pair never paints, even past the deadline"
         );
     }
 
@@ -5099,7 +5128,8 @@ mod tests {
         use crate::ffi::SlsSpaceType;
         let types = |sid: u64| match sid {
             21 => Some(SlsSpaceType::User),
-            900 => Some(SlsSpaceType::Fullscreen),
+            900 | 901 => Some(SlsSpaceType::Fullscreen),
+            2 => Some(SlsSpaceType::System),
             _ => None,
         };
         assert_eq!(
@@ -5127,6 +5157,49 @@ mod tests {
                 &types,
             ),
             IndicatorTopologyEvidence::Unreportable
+        );
+        assert_eq!(
+            indicator_topology_evidence(
+                &[
+                    crate::ffi::SlsDisplayRow {
+                        identifier: None,
+                        spaces: vec![900],
+                        current: Some(900),
+                    },
+                    crate::ffi::SlsDisplayRow {
+                        identifier: None,
+                        spaces: vec![901, 21],
+                        current: Some(901),
+                    },
+                ],
+                &types,
+            ),
+            IndicatorTopologyEvidence::Reportable,
+            "all currents fullscreen but one retained user Space is reportable"
+        );
+        assert_eq!(
+            indicator_topology_evidence(
+                &[crate::ffi::SlsDisplayRow {
+                    identifier: None,
+                    spaces: vec![900, 77],
+                    current: Some(900),
+                }],
+                &types,
+            ),
+            IndicatorTopologyEvidence::Reportable,
+            "an unreadable homed Space is retained hidden by derive, so a domain is reportable"
+        );
+        assert_eq!(
+            indicator_topology_evidence(
+                &[crate::ffi::SlsDisplayRow {
+                    identifier: None,
+                    spaces: vec![900, 2],
+                    current: Some(900),
+                }],
+                &types,
+            ),
+            IndicatorTopologyEvidence::Unreportable,
+            "only proven non-user Spaces leave no retainable domain"
         );
         assert_eq!(
             indicator_topology_evidence(

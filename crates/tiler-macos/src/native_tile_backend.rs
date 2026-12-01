@@ -1196,10 +1196,10 @@ pub fn format_scoped_reread_line(pid: u32, trigger: &str, now_ms: u64) -> String
 /// guessed), and whether the readback names the request exactly. A posted
 /// dispatch is never read as arrival: `outcome` is the dispatch truth
 /// (`applied` only when every leg reported success) while `exact` is the
-/// observed truth (readback equals request). The two later-leg fence fields
+/// observed truth (readback equals request). The three leg fence fields
 /// carry fixed diagnostic cause tokens, or `none` when that leg wasn't
 /// fenced. No titles, content, paths, or raw error text. Pure.
-/// `later_legs` pairs each outcome with whether the setter's own AX rejoin
+/// `legs` pairs each outcome with whether the setter's own AX rejoin
 /// refused before making the native call. `fence_witness` is the bounded
 /// static authority-change token for the first mid-plan fence of this
 /// transaction (`None` when none): it names only fixed categories, never
@@ -1219,17 +1219,18 @@ pub fn format_frame_set_line(
     exact: bool,
     elapsed_ms: u64,
     now_ms: u64,
-    later_legs: [(&LegOutcome, bool); 2],
+    legs: [(&LegOutcome, bool); 3],
     fence_witness: Option<&str>,
 ) -> String {
-    let [position_fence, size_fence] = later_legs.map(|(leg, rejoin_fenced)| match leg {
-        LegOutcome::SkippedSafety(reason) => crate::diag_cause::diag_cause(reason),
-        LegOutcome::Refused(reason) if rejoin_fenced => crate::diag_cause::diag_cause(reason),
-        _ => "none",
-    });
+    let [size_first_fence, position_fence, size_fence] =
+        legs.map(|(leg, rejoin_fenced)| match leg {
+            LegOutcome::SkippedSafety(reason) => crate::diag_cause::diag_cause(reason),
+            LegOutcome::Refused(reason) if rejoin_fenced => crate::diag_cause::diag_cause(reason),
+            _ => "none",
+        });
     let (witness_key, witness) = fence_witness.map_or(("", ""), |token| (" fence_witness=", token));
     format!(
-        "tiler-macos tile frame-set pid={pid} wid={wid} revision={revision} requested={requested_xywh:?} readback={readback_xywh:?} outcome={outcome} exact={exact} elapsed_ms={elapsed_ms} now_ms={now_ms} position_fence={position_fence} size_fence={size_fence}{witness_key}{witness}"
+        "tiler-macos tile frame-set pid={pid} wid={wid} revision={revision} requested={requested_xywh:?} readback={readback_xywh:?} outcome={outcome} exact={exact} elapsed_ms={elapsed_ms} now_ms={now_ms} size_first_fence={size_first_fence} position_fence={position_fence} size_fence={size_fence}{witness_key}{witness}"
     )
 }
 
@@ -1772,7 +1773,7 @@ impl AxBackend for ScopedAxBackend {
                     readback_xywh == Some(requested_xywh),
                     elapsed_ms(),
                     crate::input_eligibility::now_ms(),
-                    setter.later_legs(&report),
+                    setter.legs(&report),
                     gates.fence_witness(),
                 )
             );
@@ -2897,7 +2898,8 @@ mod native {
         pid: u32,
         wid: u32,
         position_rejoin_fenced: bool,
-        size_rejoin_fenced: bool,
+        size_rejoin_fenced: [bool; 2],
+        size_first_called: bool,
     }
 
     impl NativeSetter {
@@ -2906,17 +2908,19 @@ mod native {
                 pid,
                 wid,
                 position_rejoin_fenced: false,
-                size_rejoin_fenced: false,
+                size_rejoin_fenced: [false; 2],
+                size_first_called: false,
             }
         }
 
-        pub fn later_legs<'a>(
+        pub fn legs<'a>(
             &self,
             report: &'a super::PartialWriteReport,
-        ) -> [(&'a LegOutcome, bool); 2] {
+        ) -> [(&'a LegOutcome, bool); 3] {
             [
+                (&report.size_first, self.size_rejoin_fenced[0]),
                 (&report.position, self.position_rejoin_fenced),
-                (&report.size, self.size_rejoin_fenced),
+                (&report.size, self.size_rejoin_fenced[1]),
             ]
         }
 
@@ -2959,13 +2963,14 @@ mod native {
             if wid != self.wid {
                 return Err("setter target mismatch; refusing".to_owned());
             }
-            // This setter also runs the first size leg. Attribute a rejoin
-            // failure only to the size call recorded by the later leg.
-            self.size_rejoin_fenced = false;
+            // The final size leg can skip the setter entirely. Keep each
+            // call's rejoin result in its own slot.
+            let leg = usize::from(self.size_first_called);
+            self.size_first_called = true;
             let window = match self.join() {
                 Ok(window) => window,
                 Err(reason) => {
-                    self.size_rejoin_fenced = true;
+                    self.size_rejoin_fenced[leg] = true;
                     emit_native_window_write(
                         self.pid,
                         self.wid,

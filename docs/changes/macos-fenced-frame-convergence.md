@@ -8,7 +8,7 @@ A two-display dev trace showed size-first writes leaving startup windows and a n
 
 The native fence checks desired-slot liveness first. A whole accepted reply bumps the slot even when it emits no frames. At startup and at launch, accepted observation replies interleaved with the initial native writes; nearby taken commands were explicitly superseded. This makes desired-slot supersession a strong candidate, without ruling out transient native membership, homing, show-state reads, or a setter's own final AX rejoin. A recovery must not alter any fence ordering or authority.
 
-The unconditional `frame-set` summary now carries `position_fence` and `size_fence` using the existing fixed diagnostic tokens (`none` when that leg was not fenced). This covers both the inter-leg safety fence and the native setter's own final AX rejoin before any call. The existing `tiler-diag stage=frame` remains opt-in. The fullscreen write-audit grammar is unchanged.
+The unconditional `frame-set` summary carries `size_first_fence`, `position_fence`, and `size_fence` using the existing fixed diagnostic tokens (`none` when that leg was not fenced). The first-size field identifies a pre-call AX rejoin refusal; the later fields cover both that rejoin and the inter-leg safety fence. The existing `tiler-diag stage=frame` remains opt-in. The fullscreen write-audit grammar is unchanged.
 
 ## Convergence decision
 
@@ -20,4 +20,4 @@ Keep the diagnostics and leave recovery pending a decision on authority. Prefer 
 
 The locked macOS library suite passed before the diagnostic was extended to include the final AX rejoin (2,020 passed, three ignored). The three final formatter tests passed, covering separate later-leg causes, title-free fallback, and pre-call rejoin versus a setter's ordinary refusal. Strict Clippy exited zero with the two baseline lint categories forced to warnings; it emitted 48 warnings (including the ten known baseline findings), none in the changed files. No native verification was performed.
 
-In the next startup and launch trace, capture both cause tokens and correlate them with accepted desired sets and the first exact frame. Once recovery is implemented, verify exact placement without unrelated input and no repeated recovery or fullscreen writes when authority does not clear.
+In the next startup and launch trace, capture the per-leg cause tokens and correlate them with accepted desired sets and the first exact frame. Once recovery is implemented, verify exact placement without unrelated input and no repeated recovery or fullscreen writes when authority does not clear.
