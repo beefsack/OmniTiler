@@ -1200,6 +1200,29 @@ pub(crate) fn graded_effective_v4(
     current
 }
 
+/// Compose typed v4 grading from the immutable connection capability
+/// snapshot: unavailable facts, native sticky/maximize support, and
+/// detached-fullscreen admission. Ready admission computes this effective
+/// report once and hands it to the accepted run; the test-only direct-run
+/// adapter uses the same policy so both paths grade identically.
+#[must_use]
+pub(crate) fn graded_effective_v4_for_connection(
+    connection: &crate::world_connection_state::WorldConnectionState,
+    report: &WorldReportV4,
+) -> Option<WorldReportV4> {
+    let capabilities = connection.capabilities();
+    let unavailable: &[FactName] = capabilities
+        .map(|capabilities| capabilities.unavailable_facts.as_slice())
+        .unwrap_or(&[]);
+    graded_effective_v4(
+        report,
+        unavailable,
+        crate::world_state::state_property_supported(capabilities, StateProperty::Sticky),
+        crate::world_state::state_property_supported(capabilities, StateProperty::Maximized),
+        connection.detached_fullscreen_view(),
+    )
+}
+
 /// Staged v4 twin of
 /// [`grade_conflicting_windows_v4`](crate::world_report_v4_checks::grade_conflicting_windows_v4):
 /// unavailable-fact contradictions move to `held_windows` with a

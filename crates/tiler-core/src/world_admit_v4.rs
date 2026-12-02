@@ -48,7 +48,8 @@ use crate::world_report::{
 #[cfg(any(test, feature = "structural-bench"))]
 use crate::world_report::{BatchSettlement, CommandResult};
 use crate::world_report_v4_checks::{
-    graded_effective_v4, report_digest_v4, validate_batch_v4_reason, validate_report_v4_reason,
+    graded_effective_v4_for_connection, report_digest_v4, validate_batch_v4_reason,
+    validate_report_v4_reason,
 };
 use crate::world_roster::RosterFeedback;
 use crate::world_run_v4::V4RunOutcome;
@@ -420,30 +421,13 @@ impl WorldEngine {
         // metadata/process rows become narrow holds like their
         // protocol-decoded twins, then unavailable-fact contradictions hold,
         // before any estimate, validation, or mutation.
-        let unavailable: &[crate::connection::FactName] = self
-            .connection
-            .capabilities()
-            .map(|capabilities| capabilities.unavailable_facts.as_slice())
-            .unwrap_or(&[]);
-        let native_sticky_supported = crate::world_state::state_property_supported(
-            self.connection.capabilities(),
-            crate::world_report::StateProperty::Sticky,
-        );
-        let maximize_supported = crate::world_state::state_property_supported(
-            self.connection.capabilities(),
-            crate::world_report::StateProperty::Maximized,
-        );
-        let graded_effective = graded_effective_v4(
-            report,
-            unavailable,
-            native_sticky_supported,
-            maximize_supported,
-            self.connection.detached_fullscreen_view(),
-        );
-        // The graded copy supplies validation and initial readiness. Digest,
-        // equality, size, caching, and the accepted run keep the original
-        // typed input; the run grades its effective authority rows separately.
-        // Raw rows must never alias equivalent pre-held input as duplicates.
+        let graded_effective = graded_effective_v4_for_connection(&self.connection, report);
+        // The graded copy supplies validation, initial readiness, and the
+        // accepted run's authority rows. Digest, equality, size, and caching
+        // keep the original typed input; the run reuses this exact effective
+        // report computed from the same immutable connection snapshot and
+        // never regrades. Raw rows must never alias equivalent pre-held input
+        // as duplicates.
         let effective = graded_effective.as_ref().map_or(report, |owned| owned);
         // Fail-closed capability gates, mirroring the legacy admission
         // order: native evidence rides only on host-owned hosts, and the
@@ -832,6 +816,7 @@ impl WorldEngine {
             WorldTransaction::new(&self.connection, prev_transfers, &mut staged)
                 .run_accepted_v4_batched(
                     report,
+                    effective,
                     issue,
                     consumed,
                     next_revision,

@@ -204,7 +204,7 @@ fn run_with_settlements(
         .checked_add(1)
         .expect("test issuing");
     let (outcome, dispositions) = engine.tx(|tx| {
-        tx.run_accepted_v4_batched(
+        tx.run_accepted_v4_batched_graded(
             report,
             &issue(report.request_seq),
             consumed,
@@ -633,7 +633,7 @@ fn consumed_rerun_with_new_observation_reconciles_without_revalidation() {
         Vec::new(),
     );
     match engine.tx(|tx| {
-        tx.run_accepted_v4_batched(
+        tx.run_accepted_v4_batched_graded(
             &rerun,
             &issue(3),
             true,

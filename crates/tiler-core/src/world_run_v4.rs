@@ -16,8 +16,12 @@
 //!
 //! The caller owns admission: this entry exposes no public ingress, performs
 //! no candidate adoption, replay, budget, or envelope gates (the admission
-//! boundary owns those), and never touches the legacy replay cache. Run the entry on a staged
-//! clone and discard the candidate when it returns
+//! boundary owns those), and never touches the legacy replay cache. The
+//! admission boundary computes the capability-graded effective report once
+//! from its immutable connection snapshot and passes it alongside the raw
+//! capture; this entry never regrades. Digest, equality, size, caching, and
+//! capture keep the original raw report. Run the entry on a staged clone and
+//! discard the candidate when it returns
 //! [`V4RunOutcome::Rejected`], exactly like the legacy staged path.
 
 use crate::world_transaction::WorldTransaction;
@@ -38,7 +42,8 @@ use crate::world_report::{
     BatchDisposition, CommandDisposition, CommandRejectKind, CommandResult, EffectKind, HoldReason,
     TilingMode, TransferKind, WorldCommand, WorldReplyV4, WorldReportV4,
 };
-use crate::world_report_v4_checks::graded_effective_v4;
+#[cfg(test)]
+use crate::world_report_v4_checks::graded_effective_v4_for_connection;
 
 fn is_implicit_float_without_frame(command: &WorldCommand) -> bool {
     matches!(
@@ -99,7 +104,7 @@ impl WorldTransaction<'_> {
         issuing_revision: u64,
     ) -> V4RunOutcome {
         let predecessor = (self.world.state_revision != 0).then_some(self.world.state_revision);
-        let (outcome, _) = self.run_accepted_v4_batched(
+        let (outcome, _) = self.run_accepted_v4_batched_graded(
             report,
             issue,
             consumed,
@@ -109,6 +114,37 @@ impl WorldTransaction<'_> {
             None,
         );
         outcome
+    }
+
+    /// Test-only adapter mirroring the admission boundary's grading policy:
+    /// compute the capability-graded effective report from this transaction's
+    /// immutable connection snapshot, then run the admitted path with it.
+    /// Production admission supplies the same effective report directly so
+    /// the accepted run never regrades.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_accepted_v4_batched_graded(
+        &mut self,
+        report: &WorldReportV4,
+        issue: &EventIssue,
+        consumed: bool,
+        issuing_revision: u64,
+        predecessor: Option<u64>,
+        queued: &[(u64, WorldCommand)],
+        roster_feedback: Option<&crate::world_roster::RosterFeedback>,
+    ) -> (V4RunOutcome, Vec<BatchDisposition>) {
+        let graded = graded_effective_v4_for_connection(self.connection, report);
+        let effective = graded.as_ref().unwrap_or(report);
+        self.run_accepted_v4_batched(
+            report,
+            effective,
+            issue,
+            consumed,
+            issuing_revision,
+            predecessor,
+            queued,
+            roster_feedback,
+        )
     }
 
     /// Run one already-admitted v4 candidate plus a parked FIFO command
@@ -125,11 +161,16 @@ impl WorldTransaction<'_> {
     /// creation-exhausted command discards the whole staged candidate with
     /// empty settlements so the caller reparks the batch.
     /// `predecessor` is the last fully incorporated reply's revision, absent
-    /// at generation start. It is not the observation watermark.
+    /// at generation start. It is not the observation watermark. `effective`
+    /// is the capability-graded projection of `report` from the same
+    /// immutable connection snapshot the caller admitted against; the caller
+    /// computes it once and the run never regrades. It may equal `report`
+    /// when no grading applies.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_accepted_v4_batched(
         &mut self,
         report: &WorldReportV4,
+        effective: &WorldReportV4,
         issue: &EventIssue,
         consumed: bool,
         issuing_revision: u64,
@@ -167,31 +208,11 @@ impl WorldTransaction<'_> {
         // may use. Direction-only migration freezes here too: the frozen
         // pre-observation source view applies verbatim, so view settlement
         // in this report never retargets the current intent. The freeze
-        // reads the invalid- and capability-graded effective rows, so an
-        // invalid-held screen can never become command routing authority
-        // merely because the raw input carried it; raw capture and replay
-        // below stay verbatim.
-        let unavailable: &[crate::connection::FactName] = self
-            .connection
-            .capabilities()
-            .map(|capabilities| capabilities.unavailable_facts.as_slice())
-            .unwrap_or(&[]);
-        let native_sticky_supported = crate::world_state::state_property_supported(
-            self.connection.capabilities(),
-            crate::world_report::StateProperty::Sticky,
-        );
-        let maximize_supported = crate::world_state::state_property_supported(
-            self.connection.capabilities(),
-            crate::world_report::StateProperty::Maximized,
-        );
-        let graded = graded_effective_v4(
-            report,
-            unavailable,
-            native_sticky_supported,
-            maximize_supported,
-            self.connection.detached_fullscreen_view(),
-        );
-        let effective = graded.as_ref().unwrap_or(report);
+        // reads the caller-supplied invalid- and capability-graded effective
+        // rows, so an invalid-held screen can never become command routing
+        // authority merely because the raw input carried it; raw capture and
+        // replay below stay verbatim.
+        //
         // A commandless native report carrying a focus interval is the cut
         // paired with queued work. A declared focus gap does not erase its
         // readable per-window facts. Freeze only pre-existing floats, before
