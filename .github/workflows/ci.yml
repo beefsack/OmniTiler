@@ -39,14 +39,18 @@ jobs:
           name: devenv
       - name: Install devenv
         run: nix profile add github:cachix/devenv/v2.4.0
+      - name: Module boundary gate
+        run: nix build --no-link --print-build-logs .#checks.x86_64-linux.module-boundary
+      - name: Portable core gate
+        run: devenv shell --impure -- just check-portable
       - name: Rust workspace tests
-        run: devenv shell --impure -- cargo test --workspace
+        run: devenv shell --impure -- cargo test --locked --workspace --exclude tiler-macos
       - name: Unsafe allowlist gate
         run: devenv shell --impure -- cargo test --locked -p tiler-core --test unsafe_guardrail
       - name: Rust format
         run: devenv shell --impure -- cargo fmt --all -- --check
       - name: Rust strict Clippy
-        run: devenv shell --impure -- cargo clippy --workspace --all-targets -- -D warnings
+        run: devenv shell --impure -- cargo clippy --locked --workspace --all-targets --exclude tiler-macos -- -D warnings
       - name: Report cost gate
         run: devenv shell --impure -- bash scripts/check-report-cost.sh
       - name: KDE settings exporter freshness
@@ -62,6 +66,12 @@ jobs:
           name: devenv
       - name: Install devenv
         run: nix profile add github:cachix/devenv/v2.4.0
+      - name: Verify frozen fixture hashes
+        run: sha256sum --check --strict --quiet test-fixtures/frozen.sha256
+      - name: G1-A static anti-cheat audit
+        run: devenv shell --impure -- node scripts/check-anti-cheat.mjs
+      - name: Node script suites
+        run: devenv shell --impure -- node --test scripts/*.test.mjs
       - name: Install KWin dependencies for shell fixtures
         run: devenv shell --impure -- npm ci --prefix kwin
       - name: Build KWin fixture bundle
@@ -139,6 +149,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+      - name: G1-A static anti-cheat audit
+        run: node scripts/check-anti-cheat.mjs
       - uses: jdx/mise-action@v4
       - name: Refresh stable Rust
         run: |
@@ -179,6 +191,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: G1-A static anti-cheat audit
+        run: node scripts/check-anti-cheat.mjs
       - uses: jdx/mise-action@v4
       - name: Refresh stable Rust
         run: mise exec -- rustup update stable --no-self-update

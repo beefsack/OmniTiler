@@ -1,0 +1,1426 @@
+// scripts/check-anti-cheat.mjs: offline G1-A static anti-cheat guardrail.
+//
+// Protocol: docs/changes/gaming-verification-protocol.md section 2.1 and
+// docs/decisions/gaming.md. The scan is LEXICAL, not a semantic proof: it
+// strips comments and string literals, looks for the exact blocked API names
+// at whole-token boundaries, and checks the narrow allowlist sites. Dynamic
+// loading by computed names, function pointers, aliases, macro expansion,
+// reassigned wrapper parameters and transitive call graphs are outside this
+// guardrail.
+//
+// Narrow argument checks where a bare name is not enough:
+// - OpenProcess: only process.rs, and only PROCESS_QUERY_LIMITED_INFORMATION
+//   or the known `open_process_with`/`HeldProcess::open_with` forwarding
+//   parameters. Any other flag, mask, variable or new wrapper is unproven.
+// - SetWindowsHookExW/install_ll: llhook.rs only, WH_KEYBOARD_LL only, with
+//   the sole install_ll id forwarding; WH_MOUSE_LL is reported at the install
+//   call, not at its import.
+// - send_key_pair: only snapkey's send_mask_pair, and only with 0xE8 or the
+//   VK_MASK path whose checked-in declaration is 0xE8.
+// - prime_foreground_key: every call remains a violation. A retry-only prime
+//   cannot be distinguished lexically, so no blanket allow is invented; the
+//   known ordinary prime is baselined for D4.1 to eliminate or retry-gate.
+//
+// Production trees only (absent future roots are skipped):
+// - Rust: tiler-core, tiler-protocol, tiler-broker, tiler-settings,
+//   tiler-settings-ui, omnitiler, tiler-windows, tiler-macos.
+// - C++/TS/JS: kwin/native-effect, kwin/src, gnome/src.
+// Rust test-only files (`*_tests.rs`, `#[cfg(test)]` items, modules declared
+// by `#[cfg(test)] mod name;` including `#[path]` modules) and the submodule
+// directories they own are excluded. C++/TS test files are still
+// production-tree files because the protocol only names the Rust test
+// conventions; `crates/tiler-macos-harness/` is outside the declared roots.
+//
+// Usage: node scripts/check-anti-cheat.mjs [--strict]
+//        [--root <dir>] [--baseline <file>]
+//
+// Default mode is a shrinking ratchet: every current violation must be in
+// scripts/anti-cheat-baseline.json keyed by rule/file/pattern with its exact
+// occurrence count and a backlog item. A new or duplicate occurrence, an
+// unlisted violation, or a stale entry fails. --strict additionally requires
+// zero violations (the 0.1 gate).
+//
+// No dependencies; Node built-ins only.
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const DEFAULT_BASELINE_PATH = path.join(REPO_ROOT, "scripts", "anti-cheat-baseline.json");
+
+const FAMILY_EXTENSIONS = {
+  rust: [".rs"],
+  cpp: [".cpp", ".cc", ".cxx", ".h", ".hh", ".hpp", ".hxx"],
+  tsjs: [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
+};
+
+const TREES = [
+  { root: "crates/tiler-core/src", family: "rust" },
+  { root: "crates/tiler-protocol/src", family: "rust" },
+  { root: "crates/tiler-broker/src", family: "rust" },
+  { root: "crates/tiler-settings/src", family: "rust" },
+  { root: "crates/tiler-settings-ui/src", family: "rust" },
+  { root: "crates/omnitiler/src", family: "rust" },
+  { root: "crates/tiler-windows/src", family: "rust" },
+  { root: "crates/tiler-macos/src", family: "rust" },
+  { root: "kwin/native-effect", family: "cpp" },
+  { root: "kwin/src", family: "tsjs" },
+  { root: "gnome/src", family: "tsjs" },
+];
+
+const WINDOWS_ROOT = ["crates/tiler-windows/src"];
+const MACOS_ROOT = ["crates/tiler-macos/src"];
+const LINUX_ROOTS = [
+  "crates/omnitiler/src",
+  "crates/tiler-broker/src",
+  "kwin/",
+  "gnome/",
+];
+
+function id(text, extra = {}) {
+  return { text, ...extra };
+}
+
+// `call` matches only call expressions (not imports/definitions/reexports).
+// `literal` additionally matches an exact string literal whose value equals
+// the pattern; this covers runtime lookup/path/env literals without matching
+// incidental prose inside a longer format/error string.
+export const RULES = [
+  {
+    id: "process-memory-injection",
+    summary: "process memory and code injection APIs",
+    scope: { languages: ["rust", "cpp"] },
+    patterns: [
+      "PROCESS_VM_READ",
+      "PROCESS_VM_WRITE",
+      "PROCESS_VM_OPERATION",
+      "PROCESS_ALL_ACCESS",
+      "PROCESS_CREATE_THREAD",
+      "ReadProcessMemory",
+      "WriteProcessMemory",
+      "VirtualAllocEx",
+      "VirtualProtectEx",
+      "CreateRemoteThread",
+      "CreateRemoteThreadEx",
+      "NtCreateThreadEx",
+      "QueueUserAPC",
+      "SetThreadContext",
+      "LoadLibraryA",
+      "LoadLibraryW",
+      "LoadLibraryEx",
+      "DetourAttach",
+      "MH_CreateHook",
+    ].map((text) => id(text)),
+  },
+  {
+    id: "macos-injection",
+    summary: "macOS task/memory injection, debugger, and scripting APIs",
+    scope: { all: true },
+    patterns: [
+      "task_for_pid",
+      "mach_vm_read",
+      "mach_vm_write",
+      "mach_vm_allocate",
+      "mach_vm_protect",
+      "thread_create_running",
+      "ptrace",
+      "NSAppleScript",
+    ].map((text) => id(text)).concat([
+      id("DYLD_INSERT_LIBRARIES", { literal: true }),
+      id("osascript", { literal: true }),
+    ]),
+  },
+  {
+    id: "linux-injection",
+    summary: "Linux ptrace/process-memory and synthetic-input tools",
+    scope: { roots: LINUX_ROOTS },
+    patterns: [
+      "ptrace",
+      "process_vm_readv",
+      "process_vm_writev",
+    ].map((text) => id(text)).concat([
+      id("/dev/uinput", { literal: true }),
+      id("uinput", { literal: true }),
+      id("ydotool", { literal: true }),
+      id("xdotool", { literal: true }),
+      id("LD_PRELOAD", { literal: true }),
+    ]),
+  },
+  {
+    id: "windows-thread-attach",
+    summary: "thread attachment and DLL-injecting hook procedures",
+    scope: { roots: WINDOWS_ROOT },
+    patterns: [
+      id("AttachThreadInput", { call: true }),
+      ...["WH_CALLWNDPROC", "WH_CALLWNDPROCRET", "WH_GETMESSAGE", "WH_CBT", "WH_SHELL", "WINEVENT_INCONTEXT"].map(
+        (text) => id(text),
+      ),
+    ],
+  },
+  {
+    id: "windows-low-level-hook",
+    summary: "low-level Win32 hook installation",
+    scope: { roots: WINDOWS_ROOT },
+    check: "hook",
+    patterns: [
+      // Custom check: llhook.rs may install only WH_KEYBOARD_LL, either
+      // directly or by forwarding through install_ll; install_ll itself must
+      // receive WH_KEYBOARD_LL from every caller. WH_MOUSE_LL is reported at
+      // its installation site, not at the import.
+      { text: "SetWindowsHookExW", custom: true },
+      { text: "install_ll", custom: true },
+      { text: "WH_MOUSE_LL", custom: true },
+      id("SetWindowsHookExA"),
+    ],
+  },
+  {
+    id: "windows-private-com",
+    summary: "private ApplicationView COM cloaking",
+    scope: { roots: WINDOWS_ROOT },
+    patterns: [
+      "IVirtualDesktopManagerInternal",
+      "IApplicationViewCollection",
+      "IApplicationView",
+      // The protocol names the COM slot `SetCloak`; this is its Rust binding.
+      "SetCloak",
+      "set_cloak",
+      // No production setters are needed today. Reject unproven writes,
+      // including numeric or indirect cloak attributes; reads remain allowed.
+      id("DwmSetWindowAttribute", { call: true }),
+    ].map((text) => (typeof text === "string" ? id(text) : text)),
+  },
+  {
+    id: "windows-synthetic-input",
+    summary: "Windows synthetic input (D4.1)",
+    scope: { roots: WINDOWS_ROOT },
+    check: "synthetic-input",
+    patterns: [
+      id("SendInput", {
+        call: true,
+        allow: [{ file: "crates/tiler-windows/src/ffi/input.rs", function: "send_key_pair" }],
+      }),
+      "keybd_event",
+      "mouse_event",
+      // D4.1: ordinary foreground priming must not synthesize input. A
+      // retry-only prime cannot be proven lexically, so every call is a
+      // violation until D4.1 eliminates or explicitly retry-gates it.
+      id("prime_foreground_key", { call: true }),
+      // Custom check: only the snapkey `send_mask_pair` wrapper may call the
+      // SendInput wrapper, and only with the exact 0xE8 mask path.
+      { text: "send_key_pair", custom: true },
+    ].map((pattern) => (typeof pattern === "string" ? id(pattern) : pattern)),
+  },
+  {
+    id: "windows-open-process",
+    summary: "Windows process handle access",
+    scope: { roots: WINDOWS_ROOT },
+    check: "open-process",
+    patterns: [
+      // Custom check: direct OpenProcess only in process.rs; every real
+      // caller must request exactly PROCESS_QUERY_LIMITED_INFORMATION.
+      { text: "OpenProcess", custom: true },
+      { text: "open_process_with", custom: true },
+      { text: "open_with", custom: true },
+      { text: "PROCESS_SYNCHRONIZE", custom: true },
+      { text: "PROCESS_TERMINATE", custom: true },
+    ],
+  },
+  {
+    id: "macos-synthetic-events",
+    summary: "macOS synthetic events and synthetic focus posts",
+    scope: { roots: MACOS_ROOT },
+    patterns: [
+      id("CGEvent::post", {
+        path: true,
+        allow: ["crates/tiler-macos/src/space_switch_edges.rs"],
+      }),
+      "CGEventPost",
+      "CGEventPostToPid",
+      id("SLPSPostEventRecordTo", {
+        literal: true,
+        allow: ["crates/tiler-macos/src/ffi.rs"],
+      }),
+    ].map((pattern) => (typeof pattern === "string" ? id(pattern) : pattern)),
+  },
+  {
+    id: "gnome-scanout",
+    summary: "GNOME direct-scanout killers",
+    scope: { roots: ["gnome/src"] },
+    patterns: ["disable_unredirect_for_display", "disable_unredirect"].map((text) => id(text)),
+  },
+];
+
+const RULES_BY_ID = new Map(RULES.map((rule) => [rule.id, rule]));
+
+const USAGE = `Usage: node scripts/check-anti-cheat.mjs [--strict] [--root <dir>] [--baseline <file>]
+
+Offline G1-A static anti-cheat guardrail (lexical, not a semantic proof).
+
+Default mode is a shrinking ratchet: every violation must be listed in the
+baseline with its rule, backlog item and exact count. New/duplicate/unlisted
+violations and stale entries fail. --strict requires zero violations for 0.1.
+The default root is the repository; the default baseline is
+scripts/anti-cheat-baseline.json. --root/--baseline exist for offline fixtures
+and CI overrides.`;
+
+class UsageError extends Error {}
+class ScanError extends Error {}
+
+function skipWhitespace(text, i) {
+  while (i < text.length && /\s/.test(text[i])) i += 1;
+  return i;
+}
+
+function skipBalanced(text, i, open, close) {
+  let depth = 0;
+  for (; i < text.length; i += 1) {
+    if (text[i] === open) depth += 1;
+    else if (text[i] === close) {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return text.length;
+}
+
+function blankSpan(text, start, end) {
+  return text.slice(start, end).replace(/[^\n]/g, " ");
+}
+
+function lineOf(text, index) {
+  let line = 1;
+  for (let i = 0; i < index; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
+function decodeEscapes(value) {
+  return value.replace(/\\(x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\}|u[0-9A-Fa-f]{4}|[nrt0\\'"`])/g, (_, esc) => {
+    if (esc === "n") return "\n";
+    if (esc === "r") return "\r";
+    if (esc === "t") return "\t";
+    if (esc === "0") return "\0";
+    if (esc[0] === "x") return String.fromCharCode(Number.parseInt(esc.slice(1), 16));
+    if (esc[0] === "u") {
+      const hex = esc[1] === "{" ? esc.slice(2, -1) : esc.slice(1);
+      return String.fromCodePoint(Number.parseInt(hex, 16));
+    }
+    return esc;
+  });
+}
+
+function literalMatches(value, pattern) {
+  return value === pattern || decodeEscapes(value) === pattern;
+}
+
+// Rust raw string opener at `i`: r"..." / r#"..."# / br"..." / cr"..."#.
+function matchRustRaw(text, i) {
+  let j = i;
+  if (text[j] === "b" || text[j] === "c") {
+    j += 1;
+    if (text[j] !== "r") return null;
+  }
+  if (text[j] !== "r") return null;
+  j += 1;
+  let hashes = 0;
+  while (text[j] === "#") {
+    hashes += 1;
+    j += 1;
+  }
+  if (text[j] !== '"') return null;
+  j += 1;
+  const close = `"${"#".repeat(hashes)}`;
+  const end = text.indexOf(close, j);
+  if (end < 0) throw new ScanError("unterminated raw string");
+  return { end: end + close.length, value: text.slice(j, end) };
+}
+
+// Rust char literal at `i`; returns null for lifetimes such as 'a or 'static.
+function matchRustChar(text, i) {
+  let j = i + 1;
+  if (j >= text.length) return null;
+  if (text[j] === "\\") {
+    j += 1;
+    if (text[j] === "u" && text[j + 1] === "{") {
+      const close = text.indexOf("}", j + 2);
+      if (close < 0) return null;
+      j = close + 1;
+    } else if (text[j] === "u") j += 5;
+    else if (text[j] === "x") j += 3;
+    else j += 1;
+    if (text[j] !== "'") return null;
+    return j + 1;
+  }
+  const cp = text.codePointAt(j);
+  if (cp === undefined || cp === 10) return null;
+  j += cp > 0xffff ? 2 : 1;
+  if (text[j] !== "'") return null;
+  return j + 1;
+}
+
+// C++ raw string at `i`: R"delim(...)delim" with optional u8/u/U/L prefix.
+function matchCppRaw(text, i) {
+  let j = i;
+  for (const prefix of ["u8", "u", "U", "L"]) {
+    if (text.startsWith(prefix, i)) {
+      j = i + prefix.length;
+      break;
+    }
+  }
+  if (text[j] !== "R" || text[j + 1] !== '"') return null;
+  const paren = text.indexOf("(", j + 2);
+  if (paren < 0) return null;
+  const delim = text.slice(j + 2, paren);
+  if (/[()\\\s]/.test(delim)) return null;
+  const close = `)${delim}"`;
+  const end = text.indexOf(close, paren + 1);
+  if (end < 0) throw new ScanError("unterminated C++ raw string");
+  return { end: end + close.length, value: text.slice(paren + 1, end) };
+}
+
+function matchQuotedString(text, i, quote, allowNewline) {
+  let j = i + 1;
+  while (j < text.length) {
+    const c = text[j];
+    if (c === "\\") {
+      j += 2;
+      continue;
+    }
+    if (c === quote) return { end: j + 1, value: text.slice(i + 1, j) };
+    if (c === "\n" && !allowNewline) throw new ScanError("unterminated string literal");
+    j += 1;
+  }
+  throw new ScanError("unterminated string literal");
+}
+
+function matchCppChar(text, i) {
+  let j = i + 1;
+  if (j >= text.length || text[j] === "\n") return null;
+  if (text[j] === "\\") {
+    j += 2;
+    if (text[j] === "\n") return null;
+  } else {
+    j += 1;
+  }
+  if (text[j] !== "'") return null;
+  return j + 1;
+}
+
+// Returns masked code with identical offsets and the exact string literals.
+function lexSource(text, family) {
+  const pieces = [];
+  const literals = [];
+  let last = 0;
+
+  const blank = (start, end) => {
+    pieces.push(text.slice(last, start));
+    pieces.push(blankSpan(text, start, end));
+    last = end;
+  };
+
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    const next = text[i + 1];
+
+    if (c === "/" && next === "/") {
+      const newline = text.indexOf("\n", i + 2);
+      const end = newline < 0 ? text.length : newline;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+
+    if (c === "/" && next === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < text.length && depth > 0) {
+        if (family === "rust" && text[j] === "/" && text[j + 1] === "*") {
+          depth += 1;
+          j += 2;
+        } else if (text[j] === "*" && text[j + 1] === "/") {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      if (depth !== 0) throw new ScanError("unterminated block comment");
+      blank(i, j);
+      i = j;
+      continue;
+    }
+
+    if (family === "rust") {
+      const raw = matchRustRaw(text, i);
+      if (raw) {
+        blank(i, raw.end);
+        literals.push({ start: i, end: raw.end, value: raw.value });
+        i = raw.end;
+        continue;
+      }
+      if (c === '"') {
+        const value = matchQuotedString(text, i, '"', true);
+        blank(i, value.end);
+        literals.push({ start: i, end: value.end, value: value.value });
+        i = value.end;
+        continue;
+      }
+      if (c === "'") {
+        const end = matchRustChar(text, i);
+        if (end !== null) {
+          blank(i, end);
+          i = end;
+          continue;
+        }
+      }
+    } else if (family === "cpp") {
+      const raw = matchCppRaw(text, i);
+      if (raw) {
+        blank(i, raw.end);
+        literals.push({ start: i, end: raw.end, value: raw.value });
+        i = raw.end;
+        continue;
+      }
+      if (c === '"') {
+        const value = matchQuotedString(text, i, '"', false);
+        blank(i, value.end);
+        literals.push({ start: i, end: value.end, value: value.value });
+        i = value.end;
+        continue;
+      }
+      if (c === "'") {
+        const end = matchCppChar(text, i);
+        if (end !== null) {
+          blank(i, end);
+          i = end;
+          continue;
+        }
+      }
+    } else {
+      if (c === '"' || c === "'" || c === "`") {
+        const value = matchQuotedString(text, i, c, c === "`");
+        blank(i, value.end);
+        literals.push({ start: i, end: value.end, value: value.value });
+        i = value.end;
+        continue;
+      }
+    }
+
+    i += 1;
+  }
+
+  pieces.push(text.slice(last));
+  return { code: pieces.join(""), literals };
+}
+
+function splitTopLevel(text, separator) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === "(" || c === "[" || c === "{") depth += 1;
+    else if (c === ")" || c === "]" || c === "}") depth -= 1;
+    else if (c === separator && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function parseCfgPredicate(text) {
+  const s = text.trim();
+  const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*/.exec(s);
+  if (!match) return null;
+  const name = match[1];
+  const rest = s.slice(match[0].length).trim();
+  if (rest.startsWith("(") && rest.endsWith(")")) {
+    const args = splitTopLevel(rest.slice(1, -1), ",").map(parseCfgPredicate);
+    return { kind: "call", name, args };
+  }
+  if (rest.startsWith("=") || rest === "") return { kind: "key", name };
+  return null;
+}
+
+function isTestOnlyPredicate(predicate) {
+  if (!predicate) return false;
+  if (predicate.kind === "key") return predicate.name === "test";
+  if (predicate.name === "all") return predicate.args.some(isTestOnlyPredicate);
+  if (predicate.name === "any") return predicate.args.length > 0 && predicate.args.every(isTestOnlyPredicate);
+  return false;
+}
+
+function cfgPredicate(attributeBody) {
+  const body = attributeBody.trim();
+  const match = /^cfg\s*\(/.exec(body);
+  if (!match) return null;
+  const open = body.indexOf("(", match.index);
+  if (open < 0) return null;
+  const close = skipBalanced(body, open, "(", ")");
+  if (close !== body.length) return null;
+  return parseCfgPredicate(body.slice(open + 1, close - 1));
+}
+
+function parseAttribute(code, i) {
+  let j = skipWhitespace(code, i + 1);
+  if (code[j] === "!") j = skipWhitespace(code, j + 1);
+  if (code[j] !== "[") return null;
+  const end = skipBalanced(code, j, "[", "]");
+  return { body: code.slice(j + 1, end - 1), end };
+}
+
+function skipItem(code, start) {
+  let i = start;
+  for (;;) {
+    i = skipWhitespace(code, i);
+    if (code[i] !== "#") break;
+    let j = skipWhitespace(code, i + 1);
+    if (code[j] === "[") {
+      i = skipBalanced(code, j, "[", "]");
+      continue;
+    }
+    break;
+  }
+
+  let parens = 0;
+  let brackets = 0;
+  for (; i < code.length; i += 1) {
+    const c = code[i];
+    if (c === "(") parens += 1;
+    else if (c === ")") parens = Math.max(0, parens - 1);
+    else if (c === "[") brackets += 1;
+    else if (c === "]") brackets = Math.max(0, brackets - 1);
+    else if (parens === 0 && brackets === 0 && c === "{") {
+      return skipBalanced(code, i, "{", "}");
+    } else if (parens === 0 && brackets === 0 && (c === ";" || c === ",")) {
+      return i + 1;
+    }
+  }
+  return code.length;
+}
+
+function findTestItems(code, rawText) {
+  const spans = [];
+  const modules = [];
+  let i = 0;
+  while (i < code.length) {
+    if (code[i] !== "#") {
+      i += 1;
+      continue;
+    }
+    // Collect the contiguous outer-attribute run, so `#[path]` may appear
+    // before or after `#[cfg(test)]` and still belongs to the same item.
+    const attributes = [];
+    let cursor = i;
+    while (code[cursor] === "#") {
+      const attribute = parseAttribute(code, cursor);
+      if (!attribute) break;
+      attributes.push({
+        start: cursor,
+        end: attribute.end,
+        body: attribute.body,
+        inner: code[skipWhitespace(code, cursor + 1)] === "!",
+      });
+      cursor = skipWhitespace(code, attribute.end);
+    }
+    if (attributes.length === 0) {
+      i += 1;
+      continue;
+    }
+    const isTestItem = attributes.some(
+      (attribute) => !attribute.inner && isTestOnlyPredicate(cfgPredicate(attribute.body)),
+    );
+    if (!isTestItem) {
+      i = cursor;
+      continue;
+    }
+    const last = attributes[attributes.length - 1];
+    const end = skipItem(code, last.end);
+    spans.push({ start: attributes[0].start, end });
+    const item = code.slice(last.end, end);
+    const rawItem = rawText.slice(attributes[0].start, end);
+    const module = /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/s.exec(item);
+    if (module) {
+      const pathAttribute = /#\s*\[\s*path\s*=\s*"([^"\\]*(?:\\.[^"\\]*)*)"\s*\]/.exec(rawItem);
+      modules.push({
+        name: module[1],
+        path: pathAttribute ? decodeEscapes(pathAttribute[1]).replace(/\\/g, "/") : null,
+      });
+    }
+    i = end;
+  }
+  return { spans, modules };
+}
+
+function hasFileLevelTest(code) {
+  let i = skipWhitespace(code, 0);
+  while (code[i] === "#" && code[i + 1] === "!") {
+    const attribute = parseAttribute(code, i + 1);
+    if (!attribute) return false;
+    if (isTestOnlyPredicate(cfgPredicate(attribute.body))) return true;
+    i = skipWhitespace(code, attribute.end);
+  }
+  return false;
+}
+
+function blankSpans(code, spans) {
+  if (spans.length === 0) return code;
+  const sorted = [...spans].sort((a, b) => a.start - b.start);
+  const merged = [];
+  for (const span of sorted) {
+    const previous = merged[merged.length - 1];
+    if (previous && span.start <= previous.end) previous.end = Math.max(previous.end, span.end);
+    else merged.push({ ...span });
+  }
+  const pieces = [];
+  let last = 0;
+  for (const span of merged) {
+    pieces.push(code.slice(last, span.start));
+    pieces.push(blankSpan(code, span.start, span.end));
+    last = span.end;
+  }
+  pieces.push(code.slice(last));
+  return pieces.join("");
+}
+
+function relPath(root, file) {
+  return path.relative(root, file).split(path.sep).join("/");
+}
+
+function walkFiles(dir, out) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    throw new ScanError(`cannot read source tree ${dir}: ${error.message}`);
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(full, out);
+    else if (entry.isFile()) out.push(full);
+    else if (entry.isSymbolicLink()) throw new ScanError(`cannot audit symbolic link ${full}`);
+  }
+}
+
+function prepareFile(root, file, family) {
+  const rel = relPath(root, file);
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    throw new ScanError(`cannot read ${rel}: ${error.message}`);
+  }
+  let { code, literals } = (() => {
+    try {
+      return lexSource(text, family);
+    } catch (error) {
+      if (error instanceof ScanError) throw new ScanError(`${rel}: ${error.message}`);
+      throw error;
+    }
+  })();
+  let testOnly = false;
+  let moduleTargets = [];
+
+  if (family === "rust") {
+    testOnly = hasFileLevelTest(code);
+    if (!testOnly) {
+      const { spans, modules } = findTestItems(code, text);
+      if (spans.length > 0) {
+        code = blankSpans(code, spans);
+        literals = literals.filter(
+          (literal) => !spans.some((span) => literal.start >= span.start && literal.start < span.end),
+        );
+      }
+      const dir = path.posix.dirname(rel);
+      moduleTargets = modules.flatMap((module) => {
+        if (module.path) {
+          return [path.posix.normalize(path.posix.join(dir === "." ? "" : dir, module.path))];
+        }
+        const child = path.posix.join(dir === "." ? "" : dir, module.name);
+        return [`${child}.rs`, `${child}/mod.rs`];
+      });
+    }
+  }
+
+  return { rel, family, code, literals, testOnly, moduleTargets };
+}
+
+function treeInScope(tree, scope) {
+  if (scope.all) return true;
+  if (scope.languages) return scope.languages.includes(tree.family);
+  if (scope.roots) {
+    return scope.roots.some((prefix) =>
+      prefix.endsWith("/") ? tree.root.startsWith(prefix) : tree.root === prefix,
+    );
+  }
+  return false;
+}
+
+function tokensOf(code) {
+  return [...code.matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)].map((match) => ({
+    text: match[0],
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+}
+
+function isCallToken(code, tokens, index) {
+  const token = tokens[index];
+  const next = skipWhitespace(code, token.end);
+  if (code[next] !== "(") return false;
+  const previous = tokens[index - 1];
+  return !previous || previous.text !== "fn";
+}
+
+function findFunctionSpans(code, tokens) {
+  const spans = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i].text !== "fn") continue;
+    const name = tokens[i + 1];
+    if (!name) continue;
+    let j = name.end;
+    let parens = 0;
+    let brackets = 0;
+    for (; j < code.length; j += 1) {
+      const c = code[j];
+      if (c === "(") parens += 1;
+      else if (c === ")") parens = Math.max(0, parens - 1);
+      else if (c === "[") brackets += 1;
+      else if (c === "]") brackets = Math.max(0, brackets - 1);
+      else if (parens === 0 && brackets === 0 && c === "{") {
+        spans.push({ name: name.text, start: name.start, end: skipBalanced(code, j, "{", "}") });
+        break;
+      } else if (parens === 0 && brackets === 0 && c === ";") {
+        spans.push({ name: name.text, start: name.start, end: j + 1 });
+        break;
+      }
+    }
+  }
+  return spans;
+}
+
+function inFunction(spans, occurrence) {
+  return spans.some(
+    (span) => occurrence.start >= span.start && occurrence.end <= span.end,
+  );
+}
+
+function stripOuterParens(text) {
+  let value = text.trim();
+  for (;;) {
+    if (!value.startsWith("(") || !value.endsWith(")")) return value;
+    if (skipBalanced(value, 0, "(", ")") !== value.length) return value;
+    value = value.slice(1, -1).trim();
+  }
+}
+
+// Every top-level argument of the call at `tokens[index]`, with its masked
+// source span. Real string/comment content is already blank, so commas inside
+// strings cannot split arguments.
+function callArguments(code, tokens, index) {
+  const open = skipWhitespace(code, tokens[index].end);
+  if (code[open] !== "(") return null;
+  const end = skipBalanced(code, open, "(", ")");
+  const parts = splitTopLevel(code.slice(open + 1, end - 1), ",");
+  const args = [];
+  let offset = open + 1;
+  for (const part of parts) {
+    const match = /\S(?:[\s\S]*\S)?/.exec(part);
+    if (match) {
+      args.push({
+        text: match[0],
+        start: offset + match.index,
+        end: offset + match.index + match[0].length,
+      });
+    }
+    offset += part.length + 1;
+  }
+  return args;
+}
+
+function uniqueFunctionEnclosing(spans, name, occurrence) {
+  const named = spans.filter((span) => span.name === name);
+  if (named.length !== 1) return null;
+  const containing = spans.filter(
+    (span) => occurrence.start >= span.start && occurrence.end <= span.end,
+  );
+  if (containing.length === 0) return null;
+  const innermost = containing.reduce((candidate, span) =>
+    span.end - span.start < candidate.end - candidate.start ? span : candidate,
+  );
+  return innermost.name === name ? innermost : null;
+}
+
+function functionHasParameter(code, span, name) {
+  const head = code.slice(span.start, span.end);
+  const open = head.indexOf("(");
+  if (open < 0) return false;
+  const close = skipBalanced(head, open, "(", ")");
+  const parameters = head.slice(open + 1, close - 1);
+  return new RegExp(`(?:^|,)\\s*(?:mut\\s+)?${name}\\s*:`).test(parameters);
+}
+
+function isConstantExpression(text, name) {
+  const compact = stripOuterParens(text).replace(/\s+/g, "");
+  return new RegExp(
+    `^(?:[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*::)?${name}$`,
+  ).test(compact);
+}
+
+function isQueryLimitedAccess(text) {
+  return isConstantExpression(text, "PROCESS_QUERY_LIMITED_INFORMATION");
+}
+
+function hasSnapkeyE8Mask(file) {
+  if (!file || file.testOnly) return false;
+  const declarations = [...file.code.matchAll(/\bconst\s+VK_MASK\s*:\s*([^;]+);/g)];
+  return declarations.length === 1 && /^(?:u16|u32|i32)\s*=\s*0x[eE]8\s*$/.test(declarations[0][1]);
+}
+
+// The snapkey wrapper may pass only the literal E8 mask or the VK_MASK path
+// whose checked-in declaration is 0xE8.
+function isSnapkeyMaskArgument(text, maskIsE8) {
+  const compact = stripOuterParens(text).replace(/\s+/g, "");
+  if (/^0[xX][eE]8(?:(?:as)?(?:u16|u32|i32))?$/.test(compact)) return true;
+  return maskIsE8 && /^super::VK_MASK(?:as(?:u16|u32|i32))?$/.test(compact);
+}
+
+function wideAccessTokens(tokens, argument) {
+  return tokens.filter(
+    (token) =>
+      token.start >= argument.start &&
+      token.end <= argument.end &&
+      (token.text === "PROCESS_SYNCHRONIZE" || token.text === "PROCESS_TERMINATE"),
+  );
+}
+
+function tokenWithin(tokens, argument, text) {
+  return (
+    tokens.find(
+      (token) =>
+        token.start >= argument.start &&
+        token.end <= argument.end &&
+        token.text === text,
+    ) ?? null
+  );
+}
+
+const PROCESS_FILE = "crates/tiler-windows/src/ffi/process.rs";
+const LLHOOK_FILE = "crates/tiler-windows/src/ffi/llhook.rs";
+const NATIVE_FILE = "crates/tiler-windows/src/native.rs";
+const SNAPKEY_SYS_FILE = "crates/tiler-windows/src/snapkey/sys/mod.rs";
+
+function openProcessViolations({ code, rel }) {
+  const tokens = tokensOf(code);
+  const functionSpans = findFunctionSpans(code, tokens);
+  const found = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const name = tokens[i].text;
+    if (name !== "OpenProcess" && name !== "open_process_with" && name !== "open_with") continue;
+    if (!isCallToken(code, tokens, i)) continue;
+    const occurrence = { start: tokens[i].start, end: tokens[i].end };
+    // Declared allowlist: direct OpenProcess lives only in the process.rs
+    // wrapper, regardless of the requested access bits.
+    if (name === "OpenProcess" && rel !== PROCESS_FILE) {
+      found.push({ pattern: "OpenProcess", ...occurrence });
+      continue;
+    }
+    const args = callArguments(code, tokens, i);
+    const argument = args && args[name === "OpenProcess" ? 0 : 1];
+    if (!argument) {
+      found.push({ pattern: name, ...occurrence });
+      continue;
+    }
+    if (isQueryLimitedAccess(argument.text)) continue;
+    const compact = stripOuterParens(argument.text).replace(/\s+/g, "");
+    // Known forwarding only: process.rs open_process_with -> OpenProcess, and
+    // native.rs HeldProcess::open_with -> open_process_with. Both must remain
+    // the sole function with that name and take the forwarded parameter, or
+    // the forwarding is unproven.
+    const openProcessWrapper =
+      name === "OpenProcess" && compact === "access"
+        ? uniqueFunctionEnclosing(functionSpans, "open_process_with", occurrence)
+        : null;
+    if (openProcessWrapper && functionHasParameter(code, openProcessWrapper, "access")) continue;
+    const openWithWrapper =
+      name === "open_process_with" && rel === NATIVE_FILE && compact === "access"
+        ? uniqueFunctionEnclosing(functionSpans, "open_with", occurrence)
+        : null;
+    if (openWithWrapper && functionHasParameter(code, openWithWrapper, "access")) continue;
+    const wide = wideAccessTokens(tokens, argument);
+    if (wide.length > 0) {
+      for (const token of wide) {
+        found.push({ pattern: token.text, start: token.start, end: token.end });
+      }
+    } else {
+      found.push({ pattern: name, ...occurrence });
+    }
+  }
+  return found;
+}
+
+function hookViolations({ code, rel }) {
+  const tokens = tokensOf(code);
+  const functionSpans = findFunctionSpans(code, tokens);
+  const found = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const name = tokens[i].text;
+    if (name !== "install_ll" && name !== "SetWindowsHookExW") continue;
+    if (!isCallToken(code, tokens, i)) continue;
+    const occurrence = { start: tokens[i].start, end: tokens[i].end };
+    if (name === "install_ll") {
+      if (rel !== LLHOOK_FILE) {
+        found.push({ pattern: "install_ll", ...occurrence });
+        continue;
+      }
+      const args = callArguments(code, tokens, i);
+      const argument = args && args[0];
+      if (!argument || !isConstantExpression(argument.text, "WH_KEYBOARD_LL")) {
+        const mouse = argument && tokenWithin(tokens, argument, "WH_MOUSE_LL");
+        found.push(
+          mouse
+            ? { pattern: "WH_MOUSE_LL", start: mouse.start, end: mouse.end }
+            : { pattern: "install_ll", ...occurrence },
+        );
+      }
+      continue;
+    }
+    if (rel !== LLHOOK_FILE) {
+      found.push({ pattern: "SetWindowsHookExW", ...occurrence });
+      continue;
+    }
+    const args = callArguments(code, tokens, i);
+    const argument = args && args[0];
+    if (!argument) {
+      found.push({ pattern: "SetWindowsHookExW", ...occurrence });
+      continue;
+    }
+    if (isConstantExpression(argument.text, "WH_KEYBOARD_LL")) continue;
+    const compact = stripOuterParens(argument.text).replace(/\s+/g, "");
+    const installWrapper =
+      compact === "id" ? uniqueFunctionEnclosing(functionSpans, "install_ll", occurrence) : null;
+    if (installWrapper && functionHasParameter(code, installWrapper, "id")) continue;
+    const mouse = tokenWithin(tokens, argument, "WH_MOUSE_LL");
+    found.push(
+      mouse
+        ? { pattern: "WH_MOUSE_LL", start: mouse.start, end: mouse.end }
+        : { pattern: "SetWindowsHookExW", ...occurrence },
+    );
+  }
+  return found;
+}
+
+function sendKeyPairViolations({ code, rel }, context) {
+  const tokens = tokensOf(code);
+  const functionSpans = findFunctionSpans(code, tokens);
+  const found = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const name = tokens[i].text;
+    if (name !== "send_key_pair" || !isCallToken(code, tokens, i)) continue;
+    const occurrence = { start: tokens[i].start, end: tokens[i].end };
+    const args = callArguments(code, tokens, i);
+    const argument = args && args[0];
+    const allowed =
+      rel === SNAPKEY_SYS_FILE &&
+      argument &&
+      isSnapkeyMaskArgument(argument.text, context.snapkeyMaskIsE8) &&
+      uniqueFunctionEnclosing(functionSpans, "send_mask_pair", occurrence);
+    if (!allowed) found.push({ pattern: "send_key_pair", ...occurrence });
+  }
+  return found;
+}
+
+const CUSTOM_CHECKS = {
+  "open-process": openProcessViolations,
+  hook: hookViolations,
+  "synthetic-input": sendKeyPairViolations,
+};
+
+function allowEntryMatches(entry, rel, functionSpans, occurrence) {
+  if (typeof entry === "string") return entry === rel;
+  if (entry.file !== rel) return false;
+  if (!entry.function) return true;
+  const named = functionSpans.filter((span) => span.name === entry.function);
+  if (named.length !== 1) return false;
+  const span = named[0];
+  return occurrence.start >= span.start && occurrence.end <= span.end;
+}
+
+function patternRegex(pattern) {
+  return new RegExp(`\\b${pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/::/g, "\\s*::\\s*")}\\b`, "g");
+}
+
+function findOccurrences(prepared, pattern) {
+  const { code, literals, rel } = prepared;
+  if (pattern.custom) return [];
+  const tokens = tokensOf(code);
+  const functionSpans = pattern.allow && pattern.allow.some((entry) => typeof entry !== "string" && entry.function)
+    ? findFunctionSpans(code, tokens)
+    : [];
+
+  const found = [];
+  if (pattern.path) {
+    for (const match of code.matchAll(patternRegex(pattern.text))) {
+      found.push({ start: match.index, end: match.index + match[0].length });
+    }
+  } else if (pattern.call) {
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token.text !== pattern.text) continue;
+      if (isCallToken(code, tokens, i)) found.push({ start: token.start, end: token.end });
+    }
+  } else {
+    for (const token of tokens) {
+      if (token.text === pattern.text) found.push({ start: token.start, end: token.end });
+    }
+    if (pattern.literal) {
+      for (const literal of literals) {
+        if (literalMatches(literal.value, pattern.text)) {
+          found.push({ start: literal.start, end: literal.end });
+        }
+      }
+    }
+  }
+
+  const allow = Array.isArray(pattern.allow) ? pattern.allow : [];
+  const filtered = found.filter(
+    (occurrence) => !allow.some((entry) => allowEntryMatches(entry, rel, functionSpans, occurrence)),
+  );
+  const seen = new Set();
+  return filtered
+    .sort((a, b) => a.start - b.start)
+    .filter((occurrence) => {
+      const key = `${occurrence.start}:${occurrence.end}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+export function scanRepository(root = REPO_ROOT) {
+  const prepared = [];
+  const testOnlyFileRels = [];
+  const seen = new Set();
+
+  for (const tree of TREES) {
+    const dir = path.join(root, tree.root);
+    /** @type {fs.Stats|undefined} */
+    let stat;
+    try {
+      stat = fs.lstatSync(dir);
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      throw new ScanError(`cannot stat source tree ${tree.root}: ${error.message}`);
+    }
+    if (!stat.isDirectory()) throw new ScanError(`source tree ${tree.root} is not a directory`);
+    const files = [];
+    walkFiles(dir, files);
+    const extensions = new Set(FAMILY_EXTENSIONS[tree.family]);
+    for (const file of files) {
+      if (!extensions.has(path.extname(file))) continue;
+      const rel = relPath(root, file);
+      if (tree.family === "rust" && rel.endsWith("_tests.rs")) {
+        testOnlyFileRels.push(rel);
+        continue;
+      }
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      prepared.push(prepareFile(root, file, tree.family));
+    }
+  }
+
+  const excluded = new Set(prepared.filter((file) => file.testOnly).map((file) => file.rel));
+  for (const file of prepared) {
+    for (const target of file.moduleTargets) excluded.add(target);
+  }
+  // Rust test-only modules may own submodule directories (for example
+  // `foo_tests.rs` -> `foo_tests/`, or `foo/tests/mod.rs` -> `foo/tests/`).
+  // Never scan those children as production.
+  const excludedPrefixes = [...new Set([...testOnlyFileRels, ...excluded])]
+    .filter((rel) => rel.endsWith(".rs"))
+    .flatMap((rel) => {
+      const stem = rel.slice(0, -3);
+      const base = path.posix.basename(stem);
+      const dir = path.posix.dirname(stem);
+      if (base === "mod") {
+        return dir === "." ? [] : [`${dir}/`];
+      }
+      return [`${stem}/`];
+    });
+
+  const maskFile = "crates/tiler-windows/src/snapkey/chords.rs";
+  const customContext = {
+    snapkeyMaskIsE8: !excluded.has(maskFile) && hasSnapkeyE8Mask(prepared.find((file) => file.rel === maskFile)),
+  };
+
+  const violations = [];
+  for (const file of prepared) {
+    if (excluded.has(file.rel)) continue;
+    if (excludedPrefixes.some((prefix) => file.rel.startsWith(prefix))) continue;
+    for (const rule of RULES) {
+      const tree = TREES.find((candidate) => file.rel === candidate.root || file.rel.startsWith(`${candidate.root}/`));
+      if (!tree || !treeInScope(tree, rule.scope)) continue;
+      if (rule.check) {
+        const check = CUSTOM_CHECKS[rule.check];
+        if (!check) throw new ScanError(`unknown custom check '${rule.check}' on rule '${rule.id}'`);
+        for (const occurrence of check(file, customContext)) {
+          violations.push({
+            rule: rule.id,
+            pattern: occurrence.pattern,
+            file: file.rel,
+            line: lineOf(file.code, occurrence.start),
+          });
+        }
+      }
+      for (const pattern of rule.patterns) {
+        if (pattern.custom) continue;
+        for (const occurrence of findOccurrences(file, pattern)) {
+          violations.push({
+            rule: rule.id,
+            pattern: pattern.text,
+            file: file.rel,
+            line: lineOf(file.code, occurrence.start),
+          });
+        }
+      }
+    }
+  }
+
+  violations.sort((a, b) =>
+    a.file === b.file
+      ? a.line === b.line
+        ? a.rule === b.rule
+          ? a.pattern.localeCompare(b.pattern)
+          : a.rule.localeCompare(b.rule)
+        : a.line - b.line
+      : a.file.localeCompare(b.file),
+  );
+  return violations;
+}
+
+function normalizeBaselineFile(value, origin) {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new Error(`${origin}: entry.file must be a non-empty string`);
+  }
+  const normalized = value.replace(/\\/g, "/");
+  if (path.posix.isAbsolute(normalized) || normalized.split("/").includes("..")) {
+    throw new Error(`${origin}: entry.file must be repository-relative without '..'`);
+  }
+  return normalized;
+}
+
+function loadBaseline(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    throw new Error(`cannot read baseline ${file}: ${error.message}`);
+  }
+  let document;
+  try {
+    document = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`baseline ${file}: invalid JSON: ${error.message}`);
+  }
+  if (!document || document.version !== 1) {
+    throw new Error(`baseline ${file}: expected version 1`);
+  }
+  if (!Array.isArray(document.entries)) {
+    throw new Error(`baseline ${file}: entries must be an array`);
+  }
+
+  const entries = [];
+  const keys = new Set();
+  for (let index = 0; index < document.entries.length; index += 1) {
+    const entry = document.entries[index];
+    const origin = `baseline ${file} entry ${index}`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`${origin}: must be an object`);
+    }
+    const allowedKeys = new Set(["rule", "file", "pattern", "count", "backlog", "reason"]);
+    for (const key of Object.keys(entry)) {
+      if (!allowedKeys.has(key)) throw new Error(`${origin}: unknown key '${key}'`);
+    }
+    if (typeof entry.rule !== "string" || !RULES_BY_ID.has(entry.rule)) {
+      throw new Error(`${origin}: unknown rule '${entry.rule}'`);
+    }
+    const rule = RULES_BY_ID.get(entry.rule);
+    if (typeof entry.pattern !== "string" || !rule.patterns.some((pattern) => pattern.text === entry.pattern)) {
+      throw new Error(`${origin}: pattern '${entry.pattern}' is not part of rule '${entry.rule}'`);
+    }
+    if (!Number.isInteger(entry.count) || entry.count < 1) {
+      throw new Error(`${origin}: count must be a positive integer`);
+    }
+    if (typeof entry.backlog !== "string" || entry.backlog.trim() === "") {
+      throw new Error(`${origin}: backlog must name the corresponding backlog item`);
+    }
+    if (entry.reason !== undefined && typeof entry.reason !== "string") {
+      throw new Error(`${origin}: reason must be a string when present`);
+    }
+    const filePath = normalizeBaselineFile(entry.file, origin);
+    const key = `${entry.rule}\u0000${filePath}\u0000${entry.pattern}`;
+    if (keys.has(key)) throw new Error(`${origin}: duplicate baseline key ${entry.rule}/${filePath}/${entry.pattern}`);
+    keys.add(key);
+    entries.push({
+      rule: entry.rule,
+      file: filePath,
+      pattern: entry.pattern,
+      count: entry.count,
+      backlog: entry.backlog,
+      reason: entry.reason,
+    });
+  }
+  return entries;
+}
+
+function groupViolations(violations) {
+  const groups = new Map();
+  for (const violation of violations) {
+    const key = `${violation.rule}\u0000${violation.file}\u0000${violation.pattern}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(violation);
+  }
+  return groups;
+}
+
+export function audit({ root = REPO_ROOT, baselinePath = DEFAULT_BASELINE_PATH, strict = false } = {}) {
+  const violations = scanRepository(root);
+  const baselineEntries = loadBaseline(baselinePath);
+  const groups = groupViolations(violations);
+  const baselineByKey = new Map();
+  const errors = [];
+
+  for (const entry of baselineEntries) {
+    const key = `${entry.rule}\u0000${entry.file}\u0000${entry.pattern}`;
+    baselineByKey.set(key, entry);
+  }
+
+  for (const [key, occurrences] of groups) {
+    const entry = baselineByKey.get(key);
+    if (!entry) {
+      errors.push(
+        `new violation: ${occurrences[0].file}:${occurrences[0].line} [${occurrences[0].rule}] ` +
+          `${occurrences[0].pattern}${occurrences.length > 1 ? ` (${occurrences.length} occurrences)` : ""}`,
+      );
+      continue;
+    }
+    if (occurrences.length > entry.count) {
+      errors.push(
+        `new occurrence(s) of baselined violation: ${entry.rule}/${entry.file}/${entry.pattern}: ` +
+          `baseline ${entry.count}, found ${occurrences.length} (${occurrences
+            .map((occurrence) => `${occurrence.file}:${occurrence.line}`)
+            .join(", ")})`,
+      );
+    } else if (occurrences.length < entry.count) {
+      errors.push(
+        `stale baseline entry: ${entry.rule}/${entry.file}/${entry.pattern}: ` +
+          `baseline ${entry.count}, found ${occurrences.length}; shrink or remove it`,
+      );
+    }
+  }
+
+  for (const [key, entry] of baselineByKey) {
+    if (!groups.has(key)) {
+      errors.push(
+        `stale baseline entry: ${entry.rule}/${entry.file}/${entry.pattern}: baseline ${entry.count}, found 0; ` +
+          "remove it",
+      );
+    }
+  }
+
+  if (strict && violations.length > 0) {
+    errors.push(
+      `strict mode: ${violations.length} violation(s) remain; the 0.1 gate requires zero ` +
+        "(baseline is not an allowance in strict mode)",
+    );
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    violations,
+    baselineEntries,
+    groups,
+    strict,
+  };
+}
+
+function printReport(result, options) {
+  if (result.ok) {
+    if (result.strict && result.violations.length === 0) {
+      console.log("anti-cheat: strict clean (0 violations)");
+    } else {
+      console.log(
+        `anti-cheat: ${result.violations.length} baselined violation(s) in ` +
+          `${result.baselineEntries.length} baseline entr${result.baselineEntries.length === 1 ? "y" : "ies"}; ` +
+          "no new or stale entries",
+      );
+    }
+    return;
+  }
+
+  const label = options.strict ? "strict" : "ratchet";
+  console.error(`anti-cheat: FAILED (${label})`);
+  for (const error of result.errors) console.error(`  ${error}`);
+}
+
+function parseArgs(argv) {
+  const options = { strict: false, root: REPO_ROOT, baselinePath: DEFAULT_BASELINE_PATH, help: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const argument = argv[i];
+    if (argument === "--strict") options.strict = true;
+    else if (argument === "--help" || argument === "-h") options.help = true;
+    else if (argument === "--root") {
+      const value = argv[i + 1];
+      if (!value) throw new UsageError("--root requires a directory");
+      options.root = path.resolve(value);
+      i += 1;
+    } else if (argument === "--baseline") {
+      const value = argv[i + 1];
+      if (!value) throw new UsageError("--baseline requires a file");
+      options.baselinePath = path.resolve(value);
+      i += 1;
+    } else {
+      throw new UsageError(`unknown argument: ${argument}`);
+    }
+  }
+  return options;
+}
+
+export function main(argv = process.argv.slice(2)) {
+  let options;
+  try {
+    options = parseArgs(argv);
+  } catch (error) {
+    if (error instanceof UsageError) {
+      console.error(`anti-cheat: ${error.message}\n\n${USAGE}`);
+      return 2;
+    }
+    throw error;
+  }
+  if (options.help) {
+    console.log(USAGE);
+    return 0;
+  }
+  try {
+    const result = audit(options);
+    printReport(result, options);
+    return result.ok ? 0 : 1;
+  } catch (error) {
+    console.error(`anti-cheat: error: ${error.message}`);
+    return 2;
+  }
+}
+
+const invokedDirectly =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (invokedDirectly) {
+  process.exitCode = main();
+}

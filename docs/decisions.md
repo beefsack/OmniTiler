@@ -83,6 +83,9 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - macOS event-first AX recovery with deduplicated 1 s reread remains provisional/tunable, not renderer/paint proof; configuration and scoped defaults are active ([macOS](decisions/macos.md#fixture-and-scoped-input-defaults)).
 - macOS preview presets and remaining native shortcut ownership remain tentative until unified `tiler-core::shortcuts` lands in Wave 2; explicit Apply only is active ([shortcuts](decisions/reference-and-shortcuts.md#macos-preview-presets-and-native-shortcut-ownership)).
 - Tentative, pending user review: retire the standalone npm license scanner after the [one-time inventory verification](research/licensing.md#3-npm-inventory). The npm dependencies are development-only and are not distributed; re-check when the lockfile changes license families rather than keeping a standing scan.
+- Tentative, pending user review: run [G1-A](changes/gaming-verification-protocol.md#21-part-g1-a-automated-static-symbol--api-guardrail-in-ci) in Wave 0 CI as a ratchet with a shrinking baseline of all violations present at introduction, tied to their backlog items. `node scripts/check-anti-cheat.mjs --strict` remains the 0.1 gate and requires zero violations. Until D4.1 removes foreground priming or establishes a verifiable retry-only call site, the lexical audit rejects new foreground prime calls.
+- Tentative, pending user review: reject unproven Windows DWM attribute writes in G1-A. No production `DwmSetWindowAttribute` calls are needed today; a future non-cloaking use must establish its exact attribute before being allowed. Read-only DWM queries are unaffected.
+- Tentative, pending user review: keep the Windows PowerShell seam/mock checks out of CI until their Windows paths and offline behavior have been verified on Windows. The Linux gates are independent.
 
 ## Topics
 

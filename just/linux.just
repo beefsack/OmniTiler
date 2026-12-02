@@ -1614,9 +1614,9 @@ build-rust:
     REPO_ROOT="{{ justfile_directory() }}"
     BIN="$REPO_ROOT/target/debug/omnitiler"
     if [[ -n "${IN_NIX_SHELL:-}${DEVENV_PROFILE:-}" ]]; then
-      ( cd "$REPO_ROOT" && cargo build -p omnitiler ) || { echo "error: cargo build failed" >&2; exit 1; }
+      ( cd "$REPO_ROOT" && cargo build --locked -p omnitiler ) || { echo "error: cargo build failed" >&2; exit 1; }
     else
-      devenv shell --impure -- cargo build -p omnitiler || { echo "error: cargo build failed (via devenv shell --impure)" >&2; exit 1; }
+      devenv shell --impure -- cargo build --locked -p omnitiler || { echo "error: cargo build failed (via devenv shell --impure)" >&2; exit 1; }
     fi
     [[ -x "$BIN" ]] || { echo "error: worktree Planner binary missing after build: $BIN" >&2; exit 1; }
 
@@ -1625,7 +1625,7 @@ check-portable:
     #!/usr/bin/env bash
     set -euo pipefail
     REPO_ROOT="{{ justfile_directory() }}"
-    cargo metadata --manifest-path "$REPO_ROOT/Cargo.toml" --no-deps --format-version 1 --offline \
+    cargo metadata --locked --manifest-path "$REPO_ROOT/Cargo.toml" --no-deps --format-version 1 --offline \
       | jq -e '([.packages[] | select(.name == "tiler-core")] | length) == 1 and ([.packages[] | select(.name == "tiler-core") | .dependencies[]? | select(.kind == null)] | length) == 0' >/dev/null \
       || { echo "error: tiler-core must exist with zero normal dependencies" >&2; exit 1; }
     bash "$REPO_ROOT/scripts/check-portable-scan.sh" "$REPO_ROOT/crates/tiler-core/src" \

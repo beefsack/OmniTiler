@@ -31,6 +31,33 @@ else
   pass
 fi
 
+# Banned names used only as quoted test data must pass.
+mkdir -p "$WORK/quoted/src"
+printf '%s\n' 'const BANNED: &[&str] = &["zbus", "rustix", "libc"];' 'pub fn ok() {}' > "$WORK/quoted/src/a.rs"
+if bash "$SCANNER" "$WORK/quoted/src" >/dev/null 2>&1; then
+  pass
+else
+  fail "quoted-fixture" "quoted banned names scanned as platform leaks"
+fi
+
+# A real /proc path literal stays a leak even though it is quoted.
+mkdir -p "$WORK/proc/src"
+printf '%s\n' 'pub fn bad() { let _ = std::fs::read("/proc/self/status"); }' > "$WORK/proc/src/a.rs"
+if bash "$SCANNER" "$WORK/proc/src" >/dev/null 2>&1; then
+  fail "proc-fixture" "quoted /proc path passed the scan"
+else
+  pass
+fi
+
+# A real extern "C" seam is code, not quoted data.
+mkdir -p "$WORK/extern-c/src"
+printf '%s\n' 'extern "C" { pub fn bad(); }' > "$WORK/extern-c/src/a.rs"
+if bash "$SCANNER" "$WORK/extern-c/src" >/dev/null 2>&1; then
+  fail "extern-c-fixture" "real extern \"C\" code passed the scan"
+else
+  pass
+fi
+
 # Current tree must pass (no real leaks in tiler-core).
 if bash "$SCANNER" "$REPO_ROOT/crates/tiler-core/src" >/dev/null 2>&1; then
   pass
