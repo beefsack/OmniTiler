@@ -37,7 +37,8 @@ fn window_json(id: &str) -> String {
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
           \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
-          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}}}}"
+          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
+          \"detachedSurface\":null}}"
     )
 }
 
@@ -58,7 +59,8 @@ fn window_json_native(id: &str) -> String {
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
           \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
-          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}}}}"
+          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
+          \"detachedSurface\":null}}"
     )
 }
 
@@ -108,7 +110,7 @@ fn inner_report_host_native(windows: &[String], focused: &str) -> String {
           \"serial\":null,\"connector\":null}}}}],\
           \"windows\":[{}],\"closed\":[],\
           \"native\":[{{\"out\":\"DP-1\",\"order\":[\"n-0\"],\
-          \"current\":\"n-0\",\"occupancy\":[{{\"native\":\"n-0\",\"count\":1}}]}}],\
+          \"current\":\"n-0\",\"occupancy\":[{{\"native\":\"n-0\",\"count\":1}}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
           \"focused\":\"{focused}\",\"foregroundKnown\":{},\
           \"complete\":true,\"gesture\":false,\
           \"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\"actionCached\":null,\
@@ -194,7 +196,8 @@ fn window_json_at(id: &str, x: i32) -> String {
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
           \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
-          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}}}}"
+          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
+          \"detachedSurface\":null}}"
     )
 }
 

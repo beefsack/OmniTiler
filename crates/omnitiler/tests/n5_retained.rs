@@ -128,7 +128,8 @@ fn n5_raw_full(
           \"title\":null,\"type\":\"{kind}\",\"activationPolicy\":\"regular\",\
           \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
-          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}}}}"
+          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
+          \"detachedSurface\":null}}"
     )
 }
 
@@ -156,7 +157,7 @@ fn inner_report(windows: &[String]) -> String {
           \"windows\":[{}],\"closed\":[],\
           \"native\":[{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\"],\
           \"current\":\"{UUID_A}\",\
-          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}]}}],\
+          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
           \"focused\":\"\",\"foregroundKnown\":false,\"complete\":true,\"gesture\":false,\
           \"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\"actionCached\":null,\
           \"actionOutputs\":[\"DP-1\"],\
@@ -185,9 +186,9 @@ fn two_output_inner(windows: &[String]) -> String {
           \"windows\":[{}],\"closed\":[],\
           \"native\":[\
           {{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\"],\"current\":\"{UUID_A}\",\
-          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}]}},\
+          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}},\
           {{\"out\":\"DP-2\",\"order\":[\"{UUID_B}\"],\"current\":\"{UUID_B}\",\
-          \"occupancy\":[{{\"native\":\"{UUID_B}\",\"count\":null}}]}}],\
+          \"occupancy\":[{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
           \"focused\":\"\",\"foregroundKnown\":false,\"complete\":true,\"gesture\":false,\
           \"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\"actionCached\":null,\
           \"actionOutputs\":[\"DP-1\",\"DP-2\"],\
@@ -504,7 +505,13 @@ fn n5_directional_nav_skips_hidden_and_minimized() {
 #[test]
 fn n5_send_hidden_and_minimized_refuse_without_transfer() {
     // An ordinary send of a hidden or minimized member refuses with no
-    // window transfer: minimized facts never enter the send source domain.
+    // window transfer. Host-hidden and minimized are both the iconic lane:
+    // the lifetime stays retained in membership but carries no Engine
+    // carrier, so a same-output send is membership-only and requires the
+    // mover to be the observed foreground. This fixture's foreground is
+    // empty, so that focus gate refuses as internal `focus-mismatch`, which
+    // the v4 wire publishes as `operation-refused`. `send-window-unknown`
+    // is reserved for lifetimes missing from the retained membership map.
     for (win, hidden, minimized) in [("win-h", true, false), ("win-m", false, true)] {
         let (service, generation) = discovered_service();
         let inner = inner_report(&[
@@ -517,6 +524,22 @@ fn n5_send_hidden_and_minimized_refuse_without_transfer() {
         ]);
         let baseline = dispatch(&service, &generation, 1, &inner);
         assert_eq!(baseline["ready"], true);
+        let retained = row_of(&baseline, win);
+        assert_eq!(
+            retained["ws"],
+            json!("ws-1"),
+            "{win}: retained at its home before the send"
+        );
+        assert_eq!(
+            retained["member_auth"],
+            json!("controlled"),
+            "{win}: known retained lifetime, not an unknown window"
+        );
+        assert_eq!(
+            baseline["presentation"]["foreground"],
+            json!(""),
+            "{win}: observed foreground is not the iconic mover"
+        );
         let queued = parse(
             &service
                 .queue_command(
@@ -548,8 +571,8 @@ fn n5_send_hidden_and_minimized_refuse_without_transfer() {
         );
         assert_eq!(take["outcome"], "failed", "{win}: send refuses");
         assert_eq!(
-            take["kind"], "send-window-unknown",
-            "{win}: not in source domain"
+            take["kind"], "operation-refused",
+            "{win}: iconic lane refuses the non-foreground mover"
         );
         assert_eq!(
             row_of(&drain, win)["ws"],

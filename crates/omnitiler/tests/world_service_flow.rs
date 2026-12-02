@@ -51,7 +51,8 @@ fn window_json(id: &str, rect: &str, native_ws: Option<&str>) -> String {
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
           \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
-          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}}}}",
+          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
+          \"detachedSurface\":null}}",
         x = frame[0],
         y = frame[1],
         w = frame[2],
@@ -392,6 +393,7 @@ fn shared_roster_append_feedback_settles_and_replays_the_bound_publication() {
     let native = |order: &[&str]| {
         json!({
             "out": "DP-1", "order": order, "current": UUID_A,
+            "currentKnown": true, "detachedCurrent": null,
             "occupancy": order.iter().map(|native| {
                 json!({"native": native, "count": u8::from(*native == UUID_A)})
             }).collect::<Vec<_>>()
@@ -473,6 +475,8 @@ fn assert_shared_roster_member_view_mismatch_cannot_settle(case: &str) {
             "out": "DP-1",
             "order": order,
             "current": current,
+            "currentKnown": true,
+            "detachedCurrent": null,
             "occupancy": occ.iter().map(|(n, c)| json!({"native": n, "count": c})).collect::<Vec<_>>()
         })
         .to_string()
@@ -588,6 +592,8 @@ fn shared_roster_wrong_append_order_feedback_cannot_settle_epoch() {
             "out": "DP-1",
             "order": order,
             "current": current,
+            "currentKnown": true,
+            "detachedCurrent": null,
             "occupancy": occ.iter().map(|(n, c)| json!({"native": n, "count": c})).collect::<Vec<_>>()
         })
         .to_string()
@@ -667,6 +673,7 @@ fn shared_roster_correct_proof_with_delayed_observation_settles_on_arrival() {
     let native = |order: &[&str]| {
         json!({
             "out": "DP-1", "order": order, "current": UUID_A,
+            "currentKnown": true, "detachedCurrent": null,
             "occupancy": order.iter().map(|n| json!({"native": n, "count": u8::from(*n == UUID_A)})).collect::<Vec<_>>()
         })
         .to_string()
@@ -737,6 +744,8 @@ fn shared_roster_refusal_and_partial_application_replan_from_fresh_observation()
             "out": "DP-1",
             "order": order,
             "current": current,
+            "currentKnown": true,
+            "detachedCurrent": null,
             "occupancy": occ.iter().map(|(n, c)| json!({"native": n, "count": c})).collect::<Vec<_>>()
         })
         .to_string()
@@ -1102,7 +1111,7 @@ fn cross_sender_commands_never_steal_or_move_highwater() {
     // spare) while taking no switch target, preserving both independent
     // valid selections (indices 1/2).
     let native = format!(
-        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}]}}"
+        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let occupant = window_json("win-stay", "[0,0,200,200]", Some(UUID_B))
         .replace("\"minimized\":false", "\"minimized\":true");
@@ -1318,7 +1327,7 @@ fn invalid_queued_commands_fail_closed_before_dispatch() {
 fn actuator_reply_carries_no_terminal_result_but_presentation_hides_tokens() {
     let (service, generation) = discovered_service();
     let native = format!(
-        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}]}}"
+        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let inner = inner_report(
         &[window_json("win-001", "[0,0,960,1040]", Some(UUID_A))],
@@ -1508,7 +1517,7 @@ fn bounded_result_memory_forgets_without_reexecution() {
 fn host_owned_native_capture_adopts_uuid_desktops_truthfully() {
     let (service, generation) = discovered_service();
     let native = format!(
-        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}]}}"
+        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let inner = inner_report(
         &[
@@ -1634,7 +1643,7 @@ fn bootstrap_discovery_and_full_capture_match_the_js_producer_shape() {
     assert_eq!(settings["status"], "accepted");
 
     let native = format!(
-        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}]}}"
+        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let inner = inner_report(
         &[window_json("win-001", "[0,0,960,1040]", Some(UUID_A))],
@@ -2814,7 +2823,7 @@ fn v4_facts_project_fixed_minimized_overlay_and_safety() {
     // (only actual dialogs open the non-normal retained lane).
     let (service, generation) = discovered_service();
     let native = format!(
-        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}]}}"
+        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let fixed = window_json("win-fixed", "[0,0,408,308]", Some(UUID_A)).replace(
         "\"hints\":{\"minW\":null,\"minH\":null,\"maxW\":null,\"maxH\":null}",
@@ -2927,7 +2936,7 @@ fn v4_intent_records_restore_explicit_float_and_tile_override() {
     let (service, generation) = discovered_service();
     let native = format!(
         "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\"],\"current\":\"{UUID_A}\",\
-          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}]}}"
+          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let fixed = window_json("win-fixed", "[0,0,400,300]", Some(UUID_A)).replace(
         "\"hints\":{\"minW\":null,\"minH\":null,\"maxW\":null,\"maxH\":null}",
@@ -3071,7 +3080,7 @@ fn born_unmanaged_fact(win: &str, native_ws: &str) -> String {
 
 fn born_native_order() -> String {
     format!(
-        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}]}}"
+        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     )
 }
 
@@ -4147,7 +4156,7 @@ fn born_unknown_closed_ids_refuse() {
 
 fn preview_native() -> String {
     format!(
-        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}]}}"
+        "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     )
 }
 
@@ -4584,9 +4593,9 @@ fn two_output_all_mode_inner(window: &str) -> String {
           \"serial\":null,\"connector\":null}}}}],\
           \"windows\":[{window}],\"closed\":[],\
           \"native\":[{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\",\"{UUID_C}\",\"{UUID_D}\"],\
-          \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}]}},\
+          \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}},\
           {{\"out\":\"DP-2\",\"order\":[\"{UUID_A}\",\"{UUID_B}\",\"{UUID_C}\",\"{UUID_D}\"],\
-          \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}]}}],\
+          \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
           \"focused\":\"\",\"foregroundKnown\":false,\
           \"complete\":true,\"gesture\":false,\
           \"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\"actionCached\":null,\
@@ -5104,7 +5113,7 @@ fn checked_broker_publishes_x16392_and_recaptures_closed_half_open_bounds() {
     let make_report = |screen_rect: &str, win_rect: &str| -> String {
         let native = format!(
             "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\"],\"current\":\"{UUID_A}\",\
-              \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}]}}"
+              \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
         );
         format!(
             "{{\"screens\":[{{\"out\":\"DP-1\",\"full\":{screen_rect},\"work\":{screen_rect},\
@@ -5206,11 +5215,11 @@ fn typed_and_checked_broker_match_unreadable_output_hold_beside_healthy_neighbor
     let (service, generation) = discovered_service();
     let native_1 = format!(
         "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\"],\"current\":\"{UUID_A}\",\
-          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}]}}"
+          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let native_2 = format!(
         "{{\"out\":\"DP-2\",\"order\":[\"{UUID_B}\"],\"current\":\"{UUID_B}\",\
-          \"occupancy\":[{{\"native\":\"{UUID_B}\",\"count\":null}}]}}"
+          \"occupancy\":[{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let ready_report = format!(
         "{{\"screens\":[\
@@ -5381,7 +5390,7 @@ fn projected_tiled_windows_order_matches_bytewise_lifetime_across_12_leaves_over
     let (service, generation) = discovered_service();
     let native_1 = format!(
         "{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\"],\"current\":\"{UUID_A}\",\
-          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}]}}"
+          \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let admission_order = [
         "win-11", "win-02", "win-10", "win-01", "win-09", "win-03", "win-08", "win-04", "win-07",
@@ -5441,7 +5450,7 @@ fn projected_tiled_windows_preserve_nonlexical_workspace_ring_order_ws2_before_w
         .collect::<Vec<_>>()
         .join(",");
     let native = format!(
-        "{{\"out\":\"DP-1\",\"order\":[{order_json}],\"current\":\"n-2\",\"occupancy\":[{occupancy_json}]}}"
+        "{{\"out\":\"DP-1\",\"order\":[{order_json}],\"current\":\"n-2\",\"occupancy\":[{occupancy_json}],\"currentKnown\":true,\"detachedCurrent\":null}}"
     );
     let inner = inner_report(
         &[
@@ -5533,9 +5542,9 @@ fn global_unique_swap_minimized_incoming_and_outgoing_over_checked_broker() {
               \"serial\":null,\"connector\":null}}}}],\
               \"windows\":[{windows_json}],\"closed\":[],\
               \"native\":[{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\",\"{UUID_C}\",\"{UUID_D}\"],\
-              \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}]}},\
+              \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}},\
               {{\"out\":\"DP-2\",\"order\":[\"{UUID_A}\",\"{UUID_B}\",\"{UUID_C}\",\"{UUID_D}\"],\
-              \"current\":\"{UUID_B}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}]}}],\
+              \"current\":\"{UUID_B}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
               \"focused\":\"{focused}\",\"foregroundKnown\":true,\
               \"complete\":true,\"gesture\":false,\
               \"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\"actionCached\":null,\
@@ -5733,9 +5742,9 @@ fn global_unique_swap_float_carries_member_auth_without_frame_write_over_checked
               \"serial\":null,\"connector\":null}}}}],\
               \"windows\":[{windows_json}],\"closed\":[],\
               \"native\":[{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\",\"{UUID_C}\",\"{UUID_D}\"],\
-              \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}]}},\
+              \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}},\
               {{\"out\":\"DP-2\",\"order\":[\"{UUID_A}\",\"{UUID_B}\",\"{UUID_C}\",\"{UUID_D}\"],\
-              \"current\":\"{UUID_B}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}]}}],\
+              \"current\":\"{UUID_B}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}},{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
               \"focused\":\"{focused}\",\"foregroundKnown\":true,\
               \"complete\":true,\"gesture\":false,\
               \"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\"actionCached\":null,\
@@ -5847,7 +5856,7 @@ fn global_unique_swap_float_carries_member_auth_without_frame_write_over_checked
 #[test]
 fn ac3_cross_client_fifo_and_issuer_specific_settlements() {
     let (service, generation) = discovered_service();
-    let native = "{\"out\":\"DP-1\",\"order\":[\"n-1\"],\"current\":\"n-1\",\"occupancy\":[{\"native\":\"n-1\",\"count\":null}]}";
+    let native = "{\"out\":\"DP-1\",\"order\":[\"n-1\"],\"current\":\"n-1\",\"occupancy\":[{\"native\":\"n-1\",\"count\":null}],\"currentKnown\":true,\"detachedCurrent\":null}";
     let inner = inner_report(
         &[
             window_json("win-a", "[0,0,960,1040]", Some("n-1")),
@@ -6112,9 +6121,9 @@ fn migration_refill_parent_carries_through_issuing_and_retained_checked_broker()
               \"serial\":null,\"connector\":null}}}}],\
               \"windows\":[{win_a},{win_b}],\"closed\":[],\
               \"native\":[{{\"out\":\"DP-1\",\"order\":[\"{UUID_A}\",\"{UUID_B}\"],\
-              \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}]}},\
+              \"current\":\"{UUID_A}\",\"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":null}},{{\"native\":\"{UUID_B}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}},\
               {{\"out\":\"DP-2\",\"order\":[\"{UUID_C}\",\"{UUID_D}\"],\
-              \"current\":\"{UUID_C}\",\"occupancy\":[{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}]}}],\
+              \"current\":\"{UUID_C}\",\"occupancy\":[{{\"native\":\"{UUID_C}\",\"count\":null}},{{\"native\":\"{UUID_D}\",\"count\":null}}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
               \"focused\":\"win-a1\",\"foregroundKnown\":true,\
               \"complete\":true,\"gesture\":false,\
               \"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\"actionCached\":null,\

@@ -47,7 +47,8 @@ fn v4_win(id: &str, rect: &str) -> String {
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
           \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
-          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}}}}",
+          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
+          \"detachedSurface\":null}}",
         x = frame[0],
         y = frame[1],
         w = frame[2],

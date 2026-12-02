@@ -81,7 +81,8 @@ fn raw_win(win: &str, x: i32, desktop: &str) -> String {
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
           \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
-          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}}}}"
+          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
+          \"detachedSurface\":null}}"
     )
 }
 
@@ -125,7 +126,7 @@ fn inner(
           \"windows\":[{win_rows}],\"closed\":[],\
           \"native\":[{{\"out\":\"DP-1\",\"order\":[\"{order_str}\"],\
           \"current\":\"{current}\",\
-          \"occupancy\":[{occ}]}}],\
+          \"occupancy\":[{occ}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
           \"focused\":\"{focused}\",\"foregroundKnown\":{foreground_known},\
           \"complete\":true,\"gesture\":false,\
           \"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\"actionCached\":null,\
