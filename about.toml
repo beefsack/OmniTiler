@@ -21,3 +21,15 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 # Shipping binaries never link crates used only to build or test them.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+
+# ryu ships the Apache-2.0 text without its appendix, which cargo-about's SPDX
+# detector identifies as the near-identical Pixar license instead, so the
+# Apache-2.0 arm cannot be harvested. Clarify the actual files to keep the
+# narrow accepted list; the checksum guards against upstream license drift.
+[ryu.clarify]
+license = "Apache-2.0"
+
+[[ryu.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
