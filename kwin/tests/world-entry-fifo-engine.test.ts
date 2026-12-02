@@ -698,12 +698,26 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             // refetch read. The proven overlap must paint, never hide.
             const callsBefore = h.calls.length;
             answerEffectFacts(h, "5", true);
+            // As at bootstrap, deliver settings through the real broker before
+            // flushing the report that reads under this settings revision.
+            const settings = h.calls.slice(callsBefore).find((c) => c.method === "DiscoverWorld");
+            assert.ok(settings !== undefined, "first native Appearance snapshot revises settings");
+            const settingsReply = await h.bridge.send("DiscoverWorld", settings.payload);
+            const settingsBody = JSON.parse(settingsReply) as Record<string, unknown>;
+            assert.equal(settingsBody["status"], "accepted", settingsReply);
+            settings.callback(settingsReply);
             const coverIndex = await awaitDescribeFrom(h, callsBefore);
             const coverReply = JSON.parse(h.replies.get(await h.flushAt(coverIndex)) as string) as Record<string, unknown>;
             assert.notEqual(coverReply["outcome"], "rejected", "covering capture accepted");
             assert.equal(h.reads.length, 1, "covering acceptance re-drives one read");
-            const overFrom = h.calls.length;
-            h.fire("windowActivated");
+            // The settings wake and debounced facts may already have
+            // queued the overlapping report while the covering read is
+            // held. Otherwise cause one through the workspace signal.
+            const overFrom = coverIndex + 1;
+            if (!h.calls.some((c, index) =>
+                index >= overFrom && c.method === "DescribeWorld" && !h.answered.has(index))) {
+                h.fire("windowActivated");
+            }
             const overIndex = await awaitDescribeFrom(h, overFrom);
             assert.notEqual(
                 (JSON.parse(h.replies.get(await h.flushAt(overIndex)) as string) as Record<string, unknown>)["outcome"],

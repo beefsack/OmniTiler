@@ -157,8 +157,9 @@ int main(int argc, char **argv)
         TCHECK(&f, session.interface()->registerService(QStringLiteral("org.kde.KWin")));
         sharedSource = new KWin::PresentationFactsSource(session, &app);
         // Production seeds every fresh source before registration: the
-        // stand-in real style triple here, like the effect's config read.
-        sharedSource->noteStyle(0.0, 3.0, -1.0);
+        // stand-in real appearance values here, like the effect's config
+        // read.
+        sharedSource->noteStyle(0.0, 3.0, -1.0, 0.0, true, true);
         TCHECK(&f, session.registerObject(QStringLiteral("/com/omnitiler/ActiveBorder"), sharedSource,
                                            QDBusConnection::ExportScriptableContents));
         sharedCaller.emplace(Caller{session, session.baseService()});
@@ -229,9 +230,10 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
         TCHECK(&f, f.effect->name() != f.script->name());
         f.source = new KWin::PresentationFactsSource(*f.effect, &app);
         // Production seeds every fresh source before registration (actual
-        // config values in the effect; the stand-in real triple here), so
-        // the first served snapshot is already available:true.
-        f.source->noteStyle(0.0, 3.0, -1.0);
+        // config values in the effect; the stand-in real six-value
+        // appearance here), so the first served snapshot is already
+        // available:true.
+        f.source->noteStyle(0.0, 3.0, -1.0, 6.0, true, false);
         TCHECK(&f, f.effect->registerObject(QStringLiteral("/com/omnitiler/ActiveBorder"), f.source,
                                             QDBusConnection::ExportScriptableContents));
         TCHECK(&f, f.effect->interface()->registerService(QStringLiteral("com.omnitiler.ActiveBorder")));
@@ -273,7 +275,7 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
             probeInstance = body.value(QStringLiteral("instance")).toString();
             TCHECK(&f, !probeInstance.isEmpty());
             TCHECK(&f, body.value(QStringLiteral("rev")).toString() == QStringLiteral("0"));
-            probeSource->noteStyle(0.0, 3.0, -1.0);
+            probeSource->noteStyle(0.0, 3.0, -1.0, 0.0, true, true);
             TCHECK(&f, probeSource->revision() == 0);
             f.next();
         });
@@ -317,11 +319,17 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
             TCHECK(&f, body.value(QStringLiteral("invalidation")).toString() == QStringLiteral("0"));
             TCHECK(&f, body.value(QStringLiteral("chord")).toInt(-1) == 0);
             TCHECK(&f, body.value(QStringLiteral("chordKnown")).toInt(-1) == 0);
+            // The script's six-value Appearance snapshot needs the native
+            // radius and both enable flags in the same versioned facts
+            // reply; missing lanes would force guessed defaults.
+            TCHECK(&f, body.value(QStringLiteral("radius")).toDouble(-1.0) == 6.0);
+            TCHECK(&f, body.value(QStringLiteral("borderEnabled")).toInt(-1) == 1);
+            TCHECK(&f, body.value(QStringLiteral("underlayEnabled")).toInt(-1) == 0);
             f.rev = 0;
-            // Re-seed with the creation triple: no material change, so no
-            // bump (later noteStyle calls with new values are the material
-            // changes the wake legs prove).
-            f.source->noteStyle(0.0, 3.0, -1.0);
+            // Re-seed with the creation appearance: no material change, so
+            // no bump (later noteStyle calls with new values are the
+            // material changes the wake legs prove).
+            f.source->noteStyle(0.0, 3.0, -1.0, 6.0, true, false);
             TCHECK(&f, f.source->revision() == 0);
             f.next();
         });
@@ -389,7 +397,7 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
             TCHECK(&f, body.value(QStringLiteral("superseded")).toInt(-1) == 1);
             TCHECK(&f, body.value(QStringLiteral("available")).toInt(-1) == 1);
             TCHECK(&f, !second->isFinished());
-            f.source->noteStyle(0.0, 5.0, -1.0);
+            f.source->noteStyle(0.0, 5.0, -1.0, 9.0, true, true);
         });
         QObject::connect(second, &QDBusPendingCallWatcher::finished, &app, [&, second]() {
             QDBusPendingReply<QString> reply = *second;
@@ -400,6 +408,8 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
             TCHECK(&f, body.value(QStringLiteral("superseded")).toInt(-1) == 0);
             TCHECK(&f, body.value(QStringLiteral("rev")).toString() == QStringLiteral("2"));
             TCHECK(&f, body.value(QStringLiteral("width")).toDouble(-1.0) == 5.0);
+            TCHECK(&f, body.value(QStringLiteral("radius")).toDouble(-1.0) == 9.0);
+            TCHECK(&f, body.value(QStringLiteral("underlayEnabled")).toInt(-1) == 1);
             TCHECK(&f, f.source->revision() == 2);
             f.rev = 2;
             f.next();

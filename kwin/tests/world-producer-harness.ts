@@ -1245,6 +1245,7 @@ export function answerEffectFacts(h: Harness, invalidation: string, changed: boo
     wait.callback(JSON.stringify({
         v: 1, instance: "effect-1", rev: "0", invalidation,
         chord: 0, chordKnown: 0, gap: 0, width: 3, extension: -1,
+        radius: 6, borderEnabled: 1, underlayEnabled: 1,
         changed: changed ? 1 : 0, superseded: 0, available: 1,
     }));
 }

@@ -569,6 +569,9 @@ export interface PresentationSnapshot {
     borderGap: number;
     borderWidth: number;
     underlayExtension: number;
+    borderRadius: number;
+    borderEnabled: boolean;
+    underlayEnabled: boolean;
 }
 
 // Host-scaled style pixel (core MAX_PRESENTATION_STYLE_PX 0..1024, style
@@ -1786,7 +1789,9 @@ export function captureWorldObservation(env: ObserveEnv): WorldObservation | nul
         frame: fgRecord !== null && !fgRecord.minimized ? fgRecord.rect : null,
         // Effect liveness gates both overlays (one effect hosts both): a
         // null snapshot means the effect facts are unknown, so both flags
-        // read false and the core hides instead of projecting.
+        // read false and the core hides instead of projecting. Native
+        // enable intent rides the v4 settings lane, not this legacy
+        // observation field.
         borderEnabled: snapshot !== null,
         underlayEnabled: snapshot !== null,
         borderGap: snapshot !== null ? toStylePx(snapshot.borderGap) : 0,

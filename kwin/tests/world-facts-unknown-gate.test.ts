@@ -115,6 +115,9 @@ const EFFECT_SNAP = {
     gap: 0.0,
     width: 3.0,
     extension: -1.0,
+    radius: 6.0,
+    borderEnabled: 1,
+    underlayEnabled: 1,
 };
 
 function effectReply(over: Record<string, unknown> = {}): string {

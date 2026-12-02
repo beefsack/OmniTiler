@@ -2415,10 +2415,27 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
     }
 
+    // Native effect presentation-facts snapshot (Stage 3 ingress): the
+    // latest versioned snapshot the held effect waiter delivered for the
+    // bound generation, or null when unknown (effect absent, stale, or
+    // malformed). Every capture carries it verbatim; the observer hides
+    // presentation on null instead of guessing defaults. It also supplies
+    // the six live Appearance settings values; null omits them all.
+    let effectSnapshot: PresentationSnapshot | null = null;
     // Live settings seams (startup snapshots plus per-dispatch
     // re-reads) live in world-settings-live; the entry only consumes
     // them here. Behavior identical to the previous inline closures.
-    const settings = createWorldSettingsLive(overrides, isolatedSettings);
+    const settings = createWorldSettingsLive({
+        ...overrides,
+        readAppearanceFn: () => effectSnapshot === null ? null : {
+            borderEnabled: effectSnapshot.borderEnabled,
+            underlayEnabled: effectSnapshot.underlayEnabled,
+            borderWidth: effectSnapshot.borderWidth,
+            borderGap: effectSnapshot.borderGap,
+            borderRadius: effectSnapshot.borderRadius,
+            underlayExtension: effectSnapshot.underlayExtension,
+        },
+    }, isolatedSettings);
     let devOmitNextGestureIngress = false;
     let devSkipNextPreviewReply = false;
     let devSkipNextWorldReply = false;
@@ -4713,16 +4730,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     };
     let waitHoldForDiscovery = false;
     let wakePendingCapture = false;
-    // Native effect presentation-facts snapshot (Stage 3 ingress): the
-    // latest versioned snapshot the held effect waiter delivered for the
-    // bound generation, or null when unknown (effect absent, stale, or
-    // malformed). Every capture carries it verbatim; the observer hides
-    // presentation on null instead of guessing defaults. One waiter holds
-    // per generation; fact changes invalidate and wake observation without
-    // polling, and generation rotation drops stale waiters (spend/no replay
-    // on connection changes: no snapshot or waiter ever crosses a
-    // generation).
-    let effectSnapshot: PresentationSnapshot | null = null;
     let effectWaiterOutstanding = false;
     let effectWaiterNonce = 0;
     let effectWaiterGen: string | null = null;
@@ -4855,6 +4862,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const gap = r["gap"];
         const width = r["width"];
         const extension = r["extension"];
+        const radius = r["radius"];
+        const borderEnabledRaw = r["borderEnabled"];
+        const underlayEnabledRaw = r["underlayEnabled"];
         const changed = r["changed"];
         const superseded = r["superseded"];
         const available = r["available"];
@@ -4867,6 +4877,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             typeof gap !== "number" || !Number.isFinite(gap) ||
             typeof width !== "number" || !Number.isFinite(width) ||
             typeof extension !== "number" || !Number.isFinite(extension) ||
+            typeof radius !== "number" || !Number.isFinite(radius) ||
+            (borderEnabledRaw !== 0 && borderEnabledRaw !== 1) ||
+            (underlayEnabledRaw !== 0 && underlayEnabledRaw !== 1) ||
             (changed !== 0 && changed !== 1) ||
             (superseded !== 0 && superseded !== 1) ||
             (available !== 0 && available !== 1)
@@ -4876,6 +4889,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         return {
             instance, rev, invalidation, chord: chord === 1 && chordKnown === 1,
             borderGap: gap, borderWidth: width, underlayExtension: extension,
+            borderRadius: radius, borderEnabled: borderEnabledRaw === 1,
+            underlayEnabled: underlayEnabledRaw === 1,
             changed: changed === 1, superseded: superseded === 1, available: available === 1,
         };
     };
@@ -5066,12 +5081,32 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             scheduleEffectRecovery();
             return;
         }
+        const previousAppearance = effectSnapshot;
         setEffectSnapshot({
             instance: parsed.instance, rev: parsed.rev, invalidation: parsed.invalidation,
             chord: parsed.chord,
             borderGap: parsed.borderGap, borderWidth: parsed.borderWidth,
             underlayExtension: parsed.underlayExtension,
+            borderRadius: parsed.borderRadius, borderEnabled: parsed.borderEnabled,
+            underlayEnabled: parsed.underlayEnabled,
         });
+        // The six native Appearance values are effect-sourced. Compare the
+        // primitives against the previous snapshot before touching the
+        // settings lane: invalidation bumps arrive per native frame, and a
+        // full snapshot allocation per frame is unnecessary. First complete
+        // facts and real style/enable changes send; a change during an
+        // outstanding send coalesces through the existing dirty retry.
+        if (
+            previousAppearance === null ||
+            previousAppearance.borderGap !== parsed.borderGap ||
+            previousAppearance.borderWidth !== parsed.borderWidth ||
+            previousAppearance.underlayExtension !== parsed.underlayExtension ||
+            previousAppearance.borderRadius !== parsed.borderRadius ||
+            previousAppearance.borderEnabled !== parsed.borderEnabled ||
+            previousAppearance.underlayEnabled !== parsed.underlayEnabled
+        ) {
+            sendSettings("effect-appearance", false);
+        }
         if (samplePresentation && presentationProof === "resample") {
             queuePresentationProof();
         } else {
@@ -5089,7 +5124,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // revision advances on every bump, so it must not key the
             // gate; chord plus style numbers identify the regime.
             const effectChangeKey =
-                `${state.boundGen ?? ""}\u0000${parsed.instance}\u0000${parsed.chord ? 1 : 0}\u0000${parsed.borderGap}\u0000${parsed.borderWidth}\u0000${parsed.underlayExtension}`;
+                `${state.boundGen ?? ""}\u0000${parsed.instance}\u0000${parsed.chord ? 1 : 0}\u0000${parsed.borderGap}\u0000${parsed.borderWidth}\u0000${parsed.underlayExtension}\u0000${parsed.borderRadius}\u0000${parsed.borderEnabled}\u0000${parsed.underlayEnabled}`;
             if (effectChangeKey !== lastEffectChangedLog) {
                 lastEffectChangedLog = effectChangeKey;
                 log(`omnitiler:world:effect-facts-changed instance=${token(parsed.instance)} rev=${token(parsed.rev)}`);

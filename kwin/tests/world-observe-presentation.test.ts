@@ -49,6 +49,9 @@ const STYLE: PresentationSnapshot = {
     borderGap: 0,
     borderWidth: 3,
     underlayExtension: -1,
+    borderRadius: 6,
+    borderEnabled: true,
+    underlayEnabled: true,
 };
 
 function makeSurface(opts: {
@@ -493,6 +496,9 @@ describe("world observation presentation ingress", () => {
             borderGap: 0.4,
             borderWidth: 2000,
             underlayExtension: -1,
+            borderRadius: 6,
+            borderEnabled: true,
+            underlayEnabled: true,
         });
         assert.ok(obs !== null);
         // Both overlays share the one effect: a snapshot gates both flags.

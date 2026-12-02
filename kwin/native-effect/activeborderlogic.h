@@ -21,18 +21,22 @@ namespace KWin
 // Versioned raw presentation facts for the KWin script route (Stage 3
 // ingress, read-only, no policy) plus the Stage 5 causal invalidation
 // witness: the facts the script cannot observe itself (native modifier
-// chord level, actual effect style configuration, and the effect-owned
-// monotonic invalidation counter) plus effect instance/revision identity
-// for stale-snapshot fencing.
+// chord level, the six native Appearance values the effect renders with,
+// and the effect-owned monotonic invalidation counter) plus effect
+// instance/revision identity for stale-snapshot fencing.
 // The script holds one WaitPresentationFacts call per adapter generation;
 // the effect completes it immediately when the known identity mismatches
 // and otherwise holds it until a fact changes or the bounded lease
 // expires. Wire JSON (v:1):
 // {"v":1,"instance":"<uuid>","rev":"<n>","invalidation":"<n>","chord":0/1,
 //  "chordKnown":0/1,"gap":<f64>,"width":<f64>,"extension":<f64>,
+//  "radius":<f64>,"borderEnabled":0/1,"underlayEnabled":0/1,
 //  "changed":0/1,"superseded":0/1,"available":0/1}
 // Doubles ride full round-trip precision; the adapter clamps to its own
-// style bound. The extension sentinel (< 0) resolves adapter-side.
+// style bound. The extension sentinel (< 0) resolves adapter-side. The
+// appearance lanes are additive on v:1: a reader that predates them
+// ignores them, while this script treats a partial appearance as
+// malformed and the whole facts reply as unknown.
 // `invalidation` is the effect-owned monotonic native-invalidation
 // counter (decimal u64, same instance namespace): the effect advances it
 // on geometry, activation/focus, and gesture boundaries. The broker
@@ -49,6 +53,9 @@ struct PresentationFactsSnapshot
     double gap = 0.0;
     double width = 0.0;
     double extension = 0.0;
+    double radius = 0.0;
+    bool borderEnabled = false;
+    bool underlayEnabled = false;
     bool changed = false;
     // Explicit supersession lane: a newer Wait replaces a pending older one.
     // The replaced waiter completes unchanged with superseded set, so the
@@ -63,7 +70,7 @@ struct PresentationFactsSnapshot
 
 inline QString presentationFactsJson(const PresentationFactsSnapshot &facts)
 {
-    return QStringLiteral("{\"v\":1,\"instance\":\"%1\",\"rev\":\"%2\",\"invalidation\":\"%3\",\"chord\":%4,\"chordKnown\":%5,\"gap\":%6,\"width\":%7,\"extension\":%8,\"changed\":%9,\"superseded\":%10,\"available\":%11}")
+    return QStringLiteral("{\"v\":1,\"instance\":\"%1\",\"rev\":\"%2\",\"invalidation\":\"%3\",\"chord\":%4,\"chordKnown\":%5,\"gap\":%6,\"width\":%7,\"extension\":%8,\"radius\":%9,\"borderEnabled\":%10,\"underlayEnabled\":%11,\"changed\":%12,\"superseded\":%13,\"available\":%14}")
         .arg(facts.instance)
         .arg(QString::number(facts.rev))
         .arg(QString::number(facts.invalidation))
@@ -72,6 +79,9 @@ inline QString presentationFactsJson(const PresentationFactsSnapshot &facts)
         .arg(QString::number(facts.gap, 'g', 17))
         .arg(QString::number(facts.width, 'g', 17))
         .arg(QString::number(facts.extension, 'g', 17))
+        .arg(QString::number(facts.radius, 'g', 17))
+        .arg(facts.borderEnabled ? 1 : 0)
+        .arg(facts.underlayEnabled ? 1 : 0)
         .arg(facts.changed ? 1 : 0)
         .arg(facts.superseded ? 1 : 0)
         .arg(facts.available ? 1 : 0);

@@ -439,10 +439,32 @@ function asRecord(value: unknown): Record<string, unknown> {
 export async function recordStage5V4Chain(options: Stage5V4RecordOptions): Promise<Stage5V4ChainResult> {
     const root = options.repoRoot ?? repoRootOf(process.cwd());
     const steps = options.chain === "full" ? STAGE5_V4_FULL_STEPS : STAGE5_V4_S2_STEPS;
-    const factsSeed = fixtureBytes(root, "facts-seed.json");
-    const factsCover = fixtureBytes(root, "facts-cover.json");
-    const factsInv2 = fixtureBytes(root, "facts-inv2.json");
-    const factsInv3 = fixtureBytes(root, "facts-inv3.json");
+    // Frozen Stage 5 facts payloads predate the additive six-lane
+    // Appearance facts and are immutable (test-fixtures/stage5/facts-*.json;
+    // consumed by world-stage5-fixture.test.ts through this recorder). They
+    // are reference native replies, not live effect output: inject the
+    // original v4 settings default stimulus (0/3/-1/6, both overlays enabled)
+    // at this replayed fixture boundary so the strict current parser sees the
+    // complete paired shape. Historical v4 recording ignored these facts for
+    // computational style (their width=4/extension=3 never affected v4), so
+    // normalizing overwrites those stale geometry bytes in the replay only;
+    // the frozen files stay untouched.
+    const stage5Facts = (name: string): string => {
+        const frozen = JSON.parse(fixtureBytes(root, name)) as Record<string, unknown>;
+        return JSON.stringify({
+            ...frozen,
+            gap: 0,
+            width: 3,
+            extension: -1,
+            radius: 6.0,
+            borderEnabled: 1,
+            underlayEnabled: 1,
+        });
+    };
+    const factsSeed = stage5Facts("facts-seed.json");
+    const factsCover = stage5Facts("facts-cover.json");
+    const factsInv2 = stage5Facts("facts-inv2.json");
+    const factsInv3 = stage5Facts("facts-inv3.json");
     const factsFor = (key: "seed" | "cover" | "inv2" | "inv3"): string => {
         if (key === "seed") {
             return factsSeed;
@@ -790,7 +812,15 @@ export async function recordStage5V4Chain(options: Stage5V4RecordOptions): Promi
                 discovery.settingsRequest = call.payload;
                 discovery.settingsReply = replyText;
             } else {
-                throw new Error(`unexpected third DiscoverWorld (rehandshake/rotation): ${call.payload.slice(0, 200)}`);
+                // The first complete effect-facts reply carries the six live
+                // Appearance values, so the entry legitimately re-sends the
+                // full settings snapshot after discovery. Frozen v4 recording
+                // compares the discovery snapshot and envelopes, not later
+                // settings revisions; the broker still accepts the revisioned
+                // snapshot, so forward it instead of treating it as a rotation.
+                if (asRecord(JSON.parse(call.payload) as unknown)["type"] !== "settings") {
+                    throw new Error(`unexpected third DiscoverWorld (rehandshake/rotation): ${call.payload.slice(0, 200)}`);
+                }
             }
             call.callback(replyText);
             progressed = true;

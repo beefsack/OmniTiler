@@ -357,7 +357,7 @@ void destroyLeg(Leg &leg)
 // (counter still zero) plus the router namespacing.
 void seed(Leg &leg)
 {
-    leg.facts->noteStyle(0.0, 4.0, 3.0);
+    leg.facts->noteStyle(0.0, 4.0, 3.0, 6.0, true, true);
     leg.facts->noteChord(true, true);
     leg.stage->bindFacts(leg.facts);
 }
@@ -367,6 +367,15 @@ KWin::PresentationStage5::EndpointResult applyStr(
     const KWin::Stage5HostView &host = allLiveHost())
 {
     return leg.stage->applyEndpoint(payload, QString::fromUtf8(liveInstance), QString::fromUtf8(liveSerial), host);
+}
+
+QString expectedFactsBytes(const QString &fixtureDir, const char *fixtureName)
+{
+    // Keep the recorded legacy tokens and ordering exact. The production
+    // seed above supplies three additional Appearance facts.
+    QString expected = fixtureBytes(fixtureDir, fixtureName);
+    return expected.replace(QStringLiteral(",\"changed\":"),
+        QStringLiteral(",\"radius\":6,\"borderEnabled\":1,\"underlayEnabled\":1,\"changed\":"));
 }
 
 // Real post-event facts must equal the recorded advanced fixture after the
@@ -384,7 +393,7 @@ void checkAdvancedFacts(const QString &reply, const QString &liveInstance, const
     CHECK(body.value(QStringLiteral("invalidation")).toString() == QString::fromUtf8(wantedInvalid));
     QString normalized = reply;
     normalized.replace(liveInstance, QStringLiteral("effect-1"));
-    CHECK(normalized == fixtureBytes(fixtureDir, fixtureName));
+    CHECK(normalized == expectedFactsBytes(fixtureDir, fixtureName));
 }
 
 } // namespace
@@ -433,7 +442,7 @@ int main(int argc, char **argv)
         {
             QString normalized = avanc0;
             normalized.replace(leg.instance, QStringLiteral("effect-1"));
-            CHECK(normalized == fixtureBytes(fixtureDir, "facts-seed.json"));
+            CHECK(normalized == expectedFactsBytes(fixtureDir, "facts-seed.json"));
         }
         leg.facts->noteInvalidation(1);
         checkAdvancedFacts(immediateSnapshot(leg.path), leg.instance, fixtureDir, "facts-cover.json", "2", "1");
@@ -468,7 +477,7 @@ int main(int argc, char **argv)
         {
             QString normalized = immediateSnapshot(leg.path);
             normalized.replace(leg.instance, QStringLiteral("effect-1"));
-            CHECK(normalized == fixtureBytes(fixtureDir, "facts-seed.json"));
+            CHECK(normalized == expectedFactsBytes(fixtureDir, "facts-seed.json"));
         }
         const QString inst = leg.instance;
         const auto p5 = applyStr(leg, dispatchBytes(dispatchDir, "dispatch-p5.json", inst), "", "0");

@@ -372,6 +372,15 @@ export function readFocusFollowsCursorValue(readFocusFollowsCursorFn?: () => unk
     }
 }
 
+export interface LiveAppearance {
+    readonly borderEnabled: boolean;
+    readonly underlayEnabled: boolean;
+    readonly borderWidth: number;
+    readonly borderGap: number;
+    readonly borderRadius: number;
+    readonly underlayExtension: number;
+}
+
 export interface WorldSettingsLiveOverrides {
     readonly readWorkspaceModeFn?: () => unknown;
     readonly readProfileFn?: () => unknown;
@@ -385,6 +394,7 @@ export interface WorldSettingsLiveOverrides {
     readonly readSwitchTargetFn?: () => unknown;
     readonly readFreshPlacementFn?: () => unknown;
     readonly readFocusFollowsCursorFn?: () => unknown;
+    readonly readAppearanceFn?: () => LiveAppearance | null;
 }
 
 export interface WorldSettingsLive {
@@ -612,7 +622,10 @@ export function createWorldSettingsLive(
     // settings order. Types ride raw (core validates); no clamp/default
     // beyond each reader's own normalization. `mode` is the
     // startup-consumed adoption (restart-only); live drift against it is
-    // reported through checkStartupDrift and never adopted here.
+    // reported through checkStartupDrift and never adopted here. The six
+    // native Appearance values ride only while the effect facts supply a
+    // complete snapshot (unknown omits the whole group, never guessed
+    // defaults); `cursorWarp` stays unsupported and is never sent.
     const readPredicateLive = (): FixedSizePredicate =>
         readFixedSizePredicateValue(overrides.readFixedPredicateFn);
     const readSwitchTargetLive = (): SwitchTarget => {
@@ -639,19 +652,39 @@ export function createWorldSettingsLive(
             return FOCUS_FOLLOWS_CURSOR_DEFAULT;
         }
     };
-    const snapshotConnectionValues = (): Array<[string, unknown]> => [
-        ["gap", readGapLive()],
-        ["outer", readOuterGapLive()],
-        ["defaultTiled", readDefaultTiled()],
-        ["mode", startupWorkspaceMode],
-        ["sameAxis", readSameAxisLive()],
-        ["bornMaximized", readBornMaximizedLive()],
-        ["predicate", readPredicateLive()],
-        ["refill", readRefillLive()],
-        ["switchTarget", readSwitchTargetLive()],
-        ["freshPlacement", readFreshPlacementLive()],
-        ["focusFollowsCursor", readFocusFollowsCursorLive()],
-    ];
+    const snapshotConnectionValues = (): Array<[string, unknown]> => {
+        const values: Array<[string, unknown]> = [
+            ["gap", readGapLive()],
+            ["outer", readOuterGapLive()],
+            ["defaultTiled", readDefaultTiled()],
+            ["mode", startupWorkspaceMode],
+            ["sameAxis", readSameAxisLive()],
+            ["bornMaximized", readBornMaximizedLive()],
+            ["predicate", readPredicateLive()],
+            ["refill", readRefillLive()],
+            ["switchTarget", readSwitchTargetLive()],
+            ["freshPlacement", readFreshPlacementLive()],
+            ["focusFollowsCursor", readFocusFollowsCursorLive()],
+        ];
+        let appearance: LiveAppearance | null = null;
+        try {
+            appearance = overrides.readAppearanceFn !== undefined ? overrides.readAppearanceFn() : null;
+        } catch (error) {
+            void error;
+            appearance = null;
+        }
+        if (appearance !== null) {
+            values.push(
+                ["borderEnabled", appearance.borderEnabled],
+                ["underlayEnabled", appearance.underlayEnabled],
+                ["borderWidth", appearance.borderWidth],
+                ["borderGap", appearance.borderGap],
+                ["borderRadius", appearance.borderRadius],
+                ["underlayExtension", appearance.underlayExtension],
+            );
+        }
+        return values;
+    };
     return {
         startupProfile,
         startupWorkspaceMode,

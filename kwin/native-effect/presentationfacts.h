@@ -47,7 +47,8 @@ public:
     // gesture boundaries, and the script carries each capture's covered
     // value so the renderer only draws what covers the latest.
     void noteChord(bool held, bool known);
-    void noteStyle(double gap, double width, double extension);
+    void noteStyle(double gap, double width, double extension, double radius,
+                   bool borderEnabled, bool underlayEnabled);
     void noteInvalidation(quint64 counter);
 
     // Held waiter logic shared by the production forwarder and test-owned
@@ -77,7 +78,10 @@ private:
     double m_gap = 0.0;
     double m_width = 0.0;
     double m_extension = 0.0;
-    bool m_tripleKnown = false;
+    double m_radius = 0.0;
+    bool m_borderEnabled = false;
+    bool m_underlayEnabled = false;
+    bool m_styleKnown = false;
     QDBusMessage m_waitMessage;
     QTimer m_leaseTimer;
     bool m_waitArmed = false;

@@ -326,6 +326,31 @@ function setup(onLog?: (message: string) => void): Harness {
             }
         }
     };
+    const answerSettings = (required = false): void => {
+        const index = calls.findIndex((c) => {
+            if (c.method !== "DiscoverWorld") {
+                return false;
+            }
+            const body = JSON.parse(c.payload) as Record<string, unknown>;
+            return body["type"] === "settings";
+        });
+        if (index < 0) {
+            assert.ok(!required, "expected DiscoverWorld/settings");
+            return;
+        }
+        const [settings] = calls.splice(index, 1);
+        assert.ok(settings !== undefined);
+        if (!required) {
+            // Deliver the earlier report before accepting new settings so
+            // the next read is driven by a report with the new revision.
+            h.answerDescribes();
+        }
+        const stBody = JSON.parse(settings.payload) as Record<string, unknown>;
+        settings.callback(JSON.stringify({
+            type: "settings-reply", v: 4, adapter: ADAPTER, gen: GEN,
+            req: stBody["req"], rev: stBody["rev"], status: "accepted", diagnostics: [],
+        }));
+    };
     h.answerDiscovery = (): void => {
         // Genuine v4 connection bootstrap: the handshake reply echoes the
         // producer adapter lifetime and mints the serving generation; the
@@ -347,22 +372,7 @@ function setup(onLog?: (message: string) => void): Harness {
             type: "handshake-reply", v: 4, adapter: ADAPTER, req: hsReq,
             ready: false, kind: "", gen: GEN,
         }));
-        const settings = [...calls].reverse().find((c) => {
-            if (c.method !== "DiscoverWorld") {
-                return false;
-            }
-            try {
-                return (JSON.parse(c.payload) as Record<string, unknown>)["type"] === "settings";
-            } catch {
-                return false;
-            }
-        });
-        assert.ok(settings !== undefined, "expected DiscoverWorld/settings");
-        const stBody = JSON.parse(settings.payload) as Record<string, unknown>;
-        settings.callback(JSON.stringify({
-            type: "settings-reply", v: 4, adapter: ADAPTER, gen: GEN,
-            req: stBody["req"], rev: stBody["rev"], status: "accepted", diagnostics: [],
-        }));
+        answerSettings(true);
         h.fireDelay(120);
     };
     h.answerDescribes = (): void => {
@@ -393,8 +403,10 @@ function setup(onLog?: (message: string) => void): Harness {
         wait.callback(JSON.stringify({
             v: 1, instance: EFFECT, rev: "0", invalidation: String(nativeCounter),
             chord: over.chord ?? 0, chordKnown: over.chordKnown ?? 0, gap: 0, width: over.width ?? 3, extension: -1,
+            radius: 6, borderEnabled: 1, underlayEnabled: 1,
             changed: changed ? 1 : 0, superseded: 0, available: 1,
         }));
+        answerSettings();
     };
     h.answerEffectFactsUnavailable = (): void => {
         const wait = [...effectCalls].reverse().find((c) => c.method === "WaitPresentationFacts");
@@ -403,8 +415,10 @@ function setup(onLog?: (message: string) => void): Harness {
         wait.callback(JSON.stringify({
             v: 1, instance: EFFECT, rev: "0", invalidation: String(nativeCounter),
             chord: 0, chordKnown: 0, gap: 0, width: 3, extension: -1,
+            radius: 6, borderEnabled: 1, underlayEnabled: 1,
             changed: 0, superseded: 0, available: 0,
         }));
+        answerSettings();
     };
     Object.defineProperty(h, "nativeCounter", {
         get: () => nativeCounter,

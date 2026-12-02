@@ -112,11 +112,13 @@ inline constexpr KdeFieldDescriptor kKdeFields[] = {
     {"output.focus-follows-cursor", "Script-omnitiler-kwin", "focusFollowsCursor", "focusFollowsCursorCheckBox", kli18n("Focus follows cursor"), kli18n("Focus follows cursor"), "Bool", "false", "", "", nullptr, 0, "tiling-workspaces"},
     {"gaps.inner", "Script-omnitiler-kwin", "innerGap", "innerGapSpinBox", kli18n("Gap between tiled windows"), kli18n("Gap between tiled windows:"), "Int", "8", "0", "64", nullptr, 0, "tiling-workspaces"},
     {"gaps.outer", "Script-omnitiler-kwin", "outerGap", "outerGapSpinBox", kli18n("Gap between tiled windows and the work area edge"), kli18n("Gap between tiled windows and the work area edge:"), "Int", "8", "0", "64", nullptr, 0, "tiling-workspaces"},
+    {"border.enabled", "Effect-omnitiler-active-border", "BorderEnabled", "kcfg_BorderEnabled", kli18n("Active border enabled"), kli18n("Active border enabled"), "Bool", "true", "", "", nullptr, 0, "appearance"},
     {"border.color", "Effect-omnitiler-active-border", "BorderColor", "kcfg_BorderColor", kli18n("Fallback border color"), kli18n("Fallback border color:"), "Color", "#2a82da", "", "", nullptr, 0, "appearance"},
     {"border.width", "Effect-omnitiler-active-border", "BorderWidth", "kcfg_BorderWidth", kli18n("Border width"), kli18n("Border width:"), "Double", "3.0", "0.0", "32.0", nullptr, 0, "appearance"},
     {"border.radius", "Effect-omnitiler-active-border", "BorderRadius", "kcfg_BorderRadius", kli18n("Outline radius"), kli18n("Outline radius:"), "Double", "6.0", "0.0", "64.0", nullptr, 0, "appearance"},
     {"border.gap", "Effect-omnitiler-active-border", "BorderGap", "kcfg_BorderGap", kli18n("Gap from the window"), kli18n("Gap from the window:"), "Double", "0.0", "0.0", "64.0", nullptr, 0, "appearance"},
     {"border.use-theme", "Effect-omnitiler-active-border", "UseThemeColor", "kcfg_UseThemeColor", kli18n("Use theme highlight color when available"), kli18n("Use theme highlight color when available"), "Bool", "true", "", "", nullptr, 0, "appearance"},
+    {"underlay.enabled", "Effect-omnitiler-active-border", "UnderlayEnabled", "kcfg_UnderlayEnabled", kli18n("Group underlay enabled"), kli18n("Group underlay enabled"), "Bool", "true", "", "", nullptr, 0, "appearance"},
     {"underlay.color", "Effect-omnitiler-active-border", "GroupUnderlayColor", "kcfg_GroupUnderlayColor", kli18n("Group underlay color"), kli18n("Group underlay color:"), "Color", "#662a82da", "", "", nullptr, 0, "appearance"},
     {"underlay.extension", "Effect-omnitiler-active-border", "GroupUnderlayExtension", "kcfg_GroupUnderlayExtension", kli18n("Group underlay extension"), kli18n("Group underlay extension:"), "Double", "-1", "-1", "32.0", nullptr, 0, "appearance"},
 };
@@ -136,11 +138,11 @@ inline constexpr KdePanelDescriptor kKdePanels[] = {
 };
 
 inline constexpr int kKdeTabCount = 4;
-inline constexpr int kKdeExposedFieldCount = 17;
+inline constexpr int kKdeExposedFieldCount = 19;
 inline constexpr int kKdeNativePanelCount = 11;
 
 static_assert(kKdeTabCount == 4, "four native tabs");
-static_assert(kKdeExposedFieldCount == 17, "seventeen exposed fields");
+static_assert(kKdeExposedFieldCount == 19, "nineteen exposed fields");
 static_assert(kKdeNativePanelCount == 11, "native panels");
 
 } // namespace OmnitilerKdeSettings

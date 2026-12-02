@@ -6,6 +6,10 @@
                           http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
     <kcfgfile arg="true"/>
     <group name="Effect-omnitiler-active-border">
+        <entry name="BorderEnabled" type="Bool">
+            <label>Active border enabled</label>
+            <default>true</default>
+        </entry>
         <entry name="BorderColor" type="Color">
             <label>Fallback border color</label>
             <default>#2a82da</default>
@@ -29,6 +33,10 @@
         <entry name="DragPreviewColor" type="Color">
             <label>Drop-target preview color</label>
             <default>#402a82da</default>
+        </entry>
+        <entry name="UnderlayEnabled" type="Bool">
+            <label>Group underlay enabled</label>
+            <default>true</default>
         </entry>
         <entry name="GroupUnderlayColor" type="Color">
             <label>Group underlay color</label>

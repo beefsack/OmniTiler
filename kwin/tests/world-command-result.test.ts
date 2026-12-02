@@ -93,7 +93,7 @@ interface Harness {
     currents: Map<string, string>;
     viewWrites: string[];
     runTimers: () => void;
-    replyNext: (mutate?: (body: Record<string, unknown>) => void) => void;
+    replyNext: (mutate?: (body: Record<string, unknown>) => void, fileCommand?: boolean) => void;
 }
 
 function setup(wins: FakeWindow[], currents: Map<string, string>, floatIntent = false): Harness {
@@ -227,11 +227,13 @@ function setup(wins: FakeWindow[], currents: Map<string, string>, floatIntent = 
             }
         }
     };
-    const replyNext = (mutate?: (body: Record<string, unknown>) => void): void => {
+    const replyNext = (mutate?: (body: Record<string, unknown>) => void, fileCommand = true): void => {
         // File a benign command so the drained capture collects its
         // terminal result requester-only via TakeCommandResult, then flush
         // the debounce so the queue files and the fresh capture dispatches.
-        handle?.requestWorkspacePrevious();
+        if (fileCommand) {
+            handle?.requestWorkspacePrevious();
+        }
         runTimers();
         const last = [...calls].reverse().find((c) => c.method === "DescribeWorld");
         assert.ok(last !== undefined);
@@ -345,8 +347,23 @@ function answerEffectFacts(
         rev: opts.rev ?? "0",
         invalidation: opts.invalidation ?? "0",
         chord: 0, chordKnown: 0, gap: 0, width: 3, extension: -1,
+        radius: 6, borderEnabled: 1, underlayEnabled: 1,
         changed: opts.changed === true ? 1 : 0, superseded: 0, available: 1,
     }));
+}
+
+function acceptAppearanceSettings(h: Harness): void {
+    const settings = [...h.calls].reverse().find((c) => c.method === "DiscoverWorld");
+    assert.ok(settings !== undefined, "expected native Appearance settings");
+    const body = JSON.parse(settings.payload) as Record<string, unknown>;
+    assert.equal(body["type"], "settings");
+    settings.callback(JSON.stringify({
+        type: "settings-reply", v: 4, adapter: body["adapter"], gen: body["gen"],
+        req: body["req"], rev: body["rev"], status: "accepted", diagnostics: [],
+    }));
+    // Settle the observation woken by the accepted Appearance revision
+    // before opening the gesture and filing the command under test.
+    h.replyNext(undefined, false);
 }
 
 // Native gesture seam: complete the held WaitGesture waiter with one
@@ -441,6 +458,7 @@ describe("world command result entry", () => {
         // subscriber paints only what covers the latest witness and only
         // the live gesture's own producing preview.
         answerEffectFacts(h);
+        acceptAppearanceSettings(h);
         answerGesture(h, gestureBody({}));
         stageTake("preview");
         h.replyNext((accept) => {

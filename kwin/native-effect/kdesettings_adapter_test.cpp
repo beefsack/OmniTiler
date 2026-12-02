@@ -128,7 +128,7 @@ void descriptorTablesMatchNativeContract()
 {
     using namespace OmnitilerKdeSettings;
     CHECK(kKdeTabCount == 4);
-    CHECK(kKdeExposedFieldCount == 17);
+    CHECK(kKdeExposedFieldCount == 19);
     CHECK(kKdeNativePanelCount == 11);
     const QStringList wantedTabs = {
         QStringLiteral("tiling-workspaces"),
@@ -173,7 +173,7 @@ void descriptorTablesMatchNativeContract()
     CHECK(defaults.value(QStringLiteral("focusFollowsCursor")).metaType().id() == QMetaType::Bool);
     CHECK(defaults.value(QStringLiteral("innerGap")).toInt() == 8);
     CHECK(defaults.value(QStringLiteral("outerGap")).toInt() == 8);
-    CHECK(sizeof(kKdeFields) / sizeof(kKdeFields[0]) == 17);
+    CHECK(sizeof(kKdeFields) / sizeof(kKdeFields[0]) == 19);
     for (const auto &field : kKdeFields) {
         CHECK(KWin::KdeSettingsAdapter::findFieldById(field.field_id) == &field);
         CHECK(!QString::fromUtf8(field.key).isEmpty());

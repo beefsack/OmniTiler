@@ -251,7 +251,7 @@ endforeach()
 # presentationfacts module, wired to the same well-known endpoint.
 file(READ "${CMAKE_CURRENT_LIST_DIR}/presentationfacts.h" GROUP_FACTS_MODULE_HEADER)
 file(READ "${CMAKE_CURRENT_LIST_DIR}/presentationfacts.cpp" GROUP_FACTS_MODULE_IMPL)
-foreach(PRES_FACTS "presentationFactsJson" "presentationFactsStale" "presentationFactsLeaseMs" "m_instance" "m_facts" "m_tripleKnown" "noteChord" "noteStyle" "handleWait" "completePending" "armWaiter" "isOwnerCaller")
+foreach(PRES_FACTS "presentationFactsJson" "presentationFactsStale" "presentationFactsLeaseMs" "m_instance" "m_facts" "m_styleKnown" "noteChord" "noteStyle" "handleWait" "completePending" "armWaiter" "isOwnerCaller")
     string(FIND "${PRES_IMPL_TEXT}" "${PRES_FACTS}" PRES_FACTS_IMPL_POS)
     string(FIND "${PRES_LOGIC_TEXT}" "${PRES_FACTS}" PRES_FACTS_LOGIC_POS)
     string(FIND "${PRES_HEADER_TEXT}" "${PRES_FACTS}" PRES_FACTS_HEADER_POS)

@@ -10,16 +10,15 @@
 //! no native operations (no Fix/Force/Revert, no shortcut apply); it only
 //! describes mappings for the development-only exporter.
 //!
-//! Coverage: 17 of the 21 portable fields have KCM controls. Three portable
-//! fields are explicitly unsupported on KDE (no KConfig key, no widget):
-//! `border.enabled`, `underlay.enabled` and the one remaining output-targeting
-//! field `output.cursor-warp`, which the KDE runtime does not expose today
-//! (cursor warp unsupported; no warp capability). One portable field,
-//! `workspace.default-tiled`, is schema-only on KDE (persisted in
-//! `main.xml`, consumed by the tray/script; intentionally no KCM control).
-//! Two entries are KDE-native-only and stay out of the catalog: the
-//! `DragPreviewColor` kcfg entry and the hidden `shortcutProfile` schema
-//! entry. Shared catalog metadata is unchanged.
+//! Coverage: 19 of the 21 portable fields have KCM controls. One portable
+//! field is explicitly unsupported on KDE (no KConfig key, no widget): the
+//! output-targeting field `output.cursor-warp`, which the KDE runtime does
+//! not expose today (cursor warp unsupported; no warp capability). One
+//! portable field, `workspace.default-tiled`, is schema-only on KDE
+//! (persisted in `main.xml`, consumed by the tray/script; intentionally no
+//! KCM control). Two entries are KDE-native-only and stay out of the
+//! catalog: the `DragPreviewColor` kcfg entry and the hidden
+//! `shortcutProfile` schema entry. Shared catalog metadata is unchanged.
 
 use tiler_core::settings_catalog::{self, EnumOption, FieldDef};
 
@@ -269,6 +268,16 @@ pub const KDE_EXPOSED_FIELDS: &[KdeField] = &[
         ui_label: "Gap between tiled windows and the work area edge:",
     },
     KdeField {
+        field_id: settings_catalog::FIELD_BORDER_ENABLED,
+        group: GROUP_EFFECT,
+        key: "BorderEnabled",
+        widget: "kcfg_BorderEnabled",
+        schema_type: "Bool",
+        schema_label: "Active border enabled",
+        schema_tooltip: "",
+        ui_label: "Active border enabled",
+    },
+    KdeField {
         field_id: settings_catalog::FIELD_BORDER_COLOR,
         group: GROUP_EFFECT,
         key: "BorderColor",
@@ -319,6 +328,16 @@ pub const KDE_EXPOSED_FIELDS: &[KdeField] = &[
         ui_label: "Use theme highlight color when available",
     },
     KdeField {
+        field_id: settings_catalog::FIELD_UNDERLAY_ENABLED,
+        group: GROUP_EFFECT,
+        key: "UnderlayEnabled",
+        widget: "kcfg_UnderlayEnabled",
+        schema_type: "Bool",
+        schema_label: "Group underlay enabled",
+        schema_tooltip: "",
+        ui_label: "Group underlay enabled",
+    },
+    KdeField {
         field_id: settings_catalog::FIELD_UNDERLAY_COLOR,
         group: GROUP_EFFECT,
         key: "GroupUnderlayColor",
@@ -348,11 +367,7 @@ pub const KDE_EXPOSED_FIELDS: &[KdeField] = &[
 /// Adapter-only exclusion list. The one remaining output-targeting entry
 /// stays catalog-portable but has no KCM control or schema key on KDE today
 /// (cursor warp stays unsupported).
-pub const KDE_UNSUPPORTED_FIELDS: &[&str] = &[
-    settings_catalog::FIELD_BORDER_ENABLED,
-    settings_catalog::FIELD_UNDERLAY_ENABLED,
-    settings_catalog::FIELD_CURSOR_WARP,
-];
+pub const KDE_UNSUPPORTED_FIELDS: &[&str] = &[settings_catalog::FIELD_CURSOR_WARP];
 
 /// Portable field kept in the script schema without a KCM control
 /// (tray persist + script read for newly discovered workspaces).
@@ -511,11 +526,13 @@ mod tests {
         ("output.focus-follows-cursor", "false", "Bool"),
         ("gaps.inner", "8", "Int"),
         ("gaps.outer", "8", "Int"),
+        ("border.enabled", "true", "Bool"),
         ("border.color", "#2a82da", "Color"),
         ("border.width", "3.0", "Double"),
         ("border.radius", "6.0", "Double"),
         ("border.gap", "0.0", "Double"),
         ("border.use-theme", "true", "Bool"),
+        ("underlay.enabled", "true", "Bool"),
         ("underlay.color", "#662a82da", "Color"),
         ("underlay.extension", "-1", "Double"),
     ];
@@ -566,11 +583,13 @@ mod tests {
         "focusFollowsCursor",
         "innerGap",
         "outerGap",
+        "BorderEnabled",
         "BorderColor",
         "BorderWidth",
         "BorderRadius",
         "BorderGap",
         "UseThemeColor",
+        "UnderlayEnabled",
         "GroupUnderlayColor",
         "GroupUnderlayExtension",
     ];
@@ -589,11 +608,13 @@ mod tests {
         "Focus follows cursor",
         "Gap between tiled windows:",
         "Gap between tiled windows and the work area edge:",
+        "Active border enabled",
         "Fallback border color:",
         "Border width:",
         "Outline radius:",
         "Gap from the window:",
         "Use theme highlight color when available",
+        "Group underlay enabled",
         "Group underlay color:",
         "Group underlay extension:",
     ];
@@ -609,8 +630,8 @@ mod tests {
                 field.field_id
             );
         }
-        assert_eq!(KDE_EXPOSED_FIELDS.len(), 17);
-        assert_eq!(KDE_UNSUPPORTED_FIELDS.len(), 3);
+        assert_eq!(KDE_EXPOSED_FIELDS.len(), 19);
+        assert_eq!(KDE_UNSUPPORTED_FIELDS.len(), 1);
         for unsupported in KDE_UNSUPPORTED_FIELDS {
             assert!(
                 settings_catalog::find_field(unsupported).is_some(),

@@ -906,7 +906,7 @@ describe("v4 member/view attempt lanes", () => {
 describe("v4 local frame witness (adapter-local watermark)", () => {
     function observeWith(
         surface: object,
-        presentationFacts: { instance: string; rev: string; invalidation: string; chord: boolean; borderGap: number; borderWidth: number; underlayExtension: number } | null,
+        presentationFacts: { instance: string; rev: string; invalidation: string; chord: boolean; borderGap: number; borderWidth: number; underlayExtension: number; borderRadius: number; borderEnabled: boolean; underlayEnabled: boolean } | null,
         watermark: string | null,
     ) {
         const obs = captureWorldObservation({
@@ -929,7 +929,7 @@ describe("v4 local frame witness (adapter-local watermark)", () => {
     }
 
     function facts() {
-        return { instance: "effect-1", rev: "r-1", invalidation: "7", chord: false, borderGap: 0, borderWidth: 3, underlayExtension: -1 };
+        return { instance: "effect-1", rev: "r-1", invalidation: "7", chord: false, borderGap: 0, borderWidth: 3, underlayExtension: -1, borderRadius: 6, borderEnabled: true, underlayEnabled: true };
     }
 
     function innerWitness(obs: object) {

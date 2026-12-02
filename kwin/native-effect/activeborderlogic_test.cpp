@@ -41,8 +41,11 @@ void presentationFactsJsonIsVersionedAndComplete()
     facts.gap = 0.0;
     facts.width = 3.5;
     facts.extension = -1.0;
+    facts.radius = 6.0;
+    facts.borderEnabled = true;
+    facts.underlayEnabled = false;
     facts.changed = true;
-    CHECK(KWin::presentationFactsJson(facts) == QStringLiteral("{\"v\":1,\"instance\":\"instance-1\",\"rev\":\"7\",\"invalidation\":\"9\",\"chord\":1,\"chordKnown\":1,\"gap\":0,\"width\":3.5,\"extension\":-1,\"changed\":1,\"superseded\":0,\"available\":1}"));
+    CHECK(KWin::presentationFactsJson(facts) == QStringLiteral("{\"v\":1,\"instance\":\"instance-1\",\"rev\":\"7\",\"invalidation\":\"9\",\"chord\":1,\"chordKnown\":1,\"gap\":0,\"width\":3.5,\"extension\":-1,\"radius\":6,\"borderEnabled\":1,\"underlayEnabled\":0,\"changed\":1,\"superseded\":0,\"available\":1}"));
 }
 
 void presentationFactsStaleDetectsInstanceAndRevision()

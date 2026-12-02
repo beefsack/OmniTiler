@@ -60,6 +60,16 @@ QCheckBox *useThemeColorCheckBox(KWin::ActiveBorderConfigModule &module)
     return module.widget()->findChild<QCheckBox *>(QStringLiteral("kcfg_UseThemeColor"));
 }
 
+QCheckBox *borderEnabledCheckBox(KWin::ActiveBorderConfigModule &module)
+{
+    return module.widget()->findChild<QCheckBox *>(QStringLiteral("kcfg_BorderEnabled"));
+}
+
+QCheckBox *underlayEnabledCheckBox(KWin::ActiveBorderConfigModule &module)
+{
+    return module.widget()->findChild<QCheckBox *>(QStringLiteral("kcfg_UnderlayEnabled"));
+}
+
 KColorButton *dragPreviewColorButton(KWin::ActiveBorderConfigModule &module)
 {
     return module.widget()->findChild<KColorButton *>(QStringLiteral("kcfg_DragPreviewColor"));
@@ -417,6 +427,56 @@ void useThemeColorDefaultsReset()
     CHECK(KWin::ActiveBorderConfig::useThemeColor());
 }
 
+void appearanceEnableTogglesRoundtripAndDefaultsReset()
+{
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
+    module.load();
+    QCheckBox *border = borderEnabledCheckBox(module);
+    QCheckBox *underlay = underlayEnabledCheckBox(module);
+    CHECK(border != nullptr);
+    CHECK(underlay != nullptr);
+    if (!border || !underlay) {
+        return;
+    }
+    CHECK(border->isChecked());
+    CHECK(underlay->isChecked());
+    CHECK(!module.needsSave());
+    border->setChecked(false);
+    underlay->setChecked(false);
+    CHECK(module.needsSave());
+    module.save();
+    CHECK(borderGroup().readEntry(QStringLiteral("BorderEnabled"), true) == false);
+    CHECK(borderGroup().readEntry(QStringLiteral("UnderlayEnabled"), true) == false);
+    KWin::ActiveBorderConfig::self()->read();
+    CHECK(!KWin::ActiveBorderConfig::borderEnabled());
+    CHECK(!KWin::ActiveBorderConfig::underlayEnabled());
+
+    QWidget reloadedWidgetOwner;
+    KWin::ActiveBorderConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
+    reloaded.load();
+    QCheckBox *reloadedBorder = borderEnabledCheckBox(reloaded);
+    QCheckBox *reloadedUnderlay = underlayEnabledCheckBox(reloaded);
+    CHECK(reloadedBorder != nullptr);
+    CHECK(reloadedUnderlay != nullptr);
+    if (reloadedBorder && reloadedUnderlay) {
+        CHECK(!reloadedBorder->isChecked());
+        CHECK(!reloadedUnderlay->isChecked());
+    }
+    reloaded.defaults();
+    if (reloadedBorder && reloadedUnderlay) {
+        CHECK(reloadedBorder->isChecked());
+        CHECK(reloadedUnderlay->isChecked());
+    }
+    reloaded.save();
+    // KConfig may omit an entry restored to its default on save.
+    CHECK(borderGroup().readEntry(QStringLiteral("BorderEnabled"), true));
+    CHECK(borderGroup().readEntry(QStringLiteral("UnderlayEnabled"), true));
+    KWin::ActiveBorderConfig::self()->read();
+    CHECK(KWin::ActiveBorderConfig::borderEnabled());
+    CHECK(KWin::ActiveBorderConfig::underlayEnabled());
+}
+
 void useThemeColorToggleMarksDirty()
 {
     QWidget widgetOwner;
@@ -528,6 +588,20 @@ void descriptorDrivenControlsMatchScriptIdentity()
     if (themeCheck && theme) {
         CHECK(themeCheck->text() == theme->ui_label.toString());
     }
+    const auto *borderToggle = KWin::KdeSettingsAdapter::findFieldById("border.enabled");
+    auto *borderToggleCheck = module.widget()->findChild<QCheckBox *>(QStringLiteral("kcfg_BorderEnabled"));
+    CHECK(borderToggle != nullptr);
+    CHECK(borderToggleCheck != nullptr);
+    if (borderToggleCheck && borderToggle) {
+        CHECK(borderToggleCheck->text() == borderToggle->ui_label.toString());
+    }
+    const auto *underlayToggle = KWin::KdeSettingsAdapter::findFieldById("underlay.enabled");
+    auto *underlayToggleCheck = module.widget()->findChild<QCheckBox *>(QStringLiteral("kcfg_UnderlayEnabled"));
+    CHECK(underlayToggle != nullptr);
+    CHECK(underlayToggleCheck != nullptr);
+    if (underlayToggleCheck && underlayToggle) {
+        CHECK(underlayToggleCheck->text() == underlayToggle->ui_label.toString());
+    }
     if (tabs) {
         CHECK(tabs->tabText(0) == QStringLiteral("Tiling && Workspaces"));
     }
@@ -543,6 +617,8 @@ void unifiedControlsArePresent()
     CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("outerGapSpinBox")) != nullptr);
     CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("scriptStatusLabel")) != nullptr);
     CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("kcfg_BorderWidth")) != nullptr);
+    CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("kcfg_BorderEnabled")) != nullptr);
+    CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("kcfg_UnderlayEnabled")) != nullptr);
     CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("kcfg_DragPreviewColor")) != nullptr);
     CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("kcfg_GroupUnderlayColor")) != nullptr);
     CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("kcfg_GroupUnderlayExtension")) != nullptr);
@@ -801,6 +877,7 @@ int main(int argc, char **argv)
         borderColorDefaultsReset();
         useThemeColorSerializationRoundtrip();
         useThemeColorDefaultsReset();
+        appearanceEnableTogglesRoundtripAndDefaultsReset();
         useThemeColorToggleMarksDirty();
         useThemeColorOnlyHotApplyRetry();
         dragPreviewColorSaveReadbackAndDefaultsReset();

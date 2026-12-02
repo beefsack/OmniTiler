@@ -43,16 +43,22 @@ void PresentationFactsSource::noteChord(bool held, bool known)
     bumpRevision();
 }
 
-void PresentationFactsSource::noteStyle(double gap, double width, double extension)
+void PresentationFactsSource::noteStyle(double gap, double width, double extension, double radius,
+                                        bool borderEnabled, bool underlayEnabled)
 {
-    if (m_tripleKnown && gap == m_gap && width == m_width && extension == m_extension) {
+    if (m_styleKnown && gap == m_gap && width == m_width && extension == m_extension
+        && radius == m_radius && borderEnabled == m_borderEnabled
+        && underlayEnabled == m_underlayEnabled) {
         return;
     }
     m_gap = gap;
     m_width = width;
     m_extension = extension;
-    if (!m_tripleKnown) {
-        m_tripleKnown = true;
+    m_radius = radius;
+    m_borderEnabled = borderEnabled;
+    m_underlayEnabled = underlayEnabled;
+    if (!m_styleKnown) {
+        m_styleKnown = true;
         return;
     }
     bumpRevision();
@@ -84,13 +90,16 @@ QString PresentationFactsSource::currentSnapshot(bool changed, bool superseded, 
     facts.gap = m_gap;
     facts.width = m_width;
     facts.extension = m_extension;
+    facts.radius = m_radius;
+    facts.borderEnabled = m_borderEnabled;
+    facts.underlayEnabled = m_underlayEnabled;
     facts.changed = changed;
     facts.superseded = superseded;
     // No guessed defaults: the source is unavailable until the first real
     // style push seeds it. A fresh instance serves default zeros only as
     // explicitly unavailable, so the script hides instead of rendering
     // never-configured numbers.
-    facts.available = available && m_tripleKnown;
+    facts.available = available && m_styleKnown;
     return presentationFactsJson(facts);
 }
 

@@ -2017,7 +2017,8 @@ void ActiveWindowBorderEffect::noteFactsStyle()
     if (auto *dbusObject = static_cast<GroupHighlightObject *>(m_groupDbusObject.get())) {
         if (PresentationFactsSource *facts = dbusObject->facts()) {
             facts->noteStyle(ActiveBorderConfig::borderGap(), ActiveBorderConfig::borderWidth(),
-                ActiveBorderConfig::groupUnderlayExtension());
+                ActiveBorderConfig::groupUnderlayExtension(), ActiveBorderConfig::borderRadius(),
+                ActiveBorderConfig::borderEnabled(), ActiveBorderConfig::underlayEnabled());
         }
     }
 }

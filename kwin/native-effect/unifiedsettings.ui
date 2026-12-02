@@ -208,7 +208,14 @@
           <string>Active Window Border</string>
          </property>
          <layout class="QFormLayout" name="borderFormLayout">
-          <item row="0" column="0">
+          <item row="0" column="0" colspan="2">
+           <widget class="QCheckBox" name="kcfg_BorderEnabled">
+            <property name="text">
+             <string>Active border enabled</string>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="0">
             <widget class="QLabel" name="label_BorderColor">
              <property name="buddy">
               <cstring>kcfg_BorderColor</cstring>
@@ -218,10 +225,10 @@
             </property>
            </widget>
           </item>
-          <item row="0" column="1">
+          <item row="1" column="1">
            <widget class="KColorButton" name="kcfg_BorderColor"/>
           </item>
-          <item row="1" column="0">
+          <item row="2" column="0">
             <widget class="QLabel" name="label_BorderWidth">
              <property name="buddy">
               <cstring>kcfg_BorderWidth</cstring>
@@ -231,7 +238,7 @@
             </property>
            </widget>
           </item>
-          <item row="1" column="1">
+          <item row="2" column="1">
            <widget class="QDoubleSpinBox" name="kcfg_BorderWidth">
             <property name="suffix">
              <string> px</string>
@@ -244,7 +251,7 @@
             </property>
            </widget>
           </item>
-          <item row="2" column="0">
+          <item row="3" column="0">
             <widget class="QLabel" name="label_BorderRadius">
              <property name="buddy">
               <cstring>kcfg_BorderRadius</cstring>
@@ -254,7 +261,7 @@
             </property>
            </widget>
           </item>
-          <item row="2" column="1">
+          <item row="3" column="1">
            <widget class="QDoubleSpinBox" name="kcfg_BorderRadius">
             <property name="suffix">
              <string> px</string>
@@ -267,7 +274,7 @@
             </property>
            </widget>
           </item>
-          <item row="3" column="0">
+          <item row="4" column="0">
             <widget class="QLabel" name="label_BorderGap">
              <property name="buddy">
               <cstring>kcfg_BorderGap</cstring>
@@ -277,7 +284,7 @@
             </property>
            </widget>
           </item>
-          <item row="3" column="1">
+          <item row="4" column="1">
            <widget class="QDoubleSpinBox" name="kcfg_BorderGap">
             <property name="suffix">
              <string> px</string>
@@ -290,14 +297,14 @@
             </property>
            </widget>
           </item>
-            <item row="4" column="0" colspan="2">
+            <item row="5" column="0" colspan="2">
              <widget class="QCheckBox" name="kcfg_UseThemeColor">
               <property name="text">
                <string>Use theme highlight color when available</string>
               </property>
              </widget>
             </item>
-           <item row="5" column="0">
+           <item row="6" column="0">
              <widget class="QLabel" name="label_DragPreviewColor">
               <property name="buddy">
                <cstring>kcfg_DragPreviewColor</cstring>
@@ -307,14 +314,21 @@
              </property>
             </widget>
            </item>
-           <item row="5" column="1">
+           <item row="6" column="1">
             <widget class="KColorButton" name="kcfg_DragPreviewColor">
              <property name="alphaChannelEnabled">
               <bool>true</bool>
              </property>
             </widget>
            </item>
-            <item row="6" column="0">
+            <item row="7" column="0" colspan="2">
+             <widget class="QCheckBox" name="kcfg_UnderlayEnabled">
+              <property name="text">
+               <string>Group underlay enabled</string>
+              </property>
+             </widget>
+            </item>
+            <item row="8" column="0">
              <widget class="QLabel" name="label_GroupUnderlayColor">
               <property name="buddy">
                <cstring>kcfg_GroupUnderlayColor</cstring>
@@ -324,14 +338,14 @@
              </property>
             </widget>
            </item>
-           <item row="6" column="1">
+           <item row="8" column="1">
             <widget class="KColorButton" name="kcfg_GroupUnderlayColor">
              <property name="alphaChannelEnabled">
               <bool>true</bool>
              </property>
             </widget>
            </item>
-           <item row="7" column="0">
+           <item row="9" column="0">
              <widget class="QLabel" name="label_GroupUnderlayExtension">
               <property name="buddy">
                <cstring>kcfg_GroupUnderlayExtension</cstring>
@@ -341,7 +355,7 @@
              </property>
             </widget>
            </item>
-           <item row="7" column="1">
+           <item row="9" column="1">
             <widget class="QDoubleSpinBox" name="kcfg_GroupUnderlayExtension">
              <property name="suffix">
               <string> px</string>
@@ -360,7 +374,7 @@
              </property>
             </widget>
            </item>
-            <item row="8" column="0" colspan="2">
+            <item row="10" column="0" colspan="2">
             <widget class="QLabel" name="borderDescription">
              <property name="text">
                    <string>When enabled, the border uses the current theme highlight color when available and the configured color is the fallback. When disabled, the configured color is always used. Border changes apply immediately through the KWin effect reconfigure. Tiling gaps and workspace mode are on the Tiling &amp; Workspaces tab.</string>

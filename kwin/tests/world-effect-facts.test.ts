@@ -35,6 +35,9 @@ const SNAP_A = {
     gap: 0.0,
     width: 3.0,
     extension: -1.0,
+    radius: 6.0,
+    borderEnabled: 1,
+    underlayEnabled: 1,
 };
 
 // Current v4 carriage of the SNAP_A facts (world-report
@@ -757,6 +760,69 @@ describe("native effect presentation-facts waiter", () => {
         const shown = h.lastReport();
         assert.deepEqual(shown["nativeInvalidWitness"], WITNESS_A);
         assert.equal((shown["presentation"] as Record<string, unknown>)["chordHeld"], false, "unknown chord folds to false");
+        h.handle.stop();
+    });
+
+    it("forwards all six native appearance values and resends on a style change", () => {
+        const h = makeHarness();
+        h.runTimers();
+        const parseEntryCall = (call: CapturedCall): Record<string, unknown> => {
+            const body: unknown = JSON.parse(call.payload);
+            assert.ok(typeof body === "object" && body !== null && !Array.isArray(body));
+            return body as Record<string, unknown>;
+        };
+        const settingsCalls = (): CapturedCall[] => h.calls.filter((call) =>
+            call.method === "DiscoverWorld" && parseEntryCall(call)["type"] === "settings");
+        const valuesOf = (call: CapturedCall): Record<string, unknown> => {
+            const values = parseEntryCall(call)["values"];
+            assert.ok(typeof values === "object" && values !== null && !Array.isArray(values));
+            return values as Record<string, unknown>;
+        };
+        const firstSettings = settingsCalls()[0];
+        assert.ok(firstSettings !== undefined, "expected an initial settings request");
+        assert.equal(valuesOf(firstSettings)["borderWidth"], undefined, "unknown effect facts omit the appearance");
+        const before = settingsCalls().length;
+        h.answerEffect(0, factsReply({
+            ...SNAP_A,
+            changed: 1,
+            radius: 6.0,
+            borderEnabled: 1,
+            underlayEnabled: 0,
+        }));
+        h.runTimers();
+        let latest = settingsCalls()[before];
+        assert.ok(latest !== undefined);
+        let values = valuesOf(latest);
+        assert.equal(values["borderEnabled"], true);
+        assert.equal(values["underlayEnabled"], false);
+        assert.equal(values["borderWidth"], 3);
+        assert.equal(values["borderGap"], 0);
+        assert.equal(values["borderRadius"], 6);
+        assert.equal(values["underlayExtension"], -1, "the underlay sentinel rides raw");
+        assert.equal(settingsCalls().length, before + 1, "appearance facts met the v4 settings lane");
+        assert.equal(h.effectCalls.length, 2);
+        h.answerEffect(1, factsReply({
+            ...SNAP_A,
+            rev: "4",
+            changed: 1,
+            width: 9.5,
+            gap: 2.5,
+            radius: 12.0,
+            extension: 4.0,
+            borderEnabled: 0,
+            underlayEnabled: 1,
+        }));
+        h.runTimers();
+        latest = settingsCalls()[before + 1];
+        assert.ok(latest !== undefined);
+        values = valuesOf(latest);
+        assert.equal(values["borderEnabled"], false);
+        assert.equal(values["underlayEnabled"], true);
+        assert.equal(values["borderWidth"], 9.5);
+        assert.equal(values["borderGap"], 2.5);
+        assert.equal(values["borderRadius"], 12);
+        assert.equal(values["underlayExtension"], 4);
+        assert.equal(settingsCalls().length, before + 2, "a later native style change resends live");
         h.handle.stop();
     });
 

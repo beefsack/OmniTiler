@@ -432,7 +432,7 @@ pub fn emit_descriptors_header() -> String {
          inline constexpr int kKdeNativePanelCount = {};\n\
          \n\
          static_assert(kKdeTabCount == 4, \"four native tabs\");\n\
-         static_assert(kKdeExposedFieldCount == 17, \"seventeen exposed fields\");\n\
+         static_assert(kKdeExposedFieldCount == 19, \"nineteen exposed fields\");\n\
          static_assert(kKdeNativePanelCount == {}, \"native panels\");\n\
          \n\
          }} // namespace OmnitilerKdeSettings\n\
@@ -531,12 +531,14 @@ mod tests {
     fn generated_schemas_preserve_keys_types_and_native_only_values() {
         let kcfg = emit_kcfg();
         for key in [
+            "BorderEnabled",
             "BorderColor",
             "BorderWidth",
             "BorderRadius",
             "BorderGap",
             "UseThemeColor",
             NATIVE_ONLY_KCFG_KEY,
+            "UnderlayEnabled",
             "GroupUnderlayColor",
             "GroupUnderlayExtension",
         ] {
@@ -544,7 +546,8 @@ mod tests {
         }
         assert!(kcfg.contains(&format!("<default>{NATIVE_ONLY_KCFG_DEFAULT}</default>")));
         assert!(kcfg.contains(NATIVE_ONLY_KCFG_LABEL));
-        assert!(!kcfg.contains("Enabled"), "no enable controls may appear");
+        assert!(kcfg.contains("<entry name=\"BorderEnabled\" type=\"Bool\">"));
+        assert!(kcfg.contains("<entry name=\"UnderlayEnabled\" type=\"Bool\">"));
         // Catalog-owned values flow through: spot-check rendered defaults.
         assert!(kcfg.contains("<default>3.0</default>"));
         assert!(kcfg.contains("<default>-1</default>"));
@@ -648,7 +651,7 @@ mod tests {
         ));
         assert!(!header.contains("cursor-warp"));
         assert!(!header.contains("cursorWarp"));
-        assert!(header.contains("static_assert(kKdeExposedFieldCount == 17"));
+        assert!(header.contains("static_assert(kKdeExposedFieldCount == 19"));
         assert!(header.contains("\"below-tabs\""));
         let mut widgets = BTreeSet::new();
         for field in KDE_EXPOSED_FIELDS {

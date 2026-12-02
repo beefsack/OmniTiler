@@ -277,6 +277,16 @@ coordination only. See the [contract and outcome](https://github.com/beefsack/Om
 
 ## Host styling on KDE
 
+- KDE Appearance applies the active-border enable, width, gap and radius,
+  and the group-underlay enable and extension on the next presentation,
+  without restarting the script or effect. The unified KCM stores these
+  values in the effect's KConfig group. On effect reconfigure, the existing
+  presentation facts channel wakes the script, which forwards the changed
+  values through v4 connection settings. Core computes the new presentation;
+  the effect renders it subject to the existing native eligibility checks.
+- Ranges, defaults and the extension sentinel are defined by the
+  [v4 settings contract](world-contract.md#settings-values).
+
 - Two independent host styling colors, never ring-coupled (see the
   [generic rule](world-contract.md#presentation-styling-and-delivery-baseline)):
   the active-window ring keeps its existing border color/theme tokens

@@ -102,6 +102,7 @@ function factsBytes(instance: string, invalidation: string, rev = "1"): string {
     return JSON.stringify({
         v: 1, instance, rev, invalidation,
         chord: 1, chordKnown: 1, gap: 0, width: 4, extension: 3,
+        radius: 6, borderEnabled: 1, underlayEnabled: 1,
         changed: 1, superseded: 0, available: 1,
     });
 }
@@ -260,18 +261,20 @@ function answerHandshake(h: Harness, gen = "gen-1"): void {
     }));
 }
 
-function answerSettings(h: Harness, gen = "gen-1"): void {
-    const found = [...h.calls].reverse().find((c) => {
+function answerSettings(h: Harness, gen = "gen-1", required = true): void {
+    const index = h.calls.findIndex((c) => {
         if (c.method !== "DiscoverWorld") {
             return false;
         }
-        try {
-            return (JSON.parse(c.payload) as Record<string, unknown>)["type"] === "settings";
-        } catch {
-            return false;
-        }
+        const body = JSON.parse(c.payload) as Record<string, unknown>;
+        return body["type"] === "settings";
     });
-    assert.ok(found !== undefined, "expected DiscoverWorld/settings");
+    if (index < 0) {
+        assert.ok(!required, "expected DiscoverWorld/settings");
+        return;
+    }
+    const [found] = h.calls.splice(index, 1);
+    assert.ok(found !== undefined);
     const body = JSON.parse(found.payload) as Record<string, unknown>;
     found.callback(JSON.stringify({
         type: "settings-reply", v: 4, adapter: "test-adapter", gen,
@@ -309,6 +312,7 @@ function answerFacts(h: Harness, bytes: string): void {
     assert.ok(waiter !== undefined, "expected a held WaitPresentationFacts waiter");
     h.answeredEffect.add(waiter);
     waiter.callback(bytes);
+    answerSettings(h, h.boundGen.value, false);
 }
 
 function answerQueued(h: Harness): void {
@@ -527,6 +531,7 @@ describe("production-entry FrameWitness fence", () => {
         answerFacts(h, JSON.stringify({
             v: 1, instance: "effect-1", rev: "2", invalidation: "8",
             chord: 1, chordKnown: 1, gap: 0, width: 4, extension: 3,
+            radius: 6, borderEnabled: 1, underlayEnabled: 1,
             changed: 1, superseded: 0, available: 0,
         }));
         h.runTimers();

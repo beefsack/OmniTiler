@@ -113,6 +113,7 @@ interface Harness {
     // supersede its own snapshot the way a sync answer would.
     answerAcks: () => void;
     answerEffectFacts: () => void;
+    acceptAppearanceSettings: () => void;
     stop: () => void;
 }
 
@@ -173,7 +174,7 @@ function setup(): Harness {
                         type: "handshake-reply", v: 4, adapter: "test-adapter", req: body["req"],
                         ready: false, kind: "", gen: GEN,
                     }));
-                } else if (body["type"] === "settings") {
+                } else if (body["type"] === "settings" && body["rev"] === "1") {
                     callback(JSON.stringify({
                         type: "settings-reply", v: 4, adapter: "test-adapter", gen: GEN,
                         req: body["req"], rev: body["rev"], status: "accepted", diagnostics: [],
@@ -302,7 +303,23 @@ function setup(): Harness {
         wait.callback(JSON.stringify({
             v: 1, instance: EFFECT, rev: "0", invalidation: "0",
             chord: 0, chordKnown: 0, gap: 0, width: 3, extension: -1,
+            radius: 6, borderEnabled: 1, underlayEnabled: 1,
             changed: 1, superseded: 0, available: 1,
+        }));
+    };
+    h.acceptAppearanceSettings = (): void => {
+        const settings = calls.find((c) => {
+            if (c.method !== "DiscoverWorld") {
+                return false;
+            }
+            const body = JSON.parse(c.payload) as Record<string, unknown>;
+            return body["type"] === "settings" && body["rev"] === "2";
+        });
+        assert.ok(settings !== undefined, "first native Appearance snapshot revises settings");
+        const body = JSON.parse(settings.payload) as Record<string, unknown>;
+        settings.callback(JSON.stringify({
+            type: "settings-reply", v: 4, adapter: "test-adapter", gen: GEN,
+            req: body["req"], rev: body["rev"], status: "accepted", diagnostics: [],
         }));
     };
     h.stop = (): void => {
@@ -337,6 +354,7 @@ describe("terminal drop diagnostics", () => {
             h.answerEffectFacts();
             // Open gesture: no drop lines on the accepted open capture.
             h.answerGesture(gestureBody({ revision: "2", phase: "updated", cursor: [40, 40] }));
+            h.acceptAppearanceSettings();
             h.fireDelay(120);
             h.answerDescribes(() => ({ settled: null }));
             assert.equal(dropSettled(h.logs).length, 0);
@@ -480,6 +498,7 @@ describe("terminal drop diagnostics", () => {
             });
             h.setWindows([windowRow({ alloc: [8, 52, 1012, 1092], frame: [8, 52, 1012, 1092] })]);
             h.answerGesture(gestureBody({ revision: "3", phase: "released", cursor: [30, 30] }));
+            h.acceptAppearanceSettings();
             h.fireDelay(120);
             h.answerDescribes((report, assoc) => {
                 const raw = report["nativeGesture"] as Record<string, unknown> | null;
@@ -565,6 +584,7 @@ describe("terminal drop diagnostics", () => {
             h.fireDelay(120);
             h.answerDescribes(() => ({ settled: null }));
             h.answerEffectFacts();
+            h.acceptAppearanceSettings();
             // Per-motion updates: silent on the drop channel.
             for (const cursor of [[21, 21], [22, 22], [23, 23]]) {
                 h.answerGesture(gestureBody({ revision: "2", phase: "updated", cursor }));
