@@ -1445,6 +1445,7 @@ mod tests {
             "layer": 0, "fullscreenOwner": null, "fullscreenExitable": null,
             "suppressionAvailable": null,
             "visibility": {"visible": true, "suppressionOwned": null},
+            "detachedSurface": null,
         })
     }
 
