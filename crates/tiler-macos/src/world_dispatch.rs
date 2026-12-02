@@ -153,7 +153,8 @@ fn allows_explicit_float_frame(retained: &RetainedCore, window: &str, frame: Rec
         return false;
     };
     app.windows.iter().any(|entry| {
-        entry.wid == wid && (entry.x, entry.y, entry.w, entry.h) != (frame.x, frame.y, frame.w, frame.h)
+        entry.wid == wid
+            && (entry.x, entry.y, entry.w, entry.h) != (frame.x, frame.y, frame.w, frame.h)
     })
 }
 
@@ -1489,16 +1490,17 @@ fn plan_stale_detached_fence(
             else {
                 continue;
             };
-            candidates.entry(home.clone()).or_default().push(
-                StaleDetachedCandidate {
+            candidates
+                .entry(home.clone())
+                .or_default()
+                .push(StaleDetachedCandidate {
                     window: WindowId(window),
                     pid: *pid,
                     wid: *wid,
                     generation: app.generation,
                     stale_revision,
                     surface,
-                },
-            );
+                });
         }
     }
     if candidates.is_empty() {
@@ -1529,9 +1531,11 @@ fn plan_stale_detached_fence(
     let Some(native_home) = session.engine_mut().native_selection_binding(&target) else {
         return fence;
     };
-    let Some(domain) = ctx.domains.iter().find(|domain| {
-        domain.output == target.output && domain.workspace.0 == native_home
-    }) else {
+    let Some(domain) = ctx
+        .domains
+        .iter()
+        .find(|domain| domain.output == target.output && domain.workspace.0 == native_home)
+    else {
         return fence;
     };
     if ctx.detached_owner(candidate.surface) != Some(domain.cg_id) {
@@ -1560,9 +1564,7 @@ fn plan_stale_detached_fence(
             && guard
                 .apps
                 .get(&candidate.pid)
-                .is_some_and(|app| {
-                    !app.terminated && app.generation == candidate.generation
-                })
+                .is_some_and(|app| !app.terminated && app.generation == candidate.generation)
     };
     if !receipt_current {
         fence.refusal = true;
@@ -3414,11 +3416,8 @@ fn consume_world_reply(
     // home the reply publishes for them. Never a Desktop current claim;
     // stored atomically with the presentation below so the tick can only
     // ever see one reply's proof.
-    let detached_currents = crate::workspace_indicator::detached_indicator_currents(
-        native,
-        facts,
-        &reply.windows,
-    );
+    let detached_currents =
+        crate::workspace_indicator::detached_indicator_currents(native, facts, &reply.windows);
     // Core-owned unhomed fullscreen slots from the same accepted reply:
     // read straight off the engine's retained accepted classification (the
     // exact revision/incarnation the authorization call will later name),
@@ -3457,7 +3456,9 @@ fn consume_world_reply(
         let stamp_us = crate::stage_timing::now_us();
         let obs = reply.based_on_observation_seq;
         if native.is_empty() {
-            eprintln!("tiler-macos dev detached-apply stamp_us={stamp_us} obs={obs} note=no-native-rows");
+            eprintln!(
+                "tiler-macos dev detached-apply stamp_us={stamp_us} obs={obs} note=no-native-rows"
+            );
         } else {
             for row in native {
                 let output = row.output.0.as_str();
@@ -3785,7 +3786,15 @@ fn emit_world_frames(
         emit(shared, pid, generation, seq, "frame", "emitted", emitted);
     }
     if withdrawn > 0 {
-        emit(shared, pid, generation, seq, "frame", "op-withdrawn", withdrawn);
+        emit(
+            shared,
+            pid,
+            generation,
+            seq,
+            "frame",
+            "op-withdrawn",
+            withdrawn,
+        );
     }
 }
 
@@ -8655,7 +8664,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(7))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut genuine,
@@ -9587,7 +9599,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut genuine,
@@ -9674,7 +9689,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut replaced,
@@ -9794,7 +9812,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut moved_backend,
@@ -10853,7 +10874,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(7))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let revision = lock_shared(&shared).topology_revision;
         let deferred = crate::runtime_worker::handle_close_focus_command(
@@ -10958,7 +10982,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(7))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut genuine,
@@ -13630,7 +13657,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 3, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut fake, &cmd, &close, CLOSE_PID, CLOSE_GEN, revision, &shared,
@@ -13836,7 +13866,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(7))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 3, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
         };
         let job2 = crate::runtime_worker::handle_close_focus_command(
             &mut stuck, &cmd2, &close2, CLOSE_PID, CLOSE_GEN, revision2, &shared2,
@@ -13957,7 +13990,10 @@ mod tests {
             post: None,
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut unknown,
@@ -14012,7 +14048,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(5))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job_c = crate::runtime_worker::handle_close_focus_command(
             &mut moved, &cmd_c, &close_c, CLOSE_PID, CLOSE_GEN, revision_c, &shared_c,
@@ -14061,7 +14100,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job_n = crate::runtime_worker::handle_close_focus_command(
             &mut nulled,
@@ -14115,7 +14157,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job_w = crate::runtime_worker::handle_close_focus_command(
             &mut newer, &cmd_w, &close_w, CLOSE_PID, CLOSE_GEN, revision_w, &shared_w,
@@ -14159,7 +14204,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job_d = crate::runtime_worker::handle_close_focus_command(
             &mut deferred,
@@ -14185,7 +14233,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job_b = crate::runtime_worker::handle_close_focus_command(
             &mut bare, &cmd, &close, CLOSE_PID, CLOSE_GEN, revision, &shared,
@@ -14472,7 +14523,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(8))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 3, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut fake, &cmd, &close, CLOSE_PID, CLOSE_GEN, revision, &shared,
@@ -14814,7 +14868,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(8))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 3, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut fake, &cmd, &close, CLOSE_PID, CLOSE_GEN, revision, &shared,
@@ -15179,7 +15236,10 @@ mod tests {
             post: Some((CLOSE_PID, Some(8))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 3, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut fake, &cmd, &close, CLOSE_PID, CLOSE_GEN, revision, &shared,
@@ -17825,12 +17885,7 @@ mod tests {
             later.based_on_observation_seq, float.based_on_observation_seq,
             "the regression runs a distinct accepted reply, never a replay"
         );
-        ff_republish_placement(
-            &mut later,
-            FF_SUBJECT,
-            "op-2",
-            ff_rect(160, 120, 480, 360),
-        );
+        ff_republish_placement(&mut later, FF_SUBJECT, "op-2", ff_rect(160, 120, 480, 360));
         let before = ff_frame_counters(&shared);
         ff_dispatch(
             &mut session,
@@ -17951,7 +18006,13 @@ mod tests {
         // rows this reply actually authorizes.
         let (shared, mut engine, mut session, mut retained, focus_queue, _float) =
             ff_stage_undrained_float_placement();
-        let observation = mf_report(5, vec![mf_fact(FF_SIBLING, 0, false)], FF_SUBJECT, None, None);
+        let observation = mf_report(
+            5,
+            vec![mf_fact(FF_SIBLING, 0, false)],
+            FF_SUBJECT,
+            None,
+            None,
+        );
         let later = ff_accepted(&mut engine, &observation);
         assert!(
             later

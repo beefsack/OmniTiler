@@ -1236,7 +1236,9 @@ pub(crate) fn rehydrate_cg_alive(
             let proved = detail.retained == Proved;
             let already_parked = detail.retained == NotAttempted
                 && obs.fullscreen
-                && entry.detached_membership.is_some_and(|(_, prior)| prior == sid);
+                && entry
+                    .detached_membership
+                    .is_some_and(|(_, prior)| prior == sid);
             if detached_enabled
                 && snapshot.revision == ctx.revision
                 && snapshot.cg_complete
@@ -1313,7 +1315,10 @@ pub(crate) fn rehydrate_cg_alive(
     // map, whose prune runs later in `note_scoped_members`).
     if let Some(app) = retained.apps.get_mut(&pid) {
         let recovering = snapshot.cg_complete
-            && matches!(app.roster_cause.as_str(), "cg-alive" | "cg-unreadable" | "blank-hidden");
+            && matches!(
+                app.roster_cause.as_str(),
+                "cg-alive" | "cg-unreadable" | "blank-hidden"
+            );
         if !detached_enabled && !recovering {
             return extra;
         }

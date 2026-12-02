@@ -419,7 +419,11 @@ mod tests {
         )
         .expect("gate validates")
         .expect("gate present");
-        assert!(gate.detached_registration().expect("absent reads").is_none());
+        assert!(
+            gate.detached_registration()
+                .expect("absent reads")
+                .is_none()
+        );
         let registration = FixtureDetachedRegistration {
             surface: 320,
             member: 10747,
@@ -452,7 +456,9 @@ mod tests {
         assert!(gate.detached_registration().is_err());
         // A symlink leaf is never followed, even to the valid body.
         let valid = private_test_dir("detached-valid");
-        registration.publish(&valid).expect("valid registration writes");
+        registration
+            .publish(&valid)
+            .expect("valid registration writes");
         let leaf = dir.join(DETACHED_REGISTRATION_FILE);
         std::fs::remove_file(&leaf).expect("test leaf removes");
         #[cfg(unix)]
@@ -463,10 +469,8 @@ mod tests {
         // A symlinked or shared run directory refuses too.
         #[cfg(unix)]
         {
-            let link = std::env::temp_dir().join(format!(
-                "fixture-gate-detached-link-{}",
-                std::process::id()
-            ));
+            let link = std::env::temp_dir()
+                .join(format!("fixture-gate-detached-link-{}", std::process::id()));
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&valid, &link).expect("dir symlink creates");
             assert!(FixtureDetachedRegistration::read(&link).is_err());

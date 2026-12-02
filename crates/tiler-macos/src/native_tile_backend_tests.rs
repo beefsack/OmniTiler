@@ -1021,10 +1021,7 @@ mod retained_membership_tests {
             Some((0, 0, 2240, 1260)),
             "the retained fullscreen frame rides through unchanged"
         );
-        assert_eq!(
-            classify_membership(Some(&read), PID, W0, TARGET),
-            Ok(true)
-        );
+        assert_eq!(classify_membership(Some(&read), PID, W0, TARGET), Ok(true));
         assert!(!cg[0].onscreen, "capture3 Away w0 was offscreen");
         assert!(
             !cg.iter().any(|row| row.wid == W0 && row.onscreen),
@@ -1145,10 +1142,7 @@ mod retained_membership_tests {
         split.spaces = vec![TARGET, 319];
         let read =
             classify_retained_membership(PID, W0, &split).expect("multi-Space stays readable");
-        assert_eq!(
-            classify_membership(Some(&read), PID, W0, TARGET),
-            Ok(false)
-        );
+        assert_eq!(classify_membership(Some(&read), PID, W0, TARGET), Ok(false));
     }
 }
 

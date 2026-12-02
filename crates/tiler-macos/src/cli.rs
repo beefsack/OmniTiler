@@ -3582,7 +3582,10 @@ pub fn parse_args(argv: &[String]) -> Result<CliRequest, String> {
             | Command::ProcIdentity { .. }
             | Command::WorkspaceIndicatorStatus
             | Command::McMembers { .. }
-            | Command::McRemoveOwnedEmpty { verify_restored: true, .. }
+            | Command::McRemoveOwnedEmpty {
+                verify_restored: true,
+                ..
+            }
     );
     Ok(CliRequest {
         modifier,

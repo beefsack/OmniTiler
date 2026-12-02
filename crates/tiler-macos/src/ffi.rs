@@ -8105,10 +8105,7 @@ mod macos {
         /// stop file (non-product runs keep the plain path) or when the
         /// timer/run loop setup refuses (the presentation site then fails
         /// closed rather than track a menu that could starve a stop).
-        fn install(
-            menu: &objc2_app_kit::NSMenu,
-            stop_file: Option<&std::path::Path>,
-        ) -> Self {
+        fn install(menu: &objc2_app_kit::NSMenu, stop_file: Option<&std::path::Path>) -> Self {
             let unarmed = Self {
                 timer: None,
                 context: std::ptr::null_mut(),

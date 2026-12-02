@@ -1225,14 +1225,22 @@ fn ax_title_for_wid(pid: u32, wid: u32) -> Option<String> {
     let pid = i32::try_from(pid).ok()?;
     let app = crate::ffi::AxElement::application(pid)?;
     let listed = app.windows().ok().and_then(|windows| {
-        windows.iter().find(|element| crate::ffi::ax_window_id(element) == Some(wid))
+        windows
+            .iter()
+            .find(|element| crate::ffi::ax_window_id(element) == Some(wid))
             .and_then(|element| crate::ffi::ax_window_title(element).ok().flatten())
     });
-    fixture_ax_title(listed, || {
-        let spaces = crate::ffi::sls_spaces_for_window(wid).ok()?;
-        let [sid] = spaces.as_slice() else { return None };
-        crate::ffi::sls_space_type(*sid).ok()
-    }, || crate::ffi::ax_exact_focused_window_title(pid, wid))
+    fixture_ax_title(
+        listed,
+        || {
+            let spaces = crate::ffi::sls_spaces_for_window(wid).ok()?;
+            let [sid] = spaces.as_slice() else {
+                return None;
+            };
+            crate::ffi::sls_space_type(*sid).ok()
+        },
+        || crate::ffi::ax_exact_focused_window_title(pid, wid),
+    )
 }
 
 /// Plain-data process identity reads (no decisions): live bundle plus
@@ -1684,8 +1692,7 @@ fn check_reselection<'a>(
 ) -> Result<&'a str, String> {
     if observed_wid == 0 || observed_wid == want_wid {
         return Err(
-            "refusing reselect: typed trigger did not name a different selected window"
-                .to_owned(),
+            "refusing reselect: typed trigger did not name a different selected window".to_owned(),
         );
     }
     let want_pid = i32::try_from(sess.pid)
@@ -1695,16 +1702,13 @@ fn check_reselection<'a>(
         || fresh.ax_pid != Some(want_pid)
     {
         return Err(
-            "refusing reselect: fresh selection is not the verified fixture foreground"
-                .to_owned(),
+            "refusing reselect: fresh selection is not the verified fixture foreground".to_owned(),
         );
     }
     if fresh.exe.as_deref() != Some(sess.exe.as_str())
         || fresh.launch.as_deref() != Some(sess.launch.as_str())
     {
-        return Err(
-            "refusing reselect: fixture foreground lifetime changed after bind".to_owned(),
-        );
+        return Err("refusing reselect: fixture foreground lifetime changed after bind".to_owned());
     }
     let selected_wid = fresh
         .selected_wid
@@ -1795,17 +1799,28 @@ impl FixtureDriver<'_, LiveTransport> {
         }
         self.prove_full(caller, *wid, "fullscreen-mode-full")?;
         self.prove_commit(caller, *wid, "fullscreen-mode-commit", false)?;
-        let mode = if fullscreen { "borderless_fullscreen" } else { "windowed" };
-        let reply = socket_round_trip(&self.session.socket_path, &serde_json::json!({
-            "v": 1, "request_id": REQUEST, "nonce": self.session.nonce,
-            "op": "set", "ids": [caller], "patch": {"mode": mode},
-        }), REQUEST)?;
-        let accepted = reply["ok"] == true && reply["result"]["windows"].as_array().is_some_and(|rows| {
-            matches!(rows.as_slice(), [row] if row["id"] == caller.as_str() && row["ok"] == true
+        let mode = if fullscreen {
+            "borderless_fullscreen"
+        } else {
+            "windowed"
+        };
+        let reply = socket_round_trip(
+            &self.session.socket_path,
+            &serde_json::json!({
+                "v": 1, "request_id": REQUEST, "nonce": self.session.nonce,
+                "op": "set", "ids": [caller], "patch": {"mode": mode},
+            }),
+            REQUEST,
+        )?;
+        let accepted = reply["ok"] == true
+            && reply["result"]["windows"].as_array().is_some_and(|rows| {
+                matches!(rows.as_slice(), [row] if row["id"] == caller.as_str() && row["ok"] == true
                 && row["fields"].as_array().is_some_and(|fields| fields.iter().any(|field|
                     field["field"] == "mode" && field["status"] == "accepted")))
-        });
-        accepted.then_some(()).ok_or_else(|| "fixture did not accept the mode request".to_owned())
+            });
+        accepted
+            .then_some(())
+            .ok_or_else(|| "fixture did not accept the mode request".to_owned())
     }
 
     /// Move only the proved fixture incarnation through the nonce-gated
@@ -2219,9 +2234,9 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
                     && reselect_started.is_none()
                     && let Some(joined) = joined
                 {
-                        let started = std::time::Instant::now();
-                        let fresh = self
-                            .transport
+                    let started = std::time::Instant::now();
+                    let fresh =
+                        self.transport
                             .fresh_selection(&self.session)
                             .map_err(|fresh_error| {
                                 (
@@ -2233,27 +2248,27 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
                                     .to_string(),
                                 )
                             })?;
-                        match check_reselection(
-                            &self.session,
-                            target_wid,
-                            *observed_wid,
-                            joined,
-                            &fresh,
-                        ) {
-                            Ok(new_caller) => {
-                                retry = Some((new_caller, *observed_wid, started));
-                            }
-                            Err(reselect_error) => {
-                                return Err((
-                                    1,
-                                    serde_json::json!({"stage": "proof-down",
+                    match check_reselection(
+                        &self.session,
+                        target_wid,
+                        *observed_wid,
+                        joined,
+                        &fresh,
+                    ) {
+                        Ok(new_caller) => {
+                            retry = Some((new_caller, *observed_wid, started));
+                        }
+                        Err(reselect_error) => {
+                            return Err((
+                                1,
+                                serde_json::json!({"stage": "proof-down",
                                         "error": error.message(),
                                         "reselection_error": reselect_error,
                                         "released_bypass": false})
-                                    .to_string(),
-                                ));
-                            }
+                                .to_string(),
+                            ));
                         }
+                    }
                 }
                 if let Some((new_caller, new_wid, started)) = retry {
                     target_caller = new_caller;
@@ -2604,12 +2619,7 @@ mod tests {
         socket_reply_for(pid, "a", title, handle)
     }
 
-    fn socket_reply_for(
-        pid: u32,
-        caller: &str,
-        title: &str,
-        handle: &str,
-    ) -> serde_json::Value {
+    fn socket_reply_for(pid: u32, caller: &str, title: &str, handle: &str) -> serde_json::Value {
         serde_json::json!({
             "v": 1,
             "request_id": SOCKET_REQUEST_ID,
@@ -2641,10 +2651,7 @@ mod tests {
         CommitReads {
             exe: Some("/live-exe".to_owned()),
             launch: Some("launch-live".to_owned()),
-            cg_entry: Some((
-                4242,
-                Some(format!("OmniTilerTestWindow:{caller}:run-live")),
-            )),
+            cg_entry: Some((4242, Some(format!("OmniTilerTestWindow:{caller}:run-live")))),
             front_pid: Some(4242),
         }
     }
@@ -2845,8 +2852,7 @@ mod tests {
         }
         fn interrupted(&self) -> bool {
             *self.interrupt.borrow()
-                || (self.read_global_latch
-                    && crate::space_drag_diag_live::diag_interrupted())
+                || (self.read_global_latch && crate::space_drag_diag_live::diag_interrupted())
         }
     }
 
@@ -3098,15 +3104,26 @@ mod tests {
         use crate::ffi::SlsSpaceType::{Fullscreen, User};
         let sentinel = "OmniTilerTestWindow:a:abc123";
         assert_eq!(
-            fixture_ax_title(Some(sentinel.to_owned()), || panic!("listed title wins"), || None),
+            fixture_ax_title(
+                Some(sentinel.to_owned()),
+                || panic!("listed title wins"),
+                || None
+            ),
             Some(sentinel.to_owned()),
         );
         for kind in [None, Some(User)] {
-            assert_eq!(fixture_ax_title(None, || kind, || panic!("not fullscreen")), None);
+            assert_eq!(
+                fixture_ax_title(None, || kind, || panic!("not fullscreen")),
+                None
+            );
         }
         assert_eq!(fixture_ax_title(None, || Some(Fullscreen), || None), None);
-        let title = fixture_ax_title(None, || Some(Fullscreen), || Some(sentinel.to_owned())).unwrap();
-        assert_eq!(parse_fixture_title(&title).unwrap(), ("a".to_owned(), "abc123".to_owned()));
+        let title =
+            fixture_ax_title(None, || Some(Fullscreen), || Some(sentinel.to_owned())).unwrap();
+        assert_eq!(
+            parse_fixture_title(&title).unwrap(),
+            ("a".to_owned(), "abc123".to_owned())
+        );
     }
 
     #[test]
@@ -3992,7 +4009,11 @@ mod tests {
             "unexpected: {}",
             err.1
         );
-        assert!(!err.1.contains("reselection_error"), "unexpected: {}", err.1);
+        assert!(
+            !err.1.contains("reselection_error"),
+            "unexpected: {}",
+            err.1
+        );
         assert!(transport.posts.borrow().is_empty());
         assert_eq!(*transport.fresh_calls.borrow(), 0);
         assert_eq!(*transport.full_calls.borrow(), 1);
@@ -4142,7 +4163,11 @@ mod tests {
             "unexpected: {}",
             err.1
         );
-        assert!(!err.1.contains("reselection_error"), "unexpected: {}", err.1);
+        assert!(
+            !err.1.contains("reselection_error"),
+            "unexpected: {}",
+            err.1
+        );
         assert!(transport.posts.borrow().is_empty());
         assert_eq!(*transport.fresh_calls.borrow(), 0);
         assert_eq!(*transport.full_calls.borrow(), 1);

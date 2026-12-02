@@ -1656,7 +1656,9 @@ pub(crate) fn bind_select_plan(
     });
     claim.select_detached_enabled = session.detached_fullscreen_view();
     let detached = match detached_row.and_then(|row| {
-        row.detached_destination.as_ref().map(|destination| (row, destination))
+        row.detached_destination
+            .as_ref()
+            .map(|destination| (row, destination))
     }) {
         Some((row, destination)) => {
             if !claim.select_detached_enabled
@@ -1669,9 +1671,8 @@ pub(crate) fn bind_select_plan(
             }
             let (Some(surface), Some(member)) = (
                 crate::runtime_types::detached_sid(&destination.surface),
-                row.command_seq.and_then(|seq| {
-                    session.pin_detached_select_member(seq, &destination.member)
-                }),
+                row.command_seq
+                    .and_then(|seq| session.pin_detached_select_member(seq, &destination.member)),
             ) else {
                 // Never degrade an unproven detached grant to a Desktop switch.
                 return;
@@ -2981,15 +2982,7 @@ pub(crate) fn process_job(
             // later eligible republish still gets its first attempt. No
             // attempt is staged - nothing ran.
             session.release_frame_op(pid, cmd_id, &operation);
-            emit(
-                shared,
-                pid,
-                generation,
-                cmd_id,
-                "frame",
-                "op-released",
-                1,
-            );
+            emit(shared, pid, generation, cmd_id, "frame", "op-released", 1);
         }
         EngineJob::FocusResult {
             pid,
@@ -5230,7 +5223,10 @@ mod trailing_join_tests {
             post: Some((4242, Some(8))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 1,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut fake, &cmd, &close, 4242, 7, revision, &shared,
@@ -5650,7 +5646,10 @@ mod trailing_join_tests {
                 post: Some((4242, Some(target_wid))),
                 reads: 0,
                 dispatches: 0,
-                completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None },
+                completion: crate::runtime_types::AxCompletion::Applied {
+                    elapsed_ms: 1,
+                    readback_xywh: None,
+                },
             };
             let job = crate::runtime_worker::handle_close_focus_command(
                 &mut fake, &cmd, &close, 4242, 7, revision, &shared,
@@ -6757,7 +6756,10 @@ mod trailing_join_tests {
             .expect("away drains to its binding");
         assert_eq!(
             (moved.pre, moved.post),
-            (Some(SelectPhysical::Desktop(1)), Some(SelectPhysical::Desktop(277)))
+            (
+                Some(SelectPhysical::Desktop(1)),
+                Some(SelectPhysical::Desktop(277))
+            )
         );
         process_job(
             EngineJob::ViewAttempt {
@@ -7029,7 +7031,10 @@ mod trailing_join_tests {
             .expect("away drains to its binding");
         assert_eq!(
             (moved.pre, moved.post),
-            (Some(SelectPhysical::Desktop(1)), Some(SelectPhysical::Desktop(277)))
+            (
+                Some(SelectPhysical::Desktop(1)),
+                Some(SelectPhysical::Desktop(277))
+            )
         );
         process_job(
             EngineJob::ViewAttempt {
@@ -7629,7 +7634,10 @@ mod trailing_join_tests {
             post: Some((4243, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 3, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut fake, &cmd, &close, 4243, 1, revision, &shared,
@@ -8439,7 +8447,10 @@ mod trailing_join_tests {
             post: Some((4243, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 3, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut fake, &cmd, &close, 4243, 1, revision, &shared,
@@ -9279,7 +9290,10 @@ mod trailing_join_tests {
             post: Some((4243, Some(9))),
             reads: 0,
             dispatches: 0,
-            completion: crate::runtime_types::AxCompletion::Applied { elapsed_ms: 3, readback_xywh: None },
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
         };
         let job = crate::runtime_worker::handle_close_focus_command(
             &mut fake, &cmd, &close, 4243, 1, revision, &shared,
@@ -9958,7 +9972,10 @@ mod trailing_join_tests {
         assert_eq!(moved.effect.baseline, Some(SelectPhysical::Desktop(1)));
         assert_eq!(
             (moved.pre, moved.post),
-            (Some(SelectPhysical::Desktop(1)), Some(SelectPhysical::Desktop(277)))
+            (
+                Some(SelectPhysical::Desktop(1)),
+                Some(SelectPhysical::Desktop(277))
+            )
         );
         // Stage the proven raw attempt and settle the moved observation
         // through the production dispatch path: the native echo (current
@@ -10160,12 +10177,18 @@ mod trailing_join_tests {
             let success =
                 drain_claimed_select_with(&mut state, &mut backend, claim(), &gates, true)
                     .unwrap_or_else(|failure| {
-                        panic!("{displays}-display keyboard select drains: {}", failure.reason)
+                        panic!(
+                            "{displays}-display keyboard select drains: {}",
+                            failure.reason
+                        )
                     });
             assert_eq!(backend.selects, vec![277], "exact reply-bound SID only");
             assert_eq!(
                 (success.pre, success.post),
-                (Some(SelectPhysical::Desktop(1)), Some(SelectPhysical::Desktop(277)))
+                (
+                    Some(SelectPhysical::Desktop(1)),
+                    Some(SelectPhysical::Desktop(277))
+                )
             );
             assert_eq!(success.effect.created, None);
             assert_eq!(backend.creates, 0);
@@ -10176,9 +10199,8 @@ mod trailing_join_tests {
         let mut backend = FakeBackend::new(&[1, 277], 1, &[]);
         backend.displays = 2;
         let mut state = SelectionState::default();
-        let failure =
-            drain_claimed_select_with(&mut state, &mut backend, claim(), &gates, true)
-                .expect_err("unadvertised backend refuses");
+        let failure = drain_claimed_select_with(&mut state, &mut backend, claim(), &gates, true)
+            .expect_err("unadvertised backend refuses");
         assert!(
             failure.reason.contains("output-pinned route"),
             "{}",
@@ -10198,14 +10220,9 @@ mod trailing_join_tests {
             backend.displays = displays;
             backend.multi_keyboard = true;
             let mut state = SelectionState::default();
-            let success = drain_claimed_select_with(
-                &mut state,
-                &mut backend,
-                trailing.clone(),
-                &gates,
-                true,
-            )
-            .expect("a bound trailing reuse rides the pinned route");
+            let success =
+                drain_claimed_select_with(&mut state, &mut backend, trailing.clone(), &gates, true)
+                    .expect("a bound trailing reuse rides the pinned route");
             assert_eq!(backend.selects, vec![277]);
             assert_eq!(backend.creates, 0);
             assert_eq!(success.effect.created, None);
@@ -10972,9 +10989,7 @@ mod trailing_join_tests {
                     stop: Arc::new(AtomicBool::new(false)),
                     frames: Arc::new(FrameSlot::new()),
                     focus: Arc::new(FocusSlot::new()),
-                    membership: Arc::new(
-                        crate::detached_membership::MembershipProbeSlot::new(),
-                    ),
+                    membership: Arc::new(crate::detached_membership::MembershipProbeSlot::new()),
                     ready: Arc::new(Mutex::new(Some(Ok(())))),
                     worker: None,
                     worker_name: "test-1001".to_owned(),

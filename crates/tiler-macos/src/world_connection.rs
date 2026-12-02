@@ -208,8 +208,8 @@ pub(crate) fn connect_with_capabilities(
     values: &[(String, RawSettingValue)],
     capabilities: HostCapabilities,
 ) -> Option<ConnectOutcome> {
-    let handshake_wire = encode_handshake_request(&build_handshake_request(adapter, capabilities))
-        .ok()?;
+    let handshake_wire =
+        encode_handshake_request(&build_handshake_request(adapter, capabilities)).ok()?;
     let handshake_reply_wire = route_connection_request(engine, &handshake_wire).ok()?;
     let handshake: HandshakeReply = decode_handshake_reply(&handshake_reply_wire).ok()?;
     if handshake.kind.is_some() {

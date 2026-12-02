@@ -203,8 +203,7 @@ pub(crate) fn nudge_one_known_tile(
     // The requested frame must be distinguishable from every pre-stop tile
     // in both independent reads; otherwise the nudge could reproduce the
     // settled arrangement (or collide with a sibling) and prove nothing.
-    require_nudge_preimage_distinct(&requested, &arrangement.tiles)
-        .map_err(|error| (1, error))?;
+    require_nudge_preimage_distinct(&requested, &arrangement.tiles).map_err(|error| (1, error))?;
     let args = crate::fixture_frame::FixtureFrameWriteArgs {
         announcement_file: fixture
             .run_dir
@@ -227,8 +226,8 @@ pub(crate) fn nudge_one_known_tile(
     let expected_launch = fixture.launch.clone();
     let owned_sid = context.owned.sid();
     let owned_spaces = context.owned.spaces_after().to_vec();
-    let commit_check: Option<crate::fixture_frame::FixtureFrameCommitCheck> =
-        Some(Box::new(move || {
+    let commit_check: Option<crate::fixture_frame::FixtureFrameCommitCheck> = Some(Box::new(
+        move || {
             let identity =
                 crate::ffi::ns_app_identity_for_pid(i32::try_from(fixture_pid).unwrap_or(0));
             if identity.bundle.as_deref() != Some(FIXTURE_SCOPE)
@@ -237,9 +236,8 @@ pub(crate) fn nudge_one_known_tile(
             {
                 return Err("restart effect commit: fixture lifetime drifted; refusing".to_owned());
             }
-            let mut spaces = crate::space_probe::LiveNativeSpaces::new(
-                crate::live_leg::LEG_CAFFEINATE_SECONDS,
-            );
+            let mut spaces =
+                crate::space_probe::LiveNativeSpaces::new(crate::live_leg::LEG_CAFFEINATE_SECONDS);
             let topology = spaces.space_snapshot().map_err(|error| {
                 format!("restart effect commit: owned-Space snapshot unreadable ({error})")
             })?;
@@ -254,7 +252,8 @@ pub(crate) fn nudge_one_known_tile(
                 );
             }
             Ok(())
-        }));
+        },
+    ));
     let raw = crate::fixture_frame::run_fixture_frame_write_under_interrupt(&args, commit_check)
         .map_err(|(code, body)| {
             (

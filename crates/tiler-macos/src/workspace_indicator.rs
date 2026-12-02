@@ -388,7 +388,11 @@ pub fn detached_indicator_currents(
             continue;
         };
         if surface.output != row.output
-            || native.iter().filter(|peer| peer.output == row.output).nth(1).is_some()
+            || native
+                .iter()
+                .filter(|peer| peer.output == row.output)
+                .nth(1)
+                .is_some()
         {
             note_detached_gate(output, sid, "ambiguous-native-row");
             continue;
@@ -413,10 +417,7 @@ pub fn detached_indicator_currents(
                 continue;
             }
             member_fact = true;
-            let Some(desire) = windows
-                .iter()
-                .find(|desire| desire.lifetime == fact.window)
-            else {
+            let Some(desire) = windows.iter().find(|desire| desire.lifetime == fact.window) else {
                 continue;
             };
             if desire.output != surface.output || desire.workspace.is_empty() {
@@ -878,12 +879,7 @@ pub fn project_core_indicator_with_unhomed(
                     .find(|home| home.output == screen.output && home.sid == sid)
             })
             .flatten()
-            .filter(|home| {
-                screen
-                    .workspaces
-                    .iter()
-                    .any(|row| row.id == home.workspace)
-            });
+            .filter(|home| screen.workspaces.iter().any(|row| row.id == home.workspace));
         match (coherent, home) {
             (true, Some(home)) => DetachedScreen::Homed(home),
             (true, None) => {
@@ -1018,10 +1014,7 @@ pub fn project_core_indicator_with_unhomed(
         row.position = index + 1;
     }
     let (sid, reason) = match detached_state {
-        DetachedScreen::Homed(_) => (
-            native.detached.unwrap_or(0),
-            "projection-rendered-detached",
-        ),
+        DetachedScreen::Homed(_) => (native.detached.unwrap_or(0), "projection-rendered-detached"),
         DetachedScreen::Unhomed => (
             native.detached.unwrap_or(0),
             "projection-rendered-detached-unhomed",
@@ -1152,7 +1145,8 @@ fn project_core_screen_rows(
         // as unbound pending (never guess a desktop from a malformed
         // binding).
         let bound = bound_sid.is_some();
-        let detached_current = matches!(detached, DetachedScreen::Homed(home) if home.workspace == workspace.id);
+        let detached_current =
+            matches!(detached, DetachedScreen::Homed(home) if home.workspace == workspace.id);
         let current = workspace.current || detached_current;
         if mode == IndicatorMode::Current && !current && !spare {
             continue;
@@ -1444,10 +1438,7 @@ pub fn project_grouped_core_indicator_with_unhomed(
                 let home = detached.iter().find(|home| {
                     home.output == output
                         && home.sid == sid
-                        && screen
-                            .workspaces
-                            .iter()
-                            .any(|row| row.id == home.workspace)
+                        && screen.workspaces.iter().any(|row| row.id == home.workspace)
                 });
                 match home {
                     Some(home) => DetachedScreen::Homed(home),
@@ -1490,11 +1481,7 @@ pub fn project_grouped_core_indicator_with_unhomed(
                 }
             }
             Some(_) => {
-                note_projection_gate(
-                    &output,
-                    live_sid,
-                    "projection-incoherent-detached-current",
-                );
+                note_projection_gate(&output, live_sid, "projection-incoherent-detached-current");
                 continue;
             }
             // The native row may reach Away before the core reply does.
@@ -5619,10 +5606,7 @@ mod tests {
         }
     }
 
-    fn detached_observation(
-        output: &str,
-        sid: u64,
-    ) -> tiler_core::world_report::NativeObservation {
+    fn detached_observation(output: &str, sid: u64) -> tiler_core::world_report::NativeObservation {
         let out = tiler_core::directional::OutputId(output.to_owned());
         tiler_core::world_report::NativeObservation {
             output: out.clone(),
@@ -5634,14 +5618,8 @@ mod tests {
         }
     }
 
-    fn detached_fact(
-        window: &str,
-        output: &str,
-        sid: u64,
-    ) -> tiler_core::world_report::WindowFact {
-        use tiler_core::world_report::{
-            NativeWorkspaceFact, VisibilityFact, WindowFact,
-        };
+    fn detached_fact(window: &str, output: &str, sid: u64) -> tiler_core::world_report::WindowFact {
+        use tiler_core::world_report::{NativeWorkspaceFact, VisibilityFact, WindowFact};
         let out = tiler_core::directional::OutputId(output.to_owned());
         WindowFact {
             window: tiler_core::directional::WindowId(window.to_owned()),
@@ -5873,12 +5851,17 @@ mod tests {
         conflicting_facts.push(detached_fact("w2", "out-a", 901));
         let mut conflicting_desires = desires.clone();
         conflicting_desires.push(detached_desire("w2", "out-a", "ws-a2"));
-        assert!(detached_indicator_currents(
-            &[detached_observation("out-a", 900), detached_observation("out-a", 901)],
-            &conflicting_facts,
-            &conflicting_desires,
-        )
-        .is_empty());
+        assert!(
+            detached_indicator_currents(
+                &[
+                    detached_observation("out-a", 900),
+                    detached_observation("out-a", 901)
+                ],
+                &conflicting_facts,
+                &conflicting_desires,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -6088,7 +6071,8 @@ mod tests {
         assert!(moved.rows.iter().all(|row| row.selectable));
         // A proof naming a workspace outside this screen's ring is the
         // same unhomed case.
-        let outside = project(&[detached_proof(900, "ws-other")]).expect("outside proof renders unhomed");
+        let outside =
+            project(&[detached_proof(900, "ws-other")]).expect("outside proof renders unhomed");
         assert!(outside.visible);
         assert_eq!(outside.rows.len(), 2);
         assert!(outside.rows.iter().all(|row| !row.current));
@@ -6231,10 +6215,7 @@ mod tests {
         assert!(!projection.rows[3].current);
         // Both Away and Return rows keep their exact-id select action.
         let presentation = core_presentation_for(&screens);
-        let desktop_rows = [
-            rows[0].clone(),
-            group_row("uuid-a", &[21, 22, 900], 22),
-        ];
+        let desktop_rows = [rows[0].clone(), group_row("uuid-a", &[21, 22, 900], 22)];
         let desktop_users = [
             user_rows[0].clone(),
             Some(desktop_row("uuid-a", &[21, 22], 22)),
@@ -6396,10 +6377,7 @@ mod tests {
         // surface) is stale evidence: skip that group alone.
         let mut incoherent_row = detached_row("uuid-a", &[21, 22], 900);
         incoherent_row.current = 22;
-        let incoherent_users = [
-            user_rows[0].clone(),
-            Some(incoherent_row),
-        ];
+        let incoherent_users = [user_rows[0].clone(), Some(incoherent_row)];
         let incoherent = project_grouped_core_indicator(
             &screens,
             &desires,
@@ -6413,7 +6391,11 @@ mod tests {
         )
         .expect("incoherent detached group hides alone");
         assert_eq!(
-            incoherent.rows.iter().map(|row| row.sid).collect::<Vec<_>>(),
+            incoherent
+                .rows
+                .iter()
+                .map(|row| row.sid)
+                .collect::<Vec<_>>(),
             [31, 32]
         );
         // A cached pager screen that still names a Desktop current under

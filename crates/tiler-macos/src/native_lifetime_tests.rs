@@ -685,8 +685,19 @@ fn fullscreen_current_derives_ordered_users_with_full_and_work_screen() {
     let output = OutputId(crate::topology::output_key(1));
     let surface = crate::runtime_types::detached_ref(output.clone(), 99);
     let mut input = ReportInput::new(
-        INCARNATION, GENERATION, &ctx, 6, 6, "req-6", &members, &memory,
-        &closed, &unreadable, &[], "", false,
+        INCARNATION,
+        GENERATION,
+        &ctx,
+        6,
+        6,
+        "req-6",
+        &members,
+        &memory,
+        &closed,
+        &unreadable,
+        &[],
+        "",
+        false,
     );
     let mut fullscreen = observed(7, -500, -500, 100, 100);
     fullscreen.fullscreen = true;
@@ -697,7 +708,10 @@ fn fullscreen_current_derives_ordered_users_with_full_and_work_screen() {
     let off = build_report(&mut input);
     assert!(!off.native[0].current_known);
     assert_eq!(off.native[0].detached_current, None);
-    assert!(off.windows.is_empty(), "offscreen geometry proves no output");
+    assert!(
+        off.windows.is_empty(),
+        "offscreen geometry proves no output"
+    );
 
     input.detached_members = Some(&detached);
     let on = build_report(&mut input);
@@ -726,9 +740,7 @@ fn parked_detached_membership_refreshes_only_exact_same_lifetime_and_sid() {
     let mut retained = retained_with_roster(1001, 1);
     let mut window = observed(7, 20, 20, 100, 100);
     window.fullscreen = true;
-    let current = scoped_snapshot(
-        vec![window], vec![vec![99]], 0, ctx.revision, true, vec![7],
-    );
+    let current = scoped_snapshot(vec![window], vec![vec![99]], 0, ctx.revision, true, vec![7]);
     apply_roster_covering(&mut retained, 1001, &current, &ctx);
     assert_eq!(
         retained.apps[&1001].roster[&7].detached_membership,
@@ -775,9 +787,12 @@ fn away_topology_publication_can_precede_the_parked_anchor_reread() {
     let mut session = session_native();
     let mut cap = crate::world_connection::macos_capabilities();
     cap.detached_fullscreen_view = true;
-    let engine = WorldEngine::new_test_bound_with_capabilities(GENERATION, session.incarnation(), cap)
-        .expect("capability-enabled test handshake");
-    session.sequencer().bind_generation(engine.core_generation());
+    let engine =
+        WorldEngine::new_test_bound_with_capabilities(GENERATION, session.incarnation(), cap)
+            .expect("capability-enabled test handshake");
+    session
+        .sequencer()
+        .bind_generation(engine.core_generation());
     *session.engine_mut() = engine;
     let mut ctx = two_display_ctx();
     for (domain, sid) in ctx.domains.iter_mut().zip([317, 319, 156]) {
@@ -822,9 +837,12 @@ fn away_topology_publication_can_precede_the_parked_anchor_reread() {
         .expect("native context reports")
     };
     let initial = report(&mut session, &retained, &ctx, 1);
-    assert!(initial.windows.iter().any(|w| {
-        w.window.0 == w0_id && w.detached_surface.as_ref() == Some(&fullscreen)
-    }));
+    assert!(
+        initial
+            .windows
+            .iter()
+            .any(|w| { w.window.0 == w0_id && w.detached_surface.as_ref() == Some(&fullscreen) })
+    );
 
     // The main thread publishes R+1 for the current change without waiting
     // for the app owner's topology reread. A Return command can run here.
@@ -833,7 +851,12 @@ fn away_topology_publication_can_precede_the_parked_anchor_reread() {
     ctx.detached_spaces.insert(320, (1, false));
     let before_reread = report(&mut session, &retained, &ctx, 2);
     assert!(before_reread.windows.iter().any(|w| w.window.0 == w0_id));
-    assert!(before_reread.windows.iter().all(|w| w.detached_surface.is_none()));
+    assert!(
+        before_reread
+            .windows
+            .iter()
+            .all(|w| w.detached_surface.is_none())
+    );
 
     // Away exposes only w1 to AX; fresh nondegenerate offscreen CG/SLS
     // evidence carries the already witnessed fullscreen lifetime to R+1.
@@ -857,9 +880,12 @@ fn away_topology_publication_can_precede_the_parked_anchor_reread() {
     assert!(apply_roster_covering(&mut retained, 12_168, &parked, &ctx).is_empty());
     assert!(rehydrate_cg_alive(&mut retained, 12_168, &parked, &ctx, true).is_empty());
     let after_reread = report(&mut session, &retained, &ctx, 3);
-    assert!(after_reread.windows.iter().any(|w| {
-        w.window.0 == w0_id && w.detached_surface.as_ref() == Some(&fullscreen)
-    }));
+    assert!(
+        after_reread
+            .windows
+            .iter()
+            .any(|w| { w.window.0 == w0_id && w.detached_surface.as_ref() == Some(&fullscreen) })
+    );
 }
 
 #[test]
@@ -886,7 +912,12 @@ fn windowed_ax_row_retained_read_proves_detached_without_desktop_home() {
     let w0 = crate::runtime_types::window_id(PID, WID);
     let windowed = observed(WID, 0, 0, 800, 632);
     let initial = scoped_snapshot(
-        vec![windowed], vec![vec![HOME]], 0, preimage.revision, true, vec![WID],
+        vec![windowed],
+        vec![vec![HOME]],
+        0,
+        preimage.revision,
+        true,
+        vec![WID],
     );
     let mut session = session_native();
     let mut cap = crate::world_connection::macos_capabilities();
@@ -894,7 +925,9 @@ fn windowed_ax_row_retained_read_proves_detached_without_desktop_home() {
     let engine =
         WorldEngine::new_test_bound_with_capabilities(GENERATION, session.incarnation(), cap)
             .expect("capability-enabled test handshake");
-    session.sequencer().bind_generation(engine.core_generation());
+    session
+        .sequencer()
+        .bind_generation(engine.core_generation());
     *session.engine_mut() = engine;
 
     // Attempt 1's windowed member disappears from AXWindows at entry.
@@ -906,9 +939,17 @@ fn windowed_ax_row_retained_read_proves_detached_without_desktop_home() {
     ] {
         let mut retained = retained_with_roster(PID, 1);
         assert!(apply_roster_covering(&mut retained, PID, &initial, &preimage).is_empty());
-        note_scoped_members(&mut retained, PID, &BTreeMap::from([(home.clone(), vec![windowed])]));
+        note_scoped_members(
+            &mut retained,
+            PID,
+            &BTreeMap::from([(home.clone(), vec![windowed])]),
+        );
         assert!(retained.window_domains.contains_key(&w0));
-        assert!(retained.apps[&PID].roster[&WID].detached_membership.is_none());
+        assert!(
+            retained.apps[&PID].roster[&WID]
+                .detached_membership
+                .is_none()
+        );
         let mut ctx = preimage.clone();
         ctx.revision += 1;
         ctx.domains[0].current = false;
@@ -917,27 +958,57 @@ fn windowed_ax_row_retained_read_proves_detached_without_desktop_home() {
         }
         let mut entry = scoped_snapshot(Vec::new(), Vec::new(), 0, ctx.revision, true, vec![WID]);
         entry.cg_alive.push(CgAliveDetail {
-            wid: WID, spaces: vec![SURFACE], layer: 0, onscreen: false,
-            bounds: Some((0, 0, 2240, 1260)), retained: outcome,
+            wid: WID,
+            spaces: vec![SURFACE],
+            layer: 0,
+            onscreen: false,
+            bounds: Some((0, 0, 2240, 1260)),
+            retained: outcome,
         });
         mark_roster_incomplete(&mut retained, PID, "blank-hidden");
         assert!(rehydrate_cg_alive(&mut retained, PID, &entry, &ctx, true).is_empty());
         assert!(!retained.window_domains.contains_key(&w0));
         let app = &retained.apps[&PID];
         let proved = typed && outcome == RetainedFullscreenRead::Proved;
-        assert_eq!(app.roster[&WID].detached_membership, proved.then_some((ctx.revision, SURFACE)));
-        assert_eq!(app.roster[&WID].observed.map(|obs| obs.fullscreen), Some(proved));
+        assert_eq!(
+            app.roster[&WID].detached_membership,
+            proved.then_some((ctx.revision, SURFACE))
+        );
+        assert_eq!(
+            app.roster[&WID].observed.map(|obs| obs.fullscreen),
+            Some(proved)
+        );
         assert_eq!(app.roster_incomplete, !proved);
         if proved {
             let report = build_dispatch_report(
-                &mut session, &retained, &DispatchContext::Native(Arc::new(ctx)), &[],
-                1, 1, None, None, None, "req-native-fullscreen",
+                &mut session,
+                &retained,
+                &DispatchContext::Native(Arc::new(ctx)),
+                &[],
+                1,
+                1,
+                None,
+                None,
+                None,
+                "req-native-fullscreen",
             )
             .expect("native context reports");
-            let fact = report.windows.iter().find(|row| row.window.0 == w0).expect("parked member");
-            assert_eq!(fact.detached_surface.as_ref().and_then(crate::runtime_types::detached_sid), Some(SURFACE));
+            let fact = report
+                .windows
+                .iter()
+                .find(|row| row.window.0 == w0)
+                .expect("parked member");
+            assert_eq!(
+                fact.detached_surface
+                    .as_ref()
+                    .and_then(crate::runtime_types::detached_sid),
+                Some(SURFACE)
+            );
             assert_eq!(fact.fullscreen, Some(true));
-            assert_eq!(fact.native_workspace, tiler_core::world_report::NativeWorkspaceFact::Null);
+            assert_eq!(
+                fact.native_workspace,
+                tiler_core::world_report::NativeWorkspaceFact::Null
+            );
         }
     }
 }
@@ -2376,7 +2447,10 @@ fn auxiliary_entry_proxy_is_never_a_member_and_keeps_known_windows() {
     let mut retained = retained_with_roster(PID, 1);
     {
         let app = retained.apps.get_mut(&PID).expect("roster owner");
-        for (wid, sid, frame) in [(W0, 317, (100, 100, 800, 632)), (W1, 319, (110, 110, 800, 632))] {
+        for (wid, sid, frame) in [
+            (W0, 317, (100, 100, 800, 632)),
+            (W1, 319, (110, 110, 800, 632)),
+        ] {
             app.roster.insert(
                 wid,
                 RosterEntry {
@@ -2450,7 +2524,10 @@ fn auxiliary_entry_proxy_is_never_a_member_and_keeps_known_windows() {
         .find(|d| d.wid == W0)
         .expect("the AX-omitted true member keeps fresh CG evidence");
     assert_eq!(w0_detail.spaces, vec![320]);
-    assert!(!w0_detail.onscreen, "offscreen fullscreen liveness still counts");
+    assert!(
+        !w0_detail.onscreen,
+        "offscreen fullscreen liveness still counts"
+    );
     assert!(w0_detail.bounds.is_some_and(|(_, _, w, h)| w > 0 && h > 0));
     assert!(!snapshot_is_covering(
         snap.windows.is_empty(),
@@ -2639,7 +2716,8 @@ fn retained_fullscreen_survives_auxiliary_only_proxy_listing() {
 #[test]
 fn snapshot_fence_ignores_auxiliary_legs_and_refuses_unknown_members() {
     use crate::classifier::{
-        ActivationPolicy, ROLE_SHEET, ROLE_WINDOW, SUBROLE_DIALOG, SUBROLE_STANDARD, SUBROLE_UNKNOWN,
+        ActivationPolicy, ROLE_SHEET, ROLE_WINDOW, SUBROLE_DIALOG, SUBROLE_STANDARD,
+        SUBROLE_UNKNOWN,
     };
     use crate::ffi::AxFrame;
     use crate::native_facts::{NativeAppFacts, NativeReadOutcome, NativeWindowFacts};
@@ -2690,7 +2768,16 @@ fn snapshot_fence_ignores_auxiliary_legs_and_refuses_unknown_members() {
             is_own_bundle: false,
             app_id: None,
         };
-        build_scoped_snapshot(PID, 7, read, &app, &|_| Ok(vec![320u64]), None, false, false)
+        build_scoped_snapshot(
+            PID,
+            7,
+            read,
+            &app,
+            &|_| Ok(vec![320u64]),
+            None,
+            false,
+            false,
+        )
     }
     fn drop_leg(facts: &mut NativeWindowFacts, leg: &str) {
         match leg {
@@ -2972,11 +3059,17 @@ mod stale_anchor_fence {
                 cap,
             )
             .expect("capability-enabled test handshake");
-            session.sequencer().bind_generation(engine.core_generation());
+            session
+                .sequencer()
+                .bind_generation(engine.core_generation());
             *session.engine_mut() = engine;
 
             let mut ctx = two_display_ctx();
-            for (domain, sid) in ctx.domains.iter_mut().zip([HOME_SID, AWAY_SID, CURRENT_SID]) {
+            for (domain, sid) in ctx
+                .domains
+                .iter_mut()
+                .zip([HOME_SID, AWAY_SID, CURRENT_SID])
+            {
                 domain.space = sid;
                 domain.workspace = WorkspaceId(format!("space-{sid}"));
                 domain.current = sid == HOME_SID || sid == CURRENT_SID;
@@ -3021,11 +3114,7 @@ mod stale_anchor_fence {
                     vec![plain],
                 )]),
             );
-            retained
-                .apps
-                .get_mut(&PID)
-                .expect("roster pid")
-                .windows = vec![plain];
+            retained.apps.get_mut(&PID).expect("roster pid").windows = vec![plain];
             let mut fixture = Self {
                 session,
                 retained,
@@ -3089,11 +3178,7 @@ mod stale_anchor_fence {
                     .is_empty(),
                 "detached covering read applies"
             );
-            crate::runtime_core::note_scoped_members(
-                &mut fixture.retained,
-                PID,
-                &BTreeMap::new(),
-            );
+            crate::runtime_core::note_scoped_members(&mut fixture.retained, PID, &BTreeMap::new());
             fixture
                 .retained
                 .apps
@@ -3169,7 +3254,11 @@ mod stale_anchor_fence {
                 command,
                 None,
                 command_is_select,
-                if command_is_select { "select" } else { "reconcile" },
+                if command_is_select {
+                    "select"
+                } else {
+                    "reconcile"
+                },
                 0,
                 0,
                 seq,
@@ -3229,7 +3318,11 @@ mod stale_anchor_fence {
 
         let verdict = fixture.select_home();
         let operation = applied_operation(&verdict);
-        assert_eq!(server.attempts(), 1, "exactly the provisional target probes");
+        assert_eq!(
+            server.attempts(),
+            1,
+            "exactly the provisional target probes"
+        );
 
         let transfer = fixture
             .reply_transfer_to_home()
@@ -3257,7 +3350,10 @@ mod stale_anchor_fence {
         assert_eq!(pinned.generation, OWNER_GENERATION);
 
         let engine = fixture.session.engine_mut();
-        assert!(engine.state_revision() > before_revision, "core adopted once");
+        assert!(
+            engine.state_revision() > before_revision,
+            "core adopted once"
+        );
         assert_eq!(
             engine.logical_view(&fixture.output.0),
             Some(fixture.home_logical.0.clone()),
@@ -3377,16 +3473,9 @@ mod stale_anchor_fence {
         );
     }
 
-    fn assert_refused_without_adoption(
-        mut fixture: Fixture,
-        server: OwnerServer,
-        label: &str,
-    ) {
+    fn assert_refused_without_adoption(mut fixture: Fixture, server: OwnerServer, label: &str) {
         let before_revision = fixture.session.engine_mut().state_revision();
-        let before_view = fixture
-            .session
-            .engine_mut()
-            .logical_view(&fixture.output.0);
+        let before_view = fixture.session.engine_mut().logical_view(&fixture.output.0);
         let refused_before = fixture
             .shared
             .lock()
@@ -3395,9 +3484,16 @@ mod stale_anchor_fence {
             .input_select_refused;
 
         let verdict = fixture.select_home();
-        assert_eq!(server.attempts(), 1, "{label}: the exact target was read once");
+        assert_eq!(
+            server.attempts(),
+            1,
+            "{label}: the exact target was read once"
+        );
         match verdict {
-            DispatchVerdict::Refused { token, select_operation } => {
+            DispatchVerdict::Refused {
+                token,
+                select_operation,
+            } => {
                 assert_eq!(token, "refused-select-stale-detached-anchor", "{label}");
                 assert!(select_operation.is_none(), "{label}: never binds a plan");
             }
@@ -3476,12 +3572,10 @@ mod stale_anchor_fence {
             retained: RetainedFullscreenRead::NotAttempted,
         });
         assert!(
-            apply_roster_covering(&mut fixture.retained, PID, &parked, &fixture.ctx)
-                .is_empty()
+            apply_roster_covering(&mut fixture.retained, PID, &parked, &fixture.ctx).is_empty()
         );
         assert!(
-            rehydrate_cg_alive(&mut fixture.retained, PID, &parked, &fixture.ctx, true)
-                .is_empty()
+            rehydrate_cg_alive(&mut fixture.retained, PID, &parked, &fixture.ctx, true).is_empty()
         );
         assert_eq!(
             fixture.retained.apps[&PID].roster[&W0].detached_membership,
@@ -3581,20 +3675,14 @@ mod stale_anchor_fence {
         .expect("native context reports");
 
         let before_revision = fixture.session.engine_mut().state_revision();
-        let before_view = fixture
-            .session
-            .engine_mut()
-            .logical_view(&fixture.output.0);
+        let before_view = fixture.session.engine_mut().logical_view(&fixture.output.0);
         let before_members = fixture
             .session
             .engine_mut()
             .logical_members(&fixture.output.0, &fixture.home_logical.0);
         let gate = tiler_protocol::world_admission::ProtocolAdmissionGate::new();
-        let checked = gate.dispatch_with_prepare(
-            fixture.session.engine_mut(),
-            &report,
-            &[],
-            |candidate| {
+        let checked =
+            gate.dispatch_with_prepare(fixture.session.engine_mut(), &report, &[], |candidate| {
                 crate::world_dispatch::stale_detached_candidate_guard(
                     candidate.reply.reply(),
                     command_seq,
@@ -3602,8 +3690,7 @@ mod stale_anchor_fence {
                     Some(&proof),
                     None,
                 )
-            },
-        );
+            });
         assert!(checked.is_err(), "a Home/Desktop View is never accepted");
         assert_eq!(
             fixture.session.engine_mut().state_revision(),
@@ -3858,7 +3945,9 @@ mod stale_anchor_fence {
             capabilities,
         )
         .expect("detached capability handshake");
-        session.sequencer().bind_generation(engine.core_generation());
+        session
+            .sequencer()
+            .bind_generation(engine.core_generation());
         *session.engine_mut() = engine;
 
         let mut ctx = two_display_ctx();
@@ -3873,7 +3962,8 @@ mod stale_anchor_fence {
         original.current = false;
         ctx.domains.insert(0, original);
         let output = ctx.domains[0].output.clone();
-        let (fullscreen_width, fullscreen_height) = (ctx.domains[0].bounds.w, ctx.domains[0].bounds.h);
+        let (fullscreen_width, fullscreen_height) =
+            (ctx.domains[0].bounds.w, ctx.domains[0].bounds.h);
         let mut retained = retained_with_roster(PID, OWNER_GENERATION);
         let slot = Arc::new(MembershipProbeSlot::new());
         let shared = dispatch_shared(Arc::clone(&slot), clock);
@@ -3914,9 +4004,7 @@ mod stale_anchor_fence {
             snapshot: crate::runtime_types::ScopedBackendSnapshot,
         ) {
             {
-                let mut guard = shared
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut guard = shared.lock().unwrap_or_else(|poison| poison.into_inner());
                 guard.native_context = Some(Arc::new(ctx.clone()));
                 guard.topology_revision = ctx.revision;
             }
@@ -4062,9 +4150,7 @@ mod stale_anchor_fence {
         // the detached surface as current.
         let native = Arc::new(ctx.clone());
         {
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut guard = shared.lock().unwrap_or_else(|poison| poison.into_inner());
             guard.native_context = Some(Arc::clone(&native));
             guard.topology_revision = ctx.revision;
         }
@@ -4105,9 +4191,7 @@ mod stale_anchor_fence {
         ctx.detached_spaces.insert(DETACHED_SID, (1, true));
         ctx.domains[2].current = false;
         {
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut guard = shared.lock().unwrap_or_else(|poison| poison.into_inner());
             guard.native_context = Some(Arc::new(ctx.clone()));
             guard.topology_revision = ctx.revision;
         }
@@ -4203,15 +4287,25 @@ mod stale_anchor_fence {
             OWNER_GENERATION,
             8,
         );
-        assert!(matches!(verdict, DispatchVerdict::Applied { .. }), "{verdict:?}");
+        assert!(
+            matches!(verdict, DispatchVerdict::Applied { .. }),
+            "{verdict:?}"
+        );
         assert_eq!(currents(&shared), published);
-        let reply = session.sequencer().last_reply().expect("accepted Return reply");
+        let reply = session
+            .sequencer()
+            .last_reply()
+            .expect("accepted Return reply");
         assert_eq!(reply.presentation.foreground, member_id);
         assert_eq!(reply.presentation.suspended_output.as_ref(), Some(&output));
 
         let rows = [
             group_row(GROUP_UUID_B, &[OTHER_SID], OTHER_SID),
-            group_row(GROUP_UUID_A, &[1, HOME_SID, AWAY_SID, DETACHED_SID], DETACHED_SID),
+            group_row(
+                GROUP_UUID_A,
+                &[1, HOME_SID, AWAY_SID, DETACHED_SID],
+                DETACHED_SID,
+            ),
         ];
         let mut user_rows = grouped_user_rows(&rows);
         let pinned = user_rows[1].as_mut().unwrap();
@@ -4244,7 +4338,9 @@ mod stale_anchor_fence {
         let selectable: Vec<_> = projection
             .rows
             .iter()
-            .filter(|row| row.selectable && row.core.as_ref().is_some_and(|row| row.output == output.0))
+            .filter(|row| {
+                row.selectable && row.core.as_ref().is_some_and(|row| row.output == output.0)
+            })
             .map(|row| row.sid)
             .collect();
         assert_eq!(selectable, vec![1, HOME_SID, AWAY_SID]);

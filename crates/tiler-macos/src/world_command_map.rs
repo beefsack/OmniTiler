@@ -1535,7 +1535,10 @@ mod trailing_command_tests {
             claim.select_native_binding, None,
             "unbound spare binds no SID"
         );
-        assert_eq!(claim.select_baseline, Some(crate::runtime_types::SelectPhysical::Desktop(1)));
+        assert_eq!(
+            claim.select_baseline,
+            Some(crate::runtime_types::SelectPhysical::Desktop(1))
+        );
         assert_eq!(
             claim.select_creation_logical.as_deref(),
             Some(spare.as_str())

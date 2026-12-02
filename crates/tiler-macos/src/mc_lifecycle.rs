@@ -1443,8 +1443,17 @@ pub(crate) mod live {
         cleanup: bool,
     ) -> Result<super::PressOutcome, McError> {
         mc_goto_pinned_after(
-            sid, (display_index, pinned_cgid, pinned_uuid), prior, budget, cleanup, || {
-                if cleanup { Ok(()) } else { crate::space_synthetic_gate::require_mc_fallback() }
+            sid,
+            (display_index, pinned_cgid, pinned_uuid),
+            prior,
+            budget,
+            cleanup,
+            || {
+                if cleanup {
+                    Ok(())
+                } else {
+                    crate::space_synthetic_gate::require_mc_fallback()
+                }
             },
             None,
         )
@@ -2882,8 +2891,9 @@ mod tests {
             (Ok(false), Ok(true)),
             (Ok(true), Ok(true)),
         ]);
-        let (outcome, elapsed, sleeps) =
-            run_dual(MC_ACTION_TIMEOUT_MS, || reads.pop_front().expect("scripted read"));
+        let (outcome, elapsed, sleeps) = run_dual(MC_ACTION_TIMEOUT_MS, || {
+            reads.pop_front().expect("scripted read")
+        });
         outcome.expect("AX presence authorizes readiness");
         assert_eq!(elapsed, 500);
         assert_eq!(sleeps, [250, 250]);
@@ -2892,8 +2902,7 @@ mod tests {
     #[test]
     fn dual_source_open_refuses_cg_only_and_read_errors_at_the_action_deadline() {
         assert_eq!(MC_ACTION_TIMEOUT_MS, 8_000);
-        let (outcome, elapsed, sleeps) =
-            run_dual(MC_ACTION_TIMEOUT_MS, || (Ok(false), Ok(true)));
+        let (outcome, elapsed, sleeps) = run_dual(MC_ACTION_TIMEOUT_MS, || (Ok(false), Ok(true)));
         let error = outcome.expect_err("CG presence alone never authorizes the press");
         assert_eq!(elapsed, MC_ACTION_TIMEOUT_MS);
         assert_eq!(sleeps.len(), 32);

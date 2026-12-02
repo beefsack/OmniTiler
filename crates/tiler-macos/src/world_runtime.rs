@@ -955,15 +955,11 @@ impl WorldSession {
         let Some(target_output) = target_output else {
             return;
         };
-        let transfer = self
-            .engine
-            .retained_transfers()
-            .into_iter()
-            .find(|target| {
-                target.operation_id == operation_id
-                    && target.target_output == *target_output
-                    && matches!(target.kind, tiler_core::world_report::TransferKind::View)
-            });
+        let transfer = self.engine.retained_transfers().into_iter().find(|target| {
+            target.operation_id == operation_id
+                && target.target_output == *target_output
+                && matches!(target.kind, tiler_core::world_report::TransferKind::View)
+        });
         let Some(transfer) = transfer else {
             return;
         };
@@ -1220,7 +1216,8 @@ impl WorldSession {
             && self.engine.capabilities().is_some_and(|cap| {
                 cap.detached_fullscreen_view
                     && cap.host_owned
-                    && cap.native_selector_scope == tiler_core::connection::NativeSelectorScope::PerOutput
+                    && cap.native_selector_scope
+                        == tiler_core::connection::NativeSelectorScope::PerOutput
             })
     }
 
@@ -1666,13 +1663,13 @@ pub(crate) fn build_dispatch_report(
                 && let Some(entry) = app.roster.get(&injection.wid)
                 && entry.excluded.is_none()
                 && entry.observed.is_some_and(|obs| obs.fullscreen)
-                && entry.detached_membership
-                    == Some((injection.stale_revision, injection.surface))
+                && entry.detached_membership == Some((injection.stale_revision, injection.surface))
                 && injection.stale_revision != ctx.revision
-                && let Some(native_home) = session.engine_mut().native_selection_binding(&injection.home)
+                && let Some(native_home) = session
+                    .engine_mut()
+                    .native_selection_binding(&injection.home)
                 && let Some(domain) = ctx.domains.iter().find(|domain| {
-                    domain.output == injection.home.output
-                        && domain.workspace.0 == native_home
+                    domain.output == injection.home.output && domain.workspace.0 == native_home
                 })
                 && ctx.detached_owner(injection.surface) == Some(domain.cg_id)
                 && injection.detached.output == injection.home.output
@@ -2306,14 +2303,7 @@ mod tests {
             w: 10,
             h: 10,
         };
-        track_write(
-            &mut session,
-            1001,
-            7,
-            "1001_2",
-            target,
-            Some("op-2"),
-        );
+        track_write(&mut session, 1001, 7, "1001_2", target, Some("op-2"));
         assert!(session.spend_frame_op("op-2"));
         assert!(session.frame_op_spent("op-2"));
         assert_eq!(session.pending_writes.len(), 1);

@@ -2904,9 +2904,7 @@ mod arrival_capture_dedupe_tests {
 
         // Unknown owner (no live app record for the pid) refuses.
         assert!(
-            probe
-                .read_membership("9999_7", 1, 3)
-                .is_err(),
+            probe.read_membership("9999_7", 1, 3).is_err(),
             "a bare pid with no live AX owner never proves"
         );
         assert!(

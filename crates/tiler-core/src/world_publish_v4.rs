@@ -190,9 +190,13 @@ impl WorldTransaction<'_> {
         }
         if self.connection.detached_fullscreen_view() {
             for row in &mut windows {
-                if !self.world.staged.facts.get(&row.lifetime).is_some_and(|fact| {
-                    fact.detached_surface.is_some()
-                }) {
+                if !self
+                    .world
+                    .staged
+                    .facts
+                    .get(&row.lifetime)
+                    .is_some_and(|fact| fact.detached_surface.is_some())
+                {
                     continue;
                 }
                 use crate::world_report::{ScopeAuthority, StateProperty};

@@ -265,9 +265,7 @@ fn write_detached_destination<S: ReplySink>(
             Ok(())
         }
         Some(destination) => sink.write_object(|obj| {
-            obj.field("surface", |s| {
-                write_detached_ref(s, &destination.surface)
-            })?;
+            obj.field("surface", |s| write_detached_ref(s, &destination.surface))?;
             obj.field_str("member", &destination.member.0)
         }),
     }

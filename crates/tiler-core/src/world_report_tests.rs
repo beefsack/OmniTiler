@@ -32,7 +32,6 @@ fn native_view_ref(output: &str, workspace: &str) -> ViewRef {
     }
 }
 
-
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect { x, y, w, h }
 }
@@ -1132,15 +1131,17 @@ fn v4_held_state_attempt_cap_counts_valid_plus_held_rows() {
         .collect();
     report.held_attempts.push(held_state_attempt_row(
         MAX_WORLD_STATE_ATTEMPTS - 1,
-        vec!["win-held".to_owned(), StateProperty::Sticky.as_str().to_owned()],
+        vec![
+            "win-held".to_owned(),
+            StateProperty::Sticky.as_str().to_owned(),
+        ],
     ));
     assert!(validate_report_v4_reason(&report).is_none());
 
     // Even a hold without a carried identity counts toward the cap.
-    report.held_attempts.push(held_state_attempt_row(
-        MAX_WORLD_STATE_ATTEMPTS,
-        Vec::new(),
-    ));
+    report
+        .held_attempts
+        .push(held_state_attempt_row(MAX_WORLD_STATE_ATTEMPTS, Vec::new()));
     assert_eq!(validate_report_v4_reason(&report), Some("section-over-cap"));
 }
 

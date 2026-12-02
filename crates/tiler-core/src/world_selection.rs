@@ -60,7 +60,8 @@ use crate::world_focus::{FocusVerdict, classify_focus_feedback};
 use crate::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, DetachedDestination, EffectKind, FocusFeedback,
     HeldScreenRow, HoldReason, OneShotEffect, ScopeAuthority, ScreenReport, SwitchEvent,
-    SwitchFocus, SwitchOutcome, TransferKind, ViewRef, VisibilityTarget, WindowDesire, WorldCommand,
+    SwitchFocus, SwitchOutcome, TransferKind, ViewRef, VisibilityTarget, WindowDesire,
+    WorldCommand,
 };
 use crate::world_transaction::WorldTransaction;
 
@@ -640,20 +641,23 @@ impl WorldTransaction<'_> {
             // planned output is still pending. This guard runs before the
             // legacy effect-gated departing-echo and key-only removal
             // branches below.
-            let planned_pending = self
-                .world
-                .settlement
-                .retained_selection
-                .values()
-                .any(|binding| {
-                    let detached_family = binding
-                        .view_targets
-                        .values()
-                        .any(|target| target.detached_destination.is_some());
-                    binding.view_targets.contains_key(output)
-                        && detached_family
-                        && binding.view_targets.values().any(|target| target.is_pending())
-                });
+            let planned_pending =
+                self.world
+                    .settlement
+                    .retained_selection
+                    .values()
+                    .any(|binding| {
+                        let detached_family = binding
+                            .view_targets
+                            .values()
+                            .any(|target| target.detached_destination.is_some());
+                        binding.view_targets.contains_key(output)
+                            && detached_family
+                            && binding
+                                .view_targets
+                                .values()
+                                .any(|target| target.is_pending())
+                    });
             if planned_pending {
                 continue;
             }
@@ -800,7 +804,10 @@ impl WorldTransaction<'_> {
                     .values()
                     .any(|target| target.detached_destination.is_some());
                 if detached_family
-                    && binding.view_targets.values().any(|target| target.is_pending())
+                    && binding
+                        .view_targets
+                        .values()
+                        .any(|target| target.is_pending())
                 {
                     return false;
                 }
@@ -2006,7 +2013,9 @@ impl WorldTransaction<'_> {
                 let attempt = latched
                     .get(&out)
                     .and_then(PropertyAttempt::as_view)
-                    .or_else(|| self.fresh_view_attempt(&parent_op, &out, &target.home.workspace.0));
+                    .or_else(|| {
+                        self.fresh_view_attempt(&parent_op, &out, &target.home.workspace.0)
+                    });
                 let verdict = self.selection_view_verdict(&out, &target, attempt);
                 (verdict != ViewTargetVerdict::Pending).then_some((out, verdict))
             })
@@ -2211,8 +2220,7 @@ impl WorldTransaction<'_> {
             return;
         }
         for (out, target) in &binding.view_targets {
-            if target.detached_destination.is_none()
-                || target.verdict == ViewTargetVerdict::Pending
+            if target.detached_destination.is_none() || target.verdict == ViewTargetVerdict::Pending
             {
                 continue;
             }
@@ -2384,9 +2392,8 @@ impl WorldTransaction<'_> {
                 &self.world.staged.held_screens,
             );
             let displaced = &self.world.workspace.displaced;
-            let is_live = |output: &OutputId| {
-                live.contains(output) || displaced.contains_key(&output.0)
-            };
+            let is_live =
+                |output: &OutputId| live.contains(output) || displaced.contains_key(&output.0);
             // True output loss retires only that output's frozen view
             // obligation: live siblings keep theirs and the shared terminal
             // never waits on a lost sibling. An effectless binding whose

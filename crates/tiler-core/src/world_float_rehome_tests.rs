@@ -236,10 +236,7 @@ fn float_rehome_occupied_destination_crossing_adopts_without_write() {
     let base = float_placement(&settlements);
     let mut settled = roster();
     settled[0] = with_rect(plain("win-a", "out-a", 0), base);
-    accepted(
-        &mut engine,
-        &report_two(3, settled, "win-a"),
-    );
+    accepted(&mut engine, &report_two(3, settled, "win-a"));
     assert_eq!(
         engine
             .world

@@ -24,9 +24,9 @@ use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     ArrivalBracket, ArrivalLocation, AuthorityScope, FocusFeedback, FrameSetter, HeldScreenRow,
     HeldWindowRow, LastWritePath, MemberAttempt, OneShotEffect, PresentationRowV4, RowDiagnostic,
-    RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, SwitchFocus, SwitchOutcome,
+    RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, SwitchFocus, SwitchOutcome, ViewRef,
     VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, ViewRef, WorkspaceRef, WorldCommand, WorldReportV4,
+    WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
 };
 use crate::world_v4_support_tests::empty_ingress;
 
@@ -6825,7 +6825,6 @@ fn native_view_ref(workspace: &str) -> ViewRef {
         workspace: crate::ids::NativeWorkspaceId::parse(workspace).expect("native id"),
     }
 }
-
 
 /// Managed host-owned member fact: ordinary top-level window with a native
 /// desktop receipt. Off-desktop members carry unreadable pre-arrival

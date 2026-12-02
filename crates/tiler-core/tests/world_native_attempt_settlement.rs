@@ -67,7 +67,7 @@ use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
     FrameSetter, MemberAttempt, NativeCreationAttempt, NativeObservation, NativeOccupancy,
-    ScreenReport, ViewAttempt, WORLD_CONTRACT_VERSION_V4, ViewRef, WorkspaceRef, WorldCommand,
+    ScreenReport, ViewAttempt, ViewRef, WORLD_CONTRACT_VERSION_V4, WorkspaceRef, WorldCommand,
     WorldReportV4,
 };
 

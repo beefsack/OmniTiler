@@ -602,7 +602,14 @@ fn assert_native_hold(
     assert_eq!(held.diagnostic.id.as_deref(), Some(out), "{}", fixture.id);
     let expected = expected_fields(
         row,
-        &["out", "order", "current", "occupancy", "currentKnown", "detachedCurrent"],
+        &[
+            "out",
+            "order",
+            "current",
+            "occupancy",
+            "currentKnown",
+            "detachedCurrent",
+        ],
     );
     let fields = decoded
         .residual

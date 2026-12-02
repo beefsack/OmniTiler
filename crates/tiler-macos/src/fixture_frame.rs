@@ -586,7 +586,9 @@ fn run_fixture_frame_write_impl(
         .then(|| CooperativeBound::start(HARD_LIMIT));
     let check_bound = |stage: &str| -> Result<(), (i32, String)> {
         if let Some(bound) = cooperative {
-            bound.check(stage).map_err(|error| refuse("deadline", error))?;
+            bound
+                .check(stage)
+                .map_err(|error| refuse("deadline", error))?;
         }
         Ok(())
     };
@@ -1313,7 +1315,10 @@ mod tests {
         let err = bound
             .check_at(at(60), "worker-spawn")
             .expect_err("the bound refuses at expiry");
-        assert!(err.contains("cooperative 60s deadline"), "unexpected: {err}");
+        assert!(
+            err.contains("cooperative 60s deadline"),
+            "unexpected: {err}"
+        );
         assert!(err.contains("worker-spawn"), "unexpected: {err}");
         assert!(err.contains("no hard-exit watchdog"), "unexpected: {err}");
         assert!(bound.check_at(at(61), "after-worker").is_err());

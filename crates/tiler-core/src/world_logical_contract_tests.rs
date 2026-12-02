@@ -5915,15 +5915,18 @@ fn floating_select_refusal_settles_to_observed_preserving_logical() {
                     disposition: crate::world_report::FrameSetter::Refused,
                     pre: Some(crate::world_report::ViewRef::Native {
                         output: OutputId("out-a".to_owned()),
-                        workspace: crate::ids::NativeWorkspaceId::parse(&current).expect("native id"),
+                        workspace: crate::ids::NativeWorkspaceId::parse(&current)
+                            .expect("native id"),
                     }),
                     post: Some(crate::world_report::ViewRef::Native {
                         output: OutputId("out-a".to_owned()),
-                        workspace: crate::ids::NativeWorkspaceId::parse(&current).expect("native id"),
+                        workspace: crate::ids::NativeWorkspaceId::parse(&current)
+                            .expect("native id"),
                     }),
                     baseline: Some(crate::world_report::ViewRef::Native {
                         output: OutputId("out-a".to_owned()),
-                        workspace: crate::ids::NativeWorkspaceId::parse(&target).expect("native id"),
+                        workspace: crate::ids::NativeWorkspaceId::parse(&target)
+                            .expect("native id"),
                     }),
                     attempt_ms: 4,
                     post_member: None,

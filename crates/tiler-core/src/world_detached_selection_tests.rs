@@ -44,13 +44,8 @@ fn detached_engine(shared: bool) -> WorldEngine {
     } else {
         Vec::new()
     };
-    WorldEngine::new_test_bound_with_initial_settings(
-        "gen-1",
-        "adapter-1",
-        detached_caps(),
-        values,
-    )
-    .expect("generation")
+    WorldEngine::new_test_bound_with_initial_settings("gen-1", "adapter-1", detached_caps(), values)
+        .expect("generation")
 }
 
 /// Host-owned engine with the detached fullscreen view capability toggled
@@ -446,7 +441,10 @@ fn settlement_branch_a_exact_current_proves_and_gap_holds() {
     assert_eq!(event.operation_id, "op-10");
     assert_eq!(event.outcome, crate::world_report::SwitchOutcome::Complete);
     assert_eq!(event.focus, crate::world_report::SwitchFocus::Unproven);
-    assert!(view_flights(&engine).is_empty(), "terminal retires the flight");
+    assert!(
+        view_flights(&engine).is_empty(),
+        "terminal retires the flight"
+    );
 
     // A read gap is never a departure and never proof.
     let mut gap = detached_engine(false);
@@ -489,8 +487,16 @@ fn settlement_branch_a_exact_current_proves_and_gap_holds() {
 
     // Wrong surface and wrong member are also not proof.
     for (window, native, label) in [
-        ("win-fs", detached_row("out-a", &["n-home", "n-away"], "surf-other"), "wrong surface"),
-        ("win-fs", detached_row("out-a", &["n-home", "n-away"], "surf-away"), "wrong member"),
+        (
+            "win-fs",
+            detached_row("out-a", &["n-home", "n-away"], "surf-other"),
+            "wrong surface",
+        ),
+        (
+            "win-fs",
+            detached_row("out-a", &["n-home", "n-away"], "surf-away"),
+            "wrong member",
+        ),
     ] {
         let mut wrong = detached_engine(false);
         seed_home_scene(&mut wrong, "ws-home");
@@ -570,7 +576,10 @@ fn settlement_branch_b_correlated_post_and_member_proves_only_exactly() {
     );
 
     // A null or different postMember withholds proof.
-    for (post_member, label) in [(None, "null postMember"), (Some("win-other"), "wrong member")] {
+    for (post_member, label) in [
+        (None, "null postMember"),
+        (Some("win-other"), "wrong member"),
+    ] {
         let mut held_engine = detached_engine(false);
         select(&mut held_engine);
         let mut held_report = observation_report(
@@ -771,7 +780,11 @@ fn shared_detached_siblings_settle_independently() {
             ],
         ),
     );
-    assert_eq!(done.switch_settled.len(), 1, "both siblings prove: {done:?}");
+    assert_eq!(
+        done.switch_settled.len(),
+        1,
+        "both siblings prove: {done:?}"
+    );
     assert_eq!(
         done.switch_settled[0].outcome,
         crate::world_report::SwitchOutcome::Complete
@@ -795,7 +808,10 @@ fn lost_output_retires_only_its_target_and_rekeys_to_a_live_sibling() {
             vec![native_row("out-b", &["n-home", "n-away"], "n-home")],
         ),
     );
-    assert!(lost.switch_settled.is_empty(), "no terminal on the loss report");
+    assert!(
+        lost.switch_settled.is_empty(),
+        "no terminal on the loss report"
+    );
     assert!(
         !engine
             .world
@@ -912,10 +928,11 @@ fn seed_swap_scene(
     // the empty scene omits membership entirely.
     if let Some(output) = detached_output {
         member(engine, "win-fs", output, "ws-b");
-        engine.world.focus.last_active_window.insert(
-            key(output, "ws-b"),
-            WindowId("win-fs".to_owned()),
-        );
+        engine
+            .world
+            .focus
+            .last_active_window
+            .insert(key(output, "ws-b"), WindowId("win-fs".to_owned()));
     }
 }
 
@@ -952,7 +969,10 @@ fn global_unique_fallthrough_is_detached_eligible() {
     let mut engine = global_unique_engine();
     seed_swap_scene(&mut engine, "ws-a", "ws-a", Some("out-a"));
     member(&mut engine, "win-a", "out-a", "ws-a");
-    let reply = accepted(&mut engine, &swap_report(11, swap_windows("out-a"), "n-a", "n-a"));
+    let reply = accepted(
+        &mut engine,
+        &swap_report(11, swap_windows("out-a"), "n-a", "n-a"),
+    );
     assert_eq!(
         reply
             .transfers
@@ -972,7 +992,10 @@ fn global_unique_planned_swaps_never_emit_a_detached_destination() {
     let mut engine = global_unique_engine();
     seed_swap_scene(&mut engine, "ws-a", "ws-b", Some("out-b"));
     member(&mut engine, "win-a", "out-a", "ws-a");
-    let swapped = accepted(&mut engine, &swap_report(11, swap_windows("out-b"), "n-a", "n-b"));
+    let swapped = accepted(
+        &mut engine,
+        &swap_report(11, swap_windows("out-b"), "n-a", "n-b"),
+    );
     assert_eq!(
         engine.world.workspace.views.get("out-a"),
         Some(&"ws-b".to_owned()),
@@ -983,7 +1006,11 @@ fn global_unique_planned_swaps_never_emit_a_detached_destination() {
         Some(&"ws-a".to_owned()),
         "the stateful swap moved the prior view"
     );
-    assert_eq!(view_flights(&engine).len(), 1, "the swap retains one view flight");
+    assert_eq!(
+        view_flights(&engine).len(),
+        1,
+        "the swap retains one view flight"
+    );
     assert!(
         swapped
             .transfers
@@ -1004,7 +1031,10 @@ fn global_unique_planned_swaps_never_emit_a_detached_destination() {
     // mapping-only branch keeps the plain view flight.
     let mut empty = global_unique_engine();
     seed_swap_scene(&mut empty, "ws-a", "ws-b", None);
-    let swapped = accepted(&mut empty, &swap_report(11, swap_windows("out-b"), "n-a", "n-b"));
+    let swapped = accepted(
+        &mut empty,
+        &swap_report(11, swap_windows("out-b"), "n-a", "n-b"),
+    );
     assert_eq!(
         empty.world.workspace.views.get("out-a"),
         Some(&"ws-b".to_owned()),
@@ -1041,14 +1071,7 @@ fn global_unique_planned_swaps_never_emit_a_detached_destination() {
 fn physical_current_ref_is_typed_and_gaps_are_unknown() {
     let mut engine = detached_engine(false);
     let stage = |engine: &mut WorldEngine, row: NativeObservation| {
-        let mut report = report(
-            1,
-            1,
-            vec![screen("out-a", 0)],
-            Vec::new(),
-            None,
-            None,
-        );
+        let mut report = report(1, 1, vec![screen("out-a", 0)], Vec::new(), None, None);
         report.native = vec![row];
         engine.tx(|tx| tx.stage_facts_v4(&report));
     };
@@ -1071,10 +1094,7 @@ fn physical_current_ref_is_typed_and_gaps_are_unknown() {
         engine.tx(|tx| tx.physical_current_ref(&out("out-a"))),
         Some(ViewRef::Detached(detached_ref("out-a", "surf-away")))
     );
-    stage(
-        &mut engine,
-        gap_row("out-a", &["n-home", "n-away"]),
-    );
+    stage(&mut engine, gap_row("out-a", &["n-home", "n-away"]));
     assert_eq!(
         engine.tx(|tx| tx.physical_current_ref(&out("out-a"))),
         None,
@@ -1124,7 +1144,10 @@ fn two_detached_members_return_to_the_remembered_member() {
         "the remembered member wins over WindowId order"
     );
     assert_eq!(destination.surface, detached_ref("out-a", "surf-b"));
-    assert!(reply.focus_request.is_none(), "detached return is focusless");
+    assert!(
+        reply.focus_request.is_none(),
+        "detached return is focusless"
+    );
 }
 
 #[test]
@@ -1158,9 +1181,15 @@ fn remembered_desktop_member_never_diverts_to_a_detached_member() {
         ),
     );
     let flights = view_flights(&engine);
-    assert_eq!(flights.len(), 1, "ordinary Desktop view flight: {flights:?}");
+    assert_eq!(
+        flights.len(),
+        1,
+        "ordinary Desktop view flight: {flights:?}"
+    );
     assert!(
-        flights.iter().all(|flight| flight.detached_destination.is_none()),
+        flights
+            .iter()
+            .all(|flight| flight.detached_destination.is_none()),
         "the remembered Desktop member never diverts to the detached sibling"
     );
 }
@@ -1191,9 +1220,15 @@ fn absent_remembered_focus_never_diverts_to_sorted_member() {
         ),
     );
     let flights = view_flights(&engine);
-    assert_eq!(flights.len(), 1, "ordinary Desktop view flight: {flights:?}");
+    assert_eq!(
+        flights.len(),
+        1,
+        "ordinary Desktop view flight: {flights:?}"
+    );
     assert!(
-        flights.iter().all(|flight| flight.detached_destination.is_none()),
+        flights
+            .iter()
+            .all(|flight| flight.detached_destination.is_none()),
         "no remembered focus must not pick a fullscreen member by WindowId order"
     );
 }

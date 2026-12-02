@@ -47,7 +47,9 @@ impl SelectionViewPlan {
     /// selected logical home. Such a plan forces the whole binding
     /// focusless.
     fn has_detached(&self) -> bool {
-        self.targets.values().any(|target| target.destination.is_some())
+        self.targets
+            .values()
+            .any(|target| target.destination.is_some())
     }
 
     /// The frozen detached destination for one output, if the plan named
@@ -654,7 +656,10 @@ impl WorldTransaction<'_> {
                         .views
                         .insert(output.0.clone(), workspace.to_owned());
                     if let Some(ring) = self.world.workspace.mapping.get(&output.0) {
-                        self.world.workspace.history.observe(&output.0, workspace, ring);
+                        self.world
+                            .workspace
+                            .history
+                            .observe(&output.0, workspace, ring);
                     }
                 }
             } else if let Some(destination) = plan.detached_for(output) {
@@ -894,11 +899,7 @@ impl WorldTransaction<'_> {
     /// current on a uniquely grounded member records the redundant no-op.
     /// Born, staged-fallback, cross-output, and arbitrary candidates never
     /// enter the plan, and a later report can never add or retarget it.
-    fn selection_view_plan(
-        &self,
-        affected: &[OutputId],
-        workspace: &str,
-    ) -> SelectionViewPlan {
+    fn selection_view_plan(&self, affected: &[OutputId], workspace: &str) -> SelectionViewPlan {
         let mut plan = SelectionViewPlan::default();
         if !self.connection.detached_fullscreen_view()
             || !self.connection.host_owned_workspace_domains()
@@ -943,9 +944,9 @@ impl WorldTransaction<'_> {
                     // absent, or ineligible): never divert. A fresh current
                     // that already reads a uniquely grounded member for the
                     // same home is the redundant no-op.
-                    match current_detached.and_then(|surface| {
-                        self.unique_detached_member_on(surface, output, &home)
-                    }) {
+                    match current_detached
+                        .and_then(|surface| self.unique_detached_member_on(surface, output, &home))
+                    {
                         Some((window, surface)) => (
                             Some(crate::world_report::DetachedDestination {
                                 surface,

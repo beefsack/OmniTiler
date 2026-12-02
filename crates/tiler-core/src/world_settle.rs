@@ -527,8 +527,7 @@ impl WorldTransaction<'_> {
         let crate::world_report::ViewRef::Native { workspace, .. } = &current else {
             return None;
         };
-        let preimage =
-            self.selection_view_preimage(&retained.target.operation_id, output)?;
+        let preimage = self.selection_view_preimage(&retained.target.operation_id, output)?;
         if current == preimage {
             return None;
         }
@@ -702,10 +701,7 @@ impl WorldTransaction<'_> {
                             continue;
                         }
                     } else {
-                        self.adopt_observed_logical_view(
-                            &retained.target.target_output,
-                            &logical,
-                        );
+                        self.adopt_observed_logical_view(&retained.target.target_output, &logical);
                     }
                     superseded.push((
                         retained.target.target_output.clone(),

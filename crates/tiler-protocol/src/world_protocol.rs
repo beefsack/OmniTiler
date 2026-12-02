@@ -88,22 +88,22 @@ use tiler_core::world_report::{
     ActivationPolicy, AfterShown, AfterShownMember, AfterShownScope, ArrivalBracket,
     ArrivalLocation, AttemptLaneV4, AuthorityScope, BorderHideReasonV4, BorderPresentationV4,
     CommandRejectKind, DetachedDestination, DetachedRef, DragPreviewV4, FloatOrigin, FocusChange,
-    FocusChanges,
-    FocusDirectionalSubject, FocusFeedback, FocusRequest, FocusRequestCause, FrameWitness,
-    FullscreenOwner, HeldAttemptRow, HeldNativeRow, HeldPresentationRow, HeldScreenRow,
-    HeldWindowRow, HoldReason, IntentDesire, IntentRecord, MAX_FOCUS_CHANGES, MAX_FOCUS_DEPARTING,
-    MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS, MAX_INTENT_DESIRED, MAX_INTENT_RECORDS,
-    MAX_REPLY_DIAGNOSTICS, MAX_REPLY_NATIVE_CREATIONS, MAX_REPLY_OPERATIONS, MAX_REPLY_OUTPUTS,
-    MAX_REPLY_SCOPES, MAX_REPLY_SWITCH_EVENTS, MAX_REPLY_TRANSFERS, MAX_REPLY_WINDOWS,
-    MAX_REPLY_WORKSPACES, MAX_STATE_TARGETS_PER_WINDOW, NativeCreationDesire, NativeObservation,
-    NativeWorkspaceFact, OperationEvent, OperationKind, OperationOutcome, OutputDesire,
-    OutputIdentity, PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4,
-    RenderTarget, RendererInput, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
-    ScopeAuthority, ScopeStatus, ScreenReport, StateProperty, StateTarget, SwitchEvent,
-    SwitchFocus, SwitchOutcome, TilingMode, TransferKind, TransferTargetV4, VisibilityFact,
-    VisibilityReason, VisibilitySample, VisibilityTarget, WarpRequest, WindowDesire, WindowFact,
-    WindowType, WorkspaceDesire, WorkspaceRef, WorldCommand, WorldPresentationV4, WorldReplyV4,
-    WorldReportV4, check_screen_structure, check_window_structure, ViewRef,
+    FocusChanges, FocusDirectionalSubject, FocusFeedback, FocusRequest, FocusRequestCause,
+    FrameWitness, FullscreenOwner, HeldAttemptRow, HeldNativeRow, HeldPresentationRow,
+    HeldScreenRow, HeldWindowRow, HoldReason, IntentDesire, IntentRecord, MAX_FOCUS_CHANGES,
+    MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS,
+    MAX_INTENT_DESIRED, MAX_INTENT_RECORDS, MAX_REPLY_DIAGNOSTICS, MAX_REPLY_NATIVE_CREATIONS,
+    MAX_REPLY_OPERATIONS, MAX_REPLY_OUTPUTS, MAX_REPLY_SCOPES, MAX_REPLY_SWITCH_EVENTS,
+    MAX_REPLY_TRANSFERS, MAX_REPLY_WINDOWS, MAX_REPLY_WORKSPACES, MAX_STATE_TARGETS_PER_WINDOW,
+    NativeCreationDesire, NativeObservation, NativeWorkspaceFact, OperationEvent, OperationKind,
+    OperationOutcome, OutputDesire, OutputIdentity, PresentationIngressV4,
+    PresentationPagerFrameV4, PresentationRowV4, RenderTarget, RendererInput, RowDiagnostic,
+    RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScopeStatus, ScreenReport, StateProperty,
+    StateTarget, SwitchEvent, SwitchFocus, SwitchOutcome, TilingMode, TransferKind,
+    TransferTargetV4, ViewRef, VisibilityFact, VisibilityReason, VisibilitySample,
+    VisibilityTarget, WarpRequest, WindowDesire, WindowFact, WindowType, WorkspaceDesire,
+    WorkspaceRef, WorldCommand, WorldPresentationV4, WorldReplyV4, WorldReportV4,
+    check_screen_structure, check_window_structure,
 };
 use tiler_core::world_roster::SharedRosterPlan;
 
@@ -6045,14 +6045,9 @@ fn encode_native_observation_v4(row: &NativeObservation) -> Result<String> {
     // emits (a gap carries no arm, both arms never coexist, and a detached
     // arm is joined to its own output).
     if (row.current_native.is_some() && !row.current_known)
-        || row
-            .detached_current
-            .as_ref()
-            .is_some_and(|reference| {
-                !row.current_known
-                    || row.current_native.is_some()
-                    || reference.output != row.output
-            })
+        || row.detached_current.as_ref().is_some_and(|reference| {
+            !row.current_known || row.current_native.is_some() || reference.output != row.output
+        })
     {
         return Err(snapshot_invalid("native-observation-inconsistent"));
     }

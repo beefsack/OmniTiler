@@ -165,7 +165,9 @@ pub(crate) fn verdict(
     current: &[DisplayPresentation],
 ) -> Result<(), String> {
     if lock != "unlocked" {
-        return Err(format!("session lock is {lock}; shell presentation unprovable"));
+        return Err(format!(
+            "session lock is {lock}; shell presentation unprovable"
+        ));
     }
     match mission_control {
         Ok(true) => {}
@@ -195,7 +197,12 @@ pub(crate) fn verdict(
                 now.uuid, base.cg_id, now.cg_id
             ));
         }
-        let at = || format!("display row {} (cg {}, uuid {})", now.row, now.cg_id, now.uuid);
+        let at = || {
+            format!(
+                "display row {} (cg {}, uuid {})",
+                now.row, now.cg_id, now.uuid
+            )
+        };
         if let Some((role, _)) = now
             .roles()
             .into_iter()
@@ -544,14 +551,50 @@ mod tests {
         let base = [healthy(0, 1, "uuid-1")];
         for (wallpaper, finder, menubar, setup_ok, teardown_ok) in [
             // Healthy mismatch: the owned Space presented Finder first.
-            (ShellState::Offscreen, ShellState::Onscreen, ShellState::Onscreen, true, false),
-            (ShellState::Onscreen, ShellState::Offscreen, ShellState::Onscreen, true, false),
-            (ShellState::Onscreen, ShellState::Onscreen, ShellState::Onscreen, true, true),
+            (
+                ShellState::Offscreen,
+                ShellState::Onscreen,
+                ShellState::Onscreen,
+                true,
+                false,
+            ),
+            (
+                ShellState::Onscreen,
+                ShellState::Offscreen,
+                ShellState::Onscreen,
+                true,
+                false,
+            ),
+            (
+                ShellState::Onscreen,
+                ShellState::Onscreen,
+                ShellState::Onscreen,
+                true,
+                true,
+            ),
             // Dock-only blackout: neither desktop surface is present.
-            (ShellState::Offscreen, ShellState::Offscreen, ShellState::Onscreen, false, false),
-            (ShellState::Absent, ShellState::Absent, ShellState::Onscreen, false, false),
+            (
+                ShellState::Offscreen,
+                ShellState::Offscreen,
+                ShellState::Onscreen,
+                false,
+                false,
+            ),
+            (
+                ShellState::Absent,
+                ShellState::Absent,
+                ShellState::Onscreen,
+                false,
+                false,
+            ),
             // The baseline menu bar was onscreen and must stay onscreen.
-            (ShellState::Offscreen, ShellState::Onscreen, ShellState::Offscreen, false, false),
+            (
+                ShellState::Offscreen,
+                ShellState::Onscreen,
+                ShellState::Offscreen,
+                false,
+                false,
+            ),
         ] {
             let current = [display(0, 1, "uuid-1", wallpaper, finder, menubar)];
             let setup = assess(Checkpoint::PostSetup, &base, &current);
@@ -602,11 +645,19 @@ mod tests {
         )];
         for (mission_control, expected) in [
             (&Ok(false), "Mission Control is open"),
-            (&Err("AX group unreadable".to_owned()), "AX group unreadable"),
+            (
+                &Err("AX group unreadable".to_owned()),
+                "AX group unreadable",
+            ),
         ] {
-            let refusal =
-                verdict(Checkpoint::PostSetup, "unlocked", mission_control, Some(&base), &now)
-                    .unwrap_err();
+            let refusal = verdict(
+                Checkpoint::PostSetup,
+                "unlocked",
+                mission_control,
+                Some(&base),
+                &now,
+            )
+            .unwrap_err();
             assert!(refusal.contains(expected), "{refusal}");
         }
         // An unreadable current role refuses even when another affirms.
@@ -627,15 +678,9 @@ mod tests {
         );
         for lock in ["locked", "unreadable"] {
             assert!(
-                verdict(
-                    Checkpoint::PostSetup,
-                    lock,
-                    &Ok(true),
-                    Some(&base),
-                    &now
-                )
-                .unwrap_err()
-                .contains(lock)
+                verdict(Checkpoint::PostSetup, lock, &Ok(true), Some(&base), &now)
+                    .unwrap_err()
+                    .contains(lock)
             );
         }
         // Baseline capture refuses an unreadable role before setup starts.

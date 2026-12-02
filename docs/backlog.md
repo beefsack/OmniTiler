@@ -53,8 +53,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 (including Callgrind, C++ ASan/UBSan, `cargo fmt`, `module-boundary`, and
 `*.test.mjs`) and all P0 live bugs fixed with offline regressions.
 
-- **Core P0s & hygiene**:
-  - `[host: any]` Land dedicated `cargo fmt --all` cleanup pass across the workspace.
 - **CI, C++ safety (`D2.1`) & repo hygiene**:
   - `[host: linux]` Update `devenv.nix`: add `valgrind` (hermetic Callgrind report-cost CI) and `glib` (GNOME `glib-compile-schemas`); drop unused `license_finder`.
   - `[host: linux]` Remove owning raw pointers in KDE C++ (`activewindowborder.h`, `unifiedsettings_module.h`) and enable `-DOMNITILER_SANITIZERS=ON` (ASan + UBSan) in `kwin/native-effect/CMakeLists.txt`, `flake.nix`, and `.github/workflows/ci.yml` ([R21 decision](decisions/engine.md#kde-effect-rust-migration-sequence-r21)).

@@ -277,15 +277,14 @@ fn seed_detached_scene(engine: &mut WorldEngine) {
         ("out-a", "n-away", "ws-away"),
         ("out-b", "n-b", "ws-b"),
     ] {
-        engine.world.settlement.native_map.insert(
-            (output.to_owned(), native.to_owned()),
-            workspace.to_owned(),
-        );
+        engine
+            .world
+            .settlement
+            .native_map
+            .insert((output.to_owned(), native.to_owned()), workspace.to_owned());
     }
-    for (window, output, workspace) in [
-        ("win-fs", "out-a", "ws-home"),
-        ("win-c", "out-b", "ws-b"),
-    ] {
+    for (window, output, workspace) in [("win-fs", "out-a", "ws-home"), ("win-c", "out-b", "ws-b")]
+    {
         engine.world.workspace.members.insert(
             WindowId(window.to_owned()),
             MemberState {

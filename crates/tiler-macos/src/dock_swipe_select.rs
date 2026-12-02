@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ffi::{LatchWait, SpaceSelectLatch};
-use crate::space_switch_edges::{GesturePairsOutcome, gesture_payload_allowed, swipe_plan};
 use crate::runtime_types::SelectPhysical;
+use crate::space_switch_edges::{GesturePairsOutcome, gesture_payload_allowed, swipe_plan};
 use crate::workspace_select::{DispatchError, SelectGates, SelectionBackend, SelectionSnapshot};
 
 /// Absolute arrival deadline for one Dock-swipe settlement (ms). Async
@@ -1420,10 +1420,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
         &self,
         before: &SelectionSnapshot,
         destination: SelectPhysical,
-    ) -> Result<
-        Option<crate::fixture_gate::FixtureDetachedRegistration>,
-        DispatchError,
-    > {
+    ) -> Result<Option<crate::fixture_gate::FixtureDetachedRegistration>, DispatchError> {
         let Some(gate) = self.fixture_gate.as_ref() else {
             return Ok(None);
         };
@@ -1446,7 +1443,11 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
         }
         let registration = gate
             .detached_registration()
-            .map_err(|e| DispatchError::refused(format!("fixture detached registration unreadable ({e}); no actuation")))?
+            .map_err(|e| {
+                DispatchError::refused(format!(
+                    "fixture detached registration unreadable ({e}); no actuation"
+                ))
+            })?
             .ok_or_else(|| {
                 DispatchError::refused(
                     "fixture detached registration absent for a detached select; no actuation"
@@ -1766,7 +1767,10 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
     ) -> Result<(), DispatchError> {
         if before.detached.is_none()
             && let SelectPhysical::Desktop(sid) = target
-            && self.fixture_gate.as_ref().is_some_and(|gate| !gate.allows(sid))
+            && self
+                .fixture_gate
+                .as_ref()
+                .is_some_and(|gate| !gate.allows(sid))
         {
             return Err(DispatchError::refused(format!(
                 "fixture gate: select of Space {sid} outside the owned set refused without actuation"

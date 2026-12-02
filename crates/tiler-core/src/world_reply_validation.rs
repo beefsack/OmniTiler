@@ -241,7 +241,9 @@ fn validate_transfer(row: &TransferTargetV4, host: Option<&HostCapabilities>) ->
             || row.command_seq.is_none()
             || destination.surface.output != row.target_output
         {
-            return Err(ReplyValidationError::snapshot("detached-destination-invalid"));
+            return Err(ReplyValidationError::snapshot(
+                "detached-destination-invalid",
+            ));
         }
         check_id(&destination.member.0)?;
         if host.is_some_and(|host| !host.detached_fullscreen_view) {

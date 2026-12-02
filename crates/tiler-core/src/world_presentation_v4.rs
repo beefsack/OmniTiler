@@ -25,8 +25,8 @@ use crate::world_presentation::{
     PresentationUnderlayFound, pager_workspace_label,
 };
 use crate::world_report::{
-    BorderHideReasonV4, BorderPresentationV4, CommandRejectKind, HoldReason,
-    PresentationIngressV4, PresentationRowV4, RenderTarget, RendererInput, WorldPresentationV4,
+    BorderHideReasonV4, BorderPresentationV4, CommandRejectKind, HoldReason, PresentationIngressV4,
+    PresentationRowV4, RenderTarget, RendererInput, WorldPresentationV4,
 };
 
 impl WorldTransaction<'_> {

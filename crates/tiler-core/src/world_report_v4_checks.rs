@@ -19,10 +19,10 @@ use crate::world_report::{
     MAX_WORLD_CLOSED, MAX_WORLD_CREATION_ATTEMPTS, MAX_WORLD_FACTS, MAX_WORLD_FOCUS_FEEDBACK,
     MAX_WORLD_FRAMES, MAX_WORLD_MEMBER_ATTEMPTS, MAX_WORLD_NATIVE, MAX_WORLD_PROPERTY_ATTEMPTS,
     MAX_WORLD_SCREENS, MAX_WORLD_STATE_ATTEMPTS, MAX_WORLD_VIEW_ATTEMPTS,
-    MAX_WORLD_VISIBILITY_ATTEMPTS, PresentationRowV4, RenderTarget, RowDiagnosticKind, StateProperty,
-    VisibilityAttempt, WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef, WorldCommand,
-    WorldReportV4, check_screen_structure, check_window_structure, conflicting_window,
-    gradable_screen, gradable_window, graded_held_row, graded_held_window_row,
+    MAX_WORLD_VISIBILITY_ATTEMPTS, PresentationRowV4, RenderTarget, RowDiagnosticKind,
+    StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef,
+    WorldCommand, WorldReportV4, check_screen_structure, check_window_structure,
+    conflicting_window, gradable_screen, gradable_window, graded_held_row, graded_held_window_row,
     hidden_window_id_violation, valid_command,
 };
 
@@ -190,9 +190,7 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
                 .as_ref()
                 .is_some_and(|win| !win.0.is_empty() && !is_opaque_id(&win.0)),
             crate::world_report::FocusChange::View { out, native } => {
-                !is_opaque_id(&out.0)
-                    || !valid_attempt_view_ref(native)
-                    || native.output() != out
+                !is_opaque_id(&out.0) || !valid_attempt_view_ref(native) || native.output() != out
             }
         })
     {
@@ -869,17 +867,21 @@ fn native_current_conflict(
     native: &crate::world_report::NativeObservation,
     detached_allowed: bool,
 ) -> bool {
-    native.current_native.as_deref().is_some_and(|current| {
-        !native.current_known || !is_opaque_id(current)
-    }) || native.detached_current.as_ref().is_some_and(|detached| {
-        !detached_allowed
-            || detached.output != native.output
-            || !native.current_known
-            || native.current_native.is_some()
-    })
+    native
+        .current_native
+        .as_deref()
+        .is_some_and(|current| !native.current_known || !is_opaque_id(current))
+        || native.detached_current.as_ref().is_some_and(|detached| {
+            !detached_allowed
+                || detached.output != native.output
+                || !native.current_known
+                || native.current_native.is_some()
+        })
 }
 
-fn native_structure_violation(native: &crate::world_report::NativeObservation) -> Option<&'static str> {
+fn native_structure_violation(
+    native: &crate::world_report::NativeObservation,
+) -> Option<&'static str> {
     let mut seen_ids = BTreeSet::new();
     for id in &native.native_order {
         if !is_opaque_id(id) {
@@ -900,7 +902,10 @@ fn native_structure_violation(native: &crate::world_report::NativeObservation) -
         if !seen_occupancy.insert(row.native.as_str()) {
             return Some("duplicate-native-occupancy");
         }
-        if row.count.is_some_and(|count| count > MAX_NATIVE_OCCUPANTS_PER_DESKTOP) {
+        if row
+            .count
+            .is_some_and(|count| count > MAX_NATIVE_OCCUPANTS_PER_DESKTOP)
+        {
             return Some("native-occupancy-invalid");
         }
     }
@@ -922,11 +927,12 @@ fn view_attempt_conflict(
             !valid_attempt_view_ref(reference)
                 || (matches!(reference, ViewRef::Detached(_))
                     && (!detached_allowed || reference.output() != &attempt.target_output))
-        }) || attempt.post_member.as_ref().is_some_and(|member| {
-        attempt.disposition != FrameSetter::Accepted
-            || !matches!(attempt.post.as_ref(), Some(ViewRef::Detached(_)))
-            || !is_opaque_id(&member.0)
-    })
+        })
+        || attempt.post_member.as_ref().is_some_and(|member| {
+            attempt.disposition != FrameSetter::Accepted
+                || !matches!(attempt.post.as_ref(), Some(ViewRef::Detached(_)))
+                || !is_opaque_id(&member.0)
+        })
 }
 
 fn grade_detached_rows_v4(report: &WorldReportV4, detached_allowed: bool) -> Option<WorldReportV4> {
@@ -936,9 +942,8 @@ fn grade_detached_rows_v4(report: &WorldReportV4, detached_allowed: bool) -> Opt
     let native_conflict = |row: &crate::world_report::NativeObservation| {
         native_current_conflict(row, detached_allowed)
     };
-    let attempt_conflict = |row: &crate::world_report::ViewAttempt| {
-        view_attempt_conflict(row, detached_allowed)
-    };
+    let attempt_conflict =
+        |row: &crate::world_report::ViewAttempt| view_attempt_conflict(row, detached_allowed);
     let windows = report.windows.iter().any(window_conflict);
     let native = report.native.iter().any(native_conflict);
     let attempts = report.view_attempts.iter().any(attempt_conflict);
@@ -971,7 +976,9 @@ fn grade_detached_rows_v4(report: &WorldReportV4, detached_allowed: bool) -> Opt
             if graded.cursor.is_some() && graded.cursor_hit.as_ref() == Some(&fact.window) {
                 graded.cursor_hit = None;
             }
-            graded.held_windows.push(graded_held_window_row(fact, ordinal));
+            graded
+                .held_windows
+                .push(graded_held_window_row(fact, ordinal));
             false
         });
         graded.held_windows.sort_by_key(|row| row.ordinal);
@@ -1006,13 +1013,16 @@ fn grade_detached_rows_v4(report: &WorldReportV4, detached_allowed: bool) -> Opt
     }
     if attempts {
         let before = report.frames.len() + report.member_attempts.len();
-        let valid = before + report.view_attempts.len() + report.state_attempts.len()
+        let valid = before
+            + report.view_attempts.len()
+            + report.state_attempts.len()
             + report.visibility_attempts.len();
         let mut slots = free_ordinals(
             valid,
-            report.held_attempts.iter().filter_map(|row| {
-                (row.lane != AttemptLaneV4::Creation).then_some(row.ordinal)
-            }),
+            report
+                .held_attempts
+                .iter()
+                .filter_map(|row| (row.lane != AttemptLaneV4::Creation).then_some(row.ordinal)),
         )
         .skip(before);
         graded.view_attempts.retain(|row| {
@@ -1038,7 +1048,9 @@ fn grade_detached_rows_v4(report: &WorldReportV4, detached_allowed: bool) -> Opt
             });
             false
         });
-        graded.held_attempts.sort_by_key(|row| (row.lane, row.ordinal));
+        graded
+            .held_attempts
+            .sort_by_key(|row| (row.lane, row.ordinal));
     }
     Some(graded)
 }

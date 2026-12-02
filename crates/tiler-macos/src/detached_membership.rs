@@ -183,7 +183,11 @@ impl MembershipProbeWaiter<'_> {
             if state.stopped {
                 return Err("detached membership owner stopped".to_owned());
             }
-            if state.reply.as_ref().is_some_and(|reply| reply.request == request) {
+            if state
+                .reply
+                .as_ref()
+                .is_some_and(|reply| reply.request == request)
+            {
                 let receipt = state.reply.take().expect("matched membership receipt");
                 let receipt_generation = receipt.generation;
                 let read = receipt.read;
@@ -230,9 +234,8 @@ pub(crate) fn classify_membership(
     wid: u32,
     surface: u64,
 ) -> Result<bool, String> {
-    let read = read.ok_or_else(|| {
-        format!("detached membership of {pid}_{wid} returned no owner bracket")
-    })?;
+    let read = read
+        .ok_or_else(|| format!("detached membership of {pid}_{wid} returned no owner bracket"))?;
     if read.wid != wid {
         return Err(format!(
             "detached membership read names window {} not {wid}",
@@ -245,9 +248,7 @@ pub(crate) fn classify_membership(
         ));
     }
     if read.spaces.is_empty() {
-        return Err(format!(
-            "detached membership of {pid}_{wid} is unreadable"
-        ));
+        return Err(format!("detached membership of {pid}_{wid} is unreadable"));
     }
     Ok(read.spaces.len() == 1 && read.spaces[0] == surface)
 }
@@ -381,8 +382,14 @@ mod tests {
         let request = slot.take().expect("owner sees the request");
         assert_eq!(request.generation, 3);
         slot.complete(request, 3, Some(read(7, Some(4242), vec![9])));
-        assert!(slot.begin(3, 8).is_err(), "unconsumed receipt still owns the slot");
-        assert_eq!(waiter.wait_for(Duration::from_millis(50)), Ok(read(7, Some(4242), vec![9])));
+        assert!(
+            slot.begin(3, 8).is_err(),
+            "unconsumed receipt still owns the slot"
+        );
+        assert_eq!(
+            waiter.wait_for(Duration::from_millis(50)),
+            Ok(read(7, Some(4242), vec![9]))
+        );
 
         let waiter = slot.begin(4, 7).expect("request begins");
         let request = slot.take().expect("owner sees the request");

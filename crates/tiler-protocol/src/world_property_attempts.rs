@@ -16,8 +16,8 @@ use tiler_core::world_report::{
 use crate::world_protocol::{
     KIND_SNAPSHOT, Result, WorldProtocolError, as_object, attempt_hold_scope, attempt_identity,
     check_keys, check_keys_with_optional, decode_visibility_sample, encode_held_fields,
-    held_attempt_row, malformed, opt_bool_or_null, opt_view_ref_or_null, opt_rect_or_null,
-    opt_u32_or_null, opt_workspace_ref_or_null, parse_frame_setter, push_json_string,
+    held_attempt_row, malformed, opt_bool_or_null, opt_rect_or_null, opt_u32_or_null,
+    opt_view_ref_or_null, opt_workspace_ref_or_null, parse_frame_setter, push_json_string,
     push_opt_bool, push_opt_rect, push_opt_u32, push_opt_view_ref, push_opt_workspace_ref,
     push_rect, push_visibility_sample, reorder_visibility_sample, req_bool, req_id, req_rect_value,
     req_str, req_u64_str, snapshot_invalid, unknown_value,
@@ -486,17 +486,19 @@ pub fn decode_view_attempt(value: &serde_json::Value) -> Result<ViewAttempt> {
     let pre = opt_view_ref_or_null(map, "pre")?;
     let post = opt_view_ref_or_null(map, "post")?;
     let baseline = opt_view_ref_or_null(map, "base")?;
-    if [&pre, &post, &baseline].into_iter().flatten().any(|reference| {
-        matches!(reference, ViewRef::Detached(_)) && reference.output() != &target_output
-    }) {
+    if [&pre, &post, &baseline]
+        .into_iter()
+        .flatten()
+        .any(|reference| {
+            matches!(reference, ViewRef::Detached(_)) && reference.output() != &target_output
+        })
+    {
         return Err(unknown_value());
     }
     let post_member = match map.get("postMember") {
         None => return Err(malformed()),
         Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(text)) if is_opaque_id(text) => {
-            Some(WindowId(text.clone()))
-        }
+        Some(serde_json::Value::String(text)) if is_opaque_id(text) => Some(WindowId(text.clone())),
         Some(_) => return Err(unknown_value()),
     };
     // `postMember` is a membership observation for one accepted detached
@@ -505,8 +507,7 @@ pub fn decode_view_attempt(value: &serde_json::Value) -> Result<ViewAttempt> {
     if post_member.is_some()
         && !(disposition == FrameSetter::Accepted
             && post.as_ref().is_some_and(|reference| {
-                matches!(reference, ViewRef::Detached(_))
-                    && reference.output() == &target_output
+                matches!(reference, ViewRef::Detached(_)) && reference.output() == &target_output
             }))
     {
         return Err(unknown_value());

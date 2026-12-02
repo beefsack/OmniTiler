@@ -644,7 +644,7 @@ impl WorldTransaction<'_> {
             && fact.output.as_ref() == Some(&surface.output)
             && home.output == surface.output
             && self.known_workspace(&home.output, &home.workspace.0))
-            .then_some(home)
+        .then_some(home)
     }
 
     /// Logical homing for one observed window against the staged facts:

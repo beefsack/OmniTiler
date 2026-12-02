@@ -376,10 +376,7 @@ impl SelectPhysical {
 
 /// Typed Desktop view reference on one exact output (`space-<sid>` native
 /// vocabulary, never a `WorkspaceRef`).
-pub(crate) fn native_view(
-    output: &OutputId,
-    sid: u64,
-) -> tiler_core::world_report::ViewRef {
+pub(crate) fn native_view(output: &OutputId, sid: u64) -> tiler_core::world_report::ViewRef {
     tiler_core::world_report::ViewRef::Native {
         output: output.clone(),
         workspace: tiler_core::ids::NativeWorkspaceId::parse(&crate::topology::workspace_key(sid))
@@ -520,8 +517,13 @@ impl NativeContext {
                     for &sid in &spaces {
                         if sid != 0
                             && kinds.get(&sid) == Some(&Some(crate::ffi::SlsSpaceType::Fullscreen))
-                            && snapshot.rows.iter().flat_map(|row| &row.spaces)
-                                .filter(|&&candidate| candidate == sid).count() == 1
+                            && snapshot
+                                .rows
+                                .iter()
+                                .flat_map(|row| &row.spaces)
+                                .filter(|&&candidate| candidate == sid)
+                                .count()
+                                == 1
                             && !snapshot.rows.iter().any(|row| {
                                 row.current == Some(sid)
                                     && row.identifier.as_deref() != display.uuid.as_deref()

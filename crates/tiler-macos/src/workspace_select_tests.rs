@@ -192,10 +192,7 @@ fn reply_reuse_selects_bound_target_with_baseline() {
     assert_eq!((success.effect.from, success.effect.target), (20, 3));
     assert_eq!(success.effect.created, None);
     assert!(success.effect.changed);
-    assert_eq!(
-        success.effect.baseline,
-        Some(SelectPhysical::Desktop(20))
-    );
+    assert_eq!(success.effect.baseline, Some(SelectPhysical::Desktop(20)));
     assert_eq!(
         (success.pre, success.post),
         (
@@ -840,10 +837,7 @@ fn reply_own_append_growth_keeps_tap_binding_fresh() {
             Some(SelectPhysical::Desktop(3))
         )
     );
-    assert_eq!(
-        success.effect.baseline,
-        Some(SelectPhysical::Desktop(20))
-    );
+    assert_eq!(success.effect.baseline, Some(SelectPhysical::Desktop(20)));
     assert!(success.effect.changed);
 }
 
@@ -1693,14 +1687,11 @@ fn pinned_keyboard_select_admits_one_two_and_three_displays() {
                 None,
                 Some(31),
             );
-            let success = drain_claimed_select_with(
-                &mut state,
-                &mut fake,
-                claim,
-                &open_gates(),
-                true,
-            )
-            .unwrap_or_else(|e| panic!("{action:?} admits on {displays} displays: {}", e.reason));
+            let success =
+                drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+                    .unwrap_or_else(|e| {
+                        panic!("{action:?} admits on {displays} displays: {}", e.reason)
+                    });
             assert_eq!(
                 fake.selects,
                 vec![32],
@@ -1728,10 +1719,10 @@ fn pinned_keyboard_select_admits_one_two_and_three_displays() {
     );
     assert!(
         drain_claimed_select_with(&mut state, &mut cross_output, claim, &open_gates(), true)
-            .is_err_and(|failure| failure
-                .reason
-                .contains("is not the pinned display")
-                || failure.reason.contains("not the live display"))
+            .is_err_and(
+                |failure| failure.reason.contains("is not the pinned display")
+                    || failure.reason.contains("not the live display")
+            )
     );
     assert!(cross_output.selects.is_empty());
     // A reply-bound trailing index-0 reuse rides the same route with zero
@@ -1790,14 +1781,8 @@ fn pinned_keyboard_select_admits_one_two_and_three_displays() {
         Some(31),
     );
     assert!(
-        drain_claimed_select_with(
-            &mut state,
-            &mut no_capability,
-            claim,
-            &open_gates(),
-            true,
-        )
-        .is_err_and(|failure| failure.reason.contains("exact output-pinned route"))
+        drain_claimed_select_with(&mut state, &mut no_capability, claim, &open_gates(), true,)
+            .is_err_and(|failure| failure.reason.contains("exact output-pinned route"))
     );
     assert!(no_capability.selects.is_empty());
 }
@@ -2024,7 +2009,11 @@ fn redundant_detached_marker_never_guesses_on_gaps() {
         (900, None, Ok(true)),
         (3, Some(SelectPhysical::Detached(900)), Ok(true)),
         (900, Some(SelectPhysical::Detached(900)), Ok(false)),
-        (900, Some(SelectPhysical::Detached(900)), Err("membership unreadable".to_owned())),
+        (
+            900,
+            Some(SelectPhysical::Detached(900)),
+            Err("membership unreadable".to_owned()),
+        ),
     ] {
         let mut fake = Fake {
             row: SelectionSnapshot {
@@ -2077,9 +2066,7 @@ fn detached_destination_requires_bound_typed_baseline_before_any_write() {
     let failure = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
         .expect_err("unobserved baseline refuses the destination write");
     assert!(
-        failure
-            .reason
-            .contains("without a bound typed baseline"),
+        failure.reason.contains("without a bound typed baseline"),
         "{}",
         failure.reason
     );
@@ -2136,10 +2123,7 @@ fn detached_destination_existing_view_allows_relative_previous_and_indicator() {
             "{action:?}"
         );
         assert_eq!(
-            success
-                .post_member
-                .as_ref()
-                .map(|member| member.0.as_str()),
+            success.post_member.as_ref().map(|member| member.0.as_str()),
             Some("4242_7"),
             "{action:?}"
         );
@@ -2272,7 +2256,11 @@ fn armed_detached_away_and_return_have_exact_typed_receipts() {
     let disabled =
         drain_claimed_select_with(&mut state, &mut fake, away.clone(), &open_gates(), true)
             .expect_err("the disabled production route refuses");
-    assert!(disabled.reason.contains("unsupported by the bound host capability"));
+    assert!(
+        disabled
+            .reason
+            .contains("unsupported by the bound host capability")
+    );
     assert!(fake.selects.is_empty());
 
     away.select_detached_enabled = true;

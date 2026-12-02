@@ -952,7 +952,10 @@ mod native {
                     }
                     handle.report_select_attempt(
                         operation_id,
-                        completion.target_output.as_ref().map(|output| output.0.as_str()),
+                        completion
+                            .target_output
+                            .as_ref()
+                            .map(|output| output.0.as_str()),
                         success.setter,
                         success.pre,
                         success.post,
@@ -968,7 +971,10 @@ mod native {
                     }
                     handle.report_select_attempt(
                         operation_id,
-                        completion.target_output.as_ref().map(|output| output.0.as_str()),
+                        completion
+                            .target_output
+                            .as_ref()
+                            .map(|output| output.0.as_str()),
                         failure.setter,
                         failure.pre,
                         failure.post,
@@ -1333,7 +1339,8 @@ mod native {
             for group in rendered.split(|row| row.separator) {
                 let segments = match group.split_last() {
                     Some((last, head))
-                        if last.click.kind == crate::workspace_indicator::IndicatorClickKind::Trailing =>
+                        if last.click.kind
+                            == crate::workspace_indicator::IndicatorClickKind::Trailing =>
                     {
                         head
                     }
@@ -1361,7 +1368,10 @@ mod native {
                 fmt.write_str(":")?;
                 write_ordinals(
                     fmt,
-                    segments.iter().filter(|row| row.enabled).map(|row| row.ordinal),
+                    segments
+                        .iter()
+                        .filter(|row| row.enabled)
+                        .map(|row| row.ordinal),
                 )?;
                 separator = ";";
             }
@@ -5041,8 +5051,7 @@ mod native {
             // either path (such presentations arm no timer at all).
             assert_eq!(run_stop_file(&None), None);
             assert_eq!(run_stop_file(&Some(String::new())), None);
-            static TMP_COUNTER: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
+            static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let unique = format!(
                 "{}-{}",
                 std::process::id(),

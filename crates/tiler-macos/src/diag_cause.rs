@@ -1387,7 +1387,10 @@ mod tests {
         ] {
             assert!(line.contains(token), "{token:?} in {line:?}");
         }
-        let _ = AxCompletion::Applied { elapsed_ms: 1, readback_xywh: None };
+        let _ = AxCompletion::Applied {
+            elapsed_ms: 1,
+            readback_xywh: None,
+        };
     }
 
     #[test]

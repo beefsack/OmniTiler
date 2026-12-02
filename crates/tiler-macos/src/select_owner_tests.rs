@@ -133,7 +133,11 @@ impl Script {
                 .expect("scripted job outcome");
             SelectCompletion {
                 operation_id: job.claim.operation_id.clone(),
-                target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                target_output: job
+                    .claim
+                    .select_target_output
+                    .clone()
+                    .map(tiler_core::directional::OutputId),
                 result: out.result,
                 proof: out.proof,
                 base: job.submitted_at,
@@ -387,7 +391,11 @@ fn reply_plan_previous_actuates_bound_target() {
             let proof = state.take_trailing_proof();
             SelectCompletion {
                 operation_id: job.claim.operation_id.clone(),
-                target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                target_output: job
+                    .claim
+                    .select_target_output
+                    .clone()
+                    .map(tiler_core::directional::OutputId),
                 result,
                 proof,
                 base: job.submitted_at,
@@ -420,7 +428,10 @@ fn reply_plan_previous_actuates_bound_target() {
     let settled = done.result.expect("previous actuates the bound SID");
     assert_eq!(settled.effect.target, 4242);
     assert_eq!(settled.effect.from, 7777);
-    assert_eq!(settled.effect.baseline, Some(crate::runtime_types::SelectPhysical::Desktop(7777)));
+    assert_eq!(
+        settled.effect.baseline,
+        Some(crate::runtime_types::SelectPhysical::Desktop(7777))
+    );
 }
 
 #[test]
@@ -450,7 +461,11 @@ fn cancelled_job_terminal_completes_without_actuation_and_frees_lane() {
             };
             SelectCompletion {
                 operation_id: job.claim.operation_id.clone(),
-                target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                target_output: job
+                    .claim
+                    .select_target_output
+                    .clone()
+                    .map(tiler_core::directional::OutputId),
                 result: Err(refusal(reason)),
                 proof: None,
                 base: job.submitted_at,
@@ -537,7 +552,11 @@ fn cancelled_inflight_job_settles_promptly_through_latch() {
             }
             SelectCompletion {
                 operation_id: job.claim.operation_id.clone(),
-                target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                target_output: job
+                    .claim
+                    .select_target_output
+                    .clone()
+                    .map(tiler_core::directional::OutputId),
                 result: Err(refusal(
                     "dock-swipe unproven: cancelled during settlement; no replay",
                 )),
@@ -638,7 +657,11 @@ fn busy_poll_is_nonblocking_while_owner_runs() {
             std::thread::sleep(Duration::from_millis(300));
             SelectCompletion {
                 operation_id: job.claim.operation_id.clone(),
-                target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                target_output: job
+                    .claim
+                    .select_target_output
+                    .clone()
+                    .map(tiler_core::directional::OutputId),
                 result: Ok(effect(1001, 1002)),
                 proof: None,
                 base: job.submitted_at,
@@ -737,7 +760,11 @@ fn shutdown_pending_job_terminal_completes_without_actuation() {
             if job.cancel.load(Ordering::SeqCst) || job.latch.cancelled() {
                 return SelectCompletion {
                     operation_id: job.claim.operation_id.clone(),
-                    target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                    target_output: job
+                        .claim
+                        .select_target_output
+                        .clone()
+                        .map(tiler_core::directional::OutputId),
                     result: Err(refusal("select refused: cancelled before dispatch")),
                     proof: None,
                     base: job.submitted_at,
@@ -746,7 +773,11 @@ fn shutdown_pending_job_terminal_completes_without_actuation() {
             act.store(true, Ordering::SeqCst);
             SelectCompletion {
                 operation_id: job.claim.operation_id.clone(),
-                target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                target_output: job
+                    .claim
+                    .select_target_output
+                    .clone()
+                    .map(tiler_core::directional::OutputId),
                 result: Err(refusal("executor actuated a shutdown job")),
                 proof: None,
                 base: job.submitted_at,
@@ -809,7 +840,11 @@ fn shutdown_inflight_failure_proof_adopts_as_owned_residue() {
             std::thread::sleep(Duration::from_millis(200));
             SelectCompletion {
                 operation_id: job.claim.operation_id.clone(),
-                target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                target_output: job
+                    .claim
+                    .select_target_output
+                    .clone()
+                    .map(tiler_core::directional::OutputId),
                 result: Err(refusal(
                     "dock-swipe unproven: posted 1 pairs but native current reads None",
                 )),
@@ -880,7 +915,11 @@ fn shutdown_after_create_proof_terminal_orders_cleanup_newest_first() {
             std::thread::sleep(Duration::from_millis(200));
             SelectCompletion {
                 operation_id: job.claim.operation_id.clone(),
-                target_output: job.claim.select_target_output.clone().map(tiler_core::directional::OutputId),
+                target_output: job
+                    .claim
+                    .select_target_output
+                    .clone()
+                    .map(tiler_core::directional::OutputId),
                 result: Ok(effect(1001, 2003)),
                 proof: Some(proof(2003)),
                 base: job.submitted_at,
@@ -1181,15 +1220,11 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_any_display_count
     // Unified or unreadable separate-Spaces mode refuses.
     let mut unified = published.clone();
     unified.separate = Some(false);
-    assert!(
-        crate::select_owner::multi_keyboard_submit_display(&claim, &unified, &rows)
-            .is_err()
-    );
+    assert!(crate::select_owner::multi_keyboard_submit_display(&claim, &unified, &rows).is_err());
     let mut unknown_mode = published.clone();
     unknown_mode.separate = None;
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(&claim, &unknown_mode, &rows)
-            .is_err()
+        crate::select_owner::multi_keyboard_submit_display(&claim, &unknown_mode, &rows).is_err()
     );
     // One display, two displays, and three-plus displays take the same exact
     // join, and fresh SLS rows may be ordered differently from the CG
@@ -1236,8 +1271,7 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_any_display_count
             "a duplicated target row refuses"
         );
         assert!(
-            crate::select_owner::multi_keyboard_submit_display(&claim, variant, &[])
-                .is_err(),
+            crate::select_owner::multi_keyboard_submit_display(&claim, variant, &[]).is_err(),
             "a missing target row refuses"
         );
     }
@@ -1259,8 +1293,7 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_any_display_count
         other.select_target_output = Some("macos-display-2".to_owned());
         other.select_target_workspace = Some("ws-32".to_owned());
         assert!(
-            crate::select_owner::multi_keyboard_submit_display(&other, &published, &rows)
-                .is_err(),
+            crate::select_owner::multi_keyboard_submit_display(&other, &published, &rows).is_err(),
             "{action:?} refuses the keyboard route"
         );
     }
@@ -1269,50 +1302,33 @@ fn multi_keyboard_submit_pins_the_exact_reply_target_output_on_any_display_count
     let mut unbound = claim.clone();
     unbound.select_target_output = None;
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(&unbound, &published, &rows)
-            .is_err()
+        crate::select_owner::multi_keyboard_submit_display(&unbound, &published, &rows).is_err()
     );
     let mut no_binding = claim.clone();
     no_binding.select_native_binding = None;
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(
-            &no_binding,
-            &published,
-            &rows,
-        )
-        .is_err()
+        crate::select_owner::multi_keyboard_submit_display(&no_binding, &published, &rows,)
+            .is_err()
     );
     let mut no_workspace = claim.clone();
     no_workspace.select_target_workspace = None;
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(
-            &no_workspace,
-            &published,
-            &rows,
-        )
-        .is_err()
+        crate::select_owner::multi_keyboard_submit_display(&no_workspace, &published, &rows,)
+            .is_err()
     );
     let mut unknown_output = claim.clone();
     unknown_output.select_target_output = Some("macos-display-3".to_owned());
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(
-            &unknown_output,
-            &published,
-            &rows,
-        )
-        .is_err()
+        crate::select_owner::multi_keyboard_submit_display(&unknown_output, &published, &rows,)
+            .is_err()
     );
     let duplicate_rows = vec![
         sls_row(Some("display-b"), &[31], Some(31)),
         sls_row(Some("display-b"), &[32], Some(32)),
     ];
     assert!(
-        crate::select_owner::multi_keyboard_submit_display(
-            &claim,
-            &published,
-            &duplicate_rows,
-        )
-        .is_err()
+        crate::select_owner::multi_keyboard_submit_display(&claim, &published, &duplicate_rows,)
+            .is_err()
     );
 }
 
@@ -1329,7 +1345,10 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
         sls_row(Some("display-a"), &[156], Some(156)),
         sls_row(Some("display-b"), &[1, 317, 320, 319], Some(320)),
     ];
-    let mut marker = tap_claim(InputSemanticAction::WorkspaceSelect { index: 1 }, "op-marker");
+    let mut marker = tap_claim(
+        InputSemanticAction::WorkspaceSelect { index: 1 },
+        "op-marker",
+    );
     marker.select_target_output = Some("macos-display-2".to_owned());
     marker.select_detached_enabled = true;
     marker.select_detached_surface = Some(320);
@@ -1399,8 +1418,7 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
         ("no output", &no_output),
     ] {
         assert!(
-            crate::select_owner::multi_keyboard_submit_display(claim, &published, &rows)
-                .is_err(),
+            crate::select_owner::multi_keyboard_submit_display(claim, &published, &rows).is_err(),
             "{label} must refuse"
         );
         assert!(
@@ -1415,8 +1433,7 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
     }
     for claim in [&trailing, &indicator] {
         assert!(
-            crate::select_owner::multi_keyboard_submit_display(claim, &published, &rows)
-                .is_err()
+            crate::select_owner::multi_keyboard_submit_display(claim, &published, &rows).is_err()
         );
     }
     let mut wrong_clicked_output = as_indicator(&marker);
@@ -1453,10 +1470,7 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
         Ok((0, 2, "display-b".to_owned())),
         "the marker joins its published output row, not the publication index"
     );
-    for (variant, variant_rows) in [
-        (&single_marker, &single_rows),
-        (&three_marker, &three_rows),
-    ] {
+    for (variant, variant_rows) in [(&single_marker, &single_rows), (&three_marker, &three_rows)] {
         let mut unified = (*variant).clone();
         unified.separate = Some(false);
         assert!(
@@ -1468,10 +1482,7 @@ fn multi_submit_routes_admit_only_the_exact_redundant_detached_marker() {
     }
     let mut unified = published.clone();
     unified.separate = Some(false);
-    assert!(
-        crate::select_owner::multi_keyboard_submit_display(&marker, &unified, &rows)
-            .is_err()
-    );
+    assert!(crate::select_owner::multi_keyboard_submit_display(&marker, &unified, &rows).is_err());
     assert!(
         crate::select_owner::multi_indicator_submit_display(&indicator, &unified, &rows).is_err()
     );

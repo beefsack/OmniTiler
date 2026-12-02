@@ -1461,9 +1461,9 @@ fn detached_ref() -> serde_json::Value {
 }
 
 fn detached_host(enabled: bool) -> HostCapabilities {
-    let mut host = tiler_protocol::connection_protocol::decode_handshake_request(
-        &fixture_text("handshake-native"),
-    )
+    let mut host = tiler_protocol::connection_protocol::decode_handshake_request(&fixture_text(
+        "handshake-native",
+    ))
     .unwrap()
     .capabilities;
     host.detached_fullscreen_view = enabled;
@@ -1494,11 +1494,9 @@ fn desktop_native_observation_preserves_occupancy_in_round_trip() {
     let mut value = fixture_value("report-native");
     value["native"][0]["occupancy"][0]["count"] = 2.into();
     let host = detached_host(false);
-    let decoded = tiler_protocol::world_protocol::decode_report_v4_for_host(
-        &value.to_string(),
-        &host,
-    )
-    .expect("valid Desktop observation");
+    let decoded =
+        tiler_protocol::world_protocol::decode_report_v4_for_host(&value.to_string(), &host)
+            .expect("valid Desktop observation");
     let encoded = encode_report_v4(&decoded).expect("encode Desktop observation");
     let json = serde_json::from_str::<serde_json::Value>(&encoded).expect("valid report JSON");
     assert_eq!(json["native"], value["native"]);
@@ -1530,7 +1528,11 @@ fn detached_current_and_member_round_trip_without_reinterpreting_bare_ids() {
         value["native"][0]["current"] = current.clone();
         value["native"][0]["detachedCurrent"] = detached.clone();
         value["windows"][0]["fullscreen"] = has_detached.into();
-        value["windows"][0]["nativeWs"] = if has_detached { Value::Null } else { json!("native-a") };
+        value["windows"][0]["nativeWs"] = if has_detached {
+            Value::Null
+        } else {
+            json!("native-a")
+        };
         value["windows"][0]["detachedSurface"] = detached;
         let decoded = decode_report_v4_for_host(&value.to_string(), &host).unwrap();
         assert!(decoded.report.held_windows.is_empty());
@@ -1540,7 +1542,10 @@ fn detached_current_and_member_round_trip_without_reinterpreting_bare_ids() {
         assert_eq!(native.current_native.as_deref(), current.as_str());
         assert_eq!(native.detached_current.is_some(), has_detached);
         assert_eq!(native.native_order, ["native-a"]);
-        assert_eq!(decoded.report.windows[0].detached_surface.is_some(), has_detached);
+        assert_eq!(
+            decoded.report.windows[0].detached_surface.is_some(),
+            has_detached
+        );
         let encoded = encode_report_v4(&decoded).unwrap();
         assert_eq!(
             decode_report_v4_for_host(&encoded, &host).unwrap().report,
@@ -1590,7 +1595,10 @@ fn identifiable_detached_conflicts_hold_but_structural_positions_reject() {
         assert!(decode(&value).is_err(), "{pointer} is structural");
     }
     let mut missing = fixture_value("report-native");
-    missing["windows"][0].as_object_mut().unwrap().remove("detachedSurface");
+    missing["windows"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("detachedSurface");
     assert_eq!(decode(&missing).unwrap().report.held_windows.len(), 1);
     let mut value = fixture_value("report-native");
     value["native"][0]["current"] = detached_ref();
@@ -1620,9 +1628,18 @@ fn detached_attempts_and_view_transfers_are_output_keyed() {
     let decode = |value: &Value| decode_report_v4_for_host(&value.to_string(), &host);
     assert_eq!(decode(&report).unwrap().report.view_attempts.len(), 2);
     report["propertyAttempts"][1]["out"] = "out-a".into();
-    assert_eq!(decode(&report).unwrap_err().message, "duplicate-view-attempt");
-    report["propertyAttempts"][1].as_object_mut().unwrap().remove("out");
-    assert!(decode(&report).is_err(), "a view row without the output has no stable identity");
+    assert_eq!(
+        decode(&report).unwrap_err().message,
+        "duplicate-view-attempt"
+    );
+    report["propertyAttempts"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("out");
+    assert!(
+        decode(&report).is_err(),
+        "a view row without the output has no stable identity"
+    );
 
     let member = json!({
         "kind": "member", "op": "member-op", "win": "win-a", "out": "out-a",
@@ -1664,13 +1681,19 @@ fn detached_attempts_and_view_transfers_are_output_keyed() {
         "detached-capability-false"
     );
     reply["transfers"][1]["out"] = "out-a".into();
-    assert_eq!(decode_reply_v4(&reply.to_string()).unwrap_err().message, "duplicate-transfer");
+    assert_eq!(
+        decode_reply_v4(&reply.to_string()).unwrap_err().message,
+        "duplicate-transfer"
+    );
     reply["transfers"].as_array_mut().unwrap().pop();
     reply["transfers"][0]["follow"] = true.into();
     assert_eq!(
         decode_reply_v4(&reply.to_string()).unwrap_err().message,
         "detached-destination-invalid"
     );
-    reply["transfers"][0].as_object_mut().unwrap().remove("detachedDestination");
+    reply["transfers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("detachedDestination");
     assert!(decode_reply_v4(&reply.to_string()).is_err());
 }

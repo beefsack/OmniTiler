@@ -212,13 +212,13 @@ use std::time::Instant;
 
 use serde_json::Map;
 
-#[cfg(test)]
-use tiler_protocol::world_protocol::{decode_report_v4_map, decode_request};
 use tiler_protocol::world_protocol::{
     WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BYTES, WorldEngine, WorldOutcome,
     decode_command_value_v4, decode_report_v4_map_with_context, encode_error, is_valid_adapter_id,
     is_valid_request_id,
 };
+#[cfg(test)]
+use tiler_protocol::world_protocol::{decode_report_v4_map, decode_request};
 #[cfg(test)]
 use tiler_protocol::world_reply_write::write_cached_projection_v4;
 use tiler_protocol::world_reply_write::{

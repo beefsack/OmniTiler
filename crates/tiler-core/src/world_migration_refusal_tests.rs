@@ -9,8 +9,8 @@ use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     CommandRejectKind, CommandResult, FrameSetter, MemberAttempt, PresentationIngressV4,
-    PresentationRowV4, ScopeAuthority, ScreenReport, TransferKind, ViewAttempt,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, ViewRef, WorkspaceRef, WorldCommand, WorldReportV4,
+    PresentationRowV4, ScopeAuthority, ScreenReport, TransferKind, ViewAttempt, ViewRef,
+    WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {

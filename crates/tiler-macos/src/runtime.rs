@@ -2165,12 +2165,11 @@ impl RuntimeHandle {
                 guard.apps.values().map(|r| Arc::clone(&r.frames)).collect();
             let focus_slots: Vec<Arc<FocusSlot>> =
                 guard.apps.values().map(|r| Arc::clone(&r.focus)).collect();
-            let membership_slots: Vec<Arc<crate::detached_membership::MembershipProbeSlot>> =
-                guard
-                    .apps
-                    .values()
-                    .map(|r| Arc::clone(&r.membership))
-                    .collect();
+            let membership_slots: Vec<Arc<crate::detached_membership::MembershipProbeSlot>> = guard
+                .apps
+                .values()
+                .map(|r| Arc::clone(&r.membership))
+                .collect();
             let stops: Vec<Arc<AtomicBool>> =
                 guard.apps.values().map(|r| Arc::clone(&r.stop)).collect();
             for slot in &slots {

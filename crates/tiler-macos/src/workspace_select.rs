@@ -762,9 +762,7 @@ pub(crate) const FIXTURE_SELECT_READINESS_PREFIX: &str =
 /// out of every fixture leg. No keycodes or flags: identity is semantic
 /// only, matching the no-raw-key diagnostic rule.
 #[must_use]
-pub(crate) fn numbered_select_ordinals(
-    catalogue: &[crate::runtime_types::TileBinding],
-) -> Vec<u8> {
+pub(crate) fn numbered_select_ordinals(catalogue: &[crate::runtime_types::TileBinding]) -> Vec<u8> {
     catalogue
         .iter()
         .filter_map(|binding| match &binding.action {
@@ -793,7 +791,11 @@ pub(crate) fn format_fixture_select_readiness_line(
         "{FIXTURE_SELECT_READINESS_PREFIX}preset={} role={} gate=owned detached={} count={}",
         preset.as_str(),
         modifier.as_str(),
-        if detached_view_enabled { "armed" } else { "off" },
+        if detached_view_enabled {
+            "armed"
+        } else {
+            "off"
+        },
         ordinals.len()
     );
     for ordinal in ordinals {
@@ -1186,7 +1188,9 @@ pub(crate) fn drain_claimed_select_with(
             && explicit_select
             && claim.select_creation_operation.is_none()
             && let (Some(surface), Some(member)) = (
-                claim.select_detached_surface.filter(|surface| *surface != 0),
+                claim
+                    .select_detached_surface
+                    .filter(|surface| *surface != 0),
                 claim.select_detached_member.as_ref(),
             )
             && claim.select_baseline == Some(SelectPhysical::Detached(surface))
@@ -1261,10 +1265,11 @@ pub(crate) fn drain_claimed_select_with(
             .filter(|row| row.validate_physical().is_ok())
             .map(|row| row.physical())
     };
-    let confirm_post =
-        |backend: &mut dyn SelectionBackend,
-         pre: Option<SelectPhysical>|
-         -> (Option<SelectPhysical>, Option<SelectPhysical>) { (pre, read_physical(backend)) };
+    let confirm_post = |backend: &mut dyn SelectionBackend,
+                        pre: Option<SelectPhysical>|
+     -> (Option<SelectPhysical>, Option<SelectPhysical>) {
+        (pre, read_physical(backend))
+    };
     if let Some(binding) = claim.select_native_binding.clone() {
         let Some(sid) = parse_native_binding(&binding) else {
             return Err(refused_bare(format!(
@@ -1515,7 +1520,8 @@ pub(crate) fn drain_claimed_select_with(
                 (Some(row), Some(SelectPhysical::Detached(observed)))
                     if observed == surface && row.spaces == before.spaces =>
                 {
-                    match backend.detached_membership(&member.window.0, member.generation, surface) {
+                    match backend.detached_membership(&member.window.0, member.generation, surface)
+                    {
                         Ok(true) => match backend.snapshot() {
                             Ok(again)
                                 if again.validate_physical().is_ok()
@@ -1660,7 +1666,8 @@ pub(crate) fn drain_claimed_select_with(
     // send/swap path.
     if claim.select_detached_surface.is_some() || claim.select_detached_member.is_some() {
         return Err(refused_bare(
-            "select refuses: detached destination never authorizes creation; no actuation".to_owned(),
+            "select refuses: detached destination never authorizes creation; no actuation"
+                .to_owned(),
         ));
     }
     let Some(creation_op) = claim.select_creation_operation.clone() else {
@@ -2038,7 +2045,10 @@ pub(crate) fn drain_claimed_select_with(
             },
             setter: FrameSetter::Accepted,
             pre: Some(live_pre),
-            post: settled.validate_physical().ok().map(|()| settled.physical()),
+            post: settled
+                .validate_physical()
+                .ok()
+                .map(|()| settled.physical()),
             post_member: None,
             creation: Some(creation_ok),
             attempt_ms,
@@ -2811,8 +2821,9 @@ pub fn remove_empty_owned(space: u64, allow_untested: bool) -> Result<String, (i
     let closed = live::mc_close().map_err(|e| e.to_string());
     // Do not snapshot a new geometry preimage under an already-open MC
     // transform. Compare to the leg's original, persisted baseline.
-    let restoration = crate::live_baseline::capture_baseline(&mut crate::live_baseline::LiveBaselineReads)
-        .map(|after| crate::live_baseline::compare_teardown(&baseline, &after, &[]));
+    let restoration =
+        crate::live_baseline::capture_baseline(&mut crate::live_baseline::LiveBaselineReads)
+            .map(|after| crate::live_baseline::compare_teardown(&baseline, &after, &[]));
     let restored = restoration
         .as_ref()
         .is_ok_and(|rows| rows.iter().all(|row| row.benign));
@@ -2832,10 +2843,12 @@ pub fn remove_empty_owned(space: u64, allow_untested: bool) -> Result<String, (i
 pub fn verify_owned_restored(space: u64) -> Result<String, (i32, String)> {
     let (_, baseline) =
         crate::owned_recovery::load_persisted_owned_receipt(space).map_err(|e| (1, e))?;
-    let after = crate::live_baseline::capture_baseline(&mut crate::live_baseline::LiveBaselineReads)
-        .map_err(|e| (1, e))?;
+    let after =
+        crate::live_baseline::capture_baseline(&mut crate::live_baseline::LiveBaselineReads)
+            .map_err(|e| (1, e))?;
     let mismatches = crate::live_baseline::compare_teardown(&baseline, &after, &[]);
-    let mc_closed = crate::mc_lifecycle::live::mc_closed_verified().map_err(|e| (1, e.to_string()))?;
+    let mc_closed =
+        crate::mc_lifecycle::live::mc_closed_verified().map_err(|e| (1, e.to_string()))?;
     let complete = mc_closed && mismatches.iter().all(|row| row.benign);
     let body = serde_json::json!({
         "action": "mc-verify-owned-restored", "space": space, "mutates": false, "complete": complete,
@@ -2867,7 +2880,12 @@ impl SelectionBackend for NativeSelection {
     fn empty(&mut self, sid: u64) -> Result<bool, String> {
         probe_trailing_emptiness(sid)
     }
-    fn detached_membership(&mut self, member: &str, generation: u64, surface: u64) -> Result<bool, String> {
+    fn detached_membership(
+        &mut self,
+        member: &str,
+        generation: u64,
+        surface: u64,
+    ) -> Result<bool, String> {
         let probe = self.membership.as_ref().ok_or_else(|| {
             "detached membership read unavailable: no per-app AX owner bridge".to_owned()
         })?;
@@ -2880,7 +2898,9 @@ impl SelectionBackend for NativeSelection {
         target: SelectPhysical,
     ) -> Result<(), DispatchError> {
         if !before.detached_selector_target_proven(target) {
-            return Err(DispatchError::refused("detached selector target is no longer proven"));
+            return Err(DispatchError::refused(
+                "detached selector target is no longer proven",
+            ));
         }
         self.select(before, target.sid())
     }
@@ -3034,7 +3054,8 @@ mod fixture_gate_tests {
     fn fixture_readiness_reports_only_semantic_armed_ordinals() {
         use crate::config::ProbeModifier;
         use crate::input_policy::{InputPreset, effective_bindings};
-        let catalogue = effective_bindings(InputPreset::Authentic, ProbeModifier::Ctrl, &bindings());
+        let catalogue =
+            effective_bindings(InputPreset::Authentic, ProbeModifier::Ctrl, &bindings());
         let line = format_fixture_select_readiness_line(
             InputPreset::Authentic,
             ProbeModifier::Ctrl,
@@ -3050,11 +3071,8 @@ mod fixture_gate_tests {
         assert!(!line.contains("key"));
         assert!(!line.contains("flag"));
         // Compatible/Ctrl leaves all unshifted digit selects to macOS.
-        let compatible = effective_bindings(
-            InputPreset::Compatible,
-            ProbeModifier::Ctrl,
-            &bindings(),
-        );
+        let compatible =
+            effective_bindings(InputPreset::Compatible, ProbeModifier::Ctrl, &bindings());
         let line = format_fixture_select_readiness_line(
             InputPreset::Compatible,
             ProbeModifier::Ctrl,

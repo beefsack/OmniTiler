@@ -2022,8 +2022,14 @@ fn execute_preserves_append_proof_when_post_create_select_refuses() {
         tiler_core::world_report::FrameSetter::Threw,
         "ambiguous post-actuation output holds, never a proven refusal"
     );
-    assert_eq!(failure.pre, Some(crate::runtime_types::SelectPhysical::Desktop(72)));
-    assert_eq!(failure.baseline, Some(crate::runtime_types::SelectPhysical::Desktop(72)));
+    assert_eq!(
+        failure.pre,
+        Some(crate::runtime_types::SelectPhysical::Desktop(72))
+    );
+    assert_eq!(
+        failure.baseline,
+        Some(crate::runtime_types::SelectPhysical::Desktop(72))
+    );
     // The creation leg itself verified: its report rides the failure.
     let creation = failure.creation.expect("append proof rides the failure");
     assert_eq!(creation.operation_id, "op-native-1");
@@ -2165,7 +2171,13 @@ fn drain_delayed_arrival_settles_accepted_without_replay() {
     )
     .expect("delayed arrival settles");
     assert_eq!(success.setter, FrameSetter::Accepted);
-    assert_eq!((success.pre, success.post), (Some(crate::runtime_types::SelectPhysical::Desktop(1001)), Some(crate::runtime_types::SelectPhysical::Desktop(1003))));
+    assert_eq!(
+        (success.pre, success.post),
+        (
+            Some(crate::runtime_types::SelectPhysical::Desktop(1001)),
+            Some(crate::runtime_types::SelectPhysical::Desktop(1003))
+        )
+    );
     assert_eq!(success.effect.target, 1003);
     assert!(success.effect.changed);
     assert_eq!(backend.test_poster().posted, vec![(1.0, 2)]);
@@ -2259,7 +2271,13 @@ fn drain_intermediate_notification_confirms_without_replay() {
     )
     .expect("intermediate notification still confirms");
     assert_eq!(success.setter, FrameSetter::Accepted);
-    assert_eq!((success.pre, success.post), (Some(crate::runtime_types::SelectPhysical::Desktop(1001)), Some(crate::runtime_types::SelectPhysical::Desktop(1003))));
+    assert_eq!(
+        (success.pre, success.post),
+        (
+            Some(crate::runtime_types::SelectPhysical::Desktop(1001)),
+            Some(crate::runtime_types::SelectPhysical::Desktop(1003))
+        )
+    );
     assert_eq!(backend.test_poster().posted, vec![(1.0, 2)]);
 }
 
@@ -2310,9 +2328,15 @@ fn drain_partial_post_holds_unknown_without_replay() {
     )
     .expect_err("partial posting holds");
     assert_eq!(failure.setter, FrameSetter::Threw);
-    assert_eq!(failure.pre, Some(crate::runtime_types::SelectPhysical::Desktop(1001)));
+    assert_eq!(
+        failure.pre,
+        Some(crate::runtime_types::SelectPhysical::Desktop(1001))
+    );
     assert_eq!(failure.post, None, "unreadable post stays unknown");
-    assert_eq!(failure.baseline, Some(crate::runtime_types::SelectPhysical::Desktop(1001)));
+    assert_eq!(
+        failure.baseline,
+        Some(crate::runtime_types::SelectPhysical::Desktop(1001))
+    );
     assert_eq!(
         backend.test_poster().posted.len(),
         1,
@@ -2380,7 +2404,13 @@ fn drain_newer_switch_supersedes_without_replay() {
         true,
     )
     .expect("first switch actuates");
-    assert_eq!((first.pre, first.post), (Some(crate::runtime_types::SelectPhysical::Desktop(1001)), Some(crate::runtime_types::SelectPhysical::Desktop(1002))));
+    assert_eq!(
+        (first.pre, first.post),
+        (
+            Some(crate::runtime_types::SelectPhysical::Desktop(1001)),
+            Some(crate::runtime_types::SelectPhysical::Desktop(1002))
+        )
+    );
     let second = drain_claimed_select_with(
         &mut state,
         &mut backend,
@@ -2396,7 +2426,13 @@ fn drain_newer_switch_supersedes_without_replay() {
     .expect("newer switch supersedes");
     // The newer drain observed the older arrival as its pre-image: exact
     // supersession, no stale actuation, no replay.
-    assert_eq!((second.pre, second.post), (Some(crate::runtime_types::SelectPhysical::Desktop(1002)), Some(crate::runtime_types::SelectPhysical::Desktop(1001))));
+    assert_eq!(
+        (second.pre, second.post),
+        (
+            Some(crate::runtime_types::SelectPhysical::Desktop(1002)),
+            Some(crate::runtime_types::SelectPhysical::Desktop(1001))
+        )
+    );
     assert_eq!(
         backend.test_poster().posted,
         vec![(1.0, 1), (-1.0, 1)],
@@ -2807,17 +2843,10 @@ fn pinned_select_requires_separate_spaces_on_one_display() {
         current: 11,
     };
     let error = backend
-        .select_detached_view(
-            &before,
-            crate::runtime_types::SelectPhysical::Desktop(12),
-        )
+        .select_detached_view(&before, crate::runtime_types::SelectPhysical::Desktop(12))
         .expect_err("unified Spaces refuses the pinned route");
     assert_eq!(error.setter, FrameSetter::Refused);
-    assert!(
-        error.reason.contains("separate-Spaces"),
-        "{}",
-        error.reason
-    );
+    assert!(error.reason.contains("separate-Spaces"), "{}", error.reason);
 }
 
 #[test]

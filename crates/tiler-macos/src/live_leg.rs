@@ -1638,7 +1638,11 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         let start = std::time::Instant::now();
         loop {
             let topology = self.transport.space_snapshot()?;
-            if topology.displays.iter().all(|row| row.current != sid && !row.spaces.contains(&sid)) {
+            if topology
+                .displays
+                .iter()
+                .all(|row| row.current != sid && !row.spaces.contains(&sid))
+            {
                 return Ok(());
             }
             if start.elapsed() >= std::time::Duration::from_secs(4) {
@@ -1648,7 +1652,10 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         }
     }
 
-    fn restore_leg_currents(&mut self, residue: &mut Vec<String>) -> crate::space_probe::RestoreReport {
+    fn restore_leg_currents(
+        &mut self,
+        residue: &mut Vec<String>,
+    ) -> crate::space_probe::RestoreReport {
         let restore = restore_starting_currents(&mut *self.transport, &self.baseline.native);
         for failure in restore.failed.iter().chain(&restore.mc_notes) {
             residue.push(format!("starting-Space restore: {failure}"));
@@ -2045,7 +2052,10 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         let mut restore = None;
         let mut fixture_teardown = true;
         let mut retire_after_shutdown = None;
-        match (self.fixture_fullscreen_sid, self.fixture_fullscreen_exit.clone()) {
+        match (
+            self.fixture_fullscreen_sid,
+            self.fixture_fullscreen_exit.clone(),
+        ) {
             // Restoring a current itself opens Mission Control. A pending
             // or unreaped product must fence that earlier mutation too.
             _ if fullscreen_cleanup && (!product_absent || !self.pending_launches.is_empty()) => {
@@ -2061,12 +2071,21 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             (Some(sid), Some(FixtureFullscreenExit::Fallback)) => {
                 if self.transport.space_snapshot().is_ok_and(|topology| {
                     topology.displays.len() == self.baseline.native.displays.len()
-                        && self.baseline.native.displays.iter().zip(&topology.displays)
-                            .all(|(baseline, live)| live.current == baseline.current && live.current != sid)
+                        && self
+                            .baseline
+                            .native
+                            .displays
+                            .iter()
+                            .zip(&topology.displays)
+                            .all(|(baseline, live)| {
+                                live.current == baseline.current && live.current != sid
+                            })
                 }) {
                     retire_after_shutdown = Some(sid);
                 } else {
-                    residue.push("fullscreen teardown: baseline current changed after fallback".to_owned());
+                    residue.push(
+                        "fullscreen teardown: baseline current changed after fallback".to_owned(),
+                    );
                     fixture_teardown = false;
                 }
             }
@@ -2075,14 +2094,18 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 fixture_teardown = false;
             }
             (None, Some(FixtureFullscreenExit::Fallback)) => {
-                residue.push("fullscreen teardown: fallback without a detached SID; refusing".to_owned());
+                residue.push(
+                    "fullscreen teardown: fallback without a detached SID; refusing".to_owned(),
+                );
                 fixture_teardown = false;
             }
         }
         if self.fixture_fullscreen_exit.is_some()
             && restore.as_ref().is_some_and(|report| !report.clean())
         {
-            residue.push("fullscreen teardown: starting current not proved exact; refusing".to_owned());
+            residue.push(
+                "fullscreen teardown: starting current not proved exact; refusing".to_owned(),
+            );
             fixture_teardown = false;
         }
         // 3. Close exactly the registered run-owned fixture windows.
@@ -2104,12 +2127,13 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         // removal is told whether product absence is proven: with a
         // product still present or pending, product-owned logs and the
         // private store stay as residue.
-        let fixture_shutdown = if fixture_teardown
-            && let Some(record) = self.owned_fixture.clone()
+        let fixture_shutdown = if fixture_teardown && let Some(record) = self.owned_fixture.clone()
         {
             self.transport
                 .shutdown_fixture(&record, product_absent, self.retain_product_evidence)
-                .map_err(|e| residue.push(format!("owned fixture pid {} shutdown: {e}", record.pid)))
+                .map_err(|e| {
+                    residue.push(format!("owned fixture pid {} shutdown: {e}", record.pid))
+                })
                 .is_ok()
         } else {
             fixture_teardown
@@ -2132,7 +2156,9 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
             false
         };
         let current_restored = (retire_after_shutdown.is_some() && spaces_ready)
-            || restore.as_ref().is_some_and(crate::space_probe::RestoreReport::clean);
+            || restore
+                .as_ref()
+                .is_some_and(crate::space_probe::RestoreReport::clean);
         let restored = restore.map_or_else(Vec::new, |report| report.restored);
         // 4b. The private store is product-owned state, not fixture state:
         // once product absence is proven, remove it even when fixture
@@ -2240,7 +2266,8 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
                 ));
                 continue;
             }
-            let removal_proved = match remove_owned_space_typed(&mut *self.transport, display, sid) {
+            let removal_proved = match remove_owned_space_typed(&mut *self.transport, display, sid)
+            {
                 Ok(mc) => match mc.shortfall_text("owned-Space removal") {
                     Some(note) => {
                         residue.push(format!("owned Space {sid}: {note}"));
@@ -3182,7 +3209,13 @@ mod tests {
         // readback before close, SID retired after shutdown. Unsafe: every
         // destructive fixture step withheld.
         for (name, spaces, current, exit, retire) in [
-            ("retired", vec![vec![11, 22, 555]], 22, Some(FixtureFullscreenExit::Retired), None),
+            (
+                "retired",
+                vec![vec![11, 22, 555]],
+                22,
+                Some(FixtureFullscreenExit::Retired),
+                None,
+            ),
             (
                 "fallback",
                 vec![vec![11, 22, 555, 777]],
@@ -3194,11 +3227,19 @@ mod tests {
                 "unsafe",
                 vec![vec![11, 22, 555, 777]],
                 777,
-                Some(FixtureFullscreenExit::Unsafe("pinned baseline switch refused".to_owned())),
+                Some(FixtureFullscreenExit::Unsafe(
+                    "pinned baseline switch refused".to_owned(),
+                )),
                 None,
             ),
             ("unrecorded", vec![vec![11, 22, 555, 777]], 777, None, None),
-            ("fallback drift", vec![vec![11, 22, 555, 777]], 777, Some(FixtureFullscreenExit::Fallback), None),
+            (
+                "fallback drift",
+                vec![vec![11, 22, 555, 777]],
+                777,
+                Some(FixtureFullscreenExit::Fallback),
+                None,
+            ),
         ] {
             let dir = test_dir(&format!("fullscreen-{name}"));
             let mut transport = ScriptLeg::passing(dir.clone());
@@ -3218,26 +3259,50 @@ mod tests {
             let order = transport.order.borrow().clone();
             let receipt = dir.join(crate::live_baseline::BASELINE_FILE_NAME);
             let at = |marker: &str, from: usize| {
-                order[from..].iter().position(|step| *step == marker).map(|index| index + from)
+                order[from..]
+                    .iter()
+                    .position(|step| *step == marker)
+                    .map(|index| index + from)
                     .unwrap_or_else(|| panic!("{name}: missing {marker}: {order:?}"))
             };
             if matches!(name, "unsafe" | "unrecorded" | "fallback drift") {
                 let err = outcome.unwrap_err();
                 assert!(err.1.contains("fullscreen teardown"), "{name}: {}", err.1);
                 assert!(
-                    ["close", "shutdown", "empty", "remove", "goto", "fullscreen-mc"]
-                        .iter()
-                        .all(|marker| !order.contains(marker)),
+                    [
+                        "close",
+                        "shutdown",
+                        "empty",
+                        "remove",
+                        "goto",
+                        "fullscreen-mc"
+                    ]
+                    .iter()
+                    .all(|marker| !order.contains(marker)),
                     "{name}: destructive step or MC mutation ran while detached: {order:?}"
                 );
-                assert!(order.contains(&"awake-stop") && receipt.exists(), "{name}: {order:?}");
+                assert!(
+                    order.contains(&"awake-stop") && receipt.exists(),
+                    "{name}: {order:?}"
+                );
             } else {
                 let report = outcome.unwrap_or_else(|e| panic!("{name}: {}", e.1));
-                assert!(report.current_restored && report.residue.is_empty() && !receipt.exists(), "{name}: {:?}", report.residue);
-                let (close, shutdown, remove) = (at("close", 0), at("shutdown", 0), at("remove", 0));
-                assert!(close < shutdown && shutdown < remove && remove < at("awake-stop", 0), "{name}: {order:?}");
+                assert!(
+                    report.current_restored && report.residue.is_empty() && !receipt.exists(),
+                    "{name}: {:?}",
+                    report.residue
+                );
+                let (close, shutdown, remove) =
+                    (at("close", 0), at("shutdown", 0), at("remove", 0));
+                assert!(
+                    close < shutdown && shutdown < remove && remove < at("awake-stop", 0),
+                    "{name}: {order:?}"
+                );
                 assert!(at("fullscreen-mc", 0) < at("empty", 0), "{name}: {order:?}");
-                assert!(order[..close].contains(&"snapshot"), "{name}: restore readback: {order:?}");
+                assert!(
+                    order[..close].contains(&"snapshot"),
+                    "{name}: restore readback: {order:?}"
+                );
                 if name == "retired" {
                     assert_eq!(report.restored, vec![(0, 11)]);
                     assert!(at("goto", 0) < close, "{name}: {order:?}");
@@ -3261,7 +3326,11 @@ mod tests {
         leg.note_owned_space(0, 555);
         leg.note_detached_acceptance();
         let error = leg.finish().expect_err("absence proof required");
-        assert!(error.1.contains("owned Space 555: Mission Control closure unverified"));
+        assert!(
+            error
+                .1
+                .contains("owned Space 555: Mission Control closure unverified")
+        );
         let order = transport.order.borrow();
         assert!(order.contains(&"fullscreen-mc"));
         assert!(!order.contains(&"empty") && !order.contains(&"remove"));
@@ -3282,16 +3351,19 @@ mod tests {
         leg.note_detached_acceptance();
         leg.note_fullscreen_entry_requested();
         let error = leg.finish().expect_err("entry without exit proof holds");
-        assert!(
-            error.1.contains("no windowed exit proof"),
-            "{}",
-            error.1
-        );
+        assert!(error.1.contains("no windowed exit proof"), "{}", error.1);
         let order = transport.order.borrow().clone();
         assert!(
-            ["close", "shutdown", "empty", "remove", "goto", "fullscreen-mc"]
-                .iter()
-                .all(|marker| !order.contains(marker)),
+            [
+                "close",
+                "shutdown",
+                "empty",
+                "remove",
+                "goto",
+                "fullscreen-mc"
+            ]
+            .iter()
+            .all(|marker| !order.contains(marker)),
             "no destructive or MC step after an unproved entry: {order:?}"
         );
         assert!(dir.join(crate::live_baseline::BASELINE_FILE_NAME).exists());
@@ -3375,7 +3447,10 @@ mod tests {
                 );
                 assert!(error.1.contains("\"receipt_retained\":true"), "{}", error.1);
             } else {
-                assert_eq!(leg.finish().expect("exact match").pointer_restored, Some(true));
+                assert_eq!(
+                    leg.finish().expect("exact match").pointer_restored,
+                    Some(true)
+                );
             }
             let order = transport.order.borrow();
             let read = order.iter().position(|step| *step == "pointer").unwrap();
@@ -3399,8 +3474,14 @@ mod tests {
         leg.note_detached_acceptance();
         leg.note_owned_space(0, 555);
         leg.note_owned_space(0, 556);
-        let error = leg.finish().expect_err("occupied Space blocks the whole set");
-        assert!(error.1.contains("owned Space 556: pre-removal occupancy proof refused"));
+        let error = leg
+            .finish()
+            .expect_err("occupied Space blocks the whole set");
+        assert!(
+            error
+                .1
+                .contains("owned Space 556: pre-removal occupancy proof refused")
+        );
         let order = transport.order.borrow();
         assert_eq!(order.iter().filter(|&&event| event == "empty").count(), 2);
         assert!(!order.contains(&"remove"));
@@ -3562,7 +3643,8 @@ mod tests {
         let dir = test_dir("failed-finish-retains");
         let mut transport = ScriptLeg::passing(dir.clone());
         let mut leg = LiveLeg::begin(&mut transport, 60).expect("leg begins");
-        let setup = serde_json::json!({"post_setup": {"shell_presentation": {"outcome": "proven"}}});
+        let setup =
+            serde_json::json!({"post_setup": {"shell_presentation": {"outcome": "proven"}}});
         leg.note_burst_evidence(setup.clone());
         let report = leg.finish_retaining_receipt("return: focused member proof refused");
         assert!(report.current_restored && report.caffeinate_reaped);

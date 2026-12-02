@@ -585,8 +585,10 @@ pub const fn is_keyboard_select_shape(action: &InputSemanticAction) -> bool {
 /// (or with a creation desire) never qualifies.
 #[must_use]
 pub fn is_bound_trailing_reuse(claim: &ClaimedSelect) -> bool {
-    matches!(claim.action, InputSemanticAction::WorkspaceSelect { index: 0 })
-        && claim.select_native_binding.is_some()
+    matches!(
+        claim.action,
+        InputSemanticAction::WorkspaceSelect { index: 0 }
+    ) && claim.select_native_binding.is_some()
         && claim.select_creation_operation.is_none()
 }
 

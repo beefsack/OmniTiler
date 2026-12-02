@@ -3713,19 +3713,32 @@ fn empty_removal_needs_explicit_nonzero_sid_and_opt_in() {
         }
     ));
     let verify = parse_args(&argv(&[
-        "mc-remove-empty", "--space", "2", "--allow-untested", "--owned-receipt",
+        "mc-remove-empty",
+        "--space",
+        "2",
+        "--allow-untested",
+        "--owned-receipt",
         "--verify-restored",
     ]))
     .unwrap();
     assert!(!verify.may_mutate);
     assert!(matches!(
         verify.command,
-        Command::McRemoveOwnedEmpty { verify_restored: true, .. }
+        Command::McRemoveOwnedEmpty {
+            verify_restored: true,
+            ..
+        }
     ));
-    assert!(parse_args(&argv(&[
-        "mc-remove-empty", "--space", "2", "--allow-untested", "--verify-restored",
-    ]))
-    .is_err());
+    assert!(
+        parse_args(&argv(&[
+            "mc-remove-empty",
+            "--space",
+            "2",
+            "--allow-untested",
+            "--verify-restored",
+        ]))
+        .is_err()
+    );
 }
 
 #[test]

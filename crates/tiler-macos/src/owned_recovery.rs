@@ -210,7 +210,9 @@ pub fn receipt_from_persisted(
 /// Read the canonical retained receipt set and build the authorization for
 /// `space`. Refuses symlinked/non-regular/corrupt artifacts; the residue
 /// must sit beside the baseline receipt in the private recovery directory.
-pub fn load_persisted_owned_receipt(space: u64) -> Result<(OwnedSpaceReceipt, LiveBaseline), String> {
+pub fn load_persisted_owned_receipt(
+    space: u64,
+) -> Result<(OwnedSpaceReceipt, LiveBaseline), String> {
     let baseline_path = crate::live_baseline::canonical_baseline_path()
         .ok_or("owned-recovery: HOME is unset; no canonical receipt directory")?;
     let baseline = crate::live_baseline::load_baseline_from(&baseline_path)?;
@@ -295,18 +297,16 @@ pub fn authenticate_system_owner(row: &RecoveryMemberRow) -> Option<(&'static st
     if windowserver_identity(row) {
         return Some((
             "windowserver-compositor",
-            format!(
-                "WindowServer canonical executable (pid {})",
-                row.pid
-            ),
+            format!("WindowServer canonical executable (pid {})", row.pid),
         ));
     }
-    if row.bundle == crate::mc_probe::DOCK_BUNDLE_ID
-        && row.exe.as_deref() == Some(DOCK_EXE)
-    {
+    if row.bundle == crate::mc_probe::DOCK_BUNDLE_ID && row.exe.as_deref() == Some(DOCK_EXE) {
         return Some((
             "dock",
-            format!("exact Dock pid {}, bundle {}, exe {DOCK_EXE}", row.pid, row.bundle),
+            format!(
+                "exact Dock pid {}, bundle {}, exe {DOCK_EXE}",
+                row.pid, row.bundle
+            ),
         ));
     }
     if row.bundle == WINDOWMANAGER_BUNDLE_ID && row.exe.as_deref() == Some(WINDOWMANAGER_EXE) {
@@ -644,8 +644,9 @@ mod tests {
 
     #[test]
     fn captured_305_rows_and_single_append_authorize() {
-        let binding = prove_recorded_ownership(&captured_preimage(), &[305], 305, &captured_snapshot())
-            .expect("exact captured append proves");
+        let binding =
+            prove_recorded_ownership(&captured_preimage(), &[305], 305, &captured_snapshot())
+                .expect("exact captured append proves");
         assert_eq!(binding.display, 0);
         assert_eq!(binding.sid, 305);
         let authenticated = authorize_owned_members(&captured_rows(), 305, &[1, 156, 305])
@@ -723,8 +724,8 @@ mod tests {
             ax_windows_absent: None,
             spaces: Some(vec![305]),
         });
-        let err = authorize_owned_members(&rows, 305, &[1, 156, 305])
-            .expect_err("fixture row blocks");
+        let err =
+            authorize_owned_members(&rows, 305, &[1, 156, 305]).expect_err("fixture row blocks");
         assert!(
             err.to_string().contains("not a positively authenticated"),
             "{err}"
@@ -797,7 +798,9 @@ mod tests {
                     .sid,
                 sid
             );
-            snap.displays[0].spaces.retain(|candidate| *candidate != sid);
+            snap.displays[0]
+                .spaces
+                .retain(|candidate| *candidate != sid);
         }
         assert!(prove_recorded_ownership(&preimage, &created, 310, &snap).is_err());
     }
@@ -903,8 +906,8 @@ mod tests {
         assert_eq!(receipt.sid, 305);
         assert_eq!(receipt.preimage.displays[0].spaces, vec![1]);
 
-        let err = receipt_from_persisted(&baseline, &residue, 306)
-            .expect_err("unrecorded SID refuses");
+        let err =
+            receipt_from_persisted(&baseline, &residue, 306).expect_err("unrecorded SID refuses");
         assert!(err.contains("names no owned Space 306"), "{err}");
 
         let not_retained = serde_json::json!({

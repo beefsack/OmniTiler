@@ -512,7 +512,10 @@ impl WorldEngine {
                     })
                 })
         {
-            return Ok(not_admitted_transition(KIND_SNAPSHOT, "detached-capability-false"));
+            return Ok(not_admitted_transition(
+                KIND_SNAPSHOT,
+                "detached-capability-false",
+            ));
         }
         let digest = report_digest_v4(report);
         if let Some(replay) = &self.replay {

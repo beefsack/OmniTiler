@@ -372,13 +372,8 @@ pub(crate) fn require_post_restart_capture_bound(
         read_run_nonce(&fixture.run_dir).is_ok_and(|live| live == context.nonce);
     let callers: Vec<String> = joined.iter().map(|(caller, _)| caller.clone()).collect();
     let fixture_join_same =
-        join_fixture_windows(
-            fixture.pid,
-            &fixture.socket_path,
-            context.nonce,
-            &callers,
-        )
-        .is_ok_and(|rejoined| rejoined == joined);
+        join_fixture_windows(fixture.pid, &fixture.socket_path, context.nonce, &callers)
+            .is_ok_and(|rejoined| rejoined == joined);
     let (topology_readable, current_owned_space, topology_row_exact) =
         owned_topology_facts(leg.transport_mut(), owned);
     let windows_on_owned_space = await_joined_on_owned_space(joined, owned.sid()).is_ok();
@@ -485,12 +480,7 @@ pub(crate) fn observe_restart_guard(
         read_run_nonce(&fixture.run_dir).is_ok_and(|live| live == context.nonce);
     let callers: Vec<String> = joined.iter().map(|(caller, _)| caller.clone()).collect();
     let (fixture_join_same, fixture_join_note) =
-        match join_fixture_windows(
-            fixture.pid,
-            &fixture.socket_path,
-            context.nonce,
-            &callers,
-        ) {
+        match join_fixture_windows(fixture.pid, &fixture.socket_path, context.nonce, &callers) {
             Ok(rejoined) => (rejoined == joined, None),
             Err(error) => (false, Some(error)),
         };

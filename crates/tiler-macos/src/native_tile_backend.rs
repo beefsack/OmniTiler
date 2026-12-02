@@ -2546,8 +2546,7 @@ mod native {
         ) -> Option<crate::runtime_types::BracketRead> {
             use crate::ffi::{
                 app_hidden_for_pid, ax_bool_attribute, ax_fullscreen_state, ax_get_frame,
-                ax_window_id, cg_window_list_basic, ns_app_identity_for_pid,
-                sls_spaces_for_window,
+                ax_window_id, cg_window_list_basic, ns_app_identity_for_pid, sls_spaces_for_window,
             };
 
             if self.pid <= 1 || self.pid > i32::MAX as u32 {
@@ -2570,12 +2569,8 @@ mod native {
                     live_start,
                 )
             } else {
-                self.identity.revalidate(
-                    self.pid,
-                    live.bundle.as_deref(),
-                    live_exe,
-                    live_start,
-                )
+                self.identity
+                    .revalidate(self.pid, live.bundle.as_deref(), live_exe, live_start)
             };
             if revalidated.is_err() {
                 return None;

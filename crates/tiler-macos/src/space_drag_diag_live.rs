@@ -87,18 +87,17 @@ impl InterruptArmed {
 
     fn arm_latch(latch: &'static DiagnosticLatch) -> Result<Self, String> {
         latch.enter();
-        let sigint = match signal_hook::flag::register(
-            signal_hook::consts::SIGINT,
-            Arc::clone(&latch.flag),
-        ) {
-            Ok(id) => id,
-            Err(e) => {
-                latch.leave();
-                return Err(format!(
-                    "SIGINT handler registration refused ({e}); aborting before any post"
-                ));
-            }
-        };
+        let sigint =
+            match signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&latch.flag))
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    latch.leave();
+                    return Err(format!(
+                        "SIGINT handler registration refused ({e}); aborting before any post"
+                    ));
+                }
+            };
         let sigterm = match signal_hook::flag::register(
             signal_hook::consts::SIGTERM,
             Arc::clone(&latch.flag),

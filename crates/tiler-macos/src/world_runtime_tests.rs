@@ -1562,16 +1562,8 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
     let view_pre = Desktop(11).to_view(&output);
     let view_post = Desktop(12).to_view(&output);
     assert_eq!(view.pre, Some(view_pre.clone()), "view pre rides native");
-    assert_eq!(
-        view.post,
-        Some(view_post),
-        "view post rides native"
-    );
-    assert_eq!(
-        view.baseline,
-        Some(view_pre),
-        "view baseline rides native"
-    );
+    assert_eq!(view.post, Some(view_post), "view post rides native");
+    assert_eq!(view.baseline, Some(view_pre), "view baseline rides native");
     assert_eq!(view.target_output, output);
     assert_eq!(
         view.target_workspace, logical_b,
@@ -2429,7 +2421,9 @@ fn presentation_suspends_for_unhomed_native_fullscreen_focus() {
             if ingress.foreground_fullscreen == Some(true)
     ));
     assert_eq!(
-        accepted_reply(&mut session, &report).presentation.suspended_output,
+        accepted_reply(&mut session, &report)
+            .presentation
+            .suspended_output,
         Some(domain_key().output)
     );
 }
@@ -2525,7 +2519,10 @@ fn current_native_fullscreen_focus_reaches_core_without_a_user_domain() {
             && window.native_workspace == NativeWorkspaceFact::Omitted
     }));
     let reply = accepted_reply(&mut session, &report);
-    assert_eq!(reply.presentation.suspended_output, Some(domain_key().output));
+    assert_eq!(
+        reply.presentation.suspended_output,
+        Some(domain_key().output)
+    );
     assert!(reply.focus_request.is_none());
 }
 

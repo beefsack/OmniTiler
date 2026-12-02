@@ -157,19 +157,31 @@ impl WorldTransaction<'_> {
         detached_return: bool,
     ) {
         if detached_return {
-            if self.world.focus.logical_focus_cursor.as_ref().is_some_and(|cursor| {
-                self.focus_subject_on_outputs(cursor, affected)
-            }) {
+            if self
+                .world
+                .focus
+                .logical_focus_cursor
+                .as_ref()
+                .is_some_and(|cursor| self.focus_subject_on_outputs(cursor, affected))
+            {
                 self.world.focus.logical_focus_cursor = None;
             }
-            if self.world.focus.pending_focus.as_ref().is_some_and(|pending| {
-                affected.contains(&pending.output)
-            }) {
+            if self
+                .world
+                .focus
+                .pending_focus
+                .as_ref()
+                .is_some_and(|pending| affected.contains(&pending.output))
+            {
                 self.world.focus.pending_focus = None;
             }
-            if self.world.focus.pending_warp.as_ref().is_some_and(|pending| {
-                affected.contains(&pending.output)
-            }) {
+            if self
+                .world
+                .focus
+                .pending_warp
+                .as_ref()
+                .is_some_and(|pending| affected.contains(&pending.output))
+            {
                 self.world.focus.pending_warp = None;
             }
         }
@@ -205,9 +217,19 @@ impl WorldTransaction<'_> {
             .facts
             .get(window)
             .and_then(|fact| fact.output.as_ref())
-            .or_else(|| self.world.staged.homing.get(window).map(|home| &home.output))
             .or_else(|| {
-                self.world.workspace.members.get(window).map(|member| &member.home.output)
+                self.world
+                    .staged
+                    .homing
+                    .get(window)
+                    .map(|home| &home.output)
+            })
+            .or_else(|| {
+                self.world
+                    .workspace
+                    .members
+                    .get(window)
+                    .map(|member| &member.home.output)
             })
     }
 
@@ -237,57 +259,69 @@ impl WorldTransaction<'_> {
                 && fact.minimized == Some(false)
                 && fact.host_hidden != Some(true)
                 && fact.output.as_ref() == Some(&home.output))
-                .then_some((fact, &home.output))
+            .then_some((fact, &home.output))
         });
-        self.world.focus.detached_cursor_guards.retain(|output, guard| {
-            let screen = staged.screens.iter().find(|screen| &screen.output == output);
-            if observation.inventory_complete
-                && screen.is_none()
-                && !staged.held_screens.iter().any(|row| &row.output == output)
-            {
-                return false;
-            }
-            if observation.observation_seq <= guard.issued_observation
-                || !observation.inventory_complete
-                || !screen.is_some_and(|screen| screen.complete)
-                || !foreground_known
-            {
-                return true;
-            }
-            let Some(current) = observation.native.iter().find(|row| {
-                &row.output == output && row.current_known
-            }) else {
-                return true;
-            };
-            if let Some((fact, _)) = grounded.filter(|(_, home_output)| *home_output == output) {
-                let exact = match (&current.current_native, &current.detached_current) {
-                    (Some(native), None) => {
-                        fact.detached_surface.is_none()
-                            && fact.native_workspace.as_deref() == Some(native.as_str())
-                    }
-                    (None, Some(surface)) => {
-                        fact.fullscreen == Some(true) && fact.detached_surface.as_ref() == Some(surface)
-                    }
-                    _ => false,
-                };
-                if exact {
+        self.world
+            .focus
+            .detached_cursor_guards
+            .retain(|output, guard| {
+                let screen = staged
+                    .screens
+                    .iter()
+                    .find(|screen| &screen.output == output);
+                if observation.inventory_complete
+                    && screen.is_none()
+                    && !staged.held_screens.iter().any(|row| &row.output == output)
+                {
                     return false;
                 }
-            }
-            if observation.focused_global.is_empty() {
-                return !guard.refused_preimage.as_ref().is_some_and(|reference| match reference {
-                    ViewRef::Native { workspace, .. } => {
-                        current.detached_current.is_none()
-                            && current.current_native.as_deref() == Some(workspace.as_str())
+                if observation.observation_seq <= guard.issued_observation
+                    || !observation.inventory_complete
+                    || !screen.is_some_and(|screen| screen.complete)
+                    || !foreground_known
+                {
+                    return true;
+                }
+                let Some(current) = observation
+                    .native
+                    .iter()
+                    .find(|row| &row.output == output && row.current_known)
+                else {
+                    return true;
+                };
+                if let Some((fact, _)) = grounded.filter(|(_, home_output)| *home_output == output)
+                {
+                    let exact = match (&current.current_native, &current.detached_current) {
+                        (Some(native), None) => {
+                            fact.detached_surface.is_none()
+                                && fact.native_workspace.as_deref() == Some(native.as_str())
+                        }
+                        (None, Some(surface)) => {
+                            fact.fullscreen == Some(true)
+                                && fact.detached_surface.as_ref() == Some(surface)
+                        }
+                        _ => false,
+                    };
+                    if exact {
+                        return false;
                     }
-                    ViewRef::Detached(surface) => {
-                        current.current_native.is_none()
-                            && current.detached_current.as_ref() == Some(surface)
-                    }
-                });
-            }
-            true
-        });
+                }
+                if observation.focused_global.is_empty() {
+                    return !guard.refused_preimage.as_ref().is_some_and(
+                        |reference| match reference {
+                            ViewRef::Native { workspace, .. } => {
+                                current.detached_current.is_none()
+                                    && current.current_native.as_deref() == Some(workspace.as_str())
+                            }
+                            ViewRef::Detached(surface) => {
+                                current.current_native.is_none()
+                                    && current.detached_current.as_ref() == Some(surface)
+                            }
+                        },
+                    );
+                }
+                true
+            });
     }
 
     /// Execution-time subject for the next implicit command: the single
@@ -581,16 +615,26 @@ impl WorldTransaction<'_> {
             .is_none_or(|(native, selected)| native == selected)
     }
 
-    fn selector_hides_target(&self, pending: &PendingFocus, out: &OutputId, native: &ViewRef) -> bool {
+    fn selector_hides_target(
+        &self,
+        pending: &PendingFocus,
+        out: &OutputId,
+        native: &ViewRef,
+    ) -> bool {
         if out != &pending.output || self.derived_for(&pending.target).sticky {
             return false;
         }
         let binding = pending.after_shown.as_ref();
         if let Some(detached) = binding.and_then(|shown| {
-            self.world.settlement.retained_selection.values()
+            self.world
+                .settlement
+                .retained_selection
+                .values()
                 .find(|selection| selection.parent_op == shown.op)?
-                .view_targets.get(out)?
-                .detached_destination.as_ref()
+                .view_targets
+                .get(out)?
+                .detached_destination
+                .as_ref()
         }) {
             return !matches!(native, ViewRef::Detached(surface) if surface == &detached.surface);
         }
@@ -598,9 +642,14 @@ impl WorldTransaction<'_> {
             .and_then(|shown| shown.views.iter().find(|scope| &scope.out == out))
             .map_or(pending.workspace.as_str(), |scope| scope.ws.as_str());
         if let Some(expected) = self.native_binding_for(&out.0, desired) {
-            return !native.native_workspace().is_some_and(|actual| actual.as_str() == expected);
+            return !native
+                .native_workspace()
+                .is_some_and(|actual| actual.as_str() == expected);
         }
-        self.world.staged.facts.get(&pending.target)
+        self.world
+            .staged
+            .facts
+            .get(&pending.target)
             .and_then(|fact| fact.detached_surface.as_ref())
             .is_some_and(|expected| {
                 &expected.output == out
@@ -677,8 +726,7 @@ impl WorldTransaction<'_> {
             .get(&pending.output)
             .cloned()?;
         let current = self.physical_current_ref(&pending.output)?;
-        (prior != current
-            && self.selector_hides_target(pending, &pending.output, &current))
+        (prior != current && self.selector_hides_target(pending, &pending.output, &current))
             .then_some(FocusEvidenceVerdict::Superseded("selector-intent"))
     }
 

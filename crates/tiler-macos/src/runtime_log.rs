@@ -679,7 +679,9 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_native_window_write("tiler-macos tile native-window-write pid=4242 wid=abc kind=frame outcome=called"),
+            classify_native_window_write(
+                "tiler-macos tile native-window-write pid=4242 wid=abc kind=frame outcome=called"
+            ),
             NativeWindowWriteLine::Refused {
                 pid: Some(4242),
                 wid: None,
@@ -687,7 +689,9 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_native_window_write("tiler-macos tile native-window-write wid=7 pid=4242 kind=frame outcome=called"),
+            classify_native_window_write(
+                "tiler-macos tile native-window-write wid=7 pid=4242 kind=frame outcome=called"
+            ),
             NativeWindowWriteLine::Refused {
                 pid: None,
                 wid: None,

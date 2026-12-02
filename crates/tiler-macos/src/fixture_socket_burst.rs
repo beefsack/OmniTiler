@@ -27,7 +27,11 @@ fn owned_slot(main_only: bool, index: usize) -> usize {
 }
 
 fn partition_name(main_only: bool) -> &'static str {
-    if main_only { "main-only" } else { "two-display" }
+    if main_only {
+        "main-only"
+    } else {
+        "two-display"
+    }
 }
 
 pub(crate) struct Placement {
@@ -67,8 +71,9 @@ pub(crate) fn prepare(
         // Every measured window must open on the single main-owned Desktop.
         [main_position, main_position]
     } else {
-        let non_main = placement_on(&joined.non_main, &joined.main)
-            .ok_or_else(|| fail("no scale-safe fixture placement on the non-main joined display"))?;
+        let non_main = placement_on(&joined.non_main, &joined.main).ok_or_else(|| {
+            fail("no scale-safe fixture placement on the non-main joined display")
+        })?;
         [main_position, non_main]
     };
     let displays = [joined.main, joined.non_main];
@@ -129,12 +134,20 @@ impl Placement {
 
     /// The joined display that index is expected to open on.
     fn display_for(&self, index: usize) -> &JoinedDisplay {
-        let slot = if self.main_only { 0 } else { owned_slot(false, index) };
+        let slot = if self.main_only {
+            0
+        } else {
+            owned_slot(false, index)
+        };
         &self.displays[slot]
     }
 
     fn position_for(&self, index: usize) -> [i32; 2] {
-        self.positions[if self.main_only { 0 } else { owned_slot(false, index) }]
+        self.positions[if self.main_only {
+            0
+        } else {
+            owned_slot(false, index)
+        }]
     }
 
     /// The declared placement partition, written into both the success
@@ -564,7 +577,8 @@ fn run_cadences(
             })
             .map_err(|error| format!("cadence {ms}ms dispatch: {error}"))
         };
-        let startup = measure(startup).map_err(|error| format!("cadence {ms}ms startup: {error}"))?;
+        let startup =
+            measure(startup).map_err(|error| format!("cadence {ms}ms startup: {error}"))?;
         // Retain the sampler before any later stage can refuse.
         let entry = completed.len();
         completed.push(json!({"gap_ms":ms, "startup":startup}));
@@ -720,10 +734,16 @@ mod tests {
         assert_eq!(body["arm"], "socket-burst");
         assert_eq!(body["partition"], "two-display");
         assert_eq!(body["post_setup"]["calibration"], calibration);
-        assert_eq!(body["post_setup"]["shell_presentation"]["outcome"], "proven");
+        assert_eq!(
+            body["post_setup"]["shell_presentation"]["outcome"],
+            "proven"
+        );
         assert_eq!(body["completed"][0]["startup"]["samples"][0]["wid"], 1);
         assert_eq!(body["diagnostic"]["windows"][0]["expected_sid"], 608);
-        assert_eq!(body["diagnostic"]["windows"][0]["observed_sids"], json!([607]));
+        assert_eq!(
+            body["diagnostic"]["windows"][0]["observed_sids"],
+            json!([607])
+        );
         assert_eq!(body["error"], "wrong opening membership");
         // No sampler array is duplicated into the ledger or the setup body.
         assert!(body["post_setup"].get("samples").is_none());

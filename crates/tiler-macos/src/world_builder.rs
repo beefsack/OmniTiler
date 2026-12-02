@@ -458,8 +458,10 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
     // displace their parked members; an incomplete screen parks them
     // instead (holds, no writes) until the homing proof returns.
     {
-        let mut seen: BTreeSet<String> =
-            output_order.iter().map(|domain| domain.output.0.clone()).collect();
+        let mut seen: BTreeSet<String> = output_order
+            .iter()
+            .map(|domain| domain.output.0.clone())
+            .collect();
         for skipped in &input.ctx.skipped {
             let output = crate::topology::output_key(skipped.cg_id);
             if !seen.insert(output.clone()) {
@@ -482,16 +484,21 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
             let native_order = native_order.remove(output).unwrap_or_default();
             let current_native = current_native.remove(output);
             let detached_current = if current_native.is_none() && input.detached_members.is_some() {
-                input.ctx.detached_current(domain.cg_id)
+                input
+                    .ctx
+                    .detached_current(domain.cg_id)
                     .map(|sid| crate::runtime_types::detached_ref(output.clone(), sid))
             } else {
                 None
             };
             // Unknown occupancy: no all-native-window roster proof.
-            let occupancy = native_order.iter().map(|native| NativeOccupancy {
-                native: native.clone(),
-                count: None,
-            }).collect();
+            let occupancy = native_order
+                .iter()
+                .map(|native| NativeOccupancy {
+                    native: native.clone(),
+                    count: None,
+                })
+                .collect();
             NativeObservation {
                 output: output.clone(),
                 native_order,
@@ -562,15 +569,21 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
         if closed_set.contains(id.as_str()) || minimized_set.contains(id.as_str()) {
             continue;
         }
-        let detached_surface = input.detached_members
+        let detached_surface = input
+            .detached_members
             .and_then(|members| members.get(&(*pid, w.wid)))
             .filter(|_| w.fullscreen)
             .and_then(|&sid| {
                 let cg_id = input.ctx.detached_owner(sid)?;
                 let domain = input.ctx.domains.iter().find(|d| d.cg_id == cg_id)?;
-                Some(crate::runtime_types::detached_ref(domain.output.clone(), sid))
+                Some(crate::runtime_types::detached_ref(
+                    domain.output.clone(),
+                    sid,
+                ))
             });
-        let output = detached_surface.as_ref().map(|surface| surface.output.clone())
+        let output = detached_surface
+            .as_ref()
+            .map(|surface| surface.output.clone())
             .or_else(|| crate::runtime_core::ground_unknown_output(w, input.ctx));
         let Some(output) = output else { continue };
         let raw = input.raw.get(&id).unwrap_or(&empty_raw);

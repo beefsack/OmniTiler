@@ -4236,7 +4236,10 @@ mod send_join_tests {
             completion.pre_member,
             completion.post_member,
         );
-        assert_eq!(claim.select_baseline, Some(crate::runtime_types::SelectPhysical::Desktop(20)));
+        assert_eq!(
+            claim.select_baseline,
+            Some(crate::runtime_types::SelectPhysical::Desktop(20))
+        );
         // Arrival observation: homing names the bound target's native key
         // under the moved current, so the next production dispatch settles
         // the transfer.

@@ -3501,7 +3501,10 @@ fn detached_cursor_guard_is_output_scoped_and_uses_fresh_foreground() {
         output: output.clone(),
         native_order: vec![id.into()],
         current_native: Some(id.into()),
-        occupancy: vec![NativeOccupancy { native: id.into(), count: None }],
+        occupancy: vec![NativeOccupancy {
+            native: id.into(),
+            count: None,
+        }],
         current_known: true,
         detached_current: None,
     };
@@ -3528,7 +3531,11 @@ fn detached_cursor_guard_is_output_scoped_and_uses_fresh_foreground() {
         assert_eq!(tx.execution_subject(), Some(a_fact.window.clone()));
         tx.replace_detached_cursor_guards(std::slice::from_ref(&a), true);
         tx.refresh_detached_cursor_guards(true);
-        assert_eq!(tx.execution_subject(), None, "grant capture cannot seed the cursor");
+        assert_eq!(
+            tx.execution_subject(),
+            None,
+            "grant capture cannot seed the cursor"
+        );
     });
 
     accepted(&mut engine, &capture(3, "win-b"));
@@ -3536,10 +3543,13 @@ fn detached_cursor_guard_is_output_scoped_and_uses_fresh_foreground() {
         assert_eq!(tx.execution_subject(), Some(b_fact.window.clone()));
         assert!(tx.world.focus.detached_cursor_guards.contains_key(&a));
         tx.replace_detached_cursor_guards(std::slice::from_ref(&b), true);
-        tx.note_detached_cursor_refusal(&b, &ViewRef::Native {
-            output: b.clone(),
-            workspace: crate::ids::NativeWorkspaceId::parse("desktop-b").unwrap(),
-        });
+        tx.note_detached_cursor_refusal(
+            &b,
+            &ViewRef::Native {
+                output: b.clone(),
+                workspace: crate::ids::NativeWorkspaceId::parse("desktop-b").unwrap(),
+            },
+        );
     });
     let mut gap = capture(4, "");
     gap.foreground_known = true;

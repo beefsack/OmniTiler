@@ -24,9 +24,9 @@ use crate::world_report::{
     NativeCreationAttempt, NativeObservation, NativeOccupancy, NativeWorkspaceFact, OneShotEffect,
     OutputIdentity, PresentationIngressV4, PresentationRowV4, RenderTarget, RendererInput,
     RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScreenReport,
-    StateAttempt, StateProperty, SwitchOutcome, TransferKind, TransferTarget, ViewAttempt,
+    StateAttempt, StateProperty, SwitchOutcome, TransferKind, TransferTarget, ViewAttempt, ViewRef,
     VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
-    WORLD_CONTRACT_VERSION_V4, WarpRequest, WindowDesire, WindowFact, ViewRef, WorkspaceRef, WorldCommand,
+    WORLD_CONTRACT_VERSION_V4, WarpRequest, WindowDesire, WindowFact, WorkspaceRef, WorldCommand,
     WorldReplyV4, WorldReportV4,
 };
 use crate::world_selection::{

@@ -130,9 +130,8 @@ impl WorldLayout {
             // parent flip is model-only for it. Maximized (unless fullscreen
             // owns the overlay), sticky, and floating members have no
             // ordinary tiled slot to flip.
-            let overlay_blocks_flip = entry.floating
-                || entry.sticky
-                || (entry.maximized && !entry.fullscreen);
+            let overlay_blocks_flip =
+                entry.floating || entry.sticky || (entry.maximized && !entry.fullscreen);
             if overlay_blocks_flip {
                 return Err(refuse(RefusalKind::NotTiled));
             }

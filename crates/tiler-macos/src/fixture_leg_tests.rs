@@ -47,10 +47,14 @@ fn leg_bounds_reject_before_effects() {
 #[test]
 fn stripped_fixture_requirement_refuses_at_preflight() {
     let mut opts = test_opts(vec![DETACHED_FULLSCREEN_CHORD]);
-    opts.signer = r#"identifier "io.github.omnitiler.live-fixture" and anchor apple generic"#.to_owned();
+    opts.signer =
+        r#"identifier "io.github.omnitiler.live-fixture" and anchor apple generic"#.to_owned();
     let err = run_fixture_leg(opts).unwrap_err();
     assert_eq!(err.0, 2);
-    assert!(err.1.contains("complete fixture designated requirement"), "{err:?}");
+    assert!(
+        err.1.contains("complete fixture designated requirement"),
+        "{err:?}"
+    );
 }
 
 #[test]

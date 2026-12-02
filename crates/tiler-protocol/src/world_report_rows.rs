@@ -175,23 +175,27 @@ pub(crate) fn retained_window_fields(fact: &WindowFact) -> Vec<(String, RawSetti
             ),
         ])
     }
-    fn detached_value(reference: &Option<tiler_core::world_report::DetachedRef>) -> RawSettingValue {
-        reference.as_ref().map_or(RawSettingValue::Null, |reference| {
-            RawSettingValue::Object(vec![
-                (
-                    "kind".to_owned(),
-                    RawSettingValue::String("detached".to_owned()),
-                ),
-                (
-                    "out".to_owned(),
-                    RawSettingValue::String(reference.output.0.clone()),
-                ),
-                (
-                    "surface".to_owned(),
-                    RawSettingValue::String(reference.surface.as_str().to_owned()),
-                ),
-            ])
-        })
+    fn detached_value(
+        reference: &Option<tiler_core::world_report::DetachedRef>,
+    ) -> RawSettingValue {
+        reference
+            .as_ref()
+            .map_or(RawSettingValue::Null, |reference| {
+                RawSettingValue::Object(vec![
+                    (
+                        "kind".to_owned(),
+                        RawSettingValue::String("detached".to_owned()),
+                    ),
+                    (
+                        "out".to_owned(),
+                        RawSettingValue::String(reference.output.0.clone()),
+                    ),
+                    (
+                        "surface".to_owned(),
+                        RawSettingValue::String(reference.surface.as_str().to_owned()),
+                    ),
+                ])
+            })
     }
     fn native_value(native: &NativeWorkspaceFact) -> Option<RawSettingValue> {
         match native {

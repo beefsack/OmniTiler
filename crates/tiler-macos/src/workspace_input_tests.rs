@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 
 use crate::config::ProbeModifier;
+use crate::desktop_shortcuts::{KEY_0, KEY_1};
 #[cfg(target_os = "macos")]
 use crate::ffi::TapChordTable;
-use crate::desktop_shortcuts::{KEY_0, KEY_1};
 use crate::input::cg_flag_bits;
 use crate::input_match::{TapKeyKind, decide_tap_event};
 use crate::input_policy::{
@@ -1171,11 +1171,13 @@ fn pinned_keyboard_claim_predicates_keep_creation_out() {
         );
     }
     for prev in [true, false] {
-        assert!(is_keyboard_select_shape(&InputSemanticAction::WorkspaceRelative {
-            prev
-        }));
+        assert!(is_keyboard_select_shape(
+            &InputSemanticAction::WorkspaceRelative { prev }
+        ));
     }
-    assert!(is_keyboard_select_shape(&InputSemanticAction::WorkspacePrevious));
+    assert!(is_keyboard_select_shape(
+        &InputSemanticAction::WorkspacePrevious
+    ));
     for action in [
         InputSemanticAction::IndicatorSelectWorkspace {
             output: "macos-display-1".to_owned(),

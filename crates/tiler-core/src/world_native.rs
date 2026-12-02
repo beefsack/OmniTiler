@@ -483,7 +483,10 @@ impl WorldTransaction<'_> {
     /// Unique retained home logical among the live members grounded on one
     /// detached surface at the same output. Zero, several homes, or a
     /// member homed elsewhere yields `None` (never a guess).
-    fn unique_detached_member_home(&self, surface: &crate::world_report::DetachedRef) -> Option<String> {
+    fn unique_detached_member_home(
+        &self,
+        surface: &crate::world_report::DetachedRef,
+    ) -> Option<String> {
         let mut found: Option<String> = None;
         for (window, fact) in &self.world.staged.facts {
             if fact.detached_surface.as_ref() != Some(surface) {
@@ -576,16 +579,24 @@ impl WorldTransaction<'_> {
     /// Whether any staged held row (native or attempt) names this output, so
     /// its physical view evidence is incomplete and never a fresh read.
     fn output_view_held(&self, output: &OutputId) -> bool {
-        if self.world.staged.held_native.iter().any(|row| &row.output == output) {
+        if self
+            .world
+            .staged
+            .held_native
+            .iter()
+            .any(|row| &row.output == output)
+        {
             return true;
         }
         self.world.staged.held_attempts.iter().any(|row| {
-            row.diagnostic.as_ref().is_some_and(|diagnostic| match &diagnostic.scope {
-                crate::world_report::AuthorityScope::Output(scope) => scope == output,
-                crate::world_report::AuthorityScope::Workspace { output: scope, .. } => {
-                    scope == output
-                }
-            })
+            row.diagnostic
+                .as_ref()
+                .is_some_and(|diagnostic| match &diagnostic.scope {
+                    crate::world_report::AuthorityScope::Output(scope) => scope == output,
+                    crate::world_report::AuthorityScope::Workspace { output: scope, .. } => {
+                        scope == output
+                    }
+                })
         })
     }
 
@@ -596,7 +607,10 @@ impl WorldTransaction<'_> {
     /// `Some(Native)` when a readable native workspace id is current, and
     /// `None` for a read gap, unknown, or conflicting reading (never a
     /// guess, never a Desktop fallback).
-    pub(crate) fn physical_current_ref(&self, output: &OutputId) -> Option<crate::world_report::ViewRef> {
+    pub(crate) fn physical_current_ref(
+        &self,
+        output: &OutputId,
+    ) -> Option<crate::world_report::ViewRef> {
         if !self.native_list_complete(&output.0) {
             return None;
         }
@@ -615,9 +629,8 @@ impl WorldTransaction<'_> {
         }
         let Some(current) = row.current_native.as_deref() else {
             return row.detached_current.as_ref().and_then(|surface| {
-                (&surface.output == output).then(|| {
-                    crate::world_report::ViewRef::Detached(surface.clone())
-                })
+                (&surface.output == output)
+                    .then(|| crate::world_report::ViewRef::Detached(surface.clone()))
             });
         };
         if self.shared_view_intermediate(output, current) {
