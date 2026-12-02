@@ -3,7 +3,7 @@
 Status (2026-12-02): the KDE adapter runs on the normative
 [v4 world contract](world-contract.md) with offline suites and scoped fixture
 legs passing (`scripts/kde-scenarios.mjs`). Remaining pre-0.1 work (P0
-`discover()`/Appearance/compositor fixes, shared `tiler-broker`, safe-Rust
+Appearance/compositor fixes, shared `tiler-broker`, safe-Rust
 `zbus` shortcut reconciler + unified `omnitiler-settings`, and the streamlined
 risk-based physical + gaming battery) is tracked in [backlog.md](../backlog.md)
 and [KDE decisions](../decisions/kde.md). The v1/v2 stage notes below are
@@ -93,6 +93,12 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
   supersession. The port owes live restart and watchdog recovery checks because
   of the earlier [stalls](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md); offline tests do not
   establish native recovery. This replaces the old same-lifetime rebind rule.
+- An in-progress handshake has its own single host-deadline recovery chain,
+  even if the previous generation is still recorded locally. A rejected or
+  unusable reply does not finish discovery; the existing watchdog retries
+  without native events. Only an accepted current-round grant binds the
+  world and ends recovery. The offline selector-change regression covers
+  unbinding, a rejected handshake, and restoration by the watchdog.
 - Send initial settings before readiness and re-send on change under their
   independent revision rules. Settings never reset the connection. No dedicated
   settings method, capture-attached settings or broker-generated handshake exists.

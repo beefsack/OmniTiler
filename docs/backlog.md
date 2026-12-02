@@ -54,7 +54,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 `*.test.mjs`) and all P0 live bugs fixed with offline regressions.
 
 - **KDE P0s**:
-  - `[host: linux]` Fix `discover()` permanent-wedge bug (`kwin/src/world-entry.ts`) with offline recovery regression.
   - `[host: linux, kde]` Fix 4 live-broken v4 Appearance settings (`borderWidth`, `borderGap`, `borderRadius`, `underlayExtension` + `borderEnabled`/`underlayEnabled` in `kwin/src/world-settings-live.ts` and `activewindowborder.cpp`).
   - `[host: linux, kde]` Eliminate `ActiveWindowBorderEffect` gaming/compositor overhead (`onMouseChanged` early return when chord state unchanged, cached accent color in `updateBorder`, `addRepaintFull()` only on real change, remove empty `paintScreen()` override).
 - **Windows P0s**:

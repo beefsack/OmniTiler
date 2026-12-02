@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { startWorldAdapterEntry } from "../src/world-entry";
+import { startWorldAdapterEntry, WAIT_HOST_DEADLINE_MS } from "../src/world-entry";
 import { WorldBridge } from "./world-producer-harness";
 import { isOpaqueId } from "../src/world-seq";
 import {
@@ -335,6 +335,44 @@ interface Call {
     callback: (reply: unknown) => void;
 }
 
+interface Timer {
+    delay: number;
+    cancelled: boolean;
+    cb: () => void;
+}
+
+interface SelectorSignal {
+    readonly handlers: Array<(payload?: unknown) => void>;
+    readonly signal: {
+        readonly connect: (handler: (payload?: unknown) => void) => void;
+        readonly disconnect: (handler: (payload?: unknown) => void) => void;
+    };
+}
+
+function fakeSelectorSignal(): SelectorSignal {
+    const handlers: Array<(payload?: unknown) => void> = [];
+    return {
+        handlers,
+        signal: {
+            connect: (handler) => { handlers.push(handler); },
+            disconnect: (handler) => {
+                const index = handlers.indexOf(handler);
+                if (index >= 0) {
+                    handlers.splice(index, 1);
+                }
+            },
+        },
+    };
+}
+
+function payloadOf(call: Call): Record<string, unknown> {
+    return JSON.parse(call.payload) as Record<string, unknown>;
+}
+
+function handshakeSends(calls: Call[]): Call[] {
+    return discoverCalls(calls, "DiscoverWorld").filter((call) => payloadOf(call)["type"] === "handshake");
+}
+
 function startFlow() {
     const ws = { id: "ws1" };
     const wins = [{
@@ -361,10 +399,15 @@ function startFlow() {
         removeDesktop: () => undefined,
     };
     const calls: Call[] = [];
-    const timers: Array<{ delay: number; cb: () => void }> = [];
+    const timers: Timer[] = [];
     const logs: string[] = [];
+    const selector = fakeSelectorSignal();
+    const options = {
+        perOutputVirtualDesktops: true,
+        perOutputVirtualDesktopsChanged: selector.signal,
+    };
     const handle = startWorldAdapterEntry({
-        options: { perOutputVirtualDesktops: true },
+        options,
         workspace: surface,
         owner: "owner-a",
         adapter: "test-adapter",
@@ -384,8 +427,9 @@ function startFlow() {
             }
         },
         scheduleOnce: (delay, cb) => {
-            timers.push({ delay, cb });
-            return () => undefined;
+            const timer: Timer = { delay, cancelled: false, cb };
+            timers.push(timer);
+            return () => { timer.cancelled = true; };
         },
         log: (line) => { logs.push(line); },
         gestureActive: () => false,
@@ -393,7 +437,21 @@ function startFlow() {
         readWorkspaceModeFn: () => "per-output-local",
     });
     assert.ok(handle !== null);
-    return { handle: handle as NonNullable<typeof handle>, calls, timers, logs };
+    const fireActiveDeadlines = (delay: number): void => {
+        const active = timers.filter((timer) => timer.delay === delay && !timer.cancelled);
+        for (const timer of active) {
+            timer.cb();
+        }
+    };
+    return {
+        handle: handle as NonNullable<typeof handle>, calls, timers, logs, fireActiveDeadlines,
+        fireSelectorChange: (enabled: boolean): void => {
+            options.perOutputVirtualDesktops = enabled;
+            for (const handler of [...selector.handlers]) {
+                handler(enabled);
+            }
+        },
+    };
 }
 
 function discoverCalls(calls: Call[], method: string): Call[] {
@@ -559,6 +617,97 @@ describe("entry connection sequencing (K1a)", () => {
         assert.equal(hsBody["type"], "handshake");
         assert.equal(hsBody["v"], 4);
         flow.handle.stop();
+    });
+
+    it("selector-scope renegotiation rejection recovers on the discovery host deadline", () => {
+        const flow = startFlow();
+        try {
+            const firstHandshake = handshakeSends(flow.calls)[0] as Call;
+            assert.equal(
+                (payloadOf(firstHandshake)["capabilities"] as Record<string, unknown>)["nativeSelectorScope"],
+                "per-output",
+            );
+            firstHandshake.callback(
+                handshakeAccept("test-adapter", payloadOf(firstHandshake)["req"] as string, GEN),
+            );
+            const firstSettings = discoverCalls(flow.calls, "DiscoverWorld")[1] as Call;
+            assert.equal(payloadOf(firstSettings)["type"], "settings");
+            firstSettings.callback(
+                settingsAccept("test-adapter", GEN, payloadOf(firstSettings)["req"] as string, "1"),
+            );
+            assert.ok(
+                flow.calls.some((call) => call.method === "DescribeWorld" && payloadOf(call)["gen"] === GEN),
+                "old generation binds and captures",
+            );
+            assert.ok(discoverCalls(flow.calls, "WaitWorldWake").length >= 1, "old generation wait armed");
+
+            // The native per-output selector flips off: discovery fences the
+            // old contract and renegotiates under the all-outputs scope.
+            flow.fireSelectorChange(false);
+            const fencedHandshakes = handshakeSends(flow.calls);
+            assert.equal(fencedHandshakes.length, 2, "selector change sends one renegotiating handshake");
+            const renegotiation = fencedHandshakes[1] as Call;
+            assert.equal(
+                (payloadOf(renegotiation)["capabilities"] as Record<string, unknown>)["nativeSelectorScope"],
+                "all-outputs",
+                "renegotiation offers the new selector scope",
+            );
+            assert.ok(
+                flow.logs.includes("omnitiler:world:stale reason=native-selector-changed recovery=rediscover"),
+                "old generation fenced on the selector change",
+            );
+            const waitsAfterFence = discoverCalls(flow.calls, "WaitWorldWake").length;
+
+            // The replacement handshake is refused with the broker's bounded
+            // five-key setup error; nothing binds.
+            renegotiation.callback(JSON.stringify({
+                v: 4, outcome: "rejected", kind: "malformed", message: "malformed", gen: "",
+            }));
+            assert.ok(
+                flow.logs.some((line) => line.startsWith("omnitiler:world:discover-rejected kind=malformed ")),
+                "bounded rejection does not bind",
+            );
+            assert.equal(
+                handshakeSends(flow.calls).length, 2,
+                "bounded rejection sends no immediate retry",
+            );
+            assert.equal(
+                discoverCalls(flow.calls, "WaitWorldWake").length, waitsAfterFence,
+                "held discovery does not arm a wait",
+            );
+
+            // The discovery host-deadline chain is the remaining recovery
+            // owner: firing live deadlines must emit one fresh handshake.
+            const beforeRetry = handshakeSends(flow.calls).length;
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            const retried = handshakeSends(flow.calls);
+            assert.equal(
+                retried.length, beforeRetry + 1,
+                "host-deadline watchdog retries discovery after the bounded rejection",
+            );
+            assert.ok(
+                flow.logs.includes("omnitiler:world:discover-host-timeout recovery=rediscover"),
+                "the surviving discovery deadline is the causal retry",
+            );
+            const retry = retried[retried.length - 1] as Call;
+            retry.callback(handshakeAccept("test-adapter", payloadOf(retry)["req"] as string, "gen-2"));
+            const afterRetry = discoverCalls(flow.calls, "DiscoverWorld");
+            const retrySettings = afterRetry[afterRetry.length - 1] as Call;
+            assert.equal(payloadOf(retrySettings)["type"], "settings", "fresh generation gates on fresh settings");
+            assert.equal(payloadOf(retrySettings)["gen"], "gen-2");
+            retrySettings.callback(settingsAccept(
+                "test-adapter", "gen-2",
+                payloadOf(retrySettings)["req"] as string,
+                payloadOf(retrySettings)["rev"] as string,
+            ));
+            assert.ok(
+                flow.calls.some((call) => call.method === "DescribeWorld" && payloadOf(call)["gen"] === "gen-2"),
+                "valid retry binds the replacement generation",
+            );
+            assert.ok(flow.logs.includes("omnitiler:world:discovered gen=gen-2"));
+        } finally {
+            flow.handle.stop();
+        }
     });
 });
 

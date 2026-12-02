@@ -4184,11 +4184,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         // Host-deadline discovery recovery: when the host kills the call
         // without a callback (errors never call back), the 2 s timer above
         // already gave up waiting on a native event that may never come.
-        // Retry once per host deadline until an answer lands: host-chained,
+        // Retry once per host deadline until a handshake binds: host-chained,
         // never idle polling. A bound generation is not proof of liveness
         // (the wait watchdog proved silence), so the chain persists while
-        // no answer arrived. Sending cancels any previous host timer so
-        // exactly one chain stays live across overlapping discovers.
+        // no binding answer arrived. Sending cancels any previous host timer
+        // so exactly one chain stays live across overlapping discovers. A
+        // sent round that fails to bind (transport, oversize, malformed or
+        // refused reply, inadmissible identity, or a synchronous send
+        // throw) leaves this chain live: it is the sole recovery owner, and
+        // the failed round never revives a wait.
         try {
             discoverHostCancel?.();
         } catch (error) {
@@ -4216,27 +4220,21 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     }
                     discoverOutstanding = false;
                     if (typeof reply !== "string") {
-                        log("omnitiler:world:discover-transport recovery=rearm");
-                        cancelDiscoverChain();
-                        armWait();
+                        log("omnitiler:world:discover-transport recovery=host-deadline");
                         return;
                     }
                     if (utf8ByteLength(reply) > WORLD_MAX_REPLY_BYTES) {
-                        log("omnitiler:world:discover-oversize recovery=rearm");
-                        cancelDiscoverChain();
-                        armWait();
+                        log("omnitiler:world:discover-oversize recovery=host-deadline");
                         return;
                     }
                     const parsed = parseHandshakeReply(reply);
                     if (parsed === null) {
                         const failure = parseSetupError(reply);
                         if (failure !== null) {
-                            log(`omnitiler:world:discover-rejected kind=${token(failure.kind)} recovery=rearm`);
+                            log(`omnitiler:world:discover-rejected kind=${token(failure.kind)} recovery=host-deadline`);
                         } else {
-                            log("omnitiler:world:discover-malformed recovery=rearm");
+                            log("omnitiler:world:discover-malformed recovery=host-deadline");
                         }
-                        cancelDiscoverChain();
-                        armWait();
                         return;
                     }
                     // Authenticated discovery: the handshake reply must be
@@ -4248,9 +4246,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         parsed.ready !== false || parsed.kind !== "" ||
                         parsed.gen === null || parsed.adapter !== adapter || parsed.req !== reqId
                     ) {
-                        log("omnitiler:world:discover-rejected recovery=rearm");
-                        cancelDiscoverChain();
-                        armWait();
+                        log("omnitiler:world:discover-rejected recovery=host-deadline");
                         return;
                     }
                     const changed = state.onDiscovery(parsed.gen, adapter, parsed.req, reqId);
@@ -4399,9 +4395,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (stopped || round !== discCounter) {
                 return;
             }
-            cancelDiscoverChain();
             discoverOutstanding = false;
-            log("omnitiler:world:discover-transport recovery=on-next-event");
+            log("omnitiler:world:discover-transport recovery=host-deadline");
         }
     };
 
@@ -4704,10 +4699,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     let waitRetryCancel: (() => void) | null = null;
     let discoverHostCancel: (() => void) | null = null;
     // Host-deadline discovery chain: set on every discover send, cleared
-    // only when an answer lands (any callback) or on stop. While set, the
-    // host-deadline timer keeps retrying even with a bound (but silent)
-    // generation, so recovery is always host-deadline causal and never
-    // waits on a native event.
+    // only when a handshake binds, on a local invariant build failure, or
+    // on stop.
     let discoverChainActive = false;
     const cancelDiscoverChain = (): void => {
         discoverChainActive = false;
