@@ -22,15 +22,17 @@
 
 use crate::config::ProbeModifier;
 use crate::fixture_burst::BurstKind;
+#[cfg(target_os = "macos")]
 use crate::fixture_owned_space::{
     OneSendPin, PlacementWait, PostOnlyOwnedSpace, WindowMembership, await_joined_on_owned_space,
     establish_post_only_owned_space, pin_one_send, plan_owned_destinations,
     post_only_placement_refusal,
 };
 use crate::input_policy::InputPreset;
-use crate::live_leg::{
-    AdmissionScope, FixtureRecord, LiveLeg, LiveLegTransport, ProductRecord, required_scope,
-};
+#[cfg(target_os = "macos")]
+use crate::live_leg::{AdmissionScope, FixtureRecord, ProductRecord, required_scope};
+use crate::live_leg::{LiveLeg, LiveLegTransport};
+#[cfg(target_os = "macos")]
 use crate::space_probe::NativeSpaces;
 
 /// Exact fixture bundle scope for fixture-only legs. No other app scope.

@@ -48,14 +48,18 @@
 //! selectors, general slots Window-menu-direct, halves one submenu deeper.
 
 use serde::Serialize;
+#[cfg(target_os = "macos")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 use crate::fixture_post::SocketSnapshot;
+#[cfg(target_os = "macos")]
 use crate::fixture_post::{
     bundle_verdict, caller_id_valid, fixture_designated_tail, fixture_process_identity,
     parse_fixture_announcement, secure_input_verdict, socket_snapshot_for,

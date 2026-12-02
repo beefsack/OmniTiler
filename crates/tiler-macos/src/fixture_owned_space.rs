@@ -28,7 +28,10 @@
 //! observed membership or read failure.
 
 use crate::fixture_leg::FIXTURE_SCOPE;
-use crate::live_leg::{AdmissionScope, LiveLeg, LiveLegTransport, required_scope};
+use crate::live_leg::{AdmissionScope, required_scope};
+#[cfg(target_os = "macos")]
+use crate::live_leg::{LiveLeg, LiveLegTransport};
+#[cfg(target_os = "macos")]
 use crate::space_probe::NativeSpaces;
 
 /// Static Desktop-N ordinal for one space-mutating chord (`select-N` /

@@ -43,6 +43,8 @@ jobs:
         run: nix build --no-link --print-build-logs .#checks.x86_64-linux.module-boundary
       - name: Portable core gate
         run: devenv shell --impure -- just check-portable
+      - name: Rust workspace check
+        run: devenv shell --impure -- cargo check --locked --workspace
       - name: Rust workspace tests
         run: devenv shell --impure -- cargo test --locked --workspace --exclude tiler-macos
       - name: Unsafe allowlist gate

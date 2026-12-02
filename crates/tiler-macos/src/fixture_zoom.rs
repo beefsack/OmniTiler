@@ -33,16 +33,23 @@
 //! a maximize executor; native effect readback is required separately.
 
 use serde::Serialize;
+#[cfg(target_os = "macos")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use crate::fixture_post::{
-    SocketSnapshot, bundle_verdict, caller_id_valid, fixture_designated_tail,
-    fixture_process_identity, lifetime_verdict, parse_fixture_announcement, parse_fixture_title,
-    run_tag_verdict, secure_input_verdict, socket_snapshot_for,
+    SocketSnapshot, bundle_verdict, caller_id_valid, lifetime_verdict, parse_fixture_title,
+    run_tag_verdict, secure_input_verdict,
+};
+#[cfg(target_os = "macos")]
+use crate::fixture_post::{
+    fixture_designated_tail, fixture_process_identity, parse_fixture_announcement,
+    socket_snapshot_for,
 };
 
 /// Bound for the single AX worker (join plus commit plus one press plus
@@ -185,7 +192,7 @@ pub(crate) fn check_zoom_authorization(inputs: &ZoomAuthInputs) -> Result<(), St
 /// Pure button pressability over the before-facts: the zoom button must be
 /// joined AND observed enabled. A missing, disabled, or unreadable-enabled
 /// button refuses before any commit proof or press. Pure; unit-tested.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn zoom_button_pressable(
     before: &crate::scope_inspect::ZoomFacts,
 ) -> Result<(), String> {
@@ -211,7 +218,7 @@ pub(crate) fn zoom_button_pressable(
 /// commit re-proof verdict, then the latched-interrupt check, then the
 /// main-bound cancellation fence. Any Err must prevent the single press;
 /// only Ok authorizes it. Pure; unit-tested.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn authorize_press(
     before: &crate::scope_inspect::ZoomFacts,
     commit: &Result<(), String>,
@@ -238,7 +245,7 @@ pub(crate) fn authorize_press(
 /// effect call with no retry. Uncertain outcomes propagate as Err and the
 /// caller must not replay. Unit-tested with a fake effect counter standing
 /// in for the single AXPress call site.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn drive_single_press(
     before: &crate::scope_inspect::ZoomFacts,
     commit: Result<(), String>,

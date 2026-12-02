@@ -4,17 +4,24 @@
 //! window placement, and the exact store fingerprint. The first failing
 //! stage refuses; reads are native/socket probes only.
 
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
 use crate::fixture_leg::{FIXTURE_SCOPE, join_fixture_windows, read_run_nonce};
+#[cfg(target_os = "macos")]
 use crate::fixture_owned_space::{PostOnlyOwnedSpace, await_joined_on_owned_space};
+#[cfg(target_os = "macos")]
 use crate::live_leg::{
     FixtureRecord, LegTransport, LiveLeg, LiveLegTransport, RestartStopEvidence,
     clean_terminal_verdict,
 };
+#[cfg(target_os = "macos")]
 use crate::space_probe::NativeSpaces;
 
-use super::store::{StoreSnapshot, read_store_snapshot};
+use super::store::StoreSnapshot;
+#[cfg(target_os = "macos")]
+use super::store::read_store_snapshot;
 
 /// Liveness read for one exact PID: gone, present, or unreadable (never a
 /// guess). Pure data; the guard judges it.

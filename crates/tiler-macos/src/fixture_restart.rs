@@ -249,7 +249,7 @@ pub fn run_fixture_restart(opts: FixtureRestartOpts) -> Result<String, (i32, Str
     // independent `just launch --timeout 300` wrapper is a separate wall
     // clock capped at 300; neither the CLI options nor the wrapper change.
     let leg = LiveLeg::begin(&mut transport, restart_caffeine_seconds(opts.seconds))?;
-    let (evidence, teardown) = run_body_then_finish(
+    let (evidence, teardown): (serde_json::Value, _) = run_body_then_finish(
         leg,
         |leg| {
             #[cfg(not(target_os = "macos"))]

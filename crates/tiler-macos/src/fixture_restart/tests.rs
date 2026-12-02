@@ -14,7 +14,9 @@ use super::arrangement::{
 };
 use super::frame::WindowFrames;
 use super::frames::runtime_started_seen;
-use super::guard::{Liveness, RestartGuardInputs, foreign_product_in_apps, restart_guard_verdict};
+#[cfg(target_os = "macos")]
+use super::guard::foreign_product_in_apps;
+use super::guard::{Liveness, RestartGuardInputs, restart_guard_verdict};
 use super::orchestration::{
     pre_chord_placement_holds, run_body_then_finish, run_guarded_between_launch,
 };

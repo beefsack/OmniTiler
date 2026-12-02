@@ -54,8 +54,8 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 `*.test.mjs`) and all P0 live bugs fixed with offline regressions.
 
 - **CI, C++ safety (`D2.1`) & repo hygiene**:
-  - `[host: linux]` Fix `tiler-macos` fixture code failing `cargo check --workspace` on Linux (unguarded macOS-only imports).
   - `[host: linux]` Restore locked workspace integration coverage: all four `omnitiler --test focus_arrival` cases fail because the seeded native desktops never bind to a logical workspace.
+  - `[host: linux]` Re-enable `tiler-macos` in Linux CI tests and strict Clippy: resolve 14 durable-intent test failures and Linux-only lint diagnostics ([fixture Linux check](changes/archive/macos-fixture-linux-check.md)).
   - `[host: linux]` Clean repo/recipe baggage: remove tracked `dist/omnitiler-kwin.kwinscript*` and untracked root `CMakeFiles/` + empty `tests/`; strip Rust crates/`THIRD-PARTY-NOTICES` from `flake.nix` `nativeEffectSource`; drop dead `OMNITILER_VENDOR_DIR` / `THIRD-PARTY-NOTICES` from `omnitiler-native-effect` recipes; replace placeholder `noreply@example.com`.
 - **KDE P0s**:
   - `[host: linux]` Fix `discover()` permanent-wedge bug (`kwin/src/world-entry.ts`) with offline recovery regression.

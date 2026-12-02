@@ -3,17 +3,25 @@
 //! signed-fixture nudge, and the product's runtime-started record. No chord
 //! driver is constructible here.
 
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
 use crate::fixture_frame::FramePoint;
+#[cfg(target_os = "macos")]
 use crate::fixture_leg::FIXTURE_SCOPE;
+#[cfg(target_os = "macos")]
 use crate::space_probe::NativeSpaces;
 
+#[cfg(target_os = "macos")]
 use super::arrangement::{
     ArrangementEvidence, require_nudge_preimage_distinct, require_post_stop_arrangement,
 };
+#[cfg(target_os = "macos")]
 use super::frame::WindowFrames;
+#[cfg(target_os = "macos")]
 use super::guard::OwnedRestartFixture;
+#[cfg(target_os = "macos")]
 use super::{
     RESTART_PRODUCT_START_DEADLINE_MS, RESTART_READ_INTERVAL_MS, RESTART_SETTLE_DEADLINE_MS,
     RESTART_STABLE_SPAN_MS,

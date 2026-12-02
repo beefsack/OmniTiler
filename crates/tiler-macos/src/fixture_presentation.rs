@@ -15,7 +15,9 @@
 
 use serde_json::{Value, json};
 
-use crate::ffi::{CgBounds, NsDisplay, SlsDisplayRow};
+#[cfg(target_os = "macos")]
+use crate::ffi::CgBounds;
+use crate::ffi::{NsDisplay, SlsDisplayRow};
 use crate::mc_presentation_trace::ShellState;
 
 /// Diagnostic stage token for every checkpoint record.
@@ -323,6 +325,7 @@ fn fill_shell(read: &mut ShellRead) -> Result<(), String> {
 
 /// Receipt body plus the baseline, current readings and Mission Control read.
 /// Refusal keeps every readable field.
+#[cfg(target_os = "macos")]
 fn shell_body(
     checkpoint: &str,
     read: &ShellRead,
@@ -345,6 +348,7 @@ fn shell_body(
     })
 }
 
+#[cfg(target_os = "macos")]
 fn refuse(mut body: Value, error: String) -> (i32, String) {
     body["outcome"] = json!("refused");
     body["error"] = json!(error);
@@ -419,7 +423,9 @@ pub(crate) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::{CgWindowBasic, DisplayRect};
+    #[cfg(target_os = "macos")]
+    use crate::ffi::CgWindowBasic;
+    use crate::ffi::DisplayRect;
 
     fn row(uuid: Option<&str>) -> SlsDisplayRow {
         SlsDisplayRow {

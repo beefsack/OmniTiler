@@ -3,39 +3,50 @@
 //! sequence. The pre-stop driver is scoped to its phase; no chord driver is
 //! constructible in the between or hydration stages.
 
-use std::path::Path;
-
 use serde::Serialize;
 
+#[cfg(target_os = "macos")]
+use std::path::Path;
+
+#[cfg(target_os = "macos")]
 use crate::fixture_leg::{
     FIXTURE_SCOPE, FOCUS_SETTLE_MS, ISOLATED_STORE_LEAF, create_owned_run_dir, fixture_bundle_path,
     join_fixture_windows, launch_fixture_bundle, launch_product_ls, product_argv,
     product_bundle_path, read_announcement, read_run_nonce, settle_hold, spawn_owned_windows,
 };
+#[cfg(target_os = "macos")]
 use crate::fixture_owned_space::{
     PlacementWait, PostOnlyOwnedSpace, await_joined_on_owned_space,
     establish_post_only_owned_space, post_only_placement_refusal,
 };
+#[cfg(target_os = "macos")]
 use crate::live_leg::{FixtureRecord, LiveLeg, LiveLegTransport, RestartStopEvidence};
 
+use super::arrangement::ArrangementEvidence;
+#[cfg(target_os = "macos")]
 use super::arrangement::{
-    ArrangementEvidence, compare_post_stop_overlay, compare_restart_arrangement,
-    compare_restart_base, partition_arrangement, require_distinct_overlay, require_no_native_zoom,
+    compare_post_stop_overlay, compare_restart_arrangement, compare_restart_base,
+    partition_arrangement, require_distinct_overlay, require_no_native_zoom,
     require_tile_multisets_match, require_tile_reflow, target_native_zoom,
 };
 use super::frame::WindowFrames;
+#[cfg(target_os = "macos")]
 use super::frames::{
     await_product_runtime_started, await_settled_frames, capture_window_frames,
     interrupted_restart_refusal, nudge_one_known_tile,
 };
+#[cfg(target_os = "macos")]
 use super::guard::{
-    OwnedRestartFixture, RestartGuardInputs, foreign_product_overlap, observe_restart_guard,
-    owned_topology_facts, require_post_restart_capture_bound, restart_guard_verdict,
+    OwnedRestartFixture, foreign_product_overlap, observe_restart_guard, owned_topology_facts,
+    require_post_restart_capture_bound,
 };
+use super::guard::{RestartGuardInputs, restart_guard_verdict};
+use super::store::StoreSnapshot;
+#[cfg(target_os = "macos")]
 use super::store::{
-    StoreSnapshot, read_store_snapshot, require_m3_float_rows, require_m4_absence,
-    store_hydration_state,
+    read_store_snapshot, require_m3_float_rows, require_m4_absence, store_hydration_state,
 };
+#[cfg(target_os = "macos")]
 use super::{
     FixtureRestartOpts, RESTART_CHORD_SETTLE_MS, RESTART_STARTUP_SETTLE_MS, RestartMode,
     restart_launch_dir, restart_run_id,

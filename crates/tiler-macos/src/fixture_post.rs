@@ -1243,6 +1243,13 @@ fn ax_title_for_wid(pid: u32, wid: u32) -> Option<String> {
     )
 }
 
+/// Native AX titles do not exist off macOS; the live transport's portable
+/// methods still compile and refuse the missing title at the shared check.
+#[cfg(not(target_os = "macos"))]
+fn ax_title_for_wid(_pid: u32, _wid: u32) -> Option<String> {
+    None
+}
+
 /// Plain-data process identity reads (no decisions): live bundle plus
 /// executable plus launch date from one OS lookup. The caller refuses
 /// whatever its contract requires.

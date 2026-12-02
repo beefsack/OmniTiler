@@ -49,12 +49,16 @@
 #![forbid(unsafe_code)]
 
 use serde::Serialize;
+#[cfg(target_os = "macos")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(target_os = "macos", test))]
+use std::time::Instant;
 
+#[cfg(target_os = "macos")]
 use crate::fixture_post::{
     SocketSnapshot, bundle_verdict, caller_id_valid, fixture_designated_tail,
     fixture_process_identity, parse_fixture_announcement, secure_input_verdict,
@@ -74,14 +78,14 @@ const HARD_LIMIT: Duration = Duration::from_secs(60);
 /// it: a forced dirty exit would skip the controller's owned teardown. That
 /// path instead checks a cooperative elapsed bound at each effect boundary
 /// and returns `Err`, leaving teardown and evidence to its caller.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameExitPolicy {
     StandaloneWatchdog,
     EmbeddedCooperative,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 impl FrameExitPolicy {
     /// Only the standalone policy installs the hard-exit watchdog.
     fn arms_hard_exit_watchdog(self) -> bool {
@@ -89,7 +93,7 @@ impl FrameExitPolicy {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn frame_exit_policy(arm_interrupt: bool) -> FrameExitPolicy {
     if arm_interrupt {
         FrameExitPolicy::StandaloneWatchdog
@@ -102,14 +106,14 @@ fn frame_exit_policy(arm_interrupt: bool) -> FrameExitPolicy {
 /// already in flight cannot be interrupted. The invocation checks the
 /// deadline between calls and caps the wait for the AX worker by what
 /// remains; a lapsed wait sets the worker's cancellation fence.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy)]
 struct CooperativeBound {
     started: Instant,
     limit: Duration,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 impl CooperativeBound {
     fn start(limit: Duration) -> Self {
         Self {
@@ -126,6 +130,7 @@ impl CooperativeBound {
         self.limit.saturating_sub(self.elapsed_at(now))
     }
 
+    #[cfg(target_os = "macos")]
     fn check(&self, stage: &str) -> Result<(), String> {
         self.check_at(Instant::now(), stage)
     }
@@ -205,7 +210,7 @@ pub fn check_frame_bounds(frame: &RequestedFrame) -> Result<(), String> {
 /// read successfully. An unreadable preimage refuses before any commit proof
 /// or write: without it neither arbitration nor restoration can be judged.
 /// Pure; unit-tested.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn frame_preimage_readable(before: &FrameFact) -> Result<(), String> {
     if before.frame.is_some() {
         Ok(())
@@ -221,7 +226,7 @@ pub(crate) fn frame_preimage_readable(before: &FrameFact) -> Result<(), String> 
 /// preimage readability, then the commit re-proof verdict, then the
 /// latched-interrupt check, then the main-bound cancellation fence. Any Err
 /// must prevent the single write; only Ok authorizes it. Pure; unit-tested.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn authorize_frame_write(
     frame: &RequestedFrame,
     before: &FrameFact,
@@ -317,7 +322,7 @@ pub(crate) fn run_write_legs(
 /// including post-actuation failures with the known leg statuses retained:
 /// the caller must still sample after-facts and report outcome unknown.
 /// Unit-tested with fake effects standing in for the single AX call site.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn drive_single_frame_write(
     frame: &RequestedFrame,
     before: &FrameFact,

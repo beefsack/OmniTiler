@@ -37,10 +37,13 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use serde::Serialize;
 
+#[cfg(target_os = "macos")]
 use crate::fixture_leg::{FOCUS_SETTLE_MS, settle_hold};
 use crate::fixture_post::{FixtureDriver, LiveTransport};
 

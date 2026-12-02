@@ -64,6 +64,7 @@ pub mod fixture_frame;
 pub mod fixture_gate;
 mod fixture_hover;
 pub mod fixture_leg;
+#[cfg(target_os = "macos")]
 mod fixture_maximize;
 pub mod fixture_menu;
 mod fixture_owned_space;

@@ -777,6 +777,60 @@ fn drain_toggle_clicks(
     (accepted, discarded)
 }
 
+/// Typed current user Spaces for one readable snapshot, or `None` when
+/// the topology is not provably readable. Every display must home to a
+/// row with a current Space (raw rows are not enough: empty rows and a
+/// missing current are unreadable, never a known-empty set), and every
+/// current must be a proven user or fullscreen Space. All-fullscreen
+/// currents yield a known-empty user set (legitimate); any typed homing
+/// failure or non-user/fullscreen current leaves the topology unknown
+/// rather than overruling the failure with a partial publication.
+#[cfg(any(target_os = "macos", test))]
+fn snapshot_user_context(
+    snapshot: &crate::topology::TopologySnapshot,
+    space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
+) -> Option<Vec<u64>> {
+    use crate::ffi::SlsSpaceType;
+    if snapshot.displays.is_empty() {
+        return None;
+    }
+    let mut users = Vec::new();
+    for display in &snapshot.displays {
+        let (_, current) = crate::topology::homed_spaces(snapshot, display.cg_id)?;
+        let sid = current?;
+        match space_type(sid) {
+            Some(SlsSpaceType::User) => users.push(sid),
+            Some(SlsSpaceType::Fullscreen) => {}
+            _ => return None,
+        }
+    }
+    Some(users)
+}
+
+/// Publish typed current user Spaces from the snapshot already taken on
+/// this thread. Passive effects use only user currents; a known-empty
+/// set is still a readable topology (armed input admits there). An
+/// unreadable/malformed topology invalidates the context instead:
+/// admission denies until the next good snapshot republishes, and no
+/// current is guessed.
+#[cfg(any(target_os = "macos", test))]
+fn refresh_snapshot_context(
+    poll: &mut crate::topology::TopologyPoll,
+    store: &crate::input_eligibility::TopologyContextStore,
+    snapshot: &crate::topology::TopologySnapshot,
+    space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
+) -> bool {
+    let changed = !matches!(poll.poll(snapshot), crate::topology::PollOutcome::Unchanged);
+    // Space-type reads can recover without changing the snapshot hash.
+    if changed || !store.known() {
+        match snapshot_user_context(snapshot, space_type) {
+            Some(users) => store.publish_context(users, snapshot.revision),
+            None => store.invalidate_context(),
+        }
+    }
+    changed
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) use native::IndicatorGuard;
 #[cfg(all(target_os = "macos", test))]
@@ -2745,58 +2799,6 @@ mod native {
         } else {
             guard.drive(controller, effect, accent, engine_placed);
         }
-    }
-
-    /// Typed current user Spaces for one readable snapshot, or `None` when
-    /// the topology is not provably readable. Every display must home to a
-    /// row with a current Space (raw rows are not enough: empty rows and a
-    /// missing current are unreadable, never a known-empty set), and every
-    /// current must be a proven user or fullscreen Space. All-fullscreen
-    /// currents yield a known-empty user set (legitimate); any typed homing
-    /// failure or non-user/fullscreen current leaves the topology unknown
-    /// rather than overruling the failure with a partial publication.
-    pub(crate) fn snapshot_user_context(
-        snapshot: &TopologySnapshot,
-        space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
-    ) -> Option<Vec<u64>> {
-        use crate::ffi::SlsSpaceType;
-        if snapshot.displays.is_empty() {
-            return None;
-        }
-        let mut users = Vec::new();
-        for display in &snapshot.displays {
-            let (_, current) = crate::topology::homed_spaces(snapshot, display.cg_id)?;
-            let sid = current?;
-            match space_type(sid) {
-                Some(SlsSpaceType::User) => users.push(sid),
-                Some(SlsSpaceType::Fullscreen) => {}
-                _ => return None,
-            }
-        }
-        Some(users)
-    }
-
-    /// Publish typed current user Spaces from the snapshot already taken on
-    /// this thread. Passive effects use only user currents; a known-empty
-    /// set is still a readable topology (armed input admits there). An
-    /// unreadable/malformed topology invalidates the context instead:
-    /// admission denies until the next good snapshot republishes, and no
-    /// current is guessed.
-    pub(super) fn refresh_snapshot_context(
-        poll: &mut TopologyPoll,
-        store: &crate::input_eligibility::TopologyContextStore,
-        snapshot: &TopologySnapshot,
-        space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
-    ) -> bool {
-        let changed = !matches!(poll.poll(snapshot), crate::topology::PollOutcome::Unchanged);
-        // Space-type reads can recover without changing the snapshot hash.
-        if changed || !store.known() {
-            match snapshot_user_context(snapshot, space_type) {
-                Some(users) => store.publish_context(users, snapshot.revision),
-                None => store.invalidate_context(),
-            }
-        }
-        changed
     }
 
     pub(super) fn run(request: TileRequest) -> Result<String, (i32, String)> {
@@ -5787,55 +5789,47 @@ mod tests {
         // leaves admission topology unknown rather than known-empty.
         let no_rows =
             crate::topology::build_snapshot(std::slice::from_ref(&display), &[], Some(true));
-        assert_eq!(native::snapshot_user_context(&no_rows, &user), None);
+        assert_eq!(snapshot_user_context(&no_rows, &user), None);
         let missing = crate::topology::build_snapshot(
             std::slice::from_ref(&display),
             &[row(None)],
             Some(true),
         );
-        assert_eq!(native::snapshot_user_context(&missing, &user), None);
+        assert_eq!(snapshot_user_context(&missing, &user), None);
         // Readable user current publishes it.
         let known = crate::topology::build_snapshot(
             std::slice::from_ref(&display),
             &[row(Some(11))],
             Some(true),
         );
-        assert_eq!(native::snapshot_user_context(&known, &user), Some(vec![11]));
+        assert_eq!(snapshot_user_context(&known, &user), Some(vec![11]));
         // Readable fullscreen current is a legitimate known-empty user set.
         let fullscreen = |_: u64| Some(SlsSpaceType::Fullscreen);
-        assert_eq!(
-            native::snapshot_user_context(&known, &fullscreen),
-            Some(Vec::new())
-        );
+        assert_eq!(snapshot_user_context(&known, &fullscreen), Some(Vec::new()));
         // Non-user and unreadable current types are unknown, never partial.
         for kind in [SlsSpaceType::System, SlsSpaceType::Other(9)] {
             assert_eq!(
-                native::snapshot_user_context(&known, &|_| Some(kind)),
+                snapshot_user_context(&known, &|_| Some(kind)),
                 None,
                 "{kind:?}"
             );
         }
-        assert_eq!(native::snapshot_user_context(&known, &|_| None), None);
+        assert_eq!(snapshot_user_context(&known, &|_| None), None);
 
         // A type read can fail once without changing the physical snapshot.
         let store = crate::input_eligibility::TopologyContextStore::new();
         let mut poll = crate::topology::TopologyPoll::new();
-        assert!(native::refresh_snapshot_context(
-            &mut poll,
-            &store,
-            &known,
-            &|_| None
-        ));
+        assert!(refresh_snapshot_context(&mut poll, &store, &known, &|_| {
+            None
+        }));
         assert!(!store.known());
-        assert!(!native::refresh_snapshot_context(
-            &mut poll, &store, &known, &user
-        ));
+        assert!(!refresh_snapshot_context(&mut poll, &store, &known, &user));
         assert!(
             store.known(),
             "the unchanged snapshot recovers typed admission"
         );
         assert_eq!(store.context(), (vec![11], known.revision));
-        assert!(!native::refresh_snapshot_context(
+        assert!(!refresh_snapshot_context(
             &mut poll,
             &store,
             &known,
