@@ -1,7 +1,8 @@
 # Licensing research: provenance, dependencies, candidates, stores, recommendation
 
 Status: MIT project license with a GPL-2.0-or-later native-effect exception.
-The cargo-deny CI license gate is delivered; `license_finder` verification and
+The cargo-deny CI license gate is delivered; the npm devDependency inventory
+was verified once against the current lockfile (section 3), and
 distribution-specific native closure audits remain pending.
 
 Pins: `Cargo.lock` (`--locked` throughout); Nix `nixpkgs`
@@ -138,12 +139,24 @@ establish absence from compilation.
 
 ## 3. npm inventory
 
-`kwin/package-lock.json` (`lockfileVersion` 3): all 50 entries
-`dev: true`; only the built `main.js` ships, never `node_modules`.
-esbuild family 0.28.2 MIT (27), typescript family 7.0.2 Apache-2.0 (21),
-`@types/node` 26.2.0 MIT, `undici-types` 8.3.0 MIT. No copyleft.
+`kwin/package-lock.json` (`lockfileVersion` 3): the root `""` entry is the
+first-party `omnitiler-kwin` package, not a dependency; the other 50 entries
+are dependencies, all `dev: true`, and only the built `main.js` ships, never
+`node_modules`. esbuild family 0.28.2 MIT (27: 26 platform optional
+dependencies plus `esbuild`), typescript family 7.0.2 Apache-2.0 (21: 20
+platform optional dependencies plus `typescript`), `@types/node` 26.2.0 MIT,
+`undici-types` 8.3.0 MIT. No npm alias, `link` or copyleft entries.
 Direct devDeps: `@types/node`, esbuild, typescript; `engines: node >= 24`.
-`license_finder` verification pending (section 9).
+
+One-time verification on 2026-12-02 against the installed tree in `kwin/`
+reported the root package plus the six installed dependencies
+(`@esbuild/linux-x64`, `@types/node`, `@typescript/typescript-linux-x64`,
+`esbuild`, `typescript`, `undici-types`), all MIT or Apache-2.0 and matching
+the lockfile declarations. The other 44 lockfile entries are uninstalled
+platform-specific optional variants with the same declared license families.
+The npm dependencies are development-only and do not ship; there is no
+standing npm license gate. Re-check the inventory when the lockfile's
+license families change.
 
 ## 4. Native link inventory
 
@@ -517,14 +530,16 @@ for section 2.3). The cargo-deny audit and `licenses`/`bans`/`sources` CI gate
 are delivered ([evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/licensing-audit-gate.md)).
 Tools are already declared in
 [devenv.nix](../../devenv.nix) (`cargo-deny 0.20.2`, `cargo-about
-0.9.0`, `license_finder 7.2.1`, store-verified). Audit commands:
+0.9.0`, store-verified). Audit command:
 
 - `cargo deny --locked check licenses` (workspace root; `--locked`
   asserts `Cargo.lock` unchanged,
   [CLI](https://embarkstudios.github.io/cargo-deny/cli/common.html)).
-- `(workdir kwin) license_finder report --format csv` (report formats per
-  [README](https://github.com/pivotal/LicenseFinder) are text/csv/html/
-  markdown - csv chosen for machine use; needs `node_modules` installed).
+
+The npm devDependency inventory was verified once (section 3); those
+packages are development-only and do not ship. No standing npm license gate
+runs, and the inventory is re-checked only when the lockfile's license
+families change.
 
 cargo-about generates the committed union `THIRD-PARTY-NOTICES` using
 `about.toml`, `about.hbs` and `scripts/third-party-notices.sh`:

@@ -11,12 +11,13 @@
     clang-tools
     dbus
     gh
+    glib.dev
     jq
     just
-    license_finder
     python3
     systemd
     unzip
+    valgrind
     zip
     kdePackages.kpackage
     weston

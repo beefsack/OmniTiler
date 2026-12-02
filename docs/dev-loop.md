@@ -64,6 +64,13 @@ Run from inside the devenv shell (`just` is provided by `devenv.nix`).
 These recipes never stop or mask units, never resolve the Planner through
 `/nix/store`, and never create a `result` symlink. Preconditions fail closed.
 
+Linux-wide tools also come from the devenv shell: `valgrind` for Callgrind
+profiling (the report-cost CI leg runs `scripts/check-report-cost.sh` through
+`devenv shell --impure`) and GLib's `glib-compile-schemas` with the other GLib
+development tools for GNOME schema work. Invoke them through the devenv shell
+rather than installing distro packages; the current loop has no separate
+GNOME schema-compile step.
+
 ```sh
 just dev         # foreground: refuse unless DOWN, dev-on, tail labeled logs, Ctrl-C tears down via dev-off
 just dev verbose # same bounded operational diagnostics, named explicitly for troubleshooting

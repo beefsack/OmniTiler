@@ -82,6 +82,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 
 - macOS event-first AX recovery with deduplicated 1 s reread remains provisional/tunable, not renderer/paint proof; configuration and scoped defaults are active ([macOS](decisions/macos.md#fixture-and-scoped-input-defaults)).
 - macOS preview presets and remaining native shortcut ownership remain tentative until unified `tiler-core::shortcuts` lands in Wave 2; explicit Apply only is active ([shortcuts](decisions/reference-and-shortcuts.md#macos-preview-presets-and-native-shortcut-ownership)).
+- Tentative, pending user review: retire the standalone npm license scanner after the [one-time inventory verification](research/licensing.md#3-npm-inventory). The npm dependencies are development-only and are not distributed; re-check when the lockfile changes license families rather than keeping a standing scan.
 
 ## Topics
 
