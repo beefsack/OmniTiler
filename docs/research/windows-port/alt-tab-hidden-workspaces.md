@@ -1,7 +1,7 @@
 # Alt+Tab and taskbar presence for hidden managed workspaces
 
 Research only. 0.1 presentation decided User 2026-10-17 (keep `SW_HIDE`); post-0.1 mechanism open. No product behavior or host settings changed.
-The [active private-cloak spike](../../changes/windows-cloak-spike.md) adds
+The [active private-cloak spike](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-cloak-spike.md) adds
 owned-helper-only tooling and exact user-run steps (2026-10-19); no product
 behavior or 0.1 decision changes. Native listing, selection and crash recovery
 results are pending. User intent for that bounded investigation is retained
@@ -277,7 +277,7 @@ shell visual was observed for any option.
 
 Gaming note (all options): no game or anti-cheat testing was performed for any
 option. Public-API use is not a compatibility guarantee. See also the
-[Gaming coexistence record](../../changes/windows-gaming-coexistence.md).
+[Gaming coexistence record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md).
 
 ## Reference-tier comparison
 

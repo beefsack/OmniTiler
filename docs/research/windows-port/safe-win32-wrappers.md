@@ -3,7 +3,7 @@
 - Researched 2026-10-16, revised same day. User decision 2026-10-17: option A
   (one minimal safe FFI module on `windows-sys`; keep the module minimal).
   Route delivered offline 2026-10-17; see the
-  [implementation evidence](../../changes/archive/windows-unsafe-ffi-consolidation.md).
+  [implementation evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-unsafe-ffi-consolidation.md).
 - Backlog: [13g](../../backlog.md). Principle: [Rust and Memory Safety](../../principles.md#rust-and-memory-safety).
   Guardrail: [Rust unsafe guardrail](../../decisions/windows.md#rust-unsafe-guardrail).
 - Snapshot: local source at `aa76633` (2026-10-16); upstream data as served

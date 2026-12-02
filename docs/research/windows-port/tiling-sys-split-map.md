@@ -86,7 +86,7 @@ outlines; confirm whole-item boundaries before each extraction.
   commits. All 28 inline test modules now occupy 28 child files totaling
   **26,288 lines**. No inline test modules remain. The production prefix before
   the original inline test section is byte-identical to baseline.
-- Completed phase-1 evidence: [record](../../changes/archive/windows-tiling-sys-split-phase1.md).
+- Completed phase-1 evidence: [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-tiling-sys-split-phase1.md).
 - Phase 2 initially subdivided D23 at a whole-test boundary with same-namespace `include!`:
   2,061 / 1,535 lines, byte-identical moved bodies and all 27 names preserved.
   All required gates pass with 2,106 / 0 / 1.
@@ -183,7 +183,7 @@ eight role leaves behind an 81-line mod.rs (physical): chords 827, intents
 426, sys 1,262. All leaf bodies are whole-item moves; public crate paths are
 preserved through parent re-exports. Max production file 1,262, max test
 file 2,810: every file within caps. Required gates pass with 2,115 / 0 / 1.
-Full layout and evidence: [owner/snapkey record](../../changes/archive/windows-owner-snapkey-split.md).
+Full layout and evidence: [owner/snapkey record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-owner-snapkey-split.md).
 
 ## remaining top-level split (rows 22-26)
 
@@ -212,7 +212,7 @@ compile-required `pub(super)` widenings (`InboxSender::invalidates`,
 `hide_backoff`, each for the sibling `tests` module). Max production
 file 1,429, max test file 1,568: every file within caps. Required gates
 pass with 2,115 / 0 / 1. Full layout and evidence:
-[remaining-split record](../../changes/archive/windows-remaining-module-split.md).
+[remaining-split record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-remaining-module-split.md).
 
 ## Windows module-size tail
 
@@ -229,4 +229,4 @@ items gain `pub(super)`; existing crate-visible paths stay re-exported.
 No helper extraction or size-cap exception. Locked four-package build,
 tests and strict all-target clippy, workspace fmt and diff checks pass:
 2,313 passed / 0 failed / 1 ignored. Full before/after sizes and evidence:
-[tail-split record](../../changes/archive/windows-module-size-tail.md).
+[tail-split record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-module-size-tail.md).

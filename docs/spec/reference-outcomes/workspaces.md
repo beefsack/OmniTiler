@@ -66,13 +66,13 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
   Item 2 implemented offline, native journey pending.
   [Core/protocol](../../../crates/tiler-core/tests/session_send_to_workspace.rs),
   [adapter fixtures @ b7a9843](https://github.com/beefsack/OmniTiler/blob/b7a9843/kwin/tests/workspace-send-follow-stay.test.ts),
-  [record](../../changes/archive/kde-workspace-send-follow-stay.md);
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-workspace-send-follow-stay.md);
   `D(D-dec-cos)` + step-3 `D(D-dec-ww)`.
 - Then Ours Windows: explicit numbered/relative follow/stay delivered,
   same retained Engine admission/geometry. Agent-observed Notepad follow
   switches/focuses mover; stay keeps source with MRU survivor (null plan
   issues no setter), target hidden/unwritten. Native gates passed 2026-10-11,
-  base `553c65b` plus [delivery record](../../changes/archive/windows-workspace-send-follow-stay.md).
+  base `553c65b` plus [delivery record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
   Physical chords and this fixture's exact ordinary target order remain TBD;
   `D(D-dec-cos)` + step-3 `D(D-dec-ww)`.
 - Variant hook: V-WS-FOLLOW.
@@ -332,8 +332,8 @@ OmniTiler's relative next continues to fill the spare (REQ-WS-14).
   path), focusing B. The emptied source forces the Follow path, so
   the Stay run also switches the view and focuses B. `S(S-pan-ws)` +
   `S(S-pan-flt)`.
-- Then Ours KDE: ordinary/combo float send delivered offline via slotless deferred transfer, float/size and live overlay retained, destination/source tiles untouched; follow/stay, real numbered/relative routing, sticky refuses, no setting. Same-output exact frame/no geometry write confirmed User 2026-10-13; destination overlay exit remains floating in real-Planner fixtures ([record](../../changes/archive/d16-floating-transfer.md), [decision](../../decisions/workspaces.md#workspace-lifecycle-focus-and-history)). Native roundtrip/combo exit pending, frames/focus TBD
-- Then Ours Windows: adapter delivered offline 2026-10-13 through slotless MoveDeferred, exact float frame/intent retained, deferred follow/stay skip both geometry applications including drifted survivors. Real entry numbered/relative routing, refusals and shared Engine combo/exit regressions pass; combo native readback defers in fake-window fixtures, not successful native carry evidence ([record](../../changes/archive/windows-d16-floating-transfer.md)). Native roundtrip/combo exit pending, frames/focus TBD
+- Then Ours KDE: ordinary/combo float send delivered offline via slotless deferred transfer, float/size and live overlay retained, destination/source tiles untouched; follow/stay, real numbered/relative routing, sticky refuses, no setting. Same-output exact frame/no geometry write confirmed User 2026-10-13; destination overlay exit remains floating in real-Planner fixtures ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/d16-floating-transfer.md), [decision](../../decisions/workspaces.md#workspace-lifecycle-focus-and-history)). Native roundtrip/combo exit pending, frames/focus TBD
+- Then Ours Windows: adapter delivered offline 2026-10-13 through slotless MoveDeferred, exact float frame/intent retained, deferred follow/stay skip both geometry applications including drifted survivors. Real entry numbered/relative routing, refusals and shared Engine combo/exit regressions pass; combo native readback defers in fake-window fixtures, not successful native carry evidence ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-d16-floating-transfer.md)). Native roundtrip/combo exit pending, frames/focus TBD
 - Variant hook: V-FLOAT-GEO.
 
 #### D16 combo and arrival-frame discriminators (2026-10-13)
@@ -385,13 +385,13 @@ OmniTiler's relative next continues to fill the spare (REQ-WS-14).
   readback; explicit stay preserves source view/native boundary focus. Item 2
   implemented offline; physical feel/native journey pending.
   [Fixtures @ b7a9843](https://github.com/beefsack/OmniTiler/blob/b7a9843/kwin/tests/workspace-send-follow-stay.test.ts),
-  [record](../../changes/archive/kde-workspace-send-follow-stay.md); `D(D-dec-ww)`.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-workspace-send-follow-stay.md); `D(D-dec-ww)`.
 - Then Ours Windows: agent-observed Notepad numbered follow/stay across
   both floating boundaries preserves floating frames, reflows only tiled
   sides and keeps source/native focus for stay. Native gates passed
   2026-10-11, base `553c65b` plus
-  [delivery record](../../changes/archive/windows-workspace-send-follow-stay.md).
-  Prior [Paint proof](../../changes/archive/windows-workspace-tiling.md)
+  [delivery record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
+  Prior [Paint proof](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-tiling.md)
   retained; physical feel/chords TBD.
 - Variant hook: V-WS-FOLLOW.
 
@@ -552,15 +552,15 @@ verb inventory); selected intent and doc assertions are never evidence.
   multi-output/hotplug/preset checks remain pending. Scoped observed-change history in
   [adapter](../../../kwin/src/workspace-native.ts),
   [fixtures @ b7a9843](https://github.com/beefsack/OmniTiler/blob/b7a9843/kwin/tests/workspace-previous-relative.test.ts),
-  [record](../../changes/archive/kde-workspace-history-ring.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-workspace-history-ring.md).
 - Then Ours Windows: WS2 then WS3 via Win+Ctrl+Tab in portable local
   observed-history tests; delivered offline 2026-10-10, base `91db9d2` plus
-  [delivery record](../../changes/archive/windows-workspace-history-ring.md).
+  [delivery record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-history-ring.md).
   Native exact-owner CLI toggle WS2 then WS3 agent-observed 2026-10-11
-  at base `553c65b` plus [item-2 record](../../changes/archive/windows-workspace-send-follow-stay.md).
+  at base `553c65b` plus [item-2 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
   All-mode owner/scoped history and mode-aware hotplug delivered offline
   2026-10-15; single-output CLI toggle repeated in all modes
-  ([final record](../../changes/archive/windows-workspace-scope-hotplug.md)).
+  ([final record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)).
   Physical chord and native multi-output/hotplug results TBD.
 - Variant hook: provisional/TBD (history-toggle hook, to discuss).
 
@@ -631,7 +631,7 @@ verb inventory); selected intent and doc assertions are never evidence.
   plus delivery commit) records verified departure foreground, including
   retained fullscreen members, before numbered/history/CLI selects; offline
   return-target and no-fullscreen-geometry coverage passed. Native game/fixture
-  outcome remains pending ([record](../../changes/archive/windows-workspace-fullscreen-focus.md)).
+  outcome remains pending ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-fullscreen-focus.md)).
   Correction 2026-10-19: departure memory resolves the verified dispatch-time
   foreground directly, not a snap origin; missing/stale origins cannot leave
   stale focus memory. Retained maximized/fullscreen identity/token and ordinary
@@ -695,11 +695,11 @@ verb inventory); selected intent and doc assertions are never evidence.
   only with fresh global-empty/unshown, readability and protection checks.
   Minimum two belongs to KDE alone; no occupant moves for compaction.
   [Decision](../../decisions/workspaces.md#dynamic-workspace-lifecycle-and-kde-pager-backing),
-  [offline evidence](../../changes/kde-dynamic-workspaces.md).
+  [offline evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dynamic-workspaces.md).
   User physical 2026-10-28 reports no
   removals on two outputs, mode(s) unspecified; this exact send-then-select
   native sequence remains TBD. The historical
-  [partial two-output pass](../../changes/kde-dual-output-live.md) observed
+  [partial two-output pass](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dual-output-live.md) observed
   startup retirement before v2, not this action sequence. `S(S-ours-ws)`.
 - Then Ours Windows: emptied-middle removal route exists (corrected
   2026-10-08 at `db31234`): `crates/tiler-windows/src/workspace.rs:508`
@@ -785,18 +785,18 @@ verb inventory); selected intent and doc assertions are never evidence.
   presets unspecified, multi-output/presets pending. [Adapter](../../../kwin/src/workspace-native.ts),
   [fixtures @ b7a9843](https://github.com/beefsack/OmniTiler/blob/b7a9843/kwin/tests/workspace-previous-relative.test.ts),
   [reconciler](../../../kwin/native-effect/shortcutreconciler.cpp),
-  [record](../../changes/archive/kde-workspace-history-ring.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-workspace-history-ring.md).
 - Then Ours Windows: local Win+Ctrl+H/K/Left/Up previous,
   J/L/Down/Right next; full existing ring wraps including trailing empty and
   >9 without creation. Compatible disables only Left/Right. Portable tests
   and native offline gates passed 2026-10-10, base `91db9d2` plus
-  [delivery record](../../changes/archive/windows-workspace-history-ring.md).
+  [delivery record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-history-ring.md).
   Native CLI wrap/trailing/>9 in an 11-ID ring and native Settings outcomes
   agent-observed 2026-10-11, base `553c65b` plus
-  [item-2 record](../../changes/archive/windows-workspace-send-follow-stay.md).
+  [item-2 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
   All-mode scoped ring and topology synchronization delivered offline
   2026-10-15; single-output CLI wrap/trailing repeated in every mode
-  ([final record](../../changes/archive/windows-workspace-scope-hotplug.md)).
+  ([final record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)).
   Physical chord/preset OS and native multi-output outcomes TBD.
 - Variant hook: provisional/TBD (relative-switch hook, to discuss).
 
@@ -894,12 +894,12 @@ verb inventory); selected intent and doc assertions are never evidence.
   [world actuation](../../../kwin/src/world-apply.ts),
   [native map](../../../kwin/src/workspace-native.ts),
   [world migration fixtures](../../../kwin/tests/world-apply-migration.test.ts),
-  [record](../../changes/archive/kde-whole-workspace-output-migration.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-whole-workspace-output-migration.md).
 - Then Ours Windows: mixed: hidden WS2 has no counterpart to the active-only
   verbs; explicitly select WS2 in an independent leg, then migrate with its
   stable ID and layout retained. Local adapter delivered offline 2026-10-14;
   physical two-output journey TBD.
-  [Record](../../changes/archive/windows-workspace-output-migration.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md).
 - Variant hook: NORMATIVE workspace-output migration (User 2026-10-08;
   D8 carry delivered offline).
 
@@ -1013,12 +1013,12 @@ verb inventory); selected intent and doc assertions are never evidence.
   our four arrows, keeps letters. Implemented offline, native journey pending.
   [Fixtures @ b7a9843](https://github.com/beefsack/OmniTiler/blob/b7a9843/kwin/tests/workspace-send-follow-stay.test.ts),
   [reconciler](../../../kwin/native-effect/shortcutreconciler.cpp),
-  [record](../../changes/archive/kde-workspace-send-follow-stay.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-workspace-send-follow-stay.md).
 - Then Ours Windows: relative follow/stay uses the scoped ordinal ring,
   frozen once; Ctrl+Shift arrows/H/J/K/L follow, stay unbound bindable.
   Native CLI send-next/stay-next/stay-prev and source MRU/null agent-observed
   2026-10-11, base `553c65b` plus
-  [delivery record](../../changes/archive/windows-workspace-send-follow-stay.md).
+  [delivery record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
   Exact fresh WS2 previous-follow fixture and physical chords remain TBD.
 - Variant hook: V-WS-FOLLOW (follow policy for relative sends).
 
@@ -1043,18 +1043,18 @@ maintenance; item 2 repairs KDE's source-view-preserving floating-boundary
 path to the already-decided follow default. Shared core/KDE item 2 is
 implemented offline. Windows local items 1/2 delivered with native gates and
 scoped agent-observed CLI/Settings outcomes 2026-10-11, base `553c65b` plus
-[record](../../changes/archive/windows-workspace-send-follow-stay.md).
+[record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
 Physical shortcut containment and native multi-output outcomes remain pending
 in the [handoff](../../backlog.md).
 Item 12 stage A adds opt-in shared-core policy evidence on 2026-10-15:
 28 tests cover local/global-unique/shared history and rings, stable-ID
 invalidation, assignment, swap and migration plans, plus pure disconnect/
 re-prime primitives ([tests](../../../crates/tiler-core/tests/workspace_scope.rs),
-[record](../../changes/archive/windows-workspace-scope-policy.md)). This is
+[record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-policy.md)). This is
 not Windows owner adoption or full hotplug-journey evidence. Stages B/C now
 deliver owner adoption and mode-aware topology integration offline, with 17
 simulated-topology regressions and 2,095 passed / 1 ignored locked native tests
-on 2026-10-15 ([final record](../../changes/archive/windows-workspace-scope-hotplug.md)).
+on 2026-10-15 ([final record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)).
 Single-output native CLI regression passes in all modes; physical multi-output
 outcomes stay TBD.
 
@@ -1140,11 +1140,11 @@ outcomes stay TBD.
   shared WS2 then WS3. Implemented offline, native journey TBD; item 1.2.
   [Fixtures @ b7a9843](https://github.com/beefsack/OmniTiler/blob/b7a9843/kwin/tests/workspace-previous-relative.test.ts).
 - Then Ours Windows: per-output pure isolation tested offline 2026-10-10
-  (base `91db9d2` plus [record](../../changes/archive/windows-workspace-history-ring.md));
+  (base `91db9d2` plus [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-history-ring.md));
   local single-display runtime wired. Shared-core local/global-unique isolation
   and single shared history tested offline 2026-10-15 ([tests](../../../crates/tiler-core/tests/workspace_scope.rs)).
   All-mode owner selection/history and topology integration delivered offline
-  2026-10-15 ([record](../../changes/archive/windows-workspace-scope-hotplug.md));
+  2026-10-15 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md));
   this physical two-output journey remains TBD (item 1.2).
 - Variant hook: provisional/TBD (R-WS-08 history scope).
 
@@ -1208,9 +1208,9 @@ outcomes stay TBD.
   of a previously visited intermediate empty clears the stable ID, no
   recreation/reinterpretation. Portable lifecycle regression passed
   2026-10-10, base `91db9d2` plus
-  [record](../../changes/archive/windows-workspace-history-ring.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-history-ring.md).
   All-mode scoped cleanup/invalidation and topology integration delivered
-  offline 2026-10-15 ([record](../../changes/archive/windows-workspace-scope-hotplug.md)).
+  offline 2026-10-15 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)).
   Exact given trailing-empty removal applicability/native result stays TBD.
 - Variant hook: provisional/TBD (R-WS-08 previous-ID validity).
 
@@ -1307,13 +1307,13 @@ outcomes stay TBD.
 - Then Ours Windows: same selected 1.5 history/scope rule and conditional
   second toggle; pure disconnect/reconnect invalidation tested offline
   2026-10-10, base `91db9d2` plus
-  [record](../../changes/archive/windows-workspace-history-ring.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-history-ring.md).
   Mode-aware owner hotplug delivered offline 2026-10-15: simulated global
   foreground-removal drives the production branch and verifies observation,
   return-scope invalidation and conditional no-op; local body unchanged,
   shared no-displacement discriminator separately covered
   ([tests @ d102f436](https://github.com/beefsack/OmniTiler/blob/d102f436/crates/tiler-windows/src/tiling_sys/tests_scope_hotplug.rs),
-  [record](../../changes/archive/windows-workspace-scope-hotplug.md)). Physical
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)). Physical
   native journey and unsupported outcomes stay TBD.
 - Variant hook: provisional/TBD (R-WS-08 hotplug history).
 
@@ -1321,7 +1321,7 @@ outcomes stay TBD.
 
 | Variant | Minimal action sequence | Selected Ours target / evidence | Unsupported outcomes |
 | --- | --- | --- | --- |
-| One shared scope versus displaced per-output projects | On L/R in shared mode, visit occupied WS1 -> WS2 -> WS3; keep the active window on R; disconnect R; invoke previous twice on L; reconnect R; invoke previous twice again. Record stable workspace IDs, shared order, contents, current views and each observed change | Tentative per [decisions](../../decisions/workspaces.md#workspace-lifecycle-focus-and-history): mirror KDE's shared hotplug branch, with no project displacement or return mapping; one shared history/ring records actual observed changes only. KDE `reconcileOutputDisplacement` skips displacement for shared mode; Windows topology integration delivered offline 2026-10-15 ([record](../../changes/archive/windows-workspace-scope-hotplug.md)), retaining shared history and sibling Engine domains. Reconnect never consults/restores history | Exact Tier 1/2 shared-model applicability, native evacuation/focus/frames, observed switch sequence and first/second toggle targets TBD for user testing; do not infer them from the local/global-unique R-WS-17 fixture |
+| One shared scope versus displaced per-output projects | On L/R in shared mode, visit occupied WS1 -> WS2 -> WS3; keep the active window on R; disconnect R; invoke previous twice on L; reconnect R; invoke previous twice again. Record stable workspace IDs, shared order, contents, current views and each observed change | Tentative per [decisions](../../decisions/workspaces.md#workspace-lifecycle-focus-and-history): mirror KDE's shared hotplug branch, with no project displacement or return mapping; one shared history/ring records actual observed changes only. KDE `reconcileOutputDisplacement` skips displacement for shared mode; Windows topology integration delivered offline 2026-10-15 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)), retaining shared history and sibling Engine domains. Reconnect never consults/restores history | Exact Tier 1/2 shared-model applicability, native evacuation/focus/frames, observed switch sequence and first/second toggle targets TBD for user testing; do not infer them from the local/global-unique R-WS-17 fixture |
 
 ### R-WS-18: relative next send fills the trailing empty
 
@@ -1401,7 +1401,7 @@ outcomes stay TBD.
 - Then Ours Windows: ring/spare/follow/stay implemented; native CLI relative
   next from ordinal 10 fills the existing spare, supplies a next spare and
   follows mover (sole-source variant), agent-observed 2026-10-11, base
-  `553c65b` plus [record](../../changes/archive/windows-workspace-send-follow-stay.md).
+  `553c65b` plus [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
   Two-window WS10 stay variant offline-tested; exact native fixture/physical
   chords TBD (items 1.4/2.2).
 - Variant hook: V-WS-FOLLOW.
@@ -1464,7 +1464,7 @@ outcomes stay TBD.
 - Then Ours Windows: first relative previous stay fills pre-transfer trailing
   E, retains source MRU survivor and supplies next spare, agent-observed
   via CLI 2026-10-11, base `553c65b` plus
-  [record](../../changes/archive/windows-workspace-send-follow-stay.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
   Follow counterpart tested offline; exact native follow/physical chords TBD.
 - Variant hook: V-WS-FOLLOW.
 
@@ -1567,7 +1567,7 @@ outcomes stay TBD.
   never explicitly targeted). Offline coverage includes both edge directions.
   Exact full given lifecycle/focus variants and physical chords remain TBD;
   2026-10-11, base `553c65b` plus
-  [record](../../changes/archive/windows-workspace-send-follow-stay.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-send-follow-stay.md).
 - Variant hook: V-WS-FOLLOW.
 
 ## Selected addition (user-selected NORMATIVE 2026-10-08; delivery status per profile)
@@ -1578,7 +1578,7 @@ R-WS-21..26 carry offline Engine/adapter/fixture evidence; D1-D9 native
 runtime outcomes are TBD (no live acceptance recorded here); D8 carry is
 delivered offline 2026-10-09 with live check pending. Ours Windows local
 adapter including D8 and G-37 delivered offline 2026-10-14
-([record](../../changes/archive/windows-workspace-output-migration.md));
+([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md));
 1,950 native MSVC tests pass, zero failed, one ignored. Non-local runtime
 modes remain item 12 and physical two-output journeys remain TBD.
 Reference overlay-carry evidence below is
@@ -1586,7 +1586,7 @@ source-read at the stated pins; all other unsupported reference outcomes
 stay TBD:
 no new reference source was read for those fixtures. The hidden R-WS-12
 baseline above is unchanged. Record:
-[Q4](../../changes/archive/kde-whole-workspace-output-migration.md).
+[Q4](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-whole-workspace-output-migration.md).
 
 <a id="r-ws-21-migrate-mode-capability"></a>
 ### R-WS-21: migrate mode/capability (true/false/unreadable/shared)
@@ -1665,7 +1665,7 @@ baseline above is unchanged. Record:
 - Then Ours Windows: local independent project-owned per-output views provide
   capability, with no KWin flag or native policy writes. Delivered offline
   2026-10-14; item 12 non-local modes and physical journey remain pending.
-  [Record](../../changes/archive/windows-workspace-output-migration.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md).
 - Variant hook: NORMATIVE workspace-output migration (User 2026-10-08).
 
 <a id="r-ws-22-active-migrate-layout-retained"></a>
@@ -1759,7 +1759,7 @@ baseline above is unchanged. Record:
   source refill shown and follow after verified transfer. Untiled mode stays
   untiled with move-only native remaps. Delivered offline 2026-10-14 with
   real-Engine and native-boundary seams; physical view/focus timing TBD.
-  [Record](../../changes/archive/windows-workspace-output-migration.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md).
 - Variant hook: NORMATIVE workspace-output migration (User 2026-10-08).
 
 <a id="r-ws-23-source-refill-empty-migrate"></a>
@@ -1854,7 +1854,7 @@ baseline above is unchanged. Record:
   Schema-v1 additive setting, UI Apply/Revert and live runtime delivered
   offline 2026-10-14. Empty stable ID migration/lifecycle covered synthetically;
   native lifecycle/focus and physical G-37 comparison TBD.
-  [Record](../../changes/archive/windows-workspace-output-migration.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md).
 - Variant hook: NORMATIVE workspace-output migration (User 2026-10-08).
 
 <a id="r-ws-24-float-carry-sticky-stay"></a>
@@ -1935,7 +1935,7 @@ baseline above is unchanged. Record:
 - Then Ours Windows: F carries via move-only native output remap with fresh
   arrival proof and retained class/origin; sticky S stays source and re-homes
   to source refill. Delivered offline 2026-10-14; physical native geometry TBD.
-  [Record](../../changes/archive/windows-workspace-output-migration.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md).
 - Variant hook: NORMATIVE workspace-output migration (User 2026-10-08).
 
 <a id="r-ws-25-overlay-refusal"></a>
@@ -2016,14 +2016,14 @@ baseline above is unchanged. Record:
   [World actuation](../../../kwin/src/world-apply.ts),
   [world migration fixtures](../../../kwin/tests/world-apply-migration.test.ts),
   [common-model migration fixtures](../../../kwin/tests/world-aligned-migration-engine.test.ts),
-  [record](../../changes/archive/migration-overlay-carry.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/migration-overlay-carry.md).
 - Then Ours Windows: D8 carry delivered offline 2026-10-14: real max/fullscreen
   observations, overlay-only native remap, no ordinary overlay geometry or
   fullscreen focus setter. Maximized normal restore size/show state and tiled
   reserved slot retained; arrivals use fresh physical output/flags rather than
   the old overlay frame. Native re-fit/fullscreen focus/mixed-DPI and mid-flight
   physical outcomes remain TBD; scripted seams are offline evidence only.
-  [Record](../../changes/archive/windows-workspace-output-migration.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md).
 - Variant hook: NORMATIVE overlay carry (User 2026-10-08; D8 CHANGED,
   delivered offline, live check pending).
 
@@ -2109,7 +2109,7 @@ baseline above is unchanged. Record:
   ordinal reinterpretation/recreation; only moved hotplug-return association
   removed, siblings retained. Commit-last candidates and failed-arrival
   reconciliation covered offline 2026-10-14; physical hotplug/recovery TBD.
-  [Record](../../changes/archive/windows-workspace-output-migration.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md).
 - Variant hook: NORMATIVE workspace-output migration (User 2026-10-08).
 
 <a id="r-ws-27-two-candidate-migration-selection"></a>
@@ -2196,13 +2196,13 @@ baseline above is unchanged. Record:
   R-WS-27 expected-result regression and real-Engine KDE world-entry fixture.
   Migration confirmation against KDE's global native inventory remains a
   separate known limitation; split-edge native acceptance remains TBD.
-  [World-route record](../../changes/archive/world-split-edge-selection.md).
-  [Record](../../changes/archive/position-based-output-selection.md).
+  [World-route record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/world-split-edge-selection.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md).
 - Then Ours Windows: U1 selected by shared largest-edge then left/top ranking,
   regardless of B's centre. Selector and pinned migration path delivered offline
   2026-10-14 with largest/equal-edge and unreadable/no-candidate regressions;
   physical multi-candidate journey TBD.
-  [Record](../../changes/archive/windows-workspace-output-migration.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md).
 - Variant hook: NORMATIVE workspace-output migration (User decision 2026-10-09).
 
 ## Dynamic-lifecycle discriminators (2026-11-10, source-only)
@@ -2253,22 +2253,22 @@ Pinned evidence (source rules, not executed reference journeys):
   The selected equal-count exception uses `world_model.rs`'s existing removal
   budget/parity padding and `world_native_retirement.rs::common_plus_extra_spares_only_extra_under_equal_count`;
   the regression pins retention and subsequent pruning after longest-ring shrink.
-  [Current evidence and gaps](../../changes/kde-dynamic-workspaces.md).
+  [Current evidence and gaps](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dynamic-workspaces.md).
 
 ## Shared native roster slot discriminators
 
 Proposed outcomes for the [approved slot design](../../decisions/workspaces.md#dynamic-workspace-lifecycle-and-kde-pager-backing),
-not yet implemented or natively verified. D1–D4 name native desktops, and `*`
+not yet implemented or natively verified. D1-D4 name native desktops, and `*`
 marks the focused member. Both KDE outputs start on D1 with per-output
 selection enabled and complete, controllable occupancy evidence.
 
 | Given | Action | Proposed DP-6 outcome | Proposed HDMI and native writes |
 | --- | --- | --- | --- |
-| Shared `[D1,D2,D3]`; DP-6 `[A*],[B],[spare]`; HDMI shows C on D1 | `Meta+Shift+0` send-and-follow A | Prune the old source logical row. B keeps its logical row, now backed by D1. A arrives at D2, which is then shown, with A focused. D3 backs the new real spare. | C, HDMI current, members and history unchanged. B→D1, A→D2, switch only DP-6 to D2: 2 membership writes, 1 view write, 0 creates/removes/reorders; native IDs and order unchanged. Clean path targets one publication and one apply. |
+| Shared `[D1,D2,D3]`; DP-6 `[A*],[B],[spare]`; HDMI shows C on D1 | `Meta+Shift+0` send-and-follow A | Prune the old source logical row. B keeps its logical row, now backed by D1. A arrives at D2, which is then shown, with A focused. D3 backs the new real spare. | C, HDMI current, members and history unchanged. B->D1, A->D2, switch only DP-6 to D2: 2 membership writes, 1 view write, 0 creates/removes/reorders; native IDs and order unchanged. Clean path targets one publication and one apply. |
 | Same, except a second ordinary member stays on DP-6 D1 | Same | No source prune; the stayer keeps D1, B keeps D2, A alone moves to D3, shown and focused. | HDMI current, members and history unchanged; switch only DP-6 to D3. Append one slot for the spare unless an eligible slot already exists; no removes or reorders. |
 
 Native flicker and focus acceptance and external reference-WM counterparts
-are TBD. The [acceptance gate](../../changes/kde-shared-roster-slots.md#acceptance)
+are TBD. The [acceptance gate](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-shared-roster-slots.md#acceptance)
 includes independent rosters, the API-present/setting-off control, and partial
 apply. The 2026-11-10 matrix above is historical evidence, not a slot-route
 oracle.
@@ -2291,5 +2291,5 @@ safety behavior remain independent of that retired grid.
 | Native output move | With different L/R currents, move A from source-current to the other output using native send; repeat by drag | Membership follows destination-current; observe the new cell without ownership theft or an extra project migration. Native send both ways passes after window-signal correction; physical drag TBD. |
 | Migration collision/rebinding (retired) | R1 occupied, L1 occupied and L trailing 2; migrate active R1 to L, then return | Historical aligned evidence: land in L2, preserve the logical/tree/shares/focus/mode, refresh the source placeholder, refill source, and wait for members plus both views. Aligned landing and tentative replacement-cell D5 are retired; current [common D5](../../decisions/workspaces.md#workspace-migration-d5-source-refill) has no replacement cell. |
 | Retained arrival/closure | Migrate A,B; delay B, make arrival unreadable, close a migrating member, then report fresh complete state; repeat reverse direction | Keep identity/topology and target reservation; no premature settlement, duplicate moves or feedback loop; explicit closure settles without inferring closure from absence. Core and real-producer regressions pass. |
-| Hotplug collision/return (common model retained) | L and R each show an occupied workspace; disconnect R, then reconnect | Preserve displaced logical workspaces separately on a survivor without merging; return then-current contents without individually pulling moved-away windows. No aligned trailing-cell landing requirement. The [physical reconnect slice](../../changes/v4-phase2-kde-physical-reconnect.md) records offline renamed-return/ambiguity and overlapping-chain return coverage; native acceptance remains pending. |
+| Hotplug collision/return (common model retained) | L and R each show an occupied workspace; disconnect R, then reconnect | Preserve displaced logical workspaces separately on a survivor without merging; return then-current contents without individually pulling moved-away windows. No aligned trailing-cell landing requirement. The [physical reconnect slice](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase2-kde-physical-reconnect.md) records offline renamed-return/ambiguity and overlapping-chain return coverage; native acceptance remains pending. |
 | Minimum/lifecycle | Start with one empty native; fill the last occupied cell, then close/hide candidates | Grow to at least two total including trailing; coalesce global creation, preserve exact binding attribution and hold on incomplete evidence. Offline pass; native two-workspace floor retained. |

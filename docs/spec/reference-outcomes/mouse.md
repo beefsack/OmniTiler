@@ -157,7 +157,7 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
 - Then Ours KDE: same resolver selected `D(D-dec-drag)`; foreground and
   hidden-output reconcile dispatch/replies are held during an active drag,
   with fresh recovery after release, proven offline
-  ([record](../../changes/kde-dual-output-live.md#cross-output-drag-lifecycle-correction-2026-10-14));
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dual-output-live.md#cross-output-drag-lifecycle-correction-2026-10-14));
   physical producer parity remains TBD.
 - Then Ours Windows: native title-bar drag uses the shared drop resolver; historical Win+drag three-window synthetic preview/drop agreement and mid-hold sibling stability do not require a modifier producer; exact native row TBD `D(D-win-drag)`
 - Variant hook: V-DRAG-ZONE.
@@ -342,11 +342,11 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
   `D(D-dec-drag)`; offline previews survive native output reassignment in both
   directions, while hidden and foreground reconcile replies write no geometry
   during the hold. Preview lookup/refusal regression evidence:
-  [record](../../changes/kde-dual-output-live.md#cross-output-drag-lifecycle-correction-2026-10-14).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dual-output-live.md#cross-output-drag-lifecycle-correction-2026-10-14).
   Physical preview rendering and no-jump pause remain TBD.
 - Then Ours Windows: native title-bar drag follows the pointer with shared target-slot preview/drop. Historical stationary-source Win+drag evidence:
   fresh three-Notepad synthetic hold/preview/drop agreement agent-observed
-  2026-10-11, base `9d12c7f` plus [press-focus delivery](../../changes/archive/windows-drag-press-focus.md).
+  2026-10-11, base `9d12c7f` plus [press-focus delivery](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-drag-press-focus.md).
   Press-focus changes timing only; native title-bar path stays intact.
   Physical feel/custom-frame checks remain user-owned. `D(D-win-drag)`
 - Variant hook: V-DRAG-ZONE.
@@ -387,7 +387,7 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
   press delivery and drop-side focus TBD. `S(S-pan-mouse)`; queued.
 - Then Ours KDE: exact focus timing TBD
 - Then Ours Windows: modifier-press assertion N/A after the 2026-10-18 removal decision. Historical Win+drag press-focus delivered `9bb2b6f` and agent-observed 2026-10-11
-  ([delivery record](../../changes/archive/windows-drag-press-focus.md)); offline
+  ([delivery record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-drag-press-focus.md)); offline
   revalidated 2026-10-17 at `5d953e98`, native gates passed (2,448 passed,
   0 failed, 1 ignored), no new live run:
   unfocused B becomes exact foreground before movement/Up; no-move and Esc
@@ -622,7 +622,7 @@ paths; selected intent and doc assertions are never evidence.
   source/destination reconcile actuation is held until release, with post-hold
   recovery. Ambiguous/absent mover evidence refuses, repeated identical preview
   refusal/backoff logs are state-change-only
-  ([record](../../changes/kde-dual-output-live.md#cross-output-drag-lifecycle-correction-2026-10-14)).
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dual-output-live.md#cross-output-drag-lifecycle-correction-2026-10-14)).
   Physical occupied/empty insertion, preview/drop agreement and hidden workspace
   target remain TBD. `S(S-ours-mou)` inventory alone is not outcome evidence.
 - Then Ours Windows: same inventory-only verb, host journey TBD.

@@ -141,7 +141,7 @@ sandboxed route exposes the workspace-level marker only.
   KWin input freshness; real-game active/idle check must pass, reopen only on
   actual active-play switch-away. Post-0.1 setting KDE applicability reviewed
   at design ([decision](../../decisions/activation-requests.md#hidden-window-activation-default),
-  [trace](../../research/d27-kwin-activation-trace.md)). `S(S-ours-act)`
+  [trace](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/d27-kwin-activation-trace.md)). `S(S-ours-act)`
   establishes observation only, not native acceptance.
 - Then Ours Windows: partial native evidence 2026-10-14 at `f4b9f41`:
   fresh background PowerShell `SetForegroundWindow` against current and
@@ -153,7 +153,7 @@ sandboxed route exposes the workspace-level marker only.
   No dedicated product request/urgency observer, marker or classifier.
   Helper-originated/native-permitted clean requests, visual mark/clear,
   fullscreen/game and explicit selection remain TBD
-  ([record/options](../../changes/archive/windows-d27-activation-verification.md)).
+  ([record/options](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-d27-activation-verification.md)).
   `S(S-ours-act)`; default Mark urgent only unchanged. User-approved 2026-10-16:
   Windows Switch and focus honors OS-permitted activation over fullscreen/games,
   with no urgency-only downgrade; non-permitted requests unchanged. Switching
@@ -278,7 +278,7 @@ sandboxed route exposes the workspace-level marker only.
   helpers left focus/visibility unchanged; shell flash notifications heard.
   Return value is previous caption state, not mark success. Visible marker and
   focus-time clear remain TBD; no product observer/marker path
-  ([record](../../changes/archive/windows-d27-activation-verification.md)).
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-d27-activation-verification.md)).
   `S(S-ours-act)`; queued.
 - Scope decision: product-owned urgency mark/clear is deferred beyond 0.1,
   decided under the standing Tier 1 alignment rule (User 2026-11-13), preserving

@@ -71,7 +71,7 @@ reference only.
   adapter-side policy (dialog/shell gates, owned-dialog exemptions).
   Settings is ordinary; only native process identity excludes
   own-process UI
-  ([amendment](../changes/v4-migration.md#own-process-identity-amendment)).
+  ([amendment](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#own-process-identity-amendment)).
 - `product_hide/sys/`: keep hide-commit-before-`ShowWindowAsync` plus
   dead-owner ledger; v4 needs a new executor (batched nonactivating
   shows, one-shot focus, cross-output hide barrier, `LastWrite`).
@@ -122,9 +122,9 @@ reference only.
   Production cross-output arrival is unverified.
 - Measured (standalone, not product acceptance): one hidden move
   `(+60,+40)` px without reveal, then fresh-recoverer restore
-  ([hide-loss](../changes/windows-v4-native-evidence.md#5-hide-cloak-and-hidden-arrival-w2)).
+  ([hide-loss](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-v4-native-evidence.md#5-hide-cloak-and-hidden-arrival-w2)).
 - Measured with qualifications: [cross-output hidden move/reveal and
-  fresh crash recovery](../changes/windows-v4-native-evidence.md#follow-up-w2-cross-output-hidden-arrival-2026-11-03).
+  fresh crash recovery](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-v4-native-evidence.md#follow-up-w2-cross-output-hidden-arrival-2026-11-03).
   Hidden B read DPI 96 and normal reveal stayed on B; recovery restored
   A's saved preimage, not B's frozen target. The probe compared outer
   geometry, not the production DWM frame; its local comparator and
@@ -163,7 +163,7 @@ reference only.
 - Measured (standalone): forced-loss topmost/hide preimages survived
   real writer loss, restored by a fresh recoverer; preowned zero-write
   and external-clear marker-only restore observed
-  ([W1/R12](../changes/windows-v4-native-evidence.md#2-topmost-after-owner-loss-w1r12)).
+  ([W1/R12](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-v4-native-evidence.md#2-topmost-after-owner-loss-w1r12)).
 
 ## Recoverable preimages and storage (R12)
 
@@ -180,7 +180,7 @@ reference only.
 - Measured: inert scalar survival; 422 HWNDs created/closed, zero
   full-value repeats (not a no-reuse proof); changed-HWND stale-record
   refusal. Publication interruption, opaque atomicity and product
-  restart adoption stay open. See [storage results](../changes/windows-v4-native-evidence.md#3-hwnd-reuse-and-restart-surviving-storage).
+  restart adoption stay open. See [storage results](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-v4-native-evidence.md#3-hwnd-reuse-and-restart-surviving-storage).
 
 ## Fullscreen baseline (R14)
 
@@ -226,7 +226,7 @@ reference only.
   rows at empty startup against independent PMv2 reads; it does not
   change scale or disconnect a display. Physical scale changes,
   identical-monitor reconnect and port moves remain user-owned. See
-  [prior standalone measurements](../changes/windows-v4-native-evidence.md#physical-check-series-closing-summary).
+  [prior standalone measurements](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-v4-native-evidence.md#physical-check-series-closing-summary).
 
 ## Border and K5 witness
 
@@ -245,7 +245,7 @@ reference only.
 - Measured (standalone): synthetic drag changed the DWM frame; one
   inward resize shrank outer/DWM 160x100 px; transitions bracketed at
   150 ms tolerance. No witness join or physical-drag acceptance. See
-  [K5 results](../changes/windows-v4-native-evidence.md#4-border-tracking-and-winevent-coverage-k5).
+  [K5 results](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-v4-native-evidence.md#4-border-tracking-and-winevent-coverage-k5).
 
 ### Operator-run drag preview
 
@@ -267,7 +267,7 @@ alone does not prove that reply-field path.
 ## Phase-4 port gates
 
 - Keep the eight original scenario gates distinct from the native
-  legs proven in the [Phase 2 review](../changes/v4-phase4-windows-port.md#phase-2-windows-review-verification).
+  legs proven in the [Phase 2 review](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase4-windows-port.md#phase-2-windows-review-verification).
   Fixture runs cover crash recovery, next-start adoption, empty-output
   scale readback and exact decorated fullscreen restore. K5 causal
   witness and eligibility-event coverage, actual HWND reuse, physical
@@ -285,7 +285,7 @@ alone does not prove that reply-field path.
   alone. Unknown/unbound lifetime stays empty or nullable as specified;
   do not synthesize negative foreground facts from admission filtering.
 - Elevated-denial measurements discarded DWM failure HRESULTs and did
-  not prove independent restoration. Keep those [gaps](../changes/windows-v4-native-evidence.md#elevated-fixed-harness-matrix-measured-with-acceptance-limitations)
+  not prove independent restoration. Keep those [gaps](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-v4-native-evidence.md#elevated-fixed-harness-matrix-measured-with-acceptance-limitations)
   open; per-window denial never adds an `unavailableFacts` entry.
 - Non-normal show-state suppression recovery remains unmeasured.
   Per-window recoverability gates must refuse unsupported cases, not

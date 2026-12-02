@@ -12,7 +12,7 @@
 - Why: Windows itself permits activation; adding guard risks suppressing legitimate activation.
 - Assumes / revisit if: consequence is workspace switch hides game's workspace, more than plain Windows; real-game check required and not established. Setting's help must explain this behavior. Review KDE applicability when designed; no KDE setting decision. Deferred to post-0.1 alongside the `Activation request` setting (User 2026-12-02, D8.3): 0.1 keeps the safe `Mark urgent only` default on Windows.
 - Status: deferred to post-0.1, User 2026-12-02 (D8.3; originally approved 2026-10-16).
-- Evidence: [activation verification](../changes/archive/windows-d27-activation-verification.md), [R-ACT-01](../spec/reference-outcomes/activation.md#r-act-01-hidden-window-sends-an-unsolicited-activation-request).
+- Evidence: [activation verification](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-d27-activation-verification.md), [R-ACT-01](../spec/reference-outcomes/activation.md#r-act-01-hidden-window-sends-an-unsolicited-activation-request).
 
 ### Urgency presentation and future setting
 - Decision: hidden-window urgency marks workspace urgent in planned Windows indicator, cleared on visit; until then native Windows behavior only. Post-0.1 `Activation request` options: `Mark urgent only` default (tooltip Hyprland, i3, sway) and `Switch and focus` (tooltip COSMIC, xmonad). Use functional names/options; WM names only in tooltips. Retained in P2 settings follow-up. No new urgency UI is adopted here.
@@ -26,11 +26,11 @@
 - Why: alternatives are complex hacks, maintenance burden and add jank.
 - Assumes / revisit if: KDE D27 is verification-only, no longer blocked; source trace complete but native outcomes TBD. Real-game must-pass covers active/idle/paused play; expectation is not evidence. Reopen only if real switch-away during active play observed.
 - Status: active, 2026-10-13
-- Evidence: [KWin D27 trace](../research/d27-kwin-activation-trace.md), [activation requirement](../spec/functional-spec.md#activation).
+- Evidence: [KWin D27 trace](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/d27-kwin-activation-trace.md), [activation requirement](../spec/functional-spec.md#activation).
 
 ### Urgency mark/clear scope
 - Decision (REQ-ACT-02): product-owned urgency mark/clear is deferred beyond 0.1, decided under the standing Tier 1 alignment rule (User 2026-11-13). No urgency state, wire fields, UI or native mark/clear override is added for 0.1. Preserve KDE native activation ownership and the earlier Windows native-only behavior until the planned indicator; that indicator's cleared-on-visit decision is unchanged.
 - Why: existing post-0.1 triage and urgency-presentation decisions already leave this native. Latest Hyprland, i3 and sway clear per-window urgency on focus, while COSMIC retains workspace urgency on same-workspace focus; these are evidence for later product behavior, not a reason to invent a currently absent marker or claim native parity.
 - Boundary: the deferral is normative; future product marker lifetime and clear timing remain unselected. This does not defer, amend or claim completion of REQ-ACT-01. No new assumption or setting is adopted.
 - Status: active scope decision, 2026-11-13; no runtime change. Native visible mark/clear journeys remain TBD on all adapters.
-- Evidence: [R-ACT-02](../spec/reference-outcomes/activation.md#r-act-02-urgency-marker-set-then-user-focuses-the-window), [existing urgency presentation](#urgency-presentation-and-future-setting), [0.1 triage](../research/release-0.1-triage.md), [batch 2](../changes/c9-product-evidence.md#requirement-batch-2-focus-and-attention-2026-11-13).
+- Evidence: [R-ACT-02](../spec/reference-outcomes/activation.md#r-act-02-urgency-marker-set-then-user-focuses-the-window), [existing urgency presentation](#urgency-presentation-and-future-setting), [0.1 triage](../research/release-0.1-triage.md), [batch 2](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/c9-product-evidence.md#requirement-batch-2-focus-and-attention-2026-11-13).

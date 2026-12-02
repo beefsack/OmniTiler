@@ -30,7 +30,7 @@ bundle in `crates/tiler-live-fixture/README.md`.
   halves away from zero. Examples: -0.5 -> -1 and -1.5 -> -2. Normalize
   components before integer/bounds checks, never truncate or scale twice.
   Current topology: [topology.rs](../../crates/tiler-macos/src/topology.rs#L80-L100).
-  [Approved quantization change](../changes/core-interface-review.md#original-backlog-lines-187-193).
+  [Approved quantization change](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-187-193).
   Core logical-size scaling is separately defined in the
   [v4 contract](world-contract.md#scale-and-rounding).
 
@@ -93,7 +93,7 @@ bundle in `crates/tiler-live-fixture/README.md`.
 ## Host styling on macOS
 
 - Two independent host styling colors, never ring-coupled (see the
-  [generic rule](world-contract-v3.md#8-border-underlay-drop-preview-and-pager)).
+  [generic rule](world-contract.md#presentation-styling-and-delivery-baseline)).
   The active-window ring keeps its existing border color/theme tokens
   (`--active-border-color`, `--active-border-theme` default on: live
   system accent with the `#2a82da` fallback). The menu-bar workspace
@@ -134,7 +134,7 @@ bundle in `crates/tiler-live-fixture/README.md`.
   lifetime/close retention. Diagnostics keep the actual hidden/minimized cause.
   The shared minimized-comment clarification is deferred pending agreement with
   KDE's inactive-Activity representation; this adapter mapping stays reversible.
-  The [stage-2 evidence](../changes/macos-world-v2-port.md#stage-2-hideunhide-evidence-2026-10-25)
+  The [stage-2 evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-world-v2-port.md#stage-2-hideunhide-evidence-2026-10-25)
   now compares those sources and omission/minimized world reports. The tested
   geometry agrees, but hide-then-terminate lacks explicit-close plumbing under
   the superseded omission path. B repairs that gap; no core state is added.
@@ -161,7 +161,7 @@ bundle in `crates/tiler-live-fixture/README.md`.
   full-CG liveness corroborates missing AX windows before close, including
   move-to-hidden-with-stay when topology is unchanged. This remains offline
   evidence, not native hide/reveal acceptance.
-  [Mechanical coverage, blocker and sticky verification plan](../changes/macos-world-v2-port.md#stage-2-mechanical-evidence-and-policy-blocker-2026-10-25).
+  [Mechanical coverage, blocker and sticky verification plan](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-world-v2-port.md#stage-2-mechanical-evidence-and-policy-blocker-2026-10-25).
 - Activities default stays tentative pending KDE evidence (see
   [decisions](../decisions/kde.md#deferred-activities-support)):
   inactive-activity windows stay retained unmanaged (never tile, move,
@@ -209,7 +209,7 @@ bundle in `crates/tiler-live-fixture/README.md`.
 - Native macOS compilation also failed at `a0f54105`: 31 errors from retired
   world-report/feedback/binding fields, changed command shapes and private
   engine-boundary consumers. These are separate from the non-macOS cfg leaks;
-  see the [confirmed state and gates](../changes/macos-world-v2-port.md#confirmed-starting-state).
+  see the [confirmed state and gates](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-world-v2-port.md#confirmed-starting-state).
 - Core-only gates stay host-independent (see the generic guide
   section 9); macOS live acceptance additionally needs the native
   hide/reveal checkpoints and the narrow checker ordering, never

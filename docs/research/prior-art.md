@@ -14,7 +14,7 @@
   not a dependency recommendation or a new product decision.
 
 Detailed research: [WM behavior comparison](../reference-wm-comparison.md),
-[Hyprland/bspwm/PaperWM profiles](reference-wm-profile-support.md),
+[Hyprland/bspwm/PaperWM profiles](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/reference-wm-profile-support.md),
 [macOS mechanisms](macos-port/prior-art.md), and
 [Windows host mechanisms](windows-port/reference-wm-comparison.md). The macOS
 survey's older public-AX
@@ -185,7 +185,7 @@ internals are unknown except the previously inspected PaperWM projection.
   Native workspace stack shared across monitors; different monitors display
   different workspaces, not independent niri-style stacks. GPL-3.0 (only/later
   not established here). Local `PaperWM`; see
-  [pinned profile research](reference-wm-profile-support.md#paperwm) for column
+  [pinned profile research](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/reference-wm-profile-support.md#paperwm) for column
   operations, input/conflict restoration and workspace policy.
 - **[Pop Shell](https://github.com/pop-os/shell)**: optional automatic
   binary-tree tiling and stacks; tree/container. TypeScript/GJS, Shell
@@ -241,7 +241,7 @@ does not prove runtime parity on any desktop.
   groups. Native workspaces bound/moved across outputs, special workspaces;
   compositor-owned input, IPC/dispatchers and version-coupled plugins.
   BSD-3-Clause; October update. Local `Hyprland`. Sources:
-  `src/layout/algorithm/tiled/`, `LICENSE`; [profile detail](reference-wm-profile-support.md#hyprland).
+  `src/layout/algorithm/tiled/`, `LICENSE`; [profile detail](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/reference-wm-profile-support.md#hyprland).
 - **[i3](https://github.com/i3/i3)**: C/XCB X11 WM, automatically inserts into
   split/tabbed/stacked containers; tree/container. Native named/numbered
   workspaces assigned to outputs, text key/pointer config and IPC.
@@ -258,7 +258,7 @@ does not prove runtime parity on any desktop.
   BSP, with monocle and empty receptacles. Native desktops per monitor;
   `bspc` socket control, external `sxhkd` keyboard bindings, native pointer
   actions. BSD-2-Clause; January maintenance fix. Local `bspwm`. Sources:
-  `README.md`, `doc/bspwm.1.asciidoc`; [profile detail](reference-wm-profile-support.md#bspwm).
+  `README.md`, `doc/bspwm.1.asciidoc`; [profile detail](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/reference-wm-profile-support.md#bspwm).
 - **[qtile](https://github.com/qtile/qtile)**: **confirmed auto-tiler**, not
   merely a manual layout tool. Python X11/Wayland WM: Columns and MonadTall
   automatically admit/layout clients and call `client.place(...)`.

@@ -149,7 +149,7 @@ no owner, fixture process, recovery ledger or pending control requests.
 Native fixture tests (119), strict all-target clippy and workspace fmt passed.
 No fixture code defect was found. Exclusive fullscreen/display-mode changes
 and physical input acceptance were not exercised. See the
-[first-use record](../../docs/changes/archive/windows-live-fixture-first-use.md).
+[first-use record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-live-fixture-first-use.md).
 
 ### macOS bundle launch and scope
 
@@ -279,7 +279,7 @@ Product focus/move chords and managed select/send/trailing therefore remain
 unverified with this fixture; use physical keys on identified fixture windows,
 or port the guarded diagnostic harness with an explicit fixture ownership
 contract before automating them. Socket focus/resize is not evidence for those
-product actions. See the [integration record](../../docs/changes/archive/macos-fixture-tiler-integration.md).
+product actions. See the [integration record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/macos-fixture-tiler-integration.md).
 
 Expected backend differences (not failures):
 
@@ -550,7 +550,7 @@ accepted setters alone do not establish visible effects.
 No visual alpha/blur/passthrough, resize-increment enforcement or foreign-window
 restoration claim is made. Owned servers/windows/sockets/run directories were
 cleaned; controller status remained down and compositor config hash/mtime
-unchanged. See the [expansion record](../../docs/changes/archive/live-fixture-api-expansion.md).
+unchanged. See the [expansion record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/live-fixture-api-expansion.md).
 
 ### KDE with OmniTiler active
 
@@ -566,7 +566,7 @@ Fixture `request_id` and per-step journal cursors correlate intent with tiler
 dispatches; `applied` is not native settlement. Use observed predicates for
 completion. A client resize can match its predicate while leaving the tiler's
 retained layout stale until the next subscribed host event. No request-correlated
-history is implemented. See the [integration results and limits](../../docs/changes/archive/kde-dev-scope-fixture-integration.md).
+history is implemented. See the [integration results and limits](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-dev-scope-fixture-integration.md).
 
 ## Window identity and rendering
 

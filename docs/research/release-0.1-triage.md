@@ -80,7 +80,7 @@ REQ-MAX-09b. User 2026-10-12 promotes seventeen rows: current spec
   float against COSMIC fresh re-tile; COSMIC's alternative has no second
   Tier 1/2 reference. [Decision](../decisions/workspaces.md#workspace-lifecycle-focus-and-history).
 - D16 ordinary and approved floating+fullscreen/maximized sends are delivered
-  offline in shared core and KDE ([record](../changes/archive/d16-floating-transfer.md)).
+  offline in shared core and KDE ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/d16-floating-transfer.md)).
   Same-output exact frame/no geometry write is confirmed; destination overlay
   exit remains floating. Native WS1 -> WS2 -> WS1 roundtrip/combo exit remain
   pending; Windows adapter work goes to handoff item 22.
@@ -286,7 +286,7 @@ await approval. Current implementation status is in the spec/backlog.
 
 ### D01 fullscreen admission + close cleanup (INS-06, CLOSE-05)
 
-- Research update 2026-10-12: [fullscreen admission and explicit focus](d01-fullscreen-admission.md)
+- Research update 2026-10-12: [fullscreen admission and explicit focus](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/d01-fullscreen-admission.md)
   records pinned defaults, the tally, native KWin/Windows baselines, current
   convergence behavior and four options. It recommends native activation
   ownership rather than forcing fullscreen B to remain shown/focused. This

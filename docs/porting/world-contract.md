@@ -5,7 +5,7 @@ v4 is the implemented v3 wire plus the approved deltas below, nothing else.
 
 ## Contract authority rule
 
-Current amended v4 is authoritative now for all supported consumers (`tiler-core`, `tiler-protocol`, `omnitiler`/`tiler-broker`, KDE, Windows, macOS, and planned GNOME). There are no dual message shapes, compatibility shims, or old-v4 fallbacks: unsupported `v:3` messages and frozen `v:4` reports missing required fields such as `propertyAttempts` refuse on supported routes. Frozen `test-fixtures/world-wire/v4`, `test-fixtures/stage5`, `test-fixtures/stage5-v4`, and `test-fixtures/kde-v4` (and [world-contract-v3.md](world-contract-v3.md)) are historical only.
+Current amended v4 is authoritative now for all supported consumers (`tiler-core`, `tiler-protocol`, `omnitiler`/`tiler-broker`, KDE, Windows, macOS, and planned GNOME). There are no dual message shapes, compatibility shims, or old-v4 fallbacks: unsupported `v:3` messages and frozen `v:4` reports missing required fields such as `propertyAttempts` refuse on supported routes. Frozen `test-fixtures/world-wire/v4`, `test-fixtures/stage5`, `test-fixtures/stage5-v4`, and `test-fixtures/kde-v4` (and historical [world-contract-v3.md](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/porting/world-contract-v3.md)) are historical only.
 See the [authority decision](../decisions/contract.md#contract-authority-and-v4-migration).
 
 ## Per-host applicability
@@ -28,17 +28,17 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
 | Delta | Rule location | Authority |
 | --- | --- | --- |
 | Raw facts; core classification and intent | [Facts](#report-facts), [intent](#opaque-intent-storage) | [Facts](../decisions/contract.md#facts-versus-classification), [classification](../decisions/engine.md#classification-and-convergence-ownership), [intent](../decisions/contract.md#intent-ownership-and-persistence) |
-| Capability handshake, lifetime and settings | [Handshake](#handshake-and-lifetime), [settings](#revisioned-settings) | [Split](../decisions/contract.md#host-capabilities-and-settings), [R12/R13 detail](../changes/core-interface-review.md#original-backlog-lines-103-122) |
+| Capability handshake, lifetime and settings | [Handshake](#handshake-and-lifetime), [settings](#revisioned-settings) | [Split](../decisions/contract.md#host-capabilities-and-settings), [R12/R13 detail](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-103-122) |
 | Primary output, scale, physical identity | [Screens](#screenreport) | [Primary](../decisions/contract.md#primary-output), [R10](../decisions/contract.md#size-units-and-scaling-r10), [R11](../decisions/contract.md#output-identity-r11) |
-| Shared policy; unconditional fullscreen suspension | [Ownership](#ownership-and-g4-exceptions), [presentation](#presentation-and-renderer-input) | [R5](../changes/core-interface-review.md#original-backlog-lines-132-158), [suspension](../decisions/world-rendering.md#focused-fullscreen-presentation-suspension) |
-| Typed vocabulary and reduced/promoted commands | [Types](#wire-conventions-and-bounds), [commands](#commands-and-results), [attempts](#raw-attempts-and-settlement) | [R6](../changes/core-interface-review.md#original-backlog-lines-159-186), [send source](../decisions/contract.md#send-source-fallback) |
-| Rejected command in accepted reply; narrow diagnostics | [Results](#commandresult-and-diagnostics) | [Result](../decisions/contract.md#command-outcome-in-reply), [R13](../changes/core-interface-review.md#original-backlog-lines-103-122) |
+| Shared policy; unconditional fullscreen suspension | [Ownership](#ownership-and-g4-exceptions), [presentation](#presentation-and-renderer-input) | [R5](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-132-158), [suspension](../decisions/world-rendering.md#focused-fullscreen-presentation-suspension) |
+| Typed vocabulary and reduced/promoted commands | [Types](#wire-conventions-and-bounds), [commands](#commands-and-results), [attempts](#raw-attempts-and-settlement) | [R6](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-159-186), [send source](../decisions/contract.md#send-source-fallback) |
+| Rejected command in accepted reply; narrow diagnostics | [Results](#commandresult-and-diagnostics) | [Result](../decisions/contract.md#command-outcome-in-reply), [R13](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-103-122) |
 | Recoverable native writes; independent suppression | [Recovery](#freshness-and-recovery), [visibility](#visibility-and-focus-ordering) | [R12](../decisions/contract.md#native-writes-difficult-to-undo-r12), [visibility](../decisions/windows.md#state-centric-v4-visibility) |
 | Fullscreen/sticky world commands | [State](#window-state-policy) | [R14](../decisions/contract.md#window-state-commands-r14), [Windows baseline](../changes/windows-fullscreen-exit-baseline.md) |
-| Native backing and consolidated references | [Native facts](#native-observation), [attempts](#raw-attempts-and-settlement) | [R19](../decisions/layout-and-admission.md#native-workspace-adoption-and-r19), [G1 reconciliation](../changes/v4-migration.md#b-reconciliations-and-open-points) |
+| Native backing and consolidated references | [Native facts](#native-observation), [attempts](#raw-attempts-and-settlement) | [R19](../decisions/layout-and-admission.md#native-workspace-adoption-and-r19), [G1 reconciliation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points) |
 | Named decorations, shared revision, anchored border | [Presentation](#presentation-and-renderer-input) | [Decorations](../decisions/contract.md#decorations), [R20](../decisions/contract.md#anchored-border-r20) |
 | Exact conformance and shared scripting verbs | [Conformance](#conformance), [commands](#commands-and-results) | [Testing](../principles.md#testing), [R18](../decisions/contract.md#scripting-command-surface-r18) |
-| One retained focus request | [Foreground](#worldreport), [focus request](#one-retained-focus-request) | [Approved design](../changes/retained-focus-requests.md) |
+| One retained focus request | [Foreground](#worldreport), [focus request](#one-retained-focus-request) | [Approved design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md) |
 
 - The pre-release v4 close-focus amendment is an in-place breaking change:
   `foregroundKnown` and required nullable `focusRequest` are present, with
@@ -56,7 +56,7 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   `test-fixtures/stage5-v4-active` and `test-fixtures/kde-v4-active`; existing
   `stage5` and `stage5-v4` recordings remain historical.
 - The pre-release retained `dragPreview` and command-result amendment
-  ([Q1=B](../changes/retained-command-result.md#user-decisions-2026-11-15))
+  ([Q1=B](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-command-result.md#user-decisions-2026-11-15))
   also keeps version 4 with no alias or dual shape: `WorldReplyV4` carries the
   required nullable retained identity-bound `dragPreview` (`DragPreviewV4`)
   lane and removes `result` (and `CommandResult::DragPreview` is removed from
@@ -96,7 +96,7 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   no maximized-focus fence or replacement capability exists. The
   [composed-float interpretation](../decisions/window-state.md#directional-maximize-and-fullscreen-operations)
   is explicitly assumed; ordinary float and fullscreen precedence are unchanged.
-  [R5](../changes/core-interface-review.md#original-backlog-lines-132-158).
+  [R5](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-132-158).
 
 ## Wire conventions and bounds
 
@@ -139,7 +139,7 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   narrowing valid 128-byte window IDs or 64-byte generations; correlations stay
   in typed fields rather than parsed token spellings.
   [Baseline bounds](../../crates/tiler-core/src/bounds.rs), [identity](../../crates/tiler-core/src/ids.rs),
-  [R6](../changes/core-interface-review.md#original-backlog-lines-159-186).
+  [R6](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-159-186).
 - Adapters mint `win` only while exact native-subject continuity is proved.
   macOS retains remote AX element identity, compares with CFEqual and fences the
   process; PID/CG window id/title alone never rebind an old token. Stale callbacks,
@@ -158,7 +158,7 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   with actual decoration extents, never another host's compensation. Exact
   arrival remains exact.
   [Baseline geometry](../../crates/tiler-core/src/bounds.rs),
-  [coordinates](world-contract-v3.md#coordinates-and-safety).
+  [coordinates and safety](#coordinates-and-safety).
 - Requests and replies are independently <=4 MiB, validated before candidate
   mutation and checked against exact encoding before commit. No partial
   oversized state applies. Retain caps: screens and `actionOutputs` 16 each; windows/closed 10000 each;
@@ -175,6 +175,24 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   Over-bound values are unreadable row facts, not silently truncated identity.
   [Bounds](../../crates/tiler-core/src/world_report.rs),
   [transport](../decisions/engine.md#world-transport-authority-and-boundedness).
+
+### Coordinates and safety
+
+- One coherent adapter coordinate space per report: screens `full`, work areas,
+  window frames, cursor, and presentation shapes all agree. The adapter owns
+  all DPI conversion before the report and all native conversion when actuating
+  or rendering. Never mix client, outer, and visible-frame spaces; join them
+  explicitly per platform.
+- Size hints are client sizes; convert to decorated frames using the platform's
+  own live frame facts (for example KWin `clientGeometry` vs `frameGeometry`),
+  never another platform's compensation. Learned minima ride the shared
+  clamp/suppression lane: core prefers a later staged frame over an immediate
+  readback (exact immediate target plus eligible later same-origin growth learns
+  minima), and later facts are not native completion.
+- Gaming safety wins over every overlay and input route: suppress border,
+  underlay, pager, and preview work while a focused fullscreen window holds the
+  output. Never add game-costing hooks or polling; honor explicit user commands
+  without unsolicited fullscreen writes or activation/focus stealing.
 
 ### New typed references
 
@@ -206,7 +224,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   longer carry `owner` or mint/rebind generations. A reconnect starts fresh core
   state and counters; it cancels correlations, flights, caches and ordering.
   No retained-incarnation/session restore or replay crosses lifetimes.
-  [Lifetime split](../changes/core-interface-review.md#original-backlog-lines-103-122).
+  [Lifetime split](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-103-122).
 
 | Record | Key | Type | Null/absence | Meaning |
 | --- | --- | --- | --- | --- |
@@ -232,7 +250,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `maximize,fullscreen,nativeSticky,above,warp` | bool | no | Native state/stacking/cursor actuation support, not semantic command support or permission. |
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
 | | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=21 entries. |
-| | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](../changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
+| | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
 | | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS declares true; KDE and Windows declare false. |
 
 - `maximize` selects native actuation, not command availability: true uses the
@@ -264,7 +282,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   forbids any non-null `warpRequest`, even when cursorWarp is requested, and
   such hosts emit and accept only `null`. Read-only
   stacking observations are independent of actuation support. K1-K4 are
-  [technical resolutions approved 2026-11-02](../changes/v4-migration.md#k1-k5-technical-resolution-pending-0c-approval).
+  [technical resolutions approved 2026-11-02](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#k1-k5-technical-resolution-pending-0c-approval).
 - `tiledFloatTransfer` is exactly the existing `float-no-remap` limitation: a
   report-time tiled source becoming floating during a cross-output transfer,
   not a ban on same-output or already-floating transfers. KDE's mechanism is
@@ -274,7 +292,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   implement frame writes onto the target display, settled by W2 native arrival
   observation. Until proved, such attempts settle as failed with native observation;
   no remap, guessed destination membership or adapter-local replan is allowed.
-  No native-removal capability is added: see [G2](../changes/v4-migration.md#b-reconciliations-and-open-points).
+  No native-removal capability is added: see [G2](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 
 ## Revisioned settings
 
@@ -297,7 +315,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   `revision-reused` without replacing state. Receipt order does not change a
   setting's catalog timing; `mode` (`workspace.mode`) is restart-only. A changed
   valid later value returns `restart-required` and takes effect only in a new lifetime.
-  [Validation](../changes/core-interface-review.md#original-backlog-lines-103-122),
+  [Validation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-103-122),
   [catalog/timing](../../crates/tiler-core/src/settings_catalog.rs).
 - A checked settings revision installs its requested and effective settings,
   initial-settings readiness and layout settings only after preparing its
@@ -386,7 +404,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   unreadable. Apply existing geometry/style bounds after scaling, not the
   logical settings range as a physical-pixel clamp.
   [R10](../decisions/contract.md#size-units-and-scaling-r10),
-  [quantization](../changes/core-interface-review.md#original-backlog-lines-187-193).
+  [quantization](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-187-193).
 - Boundary examples: 8*1.25 = 10; 3*1.5 = 4.5 -> 5; 0.49 -> 0;
   0.5 -> 1; 0 remains 0.
   A scaled style of 1024 is valid, 1024.5 rounds to 1025 and holds; a rectangle
@@ -405,7 +423,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   narrowest affected scope as unreadable and emits a diagnostic; invalid
   identity/envelope/structural bounds refuse the whole report before mutation.
   [Facts](../decisions/contract.md#facts-versus-classification),
-  [row resilience](../changes/core-interface-review.md#original-backlog-lines-103-122).
+  [row resilience](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-103-122).
 - Core retains at most 10,000 lifetime membership records, independently of
   the window-row limit on a single report. The prepared transition checks
   the final count after applying existing authoritative retirements and
@@ -453,7 +471,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   Capability/settings keys move, not alias. `ScreenView` is removed. Logical
   view echo cannot prove native-free completion; visibility/focus facts do.
   [Visibility removal](../decisions/windows.md#state-centric-v4-visibility),
-  [G1 reconciliation](../changes/v4-migration.md#b-reconciliations-and-open-points).
+  [G1 reconciliation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 - `pointerActivity` and `warpSpent` are observations, never core commands: a
   cumulative hardware-origin generation (null means unknown, never zero) and
   the bounded opaque id of a spent warp (accepted or no-call, null for none).
@@ -542,7 +560,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   identity. Ambiguous reconnect holds rather than picking a candidate or inventing
   a connector.
   OPEN: phase 0b confirms API readability/notifications and truthful connector
-  fallback on each host. [R11/primary evidence](../changes/v4-migration.md#b-reconciliations-and-open-points).
+  fallback on each host. [R11/primary evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 
 ### WindowFact
 
@@ -591,7 +609,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   intent retains the existing explicit float/tile/sticky classifications;
   it does not restore a logical workspace/output map. Source checks and the
   distinction from native adoption are recorded in the
-  [correction evidence](../changes/v4-migration.md#milestone-3-source-checked-corrections).
+  [correction evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#milestone-3-source-checked-corrections).
   [Intent ownership](../decisions/contract.md#intent-ownership-and-persistence).
 - Core adopts startup native maximize without a clear: the first accepted usable
   complete inventory after settings/screen readiness defines startup presence,
@@ -609,7 +627,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   pre-hide transfers may relocate membership without geometry or activation.
   OPEN: phase 0b verifies raw native fact coverage and lifetime reuse, including
   unmanaged fullscreen foreground capture, rather than inventing negative facts.
-  [Evidence gaps](../changes/v4-migration.md#b-reconciliations-and-open-points).
+  [Evidence gaps](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 
 - macOS declares maximize=false and reports native maximized=null in WindowFact
   and PresentationIngress; core-composed maximize is the selected 0.1 route.
@@ -691,7 +709,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   macOS lacks privileged/managed/acceptsInput/activationInhibited/toolWindow/owned/
   transient/above/below/owner/parent producers. These are source-fit inputs for
   platform review, not fabricated negatives or live acceptance. The
-  [Windows review](../changes/v4-migration.md#phase-0b-windows-platform-fit-review)
+  [Windows review](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#phase-0b-windows-platform-fit-review)
   records the W2-W4 technical resolutions approved 2026-11-02.
   Metadata availability follows actual capture support; all other unreadable
   observations stay nullable. Core rules requiring unavailable optional metadata
@@ -791,7 +809,50 @@ identical bare ID in a Desktop position remains a Desktop ID.
   Fresh occupancy, visibility, pin, minimum and completeness vetoes apply on
   both routes. No native-removal capability is added.
    [R19](../decisions/layout-and-admission.md#native-workspace-adoption-and-r19),
-   [G2](../changes/v4-migration.md#b-reconciliations-and-open-points).
+   [G2](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
+
+#### Host-owned adoption and native creation baseline
+
+- Under `hostOwned`, adapters supply only native membership (`nativeWs`) and
+  native desktop order/current; core derives logical bindings and adapters keep
+  only live native-id/handle lookups, never their own native-to-logical table.
+  Non-desktop current surfaces keep the retained logical view while desktop
+  order is still used; fullscreen/system surfaces omitted from `order` are
+  never adopted, and unknown membership holds its retained home rather than
+  defaulting to the current desktop. Unlisted, unmapped ids yield unknown,
+  never adoption; a still-retained binding resolves on a partial snapshot until
+  complete removal prunes it.
+- Native order wins after host-owned creation or reorder. Identical spanning
+  lists form one logical workspace set (shared mode fully supported;
+  separate-view modes degrade with an adapter warning). Missing/partial lists
+  never prove deletion; complete vanished ids are removals, never renames.
+  Generations re-adopt from fresh observation. Sticky stays float-only over all
+  managed workspaces of its owning output, never all outputs.
+- Outside slot plans, `WorldReply.nativeCreations` (`NativeCreationDesire`:
+  `{op, ws, out}`) alone authorizes native creation, at most once per stable
+  operation id; an unbound row or ordinary trailing spare requests no creation.
+  `WorldReport.creationAttempts` (`NativeCreationAttempt`:
+  `{op, ws, out, setter, before, after, created, attemptMs}`) carries raw
+  execution evidence, not a binding. `before` is sampled immediately before the
+  write and `after` is the first successfully observed full post-call order
+  (keep locally until readable without inventing an empty order). Hybrid
+  correlation: a host-correlated `created` binds that fresh native id once;
+  without causal proof (e.g. macOS where `created` stays null), an ambiguous
+  addition or multiple outstanding creations hold `AmbiguousCreation` with no
+  blind re-create. An attempt withdraws execution work; unchanged redelivery is
+  idempotent and changed evidence, refusal, or invalid timing holds.
+- Released-source migration: release the source binding after positive arrival
+  or explicit close/newer off-output proof (never an absent-occupant guess;
+  refusal rollback retains backing) and adopt the unbound source desktop as a
+  fresh empty logical workspace at authoritative native-order position.
+  Incomplete native lists or pending creations defer cleanup independently.
+- Host-hidden windows (e.g. KDE inactive Activity, macOS `Cmd+H`, native
+  `hidden`) project through `minimized=true` (or `hostHidden` where carried):
+  they retain workspace occupancy (preventing trailing/native desktop removal)
+  and are excluded from frame/clear writes, ordinary focus/send, and
+  close-reflow, while whole-workspace migration, output removal, and
+  already-pending transfers may still relocate membership without unminimizing
+  or writing geometry.
 
 #### Native-only retirement with per-output rings
 
@@ -1060,7 +1121,7 @@ that step's ordered proof and requiring the exact planned ID for removal.
 - `Direction = left/right/up/down`; `SameAxisMove = group-with-neighbor/swap-with-neighbor`;
   resize tokens remain `inwards/outwards/horizontal/vertical`, with the existing
   integer `press` validation. [Command codec baseline](../../crates/tiler-protocol/src/world_protocol.rs),
-  [R6](../changes/core-interface-review.md#original-backlog-lines-159-186).
+  [R6](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-159-186).
 - `SendSource` keeps its existing object encoding below, exactly one arm.
   Remove `home-then-cached-live`. Implicit source resolves
   frozen pre-observation retained home first, then action foreground, pointer,
@@ -1071,7 +1132,7 @@ that step's ordered proof and requiring the exact planned ID for removal.
   routes. Native gesture lifecycle remains unchanged; live drag preview rides
   the retained nullable wire `dragPreview` slot (Rust `WorldReplyV4.drag_preview`) rather than
   `CommandResult`.
-  [R6](../changes/core-interface-review.md#original-backlog-lines-159-186).
+  [R6](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-159-186).
 
 | SendSource key (exclusive arms) | Type | Null/absence | Meaning |
 | --- | --- | --- | --- |
@@ -1182,7 +1243,7 @@ that step's ordered proof and requiring the exact planned ID for removal.
   `focus-unknown,send-target-unknown,send-window-unknown,send-refused,view-output-unknown,view-target-unknown,transfer-in-flight,direction-invalid,scope-held,selection-unknown,migration-refused,operation-refused,tiling-target-unknown`;
   R14/input adds `state-unsupported,state-unknown,fullscreen-not-exitable,stale-render-target`.
   Envelope failures are not command outcomes.
-  [Existing kinds](../../crates/tiler-core/src/world_engine.rs), [R13](../changes/core-interface-review.md#original-backlog-lines-103-122).
+  [Existing kinds](../../crates/tiler-core/src/world_engine.rs), [R13](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-103-122).
 - `DirectionalCause` is `no-target,unknown-window,focus-present,no-source,no-adjacent-output`.
   `OperationCause` is `CommandRejectKind` plus
   `baseline-non-subject,closed,constraints,early-verdict,external,fixed,floating,homing-loss,invalid-direction,invalid-geometry,non-subject-focus,refused-with-unmaximized,sticky,tiling-changed,topology-unreadable,unknown-output,unknown-window`.
@@ -1193,7 +1254,7 @@ that step's ordered proof and requiring the exact planned ID for removal.
 - The new typed effect-cause spelling `focus-follows-cursor` names the existing
   ffc producer, not a new focus route. `focus-unknown` is the existing by-id
   rejection; `focus-present/no-source/no-adjacent-output` are existing no-focus
-  directional result causes. [Source checks](../changes/v4-migration.md#milestone-3-source-checked-corrections).
+  directional result causes. [Source checks](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#milestone-3-source-checked-corrections).
 
 ## Desired world and intent
 
@@ -1234,8 +1295,40 @@ that step's ordered proof and requiring the exact planned ID for removal.
   floating diagnostic never substitutes for or vetoes that explicit authority.
   `float_origin:capacity` is diagnostic only. Create, member, frame and state
   authority stay distinct.
-  [Desired-state baseline](world-contract-v3.md#4-desired-world-state-what-the-reply-authorizes),
+  [Desired-state authorization baseline](#desired-state-authorization-baseline),
   [state-centric decision](../decisions/contract.md#state-centric-contract).
+
+### Desired-state authorization baseline
+
+- Core publishes one full desired-state snapshot per accepted report
+  ([`world_publish.rs`](../../crates/tiler-core/src/world_publish.rs)). Omission
+  inside a held scope authorizes nothing; every known scope carries an explicit
+  `ScopeStatus` (`Controlled`, `Untouched`, or `Hold` with a `HoldReason`:
+  unreadable, incomplete-inventory, gesture-barrier, refused-target,
+  ambiguous-creation, occupied-removal, constraint-clamp, minimized).
+- `WindowDesire` keeps frame and membership authority independent so float,
+  excluded, and game rows can authorize membership without authorizing frame
+  writes. `frame_op` (`op-<cmdSeq>`) authorizes at most one explicit
+  float-placement write (`None` on a float row authorizes no float write);
+  repeatable tiled reconcile is separate (a `Controlled` tiled scope with an
+  allocation actuates mismatch corrections under the clamp/suppression lane in
+  `world_frames.rs`). One-shot frame/state/clear tokens clear on confirmation,
+  proven refusal, supersession, close, newer intent, or generation reset and
+  are never re-actuated.
+- `WorkspaceDesire` publishes stable logical id, owning output, scope, order,
+  planner-owned tiling mode, and removal eligibility (`exist:false` is removal
+  eligibility only after re-checking occupants, pins, and minimum count;
+  unknown occupancy keeps). `native_binding` carries an adopted native id only
+  under `hostOwned` for that observed output; unbound spares and default
+  native-free rows carry empty/`None`.
+- `OutputDesire` publishes the retained logical view target (informational
+  retained view, never a focus command) and the current view's tiling mode.
+- `TransferTarget` rows stay outstanding until confirmed by observation,
+  superseded by newer external input, or settled by proven refusal;
+  possibly-executed evidence holds without re-actuation.
+- Reconnect receives the current accepted presentation with no replay of
+  transient command dispositions; presentation/query/command authorization
+  remains separate from exclusive report/actuator authority.
 
 - The approved [slot-plan authority](#shared-native-roster-slot-plans) is
   retained with the desired publication, not derived from workspace rows or
@@ -1474,7 +1567,7 @@ v2 presentation relay are unchanged.
   are not validity requirements. Operation-id prefixes grant no authority.
 
 - Zero or one global request for every cause. This lane is approved
-  2026-11-11 ([design and implementation status](../changes/retained-focus-requests.md)).
+  2026-11-11 ([design and implementation status](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md)).
   Core and protocol implement this shape; coordinated adapter adoption and
   verification remain incomplete. `closeFocus` and any `effects` key
   (empty or non-empty) are rejected as unknown, not alternate accepted shapes.
@@ -1675,7 +1768,7 @@ v2 presentation relay are unchanged.
   input, so this adapter's witness is raw-input-origin, with injected motion
   conservatively treated as user activity; the shared hardware-origin design
   authority is implemented there as "any raw input except our own setter".
-  [Decision record](../changes/retained-cursor-warp.md).
+  [Decision record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-cursor-warp.md).
 
 ### Persistent stacking
 
@@ -1735,7 +1828,7 @@ v2 presentation relay are unchanged.
   OPEN: phase 0b verifies storage survival and exact lifetime ownership, not
   restart matching by title/process heuristic.
   [Intent](../decisions/contract.md#intent-ownership-and-persistence),
-  [evidence](../changes/v4-migration.md#b-reconciliations-and-open-points).
+  [evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 
 - Import closes at the window's first successful admission. Core retains pending
   records through held/unreadable observations; after admission it ignores late
@@ -1801,15 +1894,25 @@ v2 presentation relay are unchanged.
 
 ## Raw attempts and settlement
 
+- The adapter writes, re-reads, and reports; core owns every verdict
+  ([`world_settle.rs`](../../crates/tiler-core/src/world_settle.rs),
+  [`world_frames.rs`](../../crates/tiler-core/src/world_frames.rs)). Attempt
+  rows are mechanical facts only, at most one latest-wins entry per
+  window/operation/phase.
 - A native setter outcome is `accepted`, `refused`, or `threw`.
   Acceptance alone never proves completion;
   explicit refusal needs readable unchanged preimage. Anything possibly executed
-  remains ambiguous/spent, never blind retry. Carry attempts into a freshly
+  remains ambiguous/spent, never blind retry. Repeatable tiled-sweep retries are
+  governed by the clamp/suppression lane, not by the one-shot float refusal
+  latch. Carry completed dispatch attempts into a freshly
   captured report whose observations do not predate immediate readbacks; later
-  asynchronous observation is not itself a completion signal. Lost acknowledgements
-  redeliver the original rows without reissuing the native call.
-  [Settlement baseline](world-contract-v3.md#5-raw-attempts-and-settlement),
-  [rename/consolidation](../changes/core-interface-review.md#original-backlog-lines-159-186).
+  asynchronous observation is not itself a completion signal, and core prefers
+  later readable facts for ordinary frame suppression and learned minima. Lost
+  acknowledgements redeliver the original rows without reissuing the native
+  call; acknowledgement never copies desires into observations, and logical
+  receipts do not prove native hide/reveal (fresh native readback is required,
+  and awaiting native proof is a hold, not a failure).
+  [Rename/consolidation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-159-186).
 
 - Active v4 uses exact tagged `disposition` and frame `purpose` objects
   with no legacy aliases. Frame, state and view accept only `called`;
@@ -1960,7 +2063,7 @@ v2 presentation relay are unchanged.
   proof, macOS `created` stays null and binding holds even if same-call or
   later native-list deltas contain one new id. Preserve the original spent
   attempt; no later-delta attribution or retry.
-  [Creation rules](world-contract-v3.md#host-owned-adoption-amendment-tentative-2026-10-25).
+  [Creation rules](#host-owned-adoption-and-native-creation-baseline).
 
 - Slot-plan feedback identifies the plan operation, epoch and exact step.
   Member/view attempts report raw native before/after facts and call or
@@ -2060,7 +2163,7 @@ v2 presentation relay are unchanged.
   frame. Unknown never proves readiness. Suppression is unavailable without
   both handshake support and
   per-window recoverable preimage support; never use native minimize/app-hide
-  as a suppression substitute. [Evidence design](../changes/windows-workspace-return-focus.md#state-centric-visibility-direction-2026-10-30).
+  as a suppression substitute. [Evidence design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#state-centric-visibility-direction-2026-10-30).
 - Native-owned selection/membership uses native desktop targets and attempts;
   it does not require independent per-window hides. A host without suppression
   reports `windowSuppression:false`, per-window `suppressionAvailable:false`,
@@ -2105,11 +2208,15 @@ v2 presentation relay are unchanged.
   Later admissions enter the next target revision,
   not the old switch silently. There are no visibility work/group ids,
   visibilityResults/selectionProofs/visibilitySettled rows, timers or polling.
-  [Ordering and accounting](../changes/windows-workspace-return-focus.md#normative-apply-rule-contract-text),
-  [cross-output barrier](../changes/windows-workspace-return-focus.md#phase-0-questions).
+  [Ordering and accounting](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#normative-apply-rule-contract-text),
+  [cross-output barrier](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#phase-0-questions).
 
 ## Freshness and recovery
 
+- One logical adapter/broker per platform holds sole report identity (`owner`,
+  `adapter_incarnation`), one monotonic clock, and one request/observation
+  namespace; fold cursor, gesture, and presentation facts from any auxiliary
+  client into the single coherent report without colliding counters.
 - Advance `obs` synchronously on every invalidating native event, even while a
   request is in flight. `reqSeq` is monotonic per lifetime/generation; exact
   latest duplicate input returns cached identical reply/revision with no new
@@ -2118,7 +2225,10 @@ v2 presentation relay are unchanged.
   observation watermark. Repeated/consumed `cmdSeq` still incorporates fresh
   observations and sets `consumed`, never re-executes. Commandless reports do
   not move command watermark. Transport timeout is not an engine verdict or
-  permission to mint a new duplicate command. [Sequencing](world-contract-v3.md#3-identity-sequencing-and-dedup).
+  permission to mint a new duplicate command; lost acknowledgements redeliver
+  the original attempt stamps idempotently. Command-driven retained operations
+  use `op-<cmdSeq>` identities and opt-in commandless birth clears use
+  core-minted `op-born-<serial>`.
 - `WorldReplyV4` omits the retired `effects` key (any `effects` key is rejected
   as unknown); retained transfers remain until observed,
   externally superseded or proven refused. `WorldReplyV4` carries no `result`
@@ -2131,7 +2241,18 @@ v2 presentation relay are unchanged.
   The separate retained `focusRequest` lane follows its
   [latest-only, once-per-id rules](#one-retained-focus-request), not one-shot
   delivery: skipping its issuing publication cannot drop or renew the request.
-  [Desired-state baseline](world-contract-v3.md#4-desired-world-state-what-the-reply-authorizes).
+  [Desired-state baseline](#desired-state-authorization-baseline).
+- Native lifetime, replacement, and last-moment freshness checks stay
+  adapter-mechanical before every native effect: recheck fresh native identity,
+  foreground, visibility, band, and fullscreen facts at dispatch and refuse
+  narrowly on mismatch without touching the rest of the reply. Held scopes
+  (unreadable frames, incomplete topology/inventory, gesture barriers,
+  minimized departures, held properties) authorize no writes through that held
+  authority even when retained allocations remain as context. Generation and
+  incarnation resets clear all retained flights, ordering, and desired caches
+  so old effects never leak across replacement; the adapter re-discovers and
+  re-observes. These vetoes and same-turn application of a core decision are
+  the only adapter-side decisions allowed ([G4](../decisions/engine.md#host-synchronous-adapter-exception-g4)).
 - Before hide, stripped fullscreen chrome, project keep-above or sticky stacking
   writes, persist original native state atomically in a lifetime-bound native or
   adapter-owned external slot outliving the tiler, under the storage obligations
@@ -2141,7 +2262,7 @@ v2 presentation relay are unchanged.
   from a stale lifetime.
   OPEN: phase 0b verifies each host slot/recovery mechanism.
   [R12](../decisions/contract.md#native-writes-difficult-to-undo-r12),
-  [evidence](../changes/v4-migration.md#b-reconciliations-and-open-points).
+  [evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 - Fail open narrowly: show project-hidden windows, release intercepted input,
   undo recoverable mutations, stop uncertain writes. Fail closed only when
   release causes harm, breaks system function, leaves worse state or the host
@@ -2235,7 +2356,7 @@ v2 presentation relay are unchanged.
   Desktop ring's miniatures even when focus is on another output. Windows with
   a `detachedSurface` never supply pager miniatures. `WorldPresentation` and
   `PagerScreen` keys and types are unchanged.
-  [R5](../changes/core-interface-review.md#original-backlog-lines-132-158),
+  [R5](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-132-158),
   [fullscreen suspension](../decisions/world-rendering.md#focused-fullscreen-presentation-suspension).
 
 ### WorldPresentation and anchored border
@@ -2324,29 +2445,56 @@ v2 presentation relay are unchanged.
   `status: "hidden"`, `reason: "unrepresentable"`, and retained `baseRev`
   rather than clamping or failing reply validation.
   [R20](../decisions/contract.md#anchored-border-r20),
-  [evidence](../changes/v4-migration.md#b-reconciliations-and-open-points).
+  [evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
+
+### Presentation styling and delivery baseline
+
+- Core publishes uniform per-reply presentation
+  ([`world_presentation.rs`](../../crates/tiler-core/src/world_presentation.rs)):
+  `WorldPresentation` (`foreground`, `rev`, optional `suspendedOutput`,
+  `border`, `underlay`, `pager`). Core owns eligibility, reasons, and complete
+  bounds; renderers consume published bounds only, revalidate live foreground
+  against the reply token, and apply immediate hide-only freshness vetoes
+  without deriving policy or geometry locally.
+- Host styling uses two independent colors on every platform, never
+  ring-coupled: the active-window ring keeps its own border color/theme tokens
+  (default: live system accent with `#2a82da` fallback) and the pager
+  focused-window highlight keeps independent highlight color/theme tokens
+  (default: live system accent with the same fallback). Overriding one never
+  touches the other. The focused miniature paints a full-strength accent border
+  over a dimmer accent fill of the same color; unfocused miniatures are
+  unchanged; the pager active workspace cell keeps the system accent with no
+  theme switch.
+- Drop preview and group highlight ride the same reply; the adapter reports
+  gesture lifecycle (`started`/`updated`/`released`/`cancelled` with stable
+  gesture id) and applies the commit. External pagers/plasmoids consume cached
+  presentation plus notifications under their own client ids and never invent
+  authority.
+- `PresentationUnderlay::Found` carries `(base_revision, home, group,
+  focused_leaf, focused_window, members, union_rect, outer_rect)` (keeping
+  `ActiveGroupMember.leaf`); `PresentationUnderlay::Hidden` carries
+  `(base_revision, reason)`. `PagerScreen(output, workspaces)`,
+  `PagerWorkspace(id, ordinal, label, current, occupied, contains_focused,
+  trailing, windows)`, and `PagerWindow(window, frame)` retain their shapes.
 
 ## Unchanged vocabulary and carry-forward
 
-- The records/enums below retain implemented v3 names, keys, nullability,
-  omission and semantics except specifically replaced fields above. They are
-  explicitly part of v4, not optional unspecified extensions. Rust is a shape
+- The records/enums below retain their names, keys, nullability, omission, and
+  semantics across v4 except where specifically replaced above. Rust is a shape
   reference only through the handwritten codec; do not derive JSON from serde.
-  Before deleting the v3 guide at cutover, carry its remaining rules using the
-  [exact checklist](../changes/v4-migration.md#cutover-carry-forward-checklist).
 
 | Unchanged record/enum by name | Shape and behavior source |
 | --- | --- |
-| `OutputDesire`, `TilingMode`, `FloatOrigin`, `TransferKind`, `ScopeAuthority`, `HoldReason` | [Desired rows](world-contract-v3.md#4-desired-world-state-what-the-reply-authorizes), [world_report.rs](../../crates/tiler-core/src/world_report.rs) |
-| `NativeObservation`, `NativeOccupancy`, `NativeCreationDesire`, `NativeCreationAttempt` | [Adoption](world-contract-v3.md#host-owned-adoption-amendment-tentative-2026-10-25), [world_report.rs](../../crates/tiler-core/src/world_report.rs) |
-| `FrameAttempt`, `OperationOutcome` | [Settlement](world-contract-v3.md#5-raw-attempts-and-settlement), [world_report.rs](../../crates/tiler-core/src/world_report.rs) |
-| `WindowSizeHints`, `FixedSizePredicate` | [size_hints.rs](../../crates/tiler-core/src/size_hints.rs) |
-| `WorkspaceMode`, `MigrationSourceRefill`, `SwitchTarget`, `FreshPlacement`, `BornMaximized` | [Settings baseline](world-contract-v3.md#current-message-shapes-v3), [catalog](../../crates/tiler-core/src/settings_catalog.rs) |
-| `CommandResult::Float`, `CommandResult::Migration`, `CommandResult::Maximize`, `DirectionalOutcome` | [Results](world-contract-v3.md#current-message-shapes-v3), [world_report.rs](../../crates/tiler-core/src/world_report.rs), [world_directional.rs](../../crates/tiler-core/src/world_directional.rs) |
-| `GestureIngress`, `GestureSettled`, `DragHoverPrior`, `PriorGroupEdge`, `DragSide`, `Direction`, `SameAxisMove` | [Wire baseline](world-contract-v3.md#current-message-shapes-v3), [gesture.rs](../../crates/tiler-core/src/gesture.rs), [world_protocol.rs](../../crates/tiler-protocol/src/world_protocol.rs) |
-| `PresentationUnderlay`, `PresentationUnderlayFound`, `GroupHideReason` (adds `Unrepresentable` / `unrepresentable`), `ActiveGroupMember`, `PagerScreen`, `PagerWorkspace`, `PagerWindow` | [Presentation](world-contract-v3.md#8-border-underlay-drop-preview-and-pager), [world_presentation.rs](../../crates/tiler-core/src/world_presentation.rs) |
-| `BorderHideReason` except HostHidden spelling | [visual.rs](../../crates/tiler-core/src/visual.rs) |
-| `DomainKey`, `OutputId`, `WorkspaceId`, `NativeWorkspaceId` string representation, `WindowId`, `NodeId`, `Rect` | [Baseline codec](../../crates/tiler-protocol/src/world_protocol.rs), [session/world.rs](../../crates/tiler-core/src/session/world.rs) |
+| `OutputDesire`, `TilingMode`, `FloatOrigin`, `TransferKind`, `ScopeAuthority`, `HoldReason` | [Desired-state baseline](#desired-state-authorization-baseline), [world_report.rs](../../crates/tiler-core/src/world_report.rs) |
+| `NativeObservation`, `NativeOccupancy`, `NativeCreationDesire`, `NativeCreationAttempt` | [Host-owned adoption baseline](#host-owned-adoption-and-native-creation-baseline), [world_report.rs](../../crates/tiler-core/src/world_report.rs) |
+| `FrameAttempt`, `OperationOutcome` | [Raw attempts and settlement](#raw-attempts-and-settlement), [world_report.rs](../../crates/tiler-core/src/world_report.rs) |
+| `WindowSizeHints` (`min_w, min_h, max_w, max_h`), `FixedSizePredicate` | [size_hints.rs](../../crates/tiler-core/src/size_hints.rs) |
+| `WorkspaceMode`, `MigrationSourceRefill`, `SwitchTarget`, `FreshPlacement`, `BornMaximized` | [Settings values](#settings-values), [catalog](../../crates/tiler-core/src/settings_catalog.rs) |
+| `CommandResult::Float` (`window, rect, no_space`), `CommandResult::Migration` (`direction, source, target, members, floats`), `CommandResult::Maximize` (`window, maximized, clear_fullscreen, was_maximized`), `DirectionalOutcome` | [CommandResult and diagnostics](#commandresult-and-diagnostics), [world_report.rs](../../crates/tiler-core/src/world_report.rs), [world_directional.rs](../../crates/tiler-core/src/world_directional.rs) |
+| `GestureIngress` (`id, window, kind, cursor, start_cursor, phase, esc, modal_move, start_frame`), `GestureSettled` (`id, committed`), `DragHoverPrior`, `PriorGroupEdge`, `DragSide`, `Direction`, `SameAxisMove` | [gesture.rs](../../crates/tiler-core/src/gesture.rs), [world_protocol.rs](../../crates/tiler-protocol/src/world_protocol.rs) |
+| `PresentationUnderlay`, `PresentationUnderlayFound`, `GroupHideReason` (adds `Unrepresentable` / `unrepresentable`), `ActiveGroupMember`, `PagerScreen`, `PagerWorkspace`, `PagerWindow` | [Presentation styling baseline](#presentation-styling-and-delivery-baseline), [world_presentation.rs](../../crates/tiler-core/src/world_presentation.rs) |
+| `BorderHideReason` except `HostHidden` spelling | [visual.rs](../../crates/tiler-core/src/visual.rs) |
+| `DomainKey`, `OutputId`, `WorkspaceId`, `NativeWorkspaceId` string representation, `WindowId`, `NodeId`, `Rect` | [Baseline codec](../../crates/tiler-protocol/src/world_protocol.rs), [session.rs](../../crates/tiler-core/src/session.rs) |
 
 ## Equivalent typed and bound-broker examples
 

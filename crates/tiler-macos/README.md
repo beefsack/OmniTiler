@@ -1,7 +1,7 @@
-# tiler-macos — scoped tiling preview and capability probes
+# tiler-macos - scoped tiling preview and capability probes
 
 Port contract: [macOS port notes](../../docs/porting/macos-port-notes.md)
-and the generic [world-adapter guide](../../docs/porting/world-contract-v3.md).
+and the [world contract](../../docs/porting/world-contract.md).
 
 Status 2026-10-24: the macOS consumer is not ported to the completed shared-core
 v2 contract. The preview, API descriptions and native evidence below describe
@@ -35,7 +35,7 @@ to the shared Engine, with per-app frame writes/readback and owner-dispatched
 SLPS focus. **Basic scoped tiling is live-proven with explicit tap input**;
 OS timeout-notification recovery remains pending.
 See the
-[change record](../../docs/changes/macos-scoped-tile.md) and
+[change record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-scoped-tile.md) and
 [live protocol](../../docs/live-macos-testing.md).
 
 ```zsh
@@ -45,7 +45,7 @@ mise exec -- just preflight-app
 mise exec -- just tile --user-start --scope com.apple.TextEdit --scope com.apple.calculator --input tap --seconds 120
 ```
 
-`--user-start`, a nonempty bundle allowlist and a finite 1–120 second lifetime
+`--user-start`, a nonempty bundle allowlist and a finite 1-120 second lifetime
 are mandatory. `--input tap` installs exact-chord interception (the sole
 input route); `--input off` disables input. `--modifier
 ctrl|meta|alt|shift` configures the modifier (Ctrl by default; `meta` means
@@ -96,7 +96,7 @@ sets a deployment target that plain Cargo does not.
 ## Owned target
 
 AX behavior runs only against the owned disposable AppKit probe window in a
-SEPARATE process (`tiler-macos-probe-target --nonce HEX …`). `probe-spawn`
+SEPARATE process (`tiler-macos-probe-target --nonce HEX ...`). `probe-spawn`
 returns only after the child proves itself on stdout (bundle + exact PID +
 nonce) AND prints a `ready` marker after the runloop services its window
 (early exit or either timeout kills the exact child and fails); `probe-stop`
@@ -120,19 +120,19 @@ nonce-unprovable refusal until a live title channel exists; where CG titles
 are withheld, a minimal owned AX title fallback applies only with
 Accessibility trust actually observed true (bounded worker over CG-joined
 owned windows, exact nonce-title compare, titles never logged) and otherwise
-fails closed — trust-false is reported as a consent shortfall, never as a
+fails closed - trust-false is reported as a consent shortfall, never as a
 SIP rejection; the
 `probe-spawn` holder path (exact `Child` handle, no cross-command auth)
 is unaffected. The bounded `spaces-session` holder extends the same
 contract: it retains the exact `Child` end to end, proves graceful/kill
 first, then verifies pipe nonce, `try_wait` liveness, exe binding, and
 fresh CG owner-PID joins at each action while running CG/Space
-read/permission/topology readbacks inside the holder — never cross-command
+read/permission/topology readbacks inside the holder - never cross-command
 title auth (observed neutrally live mid-session, never depended on). The
 holder dispatches no Space writes: independent restore is not yet proven,
 so `--allow-untested` does not authorize mutation. Authenticated CG/Space/AX runs and successful-session
 graceful stop are proven live only when the evidence below says so; see the
-[Phase 0 handover](../../docs/changes/macos-phase-0.md).
+[Phase 0 handover](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md).
 
 ## CLI contract
 
@@ -162,7 +162,7 @@ mise exec -- just launch -- ax-enumerate
 mise exec -- just launch -- --timeout 60 -- spaces-session --seconds 20
 ```
 
-Status honesty: the wrapper observes output files and process quiescence —
+Status honesty: the wrapper observes output files and process quiescence -
 it cannot see the probe's real exit code (`open` never reports it). Read the
 JSON payload (`verified_exit`/`restored`/`effect_verified`) as the outcome;
 a wrapper timeout or any stderr content is never success evidence, even with
@@ -212,7 +212,7 @@ with NSWorkspace and the direct per-app AXFocusedWindow (AXMainWindow fallback)
 joined to CG ownership; systemwide AX and AXFrontmost never gate. The
 same optional `--appkit` initialization discriminator exists for `focus-session`.
 Current evidence and unresolved initialization/query-order confounds are in
-the [scoped-tile record](../../docs/changes/macos-scoped-tile.md).
+the [scoped-tile record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-scoped-tile.md).
 
 `scope-inspect --scope BUNDLE` reads bounded, title-free native facts,
 classification, AX/CG frames and membership without actuating windows.
@@ -228,7 +228,7 @@ mise exec -- just launch -- --timeout 75 -- focus-diagnose --appkit
 `ax-session` is the Child-holder AX session: it proves focus restoration on
 a throwaway spawn first, then runs pre-window plus window-joined observers
 with a driven move/resize, owned self-activation, raise with focus readback,
-frontmost restore, and exact-Child stop — then a fixed-size phase proving
+frontmost restore, and exact-Child stop - then a fixed-size phase proving
 controlled partial-write (position accepted, size refused) restoration. No
 cross-command title auth inside; per-leg in-process latencies in the report.
 The responsive phase additionally self-closes the owned window on a timer
@@ -242,7 +242,7 @@ expected helper, live bundle-or-exe plus CURRENT live window nonce) and
 refuses arbitrary, protected,
 or foreign PIDs before any AX call. `input-tap` defaults to observe-only
 (`Keep` always); `--suppress` arms exact-chord `KeyDown`/`KeyUp` pair
-suppression only — unrelated keys, inexact modifiers, lone ups, and
+suppression only - unrelated keys, inexact modifiers, lone ups, and
 `FlagsChanged` always pass, and the engine receives exact-chord matches
 only, never raw deliveries. `spaces-diagnose --wid` adds a read-only
 per-window Space membership read via the pinned yabai
@@ -264,12 +264,12 @@ trigger exact-preimage restoration with structured failure/restoration
 evidence (pure fault-injection regression tests cover the set, readback,
 restore-write, restore-verify, and ownership legs on all platforms). Full and
 controlled partial-write restoration also have owned-fixture live evidence in
-the [Phase 0 record](../../docs/changes/macos-phase-0.md). The caller waits a
+the [Phase 0 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md). The caller waits a
 documented 75 s worst case (5
-write-boundary revalidations × 8 s AX-title fallback + 5 frame legs × 2
-calls × 2 s element messaging timeout + 15 s slack, worker never
+write-boundary revalidations x 8 s AX-title fallback + 5 frame legs x 2
+calls x 2 s element messaging timeout + 15 s slack, worker never
 cancelled); a timeout means outcome unknown with a restore possibly still in
-flight — never clean, never complete.
+flight - never clean, never complete.
 `ax-raise` captures the exact focus preimage first and refuses before
 changing focus unless the preimage is already the owned session (never
 steals focus from the terminal or foreign apps); success requires a focus
@@ -279,7 +279,7 @@ is `Accessory` + `orderFront:` (never key), so spawn steals no focus.
 `spaces-move` is a direct-`SLSMoveWindowsToManagedSpace` owned-move probe
 (experimental: one gated dispatch on an owned fixture observed no effect):
 it authenticates the full spawn record
-(pid/nonce/exe plus CURRENT live window nonce — never identity claims
+(pid/nonce/exe plus CURRENT live window nonce - never identity claims
 alone), joins the WID to the
 owned PID via CGWindowList with a live recheck (no AX), captures the
 membership preimage (exactly one Space required; sticky multi-Space
@@ -294,9 +294,9 @@ target Space, not merely contain it); a missing second Space is reported as
 an explicit topology block, never as a SIP failure, and no SIP rejection is
 asserted without live evidence. The compat-ID route is disabled as a
 mutation (`SLSSpaceSetCompatID` mutates global Space metadata with only a
-setter covered, no exact preimage, and a yabai-colliding tag — reset to zero
+setter covered, no exact preimage, and a yabai-colliding tag - reset to zero
 is not restoration); its symbols stay presence diagnostics only. The move
-never auto-restores — `spaces-restore` performs the inverse with the same
+never auto-restores - `spaces-restore` performs the inverse with the same
 full validation (usable after the mover exits, via the spawn record). The
 single-shot direct inverse is unverified; the separate public AppKit
 held-Child recovery (`spaces-owned-recovery` O->T->O) is proven per run.
@@ -307,14 +307,14 @@ map unambiguously to the same display; cross-display recovery remains unproven.
 `spaces-switch` and `spaces-destroy` stay explicitly unsupported single-shot
 commands: their non-SA single-shot routes are unimplemented here (see the
 [route survey](../../docs/research/macos-port/native-spaces-routes.md))
-and the commands report the route instead of executing — use the bounded
+and the commands report the route instead of executing - use the bounded
 gated probes below, which carry their own per-run readbacks.
 `spaces-create` reports that same surveyed refusal by default; the
 off-by-default `spaces-create --pid PID --nonce HEX [--display INDEX]
 --route mission-control-ax --allow-untested` route reuses the existing
 verified AX Mission Control create leg (pinned managed UUID -> CG display ID
 join, one press, exact-append readback). It is untested live, claims no
-`created` causality, and never removes a Space — removal stays
+`created` causality, and never removes a Space - removal stays
 `mc-remove-empty --allow-untested`.
 
 Native-Space write routes (source-derived surveyed route at pinned yabai
@@ -324,8 +324,8 @@ rejection asserted without live evidence):
 | Operation | Tier-2 route | Scripting-addition only? |
 | --- | --- | --- |
 | Window move | Direct `SLSMoveWindowsToManagedSpace` only (experimental: one gated dispatch observed no-effect on an owned fixture, possibly ineffective on the macOS 15 floor; single-shot inverse unverified, separate public held-Child recovery proven); compat-ID fallback disabled (no exact restoration); bridged async op detected, never executed ([space_manager.c](https://github.com/asmvik/yabai/blob/dd845723416f5fe92af49fad5ebab00369e07edd/src/space_manager.c#L665-L705), [extern.h](https://github.com/asmvik/yabai/blob/dd845723416f5fe92af49fad5ebab00369e07edd/src/misc/extern.h#L63-L63)) | No (SA attempt omitted) |
-| Switch vs focus | Yabai non-SA gesture fallback; AX Mission Control and enabled system chords are additional candidates | No; single-shot unimplemented here — use `spaces-switch-probe` (gesture legs read back the current both ways; arrow session pair observed no effect) |
-| Create / destroy | Yabai commands use SA; Hammerspoon uses non-SA AX Mission Control | Yabai yes; AX MC create/goto/remove proven on one temporary same-display Space — the integrated `mc-lifecycle` run is NOT passed (first run failed on the immediate goto; only the separate corrected recovery+remove passed; see below) |
+| Switch vs focus | Yabai non-SA gesture fallback; AX Mission Control and enabled system chords are additional candidates | No; single-shot unimplemented here - use `spaces-switch-probe` (gesture legs read back the current both ways; arrow session pair observed no effect) |
+| Create / destroy | Yabai commands use SA; Hammerspoon uses non-SA AX Mission Control | Yabai yes; AX MC create/goto/remove proven on one temporary same-display Space - the integrated `mc-lifecycle` run is NOT passed (first run failed on the immediate goto; only the separate corrected recovery+remove passed; see below) |
 | Reorder / Space-to-display move | Yabai SA internal Dock functions | Yes in surveyed yabai; no proven non-SA implementation |
 
 ## Mission Control + Space switch/recovery probes (bounded, gated)
@@ -353,9 +353,9 @@ mise exec -- just launch -- --timeout 120 -- mc-restore-frontmost --pid PID --wi
 Route (Hammerspoon public-AX shape, private toggle replaced): the open/close
 toggle is the public `NSWorkspace.launchApplication("Mission Control")`
 (no Accessibility trust, no Automation consent, no events posted); traversal
-is direct per-app AX on the exact `com.apple.dock` PID (`mc` →
-`mc.display` joined by `AXDisplayID` via the AppKit display snapshot →
-`mc.spaces` → `mc.spaces.add` press to create, `mc.spaces.list[i]` press to
+is direct per-app AX on the exact `com.apple.dock` PID (`mc` ->
+`mc.display` joined by `AXDisplayID` via the AppKit display snapshot ->
+`mc.spaces` -> `mc.spaces.add` press to create, `mc.spaces.list[i]` press to
 go to a Space, `AXRemoveDesktop` to remove one), per
 ([spaces.lua](https://github.com/Hammerspoon/hammerspoon/blob/23e387e2805a9890066366e0ac96c71b27f0cfd5/extensions/spaces/spaces.lua#L84-L152)).
 The AX legs still require observed Accessibility trust. Every action
@@ -367,7 +367,7 @@ non-last temp, and ownership uncertainty blocks removal (residue plus
 preimages reported, never a blind delete). A bounded `caffeinate -d -t`
 Child rides the run and is reaped by exact handle on every path; currents
 restore ordered per display and the original frontmost bundle is read back
-(natural return evidence only — never repaired by focus writes here).
+(natural return evidence only - never repaired by focus writes here).
 Visual Mission Control transitions are unavoidable on this route; observing
 jank is user-owned.
 
@@ -394,7 +394,7 @@ creates exactly one temp on the original's display and removes ONLY that
 SID afterwards, while a named `--temp` is never created or destroyed;
 `--numbered` posts the configured Desktop-N chords for the SLS ordinals
 instead (enabled standard Ctrl+digit holders only, refused before any
-input, never a settings write — enable them first through the explicit
+input, never a settings write - enable them first through the explicit
 `spaces-desktop-apply` route); no
 SLS move, no preference writes, no product bindings enabled; live
 synthetic transfer is NOT established -- the single live run refused
@@ -409,18 +409,18 @@ Evidence boundaries (all gated probes): per-run readbacks are the only
 effect evidence; switch `*-post` latencies cover owned-focus plus the
 synthetic post only (current-readback settle polling excluded, never
 end-to-end); the single-shot direct SLS move is experimental (observed
-no-effect on one owned fixture) with its single-shot inverse unverified —
+no-effect on one owned fixture) with its single-shot inverse unverified -
 the separate public held-Child recovery is proven per run; AX Mission
 Control create/goto/remove is proven on one temporary same-display Space,
 but the integrated `mc-lifecycle` run is NOT passed (its first run failed
 on the immediate goto; only the separate corrected recovery+remove passed);
 the public `NSWorkspace` Mission Control close semantics were observed per
-run only — other apps and releases are not proven; no SIP rejection is
+run only - other apps and releases are not proven; no SIP rejection is
 asserted without live evidence; no product-workspace claim and no universal
 native window-move failure claim is made. Canonical live verdict:
 [docs/research/macos-port/native-spaces-routes.md#live-verdict--2026-10-16](../../docs/research/macos-port/native-spaces-routes.md#live-verdict--2026-10-16)
-plus the [Phase 0 record](../../docs/changes/macos-phase-0.md). This unit
-is offline verification only — no new live numbers.
+plus the [Phase 0 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md). This unit
+is offline verification only - no new live numbers.
 
 ## Signed app recipe (stable identity)
 
@@ -429,7 +429,7 @@ Fixed bundle ID `io.github.omnitiler.macos.probe`, fixed output path
 matched exactly by full name (never a substring), no paid signer, no ad-hoc
 fallback, no custom output path. Deployment target macOS 15 is enforced by
 the build script's `MACOSX_DEPLOYMENT_TARGET` export plus a `verify`-time
-`LC_BUILD_VERSION` minos check — a plain `cargo build` outside the script
+`LC_BUILD_VERSION` minos check - a plain `cargo build` outside the script
 does not enforce the floor and fails closed at verify. The bundle must
 contain no symlinks (foreign-file guard inside the fixed target). Cert
 creation uses Certificate Assistant as described in the setup runbook; the
@@ -444,7 +444,7 @@ Confirm the bundle grant through the LaunchServices route (never the bare
 executable path): `mise exec -- just preflight-app` must report
 `ax_trusted:true` before any TCC-dependent leg. A rebuild must preserve the
 grant (stable designated requirement across rebuilds); if trust is lost,
-stop — no TCC UI scripting and no `tccutil reset` in this flow.
+stop - no TCC UI scripting and no `tccutil reset` in this flow.
 
 The script builds both binaries, assembles the `.app`, signs nested
 executables first and the bundle last, then runs `codesign --verify --deep
@@ -465,8 +465,8 @@ and focus; prove graceful-stop and exact-identity kill on a non-tapping
 process first; keep physical input + Force Quit + Activity Monitor + an
 out-of-tap route available.
 
-Recovery ladder: graceful stop → exact-identity terminate (revalidated
-executable/bundle/PID/start) → independently proven restore → stop and ask
+Recovery ladder: graceful stop -> exact-identity terminate (revalidated
+executable/bundle/PID/start) -> independently proven restore -> stop and ask
 the user for the out-of-tap route. Never kill by broad name.
 
 Artifacts (generic, no host paths in repo): the fixed-path `.app` under the
@@ -482,13 +482,13 @@ title, or content logs). Stop interception when Secure Input is active
   callable wrapper; public `CGWindowListCopyWindowInfo` via the maintained
   `core-graphics` binding); maintained-wrapper calls still
   need isolated `unsafe`; the wrapper/stub module is not yet tiny. See the active
-  [Phase 0 record](../../docs/changes/macos-phase-0.md).
+  [Phase 0 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md).
 - Owned Space move/restore: direct-only implementation, experimental live
   (one gated dispatch observed no-effect on an owned fixture with exact
   readbacks; single-shot inverse unverified while the separate public
   held-Child recovery is proven per run; `--allow-untested` required per
   invocation). Single-shot switch/destroy: explicitly unsupported; those
-  commands report the pinned route instead of executing — use the bounded
+  commands report the pinned route instead of executing - use the bounded
   gated probes (`spaces-switch-probe`, `spaces-owned-recovery`,
   `mc-lifecycle`/`mc-recover`, `mc-members`, `mc-restore-frontmost`,
   `spaces-bindings`), which carry their own gates and per-run readbacks;

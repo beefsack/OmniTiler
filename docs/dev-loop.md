@@ -315,7 +315,7 @@ Current world-route diagnostics:
 The removed legacy domain path's operation-specific `DescribePlan` journal
 forms are intentionally not documented below; archived records that cite them
 are historical evidence, not current implementation proof. Use the
-[full-state live checklist](changes/archive/core-full-state-replies.md#remaining-work-and-user-owned-live-checks)
+[full-state live checklist](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-full-state-replies.md#remaining-work-and-user-owned-live-checks)
 for the migrated path; live runs remain separately authorized.
 
 ## Manual Fallback
@@ -728,7 +728,7 @@ update sends the full set. There is no hold/retry scheduler. The brief startup
 bootstrap defers command requests until the read settles or its deadline,
 without queuing/replaying user commands. Summaries contain no native IDs,
 application content, bus owners, geometry, paths or raw payloads. See the
-[Q3 record](changes/archive/kde-intentional-float-restart.md).
+[Q3 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-intentional-float-restart.md).
 
 Native-preimage reads use a separate slot and `op=preimage-read` summaries.
 Unlike the opaque intent diagnostic above, a bus-id or KWin-owner mismatch

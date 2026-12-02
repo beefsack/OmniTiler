@@ -8,12 +8,12 @@
 - Rejected: KDE-only adapter guards; moving only D01 fence.
 - Assumes / revisit if: hosts report maximize/fullscreen truthfully; Windows maximize reporting and Windows/macOS current behavior unchecked.
 - Status: active, 2026-10-30; generalized retained request implemented in core/protocol; coordinated adapter adoption and native acceptance incomplete
-- Evidence: [review R5, F10](../changes/core-interface-review.md); [design](../changes/retained-focus-requests.md).
+- Evidence: [review R5, F10](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md); [design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md).
 
 ### Foreground fallback during an own view switch
 - Decision (User 2026-11-20): a foreground change caused by a retained focus request's own view switch does not cancel the request.
 - Attribution boundary (tentative): require the matching scoped view call and native readback of the fallback on that output and destination. Unknown causality does not qualify; newer independent eligible foreground intent still supersedes. The request keeps its identity and existing spend-once and readiness rules.
-- Evidence: [v4 contract](../porting/world-contract.md#one-retained-focus-request) and [fixture replay](../changes/focus-intent-supersession.md#real-kde-selection-passed-after-the-qv4-fix).
+- Evidence: [v4 contract](../porting/world-contract.md#one-retained-focus-request) and [fixture replay](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/focus-intent-supersession.md#real-kde-selection-passed-after-the-qv4-fix).
 
 ### Workspace active-window memory
 - Decision: core remembers lifetime-bound floating, sticky and tiled identities in one workspace slot. Restore eligible remembered target first without float/tile preference, then existing tiled MRU/layout fallback. Accepted focus choices, including admission newcomers, record before native effects; exception observations use tiled-observation safeguards. Sticky focus records only in workspace selected/observed focused, not every view where visible.
@@ -21,14 +21,14 @@
 - Why: not recorded.
 - Assumes / revisit if: unattributed foreground changes may replace intended memory even after unfinished arrival; this residual remains with unknown-foreground policy. Windows dispatching sticky away from home requires fresh lifetime/visibility proof and controlled home/shown scopes on same output; native homing/foreground vetoes remain authoritative.
 - Status: active, 2026-10-28
-- Evidence: [outcome](../changes/archive/windows-floating-return-focus.md).
+- Evidence: [outcome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-floating-return-focus.md).
 
 ### Command-owned linked-focus recording
 - Decision: reuse existing session-binding gates; if recording returns false, preserve accepted effect without retry or promised repair. Observation/departure ingestion stays unchanged.
 - Why: not recorded.
 - Assumes / revisit if: existing binding gates remain sufficient.
 - Status: active, 2026-10-28
-- Evidence: [record](../changes/windows-workspace-return-focus.md#command-owned-memory-outcome-2026-10-28).
+- Evidence: [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#command-owned-memory-outcome-2026-10-28).
 
 ### Empty execution subject
 - Decision (user 2026-11-12): when the execution cursor is empty and no pending retained focus request owns the subject, an implicit command uses the host-reported foreground only if core knows it as a live, bound window of the current generation. Unknown, unbound or stale-generation foreground cannot authorize the command; unresolved subjects refuse `focus-unknown` through the existing command path. Stale-generation ingress is rejected before execution.
@@ -36,7 +36,7 @@
 - Why: explicit no-target commands still act on a genuinely focused restored sticky or guard-withheld window when no logical subject exists, without restoring forbidden automatic activation.
 - Boundary: a nonempty logical cursor still wins over different observed foreground. This does not resolve the separate macOS suppressed-admission question where core already has a subject.
 - Status: active, 2026-11-12; offline core/KDE verification; native acceptance pending.
-- Evidence: [implementation and discriminators](../changes/retained-focus-requests.md#empty-cursor-command-subject-2026-11-12).
+- Evidence: [implementation and discriminators](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md#empty-cursor-command-subject-2026-11-12).
 
 ### Unavailable pending-target execution subject
 - Decision (user 2026-11-13, option 2): with an empty execution cursor and an unavailable pending focus target, a report newer than the request that still shows another live, bound, known window focused permits implicit commands to use that observed window. Keep the pending request; it may still complete later. A focus decision in the same batch does not authorize this fallback: without a newer report, the unavailable subject remains `focus-unknown`.
@@ -44,7 +44,7 @@
 - Why: a held-only pending target must not indefinitely block commands on known focused windows, without abandoning delayed focus intent or retrying it.
 - Rejected: indefinite `focus-unknown` on stable known foreground; canceling the pending request merely because its issuing foreground persists.
 - Status: active, 2026-11-13; offline core/KDE verification; macOS adoption and native acceptance pending.
-- Evidence: [implementation and discriminator](../changes/retained-focus-requests.md#unavailable-pending-target-command-subject-2026-11-13).
+- Evidence: [implementation and discriminator](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md#unavailable-pending-target-command-subject-2026-11-13).
 
 ### Perpendicular directional focus
 - Decision (user 2026-11-13, REQ-FOC-01): directional focus into a perpendicular split selects the child containing the most recently core-accepted focused eligible descendant, at every perpendicular level. Parallel descent still takes the bordering edge child. Without candidate history, use stable first-child; recency is not persisted across restart. In `H[V[A,B],C*]`, histories A,B,C and B,A,C produce B and A respectively on left.
@@ -52,7 +52,7 @@
 - Boundary: focus-only per-workspace core recency records accepted logical focus, including hover before native confirmation; existing tiled MRU cannot represent that without changing move/send/admission consumers. Those consumers, workspace active-window memory, cross-output edge ranking and all eligibility/overlay guards stay unchanged.
 - Rejected: stable-first when history exists; adding a setting or recency persistence.
 - Status: active, User 2026-11-13; shared-core offline implementation, native adoption pending.
-- Evidence / TBD: [batch 1](../changes/c9-product-evidence.md#requirement-batch-1-decisions-and-implementation-2026-11-13), [R-FOC-01](../spec/reference-outcomes/focus.md#r-foc-01-directional-tie-with-two-equally-placed-candidates); exact latest-release COSMIC/native fixtures remain TBD.
+- Evidence / TBD: [batch 1](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/c9-product-evidence.md#requirement-batch-1-decisions-and-implementation-2026-11-13), [R-FOC-01](../spec/reference-outcomes/focus.md#r-foc-01-directional-tie-with-two-equally-placed-candidates); exact latest-release COSMIC/native fixtures remain TBD.
 
 ### Single-output focus edge
 - Decision (user 2026-11-13, REQ-FOC-02): when directional focus exhausts the tree and there is no adjacent output in that direction, focus stays. No wrap or setting; existing adjacent-output crossing is unaffected.
@@ -67,7 +67,7 @@
 - Rejected: excluding fullscreen/maximized destination members or changing their overlay state on focus.
 - Assumes / revisit if: no-focus origin uses source output usable-area span; all four no-focus crossing directions retained. Ordinary focused tiled crossing remains horizontal-only; a fullscreen or maximized origin crosses all four directions under the [overlay rule](window-state.md#directional-maximize-and-fullscreen-operations). Ordinary float-origin stays local; fullscreen and maximized float origins use the existing remembered tiled target (composed-float inclusion ratified User 2026-12-02, D8.3). Empty/ineligible destination does not clear overlay state. No general ordinary float-crossing proposal is newly enabled.
 - Status: active, 2026-11-01
-- Evidence: [offline evidence](../changes/archive/cross-output-edge-focus.md), [discriminator](../spec/reference-outcomes.md#cross-output-focus-edge-discriminator), [R-OUT-11](../spec/reference-outcomes/multi-output.md#r-out-11-directional-focus-between-fullscreen-or-maximized-outputs) sway destination-fullscreen target; Ours KDE/Windows selected outcome, [REQ-FOC-07](../spec/functional-spec.md#focus) and [macOS port note](../porting/macos-port-notes.md#approved-core-changes-and-deferred-questions).
+- Evidence: [offline evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/cross-output-edge-focus.md), [discriminator](../spec/reference-outcomes.md#cross-output-focus-edge-discriminator), [R-OUT-11](../spec/reference-outcomes/multi-output.md#r-out-11-directional-focus-between-fullscreen-or-maximized-outputs) sway destination-fullscreen target; Ours KDE/Windows selected outcome, [REQ-FOC-07](../spec/functional-spec.md#focus) and [macOS port note](../porting/macos-port-notes.md#approved-core-changes-and-deferred-questions).
 
 ### Cycle and container focus scope
 - Decision (user 2026-11-14, REQ-FOC-03, REQ-FOC-04): both are NORMATIVE scope deferrals beyond 0.1.
@@ -77,4 +77,4 @@
 - Rejected / historical alternatives: adding a 0.1 cycle verb (i3/sway tiled parent-orientation wrap, Hyprland creation-order cycle including floats; flat H[A,B,C] does not discriminate nested order) or 0.1 virtual container selection (requires child memory and command scope beyond current leaf/window IDs; native group actuation is not supplied by majority evidence).
 - Assumes / revisit if: reconsider after 0.1. Cycle would require core command/codec/implicit-subject handling and synchronized shortcut catalogs; container focus needs a selection/child-memory/command-scope design beyond current leaf/window IDs, not a selected future architecture.
 - Status: active scope deferrals, User 2026-11-14; no runtime change.
-- Evidence: [R-FOC-03](../spec/reference-outcomes/focus.md#r-foc-03-nextprevious-window-cycle-order), [R-FOC-04](../spec/reference-outcomes/focus.md#r-foc-04-parentchild-focus-scope), [batch 2](../changes/c9-product-evidence.md#requirement-batch-2-focus-and-attention-2026-11-13).
+- Evidence: [R-FOC-03](../spec/reference-outcomes/focus.md#r-foc-03-nextprevious-window-cycle-order), [R-FOC-04](../spec/reference-outcomes/focus.md#r-foc-04-parentchild-focus-scope), [batch 2](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/c9-product-evidence.md#requirement-batch-2-focus-and-attention-2026-11-13).

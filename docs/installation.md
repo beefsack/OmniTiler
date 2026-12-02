@@ -80,7 +80,7 @@ Fedora 43 snapshot builds used offline Cargo after distro dependency preparation
   its compiled-against `libkwin6` build and has the matching factory IID.
   The `noeffect` profile also built core with both KCMs without `kwin-dev`.
   Vendored manifest backups survived cleaning; the tray unit is not
-  automatically enabled. [Current evidence](changes/archive/kwin-6.6-support.md).
+  automatically enabled. [Current evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kwin-6.6-support.md).
 - Fedora 43 also rebuilt both RPMs from that same current snapshot with the
   revised ECM 6.24 requirement. Arch's unchanged recipe parsed successfully;
   the full Arch build evidence above predates this compatibility delivery.
@@ -91,7 +91,7 @@ Fedora 43 snapshot builds used offline Cargo after distro dependency preparation
 All core artifacts contain both KCMs with no `libkwin` dependency; each
 effect companion contains only the ABI-bound effect. Settings-only Ubuntu
 builds use ECM/KF6 6.24 without `kwin-dev`. Detailed evidence is in the
-[archived change record](changes/archive/release-0.1-core-settings.md). Package binaries are
+[archived change record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/release-0.1-core-settings.md). Package binaries are
 verification artifacts, not published releases; only the source archive's
 reproducibility is claimed, not identical RPM/DEB payloads.
 
@@ -187,7 +187,7 @@ by an OBS rebuild lag: KWin's versioned plugin IID check refuses mismatched
 effects cleanly and fails open (tiling and Settings keep working with a
 Settings notice until the rebuilt companion arrives). The pre-Wave-4 Debian
 recipe still carries the historical exact `libkwin6` pin tested in
-[solver acceptance](changes/archive/ubuntu-apt-solver-acceptance.md).
+[solver acceptance](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/ubuntu-apt-solver-acceptance.md).
 
 RPM and Arch likewise retain loose KWin dependencies. Their loader check
 rejects different-version effects; same-version distro ABI patches still

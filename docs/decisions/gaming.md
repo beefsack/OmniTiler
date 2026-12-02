@@ -9,7 +9,7 @@
 - Rejected: blanket `SendInput(0xE8)` priming on every ordinary focus switch, or silently masking `Win`-up outside documented limits.
 - Assumes / revisit if: these mechanisms are those anti-cheat systems flag; verify zero `OpenProcess` on game PIDs and zero unsolicited `SendInput` during the pre-0.1 Gaming Verification Battery (Legs G1-G4).
 - Status: active, 2026-11-27; Windows `0xE8` boundary clarified 2026-12-02 (D4.1).
-- Evidence: User 2026-11-27, User 2026-12-02 (D4.1); [fullscreen-state rule](#fullscreen-state-based-protection), [fullscreen workspace and layout actions](window-state.md#fullscreen-workspace-and-layout-actions), [R-INS-06, Ours KDE](../spec/reference-outcomes/insertion.md#r-ins-06-explicit-selection-discriminator-fresh-fullscreen-leg), [Gaming Compatibility](../principles.md#gaming-compatibility), [interface review](../changes/core-interface-review.md).
+- Evidence: User 2026-11-27, User 2026-12-02 (D4.1); [fullscreen-state rule](#fullscreen-state-based-protection), [fullscreen workspace and layout actions](window-state.md#fullscreen-workspace-and-layout-actions), [R-INS-06, Ours KDE](../spec/reference-outcomes/insertion.md#r-ins-06-explicit-selection-discriminator-fresh-fullscreen-leg), [Gaming Compatibility](../principles.md#gaming-compatibility), [interface review](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md).
 
 ### Pre-0.1 gaming verification thresholds and tooling
 - Decision (User 2026-12-02, GD.1-GD.2): adopt quantitative 0.1 gaming pass/fail thresholds (OmniTiler CPU <= 0.5% of 1 core, compositor delta <= +1.0%, steady wakeups <= 2.0/s, 1000 Hz sweep wakeups <= 5.0/s, p50 <= max(+1.0%, +0.10 ms), p99 <= max(+2.0%, +0.25 ms), 1%-low FPS drop <= 2.0%, 0 periodic spikes, 100% Wayland direct scanout / Windows Independent Flip, Windows `WH_KEYBOARD_LL` p99 <= 50 us, 0 unauthorized `OpenProcess`/`SendInput`) and list optional user-installed Windows `PresentMon`/`Procmon64` and host-side Linux `MangoHud` outside `devenv.nix` ([gaming verification protocol](../changes/gaming-verification-protocol.md)).
@@ -28,4 +28,4 @@
 - Why: keep ordinary commands available without taking host-owned shortcuts or imposing automatic writes.
 - Assumes / revisit if: the fullscreen-state rule and its uncertainty fallback remain in force; alternate keyboard/mouse access remains later work.
 - Status: active, 2026-10-10; explicit shortcuts clarified 2026-11-28.
-- Evidence: [gaming coexistence](../changes/windows-gaming-coexistence.md).
+- Evidence: [gaming coexistence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md).

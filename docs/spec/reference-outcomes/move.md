@@ -120,12 +120,12 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
 - Then Ours KDE: `group-with-neighbor` default gives `H[A,H[B,C],D]`; global
   `sameAxisMove=swap-with-neighbor` gives `H[A,C,B*,D]`, shares travel with windows.
   Shared Engine/protocol and KDE KCM/live reread delivered offline;
-  functional IDs [delivered offline](../../changes/archive/admission-and-move-settings.md). Native journey pending;
+  functional IDs [delivered offline](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/admission-and-move-settings.md). Native journey pending;
   `D(D-dec-cos)` + USER 2026-10-07 item 3.
 - Then Ours Windows: `group-with-neighbor` default wraps `H[A,H[B,C],D]`;
   live `core.same_axis_move=swap-with-neighbor` gives `H[A,C,B*,D]`, shares/focus
   travel. Windows adapter delivered 2026-10-11, base `fafcd31` + delivery commit
-  ([record](../../changes/archive/windows-same-axis-move.md)): retained Engine H4
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-same-axis-move.md)): retained Engine H4
   right/left tests and native gates passed; agent-observed Settings Apply/Revert
   and Apply-alone no-layout-change passed. Physical move journey pending;
   `D(D-dec-cos)`.
@@ -164,7 +164,7 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
 - Then paneru: fixture-inapplicable; the strip/column model has no nested
   H ancestor. `S(S-pan-model)`.
 - Then Ours KDE: R3 ascend; selected Extract to same axis, no setting (User 2026-10-12 D12, [decision](../../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection)); native fixture TBD. `D(D-dec-cos)`.
-- Then Ours Windows: same selected Extract to same axis, no setting; shared-default verification-only evidence 2026-10-13 ([record](../../changes/archive/windows-item22-verification.md)); native fixture TBD ([D12 decision](../../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection)). `D(D-dec-cos)`.
+- Then Ours Windows: same selected Extract to same axis, no setting; shared-default verification-only evidence 2026-10-13 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-item22-verification.md)); native fixture TBD ([D12 decision](../../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection)). `D(D-dec-cos)`.
 - Variant hook: V-MOVE-NARY.
 
 <a id="r-mov-05-backfill-edge-move-with-no-left-neighbor-scrolling"></a>
@@ -205,7 +205,7 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
   no-op with tree and focus retained, confirmed User 2026-11-13;
   [decision](../../decisions/layout-and-admission.md#in-group-move-and-single-output-edge).
   Native journey TBD. Exhausted R4 otherwise crosses in all four directions, never cycles
-  workspaces; [item-5 offline record](../../changes/archive/four-direction-output-transfer.md).
+  workspaces; [item-5 offline record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/four-direction-output-transfer.md).
 - Then Ours Windows: same shared-core single-output no-op target, confirmed
   User 2026-11-13; native journey TBD. Historical 2026-10-08 local-only
   implementation evidence does not establish current output-crossing capability;
@@ -269,7 +269,7 @@ ancestry claims. Ours cells cite the Engine move rules at `9241c94`
   two-option setting post-0.1 ([User 2026-10-12 D09](../../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection)); native fixture TBD.
 - Then Ours Windows: same `V[B,A*,C]` insert as Ours KDE via the shared
   Engine. `S(S-ours-move)`; same D09 selection, verification-only offline
-  2026-10-13 ([record](../../changes/archive/windows-item22-verification.md));
+  2026-10-13 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-item22-verification.md));
   native fixture TBD.
 - Variant hook: V-MOVE-NARY.
 
@@ -319,7 +319,7 @@ ancestry claims. Ours cells cite the Engine move rules at `9241c94`
   post-0.1 ([User 2026-10-12 D10](../../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection)); native fixture TBD.
 - Then Ours Windows: same `V[V[A,B*],C]` wrap as Ours KDE via the shared
   Engine. `S(S-ours-move)`; same D10 selection, verification-only offline
-  2026-10-13 ([record](../../changes/archive/windows-item22-verification.md));
+  2026-10-13 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-item22-verification.md));
   native fixture TBD.
 - Variant hook: V-MOVE-NARY.
 
@@ -385,11 +385,11 @@ ancestry claims. Ours cells cite the Engine move rules at `9241c94`
 - Then Ours KDE: A crosses up after local exhaustion; source becomes B,
   destination `V[X,A*]` places A nearest the source. Full-rectangle adjacency,
   work-area placement and arrival/follow fences delivered offline;
-  [record](../../changes/archive/four-direction-output-transfer.md). Native journey pending.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/four-direction-output-transfer.md). Native journey pending.
 - Then Ours Windows: four-direction R4 crossing delivered offline in the
-  [foundation](../../changes/windows-multi-output-foundation.md); shared
+  [foundation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-multi-output-foundation.md); shared
   selector audit/regressions `fda618f`, 2026-10-14
-  ([record](../../changes/archive/windows-position-based-output-selection.md)).
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-position-based-output-selection.md)).
   Nearest-source landing/work-area placement retained; physical journey TBD.
 - Variant hook: V-R4-DIR.
 
@@ -490,7 +490,7 @@ label `Swap with neighbor`, tooltip i3, sway, only for adjacent direct leaf
 siblings in R2c, shares travel with windows). Exact IDs selected 2026-10-08;
 functional rename delivered offline, no migration or aliases; retired IDs
 follow existing invalid handling. Windows schema-v1/UI/live move setting
-delivered 2026-10-11 ([record](../../changes/archive/windows-same-axis-move.md));
+delivered 2026-10-11 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-same-axis-move.md));
 physical move journey remains pending.
 Leaf/group rules unchanged. R-MOV-08 selects local restructure/
 swap/escape first, then all-four-direction crossing including sole root
@@ -500,10 +500,10 @@ output rectangles, horizontal too; window-based selection (User decision
 else larger window-span overlap along the edge, final left/top tie-break;
 unreadable topology refuses, no candidate no-op, no wrap. Shared core/KDE
 selection delivered offline 2026-10-09
-([record](../../changes/archive/position-based-output-selection.md)). Windows
+([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md)). Windows
 foundation already uses this selector; audit/regressions and explicit-send
 integration delivered offline `fda618f`, 2026-10-14
-([Windows record](../../changes/archive/windows-position-based-output-selection.md)).
+([Windows record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-position-based-output-selection.md)).
 Native journeys remain pending. Evidence below is offline, not a live
 observation or new reference vote.
 
@@ -532,10 +532,10 @@ observation or new reference vote.
 - Then Ours KDE: `H[A,C,B*,D]` with shares 1/10, 3/10, 2/10,
   4/10; focus B, no wrap. Delivered offline, item 3.2; core strict-apply
   and session tests exercise unequal-share right and left swaps;
-  [record](../../changes/archive/same-axis-move-setting.md). Native journey pending.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/same-axis-move-setting.md). Native journey pending.
 - Then Ours Windows: same selected `swap-with-neighbor`/share target;
   adapter delivered 2026-10-11, base `fafcd31` + delivery commit
-  ([record](../../changes/archive/windows-same-axis-move.md)). Retained Engine H4
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-same-axis-move.md)). Retained Engine H4
   right/left unequal-share swaps preserve identity widths/shares/focus (projection
   rounding tolerated); native settings adoption passed. Exact Given 1/10-4/10
   live frames and physical move journey pending; item 3.2.
@@ -568,9 +568,9 @@ observation or new reference vote.
   `H[A,H[B,V[C,D]],E]`, focus B. With root shares `[1,2,3,4]` and V shares
   `[1,1]`, root becomes `[1,5,4]`, new H gets `[1,1]`, V stays `[1,1]`.
   No whole-group flat swap. Planner parity and strict apply verified offline;
-  [record](../../changes/archive/same-axis-move-setting.md). Native journey pending.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/same-axis-move-setting.md). Native journey pending.
 - Then Ours Windows: restricted setting scope delivered 2026-10-11, base
-  `fafcd31` + delivery commit ([record](../../changes/archive/windows-same-axis-move.md)).
+  `fafcd31` + delivery commit ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-same-axis-move.md)).
   Retained Engine group-neighbor and nested-boundary parity passes across both
   modes; no whole-group swap. Exact Given live topology/index/shares TBD;
   physical move journey pending.
@@ -604,14 +604,14 @@ observation or new reference vote.
   source per REQ-MOV-08 ([discriminator](../reference-outcomes.md#kde-occupied-r4-target-shape-discriminator));
   no remembered-leaf insertion, no flat append; empty takes the mover alone.
   Core compass tests and production-entry/Engine fixture delivered offline;
-  [record](../../changes/archive/four-direction-output-transfer.md). Native journey TBD.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/four-direction-output-transfer.md). Native journey TBD.
   Single-candidate fixture: crossing stands under the User decision 2026-10-09
   window-based selection; multi-candidate selection now delivered offline
-  ([selection record](../../changes/archive/position-based-output-selection.md)).
+  ([selection record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md)).
 - Then Ours Windows: sole-root four-direction crossing to empty/occupied
   current targets delivered offline in the foundation; occupied landing follows
   the selected whole-target R4 wrap nearest source shared with core; shared selector audited
-  `fda618f`, 2026-10-14 ([record](../../changes/archive/windows-position-based-output-selection.md)).
+  `fda618f`, 2026-10-14 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-position-based-output-selection.md)).
   Native gates 1,892 passed, zero failed, one ignored; physical journey TBD.
 - Variant hook: V-R4-DIR.
 
@@ -644,15 +644,15 @@ observation or new reference vote.
   delayed arrival follows once; removal refuses and reconciles.
   World route aligned offline 2026-10-18: core-owned FULL topology applies the
   same ranker; retained R4 transfers pin native arrival and fence newer moves.
-  [World-route evidence](../../changes/archive/world-split-edge-selection.md).
+  [World-route evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/world-split-edge-selection.md).
   Landing into an occupied target follows the selected 2026-10-14 whole-target
   R4 wrap nearest source; empty takes the mover alone.
-  [Record](../../changes/archive/position-based-output-selection.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md).
   Native journey TBD.
 - Then Ours Windows: shared window-based selection wired by the foundation,
   audited/regressed `fda618f`, 2026-10-14: centre precedence, exact half-open
   odd-extent seam, span-overlap fallback and left/top/identity ties. Non-left/top
-  target remains pinned after arrival ([record](../../changes/archive/windows-position-based-output-selection.md)).
+  target remains pinned after arrival ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-position-based-output-selection.md)).
   Occupied landing follows the selected whole-target R4 wrap nearest source
   shared with core. Physical multi-candidate journey TBD; item 5.2.
 - Variant hook: V-R4-DIR.
@@ -699,13 +699,13 @@ production entry and retained replay: `world-split-edge-engine-fixture.test.ts`.
 - Then Ours KDE: crosses in both legs using FULL rectangles for selection;
   panel gap does not block. Placement still uses each desktop's work area.
   Both-axis observer tests and stacked-output production-entry/Engine fixture
-  delivered offline; [record](../../changes/archive/four-direction-output-transfer.md).
+  delivered offline; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/four-direction-output-transfer.md).
   Native journey TBD. Single-neighbor fixture: crossing stands under the User
   decision 2026-10-09 window-based selection; multi-candidate selection
-  delivered offline ([selection record](../../changes/archive/position-based-output-selection.md)).
+  delivered offline ([selection record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md)).
 - Then Ours Windows: foundation selects on FULL rectangles and places in
   work areas; audit/regressions `fda618f`, 2026-10-14 cover panel gaps,
   negative/stacked geometry and differing physical work rectangles
-  ([record](../../changes/archive/windows-position-based-output-selection.md)).
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-position-based-output-selection.md)).
   Physical two-output and mixed-DPI settlement TBD; item 5.2.
 - Variant hook: V-R4-DIR.

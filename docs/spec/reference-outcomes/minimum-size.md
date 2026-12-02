@@ -246,4 +246,4 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
   ordinary persisted floats and explicit-only retry. B6 is unchanged. The
   source audit above remains historical; exact native outcomes remain TBD. See the
   [capacity discriminators](../reference-outcomes.md#best-effort-capacity-discriminators-ours-to-be-open)
-  and [D1-D10 delivery](../../changes/archive/best-effort-admission.md).
+  and [D1-D10 delivery](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/best-effort-admission.md).

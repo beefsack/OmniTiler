@@ -51,14 +51,14 @@ paneru legs distinguish the native Space from virtual rows.
   ([discriminator](../reference-outcomes.md#kde-occupied-r4-target-shape-discriminator));
   empty takes the mover alone. Reciprocal FULL
   rectangle selection now includes sole root leaves; work-area placement and
-  commit/arrival fences retained. [Item-5 offline record](../../changes/archive/four-direction-output-transfer.md);
+  commit/arrival fences retained. [Item-5 offline record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/four-direction-output-transfer.md);
   production trace proves nested same-axis return with native mover focus;
   exact named-leaf order and physical delivery remain TBD. User decision 2026-10-09 window-based selection
-  delivered offline ([selection record](../../changes/archive/position-based-output-selection.md)); single-target crossing stands.
+  delivered offline ([selection record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md)); single-target crossing stands.
 - Then Ours Windows: exhausted horizontal crossing to the target current
-  workspace delivered offline in the [foundation](../../changes/windows-multi-output-foundation.md).
+  workspace delivered offline in the [foundation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-multi-output-foundation.md).
   Shared window-based selector audited/regressed `fda618f`, 2026-10-14
-  ([record](../../changes/archive/windows-position-based-output-selection.md));
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-position-based-output-selection.md));
   selected 2026-10-14 whole-target R4 wrap nearest source shared with core
   (no remembered-leaf insertion, no flat append; empty takes mover alone)
   and work-area placement retained. Native gates
@@ -97,7 +97,7 @@ paneru legs distinguish the native Space from virtual rows.
 - Then paneru: stays (single-column strip has no western peer for
   `Swap(West)`; no display fall-through on West). `S(S-pan-swap)`.
 - Then Ours KDE: Local R1 wins first; selected Wrap locally, no setting (User 2026-10-12 D13, [decision](../../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection)); native fixture TBD. `D(D-dec-cos)`.
-- Then Ours Windows: same selected Wrap locally, no setting; shared local-before-cross verification-only evidence 2026-10-13 ([record](../../changes/archive/windows-item22-verification.md)); native fixture TBD ([D13 decision](../../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection)). `D(D-dec-cos)`.
+- Then Ours Windows: same selected Wrap locally, no setting; shared local-before-cross verification-only evidence 2026-10-13 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-item22-verification.md)); native fixture TBD ([D13 decision](../../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection)). `D(D-dec-cos)`.
 - Variant hook: V-R4-DIR.
 
 ## New scenarios (GWT; fixtures/actions/discriminators per the approved expansion record)
@@ -190,7 +190,7 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   `S(S-ours-focus)` + `S(S-ours-out)`.
 - Then Ours Windows: same Engine cross to X as Ours KDE, actuated
   via `actuate_focus`. Foundation delivered offline; selector audit `fda618f`,
-  2026-10-14 ([record](../../changes/archive/windows-position-based-output-selection.md));
+  2026-10-14 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-position-based-output-selection.md));
   physical journey pending. `S(S-ours-focus)` + `S(S-ours-out)`.
 - Target-policy note: the last-focused rule above describes the historical
   implementation. D1/D2 2026-10-28 is now delivered offline: directional
@@ -265,14 +265,14 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   here). Sticky/intentional floats excluded; floating-workspace boundaries
   transfer membership only, tiled sides reflow. Shared core/protocol, KDE
   arrival/visibility fences and native catalog/presets delivered offline;
-  [record](../../changes/archive/four-direction-output-transfer.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/four-direction-output-transfer.md).
   Current world-route native callbacks pass both directions: follow focuses A,
   stay focuses the source peer with unchanged views and quiet later observations.
   The discarded Engine focus result was corrected with
   [producer-shaped regressions @ d102f436](https://github.com/beefsack/OmniTiler/blob/d102f436/crates/tiler-core/tests/world_output_send_stay_focus.rs);
-  [native evidence and remaining physical/floating gates](../../changes/kde-dual-output-live.md#current-continuation-2026-10-19).
+  [native evidence and remaining physical/floating gates](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dual-output-live.md#current-continuation-2026-10-19).
 - Then Ours Windows: distinct output send delivered offline `fda618f`,
-  2026-10-14 ([record](../../changes/archive/windows-explicit-output-send.md)).
+  2026-10-14 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-explicit-output-send.md)).
   Win+Ctrl+Alt+arrows/HJKL follows; four unbound stay rows keep source MRU/null
   focus. Target current workspace uses ordinary remembered-leaf/history/root
   admission. Sticky/intentional floats excluded; floating boundaries preserve
@@ -345,7 +345,7 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   capture before debounce. Sampled opposite-pointer native admissions land on
   the focused output and focus C in both directions; the inverse correction
   has routed/native membership evidence. Remaining timing/game variants TBD
-  ([record](../../changes/kde-dual-output-live.md#focused-output-admission-correction-and-breadth-repeat-2026-10-14)).
+  ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dual-output-live.md#focused-output-admission-correction-and-breadth-repeat-2026-10-14)).
   `S(S-ours-admit)` + `S(S-ours-out)`.
 - Then Ours Windows: same Engine anchor leg as Ours KDE; output
   routing plus native activation TBD. `S(S-ours-admit)` +
@@ -491,7 +491,7 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   settled T3 send; T3 stays on L offline. Receipt homing loses the displaced
   unit association before return eligibility is tested. Separate-versus-merged
   absence policy remains TBD; no merge exception selected. Physical T3 pullback
-  cause remains unproved; [investigation](../../changes/v4-phase2-kde-physical-reconnect.md#2026-11-10-offline-leg-2-discriminator).
+  cause remains unproved; [investigation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase2-kde-physical-reconnect.md#2026-11-10-offline-leg-2-discriminator).
 - Then Ours Windows: TBD (this discriminator not executed).
 - Variant hook: separate displaced layouts versus same-native member merge;
   unresolved, not a setting or a product selection. COSMIC supplies the direct
@@ -510,9 +510,9 @@ workspace-send admission and command follow/stay; initially tiled-subject
 eligibility, sticky excluded, floating boundaries membership-only with tiled
 sides reflowing; ordinary float transfer OPEN. Shared core/KDE selection
 delivered offline 2026-10-09 with a real-Engine non-left/top send fixture
-([record](../../changes/archive/position-based-output-selection.md)).
+([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md)).
 Windows wiring delivered offline `fda618f`, 2026-10-14
-([record](../../changes/archive/windows-explicit-output-send.md)); physical
+([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-explicit-output-send.md)); physical
 journeys pending. Pinned baseline source keys remain historical; dated delivery
 evidence is linked separately in the platform cells.
 
@@ -614,12 +614,12 @@ evidence is linked separately in the platform cells.
   A on R, stay keeps L selected and focuses B. Local neighbor B does not gate
   explicit send. Remembered/focus-history/empty-root admission, follow/stay
   and production-entry/Engine geometry/arrival tested offline;
-  [record](../../changes/archive/four-direction-output-transfer.md). Exact native
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/four-direction-output-transfer.md). Exact native
   child-order journey TBD; item 5.3/5.4.
 - Then Ours Windows: explicit transfer before local exhaustion delivered
   offline `fda618f`, 2026-10-14. Real-Engine remembered-leaf geometry differs
   from nearest-source R4 landing; follow/stay/current-view and failure fences
-  pass ([record](../../changes/archive/windows-explicit-output-send.md)).
+  pass ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-explicit-output-send.md)).
   Exact physical child-order, suppression and mixed-DPI journey TBD.
 - Variant hook: V-WS-FOLLOW.
 

@@ -20,7 +20,7 @@
   on owned test windows (initial proof may be bounded to one display),
   then physical Win+Arrow proof. Native dev/stop, exact-owner emergency
   exit and independent owned-window restore must be proven on the host before
-  broader use (see the [historical record](changes/archive/windows-phase1-implementation.md));
+  broader use (see the [historical record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-phase1-implementation.md));
   input proof remains pending.
   This runbook grants no live-testing authority.
 
@@ -42,9 +42,9 @@
 | --- | --- | --- |
 | Storage and long paths | **Settled (user 2026-09-30):** use a short checkout path; Git longpaths enabled per clone. The host long-path setting is optional: probe it read-only, review errors, and never write registry automatically. Keep paths short. | Done. |
 | Credentials | **Settled (user 2026-09-30):** HTTPS + GCM. | Done; do not copy credentials into the runbook. |
-| CLI scope | **Settled (user 2026-09-30; shell/toolchain updated 2026-10-10):** Git, rg, PS7, rustup, VS 2026 toolchain + SDK, just, jq, yq, gh. No Coreutils; qsv skipped. Root `mise.toml` manages Rust (via rustup), rg, just, jq, yq, gh; Git and the shell/toolchain prerequisites stay manual (see §§1, 4 below for routes and validation). | Done. |
-| opencode configuration | **Settled (user 2026-09-30):** opencode via winget; transfer the known-working config without an explicit shell path. Smoke-test the transferred configuration before work. | Follow the §6 smoke test. Stop/report incompatibility rather than silently changing configuration. |
-| Isolation | **Settled (user 2026-09-30):** Sandbox for Phase 4 clean runtime plus Win+L guest-only policy; Phase 1-3 live proof is physical-desktop owned windows first. Historical 2026-09-30 preflight state is in the [Phase 1 note](changes/archive/windows-phase1-implementation.md). Never host policy writes. | Physical first under the live protocol. Sandbox only for Phase 4 clean runtime and guest-only Win+L; if unavailable, defer those; no policy experiments on the daily-use system. |
+| CLI scope | **Settled (user 2026-09-30; shell/toolchain updated 2026-10-10):** Git, rg, PS7, rustup, VS 2026 toolchain + SDK, just, jq, yq, gh. No Coreutils; qsv skipped. Root `mise.toml` manages Rust (via rustup), rg, just, jq, yq, gh; Git and the shell/toolchain prerequisites stay manual (see Section Section 1, 4 below for routes and validation). | Done. |
+| opencode configuration | **Settled (user 2026-09-30):** opencode via winget; transfer the known-working config without an explicit shell path. Smoke-test the transferred configuration before work. | Follow the Section 6 smoke test. Stop/report incompatibility rather than silently changing configuration. |
+| Isolation | **Settled (user 2026-09-30):** Sandbox for Phase 4 clean runtime plus Win+L guest-only policy; Phase 1-3 live proof is physical-desktop owned windows first. Historical 2026-09-30 preflight state is in the [Phase 1 note](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-phase1-implementation.md). Never host policy writes. | Physical first under the live protocol. Sandbox only for Phase 4 clean runtime and guest-only Win+L; if unavailable, defer those; no policy experiments on the daily-use system. |
 
 ### Line-ending contract
 
@@ -141,8 +141,8 @@ after installers change PATH; restart opencode after configuration changes.
 **Settled:** root `mise.toml` declares the Windows/macOS CLI and Rust
 tooling with [OS-filtered entries](https://mise.jdx.dev/dev-tools/);
 Linux ignores it (devenv/Nix route). The user owns installs; agents ask
-before anything. After the clone (§2) and the manual prerequisites
-(§§1, 4), install mise itself through its
+before anything. After the clone (Section 2) and the manual prerequisites
+(Section Section 1, 4), install mise itself through its
 [official winget route](https://mise.jdx.dev/installing-mise.html):
 
 ```powershell
@@ -325,7 +325,7 @@ edition with the Desktop development with C++ workload, recommended x64/x86
 MSVC tools and Windows SDK; full Visual Studio IDE is unnecessary. Install
 through Visual Studio Installer and confirm these components there; no 2026
 winget package ID is confirmed, so no winget install command is given here.
-**Validated 2026-10-10:** the native offline gates in §5 passed with the
+**Validated 2026-10-10:** the native offline gates in Section 5 passed with the
 VS 2026 MSVC linker. Live-testing and clean-runtime acceptance remain separate.
 
 Reopen PS7 at the checkout and follow the mise tool route above before
@@ -520,7 +520,7 @@ git status --short
 - [ ] Git settings/origins, LF checkout/attributes, `core.longpaths`, short
   paths, clean status and `git diff --check`; no mass conversion.
 - [ ] Host OS/boot arrangement recorded; do not change the host boot arrangement.
-- [ ] Sandbox availability confirmed before Phase 4 + Win+L guest-only work; the historical 2026-09-30 preflight state is in the [Phase 1 note](changes/archive/windows-phase1-implementation.md), not current proof.
+- [ ] Sandbox availability confirmed before Phase 4 + Win+L guest-only work; the historical 2026-09-30 preflight state is in the [Phase 1 note](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-phase1-implementation.md), not current proof.
 - [ ] Host display topology recorded (see top of this doc); initial owned-window proof may be bounded to one display; multi-monitor acceptance needs a multi-monitor Windows setup. Physical input/display/game acceptance remains pending.
 - [ ] Clean-runtime and independent recovery evidence obtained when a runnable
   Windows spike exists; static CRT/OS imports are supporting, not proof.
@@ -602,7 +602,7 @@ Windows execution result.
 - W5: [WinGet manifests](https://github.com/microsoft/winget-pkgs): [rg MSVC](https://github.com/microsoft/winget-pkgs/tree/master/manifests/b/BurntSushi/ripgrep/MSVC), [jq](https://github.com/microsoft/winget-pkgs/tree/master/manifests/j/jqlang/jq), [yq](https://github.com/microsoft/winget-pkgs/tree/master/manifests/m/MikeFarah/yq), [gh](https://github.com/microsoft/winget-pkgs/tree/master/manifests/g/GitHub/cli).
 - W6: [just Windows installation](https://just.systems/man/en/packages.html), [qsv Windows release assets](https://github.com/dathere/qsv/releases).
 - W7: [Microsoft Coreutils overview](https://learn.microsoft.com/en-us/windows/core-utils/overview), [preview/manager/shell conflicts](https://github.com/microsoft/coreutils), [first release](https://github.com/microsoft/coreutils/releases/tag/v2026.5.29).
-- W8: [Previously used VS 2022 route's workloads/components](https://learn.microsoft.com/en-us/visualstudio/install/workload-component-id-vs-build-tools?view=vs-2022); see §4 for the selected VS 2026 route and its native offline validation.
+- W8: [Previously used VS 2022 route's workloads/components](https://learn.microsoft.com/en-us/visualstudio/install/workload-component-id-vs-build-tools?view=vs-2022); see Section 4 for the selected VS 2026 route and its native offline validation.
 - W9: [VS native command-line environments](https://learn.microsoft.com/en-us/cpp/build/building-on-the-command-line?view=msvc-170).
 - W10: [GitHub hosted runner images/software](https://github.com/actions/runner-images).
 - W11: [Sandbox editions/requirements](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/), [installation](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install), [configuration/isolation/persistence](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file).

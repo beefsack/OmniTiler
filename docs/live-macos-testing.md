@@ -206,12 +206,12 @@ experiment.
   probe budget. Ctrl+C stops this launch wrapper, not the LaunchServices child;
   wait for its bounded teardown before starting another probe. Inspect terminal
   JSON rather than inferring success from wrapper exit status.
-- Working latency-measurement route: [user-run stage-timing captures](changes/macos-responsiveness-investigation.md#user-run-bounded-captures) with `TILER_MACOS_STAGE_TIMING=1`.
+- Working latency-measurement route: [user-run stage-timing captures](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-responsiveness-investigation.md#user-run-bounded-captures) with `TILER_MACOS_STAGE_TIMING=1`.
 - For a main-display blackout after a fullscreen-to-Desktop selection, run `just dev trace` and read the [pinned Mission Control presentation records](../crates/tiler-macos/src/mc_presentation_trace.rs) around the blackout.
   A refused press records its result but starts no sampler. A subsequent
   successful press supersedes the prior sampling window, so correlate
   samples using `press_ms`, not the presence or absence of later log lines.
-- Current [physical procedure](changes/archive/macos-dogfood-hardening.md#user-run-physical-script)
+- Current [physical procedure](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/macos-dogfood-hardening.md#user-run-physical-script)
   covers timeout recovery, manual Space transfers and the same-application
   focus/gap/logging dogfood recheck. Its Carbon delivery step is retired: the
   diagnostic code and `input-register` command have been removed; retain the

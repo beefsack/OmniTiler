@@ -77,8 +77,8 @@ claims. Ours KDE and Ours Windows cite separate adapter keys.
   cross-column rescale); refocus runs nearest-center `give_away_focus`
   on the active strip, exact target TBD (F: missing frame/display
   geometry). `S(S-pan-minimize)` + `S(S-pan-stripwidth)`.
-- Then Ours KDE: delivered offline: B releases allocation, siblings reflow, MRU C focus, session-only restore context; explicit `closed_windows` clears closed slots through core/protocol/KDE, including hidden domains ([rework](../../changes/archive/d23-rework.md)). Native release/frames/focus/close ordering TBD. `S(S-ours-minkde)`.
-- Then Ours Windows: adapter delivered offline 2026-10-13: known minimized rows omit, allocation releases/reflows with MRU and session-only MinimizedSlot. Verified `closed_windows` clears closed slots including automatic hidden-domain fanout; unreadable/rejected observations retain reports ([record](../../changes/archive/windows-d23-restore-close.md)). Former retained-allocation divergence removed. Native frames/focus/close ordering TBD. `S(S-ours-minwin)`.
+- Then Ours KDE: delivered offline: B releases allocation, siblings reflow, MRU C focus, session-only restore context; explicit `closed_windows` clears closed slots through core/protocol/KDE, including hidden domains ([rework](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/d23-rework.md)). Native release/frames/focus/close ordering TBD. `S(S-ours-minkde)`.
+- Then Ours Windows: adapter delivered offline 2026-10-13: known minimized rows omit, allocation releases/reflows with MRU and session-only MinimizedSlot. Verified `closed_windows` clears closed slots including automatic hidden-domain fanout; unreadable/rejected observations retain reports ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-d23-restore-close.md)). Former retained-allocation divergence removed. Native frames/focus/close ordering TBD. `S(S-ours-minwin)`.
 - Variant hook: provisional/TBD (minimize-slot hook, to discuss).
 
 ### R-MNZ-02: native restore of the minimized tile
@@ -132,8 +132,8 @@ claims. Ours KDE and Ours Windows cite separate adapter keys.
   restore issues no focus write, so focus stays at the R-MNZ-01 target,
   exact identity TBD with it (F: same missing geometry).
   `S(S-pan-minimize)`.
-- Then Ours KDE: delivered offline under User 2026-10-13 option (b): best-effort rejoin beside former neighbor, same side/group/index where possible, comparable old share; exact equality is only a fast path. Resize/new windows/other-sibling closes/swaps do not invalidate alone; session-only, no restore focus write. User decision 2026-10-17, option B: forget the source slot on confirmed rehome; later return admitted fresh (shared-core implementation approved, not implemented). COSMIC `3d55cba0` source gate passed ([rework](../../changes/archive/d23-rework.md)). Native slot/share/focus TBD. `S(S-ours-minkde)`.
-- Then Ours Windows: adapter delivered offline 2026-10-13: tiled restore uses shared best-effort neighborhood rejoin; actual resize/swap, admission, sibling-close, bounds/gaps and interleaved-minimize fixtures pass. Observed focus naming restored B keeps prior Engine MRU; reconcile writes no focus. Session-only, native slot/share/focus TBD ([record](../../changes/archive/windows-d23-restore-close.md)). `S(S-ours-minwin)`.
+- Then Ours KDE: delivered offline under User 2026-10-13 option (b): best-effort rejoin beside former neighbor, same side/group/index where possible, comparable old share; exact equality is only a fast path. Resize/new windows/other-sibling closes/swaps do not invalidate alone; session-only, no restore focus write. User decision 2026-10-17, option B: forget the source slot on confirmed rehome; later return admitted fresh (shared-core implementation approved, not implemented). COSMIC `3d55cba0` source gate passed ([rework](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/d23-rework.md)). Native slot/share/focus TBD. `S(S-ours-minkde)`.
+- Then Ours Windows: adapter delivered offline 2026-10-13: tiled restore uses shared best-effort neighborhood rejoin; actual resize/swap, admission, sibling-close, bounds/gaps and interleaved-minimize fixtures pass. Observed focus naming restored B keeps prior Engine MRU; reconcile writes no focus. Session-only, native slot/share/focus TBD ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-d23-restore-close.md)). `S(S-ours-minwin)`.
 - Variant hook: provisional/TBD (restore-slot hook, to discuss).
 
 ### R-MNZ-03: native minimize of a sole workspace window
@@ -182,7 +182,7 @@ claims. Ours KDE and Ours Windows cite separate adapter keys.
   TBD (host). `S(S-pan-minimize)` + `S(S-pan-ws)`; focus queued (H:
   opaque host minimize-focus journey).
 - Then Ours KDE: delivered offline: workspace retained, focus none, stored restore slot via shared core plus KDE sole-minimize null-focus wiring; shared-core-first target met ([decision](../../decisions/window-state.md#fullscreen-and-maximize-overlays)). Exact native occupancy/focus TBD user-owned. `S(S-ours-minkde)`.
-- Then Ours Windows: adapter delivered offline 2026-10-13: sole-minimize observation empty, slot-aware Engine session retained and focus none; verified sole-close report forgets slot before session retirement. Native workspace/focus journey TBD ([record](../../changes/archive/windows-d23-restore-close.md)). `S(S-ours-minwin)`.
+- Then Ours Windows: adapter delivered offline 2026-10-13: sole-minimize observation empty, slot-aware Engine session retained and focus none; verified sole-close report forgets slot before session retirement. Native workspace/focus journey TBD ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-d23-restore-close.md)). `S(S-ours-minwin)`.
 - Variant hook: provisional/TBD (minimized-occupancy hook, to discuss).
 
 #### D23 restore and close-cleanup discriminators (2026-10-13)
@@ -196,12 +196,12 @@ rejoin, otherwise fresh admission (`src/shell/layout/tiling/mod.rs:343-349,
 outcomes below remain TBD; general source behavior is not native evidence.
 Shared-core fixtures: `crates/tiler-core/tests/minimize_restore.rs`;
 production-entry fixtures: `kwin/tests/minimize-close-cleanup-entry.test.ts`;
-[offline evidence](../../changes/archive/d23-rework.md).
+[offline evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/d23-rework.md).
 
 Windows adapter boundary evidence 2026-10-13: actual resize/swap, focus naming
 the restored member, newcomer/sibling close/interleaving, bounds/gaps,
 restart/fallback, hidden iconic refresh and automatic hidden-domain close drain
-pass ([record](../../changes/archive/windows-d23-restore-close.md)). Source-slot
+pass ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-d23-restore-close.md)). Source-slot
 lifetime after send elsewhere is separately TBD in the
 [minimal discriminator](../reference-outcomes.md#d23-best-effort-restore-and-close-discriminators).
 

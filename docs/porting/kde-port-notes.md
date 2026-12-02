@@ -24,7 +24,7 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
   and positive extent cap `1..16384`. Native integers are not scaled again.
   Current ordinary capture: [world-observe.ts](../../kwin/src/world-observe.ts#L302-L326).
   Gesture normalization matches it under the
-  [approved quantization change](../changes/core-interface-review.md#original-backlog-lines-187-193).
+  [approved quantization change](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-187-193).
   Core logical-size scaling is separately defined in the
   [v4 contract](world-contract.md#scale-and-rounding).
 
@@ -62,7 +62,7 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
   foreground, without automatic admission or canonical-memory/session changes.
   Logical cursor and retained-request authority still win. Core/protocol/service
   build, strict clippy, format and 3,336 tests pass; native acceptance stays open.
-  [Current evidence and remaining work](../changes/retained-focus-requests.md#kde-integration-state-2026-11-12).
+  [Current evidence and remaining work](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md#kde-integration-state-2026-11-12).
 
 - Physical output metadata: capture scripting `manufacturer`, `model` and
   `serialNumber` as neutral facts, normalizing native empty strings to
@@ -91,7 +91,7 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
   only when unbound or after `generation-mismatch`; a bound host-deadline timeout
   only re-arms `WaitWorldWake`. Stale generation must reject before identity or
   supersession. The port owes live restart and watchdog recovery checks because
-  of the earlier [stalls](../changes/kde-world-v2-port.md); offline tests do not
+  of the earlier [stalls](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md); offline tests do not
   establish native recovery. This replaces the old same-lifetime rebind rule.
 - Send initial settings before readiness and re-send on change under their
   independent revision rules. Settings never reset the connection. No dedicated
@@ -153,7 +153,7 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
   cannot hot-loop. A 20 s server lease and verified 25 s host-limit watchdog
   recover silent errors/restarts without native events or idle captures. Owner
   auth, generation/producer/nonce fences and bounded dead-waiter cleanup apply.
-  See [B1 evidence](../changes/kde-world-v2-port.md#b1-external-command-wake-delivery-offline-complete).
+  See [B1 evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#b1-external-command-wake-delivery-offline-complete).
 - Actual v2 reply fixtures came from the Rust `world_wire_fixtures` example
   (since removed; the recorded bytes remain);
   retired `logical` workspace fields refuse. The entry-only TS engine harness
@@ -187,7 +187,7 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
   destination identity/members retained and both user switches winning. No view
   is reapplied after the rewind. Only paired core refill desires may actuate;
   the legacy first-remaining-row fallback is deleted. See
-  [B2](../changes/kde-world-v2-port.md#b2-source-view-rewind-during-migration).
+  [B2](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#b2-source-view-rewind-during-migration).
   Omission is not settlement proof. Offline acceptance is not live acceptance.
 
 ## Delivered-baseline inventory (port or delete)
@@ -240,7 +240,7 @@ Native styling (colors, anchoring, artwork) stays native. Every native
 invalidation advance publishes its source counter and refreshes every surface;
 only exact covering paint can reappear. Producing gesture identity isolates
 queued previews across rapid serial changes, and focus/error hides preserve
-ordering evidence. See the [accepted offline outcome](../changes/kde-world-v2-port.md#stage-5-renderer-causal-freshness-accepted-offline-2026-10-27).
+ordering evidence. See the [accepted offline outcome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#stage-5-renderer-causal-freshness-accepted-offline-2026-10-27).
 The gesture cutover replaces the drag oracle with effect-owned identity and
 delivered-Esc capture; terminal recovery remains unaccepted. The unused Rust
 oracle FFI and its build/unsafe-inventory roots are removed. Pager/plasmoid work
@@ -267,12 +267,12 @@ results and gesture settlement intact. Native `windowFullScreenChanged` now
 advances/publishes the same causal witness and refreshes all surfaces on both
 entry and exit. Existing native fullscreen hide-only liveness vetoes remain.
 Windows retains its adapter suspension; macOS native-fullscreen consumption is
-coordination only. See the [contract and outcome](../changes/kde-world-v2-port.md#focused-fullscreen-presentation-suspension-2026-10-27).
+coordination only. See the [contract and outcome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#focused-fullscreen-presentation-suspension-2026-10-27).
 
 ## Host styling on KDE
 
 - Two independent host styling colors, never ring-coupled (see the
-  [generic rule](world-contract-v3.md#8-border-underlay-drop-preview-and-pager)):
+  [generic rule](world-contract.md#presentation-styling-and-delivery-baseline)):
   the active-window ring keeps its existing border color/theme tokens
   (default: live system accent), and the pager focused-window
   highlight gets independent highlight color/theme tokens (default:
@@ -314,7 +314,7 @@ are reproducible via `git show da69c63b:test-fixtures/world-wire/<file>`.)
   A later effect filter plus deferred same-window matching cannot prove which
   terminal it cancels: multiple X events drain in one activation
   (`src/xwayland/xwayland.cpp:382-405`). A single native lifecycle/identity is
-  tentative; the complete source is [parked](../changes/kde-world-v2-port.md#single-source-gesture-investigation-2026-10-26).
+  tentative; the complete source is [parked](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#single-source-gesture-investigation-2026-10-26).
   Never infer Esc from geometry or claim unsupported completion as release.
 - `workspace.cursorPos` (declared in `kwin/src/kwin-globals.d.ts`,
   backed by `src/scripting/workspace_wrapper.h` at the pin) is the
@@ -420,7 +420,7 @@ are reproducible via `git show da69c63b:test-fixtures/world-wire/<file>`.)
   facts prove destination convergence. Immediate Wayland setter readbacks can
   still show the old frame. This is not shown-state, focus-feedback or populated
   selection completion evidence; see the
-  [arrival evidence and limits](../changes/archive/v4-phase2-kde-arrival.md).
+  [arrival evidence and limits](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/v4-phase2-kde-arrival.md).
 
 ## Workspace modes on KDE (user-approved 2026-10-24)
 
@@ -454,7 +454,7 @@ read-only separate-mode warning and a native **Open Virtual Desktops** action.
 The fixed `kcm_kwin_virtualdesktops` page opens without automatically writing
 `kwinrc [Windows] PerOutputVirtualDesktops`; the user owns any change. Native
 all-mode and actual page-opening checks remain TBD; see the
-[outcome](../changes/kde-world-v2-port.md#stage-7-workspace-modes-outcome-2026-10-28).
+[outcome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#stage-7-workspace-modes-outcome-2026-10-28).
 
 ## Approved core changes this port must deliver
 
@@ -487,7 +487,7 @@ all-mode and actual page-opening checks remain TBD; see the
   output rows/within-output ids refuse, while global ids may repeat on outputs.
 - Tentative count clarification: four native-bound occupied workspaces plus
   the existing ordinary trailing spare, not an exactly-four-total exception.
-  [Decision and remaining neutrality concerns](../changes/kde-world-v2-port.md#decisions-and-core-neutrality-concerns)
+  [Decision and remaining neutrality concerns](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#decisions-and-core-neutrality-concerns)
   cover incompatible linked native ordering and empty-creation correlation.
 
 ## Build, check and gate commands
@@ -523,10 +523,10 @@ all-mode and actual page-opening checks remain TBD; see the
   shared fixed predicate and emits strict projected facts. There is no old
   projected-capture fallback. Native role/control normalization, richer app/rule
   capture remain unresolved in
-  [Stage 4](../changes/kde-world-v2-port.md#stage-4-partial-outcome-and-deletion-boundary).
+  [Stage 4](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#stage-4-partial-outcome-and-deletion-boundary).
   Neutral `toggle-workspace-tiling` now resolves mode in core for shortcut and
   tray callers; explicit set remains available. The current
-  [N6 outcome](../changes/kde-world-v2-port.md#n6-core-intents-outcome-and-blocker-2026-10-26)
+  [N6 outcome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#n6-core-intents-outcome-and-blocker-2026-10-26)
   records passing toggle and automatic birth-clear evidence; remaining local-
   fixed focus/keep-above consumers stay unchanged. KDE sends `birthClear:true`;
   missing capability defaults false, preserving native birth ownership on
@@ -537,7 +537,7 @@ all-mode and actual page-opening checks remain TBD; see the
 - B1 command wake and B2 released-source rewind pass offline.
   No passing transport or logical receipt is native settlement evidence.
 - Fractional KWin rounding and native style conversion are adapter-local;
-  [Stage 3 evidence](../changes/kde-world-v2-port.md#stage-3-outcome-2026-10-26)
+  [Stage 3 evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#stage-3-outcome-2026-10-26)
   records the exact frame/client and style formulas and remaining bound gap.
 - No JS/effect warp API exists; cursor-warp stays unsupported on KDE
   even when the core setting is on.

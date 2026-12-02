@@ -15,8 +15,8 @@
   **6.6.6**. No API workaround or ECM bundle was needed. Runtime
   rendering/loading and OBS builds remain unverified.
 - This updates the Ubuntu/Node feasibility assessment in [OBS research](obs.md).
-  Existing [offline packaging evidence](../../changes/archive/release-0.1-offline-packaging.md)
-  and [core-with-Settings evidence](../../changes/archive/release-0.1-core-settings.md)
+  Existing [offline packaging evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/release-0.1-offline-packaging.md)
+  and [core-with-Settings evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/release-0.1-core-settings.md)
   are retained; those builds were not repeated.
 
 ## Native package options and consequences

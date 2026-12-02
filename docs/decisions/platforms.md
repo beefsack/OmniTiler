@@ -5,7 +5,7 @@
 - Why: not recorded.
 - Assumes / revisit if: Windows distribution channel remains selected by most-obvious/unsurprising criterion after research; macOS follows the [0.1 distribution decision](#macos-01-distribution). Develop on native Windows, not VM; retain NixOS/Linux flow. Multi-monitor live work requires multiple displays.
 - Status: active, 2026-09-30; deeper SIP-off tier permanently rejected 2026-11-27.
-- Evidence: [Windows plan](../research/windows-port/plan.md), [macOS kickoff](../changes/archive/macos-port-kickoff.md).
+- Evidence: [Windows plan](../research/windows-port/plan.md), [macOS kickoff](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/macos-port-kickoff.md).
 
 ### Windows safety and sandbox
 - Decision: elevated/admin windows stay unmanaged by default and float in native position while others tile; elevated tiler opt-in may be considered, not default. Phase 1-3 proof runs in native Windows session with owned disposable windows first; Sandbox deferred to Phase 4.
@@ -19,7 +19,7 @@
 - Why: not recorded.
 - Assumes / revisit if: macOS 15 native behavior is unverified until the [required pre-release VM check](macos.md#macos-0-1-scope-and-gate); multi-display on 15 is not proven by that check. Native/private APIs and OS floor remain subject to per-release validation; Homebrew data limitation remains.
 - Status: active, 2026-10-03; floor reaffirmed and release check required 2026-11-27.
-- Evidence: [macOS dev setup](../macos-dev-environment.md#persistent-self-signed-development-identity), [live guide](../live-macos-testing.md), [Phase 0](../changes/macos-phase-0.md).
+- Evidence: [macOS dev setup](../macos-dev-environment.md#persistent-self-signed-development-identity), [live guide](../live-macos-testing.md), [Phase 0](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md).
 
 ### Unified 4-platform 0.1 release scope
 <a id="macos-01-release-scope"></a>
@@ -32,7 +32,7 @@
 - Rejected: deferring GNOME to 0.1.1/0.2 or adopting a permanent SIP-off/Dock scripting-addition tier on macOS (Dock code injection violates [anti-cheat limits](gaming.md#anti-cheat-mechanism-limits) and conflicts with [notarized Developer ID distribution](#macos-01-distribution)).
 - Assumes / revisit if: exact host parity is not presumed. Virtualised safety gates and native release probes are requirements, not observed passes.
 - Status: active, 2026-11-27; unified 4-platform 0.1.0 release approved 2026-12-02 (D8.1).
-- Evidence: User 2026-11-27, User 2026-12-02 (D8.1); [mode review and gated default](../changes/macos-virtualised-workspaces-mode.md); [approved common gates](../changes/windows-0.1-gate-proposal.md#user-decisions).
+- Evidence: User 2026-11-27, User 2026-12-02 (D8.1); [mode review and gated default](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-virtualised-workspaces-mode.md); [approved common gates](../changes/windows-0.1-gate-proposal.md#user-decisions).
 
 ### Risk-based physical acceptance gate (0.1)
 - Decision: Extend KDE's streamlined risk-based physical acceptance battery (D2.3) across all four platforms (KDE, GNOME, Windows, macOS) for `v0.1.0` sign-off (User 2026-12-02, D8.2): mandatory Gaming Verification Battery (Legs G1-G4: static/dynamic anti-cheat audit, borderless + exclusive fullscreen non-interference, measured 60 s CPU/frame-time/scanout baseline, sleep/wake with fullscreen game), sleep/wake/lock recovery, multi-output/hotplug/DPI/scaling transitions, live visual/border/underlay/drag feel, unified `omnitiler-settings` + physical shortcuts, and install/upgrade/uninstall/TCC-survival lifecycle. Automated offline conformance suites and `tiler-live-fixture` cover remaining combinatorics.
@@ -66,4 +66,4 @@
 - Why: not recorded.
 - Assumes / revisit if: Windows package/update channel deferred to Windows release planning and short research refresh.
 - Status: active, 2026-10-10
-- Evidence: [two-output route research](../research/two-output-test-environment.md), [KDE support floor](kde.md#kde-support-floor).
+- Evidence: [two-output route research](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/two-output-test-environment.md), [KDE support floor](kde.md#kde-support-floor).

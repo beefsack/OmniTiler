@@ -7,7 +7,7 @@ delivered locally; KDE Store and GitHub Release publication remain manual.
 
 ## Accepted Documentation Basis
 
-- [Package composition research](../integrated-plasma-structural-feasibility/package-composition.md)
+- [Package composition research](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/integrated-plasma-structural-feasibility/package-composition.md)
   records the KWin script package entrypoint plus its KConfig schema and generic
   KCM UI surface. It also leaves package lifecycle behavior requiring runtime
   confirmation.

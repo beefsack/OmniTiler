@@ -124,7 +124,7 @@ to `omnitiler` at `59572c7`. Findings are source-only, not live tests.
 - These do not qualify as L2 today: parent orientation flip is R-LAY-01
   (delivered `toggle_orientation` op); tiled/floating toggle is REQ-FLT-04
   (`docs/spec/functional-spec.md:179`,
-  [delivery](../changes/archive/windows-workspace-tiling.md)); existing different
+  [delivery](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-tiling.md)); existing different
   per-workspace trees are content differences, not selectable named
   alternatives. Nothing implemented is selectable as L1/L2.
 

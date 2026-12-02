@@ -139,7 +139,7 @@ is the Windows adapter. This is a supported-gate boundary, not a claim
 that every excluded crate necessarily fails to compile on macOS.
 
 The commands below define the intended macOS gate after its v4 port, not a
-current passing result; see the [port's current state](changes/v4-phase3-macos-port.md#current-state-and-rebase-onto-the-current-core-2026-11-23).
+current passing result; see the [port's current state](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase3-macos-port.md#current-state-and-rebase-onto-the-current-core-2026-11-23).
 Earlier native evidence predates the core boundary replacement; retain it as
 history and rerun affected acceptance after porting.
 
@@ -220,7 +220,7 @@ requests private-key access during the build, handle that specific key's
 authorization locally in the system dialog; certificate trust is separate
 from private-key access. Compare the bundle ID and designated requirement
 across rebuilds, then verify Accessibility grant survival separately.
-[Current evidence](changes/macos-phase-0.md).
+[Current evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md).
 
 ### 6. Permissions, TCC resets, and stable identity
 
@@ -317,7 +317,7 @@ tccutil reset ScreenCapture 'io.github.omnitiler.macos.probe'
   implemented but its positive leg awaits Accessibility trust. Independent
   Space restoration and all move/switch effects remain unproven. The AX
   partial-write restoration fix has fault-injection coverage, not live
-  acceptance. [Current evidence](changes/macos-phase-0.md).
+  acceptance. [Current evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md).
 
 ## Verification checklist
 

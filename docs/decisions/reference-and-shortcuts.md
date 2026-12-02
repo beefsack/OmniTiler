@@ -13,21 +13,21 @@
 - Why: tiering reflects reach; COSMIC broad modern reach, xmonad less popular, bspwm declining/X11/older style.
 - Assumes / revisit if: user explicitly revisits selected behavior.
 - Status: active, 2026-10-12
-- Evidence: [user-approved reference tiers](../changes/archive/release-0.1-triage-decisions.md).
+- Evidence: [user-approved reference tiers](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/release-0.1-triage-decisions.md).
 
 ### Functional specification and unresolved work
 - Decision: 2026-10-11 triage D01/D03/D09/D10/D12/D13/D16/D22/D23/D25/D26/D27/D28 became user-decided 2026-10-12. Functional spec remains one file; requirements normative only when selected by recorded decision, otherwise OPEN/PROVISIONAL. Workflows transfer across Linux/Windows/macOS. Add shortest discriminating scenario for each uncovered ambiguity; read source when confident, else leave user's test TBD. Defer GNOME Shell/Mutter/wlroots source pinning and fixture wording (302 residual cells/92 rows; 40 current host-source candidates, 38 PaperWM/2 sway) until a specific decision needs them; not active P1. Defer live-test reference VMs until after 0.1 or tabbed-stack design.
 - Why: not recorded.
 - Assumes / revisit if: compact citations resolve to dated tests, pinned source line ranges or linked docs. Every new reference-WM finding carries its source version inline next to the finding (for example, `i3 4.25.1 src/config.c:229`); older/development evidence remains revision-bound and potentially outdated, with no version inferred from a later checkout. Re-check and relabel existing evidence only when a decision relies on it again. Matrix hook names are provisional, not product commitments. Remove backlog rows tracking only physical checks; keep pending status in change records; removal never implies acceptance. AGENTS.md remains operational guidance.
 - Status: active, 2026-10-10
-- Evidence: [residual ledger](../changes/archive/reference-source-fill-remaining.md).
+- Evidence: [residual ledger](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/reference-source-fill-remaining.md).
 
 ### Windows launcher shortcuts
 - Decision: Default-on Win+B opens the Windows default web browser by system association, never a named browser; Win+T opens Windows Terminal. Browser opens empty `https://` through shell `open`; missing `wt.exe` logs narrowly with no fallback. Use conflict model: Authentic takes over; Compatible disables.
 - Why: Auto-tiler users rely on launch shortcuts.
 - Assumes / revisit if: Notification-area/taskbar-cycling native holders are general knowledge, unverified in repository. KDE counterparts unselected; physical check pending.
 - Status: active, 2026-10-14
-- Evidence: [launcher delivery](../changes/archive/windows-launcher-shortcuts.md).
+- Evidence: [launcher delivery](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-launcher-shortcuts.md).
 
 ### macOS launchers and modifier scope
 - Decision: provide configurable browser and terminal actions, unbound in both Authentic and Compatible; suggest Ctrl+Alt+B and Ctrl+Alt+T respectively. Use the system default browser association. Seed the configurable terminal app with Terminal.app; do not silently fall back if the configured app cannot launch. Do not use Fn/Globe as a tiler modifier in 0.1.
@@ -41,60 +41,60 @@
 - Rejected: maintaining 3-4 divergent platform shortcut catalogs, keeping the dead `bspwm` KDE stub, or hardcoding US shifted symbols for `Shift+1..9`.
 - Assumes / revisit if: no broad shortcut deletion, unverified actions, startup mutation or unauthorized foreign-holder mutation; revisit layout-aware letter remapping post-0.1.
 - Status: active, 2026-10-15; `tiler-core::shortcuts` profiles and physical key-code digits approved 2026-12-02 (D6.3, D6.4, D8.4).
-- Evidence: [KDE conflict model](../changes/kde-shortcut-conflicts.md).
+- Evidence: [KDE conflict model](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-shortcut-conflicts.md).
 
 ### Windows gaming shortcut containment
 - Decision: Windows Authentic defaults; Compatible available. Owned-chord interception is independent of foreground/action eligibility; pressing explicitly bound command, including Win+G while gaming, is user action. Win+L stays opt-in/unproven. Warn on effective Win+G/F11 only when positive incomplete containment is proven (Game Bar package `Registered` or Xbox configuration `Enabled`), plus kept Win+L when runtime opt-in permits unreliable lock override. Unknown/absent/failed probes warn nowhere and show ordinary no-known-conflict text. Disable, rebind-away, Compatible or keyboard takeover-off clears warning; no warning proves containment for any other unproven chord.
 - Why: not recorded.
 - Assumes / revisit if: containment gap parked; mechanism/architecture or registry/policy workaround requires user decision. Probes cheap/cached/off input/tile hot paths; failure never disables tiling. Game safety and capture needs win; no manual acknowledgement or automatic resolution selected. Game Bar editor only adds shortcuts; PowerToys remapping did not suppress them in user tests.
 - Status: active, 2026-10-17
-- Evidence: [Xbox research](../research/windows-port/xbox-shortcut-conflicts.md), [coexistence](../changes/windows-gaming-coexistence.md).
+- Evidence: [Xbox research](../research/windows-port/xbox-shortcut-conflicts.md), [coexistence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md).
 
 ### Windows gaming probe and resolution boundaries
 - Decision: Game Bar requires a positive supported current-user Appx registration query, not capture switches; GamingHomeApp requires a positively present/configured per-user value from an undocumented registry source. Log source and categorical outcome. Every warning surface (tray, badge, detail/actions, binding-list/OS text, preview) follows the positive-only rule. Resolve only opens Gaming Fullscreen settings or Game Bar Settings/app settings and explains capture/widgets loss, managed app-data loss and Store reinstall; navigation is not remediation. No uninstall, registry or policy writes.
 - Why: not recorded.
 - Assumes / revisit if: containment gap and workaround mechanism remain parked for user decision.
 - Status: active, 2026-10-17
-- Evidence: [Xbox research](../research/windows-port/xbox-shortcut-conflicts.md), [coexistence](../changes/windows-gaming-coexistence.md).
+- Evidence: [Xbox research](../research/windows-port/xbox-shortcut-conflicts.md), [coexistence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md).
 
 ### KDE shortcut staging and Force/Revert
 - Decision: KDE stages Keep/Disable and Authentic/Compatible choices in one selection-scoped Apply/Force/Revert flow; ordinary Save isolated. Keep preserves current assignment including custom/empty; Authentic resets canonical catalog, staged until explicit Apply/confirmed Force and consumed only on success. Compatible resets to Keep then disables known/discovered collisions, no replacement or automatic foreign-default restore. Force lists all current conflicts and exact chord/key changes; order blockers then clearable sorted by component/action, status/dialog agree, no truncation. Project actions, Lock Session and authorized System Monitor Meta+Esc are exempt; actual relocation is explained. Force disabled if holder cannot be safely cleared.
 - Why: not recorded.
 - Assumes / revisit if: confirmed Force revalidates owner/images/full holder snapshot, then rereads each holder before write; stale/refusal has zero writes. Persist cleared IDs before mutation; interruption-safe union; Revert restores KDE defaults only for listed non-project IDs, keeps project IDs cleared, retains list on partial failure. Stateless Revert and broad deletion rejected; custom cleared bindings are lost by accepted full-key-set restore.
 - Status: active, 2026-10-17
-- Evidence: [KDE conflict model](../changes/kde-shortcut-conflicts.md), [Apply failure](../changes/archive/kde-shortcut-apply-failure.md).
+- Evidence: [KDE conflict model](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-shortcut-conflicts.md), [Apply failure](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-shortcut-apply-failure.md).
 
 ### Shortcut mutation reliability and required chords
 - Decision: Bind writes per explicit Apply/Force/Revert; serialized background worker reports working status, disables controls, epoch-binds reload staging. No per-call deadlines unless D-Bus hang observed. Remove legacy project identity handling; foreign holders ordinary. Required-chord overrides only through reversible flow, never broad deletion or startup mutation: focus/move arrows replace Quick Tile/Previous-Next Screen; grow arrows replace Switch Window; Meta+G Grid View; Meta+M Monocle; Meta+L relocates Lock to Meta+Esc, with System Monitor sole authorized target occupant.
 - Why: not recorded.
 - Assumes / revisit if: no other foreign occupier authorized, no per-component cleanup path. Lock exemption line omitted if actual keys equal post keys.
 - Status: active, 2026-10-14
-- Evidence: [Apply failure](../changes/archive/kde-shortcut-apply-failure.md).
+- Evidence: [Apply failure](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-shortcut-apply-failure.md).
 
 ### Windows key input and Snap
 - Decision: Windows uses WH_KEYBOARD_LL with vkE8 menu-mask at Win key-up while Win held, consuming only approved catalog chords; RegisterHotKey rejected. Win+L explicit opt-in only and unproven. Take over native Snap by default with visible opt-out; prevent keyboard via hook and mouse via session-only SPI_SETWINARRANGING while tiled, visible Apply/Revert, exact preimage/readback/conditional restore on stop. Snap Layouts flyout/Assist coverage unproven.
 - Why: not recorded.
 - Assumes / revisit if: observed Windows builds require pvParam FALSE with uiParam TRUE; verify on host. Do not claim Win+L reliability.
 - Status: active, 2026-10-01
-- Evidence: [Windows gaming coexistence](../changes/windows-gaming-coexistence.md).
+- Evidence: [Windows gaming coexistence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md).
 
 ### Windows first-run, rebinding and Xbox alternatives
 - Decision: On normal startup without settings, offer native Authentic (default) / Compatible choices explaining Win+G/F11 implications. Acquire owner lease before UI; publish settings by atomic create-if-absent so a file appearing during prompt is never replaced. Graceful stop cancels the pending prompt without publishing and uses ordinary teardown. Each binding supports Keep/Disable/Rebind, separate directional letter/arrow rows and exact modifier arms. Compatible disables known conflicts only, without claiming conflict-free behavior; both presets retain resize defaults because ownership is unverified. Xbox Compatible float/fullscreen use Ctrl+Win+G/F11, Authentic retains Win+G/F11; exact bound Ctrl toggle arms share consumed hold/release behavior. General alternate is authentic chord + Ctrl only if unused; Ctrl+Win+Left/Right/D are counterexamples. No fallback for missing `wt.exe`; browser uses system default with empty `https://` URL.
 - Why: not recorded.
 - Assumes / revisit if: initial rebind target was Win plus only action's existing Shift arm; Alt/Ctrl and unshifted Win+L refused; resize rows initially unavailable and further workspace mappings awaited runtime. Later resize behavior is captured separately. Unsupported workspace actions remain unbound; physical interception/rebind adoption user-owned. Resolve actions navigate only, never remediate. Initial Compatible G/F11 reset-and-disable-without-replacements direction is superseded by Xbox alternatives/positive-warning rule.
 - Status: active, 2026-10-26
-- Evidence: [first-run](../changes/archive/windows-first-run-stop.md), [Xbox conflicts](../research/windows-port/xbox-shortcut-conflicts.md).
+- Evidence: [first-run](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-first-run-stop.md), [Xbox conflicts](../research/windows-port/xbox-shortcut-conflicts.md).
 
 ### Windows keyboard resize bindings
 - Decision: Windows resize uses dedicated Win+Alt grow and Win+Shift+Alt shrink intents, with H/J/K/L and arrow aliases, shared Engine pixel steps matching KDE, and per-binding Keep/Disable/Rebind controls with exact modifier arms. Both presets retain these defaults because OS ownership is unverified. Exact-owner test CLI `resize --direction DIR --mode MODE` uses production fences; it does not bypass the injected hook.
 - Why: not recorded.
 - Assumes / revisit if: physical interception and rebound adoption remain user-owned.
 - Status: active, 2026-10-26
-- Evidence: [keyboard resize](../changes/archive/windows-keyboard-resize.md).
+- Evidence: [keyboard resize](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-keyboard-resize.md).
 
 ### macOS preview presets and native shortcut ownership
 - Decision: explicit Apply only is active (User 2026-11-10): no automatic startup Apply. Preview presets remain tentative: Authentic default consumes exact supported chords; Compatible leaves established unshifted Ctrl+arrow conflicts to macOS. Shift move/Alt resize have no established native holder; local catalogue mirrors supported focus/move/float/grow/shrink/orientation/maximize, unsupported workspace/digit/native-state actions unbound. No persistent symbolic-hotkey writes needed; stop releases ownership. Native shortcut Apply enables Desktop-N through session SkyLight API; Revert conditionally restores exact observed enabled/chord preimages, preserving later edits; private durable backup precedes mutation with OS-released lock. No plist writes.
 - Why: not recorded.
 - Assumes / revisit if: remaining preset/ownership behavior is tentative. Native Apply/readback, fresh-process session-effective state and exact Revert were verified within one login session with unchanged preferences; logout/reboot persistence and native chord delivery remain unverified. Native per-drain holder refusal and first-run setup cost still need verification. This does not establish product workspace actions ready. Settings mutation requires owned preimages and Revert.
 - Status: explicit Apply only active, confirmed 2026-11-10; remainder tentative, 2026-10-16
-- Evidence: User 2026-11-10; [startup Apply removal and offline verification](../changes/archive/macos-explicit-apply.md), including the `startup_performs_no_desktop_holder_mutation` guard and scripted per-drain refusal; [native verification limits](../changes/v4-phase3-macos-port.md#pre-port-review-outcomes-2026-11-10), [macOS dogfood](../changes/macos-dogfood-preview.md), [managed workspaces](../changes/macos-managed-workspaces.md#native-settings-and-occlusion-diagnosis-checkpoint-2026-10-16).
+- Evidence: User 2026-11-10; [startup Apply removal and offline verification](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/macos-explicit-apply.md), including the `startup_performs_no_desktop_holder_mutation` guard and scripted per-drain refusal; [native verification limits](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase3-macos-port.md#pre-port-review-outcomes-2026-11-10), [macOS dogfood](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-dogfood-preview.md), [managed workspaces](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-managed-workspaces.md#native-settings-and-occlusion-diagnosis-checkpoint-2026-10-16).

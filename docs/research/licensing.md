@@ -474,7 +474,7 @@ no license-class restriction beyond accurate manifests.
 This is the historical 2026-10-11 decision, superseded by the current
 [Licensing decision](../decisions/development.md#licensing). The current
 KWin-free source audit is recorded in the
-[native-effect license audit](../changes/archive/native-effect-license-audit.md).
+[native-effect license audit](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/native-effect-license-audit.md).
 The named `oraclepress.h` file and `tiler-kwin-effect-ffi` staticlib crate no
 longer exist.
 
@@ -514,7 +514,7 @@ GPL-2.0-or-later at source level because they include KWin headers;
 
 `deny.toml` allows exactly `Apache-2.0`, `MIT`, `Unicode-3.0` (minimal set
 for section 2.3). The cargo-deny audit and `licenses`/`bans`/`sources` CI gate
-are delivered ([evidence](../changes/archive/licensing-audit-gate.md)).
+are delivered ([evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/licensing-audit-gate.md)).
 Tools are already declared in
 [devenv.nix](../../devenv.nix) (`cargo-deny 0.20.2`, `cargo-about
 0.9.0`, `license_finder 7.2.1`, store-verified). Audit commands:
@@ -584,5 +584,5 @@ unselected Apache texts. Source-archive contract
 tests and both Rust-bearing Nix payload builds pass; distro package extraction
 and future GitHub binary-archive delivery remain unverified, as does hosted CI
 execution.
-[Evidence](../changes/archive/third-party-notices.md).
+[Evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/third-party-notices.md).
 [Decision](../decisions/development.md#licensing), [queue](../backlog.md).

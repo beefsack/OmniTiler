@@ -7,7 +7,7 @@
 - Symptom: native edge-resize mouse delivery is less smooth with the owner.
   WH_MOUSE_LL runs on its installing thread; owner work can delay delivery,
   even when the callback itself is cheap. Actual waiting time is not yet
-  measured; see [latency evidence](../../changes/archive/windows-resize-hook-latency.md).
+  measured; see [latency evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-resize-hook-latency.md).
 - Source locators below are in `crates/tiler-windows/src/`, base `e506350`
   plus the current Windows follow-ups. No shared-core policy change proposed.
 
@@ -25,7 +25,7 @@
 ## Implemented stage 1, 2026-10-12
 
 - Complete A is delivered offline; see the
-  [delivery record](../../changes/archive/windows-input-thread.md) for gates
+  [delivery record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-input-thread.md) for gates
   and pending physical checks. `input_pump.rs` now installs/pumps/unhooks both
   product LL hooks and owns their synchronous classifiers. Owner observation,
   Engine, actuation, all three overlays, tray/settings/trace, SPI and recovery
@@ -74,7 +74,7 @@
   for clean stop. Missing completion retains the process slot. No new recovery
   ledger, generic actor framework or independent owner authority.
 - Native gates, checksum fixtures and scoped agent live carrier/finish/restore
-  evidence are in the [Stage 2 record](../../changes/archive/windows-render-thread.md).
+  evidence are in the [Stage 2 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-render-thread.md).
   Physical visuals, settings/DPI journeys and latency acceptance remain pending.
   Stage 3 single-output evidence follows below; this is not gaming-cost or
   containment acceptance.
@@ -82,7 +82,7 @@
 ## Stage 3 single-output hardening, 2026-10-13
 
 - Combined transport/core stress and retry/teardown seams are delivered;
-  [acceptance record](../../changes/archive/windows-owner-threading-acceptance.md)
+  [acceptance record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-owner-threading-acceptance.md)
   separates native gates, agent live evidence and remaining physical checks.
 - Input stop now caches terminal reports and requires finished successful exit
   as well as hook-release proof. A stalled exit never enters an unbounded join;
@@ -199,7 +199,7 @@ If B-first is preferred, retain those residual input costs explicitly.
 
 ## Gaming relationship and staged delivery
 
-- The [gaming-coexistence alternative](../../changes/windows-gaming-coexistence.md#parked-choices-and-recommendation)
+- The [gaming-coexistence alternative](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md#parked-choices-and-recommendation)
   is unselected for Win+G/F11 containment; [backlog](../../backlog.md) keeps it
   parked. Selection here would be **for latency**, not evidence of containment.
   Record that distinction when target/order is selected; Xbox detection and

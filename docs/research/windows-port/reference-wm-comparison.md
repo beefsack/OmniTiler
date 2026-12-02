@@ -113,7 +113,7 @@ Ours citations are local links labeled `file:lines @ a20e8e8`.
   via frame insets; invalid maps to unknown, never zero:
   [tiling.rs:81-116 @ a20e8e8](https://github.com/beefsack/OmniTiler/blob/a20e8e8/crates/tiler-windows/src/tiling.rs).
   Queries budget 10ms each/40ms per operation:
-  [minimum-size record:53-57 @ a20e8e8](../../changes/archive/windows-minimum-size-hints.md).
+  [minimum-size record:53-57 @ a20e8e8](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-minimum-size-hints.md).
 - Gap/runtime unknown: relative clamping vs declared-minima behavior untested side by side.
 - Recommendation: keep ours; cite as our lead. No adoption.
 
@@ -177,7 +177,7 @@ Ours citations are local links labeled `file:lines @ a20e8e8`.
 - Ours: exact-owner stop file + 5s wait ([lifecycle.rs:99-111 @ a20e8e8](../../../crates/tiler-windows/src/lifecycle.rs)), same-exe watcher with readiness handshake ([product_hide.rs:36-63 @ a20e8e8](../../../crates/tiler-windows/src/product_hide.rs)), reveal on success and error paths with ledger retained on Uncertain ([lifecycle.rs:688-737 @ a20e8e8](../../../crates/tiler-windows/src/lifecycle.rs)).
 - Gap/runtime unknown: reference forced-crash behavior untested; ours already has
   accepted automatic watcher-reveal evidence, not newly retested here
-  [managed-workspace record:60-85,98-123 @ a20e8e8](../../changes/archive/windows-managed-workspaces.md).
+  [managed-workspace record:60-85,98-123 @ a20e8e8](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-managed-workspaces.md).
 - Recommendation: keep ours (strongest identity fencing). Note Glaze border/transparency residue coverage for our overlay story (S).
 
 ## 6. Monitors / mixed DPI

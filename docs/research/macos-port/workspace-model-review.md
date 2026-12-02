@@ -148,7 +148,7 @@ minimized facts must not become a fake parking observation ([decisions][decision
 [win-receipts]: ../../../crates/tiler-windows/src/tiling_sys/world_native_receipts.rs#L22-L86
 [win-diff]: ../../../crates/tiler-windows/src/tiling_sys/world_diff.rs
 [win-capture]: ../../../crates/tiler-windows/src/tiling_sys/world_capture.rs#L949-L979
-[windows-managed]: ../../changes/archive/windows-managed-workspaces.md
+[windows-managed]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-managed-workspaces.md
 [aero-ws]: https://github.com/nikitabobko/AeroSpace/blob/74a1bf17e82d70e0a21945ba04bb4f590bf19f83/Sources/AppBundle/tree/Workspace.swift
 [aero-tray]: https://github.com/nikitabobko/AeroSpace/blob/74a1bf17e82d70e0a21945ba04bb4f590bf19f83/Sources/AppBundle/ui/TrayMenuModel.swift#L26-L70
 [aero-label]: https://github.com/nikitabobko/AeroSpace/blob/74a1bf17e82d70e0a21945ba04bb4f590bf19f83/Sources/AppBundle/ui/MenuBarLabel.swift#L41-L70

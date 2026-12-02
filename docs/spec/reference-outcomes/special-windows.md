@@ -7,7 +7,7 @@ Candidates: R-SPC-01 through R-SPC-05 (transients/modals, splash/utility types, 
 Q2 discriminators R-SPC-06..13 cover fixed-size edge cases. D1-D8 are
 user-selected NORMATIVE (User 2026-10-08; REQ-SPC-04a..h); D1 setting delivered
 offline, D5/D6 delivered offline; D7 remains implementation pending in Ours KDE;
-[offline delivery and review record](../../changes/archive/fixed-size-admission.md).
+[offline delivery and review record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-size-admission.md).
 
 ## New scenarios (GWT; fixtures/actions/discriminators per the approved expansion record)
 
@@ -243,12 +243,12 @@ transient (no dialog flag) is a different fixture and is not claimed.
   keep-above over tiles, unless pre-existing keep-below; pre-existing above
   remains untouched. Fullscreen-game safety wins. World-route implementation
   is offline-tested; unload ownership and exact native/game journey remain
-  open ([record](../../changes/kde-automatic-float-stacking.md)). Predicate validation remains [here](../../../kwin/tests/fixed-size-predicate.test.ts); world-route classification is covered by [world-bytes](../../../kwin/tests/world-bytes.test.ts).
+  open ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-automatic-float-stacking.md)). Predicate validation remains [here](../../../kwin/tests/fixed-size-predicate.test.ts); world-route classification is covered by [world-bytes](../../../kwin/tests/world-bytes.test.ts).
 - Then Ours Windows: E floats automatically outside the tile tree with no
   admitted-client geometry/focus/stacking/keep-above writes. Windows adapter
   and retained Engine fixtures delivered offline 2026-10-11, prerequisite
   `a41fcb5` plus runtime delivery; native hints/game journey TBD.
-  `S(S-ours-spc-win)`; [record](../../changes/archive/windows-fixed-size-admission.md).
+  `S(S-ours-spc-win)`; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md).
 - Variant hook: NORMATIVE D1/D8 (User 2026-10-08; delivered offline).
   KDE `fixedSizePredicate=both-axes-fixed` default (`Width and height both fixed`,
   tooltip COSMIC) or `either-axis-fixed` (`Width or height fixed`, tooltip
@@ -380,12 +380,12 @@ All fresh variants below reset the client and WM state independently.
   leg has no reference-WM outcome claim. Delivered offline 2026-10-08;
   [shared Q2 fixtures](../../../crates/tiler-core/src/fixed_size_admission_tests.rs),
   [KDE predicate fixtures](../../../kwin/tests/fixed-size-predicate.test.ts),
-  [D1 record](../../changes/archive/admission-and-move-settings.md). Native TBD.
+  [D1 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/admission-and-move-settings.md). Native TBD.
 - Then Ours Windows: both variants tile under `both-axes-fixed` and float
   under `either-axis-fixed`; live changes affect subsequent admissions only,
   without rebuilding retained classifications. Offline 2026-10-11, prerequisite
   `a41fcb5` plus runtime delivery; native UI/hints TBD.
-  [Record](../../changes/archive/windows-fixed-size-admission.md).
+  [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md).
 - Variant hook: NORMATIVE whole-size default or either-axis setting
   (User 2026-10-08); functional IDs delivered offline.
 
@@ -475,7 +475,7 @@ All fresh variants below reset the client and WM state independently.
   tracks retain zero per axis through frame conversion and use the shared
   predicate. Offline 2026-10-11, prerequisite `a41fcb5` plus runtime delivery;
   retained classifications survive predicate changes. Native representation
-  TBD. [Item 17 record](../../changes/archive/windows-per-axis-zero-predicate.md).
+  TBD. [Item 17 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-per-axis-zero-predicate.md).
 - Variant hook: NORMATIVE whole-size equality vs meaningful-bound
   normalization (User 2026-10-08).
 
@@ -547,7 +547,7 @@ All fresh variants below reset the client and WM state independently.
   automatic fixed floats remain floating after losing hints. Current min/max
   hints use shared projection/clamp policy (maximums accept explained clamps,
   never redistribute shares). Offline 2026-10-11;
-  [record](../../changes/archive/windows-fixed-size-admission.md). Native frames/focus TBD.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md). Native frames/focus TBD.
 - Variant hook: NORMATIVE admission-only vs dynamic classification
   (User 2026-10-08).
 
@@ -611,7 +611,7 @@ All fresh variants below reset the client and WM state independently.
   observations, hide/scope and workspace re-adoption. Only tile wins over known
   automatic fixed origin persist the tile marker; repeated generic non-fixed
   unfloats do not. Offline 2026-10-11;
-  [record](../../changes/archive/windows-fixed-size-admission.md). Native journeys TBD.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md). Native journeys TBD.
 - Variant hook: NORMATIVE explicit intent vs automatic fixed
   classification (User 2026-10-08).
 
@@ -695,12 +695,12 @@ All fresh variants below reset the client and WM state independently.
   fixed automatic float slotless; native unmaximize stays floating.
   Explicit user tile overrides retain Q3 R-MAX-03's reserved-slot route.
   Implemented offline 2026-10-08 ([shared Q2 fixtures](../../../crates/tiler-core/src/fixed_size_admission_tests.rs));
-  [D5/D6 record](../../changes/archive/fixed-size-exit-and-enable.md). Native TBD.
+  [D5/D6 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-size-exit-and-enable.md). Native TBD.
 - Then Ours Windows: fixed birth keeps a slotless floating base beneath
   maximize under both `core.born_maximized` values; unmaximize stays floating.
   Enable rechecks current hints. Fixed-origin explicit overrides instead keep
   a reserved tiled overlay, including hint loss (tentative Windows routing).
-  Offline 2026-10-11; [record](../../changes/archive/windows-fixed-size-admission.md).
+  Offline 2026-10-11; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md).
   Native launch/restore and game no-touch TBD; ordinary non-fixed routes unchanged.
 - Variant hook: NORMATIVE fixed-float base vs Q3 reserved tiled base
   (User 2026-10-08).
@@ -820,12 +820,12 @@ All fresh variants below reset the client and WM state independently.
   Implemented offline 2026-10-09
   ([shared Q2 fixtures](../../../crates/tiler-core/src/fixed_size_admission_tests.rs),
   [world born-maximized fixtures](../../../kwin/tests/world-born-maximized.test.ts)),
-  [record](../../changes/archive/fixed-size-exit-and-enable.md); native game/restore journey TBD.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-size-exit-and-enable.md); native game/restore journey TBD.
 - Then Ours Windows: first born-fullscreen exit uses current hints/predicate:
   fixed floats without target writes; unknown/non-fixed tiles. A committed
   first exit consumes its lifetime mark; repeated toggles and previously
   automatic floats preserve admission identity. Offline 2026-10-11, production
-  assembly/stamped Engine fixtures; [record](../../changes/archive/windows-fixed-size-admission.md).
+  assembly/stamped Engine fixtures; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md).
    Native/game journey TBD; borderless-game inference unchanged.
    User 2026-10-12 explicitly confirms leaving fullscreen including borderless
    uses ordinary admission/tiling subject to D5 fixed/intentional exceptions.
@@ -837,7 +837,7 @@ All fresh variants below reset the client and WM state independently.
     Win+F11 exit tiles. Every Win+F11 raised the known parked Xbox prompt.
     App-native/born-after-start/borderless, fixed/game/DPI/multi-output and
     later automatic-retirement physical acceptance remain TBD
-   ([record](../../changes/archive/windows-fullscreen-exit-acceptance.md)).
+   ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fullscreen-exit-acceptance.md)).
 - Variant hook: NORMATIVE first normal admission vs fullscreen restore
   identity (User 2026-10-08; first-exit classification delivered offline).
 
@@ -926,12 +926,12 @@ All fresh variants below reset the client and WM state independently.
   with the legacy route); [shared Q2 fixtures](../../../crates/tiler-core/src/fixed_size_admission_tests.rs)
   and the archive record stand; world-route enable re-verification and
   native release/placement TBD.
-  [record](../../changes/archive/fixed-size-exit-and-enable.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-size-exit-and-enable.md).
 - Then Ours Windows: every candidate is freshly classified at enable, including
   floating-workspace arrivals and changed ordinary hints/predicate; fixed stays
   slotless automatic float, non-fixed tiles, explicit tile/intentional/sticky
   intent survives. D4 latches and ordinary pins reset only on confirmed release.
-  Offline 2026-10-11; [record](../../changes/archive/windows-fixed-size-admission.md).
+  Offline 2026-10-11; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md).
   Native release/restore TBD; intentional C also reuses R-FLT-04 evidence.
 - Variant hook: NORMATIVE automatic vs intentional float identity at
   workspace enable (User 2026-10-08; check-every-window delivered offline).
@@ -974,7 +974,7 @@ All fresh variants below reset the client and WM state independently.
   Hyprland refusal-free explicit toggle plus pending-maximize-at-map; i3
   whole-tree restart placeholders plus `floating_disable` surviving later
   observation; sway explicit `container_set_floating` surviving observation
-  ([findings](../../research/fixed-override-born-maximized.md)).
+  ([findings](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/fixed-override-born-maximized.md)).
 - Observe: fixed classification at adoption vs open-only classification;
   previous explicit tile override vs recomputed automatic identity.
   Reference outcomes for the unavailable-store variant are TBD.
@@ -1057,7 +1057,7 @@ All fresh variants below reset the client and WM state independently.
   first replies; partial omission retains membership.
   Legacy v1 without tile reads compatibly empty for overrides; degraded reads
   log and proceed empty, both recompute fixed E to untouched float.
-  Native owner journey TBD; [D7 record](../../changes/archive/fixed-window-tile-override-restart.md).
+  Native owner journey TBD; [D7 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-window-tile-override-restart.md).
 - Then Ours Windows: startup recomputes automatic fixed origin; matched
   `OmniTiler.TileOverride.v1` hydrates fixed-origin tile intent before automatic
   classification on visible and retained/maximized lifetimes, including hint
@@ -1065,7 +1065,7 @@ All fresh variants below reset the client and WM state independently.
   clears it, absent/corrupt/mismatched identity recomputes without hold/retry.
   Offline 2026-10-11; owned message-only marker readback/retained hydration
   fixtures cover both born modes with no Engine commit or native frame/style
-  writes. [Record](../../changes/archive/windows-fixed-size-admission.md).
+  writes. [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md).
   Ordinary-app restart/native discriminator outcomes remain TBD.
 - Variant hook: NORMATIVE admission/adoption scope (User 2026-10-08);
   explicit identity persistence is separately selected by R-RST-01,

@@ -85,7 +85,7 @@ ancestry claims. Ours cells cite Engine + adapter source at `9241c94`
   and vertical grow passed; Settings Keep/Disable/Rebind Apply/Revert passed.
   Physical chord interception/rebound adoption and native minima-floor
   exhaustion remain user-owned. `S(S-ours-winbind)`;
-  [record](../../changes/archive/windows-keyboard-resize.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-keyboard-resize.md).
 - Variant hook: provisional/TBD (no suitable existing hook; V-FLOAT-REFLOW
   covers float-removal reflow, not keyboard resize).
 
@@ -142,7 +142,7 @@ ancestry claims. Ours cells cite Engine + adapter source at `9241c94`
   retained-Engine edge/cross-axis no-mutation fixtures passed; agent-observed
   CLI left/top outer-edge `unchanged` with bit-identical native rects.
   Physical chord journey pending. `S(S-ours-winbind)`;
-  [record](../../changes/archive/windows-keyboard-resize.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-keyboard-resize.md).
 - Variant hook: provisional/TBD.
 
 ### R-RSZ-03: nested resize scope (nearest split vs ancestor)
@@ -186,7 +186,7 @@ ancestry claims. Ours cells cite Engine + adapter source at `9241c94`
   base `f794cf9` + delivery commit; Windows retained-Engine adjacent-share
   fixtures passed. Exact nested native fixture and physical chord journey
   remain TBD. `S(S-ours-resize)` + `S(S-ours-winbind)`;
-  [record](../../changes/archive/windows-keyboard-resize.md).
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-keyboard-resize.md).
 - Variant hook: provisional/TBD.
 
 ### R-RSZ-04: equalize/balance once

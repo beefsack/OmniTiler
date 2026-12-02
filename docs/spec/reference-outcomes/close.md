@@ -346,7 +346,7 @@ is the observation-driven proposal, never the native verb.
 - Then Ours KDE: Engine removes the tile with desired focus A;
   portables keep overlays tiled so no restore exists; delivered offline with
   exact full-domain survivor geometry plus focus; native overlay cleanup TBD,
-  user-owned ([record](../../changes/archive/kde-fullscreen-activation-and-send.md)).
+  user-owned ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-fullscreen-activation-and-send.md)).
   `S(S-ours-close)`; selected removal plus survivor refill/focus
   (User 2026-10-12 D01 / CLOSE-05 (a), [decision](../../decisions/layout-and-admission.md#placement-and-minimums)); queued.
 - Then Ours Windows: same Engine removal and desired focus A; native

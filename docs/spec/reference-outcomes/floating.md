@@ -166,7 +166,7 @@ Column legs below use separately stated column Givens with the same identities a
   out drops its column with no survivor rescale). `S(S-pan-flt)` +
   `S(S-pan-stripwidth)`.
 - Then Ours KDE: TBD (Engine removal reflow not checked here); selected User 2026-10-12 D22 (a) target: floating out a tile leaves survivors in the same relative proportions (this fixture: float A, B/C become 60/40); no setting ([User 2026-10-12 D22](../../decisions/window-state.md#fullscreen-and-maximize-overlays)). Verification-only per gap assessment at `fafcd31` (`cosmic_v1.rs:175-198`, `session.rs:2398-2399`, revision-bound); native reflow live check pending; exact native frames TBD
-- Then Ours Windows: same selected D22 (a) target; shared survivor-share preservation receives verification-only disposition 2026-10-13 ([record](../../changes/archive/windows-item22-verification.md)); exact native reflow/frames TBD, no physical check performed
+- Then Ours Windows: same selected D22 (a) target; shared survivor-share preservation receives verification-only disposition 2026-10-13 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-item22-verification.md)); exact native reflow/frames TBD, no physical check performed
 - Variant hook: V-FLOAT-REFLOW.
 
 <a id="scrolling-backfill-additive-existing-wide-tables-above-unchanged"></a>
@@ -209,8 +209,8 @@ Column legs below use separately stated column Givens with the same identities a
 - Then paneru: no-counterpart (no workspace-wide float conversion verb;
   `Manage` is per-window and the tier flip is focus-only).
   `S(S-pan-cmds)`.
-- Then Ours KDE: floating/tiled user-confirmed, no-write release/fresh fit selected `D(D-dec-ww)`; C exception preserved by actual Engine regression, physical row TBD [record](../../changes/archive/windows-workspace-tiling.md)
-- Then Ours Windows: native move/new-window/frame preservation, release/fresh fit, independent border and floating drag underlay/preview suppression proven synthetically; C exception preserved by actual Engine regression, physical row TBD [record](../../changes/archive/windows-workspace-tiling.md)
+- Then Ours KDE: floating/tiled user-confirmed, no-write release/fresh fit selected `D(D-dec-ww)`; C exception preserved by actual Engine regression, physical row TBD [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-tiling.md)
+- Then Ours Windows: native move/new-window/frame preservation, release/fresh fit, independent border and floating drag underlay/preview suppression proven synthetically; C exception preserved by actual Engine regression, physical row TBD [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-tiling.md)
 - Variant hook: V-WS-TILING.
 
 <a id="r-flt-05-backfill-restart-with-a-sticky-float-scrolling"></a>
@@ -252,7 +252,7 @@ Column legs below use separately stated column Givens with the same identities a
 - Then paneru: TBD (host sticky journey plus restart carry both
   untraced). `S(S-pan-cmds)`; queued.
 - Then Ours KDE: source adopts surviving native sticky as unknown-origin sticky float; Q3 leaves this behavior and un-stick semantics unchanged. Confirmed adopted-sticky-off ordinary intent now survives the next owner restart through membership-only persistence (user decisions 2026-10-08, delivered offline; D7 tile-override persistence pending), covered by [world entry restart fixtures](../../../kwin/tests/world-entry.test.ts). `S(S-ours-sticky-restart)` + `D(D-sticky)` baseline; exact native restart/visibility journey TBD
-- Then Ours Windows: namespaced window-lifetime markers re-adopt sticky as sticky, preserving either pre-sticky origin without hydration native writes. Agent-observed 2026-10-11, base `e48aed1` plus delivery commit: both origins survive two graceful restarts and remain visible at the same frame on WS2; ordinary intentional float/tile hide. [Revision-bound gates/live evidence](../../changes/archive/windows-restart-intent.md). Native 2026-10-17: six protected mixed restarts preserve both sticky origins and ordinary float frames through first-observation fixed-anchor `duplicate-window`, with zero tiled writes and next-observation adoption; Windows-only observation holds are rebuilt from validated markers/lifetimes, not durable state. [Repair and limits](../../changes/archive/windows-restart-hydration-rejection.md). Post-restart un-stick outcomes are recorded observations only and remain TBD; physical input/app dogfood user-owned. `S(S-ours-sticky-restart)` + `D(D-sticky)` baseline consumption superseded.
+- Then Ours Windows: namespaced window-lifetime markers re-adopt sticky as sticky, preserving either pre-sticky origin without hydration native writes. Agent-observed 2026-10-11, base `e48aed1` plus delivery commit: both origins survive two graceful restarts and remain visible at the same frame on WS2; ordinary intentional float/tile hide. [Revision-bound gates/live evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-restart-intent.md). Native 2026-10-17: six protected mixed restarts preserve both sticky origins and ordinary float frames through first-observation fixed-anchor `duplicate-window`, with zero tiled writes and next-observation adoption; Windows-only observation holds are rebuilt from validated markers/lifetimes, not durable state. [Repair and limits](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-restart-hydration-rejection.md). Post-restart un-stick outcomes are recorded observations only and remain TBD; physical input/app dogfood user-owned. `S(S-ours-sticky-restart)` + `D(D-sticky)` baseline consumption superseded.
 - Variant hook: V-STICKY-SCOPE.
 
 <a id="r-flt-06-backfill-float-toggle-over-a-maximized-window-scrolling"></a>
@@ -304,8 +304,8 @@ Column legs below use separately stated column Givens with the same identities a
   journey (still TBD); no paneru-native maximized leg exists (`Operation`
   has no maximize verb and no zoom AX read, so the toggle has no native
   subject). `S(S-pan-cmds)` + `S(S-pan-axfs)`; journey queued.
-- Then Ours KDE: B9 delivered offline 2026-10-09: one native maximize clear under the existing echo fence; fresh exact-ref observation must show clear before the ordinary fresh-admission dispatch and geometry writes. Carries the restored frame, not the maximized frame; refused/unobserved/raced clear logs a narrow refusal, preserves float intent and allows a later press. Real Planner ordinary/fixed fixtures and shared-core pre/post-clear regression pass; fixed unfloat commits the existing explicit tile override. [Record](../../changes/archive/maximized-intentional-unfloat.md); native frame/focus journey TBD.
-- Then Ours Windows: B9 delivered offline 2026-10-12: ordinary maximized unfloat holds the exact lifetime, issues one nonactivating clear, observes clear and fresh-admits using the restored frame. Agent-observed native 2026-10-12, scoped Notepad/Paint, base `e506350` plus combined Windows changes: exact-owner float CLI on maximized Paint clears, observes clear before geometry, fresh-tiles with focus retained; both tile readbacks match and subsequent reconcile applies zero writes. Refused/unobserved/raced clear retains float intent and permits a later press, covered offline. Scripted seams pin lifetime/focus/domain/fullscreen races and fixed D3/D7 overrides; native failure/race, marker/restart and physical-feel/game/DPI/multi-output remain TBD. [Record](../../changes/archive/windows-maximized-intentional-unfloat.md).
+- Then Ours KDE: B9 delivered offline 2026-10-09: one native maximize clear under the existing echo fence; fresh exact-ref observation must show clear before the ordinary fresh-admission dispatch and geometry writes. Carries the restored frame, not the maximized frame; refused/unobserved/raced clear logs a narrow refusal, preserves float intent and allows a later press. Real Planner ordinary/fixed fixtures and shared-core pre/post-clear regression pass; fixed unfloat commits the existing explicit tile override. [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/maximized-intentional-unfloat.md); native frame/focus journey TBD.
+- Then Ours Windows: B9 delivered offline 2026-10-12: ordinary maximized unfloat holds the exact lifetime, issues one nonactivating clear, observes clear and fresh-admits using the restored frame. Agent-observed native 2026-10-12, scoped Notepad/Paint, base `e506350` plus combined Windows changes: exact-owner float CLI on maximized Paint clears, observes clear before geometry, fresh-tiles with focus retained; both tile readbacks match and subsequent reconcile applies zero writes. Refused/unobserved/raced clear retains float intent and permits a later press, covered offline. Scripted seams pin lifetime/focus/domain/fullscreen races and fixed D3/D7 overrides; native failure/race, marker/restart and physical-feel/game/DPI/multi-output remain TBD. [Record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-maximized-intentional-unfloat.md).
 - Discriminating variants: [R-FLT-06 readings](../reference-outcomes.md#r-flt-06-readings); unsupported reference/native outcomes remain TBD.
 - Variant hook: V-FLOAT-GEO / V-MAX-MODEL.
 
@@ -349,7 +349,7 @@ Column legs below use separately stated column Givens with the same identities a
 - Then paneru: A; F is off-strip so never a strip peer for the West
   step. `S(S-pan-cmds)` + `S(S-pan-focus)` + `S(S-pan-flt)`.
 - Then Ours KDE: KDE/Windows: A; ordinary/sticky F has no tile leaf, hence never a target; unchanged, KDE regression `D(D-float-nav)` + `S(S-ours-flt-target)`
-- Then Ours Windows: A; tile-origin Engine focus still excludes ordinary/sticky floats. Adapter candidate exclusion and existing Engine navigation regressions pass offline 2026-10-12, base `e506350`; item-10 ordinary physical focus/half-snaps user-accepted 2026-10-12, scoped normal owner, single-output Notepad/Paint, combined Windows deliveries. Exact tile-origin fixture native TBD; [record](../../changes/archive/windows-floating-directional-navigation.md).
+- Then Ours Windows: A; tile-origin Engine focus still excludes ordinary/sticky floats. Adapter candidate exclusion and existing Engine navigation regressions pass offline 2026-10-12, base `e506350`; item-10 ordinary physical focus/half-snaps user-accepted 2026-10-12, scoped normal owner, single-output Notepad/Paint, combined Windows deliveries. Exact tile-origin fixture native TBD; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-floating-directional-navigation.md).
 - Variant hook: V-FLOAT-FOCUS.
 
 <a id="r-flt-08-backfill-float-origin-focus-miss-scrolling"></a>
@@ -391,7 +391,7 @@ Column legs below use separately stated column Givens with the same identities a
   only, and with no other float there is no target and no tile
   fallback. `S(S-pan-cmds)` + `S(S-pan-flt)`.
 - Then Ours KDE: F retained, no local float or adjacent output, tiles excluded; ordinary/sticky same; offline `D(D-float-nav)`, live TBD
-- Then Ours Windows: F retained on local miss, ordinary/sticky same; no workspace cycling or cross-output actuation (item 5 gap). Offline 2026-10-12, base `e506350`: selection/candidate/Engine fixtures pass. Ordinary float-origin physical focus user-accepted 2026-10-12 under R-FLT-07's conditions; exact miss native fixture remains TBD; [record](../../changes/archive/windows-floating-directional-navigation.md).
+- Then Ours Windows: F retained on local miss, ordinary/sticky same; no workspace cycling or cross-output actuation (item 5 gap). Offline 2026-10-12, base `e506350`: selection/candidate/Engine fixtures pass. Ordinary float-origin physical focus user-accepted 2026-10-12 under R-FLT-07's conditions; exact miss native fixture remains TBD; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-floating-directional-navigation.md).
 - Variant hook: V-FLOAT-FOCUS.
 
 <a id="r-flt-09-backfill-float-origin-focus-toward-a-farther-float-scrolling"></a>
@@ -435,7 +435,7 @@ Column legs below use separately stated column Givens with the same identities a
   1950, positive-delta nearest); tiles excluded. `S(S-pan-cmds)` +
   `S(S-pan-flt)`.
 - Then Ours KDE: G by top-left x delta; ordinary/sticky share candidates, nearer B excluded; offline `D(D-float-nav)`, live TBD
-- Then Ours Windows: G selected by top-left x delta; sticky-first single race, nearer tiles excluded; visible non-home sticky and retained maximized float targets participate. Offline 2026-10-12, base `e506350`, axis/tie/candidate fixtures. Float-origin Win+arrow focus physically user-accepted 2026-10-12 under R-FLT-07's conditions; exact tie/non-home sticky/game/DPI/multi-output TBD. Observed-before-retained tie order approved User 2026-10-14, current order kept ([decision](../../decisions/window-state.md#fullscreen-and-maximize-overlays)); no comparable reference majority; [record](../../changes/archive/windows-floating-directional-navigation.md).
+- Then Ours Windows: G selected by top-left x delta; sticky-first single race, nearer tiles excluded; visible non-home sticky and retained maximized float targets participate. Offline 2026-10-12, base `e506350`, axis/tie/candidate fixtures. Float-origin Win+arrow focus physically user-accepted 2026-10-12 under R-FLT-07's conditions; exact tie/non-home sticky/game/DPI/multi-output TBD. Observed-before-retained tie order approved User 2026-10-14, current order kept ([decision](../../decisions/window-state.md#fullscreen-and-maximize-overlays)); no comparable reference majority; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-floating-directional-navigation.md).
 - Variant hook: V-FLOAT-FOCUS.
 
 <a id="r-flt-10-backfill-semantic-float-move-scrolling"></a>
@@ -483,7 +483,7 @@ Column legs below use separately stated column Givens with the same identities a
   falls through to another display. `S(S-pan-move)` + `S(S-pan-swap)` +
   `S(S-pan-swap-peer)` + `S(S-pan-flt)`.
 - Then Ours KDE: right-half `(1280,0,1280,1440)`, remains floating/focused, sticky same; signal/reconcile retention regression `D(D-float-nav)`, live TBD
-- Then Ours Windows: right-half `(1280,0,1280,1440)` in the zero-gap fixture; ordinary/sticky remain floating and focused. One guarded geometry write; incompatible declared sizes refuse, no client-clamp reassertion. Offline arithmetic/constraints/reconcile fixtures 2026-10-12, base `e506350`. Win+Shift+arrow half-snaps physically user-accepted 2026-10-12 under R-FLT-07's conditions; exact zero-gap readback/sticky/fixed/clamp/preset/game/DPI/multi-output TBD; [record](../../changes/archive/windows-floating-directional-navigation.md).
+- Then Ours Windows: right-half `(1280,0,1280,1440)` in the zero-gap fixture; ordinary/sticky remain floating and focused. One guarded geometry write; incompatible declared sizes refuse, no client-clamp reassertion. Offline arithmetic/constraints/reconcile fixtures 2026-10-12, base `e506350`. Win+Shift+arrow half-snaps physically user-accepted 2026-10-12 under R-FLT-07's conditions; exact zero-gap readback/sticky/fixed/clamp/preset/game/DPI/multi-output TBD; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-floating-directional-navigation.md).
 - Variant hook: V-FLOAT-SNAP.
 
 <a id="r-flt-11-backfill-second-float-move-and-snap-state-scrolling"></a>
@@ -523,7 +523,7 @@ Column legs below use separately stated column Givens with the same identities a
   as R-FLT-10 with no snap state in the swap path. `S(S-pan-move)` +
   `S(S-pan-swap)` + `S(S-pan-swap-peer)` + `S(S-pan-flt)`.
 - Then Ours KDE: top half `(0,0,2560,720)`, remains floating/focused, sticky same; stateless subset tested `D(D-float-nav)`; stateful transitions deferred, live TBD
-- Then Ours Windows: top half `(0,0,2560,720)` after Right then Up in the zero-gap fixture; repeats request the same half. Stateless arithmetic/reconcile covered offline 2026-10-12, base `e506350`. Item-10 half-snaps physically user-accepted 2026-10-12 under R-FLT-07's conditions; exact repetition/zero-gap/sticky fixture TBD. Quarter/maximize/outward-transfer states deferred; [record](../../changes/archive/windows-floating-directional-navigation.md).
+- Then Ours Windows: top half `(0,0,2560,720)` after Right then Up in the zero-gap fixture; repeats request the same half. Stateless arithmetic/reconcile covered offline 2026-10-12, base `e506350`. Item-10 half-snaps physically user-accepted 2026-10-12 under R-FLT-07's conditions; exact repetition/zero-gap/sticky fixture TBD. Quarter/maximize/outward-transfer states deferred; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-floating-directional-navigation.md).
 - Variant hook: V-FLOAT-SNAP.
 
 ## New scenarios (GWT; fixtures/actions/discriminators per the approved expansion record)
@@ -621,7 +621,7 @@ applicable unknowns are queued, evidenced absent verbs are not.
   untouched. Focused fullscreen-game safety overrides project-owned above.
   Relative F/G order remains host-owned, not a new raise/lower verb.
   World-route implementation is offline-tested; unload ownership and final
-  native acceptance remain open ([record](../../changes/kde-automatic-float-stacking.md)).
+  native acceptance remain open ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-automatic-float-stacking.md)).
 - Then Ours Windows: focusing F actuates focus (`actuate_focus` /
   `SetForegroundWindow` path) while admitted floats sit in the topmost
   band with order by placement/activation; relative order TBD. Lower has

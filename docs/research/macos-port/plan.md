@@ -1,7 +1,7 @@
 # macOS port: tier-2 implementation plan
 
 Status: scoped tap tiling live-proven, full input matrix pending, 2026-10-15.
-The [scoped-tile record](../../changes/macos-scoped-tile.md) carries current
+The [scoped-tile record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-scoped-tile.md) carries current
 local gates, signed-artifact identity, native tiling/input/cleanup evidence and
 the remaining physical Carbon/OS-timeout-notification checks. The tentative
 selected SLPS + NSWorkspace + direct-app-AX oracle replaces systemwide AX as a
@@ -16,9 +16,9 @@ delivery through the explicit tap now passes synthetic native-pipeline tests;
 Space mutations remain outside scoped tiling. Carbon registration passes but
 physical delivery remains pending; exact tap suppression, passthrough, explicit
 fresh-guard re-arm, hard lifetime, scoped reflow and stop/kill readbacks pass.
-The [active record](../../changes/macos-phase-0.md) and
+The [active record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md) and
 [setup runbook](../../macos-dev-environment.md) carry the current evidence.
-The [Phase 1 threading skeleton](../../changes/macos-phase-1-skeleton.md)
+The [Phase 1 threading skeleton](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-1-skeleton.md)
 now drives the existing shared Engine offline: engine/input/per-app AX owners,
 native thread-affine observer seam, typed observations/actuation/focus, bounded
 stop/reap and structured logs. Failure fixtures prove isolation and lifecycle
@@ -72,10 +72,10 @@ inference/plan, not source), UNKNOWN (not established).
   visibility-only ledger cannot be copied unchanged; a Mac restore preimage
   must carry geometry.
 
-Evidence: [workspaces](../../changes/archive/windows-managed-workspaces.md),
-[latency](../../changes/archive/windows-workspace-action-latency.md),
-[minimum sizes](../../changes/archive/windows-minimum-size-hints.md),
-[send fix](../../changes/archive/windows-send-split-axis.md) and the Windows
+Evidence: [workspaces](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-managed-workspaces.md),
+[latency](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-action-latency.md),
+[minimum sizes](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-minimum-size-hints.md),
+[send fix](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-send-split-axis.md) and the Windows
 border/underlay/maximise/fullscreen/float/sticky archive records. Shipped
 Windows slices still have user-owned physical and multi-output checks;
 their delivery is not evidence of macOS capability.
@@ -104,7 +104,7 @@ does not advance these pins or their line citations.
 
 ### Phase 0 local evidence (2026-10-14)
 
-The [active change](../../changes/macos-phase-0.md) records the partial
+The [active change](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md) records the partial
 milestone and exact continuation. Read-only SLS enumeration returned a display,
 its Space list and matching current Space. Secure Input reported inactive.
 The signed bundle is AX-trusted when launched through LaunchServices; direct
@@ -669,7 +669,7 @@ and parking is a possible later user setting, not initial scope.
   [native_window.rs](https://github.com/glzr-io/glazewm/blob/5709ad0a3c7c386bbc3e38166a865ffc12937515/packages/wm-platform/src/platform_impl/macos/native_window.rs#L220-L226).
 - SELECTED (user 2026-10-15): start with native macOS fullscreen; revisit
   only for serious inconsistencies/problems. Keep current core option A for
-  minimize → restore directly fullscreen → exit, with exact Tier 1 reference
+  minimize -> restore directly fullscreen -> exit, with exact Tier 1 reference
   comparison still TBD. Ordinary tiling leaves native-fullscreen windows and
   their Spaces untouched; detection and readback still need live acceptance.
   Amethyst native-Space throw/focus-across-screens
@@ -925,8 +925,8 @@ mapping, TCC/native IDs, and the event loop. Own-repo source baseline:
 
 | Phase | Scope | Exit evidence |
 | --- | --- | --- |
-| 0. Decisions + seam contract | Apply the adopted inputs below; [setup runbook](../../macos-dev-environment.md), [live protocol](../../live-macos-testing.md), stable signed identity; portable-crate baseline; consumer-driven core policy review (no Win32 mechanics). Capability-first spikes: owned-window AX observation/focus readback, Carbon registration and intercepting tap, native Spaces with SIP enabled. [Active evidence](../../changes/macos-phase-0.md). Phase 1 completes lifecycle/recovery and hotkey acceptance | Decisions recorded; probe contracts and initial capability evidence recorded; reproducible signed `.app` with stable TCC consent; CI allowlist green |
-| 1. Lifecycle, recovery, hotkeys | Offline [threading skeleton delivered](../../changes/macos-phase-1-skeleton.md): one core owner, input boundary, per-app AX observers/workers, typed handoffs, bounded stop/reap, failure fixtures. Single synthetic domain only; no live tiling entry point. Continue AX observer loop acceptance on owned apps; Carbon-vs-tap comparison; sleep/wake/session/Space/display callbacks; independent stranded-restore probe with durable preimages; settable/error/readback matrix | Offline isolation/panic/stale-generation/stop fixtures pass. Live conflict/suppression/TCC/SecureInput/timeout matrix and forced-kill restore with manual route remain pending. No hiding of ordinary user windows before this gate passes |
+| 0. Decisions + seam contract | Apply the adopted inputs below; [setup runbook](../../macos-dev-environment.md), [live protocol](../../live-macos-testing.md), stable signed identity; portable-crate baseline; consumer-driven core policy review (no Win32 mechanics). Capability-first spikes: owned-window AX observation/focus readback, Carbon registration and intercepting tap, native Spaces with SIP enabled. [Active evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-0.md). Phase 1 completes lifecycle/recovery and hotkey acceptance | Decisions recorded; probe contracts and initial capability evidence recorded; reproducible signed `.app` with stable TCC consent; CI allowlist green |
+| 1. Lifecycle, recovery, hotkeys | Offline [threading skeleton delivered](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-phase-1-skeleton.md): one core owner, input boundary, per-app AX observers/workers, typed handoffs, bounded stop/reap, failure fixtures. Single synthetic domain only; no live tiling entry point. Continue AX observer loop acceptance on owned apps; Carbon-vs-tap comparison; sleep/wake/session/Space/display callbacks; independent stranded-restore probe with durable preimages; settable/error/readback matrix | Offline isolation/panic/stale-generation/stop fixtures pass. Live conflict/suppression/TCC/SecureInput/timeout matrix and forced-kill restore with manual route remain pending. No hiding of ordinary user windows before this gate passes |
 | 2. Engine tiling, then workspaces + parity | Visible-ordinary-Space tiling first (`Engine::handle` + session plans + visual/size-hint policy); per-app skips; min-size hints (`SLSWindowIteratorGetConstraints` class vs AX probing); fullscreen/float/sticky classification; then per-display native Spaces using verified section 5 paths; active border with outline fallback; drag/drop preview. Parking deferred to a later setting | Requested-vs-observed frames across scale/animation; no fullscreen-game writes; revoke/wake/hotplug recovery; two-display send/switch/trailing-empty; shell acceptance; no game cost; preview without focus theft |
 | 3. Settings/menu/distribution/update + parity queue | Native menu/settings; per-binding conflict UX; notarized DMG + cask; update/uninstall lifecycle; mirror the Windows parity queue (maximise/fullscreen/float/sticky) per item | Live settings/readback; TCC survival across update; clean login/exit; quarantine path documented |
 
@@ -948,8 +948,8 @@ elsewhere in this research do not override these selections.
 | Updates | Manual DMG upgrade first vs Sparkle later | Manual first; Sparkle only after safe-restore/update proof for hidden/stranded windows; open |
 | UI language / unsafe | **Adopted: all Rust** | [Rust and Memory Safety](../../principles.md#rust-and-memory-safety); [enforcement](../../decisions/windows.md#rust-unsafe-guardrail) |
 | Native settings takeover | **Adopted 2026-10-15: Authentic takes conflicting window-management shortcuts** | Includes Mission Control Ctrl+arrow/digit; native settings takeover where it causes no problems/breakage, with Revert and owned preimages as KDE/Windows. Implementation follows scoped tiling |
-| Native vs project fullscreen | **Adopted 2026-10-15: native fullscreen initially** | Revisit only for serious inconsistencies/problems; option A for minimize → restore directly fullscreen → exit retains current core behavior |
-| Delivery priority | **Adopted 2026-10-15** | Basic tiling MVP for dogfooding → native workspaces → effects |
+| Native vs project fullscreen | **Adopted 2026-10-15: native fullscreen initially** | Revisit only for serious inconsistencies/problems; option A for minimize -> restore directly fullscreen -> exit retains current core behavior |
+| Delivery priority | **Adopted 2026-10-15** | Basic tiling MVP for dogfooding -> native workspaces -> effects |
 | Shared classification policy | **Approved 2026-10-15** | Shared `window_policy` core slice; Windows/KDE adoption in their work streams; dialogs/sheets/panels float, shared fixed-size predicate, Ghostty ordinary. Remaining native edge cases stay discriminating TBDs |
 
 Other distribution/UI choices in earlier drafts remain proposals if

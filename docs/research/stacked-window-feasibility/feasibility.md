@@ -115,7 +115,7 @@ These are architecture boundaries, not selected behavior policies.
 
 ## Header Dependency
 
-The prior [window visual-effects feasibility](../window-visual-effects-feasibility/feasibility.md)
+The prior [window visual-effects feasibility](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/window-visual-effects-feasibility/feasibility.md)
 found that the current package is a JavaScript KWin script, not a rendering
 effect. It also found that a declarative `SceneEffect` is not proven to render
 over arbitrary client content and that native C++ is only a candidate, not a
@@ -173,4 +173,4 @@ Live stability spike, separately authorized:
    6.0 API documentation for `KWin::Tile`, `KWin::Window::tile`,
    `workspace.stackingOrder`, `workspace.activeWindow`, `windowActivated`,
    `windowAt`, and stacking visibility ordering.
-2. [Window visual-effects feasibility](../window-visual-effects-feasibility/feasibility.md) - prior project research establishing the unresolved rendering-carrier boundary for a header.
+2. [Window visual-effects feasibility](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/window-visual-effects-feasibility/feasibility.md) - prior project research establishing the unresolved rendering-carrier boundary for a header.

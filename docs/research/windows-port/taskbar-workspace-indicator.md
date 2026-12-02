@@ -667,7 +667,7 @@ counts exceeding the entire available strip width; accessibility/theme/cost
 measurement. Live opt-out was not attempted against shared saved settings;
 schema, hot-apply and queued-click refusal have offline coverage. The MVP
 omitted icons rather than using generic substitutes. See the
-[implementation record](../../changes/archive/windows-taskbar-pager.md).
+[implementation record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-taskbar-pager.md).
 
 ### Miniature icon implementation 2026-10-16
 
@@ -703,7 +703,7 @@ omitted icons rather than using generic substitutes. See the
 - Locked native gates passed: 2,158 tests passed, zero failed, one ignored,
   including 13 new icon tests; build/fmt/strict clippy/diff check passed. This is
   offline evidence only. See the active
-  [icon record and acceptance plan](../../changes/windows-taskbar-pager-icons.md).
+  [icon record and acceptance plan](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-taskbar-pager-icons.md).
 
 [taskbar-ext]: https://learn.microsoft.com/en-us/windows/win32/shell/taskbar-extensions
 [win11-specs]: https://www.microsoft.com/en-us/windows/windows-11-specifications#table4

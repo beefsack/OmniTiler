@@ -5,7 +5,6 @@
 - Behavior: [functional specification](spec/functional-spec.md) and
   [reference outcomes](spec/reference-outcomes.md).
 - Normative core/platform contract (v4): [world contract](porting/world-contract.md).
-  ([world-contract-v3](porting/world-contract-v3.md) is historical only.)
 - Current choices: [decisions index](decisions.md) and topic records under
   [`decisions/`](decisions/).
 - Pending work and 0.1 roadmap: [backlog](backlog.md).
@@ -18,6 +17,4 @@
   [Windows](porting/windows-port-notes.md), [macOS](porting/macos-port-notes.md),
   and [GNOME decisions](decisions/gnome.md).
 - Change records and research: active records under [`changes/`](changes/),
-  research under [`research/`](research/); historical archives live in Git
-  (legacy local copies under [`changes/archive/`](changes/archive/) are
-  non-normative).
+  research under [`research/`](research/); historical archives live in Git.

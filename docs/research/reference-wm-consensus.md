@@ -9,12 +9,12 @@ were TBD; established new legs are counted in the
 Profiles/legend: matrix profile and legend sections. Families (4, per user):
 COSMIC n-ary; binary (Hyprland dwindle + bspwm); tree (i3 + sway, correlated);
 layout-driven (xmonad + qtile + awesome, correlated triple).
-Source passes: [bspwm/xmonad](../changes/archive/reference-wm-bspwm-xmonad-source.md),
-[qtile/awesome](../changes/archive/reference-wm-qtile-awesome-source.md).
+Source passes: [bspwm/xmonad](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/reference-wm-bspwm-xmonad-source.md),
+[qtile/awesome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/reference-wm-qtile-awesome-source.md).
 Decisions re-read: [decisions](../decisions.md) (cross-platform, window and
-workspace behavior, COSMIC movement and groups), [post-Windows audit](cross-platform-core/post-windows-audit.md),
-[KDE float nav](../changes/archive/kde-floating-directional-navigation.md),
-[workspace tiling](../changes/archive/windows-workspace-tiling.md),
+workspace behavior, COSMIC movement and groups), [post-Windows audit](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/cross-platform-core/post-windows-audit.md),
+[KDE float nav](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-floating-directional-navigation.md),
+[workspace tiling](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-tiling.md),
 [alt-tab](windows-port/alt-tab-hidden-workspaces.md).
 
 Scope: classify all 125 rows from matrix cells only (58-row historical
@@ -1706,7 +1706,7 @@ is selected.
 Column live-test queue: 17 applicable unresolved cells (qtile
 R-COL-03/06; niri R-COL-01/07/08; PaperWM
 R-COL-01/02/03/07/08; karousel R-COL-01; paneru
-R-COL-01/03/07/08/09/10). The [archived change record](../changes/archive/reference-matrix-expansion.md)
+R-COL-01/03/07/08/09/10). The [archived change record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/reference-matrix-expansion.md)
 consolidates the environment queue and fixtures. No product behavior is changed by this assessment.
 
 ## Strong-consensus rows with Ours TBD: native-observation list

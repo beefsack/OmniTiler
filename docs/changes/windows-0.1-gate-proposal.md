@@ -68,7 +68,7 @@
 | 1 | M | Reference G-05/G-06/G-37/G-D2; D28 fullscreen carry | H | Windows min/max-track predicate; approved native maximize focus/move fences; project workspace source refill and max/fullscreen carry. Keep explicit real-game send, follow/stay and no unsolicited fullscreen writes. | **P**: [backlog handoff][backlog] items 13/17/18/19/20 record ordinary single-output physical G-06 and bounded G-D2; [item 22][item22] and [float-fullscreen fix][floatfull] add scoped combo evidence, not a real-game D28 pass. Predicate variants, migration, timing/failure and real-game legs pending. |
 | 2 | M | Two-candidate output move/send/migration | A | Same target-selection, arrival and refusal assertions; distinguish window-centre/span ranking from whole-workspace largest-edge ranking. | **O**: [foundation][multi], [output sends][outsend], [migration][migration] deliver fixtures. Multi-candidate native journeys pending; topology discrimination can require three outputs, not merely two ([scope/hotplug][hotplug]). |
 | 3 | W | Placement physical acceptance | A | Retain the original Windows startup-adoption/maximize physical check; no host substitution. | **P**: [placement correctness][placement] records native startup/maximize/send-return verification; [backlog][backlog] retains the physical matrix and ordinary Win+M samples. Original dogfood anchor is unproved. Shared [fit record][fit] alone is not Windows native proof. |
-| 4 | W | Windows parity/settings/tray physical | A | Retain Windows Snap, Settings, tray, Explorer and DPI physical acceptance. | **P**: [tabs][tabs], [dialogs][dialogs] and [actual Explorer restart][pagerlife] cover bounded native paths; [2026-10-18 resize follow-up](archive/windows-keyboard-resize.md#scoped-native-refusal-follow-up-2026-10-18) adds native CLI float/sticky refusals and a physical-coordinate portable 360 px floor/one unchanged request, not physical shortcut delivery or larger app-hint/vertical/nested minimum acceptance. [backlog][backlog] lists physical Snap/shortcuts, scale/accessibility, games and multi-output gaps. |
+| 4 | W | Windows parity/settings/tray physical | A | Retain Windows Snap, Settings, tray, Explorer and DPI physical acceptance. | **P**: [tabs][tabs], [dialogs][dialogs] and [actual Explorer restart][pagerlife] cover bounded native paths; [2026-10-18 resize follow-up](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-keyboard-resize.md#scoped-native-refusal-follow-up-2026-10-18) adds native CLI float/sticky refusals and a physical-coordinate portable 360 px floor/one unchanged request, not physical shortcut delivery or larger app-hint/vertical/nested minimum acceptance. [backlog][backlog] lists physical Snap/shortcuts, scale/accessibility, games and multi-output gaps. |
 | 5 | K | B9/R-FLT-06 on COSMIC | X | Reference-WM confirmation on COSMIC, not a Windows product check. Windows B9 remains check 7. | **X**: [shared inventory][triage]; excluding reference-host execution does not waive B9. |
 | 6 | M | B1/B2 repeats; held-key autorepeat | A | Repeat maximize/sticky native-change cycles and physical hold/release; one toggle per intended activation, no stuck consumption or OS leakage. | **O**: [gaming classifier evidence][gaming] covers repeat/release rules offline; physical delivery and native-change repetitions remain pending in the [backlog][backlog]. |
 | 7 | M | B9 unfloat while maximized | A | Clear/observe maximize, then fresh tiling admission; preserve focus and fixed-origin overrides. | **P**: [Windows B9][unfloat] records scoped clear/admit/focus evidence, not full physical B9. Hidden/restart/fixed/failure/game/DPI permutations pending. |
@@ -77,7 +77,7 @@
 | 10 | M | D6 tiling enable with fixed windows | A | Classify all candidates under current fixed predicate; preserve intentional/sticky/explicit-tile intent and no-touch automatic floats. | **O**: [fixed admission][fixed] delivers enable/classification fixtures. Full native disable/enable matrix pending; a stable fixed restart anchor is not this journey. |
 | 11 | M | Q3 R-RST-01/03/04 | H | Windows float/sticky/tile markers, current-frame adoption and identity gates replace the KDE store; no saved-layout restore or new cross-login identity. | **P**: [restart intent][restart], [rejection protection][hydrate] and [capacity restart][admissionlive] show bounded frame/intent preservation. Full restart/session-expiry/store-failure matrix pending; historical failures remain qualified. |
 | 12 | M | D1 settings UI | H | Shared-catalog Win32 tabs, Windows storage/timing and Apply/Revert; predicate changes affect later admission, not mass reclassification. | **P**: [tabs][tabs], [dialogs][dialogs] and [policy save/reopen][admissionlive] show bounded native pickup/persistence. Full predicate/label/layout/accessibility and physical checks pending. |
-| 13 | M | Q2 fixed admission, including borderless game | A | Keep the selected predicate and fixed-origin no geometry/focus/stacking/keep-above writes on automatic admission. | **P**: [fixed admission][fixed] includes a positive equal-track Settings restart anchor and negative Calculator control. User 2026-10-29 approves focus-half batch invariance: select the last non-withheld newcomer, skip/spend automatic-fixed arrivals, all withheld means no admission focus. Real Windows-profile WorldEngine regression omits automatic-fixed admission focus, with ordinary positive control and no Windows adapter change; Windows adapter-route/native confirmation remains open ([gap and limits](kde-world-v2-port.md#fixed-size-admission-consumer-inventory-and-proposed-core-shape-2026-10-29)). Partial-zero apps, fixed/max intersections, hung hints and borderless-game no-touch proof pending. |
+| 13 | M | Q2 fixed admission, including borderless game | A | Keep the selected predicate and fixed-origin no geometry/focus/stacking/keep-above writes on automatic admission. | **P**: [fixed admission][fixed] includes a positive equal-track Settings restart anchor and negative Calculator control. User 2026-10-29 approves focus-half batch invariance: select the last non-withheld newcomer, skip/spend automatic-fixed arrivals, all withheld means no admission focus. Real Windows-profile WorldEngine regression omits automatic-fixed admission focus, with ordinary positive control and no Windows adapter change; Windows adapter-route/native confirmation remains open ([gap and limits](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#fixed-size-admission-consumer-inventory-and-proposed-core-shape-2026-10-29)). Partial-zero apps, fixed/max intersections, hung hints and borderless-game no-touch proof pending. |
 | 14 | M | R-WS-08/11 history/ring remainder | H | Project local/global-unique/shared workspace histories and rings replace KWin desktops; retain scope, hotplug and preset assertions. | **P**: [scope/hotplug][hotplug] records single-output native selection/history/ring checks in all modes. Both-output independence/swap/shared-history and physical hotplug/presets pending. |
 | 15 | M | R-WS-01/14 follow/stay sends | A | Numbered/relative follow/stay, wrap and trailing fill; preserve native boundary focus. | **P**: [scope/hotplug][hotplug] records single-output native sends in all modes; [item 22][item22] samples float combos. Full physical, relative/boundary and multi-output permutations pending. |
 | 16 | M | R-MOV-03 same-axis move | A | Both selected move policies, live settings reread without tree rebuild. | **O**: [same-axis move][sameaxis] proves movement offline; scoped native Settings Apply/Revert/no-rebuild is supplementary. Actual native move topology and physical trigger journey pending. |
@@ -124,7 +124,7 @@
 | ID | Class | Shared check | Map | Windows assertion / host equivalent | Evidence and exact remaining acceptance |
 | --- | --- | --- | --- | --- | --- |
 | N1 | M | Missing/disabled/removed effect | H | Windows has in-process render-owned carriers, not a separately installed KWin effect package. Disable visuals and exercise carrier creation/refusal/unavailability while keeping tiling operational; no stale overlays or silent stop. Package-remove/disable-KWin-effect actions are N/A, not the failure-tolerance assertion. Owner/input/render process failure is separately checks 28/30/50 and WX7. | **P**: [threading][threads] adds 2026-10-18 native optional-border/underlay-off tiling and hide/reveal; pager remained enabled, preview producer unexercised. Renderer creation refusal and hide/teardown faults remain offline-only. Full visual-unavailable native journey and the accepted failure boundary pending; do not claim a killed integrated owner continues tiling. |
-| N2 | M | External host configuration | H | External Windows Snap/work-area settings and tiler-file edits replace KWin configuration edits. Reconfigure truthfully; distinguish saved-file Revert from owned session Snap restoration; no unintended writes. | **P**: [dialogs][dialogs] proves a preview-time external file change is preserved/refused; [admission follow-up][admissionlive] proves bounded restore. [2026-10-18 gap-file follow-up](archive/windows-owner-event-idle.md#scoped-native-follow-up-2026-10-18) observes wake/adoption, not exact convergence. Matched two-helper 8/12/8 at `b274797f` reproduced two physical default-helper position deltas while PMv2 helpers matched; exact restoration passed. Host-vs-adapter cause and full outside-Settings host-change/reconcile/ownership roundtrip remain open. |
+| N2 | M | External host configuration | H | External Windows Snap/work-area settings and tiler-file edits replace KWin configuration edits. Reconfigure truthfully; distinguish saved-file Revert from owned session Snap restoration; no unintended writes. | **P**: [dialogs][dialogs] proves a preview-time external file change is preserved/refused; [admission follow-up][admissionlive] proves bounded restore. [2026-10-18 gap-file follow-up](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-owner-event-idle.md#scoped-native-follow-up-2026-10-18) observes wake/adoption, not exact convergence. Matched two-helper 8/12/8 at `b274797f` reproduced two physical default-helper position deltas while PMv2 helpers matched; exact restoration passed. Host-vs-adapter cause and full outside-Settings host-change/reconcile/ownership roundtrip remain open. |
 | N3 | M | Sleep with fullscreen game | A | Sleep/wake with a real fullscreen game and tiled session; game unimpeded, no stuck holds, correct recovery. | **U**: [backlog][backlog] and [Windows lifecycle plan][winplan] supply pending scope/design, not native evidence. |
 | N4 | M | Scaling with overlays | H | Change Windows DPI/resolution/work area with maximized/fullscreen/fixed-float windows; fresh physical-coordinate conversion and overlay/pager reanchor, no fullscreen geometry writes. | **O**: [pager lifecycle][pagerlife] covers stale-hide/fresh-geometry/DPI fixtures, expressly not physical reconfiguration; [foundation][multi] is not a simulated native DPI transition. Native matrix pending. |
 
@@ -200,39 +200,39 @@
 [scope]: ../decisions/platforms.md#platform-scope
 [triage]: ../research/release-0.1-triage.md#proposal-b---pending-live-checks-53-top-level-m39--k12--w2
 [backlog]: ../backlog.md
-[world]: archive/windows-full-world-state-replies.md
-[admissionlive]: windows-best-effort-admission-live.md
-[gaming]: windows-gaming-coexistence.md
-[pagerevents]: archive/windows-pager-event-coverage.md
-[pagerlife]: archive/windows-taskbar-pager-lifecycle.md
-[floatfull]: archive/windows-floating-fullscreen-frame-restore.md
-[item22]: archive/windows-item22-verification.md
-[restart]: archive/windows-restart-intent.md
-[hydrate]: archive/windows-restart-hydration-rejection.md
-[hotplug]: archive/windows-workspace-scope-hotplug.md
-[multi]: windows-multi-output-foundation.md
-[outsend]: archive/windows-explicit-output-send.md
-[migration]: archive/windows-workspace-output-migration.md
-[managed]: archive/windows-managed-workspaces.md
-[threads]: archive/windows-owner-threading-acceptance.md
-[tabs]: shared-settings-catalog-windows-tabs.md
-[dialogs]: archive/windows-shortcut-settings-dialogs.md
-[border]: archive/windows-active-border.md
-[visibility]: archive/windows-visibility-diagnostics.md
-[trace]: archive/windows-trace-volume.md
-[fixed]: archive/windows-fixed-size-admission.md
-[drag]: archive/windows-mouse-drag.md
-[fit]: placement-aware-startup-adoption.md
+[world]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-full-world-state-replies.md
+[admissionlive]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-best-effort-admission-live.md
+[gaming]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md
+[pagerevents]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-pager-event-coverage.md
+[pagerlife]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-taskbar-pager-lifecycle.md
+[floatfull]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-floating-fullscreen-frame-restore.md
+[item22]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-item22-verification.md
+[restart]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-restart-intent.md
+[hydrate]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-restart-hydration-rejection.md
+[hotplug]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md
+[multi]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-multi-output-foundation.md
+[outsend]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-explicit-output-send.md
+[migration]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md
+[managed]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-managed-workspaces.md
+[threads]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-owner-threading-acceptance.md
+[tabs]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/shared-settings-catalog-windows-tabs.md
+[dialogs]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-shortcut-settings-dialogs.md
+[border]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-active-border.md
+[visibility]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-visibility-diagnostics.md
+[trace]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-trace-volume.md
+[fixed]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fixed-size-admission.md
+[drag]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-mouse-drag.md
+[fit]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/placement-aware-startup-adoption.md
 [winplan]: ../research/windows-port/plan.md
 [presentation]: ../research/windows-port/alt-tab-hidden-workspaces.md
-[placement]: archive/windows-placement-correctness.md
-[unfloat]: archive/windows-maximized-intentional-unfloat.md
-[fullexit]: archive/windows-fullscreen-exit-acceptance.md
-[sameaxis]: archive/windows-same-axis-move.md
-[pressfocus]: archive/windows-drag-press-focus.md
-[bornmax]: archive/windows-born-maximized-setting.md
-[retile]: archive/windows-maximized-floating-retile-overlay.md
-[toggle]: archive/windows-workspace-tiling-shortcut.md
+[placement]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-placement-correctness.md
+[unfloat]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-maximized-intentional-unfloat.md
+[fullexit]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fullscreen-exit-acceptance.md
+[sameaxis]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-same-axis-move.md
+[pressfocus]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-drag-press-focus.md
+[bornmax]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-born-maximized-setting.md
+[retile]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-maximized-floating-retile-overlay.md
+[toggle]: https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-tiling-shortcut.md
 
 ## Backlog detail moved 2026-11-01
 

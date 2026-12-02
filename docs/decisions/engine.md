@@ -5,14 +5,14 @@
 - Why: not recorded.
 - Assumes / revisit if: native safety and host limitations remain subject to Layering and Gaming Compatibility; first deliverable is inventory of platform-owned behavior to move. Whole-workspace migration is a core mapping change actuated by adapter; default-off narrow migration-authority proposal was not approved. T2 staged-clone refusal stays adapter-only.
 - Status: active, 2026-10-20
-- Evidence: [core/platform boundary](../principles.md#layering), [world owner adoption](../changes/archive/core-world-model-rearchitecture.md#stage-2b-accepted-outcome-2026-10-22).
+- Evidence: [core/platform boundary](../principles.md#layering), [world owner adoption](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-2b-accepted-outcome-2026-10-22).
 
 ### Host-synchronous adapter exception (G4)
 - Decision: exception to core-owned policy is limited to (1) mechanical safety vetoes (vanished window/stale handle, stale facts, game/fullscreen safety), and (2) applying a core decision within the same host turn. Any other adapter-side decision needs its own dated decision and a backlog item to move it into core. Keep OS/DE-agnostic logic and policy in or near Rust core; provide needed capabilities through the smallest reliable native integration. No capability, including input, is excluded merely for being native. Existing specific implementation choices stand until changed.
 - Why: not recorded.
 - Assumes / revisit if: host mechanics require synchronous operation; any additional exception requires separate decision and backlog entry.
 - Status: active, 2026-10-31
-- Evidence: [adapter guide](../porting/world-contract-v3.md#6-lifetime-freshness-and-scope-vetoes), [review G4](../changes/core-interface-review.md).
+- Evidence: [world contract freshness and vetoes](../porting/world-contract.md#freshness-and-recovery), [review G4](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md).
 
 ### Portable engine and host seams
 - Decision: MVP uses portable `tiler-core` WorldEngine with `LayoutPolicy`; the engine owns typed facts, ordered commands, world policy and structural bounds, with no protocol dependency. `tiler-protocol` owns JSON, canonical bytes, exact held-wire evidence and byte limits. The Linux broker owns transport binding and delivery; KWin script observes and actuates while the native effect renders. Host-synchronous paths may remain in adapters only where moving them changes latency or failure behavior; G4 limits exceptions. Compile compatibility is not behavioral adoption; deliver shared core and KDE together and track Windows/macOS adoption separately. Pre-0.1 breaking core changes are acceptable for correctness, performance and reliability.
@@ -21,7 +21,7 @@
 - Why: not recorded.
 - Assumes / revisit if: host synchronous paths change latency/failure behavior when moved.
 - Status: active, 2026-09-24
-- Evidence: [architecture review](../research/architecture-review/review.md), [Layering](../principles.md#layering).
+- Evidence: [architecture review](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/architecture-review/review.md), [Layering](../principles.md#layering).
 
 ### Full-state world contract and convergence
 - Private world substates own workspace membership, native settlement, focus, gestures, saved intent, window runtime and presentation. The report candidate borrows connection policy and installs world and replay together after outbound gates. Keep broader bounded rollback checkpoints where narrowing would duplicate policy. [Ordered core commands](commands.md#ordered-core-commands-and-latest-world-application) remain independent of native application.
@@ -29,7 +29,7 @@
 - Why: not recorded.
 - Assumes / revisit if: host backing is optional observation; observed logical membership/view receipts replace required logical/native bindings under logical authority. Preserve truthful settlement, incomplete/unreadable fences, explicit closes, generation/watermark checks, consumed-command fencing and at-most-once ambiguous effects.
 - Status: active, 2026-10-16
-- Evidence: [full-state replies](../changes/archive/core-full-state-replies.md), [world model](../changes/archive/core-world-model-rearchitecture.md#closing-outcome-2026-10-24), [inner-engine removal](../changes/archive/core-inner-engines.md#closing-outcome).
+- Evidence: [full-state replies](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-full-state-replies.md), [world model](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#closing-outcome-2026-10-24), [inner-engine removal](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-inner-engines.md#closing-outcome).
 
 ### World transport authority and boundedness
 - Core request replay matches the typed report, including any inline command pair but not the caller-owned queue. Sequence and digest shortlist; full typed equality and exact decoded protocol residual evidence decide. Exact retry returns the cached validated reply with no new execution (`NotRun` for a resubmitted batch). Broker source replay is a separate exact-envelope-byte identity and resolves before command drain. Decision (User 2026-11-20): core admission separates pre-inspection whole-capture fences (`ReportIncorporation::NotAdmitted`, empty dispositions, no receipt enumeration) from inspected batch validation and post-inspection refusals (`ReportIncorporation::Rejected`): invalid or disordered inspected batches emit empty dispositions (`command-invalid` / `command-order-invalid`, triggering broker invariant-fault rotation), while valid post-inspection refusals (stale observation, preflight, caps, or later staged/bootstrap gates) retain `NotRun` for the already-validated identities; when a drained capture returns `NotAdmitted`, the broker restores the drain at the FIFO head without synthesizing receipts.
@@ -39,7 +39,7 @@
 - Carried rectangles use one half-open coordinate space, inclusive endpoint bounds -32768..32768 and positive extents at most 16384; points use the same coordinate bounds. Validate checked derivations without clamping or changing size hints or gaps. Unreadable output evidence fences only its own authority and never fabricates adjacency.
 - Core-derived wire IDs honor the full window and generation bounds. Gesture operations use the generation-local core gesture identity; layout leaves mint independently of window and group IDs; generation rebinds remain fresh and bounded. Publication order is independent of identity minting: tiled window rows sort bytewise within each projected output/workspace, with domain traversal unchanged. Consumers correlate typed fields, not token spelling.
 - Status: active, 2026-10-16
-- Evidence: [full-state replies](../changes/archive/core-full-state-replies.md).
+- Evidence: [full-state replies](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-full-state-replies.md).
 
 ### Core per-report latency
 - Decision: User 2026-11-17: p95 per steady-state report in a release build on a developer machine targets 1 ms at 10 windows, 4 ms at 50 windows and 10 ms at 200 windows. Check latency manually with the existing `report_scale all 31 3 all` harness; first reports are separate. CI uses Callgrind instructions per report with generous, roughly 2x headroom over current counts and a window-count growth bound, not wall-clock assertions.
@@ -54,7 +54,7 @@
 - Rejected: retaining Windows-specific shell class strings in `tiler-core/src/window_classify.rs`.
 - Assumes / revisit if: host cannot apply core state may require rough edges; work through UX. Frame/convergence extractions and native attempt outcome ownership are independently detailed in source delivery records.
 - Status: active, 2026-10-20; OS-string removal approved 2026-12-02 (D1.1).
-- Evidence: [Layering](../principles.md#layering), [world model](../changes/archive/core-world-model-rearchitecture.md).
+- Evidence: [Layering](../principles.md#layering), [world model](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md).
 
 ### Shared Linux broker (`tiler-broker`)
 - Decision: extract host-neutral safe-Rust `crates/tiler-broker/` (`#![forbid(unsafe_code)]`) from `crates/omnitiler/`, keeping `omnitiler` as the unified Linux binary (`omnitiler planner-service --host auto|kde|gnome`). Parameterize the trusted compositor bus name (`org.kde.KWin` vs `org.gnome.Shell`), cache immutable session `bus_id` and compositor/same-UID auth via `NameOwnerChanged` (zero steady-state `dbus-daemon` auth RTTs), return lightweight summary metadata to eliminate hot-path JSON re-parsing, and support optional `inlineCommands` on `DescribeWorld` plus same-owner session resume across GNOME screen-lock `disable()`/`enable()`.
@@ -68,7 +68,7 @@
 - Why: reaching 0.1 feature parity on KDE, Windows and macOS first validates the plan and focus.
 - Assumes / revisit if: refresh migration research inventory first because it predates full-state replies; native replacement requires measurement, and route C requires measured latency need. Track remaining work in backlog.
 - Status: active, 2026-10-17
-- Evidence: [KWin Rust migration research](../research/kwin-rust-migration.md), [R21 review](../changes/core-interface-review.md).
+- Evidence: [KWin Rust migration research](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/kwin-rust-migration.md), [R21 review](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md).
 
 ### KDE effect Rust migration sequence (R21)
 - Decision: prefer Rust over effect C++ wherever KWin permits. Defer R21 steps 0-2 (~2,793 C++ LOC: boundary trial, active-border/gesture logic, and presentation consumer/router in Rust) to `0.2` (User 2026-12-02, D2.1). Before `0.1`, enforce C++ RAII cleanup (remove owning raw pointers) and run C++ tests under ASan/UBSan in CI per [Rust and Memory Safety](../principles.md#rust-and-memory-safety). Step 3 (the 5,952-LOC C++ `shortcutreconciler`) is superseded before `0.1` by the [safe-Rust `zbus` reconciler](kde.md#kde-safe-rust-shortcut-reconciler) inside the unified Settings KDE backend (D6.4). Effect factory, paint hooks, and Qt D-Bus endpoints stay thin C++.
@@ -76,35 +76,35 @@
 - Rejected: landing R21 steps 0-2 before `0.1` (supersedes the 2026-10-31 pre-0.1 timing).
 - Assumes / revisit if: reopen R21 steps 0-2 after `0.1` or earlier if C++ effect maintenance or sanitizer findings justify it.
 - Status: active, amended User 2026-12-02 (D2.1, D6.4).
-- Evidence: [Rust and Memory Safety](../principles.md#rust-and-memory-safety), [review F32, R21](../changes/core-interface-review.md).
+- Evidence: [Rust and Memory Safety](../principles.md#rust-and-memory-safety), [review F32, R21](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md).
 
 ### KDE sole world route
 - Decision: production KDE operates within existing KDE/Plasma/KWin; no KWin fork or patch. Use one world engine with direct geometry and no Custom Tile topology authority or Legacy fallback. DiscoverWorld/DescribeWorld is sole shipped automatic-tiling route. Custom Tile production research is closed; do not adopt Custom Tiles, reopen only on material KWin change. User 2026-11-09: retire the standalone K35 Custom Tile component acceptance check; product tiling/drag/native safety remains under checks 25/36/47. Remove unshipped legacy routes aggressively before 0.1; KDE plan/workspace-send adapters and DescribePlan transport are removed, production uses DiscoverWorld/DescribeWorld plus float-intent persistence. Portable per-domain core APIs are removed.
 - Why: not recorded.
 - Assumes / revisit if: world model remains retained core owner; per-domain layout projections are internal machinery in one `WorldEngine`, not adapter-facing second owner.
 - Status: active, 2026-11-09
-- Evidence: [Custom Tile feasibility](../changes/archive/integrated-plasma-structural-feasibility.md), [KDE legacy route removal](../changes/kde-legacy-route-removal.md), [approved KDE acceptance](../changes/kde-v4-acceptance-checklist.md#approved-acceptance-decisions).
+- Evidence: [Custom Tile feasibility](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/integrated-plasma-structural-feasibility.md), [KDE legacy route removal](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-legacy-route-removal.md), [approved KDE acceptance](../changes/kde-v4-acceptance-checklist.md#approved-acceptance-decisions).
 
 ### Logical workspace authority and host-owned observations
 - Decision: core logical workspace-to-screen mapping is authoritative; native workspace domains are observations, not prerequisites or competing owners. Default world contract has no native workspace vocabulary. Hosts opt into `host_owned_workspace_domains`; `equal_workspace_count` independently expresses output-spanning limits. Native settlement, incomplete/unreadable fences, closes, generation/watermark checks, consumed-command fencing and at-most-once ambiguous effects remain required. Unsupported tiled-to-floating output crossings preserve committed source state; diagnostic float origin never selects policy.
 - Why: not recorded.
 - Assumes / revisit if: inherited world machinery may be simplified/replaced; maximize portable core authority without platform policy. Stage 2a established boundary; Windows adoption and cursor-first placement are separate.
 - Status: active, 2026-10-21
-- Evidence: [world model rearchitecture](../changes/archive/core-world-model-rearchitecture.md#stage-2a-accepted-outcome-2026-10-21).
+- Evidence: [world model rearchitecture](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-2a-accepted-outcome-2026-10-21).
 
 ### World-owner adoption and cursor-first placement
 - Decision: Windows `WorldOwner` is sole workspace/layout policy owner; native member/view receipts remain distinct from desires. Scoped inventory excludes never-managed foreign windows without weakening bound-member holds; migration arrival may precede target-view switch and empty refill views may prove with hidden valid members. Startup/restart adopts native markers without durable ring/hidden-view store. Core resolves implicit numbered/relative/previous/trailing selection from cursor/focused target and chooses fresh-admission output/neighbor; first full inventory is startup adoption, later lifetimes route without rehoming retained members.
 - Why: not recorded.
 - Assumes / revisit if: fresh-admission retained focus survives absent/unknown/stealing-new foreground unless current managed focus supersedes it; cursor sample is bounded per normal snapshot, not a hook or continuous poll, skipped in focused-fullscreen-game lane. DPI transition may reassert same intended physical frame once with renewed safety gates.
 - Status: active, 2026-10-22
-- Evidence: [stage 2b](../changes/archive/core-world-model-rearchitecture.md#stage-2b-accepted-outcome-2026-10-22), [stage 2c](../changes/archive/core-world-model-rearchitecture.md#stage-2c-accepted-outcome-2026-10-22).
+- Evidence: [stage 2b](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-2b-accepted-outcome-2026-10-22), [stage 2c](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-2c-accepted-outcome-2026-10-22).
 
 ### Action context and output grounding
 - Decision: observed output grounding uses full rectangles: integer-rounded center with half-open containment, then largest intersection, then first topology entry. Directional migration source resolves foreground output, pointer output, cached output, then ordered known-output registry; disconnected mappings remain known and stale selected source refuses, never retargets. Only the first submitted command may use frozen pre-observation migration source/current view or retained home for numbered/relative send. Later entries resolve after incorporation and earlier commands, even when the first was consumed or refused.
 - Why: not recorded.
 - Assumes / revisit if: registry order is reported fact, not primary-output preference. Keyboard sends retain live cache then report-screen order; explicit output remains explicit. Physical-output versus membership-home contract stays parked.
 - Status: active, 2026-10-24
-- Evidence: [output grounding](../changes/archive/core-world-model-rearchitecture.md#stage-5-output-grounding-and-dead-fence-audit-2026-10-23), [action context](../changes/archive/core-world-model-rearchitecture.md#stage-5-action-context-ownership-2026-10-24).
+- Evidence: [output grounding](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-5-output-grounding-and-dead-fence-audit-2026-10-23), [action context](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-5-action-context-ownership-2026-10-24).
 
 ### Core-derived native settlement
 - Decision: adapters report raw frame, clear, membership and view attempts; core derives settlement. Remove external operation-verdict feedback, zero-valued presentation reserve, and retired compatibility routes. Core retains identical-pair clamp suppression and bounded transient retry from raw lifetime-scoped attempts; unreadable proof cannot establish clamp, consumed evidence survives exact-match clears, and retry is event-driven. Core retains minimum-size evidence per lifetime, merging into normalized hints; maxima are not widened, infeasible minima keep proportional behavior, and close/departure/incarnation reset retire evidence.
@@ -113,14 +113,14 @@
 - Rejected: retaining strict per-operation correlation across idempotent visibility/switch lanes or unbounded `member_predecessors` growth.
 - Assumes / revisit if: accepted time-stamped growth can learn an axis minimum only with no axis shrink, readable corroboration, controlled tiled scope and no known DPI transition; unknown DPI is not transition evidence and missing timing never learns. Later report owns suppression pair over immediate post-write readback; later stable mismatch is not cleared by exact immediate readback. Revisit any lane if an adapter shows unsafe replay under direct convergence.
 - Status: active, 2026-10-26; convergence simplification approved 2026-12-02 (D1.2).
-- Evidence: [settlement extraction](../changes/archive/core-world-model-rearchitecture.md#stage-5-dead-api-disposition-2026-10-24), [frame and learned constraints](../changes/archive/core-world-model-rearchitecture.md#stage-3b1-accepted-outcome-2026-10-22).
+- Evidence: [settlement extraction](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-5-dead-api-disposition-2026-10-24), [frame and learned constraints](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-3b1-accepted-outcome-2026-10-22).
 
 ### Gesture lifecycle and native transport
 - Decision: adapters report stable nonzero gesture sequence, exact lifetime, move/resize kind, frozen start frame/down point, live/release cursor and terminal phase. Core binds before sweep, retains source/hover, resolves preview and release, and prevents replay; cancellation cannot erase newer gesture. Terminal ack `gestureSettled.committed` proves core mutation only, not native arrival. KDE one native effect owns identity/start/phases/finish; script cannot mint lifecycle or adopt delayed witnesses. Esc is Cancelled only when synchronous finish delivery is causally fenced; otherwise Released.
 - Why: not recorded.
 - Assumes / revisit if: unavailable capture omits ingress, never invents terminal; indistinguishable Xwayland cancel reports Released. No new hook/timer. Gesture freshness enforcement and physical/game acceptance remain separate.
 - Status: active, 2026-10-26
-- Evidence: [gesture lifecycle](../changes/archive/core-world-model-rearchitecture.md#stage-4a-accepted-outcome-2026-10-23), [KDE gesture transport](kde.md#kde-gesture-transport).
+- Evidence: [gesture lifecycle](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-4a-accepted-outcome-2026-10-23), [KDE gesture transport](kde.md#kde-gesture-transport).
 
 ### Shared presentation and cursor authority
 - Decision: core owns border eligibility and the anchored R20 descriptor, group bounds, drop shapes, per-screen pager rings/labels/current/occupied/focused flags, miniature source frames and paint order. Styles come from settings; platforms report neutral foreground, movement/chord, stacking, live pager frames and the causal witness. Border eligibility requires the joined foreground witness. Core retains last-known live pager frames without fabricating geometry or membership; float/tile source slots and adapter pause/style verdicts are retired. Pager order alone does not establish membership: complete inventory immediately prunes an identity with neither a fact nor a held row; held identities and incomplete inventories retain absent identities. See [focused-fullscreen presentation suspension](world-rendering.md#focused-fullscreen-presentation-suspension). Platforms render applied replies and retain only native freshness/scope/lifetime vetoes, DPI conversion, anchoring, artwork and click-to-command.
@@ -128,14 +128,14 @@
 - Why: not recorded.
 - Assumes / revisit if: core derives shapes; native anchored-border frame following follows R20. Fast wake may hide an obsolete subject but not recompute core geometry. Native/reference order-before-facts delivery and observable ordering consequences remain TBD. Cursor focus/warp policy stays separate; neither setting is enabled by default.
 - Status: active, 2026-10-24
-- Evidence: [v4 presentation contract](../porting/world-contract.md#worldpresentation-and-anchored-border), [R20](contract.md#anchored-border-r20), [pager-order discriminator](../spec/reference-outcomes.md#pager-order-before-window-facts), [uniform presentation](../changes/archive/core-world-model-rearchitecture.md#stage-5-uniform-wire-presentation-2026-10-24), [cursor focus/warp](../changes/archive/core-world-model-rearchitecture.md#stage-4b-accepted-outcome-2026-10-23).
+- Evidence: [v4 presentation contract](../porting/world-contract.md#worldpresentation-and-anchored-border), [R20](contract.md#anchored-border-r20), [pager-order discriminator](../spec/reference-outcomes.md#pager-order-before-window-facts), [uniform presentation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-5-uniform-wire-presentation-2026-10-24), [cursor focus/warp](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-4b-accepted-outcome-2026-10-23).
 
 ### Frameless migration placement
 - Decision: core publishes cross-output sessionless migration placement as effective frame for membership actuation, not tile allocation or ordinary-float authority. Translate observed source frame by full-output delta, constrain origin to destination work area without resizing, pin oversized axes to work-area origin, and ground from raw observed output so an already-target frame is not translated twice. Windows does not guess remap.
 - Why: not recorded.
 - Assumes / revisit if: same-output follow ordering, cross-output-only pre-arrival tile slots, intentional-float physical frames and unsupported tiled-to-float source-state transactions remain unchanged.
 - Status: active, 2026-10-23
-- Evidence: [frameless migration](../changes/archive/core-world-model-rearchitecture.md#stage-3b4-accepted-outcome-2026-10-23).
+- Evidence: [frameless migration](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-3b4-accepted-outcome-2026-10-23).
 
 <a id="cosmic-v1-lifecycle-semantics"></a>
 ### `cosmic_v1` lifecycle semantics
@@ -144,53 +144,53 @@
 - Why: not recorded.
 - Assumes / revisit if: other lifecycle contracts remain independent; future tiling profile behavior belongs to a separate versioned policy mode sharing portable engine. Missing capability refuses narrowly with logging/recovery, not generic fallback or platform policy.
 - Status: active, 2026-09-09
-- Evidence: [reference outcomes](../spec/reference-outcomes.md), [lifecycle source](../changes/archive/core-world-model-rearchitecture.md).
+- Evidence: [reference outcomes](../spec/reference-outcomes.md), [lifecycle source](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md).
 
 ### Workspace send and cross-output R4 convergence
 - Decision: workspace send and R4 synchronously commit planned topology with complete observation convergence; no surviving pair, ack, verify or pending state. Send moves only focused tiled window and recursively collapses source tree. Validated last-active-leaf target admission uses `map_to_tree` root/output-geometry fallback; empty targets become lone root. R4 preserves owner/generation/revision/correlation/single-flight/visibility/exception/fail-closed target fences, returns both-domain geometry/native assignment, and leaves no pending/status/cancel/abandon path. KWin applies output/desktop membership through its public native API before desired geometry; stale replies authorize no setters and failed/partial proof converges from fresh full observations without command replay or verified-success claim.
 - Why: not recorded.
 - Assumes / revisit if: local R1/R2/R3 wins. Exhausted horizontal movement crosses to adjacent output's selected logical workspace; 2026-10-07 extension covers all four directions and sole root leaves, selecting reciprocal neighbors on full output rectangles; no output wrap or workspace cycling. Occupied R4 placement uses whole-target D-axis wrap nearest source; explicit output send uses ordinary admission. World focus transfer has no layout/membership writes.
 - Status: active, 2026-10-07
-- Evidence: [R4 implementation](../changes/kde-dual-output-live.md#rightward-r4-defect-correction-and-re-verification), [status disposition](../changes/archive/decisions-evidence-2026-10-31.md#targeted-baseline-evidence-dispositions), [cross-output focus policy](../spec/reference-outcomes.md#cross-output-focus-edge-discriminator).
+- Evidence: [R4 implementation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dual-output-live.md#rightward-r4-defect-correction-and-re-verification), [status disposition](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/decisions-evidence-2026-10-31.md#targeted-baseline-evidence-dispositions), [cross-output focus policy](../spec/reference-outcomes.md#cross-output-focus-edge-discriminator).
 
 ### Exhausted cross-output transfer reuse
 - Decision: exhausted cross-output moves reuse retained window-transfer bookkeeping. The migration-refill guard and test-bridge clauses in the original record are historical after the world-model rearchitecture.
 - Why: not recorded.
 - Assumes / revisit if: no additional migration-refill policy is implied by this retained-transfer reuse.
 - Status: active, 2026-10-18
-- Evidence: [R4 record](../changes/archive/world-split-edge-selection.md).
+- Evidence: [R4 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/world-split-edge-selection.md).
 
 ### R4 own-mover observation tolerance
 - Decision: after native transfer setters only, an R4 observation may contain exactly the expected flight set minus the mover, with retained native identity and in-scope output/single-desktop proof. Pre-transfer, domain and non-mover refusal guards remain; arrival/follow still require fresh exact target placement. This permits clean transfer rather than settling through recovery.
 - Why: not recorded.
 - Assumes / revisit if: source evidence covers COSMIC, Hyprland, i3 and sway crossing to adjacent output with mover followed/focused; no broader tolerance is authorized.
 - Status: active, 2026-10-14
-- Evidence: [R4 correction and verification](../changes/kde-dual-output-live.md#rightward-r4-defect-correction-and-re-verification).
+- Evidence: [R4 correction and verification](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dual-output-live.md#rightward-r4-defect-correction-and-re-verification).
 
 ### KDE asynchronous crossing capture
 - Decision: after an accepted ordinary tiled cross-output send returns without exact arrival, allow one fresh capture ahead of debounce when a signal from the exact native window lifetime proves the dispatched output and single native desktop. If an unrelated native change supersedes that arrival capture, replace the debounce once with an immediate fresh observation; the stale reply is still discarded. The hint does not authorize a setter; the normal apply guards, stale reply handling and synchronous same-apply path still govern writes.
 - Why: the native send can return while the window is still on its source. The next reported arrival should not wait for unrelated debounce once exact proof is available.
 - Rejected alternative: writing the final tile frame in the same apply as an asynchronous send settled rightward crossings in 18-29 ms instead of 110-114 ms, but KWin 6.8 scripting exposes only committed fullscreen/maximize state and not the send's rule-selected or pending output. A frame write could override a pending fullscreen/maximize (`ensureSpecialStateGeometry`) or target an output the rules did not choose.
 - Revisit if: KWin scripting exposes per-window requested fullscreen/maximize state and the native send's rule-selected and pending (`moveResizeOutput`) output.
-- Evidence: [Asynchronous crossing comparison](../changes/archive/async-crossing-capture.md); superseded-arrival catch-up and rejected same-apply frame measured in a controlled native race (stale refusal to fresh capture 101 -> 2 ms; exposed background 135 -> 53 ms).
+- Evidence: [Asynchronous crossing comparison](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/async-crossing-capture.md); superseded-arrival catch-up and rejected same-apply frame measured in a controlled native race (stale refusal to fresh capture 101 -> 2 ms; exposed background 135 -> 53 ms).
 
 ### MVP directional path
 - Decision: COSMIC-style tiling and directional movement are MVP. Once promoted, directional path replaces legacy path; no legacy fallback remains.
 - Why: not recorded.
 - Assumes / revisit if: promotion is path-specific; no legacy fallback is inferred for paths not promoted.
 - Status: active, date not recorded
-- Evidence: [core world model](../changes/archive/core-world-model-rearchitecture.md).
+- Evidence: [core world model](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md).
 
 ### Policy modes and future tiling profiles
 - Decision: `cosmic_v1` targets strong source-evidenced behavioral parity, permitting only explicitly recorded functional alternatives, host/game-safety exceptions and infeasible platform capabilities. Missing capability fails closed with narrow refusal/logging and later recovery. Future behavior belongs in a separate versioned mode on the portable engine, not unnamed fallback or adapter policy. After MVP, a selectable profile/type must cover both tiling behavior/algorithm and matching shortcuts, not a cosmetic preset.
 - Why: not recorded.
 - Assumes / revisit if: COSMIC remains current. No immediate Hyprland mode/backend, exact parity or mode/version/config switching, shortcut override UI or hot-switch semantics selected. Keyboard-layout localization is separate; initial US-keyboard support unchanged.
 - Status: active, 2026-09-09
-- Evidence: [policy architecture](../changes/archive/core-world-model-rearchitecture.md).
+- Evidence: [policy architecture](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md).
 
 ### COSMIC geometry parity boundary
 - Decision: native KCM-owned `innerGap` and `outerGap` default to `(8, 8)`, giving effective 8px work-area edge margin and sibling spacing; `outerGap` is not raw COSMIC theme outer value. Retain shares without claiming exact COSMIC parity.
 - Why: not recorded.
 - Assumes / revisit if: revisit only for reproduced N-ary/deep-layout visual discrepancy or required source-exact fixture failure under shares. No pixel-authority migration, projector correction, numerical-policy or code/test work selected.
 - Status: active, 2026-09-16
-- Evidence: [COSMIC geometry decisions](../changes/archive/core-world-model-rearchitecture.md).
+- Evidence: [COSMIC geometry decisions](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md).

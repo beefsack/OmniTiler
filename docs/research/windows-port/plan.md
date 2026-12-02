@@ -2,13 +2,13 @@
 
 Status: research updated 2026-09-30. User-selected directions are in
 `docs/decisions.md`; unproven APIs remain spikes. Builds on
-[cross-platform feasibility](../cross-platform-support/feasibility.md) and the
-[portable-policy audit](../cross-platform-core/extraction.md). `VISION.md`
+[cross-platform feasibility](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/cross-platform-support/feasibility.md) and the
+[portable-policy audit](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/cross-platform-core/extraction.md). `VISION.md`
 requires tiling, groups, borders, shortcuts and workspaces, with no impact on
 fullscreen gaming. Existing KWin decisions remain in `docs/decisions.md`.
 This plan distinguishes approved goals from untested implementation choices.
 The matching [macOS plan](../macos-port/plan.md) compares host constraints;
-the [core extraction audit](../cross-platform-core/extraction.md) now includes
+the [core extraction audit](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/cross-platform-core/extraction.md) now includes
 a three-host capability and sharing comparison.
 
 **Answer [user decision 2026-09-30]:** Windows 11 x64, developed on the
@@ -103,7 +103,7 @@ the user's window handles (HWNDs) [V: W1,W2].
   a dedicated input pump for latency (target C selected 2026-10-12, A then B);
   the owner retains Engine, actuation, rendering and recovery. See
   [threading contracts](owner-threading.md) and
-  [offline delivery](../../changes/archive/windows-input-thread.md).
+  [offline delivery](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-input-thread.md).
   KWin's planner/script/effect/tray responsibilities need no matching Windows
   processes or D-Bus/JSON hop. Use `tiler-protocol` for external IPC only.
 - [V: W4] User Interface Privilege Isolation (UIPI) restricts lower-integrity
@@ -516,7 +516,7 @@ called in its adapter; no KWin processes or effect library are transplanted.
   `tiler-protocol` only for external versioned messages. A proposed
   `tiler-windows` crate/binary owns Windows events, physical pixels, window
   visibility, input and shell lifecycle. Follow the
-  [extraction audit](../cross-platform-core/extraction.md) for shared policy.
+  [extraction audit](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/cross-platform-core/extraction.md) for shared policy.
 - [I] **Languages/dependencies:** Rust and `windows`/`windows-sys`, with
   `tracing`; evaluate `tray-icon` and Velopack behind their proof gates.
   C#/C++ is a contingency for a demonstrated settings/accessibility gap.
@@ -531,7 +531,7 @@ make restore/stop work before hiding an ordinary desktop window.
 
 | Phase | Goal / scope | Exit evidence | Throwaway spikes first | Effort / risk |
 | --- | --- | --- | --- | --- |
-| 0. KDE-first extraction | Move only proven portable policy; preserve current KWin behavior before Windows implementation. | KWin fixtures and user live checks for each extraction step, as specified in [extraction](../cross-platform-core/extraction.md); no Windows product build. | KWin pure-policy fixtures before edits; no Windows host mutation. | Medium / controlled KWin regression risk. |
+| 0. KDE-first extraction | Move only proven portable policy; preserve current KWin behavior before Windows implementation. | KWin fixtures and user live checks for each extraction step, as specified in [extraction](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/cross-platform-core/extraction.md); no Windows product build. | KWin pure-policy fixtures before edits; no Windows host mutation. | Medium / controlled KWin regression risk. |
 | 1. Physical host + input/recovery | Install Windows toolchain, record single-display baseline (this test system), prove independent restore command and Win+Arrow. | Native build, dev restart/log loop and verified kill/restore on owned windows. **Win+Arrow opt-in works on the user's physical Win11 test system** with Snap/Start suppression and reversal; otherwise user-specific feature completeness is blocked. | `RegisterHotKey` vs `WH_KEYBOARD_LL` all four Win+Arrows, key-up masking, game disable; forced-crash restore on owned windows. Win+L policy is deferred to Phase 4 Sandbox guest-only. | Medium / highest input risk. |
 | 2. Window geometry | Wire Windows observation/actuation to the extracted Engine for normal windows; retain evidence-based convergence. | Owned apps then representative desktop apps tile/read back with DPI, focus, sleep, display change and Explorer restart; no game writes. | WinEvent dropped-event, DWM invisible-frame/min-size and UWP/owned-dialog probes; hook timeout detection. | Large / high. |
 | 3. Required workspaces + visuals | After visibility proof, implement per-monitor logical workspaces, borders, group visual and drop preview. | Two monitors with independent workspaces (other Win11 test system), trailing empty, taskbar/Alt+Tab/Task View accepted, crash recovery and gaming pass. True underlay **or approved outline fallback** works without shell pollution. | `ShowWindow` hide/reveal ledger and forced loss; underlay inserted behind group; owned/unowned tool HWND vs single custom-drawn monitor surface through Win+Tab, desktop switch, Explorer animation and fullscreen; private cloak only comparative. | Large / highest recovery and rendering risk. |
@@ -562,7 +562,7 @@ decisions of 2026-09-30. The technology behind them still needs proof.
 | Open: Store implementation if both pass | [V: W39-W41; I] Store MSIX has Store signing/updates but differs in process/storage behavior; Store-listed MSI/EXE shares the manual installer and updater, but needs publisher signing and hosting. | Prefer MSIX only if desktop hooks, login, policy and recovery pass; otherwise list the signed installer. Resolve any user-visible updater/channel tradeoff with the user. |
 
 The KDE-first logical workspace extraction choice is open in
-[cross-platform extraction](../cross-platform-core/extraction.md); its shape
+[cross-platform extraction](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/cross-platform-core/extraction.md); its shape
 depends on Windows visibility evidence.
 
 ## Risks

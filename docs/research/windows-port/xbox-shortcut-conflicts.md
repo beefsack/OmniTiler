@@ -24,7 +24,7 @@
   Query failure remains distinct from absence; preserving the current explicit
   unknown/query-failed warning is reported for review, not newly approved.
   [Decisions](../../decisions/reference-and-shortcuts.md#shared-shortcut-defaults-and-conflict-model) and
-  [implementation/physical acceptance](../../changes/windows-gaming-coexistence.md)
+  [implementation/physical acceptance](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md)
   are current; descriptions of disabled Compatible chords and open choices
   below document the pre-implementation research, not current product policy.
 - Approved direction: Compatible rebinds the two tiler actions; Authentic keeps
@@ -36,7 +36,7 @@
   offer official Settings links, not registry writes or automatic removal.
   Exact alternate adoption and detection/resolve UX below remain for review.
 - Evidence boundaries: source/catalog review and web documentation only. The
-  [incident record](../../changes/windows-gaming-coexistence.md) establishes
+  [incident record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-gaming-coexistence.md) establishes
   consumed Win+F11 leaking into Xbox mode, not a reliable suppression mechanism.
   User tests establish Ctrl+Win+G does not open Game Bar, Game Bar's shortcut
   editor only adds shortcuts, and PowerToys remapping did not suppress them.

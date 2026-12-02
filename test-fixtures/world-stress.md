@@ -96,7 +96,7 @@ observed order fails loudly instead of being copied in.
 ## Native connector notes (Windows leg)
 
 The Windows connector emits
-[exact pager/world proof binding](../docs/changes/archive/platform-neutral-stress-acceptance.md#proof-binding-repair-and-final-acceptance).
+[exact pager/world proof binding](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/platform-neutral-stress-acceptance.md#proof-binding-repair-and-final-acceptance).
 Hidden geometry follows the approved retained-frame oracle: exact identity,
 hidden visibility and raw retained frame proof, then exact logical tile geometry
 on reveal. Both cases pass at 0/10/50ms after the directional CLI rebuilds
@@ -195,7 +195,7 @@ No batch-file/stdin product CLI or coalescing extension is introduced.
 Once unblocked, retain the same final-world oracle and fixture churn, record
 the source commit containing the staged switch, and measure publication bursts
 above the CLI baseline (about 3.4 actions/s overall, 101 ms contiguous gap).
-Use the accepted [practical BEFORE phase method](../docs/changes/windows-workspace-return-focus.md#practical-phase-measurement-decision-2026-10-28):
+Use the accepted [practical BEFORE phase method](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#practical-phase-measurement-decision-2026-10-28):
 command receipt, all shows issued, arrivals visible, foreground confirmed,
 departures hidden, and E2E to the last applicable phase. Report missing proof as
 unavailable and empty-arrival phases as N/A, not successes. Record observed

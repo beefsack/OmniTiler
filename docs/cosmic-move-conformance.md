@@ -203,7 +203,7 @@ direction, resulting tree. Each result is the input to the next row.
 | S3-14 | T4 | down | `V[T2,V[H[T1,T3],T4]]` | 1 |
 
 Per-transition rule annotations are sourced from the
-[move-conformance research](research/cosmic-evidence-mining/move-conformance-trace.md), the
+[move-conformance research](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/cosmic-evidence-mining/move-conformance-trace.md), the
 raw output of the executable replay (see below), not hand-derived - a
 second, independent hand-derivation would only repeat the error risk the
 first hand-derivation already carries.

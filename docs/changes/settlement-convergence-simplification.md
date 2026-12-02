@@ -14,7 +14,7 @@ Authority and related records:
 - [docs/decisions/workspaces.md](../decisions/workspaces.md#selection-visibility-accounting) (`D2.2`)
 - [docs/decisions/contract.md](../decisions/contract.md#state-centric-contract)
 - [docs/porting/world-contract.md](../porting/world-contract.md)
-- Live KDE send-follow stall evidence: [docs/changes/protocol-wire-live-smoke.md](protocol-wire-live-smoke.md#open-finding-no-terminal-for-a-successful-sendfollow)
+- Live KDE send-follow stall evidence: [docs/changes/protocol-wire-live-smoke.md](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/protocol-wire-live-smoke.md#open-finding-no-terminal-for-a-successful-sendfollow)
 
 ---
 
@@ -111,7 +111,7 @@ Total top-level fields audited: **31**.
    indefinitely even when observed `WindowFact.visibility` matches desired
    state.
 2. **KDE send-follow `already-target` stall (`D2.2`)**: Reproduced live in
-   [protocol-wire-live-smoke.md](protocol-wire-live-smoke.md#open-finding-no-terminal-for-a-successful-sendfollow)
+   [protocol-wire-live-smoke.md](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/protocol-wire-live-smoke.md#open-finding-no-terminal-for-a-successful-sendfollow)
    (`rev 4 -> rev 5 -> rev 6`):
    - At `rev 4`, send-follow mints `RetainedSelection` (with `effect = Some(focus-4 -> A)`,
      `view_targets = {out -> ws-1}`, `members = [A]`) and `PendingFocus(focus-4 -> A)`.

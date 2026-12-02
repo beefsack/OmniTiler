@@ -66,9 +66,9 @@ implementation record. Selected intent and doc assertions alone are never eviden
 - Then Ours KDE: `V[A,B*]`, immediate root parent flipped, order/shares/B
   focus preserved; second invocation restores H. Shared Session/Engine/protocol
   and KDE Meta+O/native catalog/presets implemented offline, native journey
-  pending; [tests and record](../../changes/archive/parent-orientation-toggle.md).
+  pending; [tests and record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/parent-orientation-toggle.md).
 - Then Ours Windows: Win+O immediate-parent route delivered 2026-10-11,
-  base `755aab8` + delivery commit ([record](../../changes/archive/windows-parent-orientation-toggle.md)).
+  base `755aab8` + delivery commit ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-parent-orientation-toggle.md)).
   Real retained Engine H/V root flips preserve order/shares/focus and double
   toggle restores tree; native gates and agent-observed Settings/preset/live
   routing adoption passed. Positive physical toggle/OS suppression pending;
@@ -270,7 +270,7 @@ implementation record. Selected intent and doc assertions alone are never eviden
 Meta+O / Win+O immediate-parent toggle including root, order/shares/focus
 preserved; sole root leaf no-op and no saved admission hint. KDE offline
 evidence is linked below; Windows adapter delivered 2026-10-11
-([record](../../changes/archive/windows-parent-orientation-toggle.md));
+([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-parent-orientation-toggle.md));
 both physical native toggle journeys remain pending.
 Reference WM pins and outcomes are unchanged.
 
@@ -329,9 +329,9 @@ Reference WM pins and outcomes are unchanged.
 - Then Ours KDE: offline tested `H[A,H[B*,C]]` then exact original
   `H[A,V[B*,C]]`, including unequal child shares, order and B focus;
   root axis unchanged. Meta+O immediate-parent route implemented, native
-  journey pending; [record](../../changes/archive/parent-orientation-toggle.md), item 4.2.
+  journey pending; [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/parent-orientation-toggle.md), item 4.2.
 - Then Ours Windows: scope/roundtrip delivered 2026-10-11, base `755aab8` +
-  delivery commit ([record](../../changes/archive/windows-parent-orientation-toggle.md)).
+  delivery commit ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-parent-orientation-toggle.md)).
   Retained Engine nested parent-only and unequal-share exact double roundtrip
   tests pass with focus retained; physical native geometry/focus pending; item 4.2.
 - Variant hook: provisional/TBD (R-LAY-01 orientation scope).
@@ -410,9 +410,9 @@ Reference WM pins and outcomes are unchanged.
   subsequent wide-area admission uses unchanged horizontal long-edge rule.
   Core wide fixture gives `H[A,B*]` (newcomer desired focus); exact native
   admission order/focus on the 1920x1080 journey remains TBD.
-  [record](../../changes/archive/parent-orientation-toggle.md), item 4.2.
+  [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/parent-orientation-toggle.md), item 4.2.
 - Then Ours Windows: no-hint/long-edge route delivered 2026-10-11, base
-  `755aab8` + delivery commit ([record](../../changes/archive/windows-parent-orientation-toggle.md)).
+  `755aab8` + delivery commit ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-parent-orientation-toggle.md)).
   Retained Engine lone no-op leaves snapshot unchanged and subsequent wide
   admission uses long edge; exact native newcomer order/focus TBD; item 4.2.
 - Variant hook: provisional/TBD (R-LAY-01 sole-leaf admission hint).
