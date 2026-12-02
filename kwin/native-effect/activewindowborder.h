@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Michael Alexander
 #pragma once
 
+#include "activeborderlogic.h"
 #include "presentation_consumer.h"
 #include "presentation_router.h"
 #include "presentation_stage5.h"
@@ -69,6 +70,8 @@ public:
 private:
     friend class GestureEscFence;
     void reconfigure(ReconfigureFlags flags) override;
+    Q_SLOT void onGlobalSettingsChanged(int type, int detail);
+    QColor borderThemeAccent();
     // Production activation route (Stage 5): display-only hide plus the
     // causal bump, then tracked-window and visibility refresh. The
     // windowActivated signal delegates here directly; the offline gate
@@ -184,15 +187,6 @@ private:
     // native transition signals stay authoritative for the hide veto only;
     // they never derive visibility.
     bool nativeMaximizedNow(EffectWindow *window) const;
-    // Compile-version gate (see CMakeLists OMNITILER_KWIN_PAINTSCREEN_BOOL):
-    // KWin 6.8 changed Effect::paintScreen from void to [[nodiscard]] bool.
-    // The 6.7 spelling keeps the void passthrough; the 6.8 spelling
-    // propagates the painting result. Identical call, no policy.
-#ifdef OMNITILER_KWIN_PAINTSCREEN_BOOL
-    [[nodiscard]] bool paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen) override;
-#else
-    void paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen) override;
-#endif
     void updateGroupVisibility();
     void onMouseChanged(const QPointF &pos, const QPointF &oldPos, Qt::MouseButtons buttons, Qt::MouseButtons oldButtons,
         Qt::KeyboardModifiers modifiers, Qt::KeyboardModifiers oldModifiers);
@@ -214,6 +208,8 @@ private:
     bool foregroundMatchesNow() const;
 
     const bool m_isOpenGL;
+    // Live KDE accent, refreshed only after Plasma's palette notification.
+    PresentationAccentCache m_accentCache;
     OutlinedBorderItem m_borderItem;
     // Filled-translucent group underlay below every group member (ImageItem
     // with a 1x1 solid configured-color image scaled to the outer rect).

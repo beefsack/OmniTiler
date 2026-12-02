@@ -53,8 +53,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 (including Callgrind, C++ ASan/UBSan, `cargo fmt`, `module-boundary`, and
 `*.test.mjs`) and all P0 live bugs fixed with offline regressions.
 
-- **KDE P0s**:
-  - `[host: linux, kde]` Eliminate `ActiveWindowBorderEffect` gaming/compositor overhead (`onMouseChanged` early return when chord state unchanged, cached accent color in `updateBorder`, `addRepaintFull()` only on real change, remove empty `paintScreen()` override).
 - **Windows P0s**:
   - `[host: windows]` Fix 1000 Hz `WM_INPUT` (`RIDEV_INPUTSINK`) owner-thread wake + `SHAppBarMessage` + `OpenProcess` storm on game PIDs (`ffi/tray.rs`, `observe.rs`, `run_loop.rs`, `pager_host.rs`).
   - `[host: windows]` Skip `EVENT_OBJECT_LOCATIONCHANGE` `snapshot_delivery` (`GetPropW`) when `--trace` is off and short-circuit while suspended.
@@ -162,6 +160,7 @@ Depends on Waves 2 & 3 plus Wave 0 signing/OBS approvals.
   - `[host: all]` **G4 (Sleep/wake with active fullscreen game, `N3 M`)**: Suspend/resume or lock/unlock with fullscreen game active -> game untouched, shortcuts responsive on wake.
 - **Risk-based physical & installed-lifecycle acceptance (`D2.3`, `D8.2`)**:
   - `[host: kde]` **KDE**: Real fullscreen game (`D28/DG/34 M`), sleep/wake (`N3 M`), dual-output reconnect (`RC`), scale change (`SC/N4`), loaded-effect paint/border/drag (`FB/47 M/UC`), KWin restart (`48 M`), effect-absent (`N1 M`), `omnitiler-settings` + physical shortcuts, OBS/AUR/Nix install.
+  - `[host: kde, external]` Recheck and report Plasma `plasma-apply-colorscheme -a` notifying before its accent write is visible; retest after an upstream fix ([evidence](changes/archive/kde-border-compositor-overhead.md#live-result)).
   - `[host: gnome]` **GNOME**: Multi-monitor (`PrimaryOnly` + `AllOutputs`), lock/unlock resume, sleep/wake, hotplug/fractional scale, daemon restart, `MUTTER_DEBUG=kms` direct scanout & gaming cost, `omnitiler-settings` + `prefs.js`, EGO + distro/Nix install.
   - `[host: windows]` **Windows**: `WGM-01..05` (`WGM-04`), `WLC-02/03` sleep/wake/lock, `W2M-*` multi-output/hotplug/mixed-DPI/Explorer restart, visual/border/underlay/drag feel, `omnitiler-settings` + physical shortcuts, `WDS-15` Inno install -> autostart -> in-place upgrade over running daemon -> uninstall+restore.
   - `[host: macos]` **macOS**: Single-display **macOS 15 VM floor check**, physical M8/M9 multi-display & reconnect, D6 lock/sleep/wake/logout lifecycle, borderless + native fullscreen gaming cost (`34 M`) + same-display fullscreen-to-fullscreen / unhomed fullscreen slot / Split View physical check, group underlay + passive drag + `omnitiler-settings`, signed/notarized `.dmg`/Cask install + **TCC Accessibility survival across test upgrade (`0.1.0-rc1 -> 0.1.0-rc2`)**.

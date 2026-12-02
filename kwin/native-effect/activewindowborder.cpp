@@ -225,23 +225,17 @@ GesturePointer gesturePointerNow()
 }
 
 // Native ring artwork for one exact width and radius (finding C): the
-// color stays live host styling; the stroke and corner radius come from
-// the held core descriptor (never live config width/radius, so
-// capture-vs-live config drift cannot move the drawn outer edge). The
-// theme/override predicate lives in activeborderlogic.h (shared test
-// seam); the underlay and drop-preview fills below read their own config
-// colors and never this predicate.
-BorderOutline ringOutlineForWidth(double width, double radius)
+// color stays live host styling (the effect supplies the cached or
+// overridden accent); the stroke and corner radius come from the held core
+// descriptor (never live config width/radius, so capture-vs-live config
+// drift cannot move the drawn outer edge). The theme/override predicate
+// lives in activeborderlogic.h (shared test seam); the underlay and
+// drop-preview fills below read their own config colors and never this
+// predicate.
+BorderOutline ringOutlineForWidth(double width, double radius, const QColor &themeColor)
 {
     const QColor fallback = ActiveBorderConfig::borderColor();
     const bool useThemeColor = ActiveBorderConfig::useThemeColor();
-    QColor themeColor;
-    if (useThemeColor) {
-        const KSharedConfigPtr colorConfig = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
-        themeColor = KColorScheme::isColorSetSupported(colorConfig, KColorScheme::Selection)
-            ? KColorScheme(QPalette::Active, KColorScheme::Selection, colorConfig).background().color()
-            : QColor();
-    }
     return BorderOutline(width, presentationBorderColor(themeColor, fallback, useThemeColor), BorderRadius(radius));
 }
 
@@ -368,6 +362,11 @@ ActiveWindowBorderEffect::ActiveWindowBorderEffect()
     , m_groupBus(QDBusConnection::connectToBus(QDBusConnection::SessionBus, m_groupBusName))
 {
     ActiveBorderConfig::instance(QStringLiteral("kwinrc"));
+    // The Plasma Colors KCM writes kdeglobals and broadcasts PaletteChanged
+    // via notifyKcmChange; its color entries need not use KConfig::Notify.
+    QDBusConnection::sessionBus().connect(QString(), QStringLiteral("/KGlobalSettings"),
+        QStringLiteral("org.kde.KGlobalSettings"), QStringLiteral("notifyChange"), this,
+        SLOT(onGlobalSettingsChanged(int, int)));
     updateOutline();
     updateGroupUnderlayFill();
 
@@ -583,10 +582,38 @@ void ActiveWindowBorderEffect::reconfigure(ReconfigureFlags)
     emitPresentationTransitionDiag();
 }
 
+void ActiveWindowBorderEffect::onGlobalSettingsChanged(int type, int)
+{
+    if (!m_accentCache.onGlobalSettingsChanged(type) || !m_isOpenGL || !ActiveBorderConfig::useThemeColor()) {
+        return;
+    }
+    // Re-apply the current border state with the fresh accent. When the
+    // ring is visible its outline changes and KWin's item setter damages
+    // old/new bounds; when it is hidden the next update reads the fresh
+    // cache entry.
+    updateBorder();
+}
+
+QColor ActiveWindowBorderEffect::borderThemeAccent()
+{
+    // An explicit config override never reads or uses the theme accent.
+    const bool useThemeColor = ActiveBorderConfig::useThemeColor();
+    if (useThemeColor) {
+        return m_accentCache.resolve([] {
+            const KSharedConfigPtr colorConfig = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
+            colorConfig->reparseConfiguration();
+            return KColorScheme::isColorSetSupported(colorConfig, KColorScheme::Selection)
+                ? KColorScheme(QPalette::Active, KColorScheme::Selection, colorConfig).background().color()
+                : QColor();
+        });
+    }
+    return QColor();
+}
+
 void ActiveWindowBorderEffect::updateOutline()
 {
-    m_borderItem.setOutline(
-        ringOutlineForWidth(ActiveBorderConfig::borderWidth(), ActiveBorderConfig::borderRadius()));
+    m_borderItem.setOutline(ringOutlineForWidth(
+        ActiveBorderConfig::borderWidth(), ActiveBorderConfig::borderRadius(), borderThemeAccent()));
 }
 
 void ActiveWindowBorderEffect::updateGroupUnderlayFill()
@@ -1788,6 +1815,7 @@ void ActiveWindowBorderEffect::applyStageRefresh(const Stage5Refresh &refresh)
     // Applies one extracted refresh set in the fixed production order
     // (anchor, border, underlay, preview). Final item states commute, so
     // the order carries no policy; invalidation routes flag every surface.
+    // KWin item setters schedule old/new damage only for a real change.
     if (refresh.anchor) {
         updateGroupAnchorAndGeometry();
     }
@@ -1836,11 +1864,12 @@ void ActiveWindowBorderEffect::updateBorder()
             m_router.paint.borderWidth, &outer, &inner);
     const bool visible = visibility.border && geometryOk;
     // Transition diagnostic only: first evaluation plus visibility flips.
-    // Never affects the border or repaint decision below.
+    // Never affects the border or scene-item application below.
     emitActiveBorderVisible(visible,
         activeBorderDiagReason(hasPaint, foregroundMatches, window != nullptr, window ? window->isDeleted() : false,
             window ? window->isMinimized() : false, fullScreen, nativeMaximized, appletPopup, m_groupDbusAvailable),
         appletPopup);
+    RectF itemInnerRect;
     if (visible) {
         // Item-local anchoring translation only: the resolved inner rect
         // (scene space, KWin logical pixels) maps into the tracked window
@@ -1852,12 +1881,15 @@ void ActiveWindowBorderEffect::updateBorder()
         // resolved.
         const QRectF innerRect(static_cast<qreal>(inner.x()), static_cast<qreal>(inner.y()),
             static_cast<qreal>(inner.width()), static_cast<qreal>(inner.height()));
-        m_borderItem.setOutline(
-            ringOutlineForWidth(static_cast<double>(m_router.paint.borderWidth), m_router.paint.borderRadius));
-        m_borderItem.setInnerRect(window ? window->windowItem()->mapFromScene(innerRect) : RectF());
+        itemInnerRect = window ? window->windowItem()->mapFromScene(innerRect) : RectF();
     }
-    m_borderItem.setVisible(visible);
-    effects->addRepaintFull();
+    // KWin scene items schedule old/new damage from their setters; an
+    // unchanged visible/outline/inner state is a no-op and must not force a
+    // full-window repaint here. The accent lookup stays lazy while hidden.
+    presentationApplyBorderRing(m_borderItem, visible, itemInnerRect, [this] {
+        return ringOutlineForWidth(static_cast<double>(m_router.paint.borderWidth),
+            m_router.paint.borderRadius, borderThemeAccent());
+    });
 }
 
 void ActiveWindowBorderEffect::applyPresentation(const QString &payload)
@@ -1897,11 +1929,9 @@ void ActiveWindowBorderEffect::applyPresentation(const QString &payload)
     }
     // Leave m_groupAnchor for updateGroupAnchorAndGeometry so the old
     // anchor disconnects its frame remap; the update nulls it when no
-    // paint stays. Accepted and malformed share the full refresh.
+    // paint stays. Accepted and malformed share the full refresh; the item
+    // setters apply old/new damage only for surfaces that actually change.
     applyStageRefresh(result.refresh);
-    if (result.refresh.repaint && m_isOpenGL) {
-        effects->addRepaintFull();
-    }
     if (result.apply == PresentationApply::Malformed) {
         // A stale wire version (a v1 producer against the strict v2
         // endpoint) hides quietly: no repetitive malformed diagnostic for
@@ -1924,10 +1954,10 @@ void ActiveWindowBorderEffect::clearPresentation()
     // arriving paint can establish it.
     const Stage5Refresh refresh = m_stage.resetStream();
     // Leave m_groupAnchor for updateGroupAnchorAndGeometry so the old anchor
-    // disconnects its frame remap; the update nulls it.
+    // disconnects its frame remap; the update nulls it. Item setters damage
+    // exactly the surfaces that change.
     applyStageRefresh(refresh);
     if (refresh.repaint && m_isOpenGL) {
-        effects->addRepaintFull();
         emitPresentationTransitionDiag();
     }
 }
@@ -1942,7 +1972,6 @@ void ActiveWindowBorderEffect::hidePresentation()
     const Stage5Refresh refresh = m_stage.hideForEndpointLoss();
     applyStageRefresh(refresh);
     if (refresh.repaint && m_isOpenGL) {
-        effects->addRepaintFull();
         emitPresentationTransitionDiag();
     }
 }
@@ -1967,20 +1996,22 @@ void ActiveWindowBorderEffect::onMouseChanged(const QPointF &pos, const QPointF 
     Q_UNUSED(buttons);
     Q_UNUSED(oldButtons);
     Q_UNUSED(oldModifiers);
-    const bool wasKnown = m_firstMouseSeen;
-    m_firstMouseSeen = true;
-    // Movement-only chord observation (both Win and Shift held; extras
-    // allowed, either press order): folded here only as the Stage 3 raw
-    // ingress fact. Native visibility no longer gates on the chord: the
-    // core underlay Found already encodes the trigger.
-    const bool wasHeld = m_chordHeld;
-    m_chordHeld = modifiers.testFlag(Qt::MetaModifier) && modifiers.testFlag(Qt::ShiftModifier);
-    // A chord level/known flip is a published fact change: push the observed
-    // level into the versioned script facts so a held waiter completes with
-    // the fresh snapshot instead of holding stale identity.
-    if (!wasKnown || wasHeld != m_chordHeld) {
-        noteFactsChord();
+    // Movement-only chord observation (Meta/Win plus Shift held; mouse
+    // buttons and extra modifiers do not change it). The first observation
+    // establishes chordKnown; only a material observation may publish
+    // facts, re-evaluate Stage 5, or touch scene items. Unchanged motion
+    // returns here before any of that work.
+    const PresentationChordObservation observation =
+        presentationObserveChord(m_firstMouseSeen, m_chordHeld, modifiers);
+    if (!observation.changed) {
+        return;
     }
+    m_firstMouseSeen = true;
+    m_chordHeld = observation.held;
+    // A chord level/known flip is a published fact change: push the
+    // observed level into the versioned script facts so a held waiter
+    // completes with the fresh snapshot instead of holding stale identity.
+    noteFactsChord();
     updateGroupVisibility();
     emitPresentationTransitionDiag();
 }
@@ -2039,13 +2070,10 @@ void ActiveWindowBorderEffect::updateGroupVisibility()
     // onGroupMemberFrameChanged. The gate itself is decided by the
     // extracted Stage 5 handler; only the item application stays here.
     const bool show = m_stage.decide(currentHostView()).underlay;
-    if (show != m_groupVisible) {
-        m_groupVisible = show;
-        m_groupItem.setVisible(show);
-        effects->addRepaintFull();
-    } else {
-        m_groupItem.setVisible(show);
-    }
+    m_groupVisible = show;
+    // Item visibility changes damage the old/new underlay bounds; an
+    // unchanged state is a no-op and never forces a full-window repaint.
+    m_groupItem.setVisible(show);
 }
 
 void ActiveWindowBorderEffect::updateDragPreview()
@@ -2075,21 +2103,22 @@ void ActiveWindowBorderEffect::updateDragPreview()
             m_dragPreviewItem.setSize(
                 QSizeF(static_cast<qreal>(m_dragPreviewRect.width()), static_cast<qreal>(m_dragPreviewRect.height())));
         }
+        // Item visibility changes damage the old/new preview bounds; no
+        // full-window repaint is requested.
         m_dragPreviewItem.setVisible(show);
-        effects->addRepaintFull();
     } else {
         if (show) {
             // Visible-to-visible replacement: the accepted preview rect
             // may advance while shown (motion-superseded continuity
             // delivers newer completed previews for the same gesture, and
             // covering captures replace older ones). Consume the new rect
-            // verbatim instead of pinning the first one.
+            // verbatim instead of pinning the first one; position/size
+            // changes damage the old and new bounds in the overlay item.
             if (advanceDragPreviewRect(m_dragPreviewRect, m_router.paint.previewRect)) {
                 m_dragPreviewItem.setPosition(
                     QPointF(static_cast<qreal>(m_dragPreviewRect.x()), static_cast<qreal>(m_dragPreviewRect.y())));
                 m_dragPreviewItem.setSize(
                     QSizeF(static_cast<qreal>(m_dragPreviewRect.width()), static_cast<qreal>(m_dragPreviewRect.height())));
-                effects->addRepaintFull();
             }
             m_dragPreviewItem.setVisible(show);
         } else {
@@ -2105,18 +2134,6 @@ void ActiveWindowBorderEffect::updateDragPreviewFill()
     previewImage.fill(ActiveBorderConfig::dragPreviewColor());
     m_dragPreviewItem.setImage(previewImage);
 }
-
-#ifdef OMNITILER_KWIN_PAINTSCREEN_BOOL
-bool ActiveWindowBorderEffect::paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen)
-{
-    return effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen);
-}
-#else
-void ActiveWindowBorderEffect::paintScreen(const RenderTarget &renderTarget, const RenderViewport &viewport, int mask, const Region &deviceRegion, LogicalOutput *screen)
-{
-    effects->paintScreen(renderTarget, viewport, mask, deviceRegion, screen);
-}
-#endif
 
 KWIN_EFFECT_FACTORY(ActiveWindowBorderEffect, "metadata.json")
 

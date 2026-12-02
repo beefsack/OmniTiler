@@ -122,11 +122,39 @@ if(GESTURE_HELPER_POS EQUAL -1)
 endif()
 
 # Rendering: the preserved active outline, the filled group underlay below
-# every member, the drag preview, plus the pass-through paint.
-foreach(RENDER_TOKEN "m_borderItem" "m_groupItem" "m_dragPreviewItem" "paintScreen" "updateGroupAnchorAndGeometry" "stackingOrderChanged")
+# every member, and the drag preview. The forwarding-only paintScreen
+# override is gone: Effect::paintScreen already supplies that passthrough.
+foreach(RENDER_TOKEN "m_borderItem" "m_groupItem" "m_dragPreviewItem" "updateGroupAnchorAndGeometry" "stackingOrderChanged")
     string(FIND "${IMPL}" "${RENDER_TOKEN}" RENDER_POS)
     if(RENDER_POS EQUAL -1)
         message(FATAL_ERROR "unified rendering validation failed: '${RENDER_TOKEN}' not found")
+    endif()
+endforeach()
+
+# Compositor hot-path policy: KWin scene item setters damage their old and
+# new bounds themselves, so the effect must not request a full-window
+# repaint (and must not reintroduce the empty paintScreen override).
+# Unchanged pointer motion stops at the chord observation before Stage 5.
+# Real item changes still apply. The Plasma Colors KCM palette notification
+# invalidates the cached accent and the next read reloads kdeglobals.
+foreach(ABSENT_TOKEN "addRepaintFull" "paintScreen")
+    string(FIND "${IMPL}" "${ABSENT_TOKEN}" IMPL_ABSENT_POS)
+    if(NOT IMPL_ABSENT_POS EQUAL -1)
+        message(FATAL_ERROR "compositor overhead validation failed: '${ABSENT_TOKEN}' must not remain in the effect implementation")
+    endif()
+    string(FIND "${HEADER}" "${ABSENT_TOKEN}" HEADER_ABSENT_POS)
+    if(NOT HEADER_ABSENT_POS EQUAL -1)
+        message(FATAL_ERROR "compositor overhead validation failed: '${ABSENT_TOKEN}' must not remain in the effect header")
+    endif()
+endforeach()
+foreach(HOT_PATH_TOKEN "presentationObserveChord(m_firstMouseSeen, m_chordHeld, modifiers)"
+        "if (!observation.changed)" "SLOT(onGlobalSettingsChanged(int, int))"
+        "m_accentCache.onGlobalSettingsChanged(type)" "colorConfig->reparseConfiguration()"
+        "presentationApplyBorderRing(m_borderItem"
+        "m_groupItem.setVisible(" "m_dragPreviewItem.setVisible(")
+    string(FIND "${IMPL}" "${HOT_PATH_TOKEN}" HOT_PATH_POS)
+    if(HOT_PATH_POS EQUAL -1)
+        message(FATAL_ERROR "compositor overhead validation failed: '${HOT_PATH_TOKEN}' not found")
     endif()
 endforeach()
 string(REGEX MATCHALL "OutlinedBorderItem" OUTLINE_MATCHES "${HEADER}")

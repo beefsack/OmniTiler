@@ -140,7 +140,7 @@ describe("native KCM static contract", () => {
         // neither of the others.
         assert.match(effect, /fill\(ActiveBorderConfig::groupUnderlayColor\(\)\)/);
         assert.match(effect, /fill\(ActiveBorderConfig::dragPreviewColor\(\)\)/);
-        const ringBody = effect.match(/BorderOutline ringOutlineForWidth\(double width, double radius\)[\s\S]*?\n\}/)?.[0] ?? "";
+        const ringBody = effect.match(/BorderOutline ringOutlineForWidth\(double width, double radius, const QColor &themeColor\)[\s\S]*?\n\}/)?.[0] ?? "";
         assert.match(ringBody, /BorderRadius\(radius\)/);
         assert.doesNotMatch(ringBody, /ActiveBorderConfig::borderRadius/);
         assert.doesNotMatch(effect, /m_router\.paint\.borderInner/);
@@ -148,13 +148,15 @@ describe("native KCM static contract", () => {
         assert.match(effect, /m_router\.paint\.borderHasOutsets/);
         assert.match(effect, /m_router\.paint\.borderWidth/);
         assert.match(effect, /borderGeometryFromLiveFrame\(host\.trackedFrame, m_router\.paint\.borderOutsetLeft,/);
-        assert.match(effect, /ringOutlineForWidth\(static_cast<double>\(m_router\.paint\.borderWidth\), m_router\.paint\.borderRadius\)/);
-        assert.match(effect, /setInnerRect\(window \? window->windowItem\(\)->mapFromScene\(innerRect\) : RectF\(\)\)/);
+        assert.match(effect, /ringOutlineForWidth\(static_cast<double>\(m_router\.paint\.borderWidth\),\s*m_router\.paint\.borderRadius, borderThemeAccent\(\)\)/);
+        assert.match(effect, /itemInnerRect = window \? window->windowItem\(\)->mapFromScene\(innerRect\) : RectF\(\)/);
         assert.match(effect, /m_stage\.decide\(currentHostView\(\)\)/);
         assert.match(effect, /visibility\.border/);
         assert.match(stage, /visibility\.border = hasPaint && paint\.borderVisible && host\.endpointAvailable && host\.foregroundMatches/);
-        assert.match(effect, /setVisible\(visible\)/);
-        assert.match(effect, /addRepaintFull\(\)/);
+        assert.match(effect, /presentationApplyBorderRing\(m_borderItem, visible, itemInnerRect,/);
+        // KWin scene items damage their old/new bounds from the item
+        // setters; the effect never forces a full-window repaint.
+        assert.doesNotMatch(effect, /effects->addRepaint(?:Full)?\(/);
     });
 
     it("exposes translucent group underlay color and extension through KConfigXT", () => {

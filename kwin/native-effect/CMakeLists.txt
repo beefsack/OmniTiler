@@ -84,15 +84,6 @@ target_link_libraries(omnitiler-active-border PRIVATE
     Qt6::DBus
 )
 target_compile_options(omnitiler-active-border PRIVATE -Wall -Wextra -Werror)
-# Compile-version gate (causal build repair, no runtime route): KWin 6.8
-# changed Effect::paintScreen from void to [[nodiscard]] bool (sibling
-# v6.7.4 `src/effect/effect.h:709` vs v6.8.0 `:712`; the effect API macro
-# stayed 0.237 on both sides, so no header macro fences it). The package
-# version from KWinConfigVersion.cmake fences the override spelling:
-# 6.7 keeps the void passthrough, 6.8 propagates the painting result.
-if(KWin_VERSION VERSION_GREATER_EQUAL "6.8")
-    target_compile_definitions(omnitiler-active-border PRIVATE OMNITILER_KWIN_PAINTSCREEN_BOOL)
-endif()
 endif()
 
 if(OMNITILER_BUILD_SETTINGS)

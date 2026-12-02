@@ -12,8 +12,10 @@
 #include <QColor>
 #include <QRectF>
 #include <QString>
+#include <QtCore/qnamespace.h>
 
 #include <cstdint>
+#include <optional>
 
 namespace KWin
 {
@@ -127,6 +129,82 @@ inline QColor presentationBorderColor(const QColor &themeColor, const QColor &fa
         return themeColor;
     }
     return fallbackColor;
+}
+
+// Native motion hot path (KWin-free): the chord is Meta+Shift held,
+// independent of mouse buttons and every extra modifier. The first
+// observation establishes chordKnown and is always material; a later
+// observation is material only when the held level flips. Callers use
+// `changed` to stop unchanged motion before any host-view or Stage 5
+// evaluation (and therefore before any scene-item update).
+inline bool presentationChordHeld(Qt::KeyboardModifiers modifiers)
+{
+    return modifiers.testFlag(Qt::MetaModifier) && modifiers.testFlag(Qt::ShiftModifier);
+}
+
+struct PresentationChordObservation
+{
+    bool held = false;
+    bool changed = false;
+};
+
+inline PresentationChordObservation presentationObserveChord(
+    bool known, bool previousHeld, Qt::KeyboardModifiers modifiers)
+{
+    const bool held = presentationChordHeld(modifiers);
+    // Unchanged motion returns here: one material observation (first
+    // known, or a held-level flip) is what may publish facts and
+    // re-evaluate the rendered state.
+    return {held, !known || previousHeld != held};
+}
+
+// Cached KDE accent for the native ring. Read only on a cache miss; even
+// an invalid QColor (unsupported selection set) stays cached.
+class PresentationAccentCache
+{
+public:
+    template<typename Reader>
+    QColor resolve(Reader &&reader)
+    {
+        if (!m_color.has_value()) {
+            m_color = reader();
+        }
+        return *m_color;
+    }
+
+    bool onGlobalSettingsChanged(int type)
+    {
+        // Plasma Workspace kcms/kcms-common_p.h: GlobalChangeType::PaletteChanged.
+        constexpr int paletteChanged = 0;
+        if (type != paletteChanged) {
+            return false;
+        }
+        m_color.reset();
+        return true;
+    }
+
+    bool valid() const
+    {
+        return m_color.has_value();
+    }
+
+private:
+    std::optional<QColor> m_color;
+};
+
+// Production ring application through the KWin scene-item setter contract:
+// OutlinedBorderItem's setters compare state and schedule old/new damage
+// only on a real change. This helper performs no repaint request of its
+// own and leaves the outline/inner untouched while hidden. The generic item
+// type keeps the pure test able to record the same contract offline.
+template<typename BorderItem, typename InnerRect, typename OutlineFactory>
+inline void presentationApplyBorderRing(BorderItem &item, bool visible, const InnerRect &innerRect, OutlineFactory &&outline)
+{
+    if (visible) {
+        item.setOutline(outline());
+        item.setInnerRect(innerRect);
+    }
+    item.setVisible(visible);
 }
 
 } // namespace KWin

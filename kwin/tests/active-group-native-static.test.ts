@@ -73,8 +73,9 @@ describe("presentation native static contract", () => {
         // outsets/width/radius, no absolute border geometry from the wire.
         const border = extractBody(effectImpl, "void ActiveWindowBorderEffect::updateBorder()");
         assert.match(border, /borderGeometryFromLiveFrame\(host\.trackedFrame,\s*m_router\.paint\.borderOutsetLeft,[\s\S]*?m_router\.paint\.borderWidth,/);
-        assert.match(border, /ringOutlineForWidth\([^;]*m_router\.paint\.borderWidth[^;]*m_router\.paint\.borderRadius\)/);
-        assert.match(border, /m_borderItem\.setInnerRect\([^;]*->mapFromScene\(innerRect\)/);
+        assert.match(border, /ringOutlineForWidth\([^;]*m_router\.paint\.borderWidth[^;]*m_router\.paint\.borderRadius, borderThemeAccent\(\)\)/);
+        assert.match(border, /itemInnerRect = window \? window->windowItem\(\)->mapFromScene\(innerRect\) : RectF\(\)/);
+        assert.match(border, /presentationApplyBorderRing\(m_borderItem, visible, itemInnerRect,/);
     });
 
     it("routes native focus, frame and structural invalidations into presentation", () => {
@@ -112,8 +113,21 @@ describe("presentation native static contract", () => {
         // mouseChanged on input and modifier changes, without polling.
         assert.match(effectImpl, /\bconnect\(effects,\s*&EffectsHandler::mouseChanged/);
         const chord = extractBody(effectImpl, "void ActiveWindowBorderEffect::onMouseChanged(");
-        assert.match(chord, /\btestFlag\(Qt::MetaModifier\)\s*&&\s*modifiers\.testFlag\(Qt::ShiftModifier\)/);
+        assert.match(chord, /\bpresentationObserveChord\(m_firstMouseSeen, m_chordHeld, modifiers\)/);
         assert.match(chord, /\bnoteFactsChord\(\)/);
+        // Unchanged motion returns before Stage 5 evaluation and item work.
+        const earlyReturn = chord.indexOf("if (!observation.changed)");
+        const refresh = chord.indexOf("updateGroupVisibility()");
+        assert.ok(earlyReturn >= 0 && refresh > earlyReturn, "return before Stage 5 evaluation");
+    });
+
+    it("refreshes the cached accent on the Plasma Colors KCM palette broadcast", () => {
+        assert.match(effectImpl, /QStringLiteral\("\/KGlobalSettings"\),\s*QStringLiteral\("org\.kde\.KGlobalSettings"\), QStringLiteral\("notifyChange"\)/);
+        const change = extractBody(effectImpl, "void ActiveWindowBorderEffect::onGlobalSettingsChanged(");
+        assert.match(change, /\bm_accentCache\.onGlobalSettingsChanged\(type\)/);
+        const accent = extractBody(effectImpl, "QColor ActiveWindowBorderEffect::borderThemeAccent(");
+        assert.match(accent, /m_accentCache\.resolve\(\[\][\s\S]*?colorConfig->reparseConfiguration\(\)/);
+        assert.doesNotMatch(extractBody(effectImpl, "void ActiveWindowBorderEffect::reconfigure("), /m_accentCache/);
     });
 
     it("uses the live producing gesture for the core preview and invalidates it at gesture boundaries", () => {
@@ -176,19 +190,14 @@ describe("presentation native static contract", () => {
         assert.doesNotMatch(effectHeader, forbidden);
     });
 
-    it("passes the paint result through on KWin 6.8 and keeps the earlier void override", () => {
-        // KWin src/effect/effect.h: v6.6.0:611 and v6.7.4:709 return void;
-        // v6.8.0 and v6.8.1:709–712 return bool and require failure to
-        // propagate. src/effect/effecthandler.h:179 has the matching
-        // v6.8.1 handler signature. The API macro is 0.237 on both sides
-        // (effect.h:110–113), so the build selects by package version.
-        const gate = cmake.match(/if\(KWin_VERSION VERSION_GREATER_EQUAL "6\.8"\)\s+target_compile_definitions\(omnitiler-active-border PRIVATE (\w+)\)/)?.[1];
-        assert.ok(gate, "select the bool paintScreen ABI starting at KWin 6.8");
-        assert.match(effectHeader, new RegExp(
-            `#ifdef ${gate}\\s+(?:\\[\\[nodiscard\\]\\]\\s+)?bool paintScreen\\([^;]+\\) override;\\s+#else\\s+void paintScreen\\([^;]+\\) override;`,
-        ));
-        const boolPaint = extractBody(effectImpl, "bool ActiveWindowBorderEffect::paintScreen(");
-        assert.match(boolPaint, /\breturn\s+effects->paintScreen\(/);
+    it("leaves the paintScreen passthrough to the Effect base class", () => {
+        // The effect draws through scene items, so it has no paintScreen
+        // override: the base class already forwards to effects->paintScreen
+        // on both the void (6.7) and bool (6.8+) signatures, and no
+        // compile-version gate is needed.
+        assert.doesNotMatch(effectHeader, /\bpaintScreen\s*\(/);
+        assert.doesNotMatch(effectImpl, /\bpaintScreen\s*\(/);
+        assert.doesNotMatch(cmake, /OMNITILER_KWIN_PAINTSCREEN_BOOL|KWin_VERSION VERSION_GREATER_EQUAL "6\.8"/);
     });
 
     it("hooks native start, step and finish to the one effect-owned gesture lifecycle", () => {
@@ -219,13 +228,8 @@ describe("active-border visibility diagnostics", () => {
         }
     });
 
-    it("does not log active-border diagnostics from paint or pointer callbacks", () => {
-        for (const marker of [
-            "bool ActiveWindowBorderEffect::paintScreen(",
-            "void ActiveWindowBorderEffect::paintScreen(",
-            "void ActiveWindowBorderEffect::onMouseChanged(",
-        ]) {
-            assert.doesNotMatch(extractBody(effectImpl, marker), /\b(?:logActiveBorderDiag|emitActiveBorder\w*|qCInfo)\b|omnitiler:active-border:/);
-        }
+    it("does not log active-border diagnostics from pointer callbacks", () => {
+        const pointer = extractBody(effectImpl, "void ActiveWindowBorderEffect::onMouseChanged(");
+        assert.doesNotMatch(pointer, /\b(?:logActiveBorderDiag|emitActiveBorder\w*|qCInfo)\b|omnitiler:active-border:/);
     });
 });
