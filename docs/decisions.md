@@ -86,6 +86,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - Tentative, pending user review: run [G1-A](changes/gaming-verification-protocol.md#21-part-g1-a-automated-static-symbol--api-guardrail-in-ci) in Wave 0 CI as a ratchet with a shrinking baseline of all violations present at introduction, tied to their backlog items. `node scripts/check-anti-cheat.mjs --strict` remains the 0.1 gate and requires zero violations. Until D4.1 removes foreground priming or establishes a verifiable retry-only call site, the lexical audit rejects new foreground prime calls.
 - Tentative, pending user review: reject unproven Windows DWM attribute writes in G1-A. No production `DwmSetWindowAttribute` calls are needed today; a future non-cloaking use must establish its exact attribute before being allowed. Read-only DWM queries are unaffected.
 - Tentative, pending user review: keep the Windows PowerShell seam/mock checks out of CI until their Windows paths and offline behavior have been verified on Windows. The Linux gates are independent.
+- Tentative, pending user review: Linux-side `log_sink.rs` dead-code fix pulled forward ahead of Windows P0 order because it blocks the `tiler-macos` Linux Clippy gate; Windows compile verification deferred to a Windows host.
 
 ## Topics
 

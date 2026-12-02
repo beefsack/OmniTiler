@@ -30,7 +30,9 @@
 
 use std::borrow::Cow;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 /// Hard cap for one run log. Trace runs can approach this in a long
 /// session; routine rows stop here and the final on-disk row names why.
@@ -50,6 +52,7 @@ pub const LOG_EMERGENCY_HEADROOM_BYTES: u64 = 64 * 1024;
 /// Worst-case bytes of [`capped_marker`] plus its newline. Reserved on every
 /// routine check so the ordinary path never formats the marker; the marker
 /// itself is built only when the cap is actually crossed.
+#[cfg(windows)]
 const CAPPED_MARKER_MAX_BYTES: u64 = 64;
 
 /// Result of one append. `Capped` is not an IO failure: it means the bound
@@ -63,6 +66,7 @@ pub enum AppendOutcome {
 
 /// Per-process sink state. Kept small: production owns one run-log path;
 /// tests may create a few temporary paths.
+#[cfg(windows)]
 #[derive(Debug, Default)]
 pub(crate) struct RunLogSink {
     capped: Vec<PathBuf>,
@@ -72,6 +76,7 @@ pub(crate) struct RunLogSink {
     buffer: Vec<u8>,
 }
 
+#[cfg(windows)]
 impl RunLogSink {
     fn is_capped(&self, path: &Path) -> bool {
         self.capped.iter().any(|known| known.as_path() == path)
@@ -130,8 +135,10 @@ impl RunLogSink {
 /// check and append so the bound holds when owner/render/tray threads log
 /// concurrently; the critical section is filesystem IO only and never waits
 /// on another lock or native call.
+#[cfg(windows)]
 static SINK: std::sync::Mutex<Option<RunLogSink>> = std::sync::Mutex::new(None);
 
+#[cfg(windows)]
 fn with_sink<T>(f: impl FnOnce(&mut RunLogSink) -> T) -> T {
     let mut guard = SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     f(guard.get_or_insert_with(RunLogSink::default))
@@ -139,11 +146,13 @@ fn with_sink<T>(f: impl FnOnce(&mut RunLogSink) -> T) -> T {
 
 /// Append one already-formatted row, bounded by the run-log cap. Best-effort
 /// at call sites that ignore the result; `Capped` is a normal end state.
+#[cfg(windows)]
 pub fn append_line(path: &Path, line: &str) -> io::Result<AppendOutcome> {
     with_sink(|sink| sink.append(path, line, LOG_FILE_CAP_BYTES))
 }
 
 /// Append one JSON row, bounded by row and file caps.
+#[cfg(windows)]
 pub fn append_json(path: &Path, value: &serde_json::Value) -> io::Result<AppendOutcome> {
     let line = match serde_json::to_string(value) {
         Ok(line) => line,
@@ -155,6 +164,7 @@ pub fn append_json(path: &Path, value: &serde_json::Value) -> io::Result<AppendO
 /// Create the run log with its first row. Refuses a preexisting path exactly
 /// like the previous lifecycle writer: one owner run never overwrites
 /// another run's file.
+#[cfg(windows)]
 pub fn create_line(path: &Path, line: &str) -> io::Result<()> {
     let (line, _) = bounded_line(line);
     let mut buffer = Vec::with_capacity(line.len() + 1);
@@ -222,6 +232,7 @@ fn bounded_line(line: &str) -> (Cow<'_, str>, bool) {
     }
 }
 
+#[cfg(windows)]
 fn capped_marker(cap: u64) -> String {
     format!("{{\"event\":\"log-capped\",\"cap_bytes\":{cap}}}")
 }

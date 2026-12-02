@@ -66,7 +66,7 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
   - `[host: windows]` Reconcile `SendInput(0xE8)` per [anti-cheat limits](decisions/gaming.md#anti-cheat-mechanism-limits) (`D4.1`): eliminate `prime_foreground_key(0xE8)` or prove and narrowly allow its retry-only call after failed `SetForegroundWindow`; ordinary focus switches must emit zero `SendInput`. Delete both D4.1 G1-A baseline entries.
   - `[host: windows]` Replace the production `WH_MOUSE_LL` hook with a protocol-compliant motion source while preserving cursor-wake behavior; delete its G1-A baseline entry.
   - `[host: windows]` Restrict production `OpenProcess` access to `PROCESS_QUERY_LIMITED_INFORMATION` per G1-A, separating or replacing wait/terminate handling as needed; delete the G1-A baseline entries.
-  - `[host: linux, windows]` Fix 9 `dead_code` Clippy warnings in `crates/tiler-windows/src/log_sink.rs` blocking strict Linux Clippy CI ([observability spec](changes/observability-and-diagnostics.md)).
+  - `[host: windows]` Verify `log_sink.rs` cfg gating builds and Clippy-cleans on Windows (Linux-side fix landed).
   - `[host: windows]` Verify `just live-lib-check`, `just live-lib-mock`, `just world-stress-check`, and `just world-stress-mock` offline, then add them to Windows CI.
 - **macOS P0s**:
   - `[host: macos]` Fix `CFRunLoop::run_in_mode(..., true)` + self-pipe wake on `tap_runloop_pump`, `Phase1Observer::pump`, and `DockExitWatch::pump` (`ffi.rs`) to eliminate 20-40 ms stalls and 25-50 Hz idle worker wakes.
