@@ -17,9 +17,10 @@ use crate::world_commands::SelectionTarget;
 use crate::world_engine::{SelectionResolution, WorldEngine, WorldOutcome};
 use crate::world_members::MemberState;
 use crate::world_report::{
-    DetachedDestination, DetachedRef, FrameSetter, NativeObservation, NativeOccupancy,
-    NativeWorkspaceFact, TransferKind, ViewAttempt, ViewRef, WindowFact, WorldCommand,
-    WorldReportV4,
+    AuthorityScope, DetachedDestination, DetachedRef, FrameSetter, HeldNativeRow, HeldScreenRow,
+    HeldWindowRow, NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnostic,
+    RowDiagnosticKind, RowDiagnosticLane, TransferKind, ViewAttempt, ViewRef, WindowFact,
+    WorldCommand, WorldReportV4,
 };
 use crate::world_v4_support_tests::{accepted, fact, report, screen};
 
@@ -2974,5 +2975,388 @@ fn exact_detached_return_retires_the_superseded_binding_with_the_flight() {
     assert!(
         engine.redundant_detached_selection(11).is_some(),
         "the exact detached return keeps its local marker"
+    );
+}
+
+// --- Review 7/8 M4: same-logical Desktop return from an unhomed detached
+// fullscreen source. The scene keeps the logical view and native binding
+// already exact, so a successful proof retains only the staged View flight.
+
+/// `ws-home` is already the logical view with existing native binding
+/// `n-home`; the physical current is the unhomed detached surface `surf-a`.
+fn seed_unhomed_return(engine: &mut WorldEngine) {
+    ring(engine, "out-a", &["ws-home"]);
+    view(engine, "out-a", "ws-home");
+    native_binding(engine, "out-a", "n-home", "ws-home");
+}
+
+fn unhomed_return_windows() -> Vec<WindowFact> {
+    vec![detached_fact("win-fs", "out-a", "surf-a", 100)]
+}
+
+fn unhomed_return_native() -> Vec<NativeObservation> {
+    vec![detached_row("out-a", &["n-home"], "surf-a")]
+}
+
+fn explicit_return_report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    native: Vec<NativeObservation>,
+) -> WorldReportV4 {
+    command_report(
+        seq,
+        vec![screen("out-a", 0)],
+        windows,
+        native,
+        "out-a",
+        "ws-home",
+    )
+}
+
+fn held_screen_row(output: &str) -> HeldScreenRow {
+    HeldScreenRow {
+        output: out(output),
+        ordinal: 1,
+        diagnostic: RowDiagnostic {
+            scope: AuthorityScope::Output(out(output)),
+            row: RowDiagnosticLane::Screen,
+            id: Some(output.to_owned()),
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    }
+}
+
+fn held_native_row(output: &str) -> HeldNativeRow {
+    HeldNativeRow {
+        output: out(output),
+        ordinal: 1,
+        order_len: 1,
+        diagnostic: RowDiagnostic {
+            scope: AuthorityScope::Output(out(output)),
+            row: RowDiagnosticLane::Native,
+            id: Some(output.to_owned()),
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    }
+}
+
+fn held_window_row(window: &str, output: &str) -> HeldWindowRow {
+    HeldWindowRow {
+        window: WindowId(window.to_owned()),
+        ordinal: 1,
+        output: Some(out(output)),
+        has_native_workspace: false,
+        diagnostic: Some(RowDiagnostic {
+            scope: AuthorityScope::Output(out(output)),
+            row: RowDiagnosticLane::Window,
+            id: Some(window.to_owned()),
+            kind: RowDiagnosticKind::InvalidFact,
+        }),
+        kind: RowDiagnosticKind::InvalidFact,
+    }
+}
+
+#[test]
+fn desktop_return_proves_single_output_with_missing_home_hold() {
+    let mut engine = detached_engine(false);
+    seed_unhomed_return(&mut engine);
+    let reply = accepted(
+        &mut engine,
+        &explicit_return_report(10, unhomed_return_windows(), unhomed_return_native()),
+    );
+    let derived = engine.world.staged.derived[&WindowId("win-fs".to_owned())];
+    assert!(
+        derived.hold && derived.hold_for_missing_detached_home,
+        "the source carries only a Missing-Home hold"
+    );
+    let flights = view_flights(&engine);
+    assert_eq!(
+        flights.len(),
+        1,
+        "the bound return keeps a View: {flights:?}"
+    );
+    assert_eq!(flights[0].target.target_output, out("out-a"));
+    assert_eq!(flights[0].target.target_workspace, "ws-home");
+    assert!(
+        flights[0].detached_destination.is_none(),
+        "the physical source is the return, not a new destination"
+    );
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .any(|row| row.kind == TransferKind::View
+                && row.target_output == out("out-a")
+                && row.detached_destination.is_none()),
+        "the effect is one destination-free View row: {:?}",
+        reply.transfers
+    );
+    assert!(reply.focus_request.is_none(), "the return is focusless");
+}
+
+#[test]
+fn desktop_return_refuses_held_screen_elsewhere() {
+    let mut engine = detached_engine(false);
+    seed_unhomed_return(&mut engine);
+    let mut report = explicit_return_report(10, unhomed_return_windows(), unhomed_return_native());
+    report.held_screens.push(held_screen_row("out-b"));
+    accepted(&mut engine, &report);
+    assert!(
+        view_flights(&engine).is_empty(),
+        "a held screen refuses the whole proof even when the source output is valid"
+    );
+    assert!(engine.world.settlement.pending_selection.is_none());
+}
+
+#[test]
+fn desktop_return_refuses_held_native_elsewhere() {
+    let mut engine = detached_engine(false);
+    seed_unhomed_return(&mut engine);
+    let mut report = explicit_return_report(10, unhomed_return_windows(), unhomed_return_native());
+    report.screens.push(screen("out-b", 800));
+    report.held_native.push(held_native_row("out-b"));
+    accepted(&mut engine, &report);
+    assert!(
+        view_flights(&engine).is_empty(),
+        "a held native row refuses the whole proof"
+    );
+    assert!(engine.world.settlement.pending_selection.is_none());
+}
+
+#[test]
+fn desktop_return_refuses_held_window_elsewhere() {
+    let mut engine = detached_engine(false);
+    seed_unhomed_return(&mut engine);
+    let mut report = explicit_return_report(10, unhomed_return_windows(), unhomed_return_native());
+    report
+        .held_windows
+        .push(held_window_row("win-bad", "out-b"));
+    accepted(&mut engine, &report);
+    assert!(
+        view_flights(&engine).is_empty(),
+        "a held window row refuses the whole proof"
+    );
+    assert!(engine.world.settlement.pending_selection.is_none());
+}
+
+#[test]
+fn desktop_return_refuses_intrinsic_held_source_peer() {
+    let mut engine = detached_engine(false);
+    seed_unhomed_return(&mut engine);
+    let mut peer = detached_fact("win-peer", "out-a", "surf-a", 200);
+    peer.minimized = None;
+    let mut windows = unhomed_return_windows();
+    windows.push(peer);
+    accepted(
+        &mut engine,
+        &explicit_return_report(10, windows, unhomed_return_native()),
+    );
+    let derived = engine.world.staged.derived[&WindowId("win-peer".to_owned())];
+    assert!(
+        derived.hold && !derived.hold_for_missing_detached_home,
+        "the peer carries an intrinsic hold, not a Missing-Home hold"
+    );
+    assert!(
+        view_flights(&engine).is_empty(),
+        "an intrinsically held peer on the exact source surface invalidates the whole proof"
+    );
+    assert!(engine.world.settlement.pending_selection.is_none());
+}
+
+#[test]
+fn desktop_return_allows_intrinsic_hold_on_unaffected_output() {
+    let mut engine = detached_engine(false);
+    seed_unhomed_return(&mut engine);
+    let mut other = fact("win-other", "out-b", 800);
+    other.minimized = None;
+    let mut windows = unhomed_return_windows();
+    windows.push(other);
+    let mut report = explicit_return_report(10, windows, unhomed_return_native());
+    report.screens.push(screen("out-b", 800));
+    report.native.push(native_row("out-b", &["n-two"], "n-two"));
+    let reply = accepted(&mut engine, &report);
+    let derived = engine.world.staged.derived[&WindowId("win-other".to_owned())];
+    assert!(
+        derived.hold && !derived.hold_for_missing_detached_home,
+        "the unaffected output's window carries an intrinsic hold"
+    );
+    assert_eq!(
+        view_flights(&engine).len(),
+        1,
+        "an intrinsic hold outside the source surface is not a veto"
+    );
+    assert!(reply.focus_request.is_none());
+}
+
+#[test]
+fn desktop_return_requires_explicit_selection_intent() {
+    let mut engine = detached_engine(false);
+    seed_unhomed_return(&mut engine);
+    let mut report = report(
+        10,
+        10,
+        vec![screen("out-a", 0)],
+        unhomed_return_windows(),
+        Some(10),
+        Some(WorldCommand::SelectRelative {
+            output: Some(out("out-a")),
+            delta: 1,
+        }),
+    );
+    report.native = unhomed_return_native();
+    accepted(&mut engine, &report);
+    assert!(
+        view_flights(&engine).is_empty(),
+        "Selection intent never uses the explicit Desktop return proof"
+    );
+    assert!(engine.world.settlement.pending_selection.is_none());
+}
+
+#[test]
+fn shared_desktop_return_proves_each_affected_output() {
+    let mut engine = detached_engine(true);
+    for output in ["out-a", "out-b"] {
+        ring(&mut engine, output, &["ws-home"]);
+        view(&mut engine, output, "ws-home");
+        native_binding(&mut engine, output, "n-home", "ws-home");
+    }
+    let mut report = report(
+        10,
+        10,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![
+            detached_fact("win-fs-a", "out-a", "surf-a", 100),
+            detached_fact("win-fs-b", "out-b", "surf-b", 900),
+        ],
+        Some(10),
+        Some(select("out-a", "ws-home")),
+    );
+    report.native = vec![
+        detached_row("out-a", &["n-home"], "surf-a"),
+        detached_row("out-b", &["n-home"], "surf-b"),
+    ];
+    let reply = accepted(&mut engine, &report);
+    let mut outputs: Vec<String> = view_flights(&engine)
+        .iter()
+        .map(|flight| flight.target.target_output.0.clone())
+        .collect();
+    outputs.sort();
+    assert_eq!(
+        outputs,
+        vec!["out-a".to_owned(), "out-b".to_owned()],
+        "each affected Shared output proves its own same-logical return"
+    );
+    assert!(
+        view_flights(&engine)
+            .iter()
+            .all(|flight| flight.detached_destination.is_none()),
+        "a proved Shared return is destination-free"
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "Shared returns stay focusless"
+    );
+}
+
+#[test]
+fn shared_detached_any_still_proves_each_affected_output() {
+    let mut engine = detached_engine(true);
+    for output in ["out-a", "out-b"] {
+        ring(&mut engine, output, &["ws-home", "ws-away"]);
+        native_binding(&mut engine, output, "n-home", "ws-home");
+        native_binding(&mut engine, output, "n-away", "ws-away");
+    }
+    view(&mut engine, "out-a", "ws-away");
+    view(&mut engine, "out-b", "ws-home");
+    member(&mut engine, "win-fs-a", "out-a", "ws-away");
+    engine
+        .world
+        .focus
+        .last_active_window
+        .insert(key("out-a", "ws-away"), WindowId("win-fs-a".to_owned()));
+    let mut report = report(
+        10,
+        10,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![
+            detached_fact("win-fs-a", "out-a", "surf-a", 100),
+            detached_fact("win-fs-b", "out-b", "surf-b", 900),
+        ],
+        Some(10),
+        Some(select("out-a", "ws-away")),
+    );
+    report.native = vec![
+        detached_row("out-a", &["n-home", "n-away"], "surf-a"),
+        detached_row("out-b", &["n-home", "n-away"], "surf-b"),
+    ];
+    accepted(&mut engine, &report);
+    let flights = view_flights(&engine);
+    assert_eq!(
+        flights.len(),
+        1,
+        "the destination-free sibling still proves: {flights:?}"
+    );
+    assert_eq!(flights[0].target.target_output, out("out-b"));
+    assert_eq!(flights[0].target.target_workspace, "ws-away");
+    assert!(
+        flights[0].detached_destination.is_none(),
+        "the proved sibling is destination-free, not a Desktop fallback write"
+    );
+}
+
+#[test]
+fn shared_desktop_return_missing_sibling_proof_never_falls_back() {
+    let mut engine = detached_engine(true);
+    for output in ["out-a", "out-b"] {
+        ring(&mut engine, output, &["ws-home"]);
+        view(&mut engine, output, "ws-home");
+    }
+    // The shared roster binds every output; the sibling's proof still fails
+    // on its intrinsically held surface peer.
+    native_binding(&mut engine, "out-a", "n-home", "ws-home");
+    let mut sibling_peer = detached_fact("win-peer-b", "out-b", "surf-b", 950);
+    sibling_peer.minimized = None;
+    let mut report = report(
+        10,
+        10,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![
+            detached_fact("win-fs-a", "out-a", "surf-a", 100),
+            detached_fact("win-fs-b", "out-b", "surf-b", 900),
+            sibling_peer,
+        ],
+        Some(10),
+        Some(select("out-a", "ws-home")),
+    );
+    report.native = vec![
+        detached_row("out-a", &["n-home"], "surf-a"),
+        detached_row("out-b", &["n-home"], "surf-b"),
+    ];
+    accepted(&mut engine, &report);
+    let sibling = engine.world.staged.derived[&WindowId("win-peer-b".to_owned())];
+    assert!(
+        sibling.hold && !sibling.hold_for_missing_detached_home,
+        "the sibling surface carries an intrinsic hold"
+    );
+    let flights = view_flights(&engine);
+    assert_eq!(
+        flights.len(),
+        1,
+        "the proved sibling still returns: {flights:?}"
+    );
+    assert_eq!(flights[0].target.target_output, out("out-a"));
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-b")
+            .map(String::as_str),
+        Some("ws-home"),
+        "the unproved sibling keeps the shared logical target"
+    );
+    assert!(
+        engine.world.settlement.pending_selection.is_none(),
+        "a missing sibling proof writes no Desktop fallback obligation"
     );
 }

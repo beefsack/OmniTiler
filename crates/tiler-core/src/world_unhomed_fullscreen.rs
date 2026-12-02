@@ -275,7 +275,11 @@ pub(crate) fn proves_bound_desktop_return(
     source: &DetachedRef,
     binding: &str,
 ) -> bool {
-    if !staged.held_windows.is_empty() {
+    if !staged.observation.inventory_complete
+        || !staged.held_screens.is_empty()
+        || !staged.held_windows.is_empty()
+        || !staged.held_native.is_empty()
+    {
         return false;
     }
     let mut rows = staged
@@ -294,13 +298,31 @@ pub(crate) fn proves_bound_desktop_return(
     {
         return false;
     }
-    let mut candidates = staged.observation.raw_windows.iter().filter(|fact| {
-        fact.detached_surface.as_ref() == Some(source) && slot_candidate(staged, workspace, fact)
-    });
-    candidates.next().is_some_and(|fact| {
-        grounded(fact, source, workspace)
-            && candidates.all(|fact| grounded(fact, source, workspace))
-    })
+    // Every live lifetime on the exact source surface must be coherently
+    // unhomed. Excluded and explicitly closed lifetimes are not live peers.
+    // An intrinsic hold is never a Missing-Home-only hold: filtering it
+    // before validation would let a held peer co-sign a surface it cannot
+    // prove.
+    let mut peer_seen = false;
+    for fact in &staged.observation.raw_windows {
+        if fact.detached_surface.as_ref() != Some(source)
+            || staged.excluded.contains(&fact.window)
+            || staged.closes.contains(&fact.window)
+        {
+            continue;
+        }
+        peer_seen = true;
+        // Old candidate selection required a classified row for a
+        // non-member; an unclassified live peer stays fail-closed here.
+        let clean = staged
+            .derived
+            .get(&fact.window)
+            .is_some_and(|row| !row.hold || row.hold_for_missing_detached_home);
+        if !clean || !grounded(fact, source, workspace) {
+            return false;
+        }
+    }
+    peer_seen
 }
 
 /// Grounded detached surfaces for one proven output. A hold solely for lack

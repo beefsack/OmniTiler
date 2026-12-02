@@ -440,6 +440,38 @@ impl WorldTransaction<'_> {
         )
     }
 
+    /// Whether one output's frozen plan is a proved redundant Desktop
+    /// obligation: a fresh native current, or (explicit selection only) an
+    /// exact unhomed detached source proven against its existing binding.
+    /// Scoped to the output and same-logical target that froze the plan.
+    fn proven_desktop_obligation(
+        &self,
+        output: &OutputId,
+        workspace: &str,
+        plan: &SelectionViewPlan,
+        intent: &ViewIntent,
+    ) -> bool {
+        plan.targets
+            .get(output)
+            .is_some_and(|target| match target.preimage.as_ref() {
+                Some(crate::world_report::ViewRef::Native { .. }) => true,
+                Some(crate::world_report::ViewRef::Detached(source))
+                    if *intent == ViewIntent::ExplicitDesktop =>
+                {
+                    self.native_binding_for(&output.0, workspace)
+                        .is_some_and(|binding| {
+                            crate::world_unhomed_fullscreen::proves_bound_desktop_return(
+                                &self.world.staged,
+                                &self.world.workspace,
+                                source,
+                                &binding,
+                            )
+                        })
+                }
+                _ => false,
+            })
+    }
+
     /// Retain one view target for selection/switch commands. The output must
     /// be a live screen and the workspace must name a known logical id in
     /// its ring. Shared mode fans out: the ring unifies across all live
@@ -541,9 +573,30 @@ impl WorldTransaction<'_> {
         // exact-current (no View, no focus) and a same-home read gap that
         // must never become a Desktop fallback write.
         let native_free = !self.connection.host_owned_workspace_domains();
+        // Shared same-home explicit returns are new routing: the first
+        // affected output proven from its own frozen preimage and binding
+        // triggers the fan-out, and that result is reused for the output.
+        // No set is built; without such a proof the command keeps the
+        // previous fall-through (Native-only single-primary behavior).
+        let mut first_bound_return: Option<&OutputId> = None;
+        if shared
+            && detached_capable
+            && !changed
+            && !detached_any
+            && intent == ViewIntent::ExplicitDesktop
+        {
+            first_bound_return = affected.iter().find(|out| {
+                matches!(
+                    plan.targets
+                        .get(*out)
+                        .and_then(|target| target.preimage.as_ref()),
+                    Some(crate::world_report::ViewRef::Detached(_))
+                ) && self.proven_desktop_obligation(out, workspace, &plan, &intent)
+            });
+        }
         let mut admitted: Vec<OutputId> = Vec::new();
         let mut retired: Vec<(OutputId, String)> = Vec::new();
-        if shared && detached_capable && (changed || detached_any) {
+        if shared && detached_capable && (changed || detached_any || first_bound_return.is_some()) {
             // Capability-enabled shared selection: each affected output
             // gets its own frozen destination under the parent operation.
             // A redundant same-home selection still covers every sibling
@@ -565,11 +618,11 @@ impl WorldTransaction<'_> {
                         plan.detached_for(out).cloned(),
                     );
                     admitted.push(out.clone());
-                } else if matches!(
-                    self.physical_current_ref(out),
-                    Some(crate::world_report::ViewRef::Native { .. })
-                ) {
-                    // Desktop redundant sibling keeps the staged flight.
+                } else if first_bound_return == Some(out)
+                    || self.proven_desktop_obligation(out, workspace, &plan, &intent)
+                {
+                    // A native Desktop redundant sibling or a proved
+                    // same-logical detached return keeps the staged flight.
                     self.retain_view_inner(
                         out,
                         workspace,
@@ -623,27 +676,7 @@ impl WorldTransaction<'_> {
                         retired.push((output.clone(), parent));
                     }
                 }
-            } else if plan
-                .targets
-                .get(output)
-                .is_some_and(|target| match &target.preimage {
-                    Some(crate::world_report::ViewRef::Native { .. }) => true,
-                    Some(crate::world_report::ViewRef::Detached(source))
-                        if intent == ViewIntent::ExplicitDesktop =>
-                    {
-                        self.native_binding_for(&output.0, workspace)
-                            .is_some_and(|binding| {
-                                crate::world_unhomed_fullscreen::proves_bound_desktop_return(
-                                    &self.world.staged,
-                                    &self.world.workspace,
-                                    source,
-                                    &binding,
-                                )
-                            })
-                    }
-                    _ => false,
-                })
-            {
+            } else if self.proven_desktop_obligation(output, workspace, &plan, &intent) {
                 // A native Desktop redundant select or a proved physical
                 // return to the same logical Desktop needs only a View flight.
                 self.retain_view_inner(

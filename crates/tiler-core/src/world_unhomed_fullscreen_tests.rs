@@ -516,3 +516,36 @@ fn raw_fullscreen_rows_cannot_supply_slots_for_closed_or_held_lifetimes() {
             .is_empty()
     );
 }
+
+#[test]
+fn desktop_return_requires_complete_inventory_for_bound_proof() {
+    let mut engine = engine();
+    accepted(
+        &mut engine,
+        &observation(
+            1,
+            vec![detached_fact("win-fs", "out-a", "surf-a", 100)],
+            vec![detached_row("out-a", &["n-one"], "surf-a")],
+        ),
+    );
+    let prove = |engine: &WorldEngine| {
+        crate::world_unhomed_fullscreen::proves_bound_desktop_return(
+            &engine.world.staged,
+            &engine.world.workspace,
+            &detached_ref("out-a", "surf-a"),
+            "n-one",
+        )
+    };
+    assert!(
+        prove(&engine),
+        "a complete observation proves the bound return"
+    );
+    // Grading drops native rows from an incomplete report, so flip the
+    // accepted capture in place: the exact row survives but the inventory
+    // is no longer proven.
+    std::sync::Arc::make_mut(&mut engine.world.staged.observation).inventory_complete = false;
+    assert!(
+        !prove(&engine),
+        "an incomplete inventory never proves the bound return"
+    );
+}
