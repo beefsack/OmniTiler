@@ -51,9 +51,8 @@ build() {
   cargo --config 'source.crates-io.replace-with="vendored-sources"' \
         --config "source.vendored-sources.directory=\"$vendor_dir\"" \
         build --release --locked --offline -p omnitiler
-  # Native effect against Arch's own KWin headers. Same vendor tree via
-  # OMNITILER_VENDOR_DIR (see kwin/native-effect/CMakeLists.txt).
-  export OMNITILER_VENDOR_DIR="$PWD/vendor"
+  # Native effect against Arch's own KWin headers. The CMake build
+  # compiles Qt/KF6 sources only: no Cargo and no vendor tree involved.
   cmake -S kwin/native-effect -B build-native \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=OFF \
@@ -123,14 +122,10 @@ package_omnitiler-native-effect() {
   DESTDIR="$pkgdir" cmake --install build-native
   rm -f "$pkgdir/usr/lib/qt6/plugins/kwin/effects/configs/omnitiler-active-border_config.so" \
     "$pkgdir/usr/lib/qt6/plugins/kwin/scripts/configs/omnitiler-kwin_config.so"
-  # GPL effect text plus the MIT notice for the linked staticlib portion.
+  # GPL effect text plus the repository MIT license.
   install -Dm644 LICENSES/GPL-2.0-or-later.txt \
     "$pkgdir/usr/share/licenses/omnitiler-native-effect/GPL-2.0-or-later.txt"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/omnitiler-native-effect/MIT"
-  # Generated union third-party notice (both shipping Rust roots, same
-  # file as core).
-  install -Dm644 THIRD-PARTY-NOTICES \
-    "$pkgdir/usr/share/licenses/omnitiler-native-effect/THIRD-PARTY-NOTICES"
 }
 
 # vim: ft=sh

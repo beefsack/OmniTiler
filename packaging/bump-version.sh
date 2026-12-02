@@ -123,7 +123,7 @@ if [[ "$CURRENT" != "$VERSION" ]]; then
   {
     printf 'omnitiler (%s-1) unstable; urgency=medium\n\n' "$VERSION"
     printf '  * Release %s.\n\n' "$VERSION"
-    printf ' -- OmniTiler Contributors <noreply@example.com>  %s\n\n' "$(date -R)"
+    printf ' -- OmniTiler Contributors <232322+beefsack@users.noreply.github.com>  %s\n\n' "$(date -R)"
     cat "$CHANGELOG"
   } > "$CHANGELOG.new"
   mv -- "$CHANGELOG.new" "$CHANGELOG"

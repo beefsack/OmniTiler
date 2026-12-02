@@ -53,7 +53,8 @@ For local KDE checkout testing without NixOS rebuilds,
 native-effect staging (`setup`, `install`, `enable`, `reload`, `disable`,
 `uninstall`, `status`, `dry-run`, `effect-install`, `effect-status`,
 `effect-reload`, `effect-remove`). `scripts/build-kpackage.sh` builds the
-standalone script-only KPackage archive (`dist/omnitiler-kwin.kwinscript`).
+standalone script-only KPackage archive into `dist/` (generated locally;
+the archive and its `.sha256` sidecar are not committed).
 See [dev-loop.md](dev-loop.md) for foreground `just dev` workflows.
 
 ## Linux distro recipes and offline build evidence
@@ -106,7 +107,7 @@ unsupported. [Support decision](./decisions/kde.md#kde-support-floor).
 ## Recipe layout (tentative)
 
 First-party licensing is MIT (copyright Michael Alexander), except the native
-effect plugin sources, GPL-2.0-or-later. The linked Rust staticlib and both
+effect plugin sources, GPL-2.0-or-later. The Rust core and both
 Settings KCMs remain MIT. Cargo/npm, KPlugin and distro/Nix metadata match;
 packages include first-party license notices and Debian has per-path DEP-5
 stanzas. Complete the tool-based audit, vendored attribution inventory and
@@ -145,8 +146,11 @@ embedded in the `.so` files at compile time (`K_PLUGIN_CLASS_WITH_JSON` /
 flake `installCheck` file sets (effect-only vs settings-only).
 
 First-party notices ship in distro/Nix package license directories (Debian
-uses its standard copyright file). The standalone `.kwinscript` archive has
-five files: the four script files above plus root `LICENSE`.
+uses its standard copyright file). The generated third-party notice union
+ships with the Rust-bearing core/tray outputs only; the effect-only
+companion carries its first-party MIT/GPL texts and no union. The
+standalone `.kwinscript` archive has five files: the four script files above
+plus root `LICENSE`.
 
 ## Enable, tray, and planner
 

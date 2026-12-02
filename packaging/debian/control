@@ -1,7 +1,7 @@
 Source: omnitiler
 Section: kde
 Priority: optional
-Maintainer: OmniTiler Contributors <noreply@example.com>
+Maintainer: OmniTiler Contributors <232322+beefsack@users.noreply.github.com>
 Build-Depends: build-essential, debhelper-compat (= 13), cargo:native, rustc:native,
  cmake, extra-cmake-modules (>= 6.24), qt6-base-dev,
  libkf6config-dev, libkf6coreaddons-dev, libkf6kcmutils-dev,

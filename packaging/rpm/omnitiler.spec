@@ -145,17 +145,15 @@ VENDOR_DIR="$PWD/vendor"
 cargo --config 'source.crates-io.replace-with="vendored-sources"' \
       --config "source.vendored-sources.directory=\"$VENDOR_DIR\"" \
       build --release --locked --offline -p omnitiler
-# Native effect against this target's own KWin headers. The CMake project
-# reuses the same vendor tree via OMNITILER_VENDOR_DIR with
-# CARGO_NET_OFFLINE=true (see kwin/native-effect/CMakeLists.txt), so no
-# network either. Plain cmake here, not the distro cmake macro (spelled
-# %%cmake in this comment because rpm expands even that): the macro hardcodes
-# srcdir "." and builddir "build", which cannot address this project's
+# Native effect against this target's own KWin headers. The CMake build
+# compiles Qt/KF6 sources only: no Cargo and no vendor tree involved.
+# Plain cmake here, not the distro cmake macro (spelled %%cmake in this
+# comment because rpm expands even that): the macro hardcodes srcdir "."
+# and builddir "build", which cannot address this project's
 # kwin/native-effect subdirectory; the explicit dirs below are equivalent
 # and distro-independent. PLUGINDIR is pinned explicitly because the
 # flake's lib/qt-6/plugins layout is Nix-specific; distro Qt resolves
 # qt6/plugins.
-export OMNITILER_VENDOR_DIR="$PWD/vendor"
 cmake -S kwin/native-effect -B build-native \
   -DCMAKE_INSTALL_PREFIX=%{_prefix} \
   -DCMAKE_INSTALL_LIBDIR=%{_lib} \
@@ -233,7 +231,6 @@ fi
 %files native-effect
 %license LICENSES/GPL-2.0-or-later.txt
 %license LICENSE
-%license THIRD-PARTY-NOTICES
 %{kwin_plugindir}/kwin/effects/plugins/omnitiler-active-border.so
 
 %changelog

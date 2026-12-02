@@ -9,4 +9,4 @@ omnitiler (0.1.0-1) unstable; urgency=medium
     the libkwin6 distro build compiled against. DEB_BUILD_PROFILES=noeffect
     keeps a core-only path with no KWin build dependencies.
 
- -- OmniTiler Contributors <noreply@example.com>  Sat, 10 Oct 2026 00:00:00 +0000
+ -- OmniTiler Contributors <232322+beefsack@users.noreply.github.com>  Sat, 10 Oct 2026 00:00:00 +0000

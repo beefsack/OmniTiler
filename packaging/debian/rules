@@ -54,8 +54,8 @@ override_dh_auto_build:
 	cargo --config 'source.crates-io.replace-with="vendored-sources"' \
 	      --config "source.vendored-sources.directory=\"$$PWD/vendor\"" \
 	      build --release --locked --offline -p omnitiler
-	# Settings-only native KCMs (Qt/KF6 only): no KWin, no Cargo effect
-	# staticlib, no network. Default CMake build would require kwin-dev.
+	# Settings-only native KCMs (Qt/KF6 only): no KWin, no Cargo, no
+	# network. Default CMake build would require kwin-dev.
 	cmake -S kwin/native-effect -B build-settings \
 	      -DCMAKE_BUILD_TYPE=Release \
 	      -DBUILD_TESTING=OFF \
@@ -65,10 +65,11 @@ override_dh_auto_build:
 	cmake --build build-settings
 	# ABI-bound effect, effect-only (no Settings rebuild): needs this
 	# target's own KWin headers (find_package(KWin 6.6.0 REQUIRED) fails
-	# closed below that) plus the same offline vendor tree via
-	# OMNITILER_VENDOR_DIR. Skipped under the noeffect profile.
+	# closed below that). The CMake build compiles Qt/KF6 sources only:
+	# no Cargo and no vendor tree involved. Skipped under the noeffect
+	# profile.
 	if [ -z "$(filter noeffect,$(DEB_BUILD_PROFILES))" ]; then \
-	  OMNITILER_VENDOR_DIR="$$PWD/vendor" cmake -S kwin/native-effect -B build-effect \
+	  cmake -S kwin/native-effect -B build-effect \
 	    -DCMAKE_BUILD_TYPE=Release \
 	    -DBUILD_TESTING=OFF \
 	    -DOMNITILER_BUILD_EFFECT=ON \
@@ -95,7 +96,7 @@ override_dh_auto_install:
 	install -Dm644 assets/icons/omnitiler.svg \
 	  debian/omnitiler/usr/share/icons/hicolor/scalable/apps/omnitiler.svg
 	# Generated union third-party notice (both shipping Rust roots): core
-	# carries the same file the effect companion ships.
+	# is the only Debian package that installs it.
 	install -Dm644 THIRD-PARTY-NOTICES \
 	  debian/omnitiler/usr/share/doc/omnitiler/THIRD-PARTY-NOTICES
 	# KWin-independent settings pages (JSON metadata is embedded in the
@@ -106,8 +107,6 @@ override_dh_auto_install:
 	# Settings files need pruning). Skipped under the noeffect profile.
 	if [ -z "$(filter noeffect,$(DEB_BUILD_PROFILES))" ]; then \
 	  DESTDIR=$$(pwd)/debian/omnitiler-native-effect cmake --install build-effect; \
-	  install -Dm644 THIRD-PARTY-NOTICES \
-	    debian/omnitiler-native-effect/usr/share/doc/omnitiler-native-effect/THIRD-PARTY-NOTICES; \
 	fi
 
 # The effect companion must depend on the exact libkwin6 distro build it was

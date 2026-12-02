@@ -16,8 +16,8 @@
 #       SOURCE_REV                   full commit SHA of the tag
 #   - The tag must already carry the committed generated union notice at
 #     root THIRD-PARTY-NOTICES (both shipping Rust roots, Linux
-#     x86_64/aarch64); distro and Nix recipes install that same file, so
-#     the build fails closed when the tag lacks it.
+#     x86_64/aarch64); the Rust-bearing distro and Nix outputs install that
+#     same file, so the build fails closed when the tag lacks it.
 #   - The tarball is deterministic for a given tag (sorted entries, commit-time
 #     mtimes, numeric 0:0 ownership, gzip -n), so rebuilds hash identically.
 #   - Offline consumption (no network at distro build time):
@@ -25,9 +25,8 @@
 #         cargo --config 'source.crates-io.replace-with="vendored-sources"' \
 #               --config 'source.vendored-sources.directory="<abs path>/vendor"' \
 #               build --locked --offline -p omnitiler
-#       native CMake: kwin/native-effect/CMakeLists.txt applies the same
-#         replacement automatically when OMNITILER_VENDOR_DIR points at
-#         the archive vendor/ directory; also export CARGO_NET_OFFLINE=true.
+#       native CMake: no Cargo and no network; kwin/native-effect compiles
+#         the Qt/KF6 plugin sources only, so vendor/ is not consumed.
 #       KWin script: install kwin/contents/code/main.js directly, no npm needed.
 #         scripts/build-kpackage.sh skips its npm build step when
 #         OMNITILER_PREBUILT_BUNDLE=1.

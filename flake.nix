@@ -50,14 +50,9 @@
       nativeEffectSource = pkgs: pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = pkgs.lib.fileset.unions [
-          # License notices travel with every source fileset: the effect
-          # binary links the MIT staticlib into GPL-covered plugin sources.
+          # First-party license notices travel with the native sources.
           ./LICENSE
           ./LICENSES
-          # Generated union third-party notice (both shipping Rust roots).
-          # Shared with the settings-only fileset below, which compiles no
-          # Rust and installs no notice.
-          ./THIRD-PARTY-NOTICES
           # Complete native-effect subtree for BUILD_TESTING (effect, KCM,
           # all test sources, validators, headers) plus the script metadata
           # referenced by discovery validation. Individual file lists drift;
@@ -72,19 +67,8 @@
           # genuine v2 dispatch files alongside the shared stage5 tree.
           # No other test-fixtures enter the effect source.
           ./test-fixtures/stage5-v2
-          # All workspace manifests/targets: Cargo requires every member
-          # manifest+targets to resolve the workspace even when building
-          # only -p omnitiler. Unrelated trees (kwin script
-          # sources, tray assets, test-fixtures) stay excluded.
-          ./Cargo.toml
-          ./Cargo.lock
-          ./crates/tiler-core
-          ./crates/tiler-protocol
-          ./crates/omnitiler
-          ./crates/tiler-windows
-          ./crates/tiler-macos
-          ./crates/tiler-kde-settings-exporter
-          ./crates/tiler-live-fixture
+          # The native CMake build compiles no Rust: workspace manifests,
+          # crates and the generated notice union stay out of this fileset.
         ];
       };
 
@@ -134,14 +118,13 @@
             "-DKWin_DIR=${kwinDev}/lib/cmake/KWin"
           ] ++ pkgs.lib.optional withSanitizers "-DOMNITILER_SANITIZERS=ON";
 
-          # License notices in the installed output. $src is the
-          # fileset store path (postInstall runs from the CMake build
+          # First-party license notices in the installed output. $src is
+          # the fileset store path (postInstall runs from the CMake build
           # dir, not sourceRoot, so no relative path is used).
           postInstall = ''
             mkdir -p "$out/share/licenses/omnitiler-native-effect"
             cp "$src/LICENSE" "$out/share/licenses/omnitiler-native-effect/LICENSE"
             cp "$src/LICENSES/GPL-2.0-or-later.txt" "$out/share/licenses/omnitiler-native-effect/GPL-2.0-or-later.txt"
-            cp "$src/THIRD-PARTY-NOTICES" "$out/share/licenses/omnitiler-native-effect/THIRD-PARTY-NOTICES"
           '';
 
           doInstallCheck = true;
@@ -150,7 +133,7 @@
             test -f "$out/lib/qt-6/plugins/kwin/effects/plugins/omnitiler-active-border.so"
             grep -Fq "Permission is hereby granted" "$out/share/licenses/omnitiler-native-effect/LICENSE"
             grep -Fq "GNU GENERAL PUBLIC LICENSE" "$out/share/licenses/omnitiler-native-effect/GPL-2.0-or-later.txt"
-            grep -Fq "THIRD-PARTY NOTICES FOR OMNITILER" "$out/share/licenses/omnitiler-native-effect/THIRD-PARTY-NOTICES"
+            test ! -e "$out/share/licenses/omnitiler-native-effect/THIRD-PARTY-NOTICES"
             ${if withTests then ''
               # Test-only derivation: the full tree ships both KCMs as test
               # artifacts alongside the effect.

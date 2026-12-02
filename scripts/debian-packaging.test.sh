@@ -87,7 +87,9 @@ check_grep "rules-noeffect-build" "$RULES" 'filter noeffect'
 check_grep "rules-kwin-substvar" "$RULES" "dpkg-query -W -f="
 check_grep "rules-kwin-lib" "$RULES" 'libkwin6'
 check_grep "rules-effect-install" "$RULES" 'debian/omnitiler-native-effect cmake --install build-effect'
-check_grep "rules-effect-vendor" "$RULES" 'OMNITILER_VENDOR_DIR='
+check_absent "rules-effect-vendor" "$RULES" 'OMNITILER_VENDOR_DIR'
+check_fixed "rules-core-notice" "$RULES" 'debian/omnitiler/usr/share/doc/omnitiler/THIRD-PARTY-NOTICES'
+check_absent "rules-effect-notice" "$RULES" 'debian/omnitiler-native-effect/usr/share/doc/omnitiler-native-effect/THIRD-PARTY-NOTICES'
 
 # ---- Part 6: per-package maintainer scripts, no bare postrm ----
 if [[ -f "$REPO_ROOT/packaging/debian/omnitiler.postrm" ]]; then
