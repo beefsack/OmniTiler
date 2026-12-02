@@ -87,6 +87,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - Tentative, pending user review: reject unproven Windows DWM attribute writes in G1-A. No production `DwmSetWindowAttribute` calls are needed today; a future non-cloaking use must establish its exact attribute before being allowed. Read-only DWM queries are unaffected.
 - Tentative, pending user review: keep the Windows PowerShell seam/mock checks out of CI until their Windows paths and offline behavior have been verified on Windows. The Linux gates are independent.
 - Tentative, pending user review: Linux-side `log_sink.rs` dead-code fix pulled forward ahead of Windows P0 order because it blocks the `tiler-macos` Linux Clippy gate; Windows compile verification deferred to a Windows host.
+- Tentative, pending user review: `tiler-macos` Linux CI re-enabled for Clippy and passing tests; 34 integration failures from `0286563c`'s fresh-owner-facts pairing deferred to a macOS host, because the deleted-space scenario may be a runtime dedup issue that can't be settled without real producer evidence.
 
 ## Topics
 

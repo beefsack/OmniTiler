@@ -1137,6 +1137,7 @@ impl LiveSendController {
     /// Take the staged send-lane timing report (`None` when the owner has
     /// not stored one since the last take). Call after each polled
     /// completion or refusal and flush it under the operation identity.
+    #[cfg(target_os = "macos")]
     pub(crate) fn take_native_report(&self) -> Option<crate::stage_timing::LaneNativeReport> {
         self.thread
             .as_ref()

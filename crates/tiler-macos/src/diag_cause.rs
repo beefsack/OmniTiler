@@ -699,6 +699,7 @@ pub(crate) fn emit_hold_cover(
 /// fired (`initial|notification|topology|arrival|backstop`; the
 /// notification itself carries no window data, so a notified wake logs
 /// `notification-coalesced`). Disabled: one flag load plus one clock read.
+#[cfg(target_os = "macos")]
 pub(crate) fn emit_close_trigger(pid: u32, trigger: &str, rev: u64, notified: bool) {
     if !enabled() {
         return;
@@ -718,10 +719,12 @@ pub(crate) fn emit_close_trigger(pid: u32, trigger: &str, rev: u64, notified: bo
 }
 
 /// Unique per-app snapshot sequence joining one snapshot start/end pair.
+#[cfg(any(target_os = "macos", test))]
 static SNAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Mint the next snapshot join id. Lock-free monotonic; wraps only after
 /// u64::MAX snapshots (never in practice).
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) fn next_snap() -> u64 {
     SNAP_SEQ
@@ -731,6 +734,7 @@ pub(crate) fn next_snap() -> u64 {
 
 /// One snapshot-start line: the reread reason plus the join id the end
 /// line echoes. Disabled: one flag load plus one clock read.
+#[cfg(target_os = "macos")]
 pub(crate) fn emit_snap_start(snap: u64, pid: u32, rev: u64, trigger: &str) {
     if !enabled() {
         return;
@@ -747,6 +751,7 @@ pub(crate) fn emit_snap_start(snap: u64, pid: u32, rev: u64, trigger: &str) {
 
 /// One snapshot-end line joining [`emit_snap_start`]: `ok|err` only, never
 /// window detail. Disabled: one flag load plus one clock read.
+#[cfg(target_os = "macos")]
 pub(crate) fn emit_snap_end(snap: u64, pid: u32, outcome: &'static str, cause: &'static str) {
     if !enabled() {
         return;

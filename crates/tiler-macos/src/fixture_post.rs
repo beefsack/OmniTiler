@@ -208,6 +208,7 @@ pub fn send_fixture_spawn(
 /// exchange: the responding PID plus the server-controlled title join plus
 /// the opaque incarnation handle. Used by leg-owned joins; the driver path
 /// uses its own exchange plus [`check_full_reads`].
+#[cfg(target_os = "macos")]
 pub(crate) fn socket_snapshot_for(
     socket_path: &str,
     nonce: &str,
@@ -2132,6 +2133,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
     /// refusal stops with nothing posted. There is never a retry after an
     /// edge or a follow-up poll after a generic failure. Fixed-target
     /// callers must keep using [`post`](Self::post).
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn post_reselecting(
         &self,
         caller: &str,

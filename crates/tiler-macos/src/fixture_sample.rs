@@ -42,6 +42,7 @@
 #![forbid(unsafe_code)]
 
 use serde::Serialize;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use crate::fixture_frame::FramePoint;
@@ -53,6 +54,7 @@ use crate::fixture_post::{
 
 /// Hard lifetime for the whole sampler (proof plus bounded sample loop plus
 /// report). The loop itself is capped far below this by [`SampleBounds`].
+#[cfg(target_os = "macos")]
 const SAMPLE_HARD_LIMIT: Duration = Duration::from_secs(30);
 
 /// Default sample window: 5 s at 20 ms cadence, at most 256 records. Small
@@ -236,6 +238,7 @@ pub fn check_loop_lifetime(live_launch: Option<&str>, bound_launch: &str) -> Res
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Serialize)]
 struct FixtureSampleReport {
     outcome: String,
@@ -661,6 +664,7 @@ fn read_sample_frame(window: &crate::ffi::AxElement) -> (Option<FramePoint>, Str
 /// One-shot native frame evidence for the composed-maximize diagnostic:
 /// AX frame plus the native zoom flag and CG onscreen state. All optional
 /// facts are recorded truthfully; no value is defaulted.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub(crate) struct FrameSnapshot {
     pub frame: FramePoint,
@@ -689,15 +693,11 @@ pub(crate) fn read_joined_frame(pid: u32, wid: u32) -> Result<FrameSnapshot, Str
     })
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn read_joined_frame(_pid: u32, _wid: u32) -> Result<FrameSnapshot, String> {
-    Err("maximize evidence is macOS-only".to_owned())
-}
-
 /// Pure apply-then-restore verdict for the composed-maximize toggle: the
 /// first press must move the native frame, the second must return it to the
 /// pre-press base. No exact work-area rect is inferred here; the offline
 /// core test owns that geometry claim.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn toggle_frame_verdict(
     base: &FramePoint,
     maximized: &FramePoint,
@@ -718,6 +718,7 @@ pub(crate) fn toggle_frame_verdict(
 /// must be CG-onscreen and must not show native zoom. Unknown CG or an
 /// available `AXZoomed:true` refuses rather than passing on frame geometry
 /// alone. Then the apply/restore frame verdict must hold.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn toggle_snapshot_verdict(
     base: &FrameSnapshot,
     maximized: &FrameSnapshot,

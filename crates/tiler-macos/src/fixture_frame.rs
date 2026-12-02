@@ -54,6 +54,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 #[cfg(any(target_os = "macos", test))]
 use std::time::Instant;
@@ -68,8 +69,10 @@ use crate::fixture_post::{
 /// Bound for the single AX worker (join plus commit plus one write plus
 /// after-facts). Each AX read carries its own 2 s messaging timeout; the
 /// worker bound caps the whole pass.
+#[cfg(target_os = "macos")]
 const AX_WORKER_BOUND: Duration = Duration::from_secs(15);
 /// Hard lifetime for the whole diagnostic (proof plus worker plus report).
+#[cfg(any(target_os = "macos", test))]
 const HARD_LIMIT: Duration = Duration::from_secs(60);
 
 /// Hard-exit ownership for one invocation. The standalone diagnostic owns
@@ -256,6 +259,7 @@ pub(crate) fn authorize_frame_write(
 /// attempted, so the caller must still sample after-facts and report outcome
 /// unknown with exit 1. `size_status` is [`SIZE_NOT_ATTEMPTED`] when the
 /// size leg never ran. Pure data; unit-tested.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AttemptedWrite {
     pub position_status: String,
@@ -265,6 +269,7 @@ pub(crate) struct AttemptedWrite {
 
 /// Size-leg status recorded when the size leg never ran (the position leg or
 /// the between-legs gate stopped the sequence first).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SIZE_NOT_ATTEMPTED: &str = "not-attempted";
 
 /// Run the two ordered AX legs with a fresh session/cancellation gate
@@ -274,6 +279,7 @@ pub(crate) const SIZE_NOT_ATTEMPTED: &str = "not-attempted";
 /// recorded; there is no retry and no restore. Pure orchestration over
 /// injected legs; unit-tested with fakes, driven live with the real AX
 /// setters plus the real between-legs gate.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn run_write_legs(
     write_position: impl FnOnce() -> Result<(), String>,
     between_gates: impl FnOnce() -> Result<(), String>,
@@ -469,6 +475,7 @@ fn read_frame_fact(window: &crate::ffi::AxElement) -> FrameFact {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Serialize)]
 struct FixtureFrameReport {
     outcome: String,

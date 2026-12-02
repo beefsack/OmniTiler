@@ -102,6 +102,11 @@ pub(crate) const DETACHED_FULLSCREEN_CHORD: &str = "detached-fullscreen";
 /// Main-display fullscreen directional focus with no vertical neighbor.
 pub(crate) const DETACHED_FOCUS_STAY_CHORD: &str = "detached-focus-stay";
 
+/// The variant payloads are consumed by the macOS launch arms; the portable
+/// parser tests build every variant without reading the socket payload, so
+/// the non-macOS lib build gets a scoped allowance instead of cfg-ing fields
+/// out of portable variants.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum BurstMode {
     Socket {
         windows: usize,
@@ -333,6 +338,7 @@ fn resolve_fixture_bundle(
 /// Resolve the fixture bundle directory: the environment override when set,
 /// else the sibling of the controller's own signed bundle root (see
 /// [`resolve_fixture_bundle`]).
+#[cfg(target_os = "macos")]
 pub(crate) fn fixture_bundle_path() -> Result<std::path::PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("fixture-leg: executable path unreadable ({e})"))?;
@@ -374,6 +380,7 @@ pub(crate) const ISOLATED_STORE_LEAF: &str = "intent-store";
 /// [`verify_product_artifact`]). Shared by the override and the
 /// executable-anchored default, so an override can never widen the leg's
 /// authority.
+#[cfg(any(target_os = "macos", test))]
 fn check_product_bundle(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(
@@ -397,6 +404,7 @@ fn check_product_bundle(path: &std::path::Path) -> Result<std::path::PathBuf, St
 /// product bundle; the owned-marker check refuses any foreign host bundle
 /// before any effect. Pure in `exe` plus the override (see
 /// [`product_bundle_path`]); unit-tested.
+#[cfg(any(target_os = "macos", test))]
 fn resolve_product_bundle(
     exe: &std::path::Path,
     override_path: Option<&str>,
@@ -416,6 +424,7 @@ fn resolve_product_bundle(
 /// [`resolve_product_bundle`]). The leg launches the product through
 /// LaunchServices from this bundle (never a direct executable spawn, which
 /// would lose the signed attribution).
+#[cfg(target_os = "macos")]
 pub(crate) fn product_bundle_path() -> Result<std::path::PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("fixture-leg: executable path unreadable ({e})"))?;
@@ -454,6 +463,7 @@ fn preflight_fixture_bundle(
 /// names exactly the probe bundle ID and the executable exists without
 /// symlinks. Mirrors the launch script's fixed-bundle guard; refuses
 /// foreign bundles before any effect.
+#[cfg(any(target_os = "macos", test))]
 fn verify_product_artifact(bundle: &std::path::Path) -> Result<(), String> {
     let marker = bundle.join(PRODUCT_MARKER_REL);
     match std::fs::symlink_metadata(&marker) {
@@ -485,6 +495,7 @@ fn verify_product_artifact(bundle: &std::path::Path) -> Result<(), String> {
 
 /// Create an owned private run directory: fresh unique leaf, mode 0700,
 /// never a symlink, owned by the current UID. Refuses on any deviation.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn create_owned_run_dir(tag: &str) -> Result<std::path::PathBuf, String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -561,6 +572,7 @@ pub(crate) fn settle_hold(ms: u64) -> Result<(), (i32, String)> {
 /// run directory. Returns when `open(1)` spawns (LaunchServices owns the
 /// process from here; no `Child` is held, so lifetime rides the bound
 /// executable/launch-date plus the run nonce).
+#[cfg(target_os = "macos")]
 pub(crate) fn launch_fixture_bundle(
     bundle: &std::path::Path,
     run_dir: &std::path::Path,
@@ -595,6 +607,7 @@ pub(crate) fn launch_fixture_bundle(
 /// Read the single announcement line with a genuine deadline (`open(1)`
 /// offers no readiness event; stated here where the timer is defined). A
 /// latched SIGINT/SIGTERM aborts the wait so the leg's teardown still runs.
+#[cfg(target_os = "macos")]
 pub(crate) fn read_announcement(run_dir: &std::path::Path) -> Result<String, String> {
     let path = run_dir.join("announcement.json");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(ANNOUNCE_WAIT_SECS);
@@ -636,6 +649,7 @@ pub(crate) fn read_announcement(run_dir: &std::path::Path) -> Result<String, Str
 /// scope plus private gate IDs (never `--unscoped`, never another scope).
 /// Shared by the single-launch `fixture-leg` and both launches of
 /// `fixture-restart`, so the product flag surface has exactly one source.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn product_argv(
     seconds: u64,
     preset: InputPreset,
@@ -678,6 +692,7 @@ pub(crate) fn product_argv(
 /// LaunchServices stdout log: the first `tilestarted:true` JSON line.
 /// `None` while unwritten or unparsable (the caller polls under its own
 /// genuine deadline). Pure file shape; unit-tested.
+#[cfg(target_os = "macos")]
 fn read_product_started(stdout_log: &std::path::Path) -> Option<(u32, String)> {
     let raw = std::fs::read_to_string(stdout_log).ok()?;
     raw.lines().find_map(|line| {
@@ -1168,10 +1183,10 @@ fn run_leg_body(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (leg, opts, fixture_bundle, detached_role);
-        return Err((
+        Err((
             2,
             "fixture-leg needs macOS (LaunchServices launch plus native joins)".to_owned(),
-        ));
+        ))
     }
     #[cfg(target_os = "macos")]
     {
@@ -1182,12 +1197,14 @@ fn run_leg_body(
 /// Bounded harness pacing between fixture-side focus and synthetic posting:
 /// give the input owner one fresh foreground attestation (250ms cadence)
 /// before the single owned post. This does not supply AX focus evidence.
+#[cfg(target_os = "macos")]
 pub(crate) const FOCUS_SETTLE_MS: u64 = 500;
 
 /// Bounded wait for the one-send arm's product-side drain evidence
 /// (milliseconds): the product emits the effect refusal and the drain
 /// settlement from its own effect owner, so a missing terminal within this
 /// window is a refusal, never a retry.
+#[cfg(target_os = "macos")]
 pub(crate) const ONE_SEND_EVIDENCE_WAIT_MS: u64 = 10_000;
 
 /// One-send arm pre-spawn state: the established owned source and the exact
@@ -2358,6 +2375,7 @@ pub(crate) fn join_fixture_windows(
 
 /// Read the run nonce from the owned announcement file (the only nonce
 /// source; never logged).
+#[cfg(target_os = "macos")]
 pub(crate) fn read_run_nonce(run_dir: &std::path::Path) -> Result<String, String> {
     let path = run_dir.join("announcement.json");
     let raw = std::fs::read_to_string(&path)

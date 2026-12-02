@@ -109,6 +109,7 @@ pub struct SelectSubmit<'a> {
 /// Core's exact-current detached marker binds only the output, typed
 /// baseline and frozen member. It carries no View target or creation.
 /// The drain still has to re-read current and membership before refusing.
+#[cfg(any(target_os = "macos", test))]
 fn redundant_detached_marker(claim: &ClaimedSelect) -> bool {
     claim.select_detached_enabled
         && claim.select_creation_operation.is_none()
@@ -132,6 +133,7 @@ fn redundant_detached_marker(claim: &ClaimedSelect) -> bool {
 /// mismatch refuses before a job is submitted. Callers use this only when
 /// the live publication has several displays (the single-display route is
 /// unchanged).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn multi_indicator_submit_display(
     claim: &ClaimedSelect,
     published: &crate::runtime_shared::PublishedDisplayInputs,
@@ -175,6 +177,7 @@ pub(crate) fn multi_indicator_submit_display(
 /// Mission Control acts on one output's independent Space row). Returns
 /// the fresh row index plus the pinned `(CG display id, managed UUID)`
 /// pair; any mismatch or ambiguity refuses before a job is submitted.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn unhomed_fullscreen_submit_display(
     claim: &ClaimedSelect,
     published: &crate::runtime_shared::PublishedDisplayInputs,
@@ -260,6 +263,7 @@ pub(crate) fn pinned_keyboard_route_allowed(display_count: usize, separate: Opti
 /// and one fresh SLS row. Returns the fresh row index plus the pinned pair;
 /// any mismatch or ambiguity refuses before a job is submitted (never a
 /// positional guess, never cross-output).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn multi_keyboard_submit_display(
     claim: &ClaimedSelect,
     published: &crate::runtime_shared::PublishedDisplayInputs,
@@ -529,6 +533,7 @@ impl SelectHandoff {
 
     /// Take the staged lane timing report (`None` when the owner has not
     /// stored one since the last take).
+    #[cfg(target_os = "macos")]
     pub(crate) fn take_native_report(&self) -> Option<crate::stage_timing::LaneNativeReport> {
         self.native_report
             .lock()
@@ -894,6 +899,7 @@ impl SelectInflight {
 }
 
 impl SelectController {
+    #[cfg(target_os = "macos")]
     pub(crate) fn observe_creation_receipts(
         &self,
         row: &crate::workspace_select::SelectionSnapshot,
@@ -1031,6 +1037,7 @@ impl SelectController {
     /// Take the staged select-lane timing report (`None` when the owner
     /// has not stored one since the last take). Call after each polled
     /// completion and flush it under the completion's operation identity.
+    #[cfg(target_os = "macos")]
     pub(crate) fn take_native_report(&self) -> Option<crate::stage_timing::LaneNativeReport> {
         self.thread
             .as_ref()

@@ -1316,6 +1316,7 @@ impl SendEffectHandoff {
 
     /// Take the staged lane timing report (`None` when the owner has not
     /// stored one since the last take).
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn take_native_report(&self) -> Option<crate::stage_timing::LaneNativeReport> {
         self.native_report
             .lock()

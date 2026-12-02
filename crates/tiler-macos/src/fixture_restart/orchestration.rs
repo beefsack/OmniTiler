@@ -22,6 +22,7 @@ use crate::fixture_owned_space::{
 #[cfg(target_os = "macos")]
 use crate::live_leg::{FixtureRecord, LiveLeg, LiveLegTransport, RestartStopEvidence};
 
+#[cfg(target_os = "macos")]
 use super::arrangement::ArrangementEvidence;
 #[cfg(target_os = "macos")]
 use super::arrangement::{
@@ -29,6 +30,7 @@ use super::arrangement::{
     partition_arrangement, require_distinct_overlay, require_no_native_zoom,
     require_tile_multisets_match, require_tile_reflow, target_native_zoom,
 };
+#[cfg(target_os = "macos")]
 use super::frame::WindowFrames;
 #[cfg(target_os = "macos")]
 use super::frames::{
@@ -40,7 +42,9 @@ use super::guard::{
     OwnedRestartFixture, foreign_product_overlap, observe_restart_guard, owned_topology_facts,
     require_post_restart_capture_bound,
 };
+#[cfg(any(target_os = "macos", test))]
 use super::guard::{RestartGuardInputs, restart_guard_verdict};
+#[cfg(target_os = "macos")]
 use super::store::StoreSnapshot;
 #[cfg(target_os = "macos")]
 use super::store::{
@@ -53,6 +57,7 @@ use super::{
 };
 
 /// The ordered outcome of one guarded between-launch sequence.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 pub(crate) struct GuardedBetweenLaunch<P, L> {
     pub initial_guard: serde_json::Value,
@@ -61,6 +66,7 @@ pub(crate) struct GuardedBetweenLaunch<P, L> {
     pub launch: L,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn guard_stage_refusal(error: String, guard: serde_json::Value) -> (i32, String) {
     (
         1,
@@ -77,6 +83,7 @@ fn guard_stage_refusal(error: String, guard: serde_json::Value) -> (i32, String)
 /// guard, then the second launch. Both guard reads use the real ordered guard
 /// verdict; a refusal stops before the next stage, so no effect or launch can
 /// follow an uncertain fact.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn run_guarded_between_launch<S, P, L>(
     state: &mut S,
     mut observe_guard: impl FnMut(&mut S) -> Result<RestartGuardInputs, (i32, String)>,
@@ -157,6 +164,7 @@ where
 
 /// Evidence produced by the between-product proof/effect, before the fresh
 /// guard and the second launch.
+#[cfg(target_os = "macos")]
 struct BetweenLaunchProof {
     float_rows: Option<serde_json::Value>,
     m4_store_absence: Option<serde_json::Value>,
@@ -258,6 +266,7 @@ fn run_between_launch_proof(
 }
 
 /// Evidence captured from the second launch before it is stopped.
+#[cfg(target_os = "macos")]
 struct LaunchTwoOutcome {
     pid: u32,
     after: Vec<WindowFrames>,
@@ -469,6 +478,7 @@ fn launch_second_and_capture(
 /// Pre-chord placement verdict for the first startup's settled capture: the
 /// baseline is only valid while the owned Space is current with its exact
 /// topology row and every joined window is readable on the owned Space.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn pre_chord_placement_holds(
     topology_readable: bool,
     current_owned_space: bool,
@@ -635,6 +645,7 @@ fn run_post_restart_phase(
 }
 
 /// Pre-stop evidence held across the relaunch.
+#[cfg(target_os = "macos")]
 struct PreStopEvidence {
     /// M3: settled arrangement after the floats (floats plus tiles).
     arrangement: Option<ArrangementEvidence>,

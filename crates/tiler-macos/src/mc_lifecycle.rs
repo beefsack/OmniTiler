@@ -166,6 +166,7 @@ pub(crate) fn await_open_until_ax(
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinnedOpenRoute {
+    #[cfg(target_os = "macos")]
     AxOnlyPoll,
     DualSourceSample,
 }

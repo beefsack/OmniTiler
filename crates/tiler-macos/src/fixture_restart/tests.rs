@@ -815,7 +815,8 @@ fn store_fingerprint_refuses_byte_and_metadata_drift() {
 
 #[test]
 fn between_launch_guard_refusal_stops_before_the_effect_and_the_second_launch() {
-    let cases: [(&str, fn(&mut RestartGuardInputs)); 3] = [
+    type GuardCase = (&'static str, fn(&mut RestartGuardInputs));
+    let cases: [GuardCase; 3] = [
         ("product-overlap", |inputs| inputs.product_overlap = true),
         ("prior-terminal", |inputs| {
             inputs.prior_terminal_clean = false

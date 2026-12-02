@@ -966,6 +966,7 @@ pub(crate) fn accumulate_tap_report(
 /// (a suppression decision, not a terminal destination). `dispatched`
 /// counts edges accepted by the engine control lane; downstream job
 /// invalidation at shutdown is action accounting, not lost tap edges.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TapEdgeTally {
     pub(crate) matched: u64,
@@ -977,6 +978,7 @@ pub(crate) struct TapEdgeTally {
     pub(crate) dispatch_closed: u64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl TapEdgeTally {
     /// Sum of the terminal buckets (saturating, matching the report fold).
     #[must_use]

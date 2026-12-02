@@ -23,27 +23,33 @@
 //! tests drive it with fake position/hit/post closures (no live AX, no
 //! threads).
 
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
 /// Observer tick: one position read per tick. A sample is posted only on
 /// the first tick, on movement, on the hit refresh, or as a pending retry.
+#[cfg(any(target_os = "macos", test))]
 const TICK: Duration = Duration::from_millis(250);
 
 /// Idle park while `focusFollowsCursor` is off. With sampling disabled the
 /// loop has no host work to do, so it idles well below the tick cadence
 /// instead of waking 4x/s; the engine's republished setting is picked up on
 /// the next idle wake.
+#[cfg(any(target_os = "macos", test))]
 const IDLE_PARK: Duration = Duration::from_secs(1);
 
 /// Hit-refresh interval while the pointer rests: the hit is re-read at
 /// least this often so a window moving (or appearing) under a still
 /// pointer is noticed, and the core's hover memory stays freshly stamped.
+#[cfg(any(target_os = "macos", test))]
 const HIT_REFRESH_MS: u64 = 1000;
 
 /// Core carried-point bound (`valid_carried_point`): samples outside this
 /// inclusive range are skipped rather than emitted unvalidated.
+#[cfg(any(target_os = "macos", test))]
 const CURSOR_LIMIT: f64 = 32768.0;
 
 /// Adapter-shared core cursor state: the effective core
@@ -66,6 +72,7 @@ impl CoreCursorGate {
     }
 
     /// Read `(focus_follows_cursor, game_paused)` (observer thread).
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn read(&self) -> (bool, bool) {
         (
             self.focus_follows_cursor.load(Ordering::Relaxed),
@@ -77,6 +84,7 @@ impl CoreCursorGate {
 /// The sampling gate for one observer tick: the effective core
 /// `focusFollowsCursor` setting plus every host condition that suspends
 /// live AX hit-testing.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SamplingGate {
     /// Effective core setting (default off).
@@ -89,6 +97,7 @@ pub(crate) struct SamplingGate {
     pub(crate) game_paused: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl SamplingGate {
     /// True when the host suspends sampling (locked/unknown session, Secure
     /// Input active, or a focused fullscreen game).
@@ -108,6 +117,7 @@ impl SamplingGate {
 /// plus the AX hit owner read at the same instant (`None` = honest miss).
 /// `seq` is this observer's monotonic delivery identity, not a report
 /// sequence; retries repeat it.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CursorObservation {
     pub seq: u64,
@@ -118,6 +128,7 @@ pub(crate) struct CursorObservation {
 }
 
 /// One live sample plus its delivery state.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 struct LiveSample {
     observation: CursorObservation,
@@ -133,12 +144,14 @@ struct LiveSample {
 /// and either reposts the one pending sample or posts a fresh one. Delivery
 /// is proven only by the engine's per-sequence ack, so a refused post and an
 /// unacknowledged post are the same state: pending, retried next tick.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Default)]
 pub(crate) struct CursorObserver {
     next_seq: u64,
     live: Option<LiveSample>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl CursorObserver {
     /// Advance one bounded tick.
     ///
@@ -221,6 +234,7 @@ impl CursorObserver {
 /// Convert one CG point into the report's carried integer space, refusing
 /// non-finite and out-of-bound samples (the core's `valid_carried_point`
 /// bound is inclusive, so a rounded edge value stays valid).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn carried_point((x, y): (f64, f64)) -> Option<(i32, i32)> {
     if !x.is_finite() || !y.is_finite() || x.abs() > CURSOR_LIMIT || y.abs() > CURSOR_LIMIT {
         return None;
@@ -231,11 +245,13 @@ pub(crate) fn carried_point((x, y): (f64, f64)) -> Option<(i32, i32)> {
 /// Live observer controller: the stop flag plus the running thread. Stop
 /// (or drop) signals, unparks, and joins, so teardown never waits a full
 /// tick and no sample races engine shutdown.
+#[cfg(target_os = "macos")]
 pub(crate) struct ObserverHandle {
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(target_os = "macos")]
 impl ObserverHandle {
     /// Stop and join the observer. Idempotent; bounded by the current tick.
     pub(crate) fn stop(&mut self) {
@@ -249,6 +265,7 @@ impl ObserverHandle {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for ObserverHandle {
     fn drop(&mut self) {
         self.stop();
@@ -261,6 +278,7 @@ impl Drop for ObserverHandle {
 /// the main thread stays AppKit-only and the engine thread performs no AX.
 /// A spawn denial is returned to the caller, which leaves hover unsampled
 /// (tiling and focus are unaffected; the cursor pair simply never rides).
+#[cfg(target_os = "macos")]
 pub(crate) fn spawn(handle: crate::runtime::RuntimeHandle) -> std::io::Result<ObserverHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -286,6 +304,7 @@ pub(crate) fn spawn(handle: crate::runtime::RuntimeHandle) -> std::io::Result<Ob
 /// session or Secure Input) the session probes run but position/ack/hit/post
 /// do not, so a pending sample is retained and retries verbatim on the first
 /// allowed cycle.
+#[cfg(any(target_os = "macos", test))]
 #[allow(clippy::too_many_arguments)]
 fn cycle<S, E, P, Hit, A, Post>(
     observer: &mut CursorObserver,
@@ -330,6 +349,7 @@ where
 /// Live loop: one cycle per wake, then park for the duration it returns.
 /// Every AX read is bounded; the only other work is the non-blocking inbox
 /// submit, and a disabled or suspended cycle does neither.
+#[cfg(target_os = "macos")]
 fn observe(handle: crate::runtime::RuntimeHandle, stop: Arc<AtomicBool>) {
     let mut observer = CursorObserver::default();
     while !stop.load(Ordering::SeqCst) {

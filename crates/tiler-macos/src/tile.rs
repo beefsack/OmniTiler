@@ -665,6 +665,7 @@ pub struct HeartbeatState {
 /// lines on the unclean arm (one per owned SID), or `None` on the clean arm
 /// (the caller runs the preexisting cleanup loop). Pure and portable so
 /// the decision path itself is unit-tested with real lifecycle ownership.
+#[cfg(any(target_os = "macos", test))]
 fn trailing_cleanup_decision(select_unclean: Option<&str>, owned: &[u64]) -> Option<Vec<String>> {
     select_unclean.map(|_| {
         owned

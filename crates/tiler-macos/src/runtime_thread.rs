@@ -58,7 +58,10 @@ pub(crate) enum EngineJob {
     /// sequence, and dispatches one report so focus-follows-cursor can
     /// mint. Hover is observation, never a focus claim. Data lane (drops
     /// counted when full, never blocking); the observer retries one pending
-    /// sample until the ack reaches its sequence.
+    /// sample until the ack reaches its sequence. The variant is constructed
+    /// only by the macOS observer, while the portable engine and its tests
+    /// still match/construct it, so the non-macOS lib gets a scoped allowance.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     CursorSample {
         seq: u64,
         point: (i32, i32),
@@ -900,6 +903,7 @@ impl FrameFenceCause {
     /// Bounded, title-free `position_fence`/`size_fence` witness token:
     /// static old/new authority categories plus at most one fixed field.
     /// Never window names, titles, bundle text, paths, or formatted ids.
+    #[cfg(target_os = "macos")]
     pub(crate) fn witness(self) -> &'static str {
         match self {
             Self::Changed(FrameChangeField::Rect) => "controlled:rect",
@@ -969,6 +973,7 @@ pub(crate) enum FrameStart {
 
 /// Inter-leg state of the bound transaction, re-read under the slot lock
 /// between native legs. `Copy`.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InFlightState {
     /// Still the current intent; no accepted reply has changed it.
@@ -1254,6 +1259,7 @@ impl FrameSlot {
 
     /// Inter-leg re-read of the bound transaction: `Retired` (fail closed)
     /// when the ticket is no longer the bound one.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn inflight_state(&self, ticket: u64) -> InFlightState {
         let state = self.state.lock().expect("frame slot mutex");
         match &state.inflight {
@@ -14052,10 +14058,7 @@ mod trailing_join_tests {
         }
         // The changed desire was persisted before apply, and the session is
         // NOT frozen: the tiling publish proceeded.
-        let store_path = store_dir.join({
-            let (uid, asid) = crate::ffi::audit_self().unwrap_or((0, 0));
-            format!("intent-v1-{uid}-{asid}.json")
-        });
+        let store_path = store_dir.join(&store_name);
         let stored = std::fs::read(&store_path).expect("durable intent written before apply");
         let stored_text = String::from_utf8(stored.clone()).expect("store utf8");
         assert!(stored_text.contains("4242_1"), "{stored_text}");

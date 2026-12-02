@@ -911,6 +911,7 @@ impl RuntimeHandle {
     /// shared watermark advances before enqueue (see `invalidate_clock`),
     /// so the report this sample dispatches is stamped as newer observed
     /// input rather than racing an in-flight reply.
+    #[cfg(target_os = "macos")]
     pub(crate) fn submit_cursor_sample(
         &self,
         seq: u64,
@@ -936,6 +937,7 @@ impl RuntimeHandle {
     /// The engine-acknowledged pointer-sample sequence (per-sequence ack,
     /// never a boolean). The observer retries its one pending sample until
     /// this reaches that sample's `seq`.
+    #[cfg(target_os = "macos")]
     pub(crate) fn cursor_sample_ack(&self) -> u64 {
         lock_shared(&self.shared).cursor_ack_seq
     }
@@ -1481,6 +1483,7 @@ impl RuntimeHandle {
     /// this to settle a drop whose issuing callback was skipped or dropped
     /// (exact id plus a counter strictly newer than the submit). Read-only
     /// and lock-scope-local: never actuates, never consumes.
+    #[cfg(target_os = "macos")]
     pub(crate) fn gesture_settlement_snapshot(
         &self,
     ) -> (

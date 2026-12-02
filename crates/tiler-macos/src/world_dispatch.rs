@@ -6285,8 +6285,8 @@ mod tests {
     #[test]
     fn intent_reconcile_writes_once_then_zero_on_equality_and_clears() {
         use std::os::unix::fs::PermissionsExt;
-        let (root, store) = crate::intent_store::test_store_parts();
-        let store_dir = root.dir();
+        let (_root, store) = crate::intent_store::test_store_parts();
+        let path = store.path();
         let identity = IdentityCell::new(4242, 777, "com.example.app");
         let mut session = intent_session(store, &identity);
         let save = intent_reply(
@@ -6297,12 +6297,6 @@ mod tests {
             !session.reconcile_intent(&save),
             "first save persists and proceeds"
         );
-        let path = store_dir.join(format!(
-            "intent-v{}-{}-{}.json",
-            crate::intent_store::STORE_VERSION,
-            crate::ffi::audit_self().map(|(uid, _)| uid).unwrap_or(0),
-            crate::ffi::audit_self().map(|(_, asid)| asid).unwrap_or(0),
-        ));
         assert!(path.exists(), "durable entry written: {path:?}");
         let (bytes, mtime) = store_snapshot(&path);
         // A later accepted reply carries the same retained projection:
@@ -6353,6 +6347,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (root, store) = crate::intent_store::test_store_parts();
         let store_dir = root.dir();
+        let path = store.path();
         std::fs::create_dir_all(&store_dir).expect("store dir");
         std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o500))
             .expect("read-only store dir");
@@ -6366,10 +6361,6 @@ mod tests {
             session.reconcile_intent(&save),
             "unwritable store holds the whole reply"
         );
-        let path = store_dir.join({
-            let (uid, asid) = crate::ffi::audit_self().unwrap_or((0, 0));
-            format!("intent-v1-{uid}-{asid}.json")
-        });
         assert!(!path.exists(), "failed write persists nothing");
         // Restore storage; the NEXT accepted reply retries the still-unequal
         // desire and recovers with no timer or latch.
@@ -6388,8 +6379,8 @@ mod tests {
 
     #[test]
     fn intent_skipped_issuing_publication_persists_on_later_reply() {
-        let (root, store) = crate::intent_store::test_store_parts();
-        let store_dir = root.dir();
+        let (_root, store) = crate::intent_store::test_store_parts();
+        let path = store.path();
         let identity = IdentityCell::new(4242, 777, "com.example.app");
         let mut session = intent_session(store, &identity);
         let save = intent_reply(
@@ -6398,10 +6389,6 @@ mod tests {
         );
         // Issuing publication skipped entirely (never reconciled): nothing
         // is written from it, and no continuation is retained.
-        let path = store_dir.join({
-            let (uid, asid) = crate::ffi::audit_self().unwrap_or((0, 0));
-            format!("intent-v1-{uid}-{asid}.json")
-        });
         assert!(!path.exists());
         // A later accepted commandless publication carries the retained
         // target: exactly one write, then native apply is free.
@@ -6460,8 +6447,8 @@ mod tests {
 
     #[test]
     fn intent_alive_unverifiable_row_is_skipped_once_and_never_freezes() {
-        let (root, store) = crate::intent_store::test_store_parts();
-        let store_dir = root.dir();
+        let (_root, store) = crate::intent_store::test_store_parts();
+        let path = store.path();
         // No live binding for the target pid: the identity cell holds a
         // different process only.
         let identity = IdentityCell::new(9999, 777, "com.example.app");
@@ -6471,10 +6458,6 @@ mod tests {
             "4242_7",
             Some(tiler_core::intent_data::IntentData::new(Some(true), None)),
         );
-        let path = store_dir.join({
-            let (uid, asid) = crate::ffi::audit_self().unwrap_or((0, 0));
-            format!("intent-v1-{uid}-{asid}.json")
-        });
         assert!(
             !session.reconcile_intent(&save),
             "alive-but-unverifiable row never freezes the reply"
@@ -6496,8 +6479,8 @@ mod tests {
 
     #[test]
     fn intent_gone_process_without_binding_still_holds() {
-        let (root, store) = crate::intent_store::test_store_parts();
-        let store_dir = root.dir();
+        let (_root, store) = crate::intent_store::test_store_parts();
+        let path = store.path();
         let identity = IdentityCell::new(9999, 777, "com.example.app");
         let mut session = intent_session(store, &identity);
         session.set_intent_process_liveness(Box::new(|_| false));
@@ -6505,10 +6488,6 @@ mod tests {
             "4242_7",
             Some(tiler_core::intent_data::IntentData::new(Some(true), None)),
         );
-        let path = store_dir.join({
-            let (uid, asid) = crate::ffi::audit_self().unwrap_or((0, 0));
-            format!("intent-v1-{uid}-{asid}.json")
-        });
         assert!(
             session.reconcile_intent(&save),
             "gone process keeps the recoverable whole-reply hold"
@@ -6528,8 +6507,8 @@ mod tests {
 
     #[test]
     fn intent_lifetime_change_fences_equality_and_hydration() {
-        let (root, store) = crate::intent_store::test_store_parts();
-        let store_dir = root.dir();
+        let (_root, store) = crate::intent_store::test_store_parts();
+        let path = store.path();
         let identity = IdentityCell::new(4242, 777, "com.example.app");
         let mut session = intent_session(store, &identity);
         let save = intent_reply(
@@ -6537,10 +6516,6 @@ mod tests {
             Some(tiler_core::intent_data::IntentData::new(Some(true), None)),
         );
         assert!(!session.reconcile_intent(&save));
-        let path = store_dir.join({
-            let (uid, asid) = crate::ffi::audit_self().unwrap_or((0, 0));
-            format!("intent-v1-{uid}-{asid}.json")
-        });
         let original = std::fs::read(&path).expect("read store");
         // PID reuse with a different numeric launch date is a different
         // lifetime: the same data is NOT equal, so it rewrites the binding.

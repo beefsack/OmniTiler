@@ -34,17 +34,23 @@
 //! `tiler-macos tile frame-set` lines) across cleanup. No product settings
 //! writes, no workspace send/select/fullscreen chords.
 
+#[cfg(target_os = "macos")]
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
 use serde::Serialize;
 
 #[cfg(target_os = "macos")]
 use crate::fixture_leg::{FOCUS_SETTLE_MS, settle_hold};
+#[cfg(target_os = "macos")]
 use crate::fixture_post::{FixtureDriver, LiveTransport};
 
 /// Controller-only chord name for the directional move arm.
@@ -52,6 +58,7 @@ pub(crate) const FRAME_BURST_CHORD: &str = "frame-burst";
 /// Controller-only chord name for the guarded directional focus arm.
 pub(crate) const FOCUS_BURST_CHORD: &str = "focus-burst";
 /// Product argv for the raw trace level (fence tokens and cause records).
+#[cfg(target_os = "macos")]
 pub(crate) const PRODUCT_TRACE_ARGV: [&str; 2] = ["--log", "trace"];
 /// Default staged owned windows and per-series actions.
 pub(crate) const BURST_WINDOWS: usize = 6;
@@ -60,6 +67,7 @@ pub(crate) const BURST_ACTIONS: usize = 24;
 pub(crate) const BURST_MAX_WINDOWS: usize = 8;
 pub(crate) const BURST_MAX_ACTIONS: usize = 32;
 /// The two series cadences (ms): back-to-back, then scheduled gaps.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const BURST_GAPS_MS: [u64; 2] = [0, 25];
 /// Alternating horizontal moves churn the tiling under the selected window.
 #[cfg(any(target_os = "macos", test))]
@@ -78,6 +86,7 @@ pub(crate) enum BurstKind {
 }
 
 impl BurstKind {
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) const fn arm(self) -> &'static str {
         match self {
             Self::Move => FRAME_BURST_CHORD,
@@ -93,12 +102,16 @@ impl BurstKind {
         }
     }
 }
+#[cfg(target_os = "macos")]
 const SAMPLE_INTERVAL_MS: u64 = 10;
+#[cfg(target_os = "macos")]
 const SAMPLE_CAP: usize = 4096;
 /// Unconditional sampling tail after every series; the oracle owns settle.
+#[cfg(target_os = "macos")]
 pub(crate) const OBSERVE_MS: u64 = 5_000;
 
 /// One title-free CG frame in screen points.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub(crate) struct BurstFrame {
     pub x: f64,
@@ -108,6 +121,7 @@ pub(crate) struct BurstFrame {
 }
 
 /// One sampled window: identity plus geometry, never a title or owner name.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct BurstWindow {
     pub wid: u32,
@@ -118,6 +132,7 @@ pub(crate) struct BurstWindow {
 /// One timestamped readback sample. `t_ns` stamps read completion on the
 /// shared host monotonic clock; a failed read keeps the stamp and a bounded
 /// error instead of fabricating frames.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct FrameSample {
     pub t_ns: Option<u64>,
@@ -127,6 +142,7 @@ pub(crate) struct FrameSample {
 }
 
 /// What one sampler run observes.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 pub(crate) enum Population<'a> {
     /// Exact joined windows in order: an absent wid records no bounds.
@@ -136,6 +152,7 @@ pub(crate) enum Population<'a> {
     OpenLayerZeroOnscreen,
 }
 
+#[cfg(target_os = "macos")]
 enum OwnedPopulation {
     Wids(Vec<u32>),
     OpenLayerZeroOnscreen,
@@ -145,11 +162,13 @@ enum OwnedPopulation {
 /// signals it and joins, so an early refusal cannot leak a reader. The thread
 /// owns its sample vector and hands it over on join: no shared buffer, no
 /// lock, and no report-time clone.
+#[cfg(target_os = "macos")]
 pub(crate) struct FrameSampler {
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<Vec<FrameSample>>>,
 }
 
+#[cfg(target_os = "macos")]
 impl FrameSampler {
     pub(crate) fn start(
         pid: u32,
@@ -213,6 +232,7 @@ impl FrameSampler {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for FrameSampler {
     fn drop(&mut self) {
         let _ = self.finish();
@@ -255,18 +275,15 @@ fn read_population(pid: u32, population: &OwnedPopulation) -> Result<Vec<BurstWi
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn read_population(_pid: u32, _population: &OwnedPopulation) -> Result<Vec<BurstWindow>, String> {
-    Err("frame-burst sampling is macOS-only".to_owned())
-}
-
 /// Current absolute byte length of a product log (0 when absent). The arm
 /// records these offsets at every phase and dispatch, never the content.
+#[cfg(target_os = "macos")]
 pub(crate) fn trace_offset(path: &Path) -> u64 {
     std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
 }
 
 /// Wall-clock milliseconds for report-stamp correlation with the raw log.
+#[cfg(target_os = "macos")]
 pub(crate) fn wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -367,26 +384,6 @@ pub(crate) fn run(
         report["chords"] = json!(kind.chords());
     }
     Ok(report)
-}
-
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run(
-    kind: BurstKind,
-    _driver: &FixtureDriver<'_, LiveTransport>,
-    pid: u32,
-    _joined: &[(String, u32)],
-    _product_dir: &Path,
-    _modifier: crate::config::ProbeModifier,
-    _windows: usize,
-    _action_count: usize,
-) -> Result<serde_json::Value, (i32, String)> {
-    Err((
-        2,
-        serde_json::json!({"arm": kind.arm(), "pid": pid,
-            "error": format!("{} needs macOS", kind.arm())})
-        .to_string(),
-    ))
 }
 
 /// Both bounded series over one live sampler view; the offline oracle owns

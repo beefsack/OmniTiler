@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 #[cfg(target_os = "macos")]
 use crate::ffi::CgBounds;
+#[cfg(any(target_os = "macos", test))]
 use crate::ffi::{NsDisplay, SlsDisplayRow};
 use crate::mc_presentation_trace::ShellState;
 
@@ -26,6 +27,7 @@ pub(crate) const STAGE: &str = "shell-presentation";
 /// Which burst boundary this checkpoint proves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Checkpoint {
+    #[cfg(any(target_os = "macos", test))]
     PostSetup,
     PostTeardown,
 }
@@ -33,6 +35,7 @@ pub(crate) enum Checkpoint {
 impl Checkpoint {
     pub(crate) const fn name(self) -> &'static str {
         match self {
+            #[cfg(any(target_os = "macos", test))]
             Self::PostSetup => "post-setup",
             Self::PostTeardown => "post-teardown",
         }
@@ -50,7 +53,9 @@ pub(crate) struct DisplayPresentation {
     pub(crate) menubar: ShellState,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl DisplayPresentation {
+    #[cfg(target_os = "macos")]
     fn evidence(&self) -> Value {
         json!({
             "row": self.row,
@@ -72,6 +77,7 @@ impl DisplayPresentation {
 }
 
 /// One display identity from the exact managed-row / NSScreen UUID join.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayTarget {
     pub(crate) row: usize,
@@ -83,6 +89,7 @@ pub(crate) struct DisplayTarget {
 /// the same public display UUID, and no screen is claimed twice. Missing,
 /// duplicated, or unidentifiable ends refuse, so a mismatched join never
 /// authorizes a presentation proof.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn join_targets(
     rows: &[SlsDisplayRow],
     screens: &[NsDisplay],
@@ -133,6 +140,7 @@ pub(crate) fn join_targets(
 
 /// Unreadable or locked pre-setup evidence can never satisfy the later
 /// comparison, so setup must not start.
+#[cfg(any(target_os = "macos", test))]
 fn baseline_error(lock: &str, displays: &[DisplayPresentation]) -> Option<String> {
     if lock != "unlocked" {
         return Some(format!(
@@ -159,6 +167,7 @@ fn baseline_error(lock: &str, displays: &[DisplayPresentation]) -> Option<String
 /// Pure verdict for one checkpoint. `mission_control` is the verified-absence
 /// read: `Ok(true)` closed, `Ok(false)` open, `Err` unreadable. The first
 /// failure names its exact row/identity/state; row order alone is not.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn verdict(
     checkpoint: Checkpoint,
     lock: &str,

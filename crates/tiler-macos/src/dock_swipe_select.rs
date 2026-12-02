@@ -1045,6 +1045,7 @@ pub fn execute_dock_swipe_select(
 /// signed E1; `docs/backlog.md` records the two-display pass), and the E1
 /// probe itself refuses any other count, so there is no 3+-display staging
 /// path. Pinned Mission Control carries any count and has no such cap.
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) const fn targeted_swipe_display_count_allowed(display_count: usize) -> bool {
     matches!(display_count, 1 | 2)

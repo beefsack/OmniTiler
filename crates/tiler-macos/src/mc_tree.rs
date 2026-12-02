@@ -105,10 +105,12 @@ pub struct McTreeReport {
 
 /// Remaining element budget for one target walk; `spend` reports whether a
 /// node may be read so a truncated tree is marked at the exact node.
+#[cfg(target_os = "macos")]
 struct Budget {
     remaining: usize,
 }
 
+#[cfg(target_os = "macos")]
 impl Budget {
     fn new(limit: usize) -> Self {
         Self { remaining: limit }

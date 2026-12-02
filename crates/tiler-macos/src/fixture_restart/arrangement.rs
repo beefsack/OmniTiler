@@ -20,7 +20,8 @@ pub(crate) struct ArrangementEvidence {
 }
 
 /// Split one settled frame set into the first `float_count` float windows and
-/// the remaining tile windows. Pure; unit-tested.
+/// the remaining tile windows. Pure; native orchestration and tests only.
+#[cfg(target_os = "macos")]
 pub(crate) fn partition_arrangement(
     frames: &[WindowFrames],
     float_count: usize,
@@ -359,6 +360,7 @@ pub(crate) fn require_nudge_preimage_distinct(
 /// Raw native `AXZoomed` fact for one caller, read off the same joined AX
 /// element as its capture. `None` when the attribute was unreadable, never a
 /// guessed value.
+#[cfg(target_os = "macos")]
 pub(crate) fn target_native_zoom(frames: &[WindowFrames], target: &str) -> Option<bool> {
     frames
         .iter()

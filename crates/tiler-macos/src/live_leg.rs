@@ -302,6 +302,10 @@ pub struct ReturnProof {
 
 /// Fullscreen-probe teardown handoff recorded after its explicit windowed
 /// request; `finish` withholds destructive fixture steps unless proved safe.
+/// The variants are constructed by the macOS effect paths and portable
+/// teardown tests; the non-macOS lib still matches them for its teardown
+/// decisions, so it gets a scoped allowance instead of cfg-ing match arms.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FixtureFullscreenExit {
     /// The exact detached SID left every row and current.
@@ -1430,6 +1434,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// The exact registered product instance, when one is bound. Read-only:
     /// the two-launch controller verifies this record against a live
     /// identity read at its post-restart capture, never with a PID alone.
+    #[cfg(target_os = "macos")]
     #[must_use]
     pub(crate) fn owned_product_record(&self) -> Option<&ProductRecord> {
         self.owned_product.as_ref()
@@ -1445,6 +1450,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
 
     /// Install the detached acceptance teardown guard before any setup effects
     /// and preserve the bounded run's product log and terminal evidence.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn note_detached_acceptance(&mut self) {
         self.detached_acceptance_cleanup = true;
         self.retain_product_evidence = true;
@@ -1452,7 +1458,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
 
     /// Burst-only: store the pre-setup baseline captured before any effect.
     /// Its presence also requires the matching teardown proof.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn set_shell_presentation_baseline(
         &mut self,
         baseline: Vec<crate::fixture_presentation::DisplayPresentation>,
@@ -1461,7 +1467,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     }
 
     /// The pre-setup baseline both checkpoints compare against.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     #[must_use]
     pub(crate) fn shell_presentation_baseline(
         &self,
@@ -1561,6 +1567,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// proved it gone. On any refusal the record stays registered so
     /// `finish` retries the same exact stop; callers must then skip every
     /// recovery Mission-Control mutation.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn quiesce_detached_product(&mut self) -> Result<(), String> {
         if self
             .pending_launches
@@ -1606,6 +1613,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn note_fixture_fullscreen(&mut self, sid: u64) {
         self.fixture_fullscreen_sid = Some(sid);
     }
@@ -1614,6 +1622,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// this point only a positive windowed-exit proof may replace the
     /// conservative `Unsafe` handoff, so a request error or entry timeout
     /// can never license teardown removal of owned Desktops.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn note_fullscreen_entry_requested(&mut self) {
         self.fixture_fullscreen_exit = Some(FixtureFullscreenExit::Unsafe(
             "fullscreen entry requested; no windowed exit proof".to_owned(),
@@ -1622,11 +1631,13 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
 
     /// Require exact before/after equality without allowing teardown to move
     /// the pointer and hide a movement by the leg.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn require_unchanged_pointer(&mut self, position: (f64, f64)) {
         self.pointer_origin = Some(position);
     }
 
     /// Record the probe's teardown handoff; `finish` gates on it.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn note_fixture_fullscreen_exit(&mut self, exit: FixtureFullscreenExit) {
         self.fixture_fullscreen_exit = Some(exit);
     }
@@ -1700,6 +1711,7 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
     /// joins `TeardownReport::burst_evidence`, which the on-disk residue
     /// artifact serializes; it never becomes safety residue, so a proved
     /// native restoration stays clean.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn note_burst_evidence(&mut self, evidence: serde_json::Value) {
         self.burst_evidence = Some(evidence);
     }

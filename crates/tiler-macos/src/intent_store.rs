@@ -658,6 +658,7 @@ fn decode_snapshot(
 /// (for example an isolated-store fingerprint) and is responsible for the
 /// namespace implied by the store directory. Validation is the same row and
 /// envelope validation used by the live loader; no row is guessed.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn decode_store_entries(bytes: &[u8]) -> Result<Vec<StoredEntry>, String> {
     entries_from_file(parse_store_file(bytes)?).map(|entries| entries.into_values().collect())
 }
@@ -686,6 +687,29 @@ impl TestRoot {
     pub(crate) fn dir(&self) -> PathBuf {
         self.dir.clone()
     }
+
+    /// Namespace for this fixture's store. Owner checks compare against the
+    /// metadata owner of the files the store creates, so derive the UID from
+    /// the fixture root on Unix (the actual creator) instead of requiring a
+    /// live audit session that offline Linux lacks. A live audit session id
+    /// is kept when available so macOS fixtures still name their stores by
+    /// the real login session.
+    fn namespace(&self) -> (u32, i32) {
+        let uid = {
+            #[cfg(unix)]
+            {
+                std::fs::symlink_metadata(&self.root)
+                    .expect("fixture root metadata")
+                    .uid()
+            }
+            #[cfg(not(unix))]
+            {
+                crate::ffi::audit_self().map_or(0, |(uid, _)| uid)
+            }
+        };
+        let asid = crate::ffi::audit_self().map_or(0, |(_, asid)| asid);
+        (uid, asid)
+    }
 }
 
 #[cfg(test)]
@@ -701,7 +725,7 @@ impl Drop for TestRoot {
 #[cfg(test)]
 pub(crate) fn test_store_parts() -> (TestRoot, IntentStore) {
     let root = TestRoot::new();
-    let (uid, asid) = crate::ffi::audit_self().unwrap_or((0, 0));
+    let (uid, asid) = root.namespace();
     let store = IntentStore::open_at_unchecked(root.dir(), uid, asid);
     (root, store)
 }
@@ -832,11 +856,16 @@ mod tests {
             Some(fixture.store.file_name().as_str())
         );
         assert_eq!(fixture.store.file_name(), {
-            let (uid, asid) = crate::ffi::audit_self().unwrap_or((0, 0));
+            let (uid, asid) = fixture.root.namespace();
             format!("intent-v1-{uid}-{asid}.json")
         });
         let dir_meta = std::fs::symlink_metadata(fixture.dir()).expect("dir metadata");
         assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fixture.store.uid,
+            dir_meta.uid(),
+            "fixture store is owned by the files it created"
+        );
         let file_meta = std::fs::symlink_metadata(&path).expect("file metadata");
         assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(file_meta.uid(), dir_meta.uid());

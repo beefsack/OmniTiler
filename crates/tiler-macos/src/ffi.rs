@@ -1151,7 +1151,7 @@ impl std::error::Error for TapSetupError {}
 const BRIDGED_DISPATCHER_SYMBOL: &[u8] = b"__ZL54SLSPerformAsynchronousBridgedWindowManagementOperationP47SLSAsynchronousBridgedWindowManagementOperation";
 
 /// Loaded-image path the dispatcher is resolved from (yabai `src/yabai.c:149`).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const BRIDGED_SKYLIGHT_IMAGE: &[u8] =
     b"/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight";
 
@@ -1171,9 +1171,9 @@ const MACHO_MAX_SIZEOFCMDS: u32 = 1 << 20;
 const MACHO_MAX_NSYMS: u32 = 2_000_000;
 #[cfg(any(target_os = "macos", test))]
 const MACHO_MAX_SYMBOL_LEN: usize = 512;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const MACHO_MAX_IMAGE_NAME_LEN: usize = 4096;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const MACHO_MAX_IMAGES: u32 = 4096;
 
 #[cfg(any(target_os = "macos", test))]

@@ -166,6 +166,7 @@ pub struct SpacesView {
 /// status carries the exact native or local cause, and the per-read
 /// statuses stay `"not-read"` (never a pretended OS error). Pure
 /// constructor shared by the macOS join path and the offline tests.
+#[cfg(any(target_os = "macos", test))]
 fn missing_button(route: &str, lookup_status: &str) -> ZoomButtonFact {
     ZoomButtonFact {
         found: false,

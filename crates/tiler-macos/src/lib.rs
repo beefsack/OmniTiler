@@ -55,6 +55,7 @@ pub mod drag_session;
 pub mod engine;
 pub mod ffi;
 mod fixture_burst;
+#[cfg(target_os = "macos")]
 mod fixture_corrupt_store;
 #[cfg(target_os = "macos")]
 mod fixture_detached_away;

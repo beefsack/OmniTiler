@@ -32,16 +32,19 @@
 //! a Space: the accessor name does not guarantee ordinary zoom. This is not
 //! a maximize executor; native effect readback is required separately.
 
+#[cfg(any(target_os = "macos", test))]
 use serde::Serialize;
 #[cfg(target_os = "macos")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
 
+#[cfg(any(target_os = "macos", test))]
 use crate::fixture_post::{
     SocketSnapshot, bundle_verdict, caller_id_valid, lifetime_verdict, parse_fixture_title,
     run_tag_verdict, secure_input_verdict,
@@ -55,8 +58,10 @@ use crate::fixture_post::{
 /// Bound for the single AX worker (join plus commit plus one press plus
 /// after-facts). Each AX read carries its own 2 s messaging timeout; the
 /// worker bound caps the whole pass.
+#[cfg(target_os = "macos")]
 const AX_WORKER_BOUND: Duration = Duration::from_secs(15);
 /// Hard lifetime for the whole diagnostic (proof plus worker plus report).
+#[cfg(target_os = "macos")]
 const HARD_LIMIT: Duration = Duration::from_secs(60);
 
 /// CLI entry parameters for one standalone zoom press: the serve
@@ -79,6 +84,7 @@ pub struct FixtureZoomPressArgs {
 /// the bounded AXTitle read off the exact joined fixture window, used only
 /// when the CG entry withholds the title (`None`); a present CG title stays
 /// authoritative and is never bypassed.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct ZoomAuthInputs {
     pub caller: String,
@@ -106,6 +112,7 @@ pub(crate) struct ZoomAuthInputs {
 /// never falls through); only a withheld CG title may use the bounded AX
 /// fallback, judged through the identical verdicts. First failure wins, so
 /// gate ordering is pinned by test.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn check_zoom_authorization(inputs: &ZoomAuthInputs) -> Result<(), String> {
     if !caller_id_valid(&inputs.caller) {
         return Err("refusing fixture zoom: caller id malformed".to_owned());
@@ -332,6 +339,7 @@ fn cg_entry_for(wid: u32) -> Result<Option<(u32, Option<String>)>, String> {
         .map_err(|e| format!("CG snapshot refused ({e})"))
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Serialize)]
 struct FixtureZoomReport {
     outcome: String,

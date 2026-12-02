@@ -753,6 +753,7 @@ pub fn bindings_with(trailing_enabled: bool) -> Vec<crate::runtime_types::TileBi
 /// table. Emitted once at the product's post-runtime dispatch-ready
 /// boundary, only for a validated owned fixture gate; ordinary product runs
 /// never emit it.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const FIXTURE_SELECT_READINESS_PREFIX: &str =
     "tiler-macos fixture readiness select-bindings ";
 
@@ -761,6 +762,7 @@ pub(crate) const FIXTURE_SELECT_READINESS_PREFIX: &str =
 /// select-or-create) is never reported: controller ownership keeps creation
 /// out of every fixture leg. No keycodes or flags: identity is semantic
 /// only, matching the no-raw-key diagnostic rule.
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) fn numbered_select_ordinals(catalogue: &[crate::runtime_types::TileBinding]) -> Vec<u8> {
     catalogue
@@ -779,6 +781,7 @@ pub(crate) fn numbered_select_ordinals(catalogue: &[crate::runtime_types::TileBi
 /// build-time detached-view constant, the armed ordinal count, and one
 /// `ordinal=<1..9>` token per armed numbered select. No SIDs, keycodes,
 /// flags, titles, paths, or user content. Pure (the caller emits once).
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) fn format_fixture_select_readiness_line(
     preset: crate::input_policy::InputPreset,

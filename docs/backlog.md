@@ -54,7 +54,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 `*.test.mjs`) and all P0 live bugs fixed with offline regressions.
 
 - **CI, C++ safety (`D2.1`) & repo hygiene**:
-  - `[host: linux]` Re-enable `tiler-macos` in Linux CI tests and strict Clippy: resolve 14 durable-intent test failures and Linux-only lint diagnostics ([fixture Linux check](changes/archive/macos-fixture-linux-check.md)).
   - `[host: linux]` Clean repo/recipe baggage: remove tracked `dist/omnitiler-kwin.kwinscript*` and untracked root `CMakeFiles/` + empty `tests/`; strip Rust crates/`THIRD-PARTY-NOTICES` from `flake.nix` `nativeEffectSource`; drop dead `OMNITILER_VENDOR_DIR` / `THIRD-PARTY-NOTICES` from `omnitiler-native-effect` recipes; replace placeholder `noreply@example.com`.
 - **KDE P0s**:
   - `[host: linux]` Fix `discover()` permanent-wedge bug (`kwin/src/world-entry.ts`) with offline recovery regression.
@@ -69,6 +68,7 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
   - `[host: windows]` Verify `log_sink.rs` cfg gating builds and Clippy-cleans on Windows (Linux-side fix landed).
   - `[host: windows]` Verify `just live-lib-check`, `just live-lib-mock`, `just world-stress-check`, and `just world-stress-mock` offline, then add them to Windows CI.
 - **macOS P0s**:
+  - `[host: macos]` Restore 34 frame-pairing integration failures across `macos_classification`, `runtime_phase1`, `scoped_close_reflow`, `scoped_tile`, and `tile_entry`; for `deleted_space_retires_domain_and_reseeds`, determine whether native readback changes or equal-republish dedup regressed in `0286563c`, then remove the Linux filters ([evidence](changes/macos-linux-ci.md#integration-blocker)).
   - `[host: macos]` Fix `CFRunLoop::run_in_mode(..., true)` + self-pipe wake on `tap_runloop_pump`, `Phase1Observer::pump`, and `DockExitWatch::pump` (`ffi.rs`) to eliminate 20-40 ms stalls and 25-50 Hz idle worker wakes.
   - `[host: macos]` Fix 50 Hz idle/gaming wakeup bug in `crates/tiler-macos/src/runtime_log.rs:469,504` (replace `rx.recv_timeout(20ms)` with blocking `Condvar`/channel wait so idle wakeups satisfy the `<= 2.0/s` gaming gate; [observability spec](changes/observability-and-diagnostics.md)).
   - `[host: macos]` Fix the 3 live macOS 27 Space/send bugs (`workspace_send_native.rs` bridged `select_space`, `dock_swipe_select.rs` post-create trailing select, `workspace_send_managed.rs` false Desktop-N requirement before `bridged_available()`).

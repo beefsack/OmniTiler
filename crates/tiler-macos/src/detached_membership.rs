@@ -273,6 +273,7 @@ impl MembershipProbe {
 
     /// Bridge for one runtime handle: the per-app AX owners live behind the
     /// same shared cell.
+    #[cfg(target_os = "macos")]
     pub(crate) fn from_runtime(handle: &crate::runtime::RuntimeHandle) -> Self {
         Self::new(Arc::clone(&handle.shared))
     }

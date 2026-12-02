@@ -27,7 +27,9 @@
 //! immediately before any chord posts, and a refusal names each wid with its
 //! observed membership or read failure.
 
+#[cfg(any(target_os = "macos", test))]
 use crate::fixture_leg::FIXTURE_SCOPE;
+#[cfg(any(target_os = "macos", test))]
 use crate::live_leg::{AdmissionScope, required_scope};
 #[cfg(target_os = "macos")]
 use crate::live_leg::{LiveLeg, LiveLegTransport};
@@ -37,6 +39,7 @@ use crate::space_probe::NativeSpaces;
 /// Static Desktop-N ordinal for one space-mutating chord (`select-N` /
 /// `send-N`: `0` is Desktop 10; relative/previous chords have no static
 /// ordinal). Pure; unit-tested.
+#[cfg(any(target_os = "macos", test))]
 fn static_chord_ordinal(chord: &str) -> Option<u32> {
     let rest = chord
         .strip_prefix("select-")
@@ -56,6 +59,7 @@ fn static_chord_ordinal(chord: &str) -> Option<u32> {
 /// mapping (position 10+ is unmappable: the send path refuses past
 /// Desktop-9). Returns the owned ordinal range to append (count). Pure;
 /// unit-tested.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn plan_owned_destinations(
     chords: &[String],
     baseline_count: usize,
@@ -125,6 +129,7 @@ pub(crate) fn plan_owned_destinations(
 /// target SIDs plus the target's Desktop-N ordinal (1-based native row
 /// position, which names both the send-follow chord digit and the held
 /// holder).
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OneSendPin {
     pub(crate) source: u64,
@@ -133,7 +138,9 @@ pub(crate) struct OneSendPin {
     pub(crate) send_chord: String,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl OneSendPin {
+    #[cfg(target_os = "macos")]
     pub(crate) fn evidence(&self) -> serde_json::Value {
         serde_json::json!({
             "source_sid": self.source,
@@ -151,6 +158,7 @@ impl OneSendPin {
 /// position within the Desktop-9 holder mapping. The send-follow chord is
 /// derived from that observed position, never from a hardcoded user
 /// ordinal. Pure; unit-tested. Refuses before any spawn or post effect.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn pin_one_send(
     row: &crate::space_probe::SpaceTopologyDisplay,
     owned: &[u64],
@@ -213,6 +221,7 @@ pub(crate) fn pin_one_send(
 /// Unreadable non-fixture membership is never guessed at: `n` degrades to
 /// the full row length (an explicit audit upper bound) and the unreadable
 /// count is recorded. Read-only; IDs and ordinals only.
+#[cfg(any(target_os = "macos", test))]
 fn post_only_occupancy<'a>(
     spaces_before: &[u64],
     members: impl IntoIterator<Item = (&'a str, &'a Result<Vec<u64>, String>)>,
@@ -255,6 +264,7 @@ fn post_only_occupancy<'a>(
 /// Desktop-9 holder mapping (`spaces_before.len() >= 9`, the same ceiling
 /// [`plan_owned_destinations`] applies to appended destinations; position
 /// 10+ is unmappable by the send path).
+#[cfg(any(target_os = "macos", test))]
 fn post_only_owned_ordinal(spaces_before: &[u64]) -> Result<usize, String> {
     let ordinal = spaces_before.len() + 1;
     if ordinal > 9 {
@@ -267,6 +277,7 @@ fn post_only_owned_ordinal(spaces_before: &[u64]) -> Result<usize, String> {
 }
 
 /// Fresh occupancy inventory result (see [`post_only_occupancy`]).
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PostOnlyOccupancy {
     n: usize,
@@ -278,6 +289,7 @@ struct PostOnlyOccupancy {
 /// fresh occupancy inventory, the created SID at its append ordinal, the
 /// recorded starting SID, and the row before/after. IDs and ordinals only,
 /// no titles.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PostOnlyOwnedSpace {
     display: usize,
@@ -291,6 +303,7 @@ pub(crate) struct PostOnlyOwnedSpace {
     spaces_after: Vec<u64>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl PostOnlyOwnedSpace {
     pub(crate) fn evidence(&self) -> serde_json::Value {
         serde_json::json!({
@@ -308,17 +321,20 @@ impl PostOnlyOwnedSpace {
 
     /// The created owned Space's SID: what the placement checks compare the
     /// current Space and every joined window's membership against.
+    #[cfg(target_os = "macos")]
     pub(crate) fn sid(&self) -> u64 {
         self.sid
     }
 
     /// Starting display's current SID recorded before the append.
+    #[cfg(target_os = "macos")]
     pub(crate) fn starting_sid(&self) -> u64 {
         self.starting_sid
     }
 
     /// The starting display's exact row after the append, used by the
     /// two-launch controller to refuse before its second product launch.
+    #[cfg(target_os = "macos")]
     pub(crate) fn spaces_after(&self) -> &[u64] {
         &self.spaces_after
     }
@@ -327,6 +343,7 @@ impl PostOnlyOwnedSpace {
 /// Bounded settle for the post-only occupancy proof after the window join
 /// (milliseconds): the join already proved CG existence, so only the SLS
 /// membership read can lag.
+#[cfg(target_os = "macos")]
 const POST_ONLY_PLACEMENT_POLL_MS: u64 = 2_000;
 
 /// One joined window's fresh membership read: the wid plus either readable
@@ -492,6 +509,7 @@ pub(crate) fn post_only_placement_refusal(
 
 /// One post-only owned-Space establishment: the created SID, the starting
 /// display's current SID it was appended to, and the recorded evidence.
+#[cfg(target_os = "macos")]
 pub(crate) struct EstablishedOwnedSpace {
     pub(crate) sid: u64,
     pub(crate) starting_sid: u64,

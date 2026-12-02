@@ -34,6 +34,7 @@
 //! without the expected token growth fails the leg rather than accepting an
 //! ambiguous result.
 
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
 /// Minimum owned windows the probe needs: one tall anchor plus a stacked pair.
@@ -41,28 +42,36 @@ pub(crate) const HOVER_MIN_WINDOWS: usize = 3;
 
 /// Settle after parking the pointer off every owned window (ms): one 250 ms
 /// observer tick plus the 1 s resting hit refresh plus dispatch margin.
+#[cfg(target_os = "macos")]
 pub(crate) const HOVER_OFF_SETTLE_MS: u64 = 2_000;
 
 /// Product launch environment that turns on the cause diagnostics the probe
 /// records. Adapter-only, harness-scoped, never a settings write.
+#[cfg(target_os = "macos")]
 pub(crate) const STAGE_TIMING_ENV: &str = "TILER_MACOS_STAGE_TIMING=1";
 
 /// Bounded deadline to observe one focus transition (ms).
+#[cfg(target_os = "macos")]
 const HOVER_FOCUS_DEADLINE_MS: u64 = 6_000;
 
 /// Bounded deadline to observe one cause token after its effect (ms).
+#[cfg(target_os = "macos")]
 const HOVER_CAUSE_DEADLINE_MS: u64 = 4_000;
 
 /// Poll interval for focus and cause-log reads (ms).
+#[cfg(target_os = "macos")]
 const HOVER_POLL_MS: u64 = 50;
 
 /// Margin around blocked/owned rectangles when choosing the off point.
+#[cfg(any(target_os = "macos", test))]
 const OFF_MARGIN: f64 = 2.0;
 
 /// Candidate grid resolution over the display's visible frame.
+#[cfg(target_os = "macos")]
 const OFF_GRID: usize = 12;
 
 /// One native window frame in AX/CG top-left screen points.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Frame {
     x: f64,
@@ -71,6 +80,7 @@ struct Frame {
     h: f64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Frame {
     fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
         Self { x, y, w, h }
@@ -84,10 +94,12 @@ impl Frame {
             && self.h > 0.0
     }
 
+    #[cfg(target_os = "macos")]
     fn center(self) -> (f64, f64) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
 
+    #[cfg(target_os = "macos")]
     fn holds(self, x: f64, y: f64, margin: f64) -> bool {
         x >= self.x - margin
             && x <= self.x + self.w + margin
@@ -95,12 +107,14 @@ impl Frame {
             && y <= self.y + self.h + margin
     }
 
+    #[cfg(target_os = "macos")]
     fn json(self) -> serde_json::Value {
         serde_json::json!({"x": self.x, "y": self.y, "w": self.w, "h": self.h})
     }
 }
 
 /// Union bounds of one non-empty frame slice.
+#[cfg(any(target_os = "macos", test))]
 fn union(frames: &[Frame]) -> Option<Frame> {
     let first = *frames.first()?;
     let mut frame = first;
@@ -117,6 +131,7 @@ fn union(frames: &[Frame]) -> Option<Frame> {
 
 /// The admitted 2D subgroup: one tall anchor beside a stacked pair. The anchor
 /// is the perpendicular descent source; `above`/`below` are the stack members.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HoverLayout {
     pub(crate) tall: usize,
@@ -125,8 +140,10 @@ pub(crate) struct HoverLayout {
     pub(crate) column_on_right: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl HoverLayout {
     /// Chord that descends from the tall anchor into the stacked pair.
+    #[cfg(any(target_os = "macos", test))]
     fn column_chord(self) -> &'static str {
         if self.column_on_right {
             "focus-l"
@@ -139,6 +156,7 @@ impl HoverLayout {
 /// Compact per-window geometry for a layout refusal: index (the joined order),
 /// top-left AX position and size, so a mismatched native layout is reported
 /// exactly instead of only by height.
+#[cfg(any(target_os = "macos", test))]
 fn frames_brief(frames: &[Frame]) -> String {
     frames
         .iter()
@@ -158,6 +176,7 @@ fn frames_brief(frames: &[Frame]) -> String {
 /// unit-tested. A single-row (three landscape halves) or otherwise mismatched
 /// layout refuses with the frames named so the leg fails instead of faking a
 /// perpendicular subgroup.
+#[cfg(any(target_os = "macos", test))]
 fn classify_layout(frames: &[Frame]) -> Result<HoverLayout, String> {
     if frames.len() != HOVER_MIN_WINDOWS {
         return Err(format!(
@@ -235,6 +254,7 @@ fn classify_layout(frames: &[Frame]) -> Result<HoverLayout, String> {
 }
 
 /// Product cause-token counts plus the newest line stamp for each token.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CauseTokens {
     follows: u64,
@@ -248,6 +268,7 @@ struct CauseTokens {
 /// different schema), and only lines whose `outcome=dispatched-native` count
 /// (spent-envelope, duplicate and accepted-feedback lines never do); a missing
 /// stamp stays `None`, never zero. Pure; unit-tested.
+#[cfg(any(target_os = "macos", test))]
 fn cause_tokens(raw: &str) -> CauseTokens {
     let mut out = CauseTokens::default();
     for line in raw.lines() {
@@ -277,6 +298,7 @@ fn cause_tokens(raw: &str) -> CauseTokens {
     out
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn cause_json(now: CauseTokens, base: CauseTokens) -> serde_json::Value {
     serde_json::json!({
         "focus-follows-cursor": {
@@ -369,9 +391,11 @@ fn refuse(stage: &str, reason: String) -> (i32, String) {
 /// Bounded wait for two identical native frame reads before classification
 /// (ms): the product may still be applying its initial tiling when the chord
 /// phase ends, and a mid-flight frame read would make the layout ambiguous.
+#[cfg(target_os = "macos")]
 const HOVER_FRAME_SETTLE_MS: u64 = 3_000;
 
 /// Poll interval between native frame reads while waiting for stability (ms).
+#[cfg(target_os = "macos")]
 const HOVER_FRAME_POLL_MS: u64 = 200;
 
 /// Read one native AX frame for each joined `(caller, wid)` pair, requiring
@@ -1024,17 +1048,6 @@ fn focus_and_post(
         post,
         causes,
     })
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn run(
-    _driver: &crate::fixture_post::FixtureDriver<'_, crate::fixture_post::LiveTransport>,
-    _fixture_pid: u32,
-    _windows: &[(String, u32)],
-    _modifier: crate::config::ProbeModifier,
-    _product_stderr: &Path,
-) -> Result<serde_json::Value, (i32, String)> {
-    Err((2, "hover-probe is macOS-only".to_owned()))
 }
 
 #[cfg(test)]

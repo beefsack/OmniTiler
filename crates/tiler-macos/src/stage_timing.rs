@@ -809,7 +809,10 @@ pub(crate) struct NativeTimingSummary {
 /// One select/send lane execution report: the owner's accumulation plus the
 /// honest owner-thread execution time (`exec_us`) under its static lane
 /// class (`kind`: `select-exec`, `send-bridged`, `send-drag`, `send-stay`,
-/// or `send-trailing`, emitted as the `timing-lane-exec` outcome).
+/// or `send-trailing`, emitted as the `timing-lane-exec` outcome). Portable
+/// lane owners still construct it; only the macOS lane flush and the offline
+/// tests read the fields, so the non-macOS lib gets a scoped allowance.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LaneNativeReport {
     pub(crate) summary: NativeTimingSummary,
@@ -877,6 +880,7 @@ pub(crate) fn add_ax_set(us: u64, n: u64) {
 }
 
 /// Accumulate one AX focus dispatch (`us` microseconds, `n` dispatches).
+#[cfg(target_os = "macos")]
 pub(crate) fn add_ax_focus(us: u64, n: u64) {
     if !enabled() {
         return;
@@ -950,6 +954,7 @@ pub(crate) fn take_native_agg() -> NativeTimingSummary {
 /// Emit one accumulation summary under a trace identity (`pid` 0, `gen` 0,
 /// `ref` is the trace; the lane has no worker command identity). Silent
 /// when disabled or untraced.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn emit_native_agg_for_trace(
     shared: &Arc<Mutex<Shared>>,
     trace_id: u64,
@@ -1083,6 +1088,7 @@ pub(crate) fn note_publish(trace_id: u64) {
 
 /// Latest publication trace id (0 when none yet or disabled). One atomic
 /// load; callers emit nothing when 0.
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) fn last_publish() -> u64 {
     if !enabled() {

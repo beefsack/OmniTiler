@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use crate::ffi::SpaceSelectWake;
 use crate::runtime_types::{ClaimedSelect, InputSemanticAction};
-use crate::select_owner::{
-    SelectCompletion, SelectController, SelectJob, SelectSubmit, SelectThread,
-};
+#[cfg(target_os = "macos")]
+use crate::select_owner::SelectSubmit;
+use crate::select_owner::{SelectCompletion, SelectController, SelectJob, SelectThread};
 use crate::workspace_select::{
     SelectFailure, SelectGates, SelectSuccess, SelectionBackend, SelectionEffect,
     SelectionSnapshot, SelectionState, TrailingAppendProof, TrailingLifecycle,
@@ -41,6 +41,7 @@ fn tap_claim(action: InputSemanticAction, op: &str) -> ClaimedSelect {
     claim
 }
 
+#[cfg(target_os = "macos")]
 fn submit_legs<'a>(
     wake: &'a SpaceSelectWake,
     published: &'a [crate::topology::DisplayGeometry],

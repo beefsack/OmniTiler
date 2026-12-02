@@ -243,6 +243,7 @@ impl RuntimeHandle {
     /// this joins through the bounded op map (`op-<seq>` to trace): unknown
     /// or unmapped identities drop silently (the op-settle path already
     /// stages the drain evidence; this only adds the lane split).
+    #[cfg(target_os = "macos")]
     pub(crate) fn flush_lane_native(
         &self,
         operation_id: &str,
@@ -272,6 +273,7 @@ impl RuntimeHandle {
     /// per-action render or paint claim (submit, never painted proof; an
     /// obsolete publication may be skipped entirely). No-op when disabled
     /// or when no publication has landed yet (trace 0).
+    #[cfg(target_os = "macos")]
     pub(crate) fn note_border_submit(&self, elapsed_us: u64) {
         let trace = crate::stage_timing::last_publish();
         if trace == 0 {
@@ -293,6 +295,7 @@ impl RuntimeHandle {
     /// coalesced-attribution contract as
     /// [`RuntimeHandle::note_border_submit`]. No-op when disabled or
     /// publication-less.
+    #[cfg(target_os = "macos")]
     pub(crate) fn note_indicator_submit(&self, elapsed_us: u64) {
         let trace = crate::stage_timing::last_publish();
         if trace == 0 {
@@ -315,6 +318,7 @@ impl RuntimeHandle {
     /// instead of dispatching stale; a repeat completion finds nothing (no
     /// replay). See
     /// [`crate::world_dispatch::release_selection_focus_after_arrival`].
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn release_selection_focus(
         &self,
         completion_op: Option<&str>,

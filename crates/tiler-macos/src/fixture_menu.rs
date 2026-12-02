@@ -53,6 +53,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
@@ -68,12 +69,15 @@ use crate::fixture_post::{
 /// Bound for the single AX worker (join plus focus plus inventory plus
 /// commit plus one press plus after-facts). Each AX read carries its own 2 s
 /// messaging timeout; the worker bound caps the whole pass.
+#[cfg(target_os = "macos")]
 const AX_WORKER_BOUND: Duration = Duration::from_secs(15);
 /// Hard lifetime for the whole diagnostic (proof plus worker plus report).
+#[cfg(target_os = "macos")]
 const HARD_LIMIT: Duration = Duration::from_secs(60);
 /// Maximum transient title reads per inventory/press walk. Bounds the scan
 /// of the Window submenu; the per-element messaging timeouts plus the worker
 /// bound cap the cost the other way.
+#[cfg(target_os = "macos")]
 const MENU_SCAN_BUDGET: usize = 120;
 
 /// CLI entry parameters for one standalone menu press: the serve
@@ -120,6 +124,7 @@ impl MenuItem {
     /// halves sit one submenu deeper (the Move and Resize submenu).
     /// System slots carry these identifiers; the fixture's own hand-built
     /// `Zoom` slot carries none, so titles stay as fallback below.
+    #[cfg(any(target_os = "macos", test))]
     fn identifier(self) -> &'static str {
         match self {
             MenuItem::Zoom => "_performZoom:",
@@ -135,6 +140,7 @@ impl MenuItem {
     /// own-menu title is the only selector for them. Transient match
     /// strings only, never emitted. Kept narrow (proven own slots only);
     /// system slots are identifier-matched, never title-guessed.
+    #[cfg(any(target_os = "macos", test))]
     fn title_fallback(self) -> Option<&'static str> {
         match self {
             MenuItem::Zoom => Some("Zoom"),
@@ -144,6 +150,7 @@ impl MenuItem {
     }
 
     /// General (Window-menu-direct) slots per Loop's `generalActions`.
+    #[cfg(any(target_os = "macos", test))]
     fn is_general(self) -> bool {
         match self {
             MenuItem::Zoom | MenuItem::Fill | MenuItem::Return => true,
@@ -167,6 +174,7 @@ pub fn parse_menu_item(raw: &str) -> Result<MenuItem, String> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn identifier_matches(item: MenuItem, identifier: &str) -> bool {
     identifier == item.identifier()
 }
@@ -197,6 +205,7 @@ pub struct MenuItemFact {
     pub enabled_status: String,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn missing_item(key: &str, status: &str) -> MenuItemFact {
     MenuItemFact {
         key: key.to_owned(),
@@ -219,6 +228,7 @@ pub struct MenuInventory {
     pub items: Vec<MenuItemFact>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn failed_inventory(status: &str) -> MenuInventory {
     MenuInventory {
         menubar_found: false,
@@ -835,6 +845,7 @@ fn live_focus_proof(pid: u32, wid: u32) -> Result<FocusProof, String> {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Serialize)]
 struct FixtureMenuReport {
     outcome: String,
@@ -869,6 +880,7 @@ struct FixtureMenuReport {
 }
 
 /// Focus proof as emitted: IDs and status names only, no bundles.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct FocusProofLite {
     slps_pid: i32,

@@ -4,6 +4,7 @@
 //! do not identify either one.
 
 use crate::ffi::{PreimageRoute, SlsDisplayRow, SlsSpaceType};
+#[cfg(any(target_os = "macos", test))]
 use crate::runtime_types::SelectPhysical;
 
 /// Pure exact display-row join: a pinned native UUID must name exactly one
@@ -57,6 +58,7 @@ pub(crate) fn synthetic_allowed(
 
 /// Mission Control presents every display. Unlike a targeted swipe, the AX
 /// fallback may open only once every current Space is proven ordinary.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn mc_fallback_allowed(
     currents: impl IntoIterator<Item = Option<SlsSpaceType>>,
 ) -> bool {
@@ -261,6 +263,7 @@ fn require_synthetic_target(
 /// pressing a Space): the fresh native topology must be nonempty and EVERY
 /// display's current Space must read a positive user type. Applied before
 /// Mission Control opens, never only before the press.
+#[cfg(target_os = "macos")]
 pub(crate) fn require_mc_fallback() -> Result<(), String> {
     let rows =
         crate::ffi::sls_display_rows().map_err(|e| format!("SLS display rows unreadable ({e})"))?;
@@ -297,6 +300,7 @@ pub(crate) fn require_mc_fallback() -> Result<(), String> {
 /// current must stay a known user Space, because Mission Control presents
 /// every display. Two exact fullscreen Spaces on the same pinned display are
 /// eligible; a route with two Desktop reads is never admitted here.
+#[cfg(any(target_os = "macos", test))]
 fn mc_detached_selection_allowed(
     displays: &[crate::mc_probe::DisplaySpaces],
     pinned_uuid: &str,
@@ -403,6 +407,7 @@ fn mc_detached_selection_allowed(
 /// only: the pinned row must own both exact SIDs with their typed classes and
 /// every other display's current must still read user. Applied before
 /// Mission Control opens and again at the press fence.
+#[cfg(target_os = "macos")]
 pub(crate) fn require_mc_detached_selection(
     displays: &[crate::mc_probe::DisplaySpaces],
     pinned_uuid: &str,
@@ -421,6 +426,7 @@ pub(crate) fn require_mc_detached_selection(
 /// during the asynchronous Mission Control open. This repeats the same
 /// exact owner/member proof from fresh reads immediately before the AX
 /// press. `None` is an unregistered route and adds no read or refusal.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn require_registered_detached_member(
     registration: Option<(u64, u32, u32)>,
     exact: impl FnOnce(u64, u32, u32) -> Result<bool, String>,

@@ -62,11 +62,16 @@ use crate::live_leg::{LiveLeg, LiveLegTransport};
 
 use orchestration::run_body_then_finish;
 
+#[cfg(any(target_os = "macos", test))]
 mod arrangement;
+#[cfg(any(target_os = "macos", test))]
 mod frame;
+#[cfg(any(target_os = "macos", test))]
 mod frames;
+#[cfg(any(target_os = "macos", test))]
 mod guard;
 mod orchestration;
+#[cfg(any(target_os = "macos", test))]
 mod store;
 
 #[cfg(test)]
@@ -88,20 +93,24 @@ pub const RESTART_SETTLE_DEADLINE_MS: u64 = 20_000;
 /// Minimum observed stability span before frames count as settled.
 pub const RESTART_STABLE_SPAN_MS: u64 = 500;
 /// Poll cadence while waiting for settled frames.
+#[cfg(target_os = "macos")]
 const RESTART_READ_INTERVAL_MS: u64 = 100;
 /// Bounded settle after each pre-stop chord (milliseconds): the core reply
 /// and native frame application are asynchronous, so one hold replaces an
 /// unbounded poll (the same pacing the native diagnostic legs use).
+#[cfg(target_os = "macos")]
 const RESTART_CHORD_SETTLE_MS: u64 = 1_500;
 /// Bounded wait for the product's own runtime-started stderr record (the
 /// `tilestarted` announcement precedes runtime startup): frames are never
 /// captured from a product that has not reached its runtime loop.
+#[cfg(target_os = "macos")]
 const RESTART_PRODUCT_START_DEADLINE_MS: u64 = 10_000;
 /// Bounded startup settle after the runtime-started record and before the
 /// first exact capture: the initial observation/layout dispatch and the
 /// hydration import are engine jobs behind that record, not part of it.
 /// Stated here where the timer lives; a changed layout still has to pass
 /// the exact frame comparison below.
+#[cfg(target_os = "macos")]
 const RESTART_STARTUP_SETTLE_MS: u64 = 2_000;
 
 /// One restart invocation mode.
