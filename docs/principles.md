@@ -1,33 +1,36 @@
 # Principles
 
-Project principles, approved by the user.
+Durable project trade-off rules, approved by the user.
 
-Project records (user-approved 2026-10-30; existing records are migrating to
-this model):
+## Project Records
 
-- [VISION.md](../VISION.md): why the project exists and its end goals.
-- [docs/principles.md](principles.md): a few durable trade-off rules. Each
-  has Intent, Rule (1-4 bullets), Yields to (the principles that win on
-  conflict, or `absolute`) and an optional Example, in about 3-8 lines;
-  [Priorities](#priorities) is the general conflict order. A principle states
-  the trade-off; mechanisms it implies go in the contract document, spec or
-  decisions, linked.
+- [VISION.md](../VISION.md): why the project exists and its end goals (product and core architectural pillars).
+- [docs/principles.md](principles.md): durable trade-off rules. Each has Intent,
+  concise Rule bullets, Yields to (the principles that win on conflict, or
+  `absolute`), and an optional Example; [Priorities](#priorities) is the general
+  conflict order. A principle states the trade-off; mechanisms it implies go in
+  the contract document, spec or decisions, linked.
 - [Functional spec](spec/functional-spec.md) and
   [reference outcomes](spec/reference-outcomes.md): all user-observable
   behavior, as rows.
-- [World contract](porting/world-contract.md): the normative interface for current
-  supported report/command v4 code (ownership, messages, apply and ordering
-  rules, capabilities, version, conformance fixtures); frozen v3 and historical
-  v4 fixture families are historical only, with no dual parser or compatibility
+- [World contract](porting/world-contract.md): the normative core/platform
+  interface (ownership, messages, apply and ordering rules, capabilities,
+  version, conformance fixtures). Superseded contract versions and frozen
+  fixture families are historical only, with no dual parser or compatibility
   shim.
 - [docs/decisions.md](decisions.md): the current choice per topic between
   viable alternatives with lasting cost (product, architecture, contract),
   with why, alternatives rejected, key assumption and when to revisit.
   Replaced text lives in Git.
 - `docs/changes/`: designs, evidence, measurements and status; deleted when
-  done.
-  [docs/backlog.md](backlog.md): pending work only, one line per item.
-- Deletion: delete a document once nothing current needs it, after moving anything worth keeping into decisions, the spec, the contract document or code comments. Git is the only archive. Where a current record cites a deleted document as evidence, it keeps a one-line summary of the decisive fact and a GitHub permalink pinned to the last commit containing the file (https://github.com/beefsack/OmniTiler/blob/<sha>/<path>); purely historical links are dropped.
+  done. [docs/backlog.md](backlog.md): pending work only, one line per item.
+- Deletion: delete a document once nothing current needs it, after moving
+  anything worth keeping into decisions, the spec, the contract document or
+  code comments. Git is the only archive. Where a current record cites a
+  deleted document as evidence, it keeps a one-line summary of the decisive
+  fact and a GitHub permalink pinned to the last commit containing the file
+  (https://github.com/beefsack/OmniTiler/blob/<sha>/<path>); purely historical
+  links are dropped.
 - Code comments: implementation choices and their reasons at point of use.
 - Placement: observable behavior goes in the spec; a lasting choice between
   alternatives in decisions; the core/platform interface in the contract
@@ -60,52 +63,47 @@ this model):
 ### Gaming Compatibility
 
 - Intent: playing with the tiler running feels the same as without it, and
-  the tiler never puts the user's game accounts at risk.
+  the tiler never puts the user's game accounts at risk
+  ([VISION.md](../VISION.md#gaming-and-full-screen-applications)).
 - Rule:
-  - Key on window state, not on "is this a game". A window in exclusive or
-    borderless fullscreen keeps that state and is never tiled, resized,
-    refocused, overlaid or moved unasked. A windowed game is an ordinary window.
-  - When fullscreen detection is uncertain, prefer leaving the window alone:
-    the user can still act on it, while wrongly tiling a fullscreen game
-    breaks it.
-  - Explicit user actions apply to fullscreen windows as to any window, and
-    always reach core ([Layering](#layering)).
-  - Fullscreen windows remain workspace members. The user can switch to and
-    from them, restore them and make them fullscreen again. Use the same keys
-    and avoid special cases beyond the safety rules here.
+  - Key on window state, not on "is this a game". Keep exclusive or borderless
+    fullscreen windows untouched (never tiled, resized, refocused, overlaid
+    with borders, highlights or panels, or moved unasked); treat windowed games
+    as ordinary windows. When fullscreen detection is uncertain, prefer leaving
+    the window alone.
+  - Explicit user actions apply to fullscreen windows as workspace members and
+    always reach core ([Layering](#layering)), using the same keys without
+    special cases beyond these safety rules.
   - Anti-cheat safety: nothing the tiler does to another process may look
     like cheating to anti-cheat systems
-     ([mechanism limits](decisions/gaming.md#anti-cheat-mechanism-limits)).
-  - No noticeable performance impact while a game runs, demonstrated by
-    measurement ([VISION.md](../VISION.md) Gaming And Full-Screen Applications).
+    ([mechanism limits](decisions/gaming.md#anti-cheat-mechanism-limits)).
+  - Performance: no noticeable performance impact while a game runs,
+    demonstrated by measurement.
 - Yields to: explicit user actions, for placement, focus and fullscreen
   state. Anti-cheat safety and performance are `absolute`.
 
 ### Simplicity
 
-- Intent: fewer moving parts mean fewer failure modes, most of all in complex
-  areas with uncontrolled host elements, where added machinery multiplies the
-  ways things can fail.
+- Intent: simple, sensible, unsurprising product behavior and boring, readable,
+  maintainable engineering; fewer moving parts mean fewer failure modes,
+  especially with uncontrolled host elements.
 - Rule:
-  - Choose the simplest, least surprising solution that delivers the
-    requirements within our constraints.
+  - Choose the simplest, least surprising, most readable solution that delivers
+    the requirements within our constraints; prefer boring engineering over
+    clever machinery.
   - Prefer converging to desired state over tracking individual operations:
     where re-applying is safe, re-apply rather than correlate each attempt.
+  - One mechanism per job and one general rule over special cases: store each
+    fact once, give each kind of work one path, extend the existing mechanism
+    before adding a parallel one, and record why where a special case remains
+    (delete it once a general rule covers it).
   - Add no timeout, expiry, retry cap or other limit unless it solves a
     specific, identified problem or provides tangible value; state that
     reason where the limit is defined.
-  - When a design replaces another, remove the replaced mechanism in the same
-    change or as a tracked backlog item with an owner; never leave it running
-    underneath as a layer, shim or fallback. Before 0.1, keep no
-    compatibility paths.
-  - One mechanism per job: store each fact once and give each kind of work
-    one path. Extend the existing mechanism before adding a parallel one.
-  - Prefer one general rule over a set of special cases: before adding a
-    guard or branch for one situation, look for the rule that makes the
-    situation fall out. Record why where a special case remains, and delete
-    special cases once a general rule covers them.
-  - Keep removing: code, guards and recovery paths with no live trigger are
-    deleted, not kept as insurance.
+  - Keep removing: when a design replaces another, remove the replaced
+    mechanism in the same change or as a tracked backlog item with an owner
+    (never leave it as a shim or fallback; before 0.1, keep no compatibility
+    paths), and delete code, guards or recovery paths with no live trigger.
 - Yields to: the requirements themselves. Never simplify away authenticity,
   consistency, reliability or the `absolute` parts of
   [Gaming Compatibility](#gaming-compatibility).
@@ -149,57 +147,45 @@ this model):
 
 ### Layering
 
-- Intent: one model and one decision maker, so policy is written once and
-  every platform behaves the same.
+- Intent: one platform-independent model and one decision maker, so policy is
+  written once and every platform behaves the same
+  ([VISION.md](../VISION.md#one-core)).
 - Rule:
   - Core owns the model (screens, workspaces, windows, focus, cursor), the
-    policy for every action and the resulting desired world state, including
-    presentation geometry.
-  - Platforms capture input, promptly report host facts and outside changes,
-    converge the host to the latest desired state and draw what core
-    describes. They never decide policy.
-  - Platforms forward every explicit user command to core whatever state the
-    window is in (fullscreen, game, floating, focus). Core decides whether it
-    applies, no-ops or refuses, so a later core change reaches every platform
-    at once. Input capture may decline a chord only for mechanical reasons
-    unrelated to window state (no binding, missing permission, secure input).
-    After the reply, a platform refuses only what the host cannot carry out,
-    and reports it as native state, never as a local policy veto.
-  - Core strives to stay platform agnostic: host differences reach core as
-    platform-neutral capabilities, never as platform checks or platform-specific
-    state.
-  - Core is independent of the wire format: it exchanges typed values, and
-    encoding, field names and byte limits belong to the transport.
-  - A platform that applies only the latest publication, skipping any earlier
-    ones, is fully consistent with core. Core carries every pending one-time
-    effect (such as a focus request) in each publication until it settles, so
-    nothing depends on seeing an intermediate publication.
-  - Platforms apply every published decision the host allows. A decision a
-    platform cannot or must not apply is a declared platform-neutral capability
-    or a contract-listed exception, never a silent local policy; the next report
-    shows the real host state and core continues from it.
-  - Apply each publication as one pass: compute the smallest set of host
-    changes from current host state to the published state and issue them
-    together, concurrently wherever the host allows. The published state is
-    the unit of work, not a sequence of commands. Where the host forces
-    steps into sequence, state the host reason, and end each wait on the
-    host event that proves the previous step.
-  - Core states what is correct in platform-neutral terms; each platform owns
-    the host-specific mechanics of realising it. Core decides which logical
-    workspace each native object backs and authorizes any moves that
-    realising it needs; the platform resolves native handles, performs those
-    writes and reports what happened. Re-pointing native backing and moving
-    contents is preferred over creating or destroying native structure
-    wherever that reaches the same result. Choosing what to move is policy,
-    not an adapter optimization: membership, visibility, order and focus stay
-    core decisions, and reports show what the host actually does.
-  - Push shared logic down into core or a shared library; keep host-coupled
-    code (scripts, effects, settings modules, OS hooks) thin. Logic more than
-    one platform needs belongs in core behind a platform-neutral capability
-    (or a shared library) rather than in drifting copies.
-  - A platform acts without a core round trip only where the round trip would cause visible jank, a performance cost or an unsafe effect. Such an exception is limited to mechanical safety vetoes or applying a core decision in the same turn, never policy, and each is listed in the contract document.
-- Yields to: Simplicity and host-native behavior when pushing code down; the
-  `absolute` parts of [Gaming Compatibility](#gaming-compatibility).
+    policy for every action, and the complete desired world state (including
+    presentation geometry). Platforms capture input, promptly report host facts
+    and outside changes, converge the host to the latest desired state, and
+    draw what core describes; they never decide policy.
+  - Core is platform independent and wire-format independent: host differences
+    reach core only as platform-neutral capabilities, flags or options, never
+    as platform checks or platform-specific state, and core exchanges typed
+    values while encoding, field names and byte limits belong to transport.
+  - Explicit user commands always reach core regardless of window state
+    (fullscreen, game, floating, focus). Input capture may decline a chord only
+    for mechanical reasons unrelated to window state (no binding, missing
+    permission, secure input); after the reply, a platform refuses only what
+    the host cannot carry out and reports it as native state, never as a local
+    policy veto.
+  - Core publishes complete desired world state, carrying every pending
+    one-time effect (such as a focus request) until it settles. A platform
+    applying only the latest publication and dropping superseded ones stays
+    fully consistent with core, and latest-state convergence is the primary way
+    host drift is corrected ([Efficiency](#efficiency)).
+  - Core states what is correct in platform-neutral terms (including logical
+    workspace backing, membership, visibility, order, focus, and authorized
+    moves); each platform owns host-specific mechanics, applies every published
+    decision the host allows (undeclared omissions are forbidden; impossible
+    ones are declared capabilities or contract-listed exceptions), prefers
+    re-pointing native backing and moving contents over creating or destroying
+    native structure, and reports what the host actually did.
+  - Push shared logic into core (behind platform-neutral capabilities) or a
+    shared library so host-coupled code stays thin. Act without a core round
+    trip only for contract-listed mechanical safety vetoes or same-turn
+    application where a round trip would cause visible jank, performance cost
+    or an unsafe effect, never policy.
+- Yields to: [Simplicity](#simplicity) and host-native behavior when pushing
+  code down; the `absolute` parts of
+  [Gaming Compatibility](#gaming-compatibility).
 - Contract rules that follow: [decisions: Contract](decisions.md#contract).
 
 ### Ordering and Races
@@ -223,8 +209,8 @@ this model):
 
 ### Resilience
 
-- Intent: in a host we do not control, the tiler keeps working and recovers
-  by itself.
+- Intent: in a host we do not control, the tiler keeps working, keeps the
+  desktop usable when it fails, and recovers by itself.
 - Rule:
   - Never give up permanently. The only terminal state is a hard failure that
     prevents all functionality (for example, the host's window-management
@@ -236,24 +222,45 @@ this model):
   - Refuse or degrade the narrowest scope (row, command, window, domain),
     never a whole report for one bad row, while unaffected functionality and
     later recovery stay available.
-  - When a scope cannot continue, prefer failing open: release it to the host so the user keeps a usable desktop (hidden windows shown, held input and shortcuts released, recoverable native changes undone). Fail closed, leaving windows, input or the desktop held, only where letting go would cause harm, break other system functions or leave a worse state, or the platform requires it; decide case by case and state the reason where it is implemented. Refusing one uncertain action is not failing closed.
+  - When a scope cannot continue, prefer failing open: release it to the host
+    so the user keeps a usable desktop (hidden windows shown, held input and
+    shortcuts released, recoverable native changes undone). Fail closed only
+    where letting go would cause harm, break other system functions or leave a
+    worse state, or the platform requires it; decide case by case and state the
+    reason where it is implemented. Refusing one uncertain action is not
+    failing closed.
+  - Recover from open failure: failing open is a safe holding state, not
+    permanent abandonment. Actively recover failed windows, scopes or
+    components back to normal management once conditions allow, and detect and
+    recover orphaned or disrupted state left by prior failures or crashes.
 - Yields to: the `absolute` parts of
   [Gaming Compatibility](#gaming-compatibility).
 
 ### Efficiency
 
-- Intent: low latency and no pointless work, especially while games run.
+- Intent: low latency, non-blocking responsiveness and no pointless work,
+  across both ordinary desktop use and gaming
+  ([VISION.md](../VISION.md#performance-and-responsiveness)).
 - Rule:
+  - Keep the UI and event loop non-blocking: run slow host IPC and
+    window-management calls asynchronously wherever the host allows, so user
+    interaction and compositing stay jank-free.
+  - Apply only the latest world publication, dropping superseded intermediate
+    updates. Treat the published state as one unit of work: compute the
+    smallest set of host changes from current host state and issue independent
+    mutations together, concurrently wherever the host allows. Where the host
+    forces steps into sequence, state the host reason and end each wait on the
+    host event that proves the previous step.
   - Prefer events over polling: react to host notifications, wakes and
     signals, so work happens only when something changed. Use a timer only
     for a genuine deadline or where the host offers no event, and state that
     reason where the timer is defined.
-  - Core cost per report stays within a stated latency budget, guarded by a
-    regression check; input that has not changed costs little.
   - User input is never delayed for batching: a command reaches core as soon
     as it is captured. Debounce only bursts of host events that prove
     nothing yet; once an event proves the state being waited for, act on it
     without waiting out the debounce.
+  - Core cost per report stays within a stated latency budget, guarded by a
+    regression check; input that has not changed costs little.
 - Yields to: authenticity, consistency and reliability
   ([Priorities](#priorities)), except the performance guarantee in
   [Gaming Compatibility](#gaming-compatibility), which is `absolute`.
@@ -312,26 +319,28 @@ this model):
 ### Rust and Memory Safety
 
 - Intent: memory safety, maintainability, consistency and reuse in our own
-  code, by writing as much of it as possible in safe Rust.
+  code, by maximising safe Rust and isolating any unavoidable `unsafe`
+  ([VISION.md](../VISION.md#rust-first)).
 - Rule:
-  - Our own code is Rust wherever a host allows it, including host-coupled
-    code outside core. Other languages (C++, TypeScript) only for the thin
-    shim a host interface requires, such as the KWin effect, settings module
-    and script entry points. Weigh Rust's build, packaging and distribution
-    cost against the complexity it removes from other languages.
-  - Avoid Rust `unsafe`, in this order of preference:
-    1. A popular, maintained, battle-hardened dependency that contains the
-       unsafe code behind safe APIs.
-    2. A design that needs no unsafe code.
-    3. An absolutely minimal module that other modules use through safe
-       APIs, as an explicit, reviewed exception.
+  - Maximise Rust across our own code, including host-coupled code outside
+    core. Use other languages (C++, TypeScript, etc.) only for the thin shim
+    a host interface requires (such as the KWin effect, settings module and
+    script entry points) or where using Rust would be objectively harmful.
+  - Write safe Rust and avoid `unsafe`, in this order of preference:
+    1. A design that needs no `unsafe` code at all.
+    2. Where `unsafe` is unavoidable (such as OS or FFI boundaries), a
+       popular, maintained, battle-hardened external dependency that isolates
+       the `unsafe` code behind safe APIs.
+    3. Where no such dependency fits, an absolutely minimal module in this
+       repository exposed through safe APIs, kept as small as possible as an
+       explicit, reviewed exception.
   - Required C++ uses RAII (Qt parent ownership where Qt requires it), never
     owning raw pointers, and its tests run under AddressSanitizer and
     UndefinedBehaviorSanitizer in CI.
-- Yields to: nothing beyond Rust option 3 and the host-required shims.
-  Enforced by the workspace `unsafe_code = "forbid"` lint and an allowlist
-  test ([guardrail](decisions.md#rust-unsafe-guardrail)); C++ sanitizer CI is
-  not yet in place (backlog).
+- Yields to: nothing beyond Rust option 3 and the host-required or
+  objectively-harmful-to-Rust exceptions above. Enforced by the workspace
+  `unsafe_code = "forbid"` lint and an allowlist test
+  ([guardrail](decisions.md#rust-unsafe-guardrail)).
 
 ### File Size
 
@@ -341,7 +350,7 @@ this model):
     lines per test file.
   - The cap is a trigger to split by responsibility, not a hard limit;
     exceed it only when splitting would make the code harder to follow.
-  - Not enforced by tooling; current overruns are tracked in the backlog
-    ("Module size refactoring").
+  - Not enforced by tooling; split existing overruns opportunistically or via
+    tracked backlog work.
 - Yields to: [Focus and Return on Investment](#focus-and-return-on-investment),
   for when a split pays for itself.

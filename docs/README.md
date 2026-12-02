@@ -1,20 +1,23 @@
-# Docs index
+# Docs Index
 
-- [VISION](../VISION.md): project purpose and goals.
+- [VISION](../VISION.md): project purpose, first-class requirements, and architectural pillars.
 - [Principles](principles.md): durable trade-offs and the project record model.
 - Behavior: [functional specification](spec/functional-spec.md) and
   [reference outcomes](spec/reference-outcomes.md).
-- Current contract ownership and approved v4 target: [world contract](porting/world-contract.md).
-- Current normative core/platform interface (v3): [world-contract-v3](porting/world-contract-v3.md).
+- Normative core/platform contract (v4): [world contract](porting/world-contract.md).
+  ([world-contract-v3](porting/world-contract-v3.md) is historical only.)
 - Current choices: [decisions index](decisions.md) and topic records under
   [`decisions/`](decisions/).
-- Pending work: [backlog](backlog.md); completed and superseded work:
-  [backlog archive](backlog-archive.md).
-- Change records: current records under [`changes/`](changes/); historical records may remain under [`changes/archive/`](changes/archive/).
-- Historical decisions: [decisions archive](decisions-archive.md) (not current policy).
-- Development: [dev loop](dev-loop.md), [installation](installation.md),
+- Pending work and 0.1 roadmap: [backlog](backlog.md).
+- Development: [dev loop](dev-loop.md), [installation & packaging](installation.md),
   [Windows setup](windows-dev-environment.md), [macOS setup](macos-dev-environment.md).
 - Live-test protocols (read before any live run): [KWin](live-kwin-testing.md),
-  [Windows](live-windows-testing.md), [macOS](live-macos-testing.md).
-- Porting references: [KDE notes](porting/kde-port-notes.md),
-  [macOS notes](porting/macos-port-notes.md), and research under `research/`.
+  [Windows](live-windows-testing.md), [macOS](live-macos-testing.md), and the
+  [live fixture reference](../crates/tiler-live-fixture/README.md).
+- Porting notes: [KDE](porting/kde-port-notes.md),
+  [Windows](porting/windows-port-notes.md), [macOS](porting/macos-port-notes.md),
+  and [GNOME decisions](decisions/gnome.md).
+- Change records and research: active records under [`changes/`](changes/),
+  research under [`research/`](research/); historical archives live in Git
+  (legacy local copies under [`changes/archive/`](changes/archive/) are
+  non-normative).

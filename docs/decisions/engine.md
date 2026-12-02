@@ -49,10 +49,19 @@
 
 ### Classification and convergence ownership
 - Decision: platforms report normalized classification facts (type/role, owner/parent, modal, resizable/min/max size, fullscreen, cannot-be-controlled, app id/class/title). Core decides manage/float/ignore, user rules, automatic fixed-size floats and game handling. Core compares desired/observed state and decides reapply, adopt host value, refuse or float; core owns anti-fighting/completion. Platforms write/read back/report observations and retain host-mechanical correctness only: coordinate/DPI conversion, invisible-border insets, lifetime/replacement detection. Gesture producers report host gesture start, cursor updates, release/cancel; core owns drag session, target, overlay, release outcome and edge-drag share policy.
-- Why: not recorded.
+- OS-string boundary (User 2026-12-02, D1.1): keep `tiler-core` 100% free of OS-specific shell/desktop class/executable strings. Move Win32 shell/desktop/XAML surface identification out of `crates/tiler-core/src/window_classify.rs` into each platform adapter's fact reporting (reporting neutral facts such as `WindowType::Desktop`, `WindowType::Dock`, `shell_surface`, or dialog role into core).
+- Why: preserves One Core platform independence so platform shell quirks never leak into shared classification logic.
+- Rejected: retaining Windows-specific shell class strings in `tiler-core/src/window_classify.rs`.
 - Assumes / revisit if: host cannot apply core state may require rough edges; work through UX. Frame/convergence extractions and native attempt outcome ownership are independently detailed in source delivery records.
-- Status: active, 2026-10-20
+- Status: active, 2026-10-20; OS-string removal approved 2026-12-02 (D1.1).
 - Evidence: [Layering](../principles.md#layering), [world model](../changes/archive/core-world-model-rearchitecture.md).
+
+### Shared Linux broker (`tiler-broker`)
+- Decision: extract host-neutral safe-Rust `crates/tiler-broker/` (`#![forbid(unsafe_code)]`) from `crates/omnitiler/`, keeping `omnitiler` as the unified Linux binary (`omnitiler planner-service --host auto|kde|gnome`). Parameterize the trusted compositor bus name (`org.kde.KWin` vs `org.gnome.Shell`), cache immutable session `bus_id` and compositor/same-UID auth via `NameOwnerChanged` (zero steady-state `dbus-daemon` auth RTTs), return lightweight summary metadata to eliminate hot-path JSON re-parsing, and support optional `inlineCommands` on `DescribeWorld` plus same-owner session resume across GNOME screen-lock `disable()`/`enable()`.
+- Why: shares one Linux D-Bus broker cleanly across KDE and GNOME while eliminating KDE's steady-state D-Bus auth RTT overhead.
+- Rejected: keeping `crates/omnitiler/` KDE-coupled or writing a second Linux broker daemon for GNOME.
+- Assumes / revisit if: both KDE and GNOME communicate over the user session D-Bus; revisit only if a future Linux desktop requires a non-D-Bus transport.
+- Status: active, User 2026-12-02 (D5.1).
 
 ### KWin-to-Rust migration routes
 - Decision: Post-0.1 Push code down in stages: extend out-of-process Planner first (route A), beginning with bounded admission (born-maximized preparation, then D06 output selection), then move decisions before lifecycles; move Settings KCM catalog/conflict logic to Rust (route F), reconciled with KDE catalog migration; measure interaction before native replacement; route C native KWin plugin only for measured latency need. Effect-linked Rust (route B) was initially optional acceleration; the 2026-10-31 native-effect reopening and R21 are scoped to that effect work and do not supersede these route A/F/C steps.
@@ -62,10 +71,11 @@
 - Evidence: [KWin Rust migration research](../research/kwin-rust-migration.md), [R21 review](../changes/core-interface-review.md).
 
 ### KDE effect Rust migration sequence (R21)
-- Decision: prefer Rust over effect C++ wherever KWin permits. Reweigh effect-linked Rust beyond optional acceleration against prior build/packaging/distribution findings and current C++ effect complexity. Steps 0-2 of candidate plan (prerequisites/boundary trial; pilot active-border logic and gesture lifecycle; presentation consumer/router in Rust together with v4 anchored border) land before 0.1. Step 3 (shortcut reconciler logic) is "after 0.1 or optionally before" if rearchitecture and cleanup finish before the first release. Effect factory, paint hooks, Qt D-Bus endpoints and KCM widgets stay C++.
-- Why: not recorded.
-- Assumes / revisit if: timing follows evidence; backlog carries remaining plan. Direction aligns with Rust and Memory Safety principle.
-- Status: active, 2026-10-31
+- Decision: prefer Rust over effect C++ wherever KWin permits. Defer R21 steps 0-2 (~2,793 C++ LOC: boundary trial, active-border/gesture logic, and presentation consumer/router in Rust) to `0.2` (User 2026-12-02, D2.1). Before `0.1`, enforce C++ RAII cleanup (remove owning raw pointers) and run C++ tests under ASan/UBSan in CI per [Rust and Memory Safety](../principles.md#rust-and-memory-safety). Step 3 (the 5,952-LOC C++ `shortcutreconciler`) is superseded before `0.1` by the [safe-Rust `zbus` reconciler](kde.md#kde-safe-rust-shortcut-reconciler) inside the unified Settings KDE backend (D6.4). Effect factory, paint hooks, and Qt D-Bus endpoints stay thin C++.
+- Why: migrating the effect C++ before `0.1` adds KWin CMake/Cargo FFI risk without unblocking 0.1 product goals, while RAII + ASan/UBSan guard safety immediately and replacing `shortcutreconciler` with safe Rust deletes ~8,200 prod C++ LOC with zero KWin ABI risk.
+- Rejected: landing R21 steps 0-2 before `0.1` (supersedes the 2026-10-31 pre-0.1 timing).
+- Assumes / revisit if: reopen R21 steps 0-2 after `0.1` or earlier if C++ effect maintenance or sanitizer findings justify it.
+- Status: active, amended User 2026-12-02 (D2.1, D6.4).
 - Evidence: [Rust and Memory Safety](../principles.md#rust-and-memory-safety), [review F32, R21](../changes/core-interface-review.md).
 
 ### KDE sole world route
@@ -98,9 +108,11 @@
 
 ### Core-derived native settlement
 - Decision: adapters report raw frame, clear, membership and view attempts; core derives settlement. Remove external operation-verdict feedback, zero-valued presentation reserve, and retired compatibility routes. Core retains identical-pair clamp suppression and bounded transient retry from raw lifetime-scoped attempts; unreadable proof cannot establish clamp, consumed evidence survives exact-match clears, and retry is event-driven. Core retains minimum-size evidence per lifetime, merging into normalized hints; maxima are not widened, infeasible minima keep proportional behavior, and close/departure/incarnation reset retire evidence.
-- Why: not recorded.
-- Assumes / revisit if: accepted time-stamped growth can learn an axis minimum only with no axis shrink, readable corroboration, controlled tiled scope and no known DPI transition; unknown DPI is not transition evidence and missing timing never learns. Later report owns suppression pair over immediate post-write readback; later stable mismatch is not cleared by exact immediate readback.
-- Status: active, 2026-10-26
+- Convergence simplification (User 2026-12-02, D1.2): keep strict per-operation correlation only for genuinely unsafe/non-idempotent effects (focus grants, cursor warp, native workspace create/delete, ambiguous cross-workspace moves). Simplify idempotent lanes in `SettlementState` (especially visibility/switch completion) to settle directly when observed host state matches desired state, bound/prune `member_predecessors` (superseding the 2026-11-17 unbounded-retention interim), and define clean recovery clearing for transient faults.
+- Why: aligns core settlement with [Simplicity](../principles.md#simplicity) (converge to desired state wherever re-applying is safe) and prevents unbounded state growth or stuck switch completion when observed host state already agrees.
+- Rejected: retaining strict per-operation correlation across idempotent visibility/switch lanes or unbounded `member_predecessors` growth.
+- Assumes / revisit if: accepted time-stamped growth can learn an axis minimum only with no axis shrink, readable corroboration, controlled tiled scope and no known DPI transition; unknown DPI is not transition evidence and missing timing never learns. Later report owns suppression pair over immediate post-write readback; later stable mismatch is not cleared by exact immediate readback. Revisit any lane if an adapter shows unsafe replay under direct convergence.
+- Status: active, 2026-10-26; convergence simplification approved 2026-12-02 (D1.2).
 - Evidence: [settlement extraction](../changes/archive/core-world-model-rearchitecture.md#stage-5-dead-api-disposition-2026-10-24), [frame and learned constraints](../changes/archive/core-world-model-rearchitecture.md#stage-3b1-accepted-outcome-2026-10-22).
 
 ### Gesture lifecycle and native transport
@@ -158,9 +170,9 @@
 ### KDE asynchronous crossing capture
 - Decision: after an accepted ordinary tiled cross-output send returns without exact arrival, allow one fresh capture ahead of debounce when a signal from the exact native window lifetime proves the dispatched output and single native desktop. If an unrelated native change supersedes that arrival capture, replace the debounce once with an immediate fresh observation; the stale reply is still discarded. The hint does not authorize a setter; the normal apply guards, stale reply handling and synchronous same-apply path still govern writes.
 - Why: the native send can return while the window is still on its source. The next reported arrival should not wait for unrelated debounce once exact proof is available.
-- Rejected alternative: writing the final tile frame in the same apply as an asynchronous send settled rightward crossings in 18–29 ms instead of 110–114 ms, but KWin 6.8 scripting exposes only committed fullscreen/maximize state and not the send's rule-selected or pending output. A frame write could override a pending fullscreen/maximize (`ensureSpecialStateGeometry`) or target an output the rules did not choose.
+- Rejected alternative: writing the final tile frame in the same apply as an asynchronous send settled rightward crossings in 18-29 ms instead of 110-114 ms, but KWin 6.8 scripting exposes only committed fullscreen/maximize state and not the send's rule-selected or pending output. A frame write could override a pending fullscreen/maximize (`ensureSpecialStateGeometry`) or target an output the rules did not choose.
 - Revisit if: KWin scripting exposes per-window requested fullscreen/maximize state and the native send's rule-selected and pending (`moveResizeOutput`) output.
-- Evidence: [Asynchronous crossing comparison](../changes/archive/async-crossing-capture.md); superseded-arrival catch-up and rejected same-apply frame measured in a controlled native race (stale refusal to fresh capture 101 → 2 ms; exposed background 135 → 53 ms).
+- Evidence: [Asynchronous crossing comparison](../changes/archive/async-crossing-capture.md); superseded-arrival catch-up and rejected same-apply frame measured in a controlled native race (stale refusal to fresh capture 101 -> 2 ms; exposed background 135 -> 53 ms).
 
 ### MVP directional path
 - Decision: COSMIC-style tiling and directional movement are MVP. Once promoted, directional path replaces legacy path; no legacy fallback remains.

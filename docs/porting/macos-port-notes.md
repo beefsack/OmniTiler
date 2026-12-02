@@ -1,16 +1,16 @@
-# macOS port notes (world contract v2)
+# macOS port notes (world contract v4)
 
-How the macOS adapter moves to the strict v2 contract in
-[world-contract-v3](world-contract-v3.md). Status below is
-implemented vs approved-not-implemented vs open as of `01a73798`.
-The [v2 migration plan and abstraction-fit review](../changes/macos-world-v2-port.md)
-confirm that inventory at `a0f54105` and record current build failures and gates.
-Update 2026-10-25: the strict-v2 compile cutover is complete offline; macOS
-build/tests/strict clippy/fmt pass. The inventory below describes the starting
-point; policy/native settlement/presentation and live acceptance remain port work.
-Live work stays under [live-macos-testing](../live-macos-testing.md)
-with the fixture-first rules and the signed bundle in
-`crates/tiler-live-fixture/README.md`.
+Status (2026-12-02): the macOS adapter (`crates/tiler-macos`) runs on the
+normative [v4 world contract](world-contract.md) on `main`, with offline suites
+and signed-fixture legs passing. Remaining pre-0.1 work (`CFRunLoop`/close-freeze
+and borderless-fullscreen P0s, macOS `>= 27` targeted Dock swipe + MC AX
+fallback, `crates/tiler-macos-harness/` extraction, unified `omnitiler-settings`,
+group underlay, passive title-bar drag, multi-display sends, sleep/wake/TCC
+recovery, and the risk-based physical + gaming battery) is tracked in
+[backlog.md](../backlog.md) and [macOS decisions](../decisions/macos.md).
+The v2 inventory below is historical reference only; live runs follow
+[live-macos-testing.md](../live-macos-testing.md) and the signed fixture
+bundle in `crates/tiler-live-fixture/README.md`.
 
 ## V4 shared native roster declaration
 

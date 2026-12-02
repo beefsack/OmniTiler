@@ -31,11 +31,33 @@
 - Evidence: [output targeting](../changes/archive/output-targeting-race-audit.md#parked-boundary), [coalescing](../changes/windows-workspace-return-focus.md#windows-batch-local-coalescing-outcome-2026-10-28).
 
 ### Windows 0.1 release gate
-- Decision: accept gate D1-D4 exactly as recorded. Retain all 43 original M checks and A/H/X equivalents; exclude only 5/35/38/40/53. Promote W3/W4 to must-pass; applicable K24/26/29/36/37/41/52 remain known-issue-allowed only as listed, without crash or silent tiling stop. Effective base is 45 M / 7 K / 5 excluded. N1 covers optional visual disable/unavailability and carrier-creation failure with tiling continuing; owner/thread loss remains 28/30/50/WX7. WX1-WX8 are must-pass; only Authentic Win+G/Win+F11 exact-chord containment is a listed limitation. Native/physical acceptance and delivery dependencies remain pending; this approval is not release acceptance.
-- Why: not recorded.
-- Assumes / revisit if: gate proposal dependencies remain outstanding; no approval here asserts release acceptance.
-- Status: active, 2026-10-19
+- Decision: Streamline 0.1 physical sign-off to the [cross-platform risk-based physical battery](platforms.md#risk-based-physical-acceptance-gate-01) (User 2026-12-02, D8.2, extending KDE's D2.3 pattern): mandatory Gaming Legs G1-G4 (`WGM-04`), sleep/wake/lock (`WLC-02/03`), multi-output/hotplug/mixed-DPI/Explorer restart (`W2M-*`), visual/border/underlay/drag feel, `omnitiler-settings` + physical shortcuts, and installed lifecycle (`WDS-15`: Inno install -> autostart -> in-place upgrade over running daemon -> uninstall+restore). Offline tests and `tiler-live-fixture` cover remaining combinatorics (superseding the full 45 M + WX1-WX8 manual checklist). Only Authentic Win+G/Win+F11 exact-chord containment remains a listed limitation.
+- Why: concentrates physical verification on real OS/driver/gaming/lifecycle risk rather than manually repeating combinatorics already covered offline and by fixtures.
+- Rejected: requiring all 45 M + WX1-WX8 manual runs before 0.1.
+- Assumes / revisit if: offline conformance and fixture suites stay green; Gaming Legs G1-G4 remain `absolute`.
+- Status: active, amended User 2026-12-02 (D8.2).
 - Evidence: [approved gate](../changes/windows-0.1-gate-proposal.md#user-decisions).
+
+### Windows async window positioning (`SWP_ASYNCWINDOWPOS`)
+- Decision: Use `SWP_ASYNCWINDOWPOS` to dispatch all independent window moves in one non-blocking pass on the owner thread, settling final geometry via `EVENT_OBJECT_LOCATIONCHANGE` and the next report.
+- Why: eliminates serial synchronous `WM_SIZE` waits and hung-application stalls on the Windows owner thread, matching [Efficiency](../principles.md#efficiency).
+- Rejected: serial synchronous `SetWindowPos` loops or `DeferWindowPos` blocking across cross-process HWNDs.
+- Assumes / revisit if: `EVENT_OBJECT_LOCATIONCHANGE` reliably reports settled frames; revisit if any app class requires a bounded post-dispatch verification read.
+- Status: active, User 2026-12-02 (D4.2).
+
+### Windows spike and legacy harness retirement
+- Decision: Delete obsolete spikes and legacy dual harnesses (~5,299 LOC): `winarrow`, `cloak` (including private COM `ffi/cloak.rs`), `tiler-test-window` / `test_window` + `ffi/test_window.rs`, legacy `*-proof` dual paths in `run_loop.rs`, dead `ffi/window.rs` `attach_thread_input`, and obsolete Windows PowerShell proof scripts; migrate any remaining `lifecycle.rs` helper test onto `tiler-live-fixture`, move `ffi/pager_trace.rs` (zero `unsafe`) out of `ffi/`, and gate `fake.rs` under `#[cfg(test)]`.
+- Why: follows [Simplicity](../principles.md#simplicity) (keep removing dead code and dual paths) and eliminates unneeded private COM/FFI surface.
+- Rejected: retaining unreferenced spikes or maintaining dual `tiler-test-window` and `tiler-live-fixture` harnesses.
+- Assumes / revisit if: `tiler-live-fixture` covers all live agent legs cleanly.
+- Status: active, User 2026-12-02 (D4.3).
+
+### Windows 0.1 distribution, signing and uninstall revert
+- Decision: Ship Windows 11 x64 `v0.1.0` via a per-user Inno Setup `.exe` installer on GitHub Releases (static CRT `+crt-static`, pre-upgrade `omnitiler stop` + `restore`, optional `HKCU\...\Run` autostart, and `[UninstallRun]` automatic `omnitiler restore` revert per D8.4), `winget` (`winget-releaser`), and a portable `.zip` (Scoop-ready). Code signing applies for SignPath.io OSS (free) first, with Azure Artifact Signing fallback. Defer MSIX and Velopack to post-0.1. Pair with the [opt-out passive update check](platforms.md#passive-update-notification-windows-and-macos) (D7.4).
+- Why: per-user Inno + `winget` + portable `.zip` is low-friction, needs no elevation, handles safe upgrade/uninstall restoration cleanly, and avoids MSIX virtualization/hook issues.
+- Rejected: MSIX, Velopack, or unsigned 0.1 Windows releases.
+- Assumes / revisit if: SignPath.io OSS approves the project (else switch to Azure Artifact Signing); revisit MSIX/Velopack post-0.1 if demand warrants.
+- Status: active, User 2026-12-02 (D7.1, D7.4, D8.4).
 
 ### Accepted protocol and phase-one fences
 - Decision: the coordinated v4 decision governs the exact cutover and prohibits a shim/dual decoder. User decision (2026-11-20): independent per-window suppression is required for hosts without host-owned native desktops. Hosts with host-owned desktops (KDE) use native desktop selection and membership with `windowSuppression:false`, per the contract's [visibility and focus ordering](../porting/world-contract.md#visibility-and-focus-ordering). Core-minted work/group IDs, typed lifecycle rows and native known-state flags were later superseded by state-centric visibility; names may simplify before freeze. Phase 1 reuses existing completeness/unknown holds without protocol flags; inventory readability gates host-owned domains only, preserving native-free birth/close; test oracle uses commanded view during switch. Alt-Tab SWITCH capture is diagnostic-only, off by default, enabled only by existing `--trace`; never feeds focus, memory or attribution.
@@ -109,12 +131,12 @@
 - Evidence: [dual-output follow-up](../changes/windows-dual-output-live.md#cross-dpi-placement-follow-up-2026-10-20), [taskbar anchor](../changes/windows-dual-output-live.md#secondary-pager-restart-correction), [T2 proof](../changes/archive/windows-full-world-state-replies.md#t2-offline-staged-transaction-2026-10-20).
 
 ### Accepted v4 port direction
-- Decision: Accept T1–T7: fix Windows `SW_HIDE` capture rather than change shared minimized-target ordering; retain fresh, non-held `MemberDisposition::AlreadyAtTarget`; fail closed when the logical view is unknown; use checked native reads for suppressed windows; advertise `above` and `warp` on the proved actuator paths; use typed `WorldEngine` connection calls; and cancel retained warp on a newer focus decision for another lifetime or newer/unknown pointer activity.
+- Decision: Accept T1-T7: fix Windows `SW_HIDE` capture rather than change shared minimized-target ordering; retain fresh, non-held `MemberDisposition::AlreadyAtTarget`; fail closed when the logical view is unknown; use checked native reads for suppressed windows; advertise `above` and `warp` on the proved actuator paths; use typed `WorldEngine` connection calls; and cancel retained warp on a newer focus decision for another lifetime or newer/unknown pointer activity.
 - Why: eliminates symptom-patching across core and Windows, keeps capability claims truthful, and avoids wasted churn while finishing the Windows v4 port.
 - Rejected: keeping unapproved core minimize-restore ordering to mask a Windows `host_hidden` bug; inventing a second pre-proven receipt type; failing open on unknown logical view; advertising unactuated capabilities.
 - Assumes / revisit if: genuine minimized-target restore ordering needs a `reference-outcomes.md` row, or Windows gains a verified producer for a currently unavailable fact. Focus stays snapshot-only (`focusChanges: null`); the current `unavailableFacts` declaration is unchanged.
 - Status: active, 2026-11-26
-- Evidence: [Accepted T1–T7](../changes/v4-phase4-windows-port.md#accepted-decisions-t1t7), [Phase 1 verification](../changes/v4-phase4-windows-port.md#phase-1-windows-review-verification), [Task 9 live verification](../changes/v4-phase4-windows-port.md#task-9-targeted-live-verification-2026-11-25-final-tree-abovetrue-build).
+- Evidence: [Accepted T1-T7](../changes/v4-phase4-windows-port.md#accepted-decisions-t1t7), [Phase 1 verification](../changes/v4-phase4-windows-port.md#phase-1-windows-review-verification), [Task 9 live verification](../changes/v4-phase4-windows-port.md#task-9-targeted-live-verification-2026-11-25-final-tree-abovetrue-build).
 
 ### Windows multi-output sequencing
 - Decision: Unpark multi-output after single-output handoff items 1-4, 6, 7, 9-11, 13, 15, 17, 18, with item 18 before 10/11; then proceed to the foundation and dependent items 5, 12, 14, 16, 19.

@@ -1,26 +1,13 @@
 # KDE port notes (world contract v4)
 
-How the KDE adapter aligns with the current supported v4 contract in
-[world-contract.md](world-contract.md). The v1/v2 stage inventory below
-records the delivered historical offline baseline, not an accepted live KDE
-runtime; current offline-supported v4 cuts (unified `propertyAttempts`,
-closed `-32768..32768` endpoint / `1..16384` extent coordinate bounds, bounded
-derived identities, mandatory prepared reply validation, and one ordered
-transition) are verified offline only, with KDE rebuild items (settings
-atomicity, retained membership bounds, broker replay budget, remaining endpoint
-duplicate-key strictness, and live visibility-attempt production) deferred to
-the KDE rebuild.
-The earlier staged implementation and parked boundaries are tracked in
-[KDE world-v2 port](../changes/kde-world-v2-port.md). Stages 0/1/1b/2/3 are
-complete offline, including command wake, source-view rewind settlement,
-raw attempts and native presentation ingress. Stage 4 is partial: required raw
-candidate capture and Rust fixed-size wire classification are delivered, with
-role/local-fixed/gesture policy still outstanding. N6's neutral tiling toggle
-and opt-in world-owned birth-clear are accepted offline, including simultaneous
-births and native deleted/unmanaged lifecycle normalization. Existing-core shortcuts now
-submit commands only; the native float-navigation policy is deleted. Stage 5
-renderer derivation removal and causal freshness are accepted offline. Native acceptance remains
-outstanding; no logical receipt or offline test is native arrival proof.
+Status (2026-12-02): the KDE adapter runs on the normative
+[v4 world contract](world-contract.md) with offline suites and scoped fixture
+legs passing (`scripts/kde-scenarios.mjs`). Remaining pre-0.1 work (P0
+`discover()`/Appearance/compositor fixes, shared `tiler-broker`, safe-Rust
+`zbus` shortcut reconciler + unified `omnitiler-settings`, and the streamlined
+risk-based physical + gaming battery) is tracked in [backlog.md](../backlog.md)
+and [KDE decisions](../decisions/kde.md). The v1/v2 stage notes below are
+retained only as native KWin API and coordinate-normalization reference.
 
 User 2026-10-29: new KDE source evidence uses KWin `v6.8.1`, matching live
 tests; existing `v6.7.4` citations stay revision-bound. Also check relied-on APIs

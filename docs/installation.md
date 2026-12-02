@@ -1,13 +1,62 @@
-# Installation (tentative 0.1 offline preparation)
+# Installation and Packaging (Pre-0.1)
 
-The packaging evidence below predates the completed core/Windows v2 boundary.
-KDE's current consumers still require the [v2 port](porting/kde-port-notes.md);
-this record does not claim current-source KDE build or runtime acceptance.
+OmniTiler targets a unified 4-platform `v0.1.0` release
+([platforms decisions](decisions/platforms.md)):
 
-Status: packaging recipes exist but no OBS account, project, token, or
-published repository exists. Container builds completed for the recipes
-(evidence below); OBS source-handoff automation remains blocked, and
-full runtime dependency resolution and live-session checks remain pending.
+- **Linux** (`D7.3`, [KDE decisions](decisions/kde.md), [GNOME decisions](decisions/gnome.md)):
+  4-package split (`omnitiler` core + unified Settings, `omnitiler-kde`,
+  optional ABI-bound `omnitiler-kde-native-effect`, and `omnitiler-gnome`) via
+  Nix flake / Home Manager, OBS (openSUSE Tumbleweed, Fedora 43/44, Ubuntu
+  26.04/26.10), AUR PKGBUILD, and GNOME Extensions (EGO).
+- **Windows 11 x64** (`D7.1`, [Windows decisions](decisions/windows.md)):
+  per-user Inno Setup `.exe` (with `+crt-static`, safe pre-upgrade/uninstall
+  `omnitiler stop` + `restore`, optional `HKCU\...\Run` autostart), `winget`,
+  and portable `.zip` on GitHub Releases (signed via SignPath.io OSS with Azure
+  Artifact Signing fallback).
+- **macOS 15+ Apple Silicon (`arm64`)** (`D7.2`, [macOS decisions](decisions/platforms.md#macos-01-distribution)):
+  Developer ID signed and notarized `OmniTiler.app` (`com.omnitiler.macos`,
+  `SMAppService.mainApp`) in `.dmg` on GitHub Releases and Homebrew Cask
+  (`beefsack/homebrew-tap`).
+
+Status: Linux offline packaging recipes (RPM, Arch, Debian, Nix flake) exist
+for the pre-split KDE layout; Wave 4 ([backlog](backlog.md)) implements the
+4-package Linux split, Ubuntu `libkwin6 (>= 4:6.6)` relaxation, OBS
+provisioning, Windows Inno/`winget`/signing, and macOS DMG/notarization/Cask.
+The Linux recipe and offline container-build evidence below predates the Wave 4
+4-package split and OBS provisioning.
+
+## Nix flake consumption (Linux)
+
+The root `flake.nix` exports packages for `aarch64-linux` and `x86_64-linux`
+(`packages.default`, `packages.tray`, `packages.kwin-script`,
+`packages.native-effect`, `packages.native-settings`, plus `lib.mk*`
+factories), `nixosModules.default`, and `homeManagerModules.default`
+(`omnitiler-gnome` joins in Wave 4).
+
+Because the KWin native effect is ABI-bound to the host KWin headers, external
+Nix consumers using `packages.native-effect` directly must follow host nixpkgs:
+
+```nix
+inputs.omnitiler.inputs.nixpkgs.follows = "nixpkgs";
+```
+
+`nixosModules.default` and `lib.mkNativeEffect { pkgs = hostPkgs; }` build
+against the caller's `pkgs.kdePackages.kwin.dev`. Enable
+`programs.omnitiler.enable` in NixOS and optionally
+`programs.omnitiler.tray.enable` in Home Manager. Do not coexist a user-local
+dogfood install with a Nix-managed install of the same plugin IDs.
+
+## User-local KDE dogfood script
+
+For local KDE checkout testing without NixOS rebuilds,
+`scripts/dogfood-install.sh` manages user-local KWin script and host-matched
+native-effect staging (`setup`, `install`, `enable`, `reload`, `disable`,
+`uninstall`, `status`, `dry-run`, `effect-install`, `effect-status`,
+`effect-reload`, `effect-remove`). `scripts/build-kpackage.sh` builds the
+standalone script-only KPackage archive (`dist/omnitiler-kwin.kwinscript`).
+See [dev-loop.md](dev-loop.md) for foreground `just dev` workflows.
+
+## Linux distro recipes and offline build evidence
 Package names and repository contents marked "verified Oct 2026"
 were checked against the live distro repositories from disposable
 containers.
@@ -129,20 +178,18 @@ on remove/purge).
 
 ## KWin upgrades: policy and limitation
 
-Core does not exactly pin KWin; Debian core requires KWin >= 6.6. Debian's
-effect companion depends on the exact `libkwin6` package version it was built
-against, including the distro revision. It must be rebuilt for every KWin
-package update. An exact dependency can hold an upgrade, and does not prove
-the running compositor has restarted into the installed version.
+Core (`omnitiler`) and `omnitiler-kde` do not pin exact KWin builds (Debian
+requires KWin >= 6.6). Per the 2026-12-02 packaging decision
+([KDE decisions](decisions/kde.md#native-effect-packaging-and-version-pin)),
+Ubuntu's optional `omnitiler-kde-native-effect` companion relaxes its
+dependency to `libkwin6 (>= 4:6.6)` in Wave 4 so `apt upgrade` is never blocked
+by an OBS rebuild lag: KWin's versioned plugin IID check refuses mismatched
+effects cleanly and fails open (tiling and Settings keep working with a
+Settings notice until the rebuilt companion arrives). The pre-Wave-4 Debian
+recipe still carries the historical exact `libkwin6` pin tested in
+[solver acceptance](changes/archive/ubuntu-apt-solver-acceptance.md).
 
-On Ubuntu, the package manager may hold back a KWin update until a rebuilt
-`omnitiler-native-effect` is published. Core (`omnitiler`) tiling and Settings
-keep working without the effect. You can wait for and install the rebuilt
-effect, or remove only `omnitiler-native-effect` to take the KWin update and
-reinstall the rebuilt effect later. Both `apt upgrade` and `apt full-upgrade`
-held KWin back in [solver acceptance](changes/archive/ubuntu-apt-solver-acceptance.md).
-
-RPM and Arch retain their unversioned KWin dependencies. Their loader check
+RPM and Arch likewise retain loose KWin dependencies. Their loader check
 rejects different-version effects; same-version distro ABI patches still
 require rebuilding. For all recipes:
 

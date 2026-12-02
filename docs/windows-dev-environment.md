@@ -292,6 +292,32 @@ Get-Command ls, ls.exe, cat, cat.exe, rm, rm.exe
   The PSReadLine input wrapper is interactive, not a tool-shell guarantee.
   Coreutils does not make POSIX scripts native PowerShell scripts.
 
+#### Optional gaming verification tools (user decision 2026-12-02, `GD.2`)
+
+Approved optional user-installed tools for the
+[4-OS gaming verification protocol](changes/gaming-verification-protocol.md)
+(not required for ordinary builds or offline tests; the user performs all
+installs):
+
+- **Intel PresentMon CLI (`PresentMon.exe`)** -- optional, for Leg G3 paired
+  A/B/A/B frame-time (`MsBetweenPresents`) and `Hardware: Independent Flip`
+  `PresentMode` measurement:
+  - Download the official `PresentMon-<version>-x64.exe` standalone CLI release
+    from [Intel GameTechDev/PresentMon releases](https://github.com/GameTechDev/PresentMon/releases),
+    rename/place it as `PresentMon.exe` in the user's tools directory on `PATH`
+    (no verified WinGet CLI package ID is assumed).
+  - Run `PresentMon.exe` from an elevated PowerShell 7 window solely to consume
+    kernel DXGI/DWM ETW present events; keep `omnitiler.exe` running at ordinary
+    medium integrity.
+- **Sysinternals Process Monitor (`Procmon64.exe`)** -- optional supplement to
+  inbox `logman` ETW (`Microsoft-Windows-Kernel-Audit-API-Calls`) for Leg G1-B
+  dynamic `OpenProcess` anti-cheat verification:
+  - User install via WinGet (`winget install --exact --id Microsoft.Sysinternals.ProcessMonitor --source winget`)
+    or the official [Microsoft Sysinternals Process Monitor ZIP](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon)
+    placed in the user's tools directory on `PATH`.
+  - Filter to `Process Name is omnitiler.exe` and `Operation is Process Open`
+    with `Detail` matching the game PID during the 30 s verification window.
+
 ### 4. Install the VS toolchain and an explicitly selected Rust MSVC toolchain
 
 **V: R2/W8; user decision 2026-10-10:** VS 2026 Build Tools or another 2026

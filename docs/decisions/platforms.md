@@ -21,19 +21,39 @@
 - Status: active, 2026-10-03; floor reaffirmed and release check required 2026-11-27.
 - Evidence: [macOS dev setup](../macos-dev-environment.md#persistent-self-signed-development-identity), [live guide](../live-macos-testing.md), [Phase 0](../changes/macos-phase-0.md).
 
-### macOS 0.1 release scope
-- Decision: 0.1 includes KDE Plasma, Windows and macOS; goal feature parity with KDE as sensible per host. Common 0.1 gate categories are VISION reliability, gaming/fullscreen noninterference, core journeys, failure/missing companion leaves tiling working, settings/restart. Each non-KDE platform proposes applicable checks, host exceptions and extras for user approval; parity is subject to approval.
-- macOS 0.1 ships only native Spaces with SIP enabled, in [full multi-display scope](macos.md#macos-0-1-scope-and-gate). If a feature cannot conform in native Spaces, document a Spaces-mode limitation. Exactly two workspace modes are approved: SIP-on native Spaces and virtualised workspaces. After 0.1, virtualised becomes the fresh-install default only once its safety gates pass; native remains selectable and becomes opt-in. This does not select a migration policy for existing installations.
-- Before flipping the default, require an out-of-process watchdog with a durable pre-park frame journal that restores after `SIGKILL`; overlap-minimising edge/corner parking with a global outermost-corner fallback; “Displays have separate Spaces” kept on; a focus fence for empty workspaces; and read-only native Space and fullscreen exclusion.
-- Why: preserve native compatibility without making its limitations a reason to weaken system security. Gate the virtualised default on recovery and noninterference, not just switch speed.
-- Rejected: permanent SIP-off/Dock scripting-addition tier. Dock code injection violates the [anti-cheat rule](gaming.md#anti-cheat-mechanism-limits) and conflicts with [notarized Developer ID distribution](#macos-01-distribution).
+### Unified 4-platform 0.1 release scope
+<a id="macos-01-release-scope"></a>
+- Decision: `v0.1.0` ships all four target platforms together (User 2026-12-02, D8.1): KDE Plasma (KWin 6.6+), GNOME Shell 48+ Wayland, Windows 11 x64, and macOS 15+ Apple Silicon (`arm64`), matching [VISION.md](../../VISION.md#purpose) and validating One Core across four distinct window systems before the first public release. If GNOME Extensions (EGO) review lags the `v0.1.0` tag, GNOME distro/Nix/GitHub artifacts ship day 1 and EGO goes live on approval.
+- Common 0.1 gate categories are VISION reliability, `absolute` gaming/fullscreen noninterference and measured cost (Legs G1-G4), core journeys, failure/missing companion leaves tiling working, unified Settings/shortcuts, and install/upgrade/uninstall lifecycle.
+- macOS 0.1 ships only native Spaces with SIP enabled, in [full multi-display scope](macos.md#macos-0-1-scope-and-gate) (D3.3). If a feature cannot conform in native Spaces, document a Spaces-mode limitation. Exactly two workspace modes are approved: SIP-on native Spaces and virtualised workspaces. After 0.1, virtualised becomes the fresh-install default only once its safety gates pass; native remains selectable and becomes opt-in. This does not select a migration policy for existing installations.
+- Before flipping the macOS virtualised default, require an out-of-process watchdog with a durable pre-park frame journal that restores after `SIGKILL`; overlap-minimising edge/corner parking with a global outermost-corner fallback; "Displays have separate Spaces" kept on; a focus fence for empty workspaces; and read-only native Space and fullscreen exclusion.
+- GNOME 0.1 uses [native Mutter workspaces](gnome.md#gnome-workspace-strategy-01-vs-post-01) (`AllOutputs` + `NativeSelectorScope::PrimaryOnly`, D5.2); tiler-owned multi-monitor GNOME workspaces are deferred post-0.1.
+- Why: locks One Core across four diverse desktop environments before 0.1 freezes external expectations, while preserving native security/compatibility boundaries on macOS and GNOME.
+- Rejected: deferring GNOME to 0.1.1/0.2 or adopting a permanent SIP-off/Dock scripting-addition tier on macOS (Dock code injection violates [anti-cheat limits](gaming.md#anti-cheat-mechanism-limits) and conflicts with [notarized Developer ID distribution](#macos-01-distribution)).
 - Assumes / revisit if: exact host parity is not presumed. Virtualised safety gates and native release probes are requirements, not observed passes.
-- Status: active, 2026-11-27; supersedes the earlier undecided virtualised-mode wording.
-- Evidence: User 2026-11-27; [mode review and gated default](../changes/macos-virtualised-workspaces-mode.md); [approved common gates](../changes/windows-0.1-gate-proposal.md#user-decisions).
+- Status: active, 2026-11-27; unified 4-platform 0.1.0 release approved 2026-12-02 (D8.1).
+- Evidence: User 2026-11-27, User 2026-12-02 (D8.1); [mode review and gated default](../changes/macos-virtualised-workspaces-mode.md); [approved common gates](../changes/windows-0.1-gate-proposal.md#user-decisions).
+
+### Risk-based physical acceptance gate (0.1)
+- Decision: Extend KDE's streamlined risk-based physical acceptance battery (D2.3) across all four platforms (KDE, GNOME, Windows, macOS) for `v0.1.0` sign-off (User 2026-12-02, D8.2): mandatory Gaming Verification Battery (Legs G1-G4: static/dynamic anti-cheat audit, borderless + exclusive fullscreen non-interference, measured 60 s CPU/frame-time/scanout baseline, sleep/wake with fullscreen game), sleep/wake/lock recovery, multi-output/hotplug/DPI/scaling transitions, live visual/border/underlay/drag feel, unified `omnitiler-settings` + physical shortcuts, and install/upgrade/uninstall/TCC-survival lifecycle. Automated offline conformance suites and `tiler-live-fixture` cover remaining combinatorics.
+- Why: focuses user physical verification time on real hardware, gaming, compositor, and packaging risks that offline/fixture suites cannot prove.
+- Rejected: maintaining large legacy per-row manual checklists (KDE 53-row, Windows 45 M + WX1-WX8, full per-row macOS) for combinatorics already verified offline.
+- Assumes / revisit if: offline and fixture coverage stay green and every `absolute` gaming check runs on real hardware before release.
+- Status: active, User 2026-12-02 (D2.3, D8.2).
 
 ### macOS 0.1 distribution
-- Decision: use Developer ID signing and Apple notarization; distribute a DMG on GitHub Releases and via Homebrew Cask. No Mac App Store and no in-app updater in 0.1.
-- Status: active (TD5), 2026-11-26. Installed lifecycle and release-artifact acceptance remain separate.
+- Decision: Apple Silicon (`arm64`) only, macOS 15+; Developer ID signed and Apple-notarized `OmniTiler.app` (`com.omnitiler.macos`, `SMAppService.mainApp`, stable Team OU designated requirement forbidding `cdhash` so TCC Accessibility survives upgrades) in `.dmg` on GitHub Releases and Homebrew Cask (`beefsack/homebrew-tap`, then upstream `homebrew-cask` once notable). No Mac App Store and no Sparkle auto-updater in 0.1.
+- Why: notarized DMG + Homebrew Cask is standard for macOS power-user utilities without App Store sandbox restrictions or Sparkle complexity in 0.1.
+- Rejected: x86_64/Universal builds, Mac App Store, or Sparkle 2 in 0.1.
+- Assumes / revisit if: TCC Accessibility survives test upgrade (`0.1.0-rc1 -> 0.1.0-rc2`); revisit Sparkle 2 post-0.1.
+- Status: active (TD5, 2026-11-26); finalized 2026-12-02 (D7.2).
+
+### Passive update notification (Windows and macOS)
+- Decision: Include an opt-out passive daily GitHub Releases API version check on Windows and macOS (zero downloads or execution, zero telemetry, disabled on Linux distro builds, toggleable in Settings -> System), showing a quiet tray/Settings badge with the upgrade command or Release link.
+- Why: gives Windows and macOS users visibility into fixes without bundling an invasive auto-updater before 0.1.
+- Rejected: silent auto-downloading/executing updaters in 0.1 or shipping zero update visibility on Windows/macOS.
+- Assumes / revisit if: GitHub Releases remains the canonical version feed; Linux package managers continue handling Linux updates.
+- Status: active, User 2026-12-02 (D7.4).
 
 ### KDE 0.1 release gate and delivery
 - Decision: KDE 0.1 gate includes sleep/wake, output plug/unplug, resolution/scaling, fullscreen apps and underlying configuration changes; gaming/fullscreen noninterference; tiling, focus/move, workspaces, multi-output, border, shortcuts, settings/restart; missing/failed/removed effect leaves tiling working and KWin stable. Other checks may ship only as listed known issues with no crash/silent tiling stop; no separate dogfood period. Triage only 0.1-relevant requirements before release. 2026-10-12 approved 57 checks: 43 must-pass, 12 known-issue-allowed, 2 Windows-release; D28 native fullscreen send including real game counted once; multi-output must-pass needs two outputs; known issue rules above. On 2026-10-18 this gate template became common cross-platform.

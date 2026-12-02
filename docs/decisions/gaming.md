@@ -1,11 +1,19 @@
 # Gaming
 
 ### Anti-cheat mechanism limits
-- Decision: interact with other processes only through host window-management mechanisms; never inject code or access process memory. Synthetic input is prohibited except for Dock Space gestures and title-bar drags for [macOS native Space switching or sends](macos.md#managed-native-spaces-input-and-transfers). Around fullscreen windows, the exception follows the shared [fullscreen-state rule](#fullscreen-state-based-protection) and [fullscreen workspace and layout actions](window-state.md#fullscreen-workspace-and-layout-actions), the same rules KDE follows.
-- Why: anti-cheat false positives put user game accounts at risk.
-- Assumes / revisit if: these mechanisms are those anti-cheat systems flag; revisit after anti-cheat research. Current code audit against this list remains outstanding.
-- Status: active, 2026-11-27.
-- Evidence: User 2026-11-27; [fullscreen-state rule](#fullscreen-state-based-protection), [fullscreen workspace and layout actions](window-state.md#fullscreen-workspace-and-layout-actions), [R-INS-06, Ours KDE](../spec/reference-outcomes/insertion.md#r-ins-06-explicit-selection-discriminator-fresh-fullscreen-leg), [Gaming Compatibility](../principles.md#gaming-compatibility), [interface review](../changes/core-interface-review.md).
+- Decision: interact with other processes only through host window-management mechanisms; never inject code or access process memory. Synthetic input is prohibited except for two narrow documented cases:
+  1. macOS Dock Space gestures and title-bar drags for [macOS native Space switching or sends](macos.md#managed-native-spaces-input-and-transfers).
+  2. Windows Start-menu release masking via `SendInput` unassigned key `0xE8` (`vkE8`, User 2026-12-02, D4.1): fires strictly when an explicitly bound `Win` chord is pressed and consumed (including over fullscreen games per [Gaming Compatibility](../principles.md#gaming-compatibility)), so releasing `Win` does not open the Start menu. Ordinary focus switches (`prime_foreground_key(0xE8)`) must emit zero `SendInput` (audit/eliminate or strictly retry-gate only if `SetForegroundWindow` fails).
+  Around fullscreen windows, both exceptions follow the shared [fullscreen-state rule](#fullscreen-state-based-protection) and [fullscreen workspace and layout actions](window-state.md#fullscreen-workspace-and-layout-actions), the same rules KDE follows.
+- Why: anti-cheat false positives put user game accounts at risk; documenting the exact `0xE8` release-mask boundary keeps Windows `Win` chords usable while eliminating unsolicited synthetic input on focus changes.
+- Rejected: blanket `SendInput(0xE8)` priming on every ordinary focus switch, or silently masking `Win`-up outside documented limits.
+- Assumes / revisit if: these mechanisms are those anti-cheat systems flag; verify zero `OpenProcess` on game PIDs and zero unsolicited `SendInput` during the pre-0.1 Gaming Verification Battery (Legs G1-G4).
+- Status: active, 2026-11-27; Windows `0xE8` boundary clarified 2026-12-02 (D4.1).
+- Evidence: User 2026-11-27, User 2026-12-02 (D4.1); [fullscreen-state rule](#fullscreen-state-based-protection), [fullscreen workspace and layout actions](window-state.md#fullscreen-workspace-and-layout-actions), [R-INS-06, Ours KDE](../spec/reference-outcomes/insertion.md#r-ins-06-explicit-selection-discriminator-fresh-fullscreen-leg), [Gaming Compatibility](../principles.md#gaming-compatibility), [interface review](../changes/core-interface-review.md).
+
+### Pre-0.1 gaming verification thresholds and tooling
+- Decision (User 2026-12-02, GD.1-GD.2): adopt quantitative 0.1 gaming pass/fail thresholds (OmniTiler CPU <= 0.5% of 1 core, compositor delta <= +1.0%, steady wakeups <= 2.0/s, 1000 Hz sweep wakeups <= 5.0/s, p50 <= max(+1.0%, +0.10 ms), p99 <= max(+2.0%, +0.25 ms), 1%-low FPS drop <= 2.0%, 0 periodic spikes, 100% Wayland direct scanout / Windows Independent Flip, Windows `WH_KEYBOARD_LL` p99 <= 50 us, 0 unauthorized `OpenProcess`/`SendInput`) and list optional user-installed Windows `PresentMon`/`Procmon64` and host-side Linux `MangoHud` outside `devenv.nix` ([gaming verification protocol](../changes/gaming-verification-protocol.md)).
+- Status: active, User 2026-12-02 (GD.1-GD.2).
 
 ### Fullscreen-state based protection
 - Decision: Fullscreen windows (exclusive and borderless-windowed fullscreen, games included) are managed workspace members. The user can restore them, make them fullscreen again, and switch to and from them. Normal keys and actions apply; explicit workspace switches dispatch even with fullscreen on any output. Automatic actions and sends retain their safety fences. Without an explicit request, never tile or overlay a fullscreen window, intercept its input, or write its frame, show state, focus, stacking or native workspace membership. A windowed game is an ordinary window.

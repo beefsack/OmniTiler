@@ -12,10 +12,10 @@ still requires explicit `--user-start`). macOS builds the signed development
 bundle and launches its existing preview via `scripts/macos-dev.sh`;
 `just dev-stop` uses its exact-owner stop path.
 
-Current-source status: shared core and Windows use v3. The KDE/macOS recipes
-remain present, but their consumers need the [v3 ports](porting/world-contract-v3.md)
-before current-core build/runtime acceptance. The platform workflow and earlier
-native evidence below are not a claim that those ports are complete.
+Current-source status: shared core, KDE, Windows, and macOS all run on the
+normative [v4 world contract](porting/world-contract.md); GNOME 48+ Wayland
+(`just dev-gnome`) is planned for Wave 3 ([backlog](backlog.md)). Live
+acceptance remains tracked per platform in [backlog](backlog.md).
 
 ## macOS
 
@@ -101,6 +101,30 @@ rejected outright (the live scope is not provable); changing scope requires
 - `just reload` does not reload the KWin script. After any `kwin/src` change,
   run `just dev-off` then `just dev` (or `just dev-on`); otherwise a live
   check exercises the old script against the new Planner.
+
+### KDE fixture scenario runner and native-effect dev staging
+
+- Repeated fixture-driven KDE scenarios use `scripts/kde-scenarios.mjs`
+  (requires a verified DOWN dev stack and an absolute, non-existent evidence
+  directory outside the repository; offline mode exits 2):
+  ```sh
+  devenv shell -- node scripts/kde-scenarios.mjs --live --evidence-dir ABS_PATH
+  devenv shell -- node scripts/kde-scenarios.mjs --live --scenario state-targets --input --evidence-dir ABS_PATH
+  devenv shell -- node --test scripts/kde-scenarios.test.mjs   # hermetic, no live effects
+  ```
+  `--scenario` supports `tiling-reflow` (default), `state-targets`,
+  `resize-refusal`, `rapid-burst`, and `selection` (`--input` starts and cleans
+  up `ydotoold`). Rebuild the unscoped bundle after scoped runs
+  (`env OMNITILER_SCOPE_CLASS= npm --prefix kwin run build`). Read
+  [live-kwin-testing.md](live-kwin-testing.md) before any live run.
+- Native active-border effect dev staging (cannot coexist with dogfood
+  `effect-install` on `$XDG_CONFIG_HOME/plasma-workspace/env/60-omnitiler-native-effect.sh`):
+  ```sh
+  devenv shell --impure -- just dev-native-setup   # build/stage under target/kwin-native-effect-stage + env script
+  just dev-native-remove                           # remove only the owned env script
+  ```
+  Log out and back in after setup, every native-effect rebuild, and removal;
+  `just dev`/`just reload` cannot hot-reload a rebuilt KWin C++ effect.
 
 - `dev` is a small foreground composition of the existing recipes. It
   probes the same two strict facts as `dev-on` (verified worktree Planner

@@ -20,7 +20,8 @@
 - Why: Prefer narrowly scoped evidence over expanding controller infrastructure.
 - Assumes / revisit if: The frozen controller and its evidence remain available; the freeze is not a claim of broader native acceptance.
 - The detached fullscreen regression uses one arm, [`detached-fullscreen`](../live-macos-testing.md#detached-fullscreen-regression), for both display roles. Each role proves exact restoration before proceeding; trailing Desktop reuse is exercised once per output.
-- Status: active, 2026-11-27; clarified 2026-11-30.
+- Harness extraction (User 2026-12-02, D3.4): move the 49 fixture/probe/live-leg harness modules (~52,305 LOC) out of production `crates/tiler-macos/src/` into a dedicated workspace harness crate (`crates/tiler-macos-harness/`), and delete obsolete one-off diagnostic probes with no live trigger.
+- Status: active, 2026-11-27; clarified 2026-11-30; harness extraction approved 2026-12-02 (D3.4).
 - Evidence: User 2026-11-27 and 2026-11-30; [guarded controller and its results](../changes/archive/macos-guarded-two-launch-fixture.md#outcome).
 
 ### macOS fixture receipt archival
@@ -44,10 +45,10 @@
 - Evidence: [licensing research](../research/licensing.md#41-kwin-gpl-compatibility-required-headers-gpl-20-or-later), [native-effect license audit](../changes/archive/native-effect-license-audit.md), [audit gate](../changes/archive/licensing-audit-gate.md).
 
 ### Third-party notices
-- Decision: CI license gate uses `licenses`, `bans`, `sources`. Before 0.1 provide generated third-party notices, including MIT/Apache texts for binary dependencies. Use `cargo-about` 0.9.0; one committed generated union for shipping `omnitiler` and supported Linux targets, full selected texts/copyright/NOTICE. The native effect has no Rust staticlib linkage. Manual `just third-party-notices`; CI regenerates to temporary location and fails differences without updating tracked file. Debian `/usr/share/doc/<pkg>/`, RPM `%license`, Arch `/usr/share/licenses/<pkg>/`, Rust Nix outputs `$out/share/licenses/<pkg>/`, source archive root. No GitHub binary archive producer yet; notice remains required before such distribution. Generated files may contain non-ASCII; upstream bytes verbatim, authored files ASCII.
-- Why: reverses earlier tentative no-notice choice.
-- Assumes / revisit if: GitHub binary delivery remains required before binaries distributed.
-- Status: active, 2026-10-13
+- Decision: CI license gate uses `licenses`, `bans`, `sources`. Before 0.1 provide generated third-party notices, including MIT/Apache texts for binary dependencies. Use `cargo-about` 0.9.0; expand `scripts/third-party-notices.sh` via dynamic `cargo metadata` workspace discovery to cover all four shipping targets (`omnitiler`, `omnitiler-settings`, `tiler-windows`, `tiler-macos`), full selected texts/copyright/NOTICE. The native effect has no Rust staticlib linkage. Manual `just third-party-notices`; CI regenerates to temporary location and fails differences without updating tracked file. Debian `/usr/share/doc/<pkg>/`, RPM `%license`, Arch `/usr/share/licenses/<pkg>/`, Rust Nix outputs `$out/share/licenses/<pkg>/`, Windows installer/portable zip, macOS `.app` bundle, and source archive root. Generated files may contain non-ASCII; upstream bytes verbatim, authored files ASCII.
+- Why: reverses earlier tentative no-notice choice and ensures all four shipping 0.1 platforms include complete third-party attribution.
+- Assumes / revisit if: re-verify `cargo deny --locked` when adding new UI/broker crates (`iced`/`tiny-skia`).
+- Status: active, 2026-10-13; expanded to all 4 shipping targets 2026-12-02 (D7.1-D7.3).
 - Evidence: [licensing audit](../changes/archive/licensing-audit-gate.md).
 
 ### Development environment tools
@@ -70,5 +71,9 @@
 - Assumes / revisit if: platform-specific fixture limits remain; signed-fixture macOS tiling passed 2026-10-20 (`crates/tiler-live-fixture/README.md:228-267`). The remaining gap is a chord/workspace harness on fixture windows with an explicit fixture ownership contract, not bundle scoping. New agent live legs scoped fixture-only first; foreign apps only for app-specific investigation. Legacy helper exceptions only for explicitly bound proofs (`run --hide`, bound macOS probe-target) until fixture-harness replacement is proved.
 - Status: active, 2026-10-20
 - Evidence: [dev usage](../dev-loop.md#linux-kde), [fixture README](../../crates/tiler-live-fixture/README.md#platform-status), [fixture expansion](../changes/archive/live-fixture-api-expansion.md).
+
+### Cross-platform logging and diagnostics
+- Decision (User 2026-12-02, DE.1-DE.2): unify non-blocking zero-wakeup `2 x 5 MiB` rotating logging in `std`-only `crates/tiler-log/` with a manual `Debug logging` toggle + active warning badge in `omnitiler-settings -> System` (no auto-revert timer; resets to `INFO` on daemon restart) and a local 1-click Diagnostics Export `.zip` (`omnitiler diagnostics` / Settings UI) that includes app basenames/IDs by default with an unchecked `[ ] Redact app names` (`--redact-apps`) toggle ([observability and diagnostics](../changes/observability-and-diagnostics.md)).
+- Status: active, User 2026-12-02 (DE.1-DE.2).
 
 macOS product and port choices live in [macOS decisions](macos.md).

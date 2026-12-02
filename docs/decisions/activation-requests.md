@@ -10,8 +10,8 @@
 ### Windows OS-permitted activation during fullscreen
 - Decision: in `Switch and focus`, honor OS-permitted activation even while fullscreen window/game is foreground; no tiler gaming guard downgrades it to urgency-only. This supersedes earlier Windows guard-in-both-modes wording. `Mark urgent only` default and non-permitted requests unchanged; Windows only. KDE native exception/no-guard policy unchanged.
 - Why: Windows itself permits activation; adding guard risks suppressing legitimate activation.
-- Assumes / revisit if: consequence is workspace switch hides game's workspace, more than plain Windows; real-game check required and not established. Approved but not implemented; setting/request classifier not shipped. Setting's help must explain this behavior. Review KDE applicability when designed; no KDE setting decision.
-- Status: active, 2026-10-16
+- Assumes / revisit if: consequence is workspace switch hides game's workspace, more than plain Windows; real-game check required and not established. Setting's help must explain this behavior. Review KDE applicability when designed; no KDE setting decision. Deferred to post-0.1 alongside the `Activation request` setting (User 2026-12-02, D8.3): 0.1 keeps the safe `Mark urgent only` default on Windows.
+- Status: deferred to post-0.1, User 2026-12-02 (D8.3; originally approved 2026-10-16).
 - Evidence: [activation verification](../changes/archive/windows-d27-activation-verification.md), [R-ACT-01](../spec/reference-outcomes/activation.md#r-act-01-hidden-window-sends-an-unsolicited-activation-request).
 
 ### Urgency presentation and future setting

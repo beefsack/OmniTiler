@@ -34,8 +34,10 @@
 ### Selection visibility accounting
 - Decision: Every frozen visibility member needs its own correlated LastWrite verdict before switch completion. Arrival and proven focus do not substitute for a missing show verdict; that member remains pending and no SwitchEvent is emitted. Supplying the matching show evidence permits the common completion predicate to proceed, without a special arrival-as-accounting path.
 - Why: arrival readiness and visibility-write accounting prove different obligations; one per-member rule covers shows and hides.
-- Assumes / revisit if: native delivery and equivalent reference-WM receipt protocols remain TBD.
-- Status: active, 2026-11-06
+- Follow-switch `switchSettled` terminal rule (User 2026-12-02, D2.2): treat observed arrival (`already-target` / observed desktop + foreground matching desired state) as completing `switchSettled`, aligned with [desired-state settlement convergence](engine.md#core-derived-native-settlement) (D1.2). This closes the KDE send-follow stall where KWin deferred focus as `not-ready` and core retired it as `already-target` before a separate arrival receipt arrived.
+- Rejected: blocking `switchSettled` indefinitely on receipt-only completion when observed host state already matches desired state, or adding a synthetic timeout.
+- Assumes / revisit if: native delivery and equivalent reference-WM receipt protocols remain TBD; revisit if observed-arrival completion ever hides a genuine wrong-desktop landing.
+- Status: active, 2026-11-06; observed-arrival `switchSettled` completion approved 2026-12-02 (D2.2).
 - Evidence: [discriminator](../spec/reference-outcomes.md#selection-accounting-without-logical-echoes), [contract](../porting/world-contract.md#normative-apply-rule).
 
 ### Capacity hold and best-effort policy
@@ -55,6 +57,7 @@
 | Independent native rosters, separate mode | Keep per-output bindings and lifecycle, including the existing `equalCount` logical-length exception when declared. Pruning or migrating on one output never repacks another. |
 | User-selected `shared` | Keep one logical ring and linked views; no slot compaction. |
 | Host-owned mode with only an all-output selector | No supposedly local switch. A requested separate mode retains its existing `unsupported-mode` diagnostic and effective shared behavior; do not rewrite the saved preference. |
+| Host-owned mode with primary-only selector (`NativeSelectorScope::PrimaryOnly`) | Native workspace switching acts on the primary output while secondary outputs keep one static workspace (stock GNOME `workspaces-only-on-primary = true`, User 2026-12-02, D5.2). Re-handshake if the host setting changes. |
 | macOS output-local Spaces and Windows tiler-owned workspaces | Declare `sharedNativeRoster:false`; no slot-route padding, minimum desktop count or occupant relocation. |
 
 - Why: not recorded.
@@ -87,8 +90,8 @@
 - Decision: Closing sole window retains shown empty workspace without focused client; workspace return restores remembered focus when verified. Showing occupied workspace without valid remembered focus chooses MRU eligible member, else first eligible by deterministic layout child order; empty/minimized-only retains no focus. Host-caused focus loss is not repaired. Directional focus without focused window uses existing topology and destination remembered tiled selection in all four directions to cross to an adjacent output, else no-op; it adds no current-workspace candidate, local-window, MRU/layout fallback or edge-nearest policy. A shown workspace may remain unfocused.
 - Sole positive close also retains source focused-output intent, including with another occupied output/workspace; no other-domain activation or native clear-focus is issued. Readable survivors reflow independently of observed focus or activation eligibility. The bounded [positive-close correction](focus.md#automatic-focus-guards) is close-caused policy, not repair of unrelated host focus loss; native desktop/app foreground stays truthful.
 - Why: not recorded.
-- Assumes / revisit if: candidate eligibility and fullscreen/game gates unchanged; COSMIC directional outcome remains TBD; focus safety remains authoritative.
-- Status: active, 2026-10-26
+- Assumes / revisit if: candidate eligibility and fullscreen/game gates unchanged; COSMIC directional outcome remains TBD; focus safety remains authoritative. Empty-workspace arrival across outputs (REQ-WS-04) is ratified as current core behavior (keep no-focus on empty arrival, User 2026-12-02, D8.3).
+- Status: active, 2026-10-26; REQ-WS-04 empty arrival ratified 2026-12-02 (D8.3).
 - Evidence: [reference discriminators](../spec/reference-outcomes.md#workspace-no-focus-discriminators), [directional focus](../changes/archive/directional-focus-without-window.md).
 
 ### Workspace target insertion
@@ -299,8 +302,8 @@
 - Evidence: [R-WS-07](../spec/reference-outcomes/workspaces.md#r-ws-07-shell-switcher-listing), [batches 4-8](../changes/c9-product-evidence.md#requirement-batches-4-8-absent-verbs-and-scope-2026-11-14).
 
 ### Windows workspace focus and command boundary
-- Decision: Workspace focus uses bounded owner-thread E8 prime (unassigned virtual key injected after native safety gates and before one `SetForegroundWindow`, holding last-input foreground right) plus exact foreground readback, without `AttachThreadInput`; Terminal is ordinary. CLI exposes `workspace --select N` / `workspace --send N`, opt-in `--scope-exe` / `--scope-host-child` proof fences, and exact-owner automation send; dispatch acknowledgement is not effect proof.
-- Why: not recorded.
-- Assumes / revisit if: physical feel and output/DPI arrangements remain user-owned.
-- Status: active, 2026-10-26
+- Decision: Workspace focus uses exact foreground readback without `AttachThreadInput`; Terminal is ordinary. Per the 2026-12-02 [anti-cheat mechanism limits](gaming.md#anti-cheat-mechanism-limits) (D4.1), eliminate or strictly retry-gate `prime_foreground_key(0xE8)` so ordinary focus switches emit zero `SendInput` (keeping `vkE8` strictly for Start-menu release masking on consumed bound `Win` chords). CLI exposes `workspace --select N` / `workspace --send N`, opt-in `--scope-exe` / `--scope-host-child` proof fences, and exact-owner automation send; dispatch acknowledgement is not effect proof.
+- Why: eliminates unsolicited synthetic input during ordinary focus switches while preserving reliable focus readback.
+- Assumes / revisit if: physical feel and output/DPI arrangements remain user-owned; revisit only if `SetForegroundWindow` demonstrably fails on real Windows 11 desktops without a narrow fallback.
+- Status: active, 2026-10-26; `0xE8` focus-priming narrowed 2026-12-02 (D4.1).
 - Evidence: [focus startup](../changes/archive/windows-directional-focus-startup.md#physical-acceptance-2026-10-26), [workspace tiling](../changes/archive/windows-workspace-tiling.md).

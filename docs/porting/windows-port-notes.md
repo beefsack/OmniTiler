@@ -1,17 +1,15 @@
 # Windows port notes (world contract v4)
 
-How the Windows adapter moves to the strict v4 contract in
-[world-contract](world-contract.md): source-fit vs
-approved-not-implemented vs open. Production sources are current v3
-pre-port code, not v4 implemented. Staged port tracked in the
-[phase-0b review](../changes/v4-migration.md#phase-0b-windows-platform-fit-review);
-measurements in [windows-v4-native-evidence](../changes/windows-v4-native-evidence.md).
-No v4 production port work included. Build blocked by expected
-`tiler-windows` phase-1 mismatches; no repair attempted.
-
-Source paths below are relative to `crates/tiler-windows/src/` unless
-explicitly qualified. These are current v3 routes to port or delete,
-not v4 acceptance evidence.
+Status (2026-12-02): the Windows adapter (`crates/tiler-windows`) runs on the
+normative [v4 world contract](world-contract.md) on `main` (typed in-process
+route, `warp: true`, `sharedNativeRoster: false`). Remaining pre-0.1 work
+(`WM_INPUT`/`OpenProcess` gaming P0, `SendInput(0xE8)` policy alignment,
+`SWP_ASYNCWINDOWPOS` non-blocking moves, spike/legacy harness deletion, unified
+`omnitiler-settings`, sleep/wake/lock recovery, Inno/`winget`/SignPath
+packaging, and the risk-based physical + gaming battery) is tracked in
+[backlog.md](../backlog.md) and [Windows decisions](../decisions/windows.md).
+The pre-port inventory below is retained as native Win32 API and handshake
+reference only.
 
 ## V4 native coordinate normalization
 

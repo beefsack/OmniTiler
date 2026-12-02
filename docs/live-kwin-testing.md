@@ -138,7 +138,7 @@ First live run (from the repo root inside the devenv shell):
 - Do not inject synthetic captures, malformed sections or future-stamped rows into the live broker: they compete with the active KWin producer and can advance its sequence floor or publish synthetic facts. Decode precedence and stamp holding are offline-only proofs.
 - Wayland fixture `visible:null` is unknown, and KWin `hidden=false` alone does not prove a window is shown on the current desktop/activity. Membership exclusion is not hide/reveal evidence; leave unsupported outcomes TBD.
 - `invokeShortcut` bypasses the xkb layer and cannot prove physical shortcut delivery; use physical input (for example via `ydotool`) with matching state evidence.
-- Related procedures and optional tools (not routine gates): [live oscillation verification](live-oscillation-verification.md), `kwin/tests/baseline-check/`, `kwin/tests/fixture-attribution/`, and `kwin/tests/visibility-probe/`.
+- Optional diagnostic tools (not routine gates): `kwin/tests/baseline-check/`, `kwin/tests/fixture-attribution/`, and `kwin/tests/visibility-probe/`.
 
 ## Nested KWin Isolation
 
