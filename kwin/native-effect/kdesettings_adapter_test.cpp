@@ -490,7 +490,8 @@ void descriptorSampleDrivesConfiguration()
 
 void scriptIdentitySharesDescriptorDrivenControls()
 {
-    KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
     module.load();
     everyFieldTabAndWidgetMapping(module);
 }
@@ -513,7 +514,8 @@ void crossTabDraftApplyDefaultsCancelAndExactKeys()
     windowsGroup().sync();
     KSharedConfig::openConfig(QStringLiteral("kwinrc"))->sync();
 
-    CountingBothModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingBothModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *mode = combo(module, "workspaceModeCombo");
     QComboBox *axis = combo(module, "sameAxisMoveCombo");

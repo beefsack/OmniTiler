@@ -18,6 +18,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # workspace API at runtime and degrades to shared on 6.6.
 option(OMNITILER_BUILD_EFFECT "Build the ABI-bound KWin effect" ON)
 option(OMNITILER_BUILD_SETTINGS "Build the KWin-independent settings KCMs" ON)
+option(OMNITILER_SANITIZERS "Run standalone C++ tests with ASan and UBSan" OFF)
 
 find_package(ECM 6.24.0 REQUIRED NO_MODULE)
 set(CMAKE_MODULE_PATH ${ECM_MODULE_PATH})
@@ -156,6 +157,14 @@ endif()
 include(CTest)
 
 if(BUILD_TESTING)
+    if(OMNITILER_SANITIZERS)
+        # Only test executables are declared below. The plugins above are
+        # loaded into KWin/Qt processes that do not provide an ASan runtime.
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer
+                            -fno-sanitize-recover=undefined)
+        add_link_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+
     if(OMNITILER_BUILD_EFFECT)
     add_executable(omnitiler-active-border-logic-test
         activeborderlogic_test.cpp

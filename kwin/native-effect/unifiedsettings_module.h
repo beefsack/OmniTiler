@@ -3,6 +3,7 @@
 #include <KCModule>
 
 #include <QDBusMessage>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -10,6 +11,7 @@
 #include <QVariantMap>
 
 #include <functional>
+#include <memory>
 
 #include "shortcutreconciler.h"
 #include "ui_unifiedsettings.h"
@@ -193,12 +195,20 @@ private:
 
     ::Ui::UnifiedSettings m_ui;
     bool m_effectReconfigurePending = false;
+    // Non-owning views: point at either the live backends owned below or at
+    // injected hermetic stores owned by the caller. Every shortcut read/write
+    // goes through these views.
     ShortcutStore *m_shortcutStore = nullptr;
     // Durable cleared-ID list in the project-owned config. Never
     // read/written/removed except via confirmed Force
     // (union-persist before clearing) and Revert (consume then empty).
     ClearedActionsStore *m_clearedStore = nullptr;
-    bool m_ownsShortcutStores = false;
+    // Sole owners of the live production backends created by the factories.
+    // Reset only after the shortcut worker stops (destructor or the
+    // setShortcutStores swap), so no in-flight store call races deletion.
+    // Injected stores are never placed here and are never deleted by the KCM.
+    std::unique_ptr<ShortcutStore> m_liveShortcutStore;
+    std::unique_ptr<ClearedActionsStore> m_liveClearedStore;
     std::function<bool(const QString &, const QString &)> m_shortcutConfirm;
     std::function<void(const QString &, const QString &)> m_shortcutInformation;
     std::function<void(const QString &, const QString &)> m_shortcutErrorHandler;
@@ -224,8 +234,13 @@ private:
     // only re-stage and schedule a refresh via m_shortcutRefreshPending.
     // Destruction stops the thread before the stores are deleted, so no
     // store call can race it.
+    // m_shortcutThread is a Qt-owned child of this module (created with this
+    // as parent); the destructor stops it before the base QObject deletes it.
     QThread *m_shortcutThread = nullptr;
-    ShortcutTaskWorker *m_shortcutWorker = nullptr;
+    // Worker runs on m_shortcutThread with no QObject parent and deletes
+    // itself through the thread-finished deleteLater hookup. QPointer is the
+    // non-owning observer: it auto-nulls when that cross-thread deletion lands.
+    QPointer<ShortcutTaskWorker> m_shortcutWorker;
     bool m_shortcutBusy = false;
     quint64 m_shortcutGeneration = 0;
     bool m_shortcutRefreshPending = false;

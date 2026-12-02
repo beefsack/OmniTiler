@@ -20,6 +20,7 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTemporaryDir>
+#include <QWidget>
 
 #include <cstdio>
 #include <cstdlib>
@@ -162,7 +163,8 @@ public:
 
 void failedHotApplyKeepsNeedsSave()
 {
-    FailingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    FailingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QDoubleSpinBox *width = borderWidthSpinBox(module);
     CHECK(width != nullptr);
@@ -179,7 +181,8 @@ void failedHotApplyKeepsNeedsSave()
 
 void successfulHotApplyClearsNeedsSave()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QDoubleSpinBox *width = borderWidthSpinBox(module);
     CHECK(width != nullptr);
@@ -196,7 +199,8 @@ void successfulHotApplyClearsNeedsSave()
 
 void cleanSaveClearsNeedsSave()
 {
-    KWin::ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.load();
     CHECK(!module.needsSave());
     module.save();
@@ -205,7 +209,8 @@ void cleanSaveClearsNeedsSave()
 
 void failedHotApplyRetriesOnSecondSaveWithoutEdit()
 {
-    CountingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QDoubleSpinBox *width = borderWidthSpinBox(module);
     CHECK(width != nullptr);
@@ -233,7 +238,8 @@ void failedHotApplyRetriesOnSecondSaveWithoutEdit()
 
 void borderSerializationRoundtrip()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QDoubleSpinBox *width = borderWidthSpinBox(module);
     CHECK(width != nullptr);
@@ -244,7 +250,8 @@ void borderSerializationRoundtrip()
     module.save();
     CHECK(borderGroup().readEntry(QStringLiteral("BorderWidth"), 0.0) == 9.5);
 
-    KWin::ActiveBorderConfigModule reloaded(nullptr, KPluginMetaData());
+    QWidget reloadedWidgetOwner;
+    KWin::ActiveBorderConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
     reloaded.load();
     QDoubleSpinBox *reloadedWidth = borderWidthSpinBox(reloaded);
     CHECK(reloadedWidth != nullptr);
@@ -255,7 +262,8 @@ void borderSerializationRoundtrip()
 
 void borderDefaultsReset()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QDoubleSpinBox *width = borderWidthSpinBox(module);
     CHECK(width != nullptr);
@@ -275,7 +283,8 @@ void borderDefaultsReset()
 
 void borderColorSerializationRoundtrip()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     KColorButton *color = borderColorButton(module);
     CHECK(color != nullptr);
@@ -287,7 +296,8 @@ void borderColorSerializationRoundtrip()
     module.save();
     CHECK(borderGroup().readEntry(QStringLiteral("BorderColor"), QColor()) == target);
 
-    KWin::ActiveBorderConfigModule reloaded(nullptr, KPluginMetaData());
+    QWidget reloadedWidgetOwner;
+    KWin::ActiveBorderConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
     reloaded.load();
     KColorButton *reloadedColor = borderColorButton(reloaded);
     CHECK(reloadedColor != nullptr);
@@ -300,7 +310,8 @@ void borderColorSerializationRoundtrip()
 
 void borderColorDefaultsReset()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     KColorButton *color = borderColorButton(module);
     CHECK(color != nullptr);
@@ -321,7 +332,8 @@ void borderColorDefaultsReset()
 
 void effectConfigReloadReflectsStoredValues()
 {
-    KWin::ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.load();
     {
         KConfigGroup group = borderGroup();
@@ -346,7 +358,8 @@ void useThemeColorMissingKeyDefaultsToChecked()
         group.deleteEntry(QStringLiteral("UseThemeColor"));
         group.sync();
     }
-    KWin::ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     QCheckBox *checkBox = useThemeColorCheckBox(module);
     CHECK(checkBox != nullptr);
     module.load();
@@ -359,7 +372,8 @@ void useThemeColorMissingKeyDefaultsToChecked()
 
 void useThemeColorSerializationRoundtrip()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QCheckBox *checkBox = useThemeColorCheckBox(module);
     CHECK(checkBox != nullptr);
@@ -370,7 +384,8 @@ void useThemeColorSerializationRoundtrip()
     module.save();
     CHECK(borderGroup().readEntry(QStringLiteral("UseThemeColor"), true) == false);
 
-    KWin::ActiveBorderConfigModule reloaded(nullptr, KPluginMetaData());
+    QWidget reloadedWidgetOwner;
+    KWin::ActiveBorderConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
     reloaded.load();
     QCheckBox *reloadedCheckBox = useThemeColorCheckBox(reloaded);
     CHECK(reloadedCheckBox != nullptr);
@@ -383,7 +398,8 @@ void useThemeColorSerializationRoundtrip()
 
 void useThemeColorDefaultsReset()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QCheckBox *checkBox = useThemeColorCheckBox(module);
     CHECK(checkBox != nullptr);
@@ -403,7 +419,8 @@ void useThemeColorDefaultsReset()
 
 void useThemeColorToggleMarksDirty()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QCheckBox *checkBox = useThemeColorCheckBox(module);
     CHECK(checkBox != nullptr);
@@ -417,7 +434,8 @@ void useThemeColorToggleMarksDirty()
 
 void useThemeColorOnlyHotApplyRetry()
 {
-    CountingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QCheckBox *checkBox = useThemeColorCheckBox(module);
     CHECK(checkBox != nullptr);
@@ -446,7 +464,8 @@ void descriptorDrivenControlsMatchScriptIdentity()
     // labels with buddy bindings. (Full cross-tab persistence lives in the
     // descriptor test on the script identity; both share one page.)
     using namespace OmnitilerKdeSettings;
-    KWin::ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QTabWidget *tabs = module.widget()->findChild<QTabWidget *>(QStringLiteral("settingsTabs"));
     CHECK(tabs != nullptr);
@@ -516,7 +535,8 @@ void descriptorDrivenControlsMatchScriptIdentity()
 
 void unifiedControlsArePresent()
 {
-    KWin::ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.load();
     CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("workspaceModeCombo")) != nullptr);
     CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("innerGapSpinBox")) != nullptr);
@@ -531,7 +551,8 @@ void unifiedControlsArePresent()
 
 void translucentColorsAlphaChannelEnabled()
 {
-    KWin::ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.load();
     KColorButton *preview = dragPreviewColorButton(module);
     CHECK(preview != nullptr);
@@ -553,7 +574,8 @@ void translucentColorsMissingKeysDefaultToTranslucent()
         group.deleteEntry(QStringLiteral("GroupUnderlayColor"));
         group.sync();
     }
-    KWin::ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     KColorButton *preview = dragPreviewColorButton(module);
     KColorButton *underlay = groupUnderlayColorButton(module);
     CHECK(preview != nullptr);
@@ -572,7 +594,8 @@ void translucentColorsMissingKeysDefaultToTranslucent()
 
 void dragPreviewColorSaveReadbackAndDefaultsReset()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     KColorButton *preview = dragPreviewColorButton(module);
     CHECK(preview != nullptr);
@@ -584,7 +607,8 @@ void dragPreviewColorSaveReadbackAndDefaultsReset()
     module.save();
     CHECK(borderGroup().readEntry(QStringLiteral("DragPreviewColor"), QColor()) == target);
 
-    KWin::ActiveBorderConfigModule reloaded(nullptr, KPluginMetaData());
+    QWidget reloadedWidgetOwner;
+    KWin::ActiveBorderConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
     reloaded.load();
     KColorButton *reloadedPreview = dragPreviewColorButton(reloaded);
     CHECK(reloadedPreview != nullptr);
@@ -604,7 +628,8 @@ void dragPreviewColorSaveReadbackAndDefaultsReset()
 
 void groupUnderlayColorSaveReadbackAndDefaultsReset()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     KColorButton *underlay = groupUnderlayColorButton(module);
     CHECK(underlay != nullptr);
@@ -616,7 +641,8 @@ void groupUnderlayColorSaveReadbackAndDefaultsReset()
     module.save();
     CHECK(borderGroup().readEntry(QStringLiteral("GroupUnderlayColor"), QColor()) == target);
 
-    KWin::ActiveBorderConfigModule reloaded(nullptr, KPluginMetaData());
+    QWidget reloadedWidgetOwner;
+    KWin::ActiveBorderConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
     reloaded.load();
     KColorButton *reloadedUnderlay = groupUnderlayColorButton(reloaded);
     CHECK(reloadedUnderlay != nullptr);
@@ -636,7 +662,8 @@ void groupUnderlayColorSaveReadbackAndDefaultsReset()
 
 void dragPreviewColorOnlyHotApplyRetry()
 {
-    CountingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     KColorButton *preview = dragPreviewColorButton(module);
     CHECK(preview != nullptr);
@@ -666,7 +693,8 @@ void groupUnderlayExtensionDefaultsToBorderWidth()
         group.deleteEntry(QStringLiteral("BorderWidth"));
         group.sync();
     }
-    KWin::ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     QDoubleSpinBox *extension = groupUnderlayExtensionSpinBox(module);
     CHECK(extension != nullptr);
     module.load();
@@ -714,7 +742,8 @@ void groupUnderlayExtensionDefaultsToBorderWidth()
 
 void groupUnderlayExtensionDefaultsReset()
 {
-    SucceedingReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    SucceedingReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QDoubleSpinBox *extension = groupUnderlayExtensionSpinBox(module);
     CHECK(extension != nullptr);

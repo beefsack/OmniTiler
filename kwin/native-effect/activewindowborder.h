@@ -21,6 +21,8 @@
 #include <QSet>
 #include <QString>
 
+#include <memory>
+
 
 namespace KWin
 {
@@ -259,10 +261,20 @@ private:
     QMetaObject::Connection m_trackedOutputConnection;
     QMetaObject::Connection m_trackedScaleConnection;
     QMetaObject::Connection m_trackedGeometryConnection;
+    // Non-owning window observers: the sets are pruned on windowDeleted and
+    // windowClosed (plus exact per-window disconnects in forgetGestureWindow),
+    // so they never outlive a window. The QPointer members above cover observers
+    // whose native object may disappear without a matching unsubscribe call.
     QSet<EffectWindow *> m_maximizedWindows;
     QSet<EffectWindow *> m_maximizeSubscribed;
     QSet<EffectWindow *> m_groupVisibilitySubscribed;
-    QObject *m_groupDbusObject = nullptr;
+    // Sole owner of the well-known ActiveBorder object (GroupHighlightObject,
+    // defined in the implementation, which owns its PresentationFactsSource).
+    // No QObject parent: destruction order is the explicit teardown below so
+    // the object is unregistered and destroyed before the dedicated
+    // connection shuts down. m_stage keeps a non-owning facts observer and is
+    // unbound before this owner is reset.
+    std::unique_ptr<QObject> m_groupDbusObject;
     // Effect-owned dedicated connection to the same session bus for the
     // ActiveBorder endpoint. Qt forbids delayed replies on local-loop
     // (same-connection) messages, so the held WaitPresentationFacts waiter
@@ -285,8 +297,15 @@ private:
     // consumes. Both tear down with the effect exactly.
     QSet<EffectWindow *> m_gestureAttached;
     QHash<EffectWindow *, QString> m_gestureWinIds;
-    GestureFactsSource *m_gestureSource = nullptr;
-    GestureEscFence *m_gestureFence = nullptr;
+    // Sole owner of the gesture D-Bus source, independently of the group
+    // object so one endpoint's failure never tears down the other. No QObject
+    // parent: reset at the explicit teardown/rebind points so a held waiter
+    // completes before the dedicated connection shuts down.
+    std::unique_ptr<GestureFactsSource> m_gestureSource;
+    // Sole owner of the passive input filter. InputEventFilter's destructor
+    // uninstalls it from the live input redirection; reset first in teardown so
+    // no live dispatch can arm the dying source.
+    std::unique_ptr<GestureEscFence> m_gestureFence;
     bool m_gestureDbusAvailable = false;
     bool m_gestureEndpointFailedLogged = false;
     bool ensureGestureEndpointRegistered();

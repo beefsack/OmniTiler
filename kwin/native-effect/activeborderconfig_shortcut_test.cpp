@@ -19,6 +19,7 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
+#include <QWidget>
 
 #include <cstdio>
 #include <cstdlib>
@@ -543,7 +544,8 @@ void ordinarySettingsApplyNeverMutatesShortcuts()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     int confirms = 0;
     module.setShortcutConfirmHandler([&](const QString &, const QString &) {
         ++confirms;
@@ -623,7 +625,8 @@ void selectionPresetsAndDraft()
     store.tuples.append(makeTuple(QStringLiteral("org.example"), QStringLiteral("other-ws"),
                                   QList<int>{SHORTCUT_META_1}));
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     module.setShortcutStores(&store, &cleared);
     module.load();
@@ -785,7 +788,8 @@ void selectionDisabledApplyIgnoresForeign()
     store.tuples.append(makeTuple(QStringLiteral("org.example"), QStringLiteral("other-ws"),
                                   QList<int>{SHORTCUT_META_1}));
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     wireQuietResults(module);
     module.setShortcutStores(&store, &cleared);
@@ -817,7 +821,8 @@ void selectionDraftEditCancelsPreview()
     seedReady(store);
     store.tuples.append(makeTuple(QStringLiteral("kwin"), QStringLiteral("Grid View"), QList<int>{META_G}));
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     force.allow = false;
@@ -847,7 +852,8 @@ void selectionStaleDraftRefusesForce()
     seedReady(store);
     store.tuples.append(makeTuple(QStringLiteral("kwin"), QStringLiteral("Grid View"), QList<int>{META_G}));
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     force.allow = false;
@@ -876,7 +882,8 @@ void selectionSaveIsolationWithDraft()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     module.setShortcutStores(&store, &cleared);
     module.load();
@@ -902,7 +909,8 @@ void selectionRevertKeepsOwnAssignment()
     addForeignHolder(store, QStringLiteral("org.example"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{2222});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return true; });
     ForceCapture forceRevert;
     forceRevert.allow = true;
@@ -955,7 +963,8 @@ void selectionLiveDisabledReopen()
         }
     }
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     module.setShortcutStores(&store, &cleared);
     module.load();
@@ -976,7 +985,8 @@ void selectionMissingEnabledStatus()
             }
         }
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         module.setShortcutStores(&store, &cleared);
         module.load();
@@ -993,7 +1003,8 @@ void selectionMissingEnabledStatus()
             }
         }
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         module.setShortcutStores(&store, &cleared);
         // Stage the absent row as disabled before load completes: absent
@@ -1013,7 +1024,8 @@ void selectionDisabledLockAbsentShowsRows()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     module.setShortcutStores(&store, &cleared);
     module.load();
@@ -1038,7 +1050,8 @@ void selectionCompatibleQueryFailurePreservesDraft()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     module.setShortcutStores(&store, &cleared);
     module.load();
@@ -1063,7 +1076,8 @@ void selectionForeignDefaultCompatibleAfterClear()
     foreign.defaults = QList<int>{SHORTCUT_META_1};
     store.tuples.append(foreign);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     wireQuietResults(module);
     module.setShortcutStores(&store, &cleared);
@@ -1081,7 +1095,8 @@ void selectionReadableRowText()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     module.setShortcutStores(&store, &cleared);
     module.load();
@@ -1113,7 +1128,8 @@ void confirmationGatesEveryMutation()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     int confirms = 0;
     bool allow = false;
     ForceCapture force;
@@ -1165,7 +1181,8 @@ void stateAndErrorPresentation()
         FakeShortcutStore store;
         seedReady(store);
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         module.setShortcutStores(&store, &cleared);
         module.load();
@@ -1196,7 +1213,8 @@ void stateAndErrorPresentation()
         FakeShortcutStore store;
         seedReady(store);
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         wireQuietResults(module);
         module.setShortcutStores(&store, &cleared);
@@ -1219,7 +1237,8 @@ void stateAndErrorPresentation()
         seedReady(store);
         store.tuples.append(makeTuple(QStringLiteral("kwin"), QStringLiteral("other-action"), QList<int>{META_ESC}));
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         ForceCapture forceEsc;
         forceEsc.allow = false;
@@ -1250,7 +1269,8 @@ void stateAndErrorPresentation()
         seedReady(store);
         store.failByKey = true;
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         module.setShortcutStores(&store, &cleared);
         module.load();
@@ -1268,7 +1288,8 @@ void stateAndErrorPresentation()
             "<arg type=\"a(ai)\" direction=\"out\"/>"
             "</method></interface></node>");
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         int contractErrors = 0;
         module.setShortcutInformationHandler([](const QString &, const QString &) {});
@@ -1295,7 +1316,8 @@ void stateAndErrorPresentation()
         sysmon.friendly = QStringLiteral("Launch System Monitor");
         store.extraByKey[META_ESC].append(sysmon);
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         wireQuietResults(module);
         module.setShortcutStores(&store, &cleared);
@@ -1328,7 +1350,8 @@ void forcePreviewAcceptCancelRevert()
     addForeignHolder(store, QStringLiteral("org.kde.unknown"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{1111});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     force.allow = false;
@@ -1426,7 +1449,8 @@ void recoveryVisibilityAndRouting()
     addForeignHolder(store, QStringLiteral("org.kde.unknown"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{2222});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     int confirms = 0;
     module.setShortcutConfirmHandler([&](const QString &, const QString &) {
         ++confirms;
@@ -1499,7 +1523,8 @@ void legacyMigrationDeferredFromOpen()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     int confirms = 0;
     module.setShortcutConfirmHandler([&](const QString &, const QString &) {
         ++confirms;
@@ -1535,7 +1560,8 @@ void knownForeignStatusAlignsWithApply()
     seedReady(store);
     store.tuples.append(makeTuple(QStringLiteral("kwin"), QStringLiteral("Grid View"), QList<int>{META_G}));
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture forceKnown;
     forceKnown.allow = false;
@@ -1574,7 +1600,8 @@ void growArrowStatusAlignsWithApply()
     store.tuples.append(
         makeTuple(QStringLiteral("kwin"), QStringLiteral("Switch Window Left"), QList<int>{META_ALT_LEFT}));
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture forceGrow;
     forceGrow.allow = false;
@@ -1626,7 +1653,8 @@ void focusMoveArrowStatusAlignsWithApply()
         seedReady(store);
         store.tuples.append(makeTuple(QStringLiteral("kwin"), actions.at(i), QList<int>{keys.at(i)}));
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         ForceCapture forceFocusMove;
         forceFocusMove.allow = false;
@@ -1659,7 +1687,8 @@ void terminalFailureLogIncludesReason()
     addForeignHolder(store, QStringLiteral("org.kde.unknown"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{1111});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     wireQuietResults(module);
     module.setShortcutStores(&store, &cleared);
@@ -1728,7 +1757,8 @@ void selectionKeepPreservesCustomCanonicalEmpty()
         }
     }
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     wireQuietResults(module);
     module.setShortcutStores(&store, &cleared);
@@ -1769,7 +1799,8 @@ void selectionAuthenticAssignsCanonical()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     wireQuietResults(module);
     module.setShortcutStores(&store, &cleared);
@@ -1817,7 +1848,8 @@ void selectionCompatibleKeepsCustomNonconflict()
     }
     store.tuples.append(makeTuple(QStringLiteral("kwin"), QStringLiteral("Grid View"), QList<int>{META_G}));
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     wireQuietResults(module);
     module.setShortcutStores(&store, &cleared);
@@ -1861,7 +1893,8 @@ void selectionKeepCustomConflictPreviewForce()
     addForeignHolder(store, QStringLiteral("org.example"), QStringLiteral("other-app"), QList<int>{777001},
                     QList<int>{5555});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     force.allow = true;
@@ -1904,7 +1937,8 @@ void selectionForceRevalidationKeepDrift()
     addForeignHolder(store, QStringLiteral("org.example"), QStringLiteral("other-app"), QList<int>{777001},
                     QList<int>{5555});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     int errors = 0;
     module.setShortcutInformationHandler([](const QString &, const QString &) {});
@@ -1939,7 +1973,8 @@ void selectionSaveIsolationWithAuthentic()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     wireQuietResults(module);
     module.setShortcutStores(&store, &cleared);
@@ -1973,7 +2008,8 @@ void selectionAuthenticApplyConsumesPreservesLaterCustom()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     wireQuietResults(module);
     module.setShortcutStores(&store, &cleared);
@@ -2027,7 +2063,8 @@ void selectionAuthenticForceConsumesRetainsOnFailure()
     addForeignHolder(store, QStringLiteral("org.example"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{1111});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     force.allow = false;
@@ -2089,7 +2126,8 @@ void dialogApplySuccessNoPreliminaryConfirm()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     int confirms = 0;
     module.setShortcutConfirmHandler([&](const QString &, const QString &) {
         ++confirms;
@@ -2144,7 +2182,8 @@ void dialogConflictCompletenessAndOrder()
         store.tuples.last().component = QStringLiteral("org.example");
     }
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     force.allow = false;
@@ -2211,7 +2250,8 @@ void dialogBlockerForceDisabledWithReason()
     blocker.active = QList<int>{424242, 424243};
     store.extraByKey[META_CTRL_LEFT].append(blocker);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     force.allow = true;
@@ -2247,7 +2287,8 @@ void dialogOperationalFailureErrorDialog()
     seedReady(store);
     store.failByKey = true;
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     wireForceCapture(module, force);
@@ -2280,7 +2321,8 @@ void dialogRevertResultDialogs()
     addForeignHolder(store, QStringLiteral("org.example"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{2222});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     int confirms = 0;
     module.setShortcutConfirmHandler([&](const QString &title, const QString &) {
         ++confirms;
@@ -2333,7 +2375,8 @@ void dialogRealConflictModalForce()
     addForeignHolder(store, QStringLiteral("org.kde.unknown"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{1111});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     int infos = 0;
     QString infoText;
@@ -2393,7 +2436,8 @@ void dialogRealConflictModalCancel()
     addForeignHolder(store, QStringLiteral("org.kde.unknown"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{1111});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     int infos = 0;
     int errors = 0;
@@ -2442,7 +2486,8 @@ void dialogRealBlockedModalForceDisabled()
     blocker.active = QList<int>{424242};
     store.extraByKey[META_CTRL_LEFT].append(blocker);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     int infos = 0;
     int errors = 0;
@@ -2503,7 +2548,8 @@ void dialogLockRelocationDescribed()
         sysmon.friendly = QStringLiteral("Launch System Monitor");
         store.extraByKey[META_ESC].append(sysmon);
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         ForceCapture force;
         force.allow = false;
@@ -2536,7 +2582,8 @@ void dialogLockRelocationDescribed()
             }
         }
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         ForceCapture force;
         force.allow = false;
@@ -2619,7 +2666,8 @@ void dialogKeyedHolderFriendlyLabels()
     holder.friendly = QStringLiteral("Keyed App");
     store.extraByKey[META_G].append(holder);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     ForceCapture force;
     force.allow = false;
@@ -2647,7 +2695,8 @@ void dialogPartialApplyFailureReportsOriginal()
         seedReady(store);
         store.failWriteAt = 1;
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         ForceCapture force;
         wireForceCapture(module, force);
@@ -2678,7 +2727,8 @@ void dialogPartialApplyFailureReportsOriginal()
         store.tuples.append(makeTuple(QStringLiteral("kwin"), QStringLiteral("Grid View"), QList<int>{META_G}));
         store.availableOverride[META_G] = true;
         FakeClearedStore cleared;
-        ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
         module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
         ForceCapture force;
         wireForceCapture(module, force);
@@ -2751,7 +2801,8 @@ void asyncResponsiveGuardedExecution()
     store.artificialReadMs = 100;
     store.artificialByKeyMs = 2;
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     int infos = 0;
     int errors = 0;
@@ -2802,7 +2853,8 @@ void asyncResponsiveGuardedExecution()
         seedReady(slow);
         slow.artificialReadMs = 500;
         FakeClearedStore slowCleared;
-        auto *dying = new ActiveBorderConfigModule(nullptr, KPluginMetaData());
+        QWidget dyingWidgetOwner;
+        auto *dying = new ActiveBorderConfigModule(&dyingWidgetOwner, KPluginMetaData());
         dying->setShortcutStores(&slow, &slowCleared);
         dying->setShortcutAsyncEnabled(true);
         dying->refreshShortcutState();
@@ -2824,7 +2876,8 @@ void asyncDoubleLoadRestageEpochFreshOnly()
     seedReady(store);
     store.artificialByKeyMs = 5; // slow the holder-scan phase, not the first read
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutStores(&store, &cleared);
     module.setShortcutAsyncEnabled(true);
     CHECK(module.shortcutDisabledIds().isEmpty());
@@ -2888,7 +2941,8 @@ void asyncApplyModalQueuedRefreshThenForce()
     addForeignHolder(store, QStringLiteral("org.example"), QStringLiteral("other-launch"),
                      QList<int>{META_G, 999}, QList<int>{META_G});
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     int infos = 0;
     int errors = 0;
@@ -2951,7 +3005,8 @@ void dialogErrorBriefSingleLineCapped()
     FakeShortcutStore store;
     seedReady(store);
     FakeClearedStore cleared;
-    ActiveBorderConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    ActiveBorderConfigModule module(&widgetOwner, KPluginMetaData());
     module.setShortcutConfirmHandler([](const QString &, const QString &) { return false; });
     module.setShortcutStores(&store, &cleared);
     module.load();

@@ -95,7 +95,7 @@ jobs:
           name: devenv
       - name: Install devenv
         run: nix profile add github:cachix/devenv/v2.4.0
-      - name: Native effect tests
+      - name: Native effect and KCM tests (ASan + UBSan)
         run: nix build -j1 --cores 4 .#checks.x86_64-linux.native-effect-tests --print-build-logs
       - name: Native settings tests
         run: nix build -j1 --cores 4 .#checks.x86_64-linux.native-settings-tests --print-build-logs

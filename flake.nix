@@ -92,6 +92,7 @@
         { pkgs
         , kwin ? pkgs.kdePackages.kwin
         , withTests ? false
+        , withSanitizers ? false
         }:
         let
           kde = pkgs.kdePackages;
@@ -131,7 +132,7 @@
             "-DOMNITILER_BUILD_SETTINGS=${if withTests then "ON" else "OFF"}"
             "-DKDE_INSTALL_PLUGINDIR=lib/qt-6/plugins"
             "-DKWin_DIR=${kwinDev}/lib/cmake/KWin"
-          ];
+          ] ++ pkgs.lib.optional withSanitizers "-DOMNITILER_SANITIZERS=ON";
 
           # License notices in the installed output. $src is the
           # fileset store path (postInstall runs from the CMake build
@@ -537,13 +538,13 @@
           '';
           native-effect = nativeEffect;
           native-settings = nativeSettings;
-          # Test-enabled full native build: compiles the effect plus KCM
-          # sources with BUILD_TESTING=ON and runs the original hermetic
-          # 32-test CTest suite (reconciler, KCM shortcut/config with FFI,
-          # metadata validation, Rust FFI) offscreen. Same inputs as the
-          # delivery derivation; the KCMs here are test-only artifacts
-          # (the shipping effect derivation stays effect-only).
-          native-effect-tests = self.lib.mkNativeEffect { inherit pkgs; withTests = true; };
+          # Exercise standalone C++ tests under ASan and UBSan, offscreen.
+          # Also build and check the effect and both KCMs without instrumentation.
+          native-effect-tests = self.lib.mkNativeEffect {
+            inherit pkgs;
+            withTests = true;
+            withSanitizers = true;
+          };
           # Test-enabled settings-only build: compiles the KCM sources with
           # BUILD_TESTING=ON and runs the hermetic settings CTest gates
           # (reconciler, KCM shortcut/config, script discovery validation)

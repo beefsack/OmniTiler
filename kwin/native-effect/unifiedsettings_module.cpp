@@ -150,12 +150,13 @@ UnifiedSettingsModule::UnifiedSettingsModule(QObject *parent, const KPluginMetaD
     connect(m_ui.outerGapSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this,
             &UnifiedSettingsModule::updateScriptState);
 
-    m_shortcutStore = createLiveShortcutStore();
+    m_liveShortcutStore.reset(createLiveShortcutStore());
+    m_shortcutStore = m_liveShortcutStore.get();
     // Project-owned cleared-actions config only. Constructing the
     // backends writes nothing. Opening, refreshing, previewing,
     // or cancelling never writes config.
-    m_clearedStore = createLiveClearedActionsStore(defaultClearedActionsPath());
-    m_ownsShortcutStores = true;
+    m_liveClearedStore.reset(createLiveClearedActionsStore(defaultClearedActionsPath()));
+    m_clearedStore = m_liveClearedStore.get();
     // Static catalogs are read-only after first construction: touch them on
     // the UI thread before the worker can, so no first-use race remains.
     (void)shortcutProjectCatalog().size();
@@ -164,17 +165,20 @@ UnifiedSettingsModule::UnifiedSettingsModule(QObject *parent, const KPluginMetaD
     // live path runs async; injected hermetic stores stay synchronous).
     qRegisterMetaType<std::function<void()>>("std::function<void()>");
     m_shortcutThread = new QThread(this);
+    // No QObject parent: the worker lives on its thread and is deleted there
+    // through the finished deleteLater hookup below. m_shortcutWorker is a
+    // non-owning QPointer observer.
     m_shortcutWorker = new ShortcutTaskWorker();
     m_shortcutWorker->moveToThread(m_shortcutThread);
-    connect(m_shortcutWorker, &ShortcutTaskWorker::taskDone, this, &UnifiedSettingsModule::onShortcutTaskDone,
+    connect(m_shortcutWorker.data(), &ShortcutTaskWorker::taskDone, this, &UnifiedSettingsModule::onShortcutTaskDone,
             Qt::QueuedConnection);
-    connect(this, &UnifiedSettingsModule::shortcutTaskRequested, m_shortcutWorker, &ShortcutTaskWorker::execute,
+    connect(this, &UnifiedSettingsModule::shortcutTaskRequested, m_shortcutWorker.data(), &ShortcutTaskWorker::execute,
             Qt::QueuedConnection);
     // Canonical teardown: the worker deletes itself on its own thread when
     // the thread finishes. The destructor still blocks in quit()/wait()
     // first so an in-flight task (and the stores it uses) always outlives
     // the worker.
-    connect(m_shortcutThread, &QThread::finished, m_shortcutWorker, &QObject::deleteLater);
+    connect(m_shortcutThread, &QThread::finished, m_shortcutWorker.data(), &QObject::deleteLater);
     m_shortcutThread->start();
     m_shortcutAsync = true;
     connect(m_ui.shortcutApplyButton, &QPushButton::clicked, this, &UnifiedSettingsModule::requestShortcutApply);
@@ -238,16 +242,19 @@ UnifiedSettingsModule::~UnifiedSettingsModule()
     // Stop worker work before the stores are deleted: quit waits for the
     // in-flight task (if any) to finish while the stores are still alive,
     // then no store call can race destruction. Queued completions to this
-    // dying object are discarded by Qt.
+    // dying object are discarded by Qt. The worker self-deletes on thread
+    // finish, so the QPointer observer is expected to be null afterwards.
     if (m_shortcutThread != nullptr) {
         m_shortcutThread->quit();
         m_shortcutThread->wait();
     }
     m_shortcutWorker = nullptr;
-    if (m_ownsShortcutStores) {
-        delete m_shortcutStore;
-        delete m_clearedStore;
-    }
+    m_shortcutStore = nullptr;
+    m_clearedStore = nullptr;
+    // Live backends are owned here; injected stores are caller-owned and
+    // were never in these unique_ptrs.
+    m_liveShortcutStore.reset();
+    m_liveClearedStore.reset();
 }
 
 QString UnifiedSettingsModule::effectService()
@@ -326,11 +333,11 @@ void UnifiedSettingsModule::setShortcutStores(ShortcutStore *store, ClearedActio
     ++m_shortcutGeneration;
     if (m_shortcutBusy && m_shortcutWorker != nullptr) {
         QEventLoop loop;
-        QObject::connect(m_shortcutWorker, &ShortcutTaskWorker::taskDone, &loop, &QEventLoop::quit);
+        QObject::connect(m_shortcutWorker.data(), &ShortcutTaskWorker::taskDone, &loop, &QEventLoop::quit);
         while (m_shortcutBusy) {
             loop.exec();
         }
-        QObject::disconnect(m_shortcutWorker, &ShortcutTaskWorker::taskDone, &loop, &QEventLoop::quit);
+        QObject::disconnect(m_shortcutWorker.data(), &ShortcutTaskWorker::taskDone, &loop, &QEventLoop::quit);
     }
     m_shortcutBusy = false;
     m_shortcutFinish = nullptr;
@@ -339,13 +346,12 @@ void UnifiedSettingsModule::setShortcutStores(ShortcutStore *store, ClearedActio
     // production live stores run on the worker thread. Tests opt into
     // async explicitly via setShortcutAsyncEnabled.
     m_shortcutAsync = false;
-    if (m_ownsShortcutStores) {
-        delete m_shortcutStore;
-        delete m_clearedStore;
-        m_shortcutStore = nullptr;
-        m_clearedStore = nullptr;
-        m_ownsShortcutStores = false;
-    }
+    m_shortcutStore = nullptr;
+    m_clearedStore = nullptr;
+    // The previous live backends, if any, are deleted only after the worker
+    // stopped above; injected stores were never owned and are not touched.
+    m_liveShortcutStore.reset();
+    m_liveClearedStore.reset();
     m_shortcutStore = store;
     m_clearedStore = cleared;
     // Reopening stages live-disabled rows (present own assignments that are
@@ -1104,6 +1110,8 @@ void UnifiedSettingsModule::refreshShortcutConflictList(const QList<ShortcutRowD
     for (const ShortcutRowDisplay &row : rows) {
         const QString id = shortcutCatalogId(row.catalog.component, row.catalog.action);
         const bool disabled = m_shortcutDisabledDraft.contains(id);
+        // addItem() transfers ownership to the list widget; the next clear()
+        // deletes it after the itemChanged handler has unwound.
         QListWidgetItem *item = new QListWidgetItem(buildConflictRowText(row, disabled, m_shortcutAuthenticStaged));
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(disabled ? Qt::Unchecked : Qt::Checked);

@@ -389,7 +389,8 @@ void virtualDesktopWarningMatrix()
     seedWorkspaceMode(QStringLiteral("per-output-local"));
     seedPerOutputVirtualDesktops(false);
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         CHECK(virtualDesktopsRow(module) != nullptr);
         CHECK(virtualDesktopsLabel(module) != nullptr);
@@ -432,7 +433,8 @@ void virtualDesktopWarningMatrix()
     // Host flag on: separate modes stay silent and save still preserves it.
     seedPerOutputVirtualDesktops(true);
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         CHECK(!windowVisible(virtualDesktopsRow(module)));
         CHECK(!module.needsSave());
@@ -454,7 +456,8 @@ void windowRowAndButtonStates()
     // shows only when nonzero. Ordinary Save leaves [Windows] keys alone.
     seedWindows(true, true, 2);
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         CHECK(windowConflictStatusLabel(module) != nullptr);
         CHECK(windowConflictErrorLabel(module) != nullptr);
@@ -482,7 +485,8 @@ void windowRowAndButtonStates()
     // Tiler-friendly: bools offer only Revert, borders at default hides.
     seedWindows(false, false, 0);
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         CHECK(windowVisible(windowRow(module, "windowTilingRow")));
         CHECK(windowVisible(windowRow(module, "windowMaximizeRow")));
@@ -499,7 +503,8 @@ void windowRowAndButtonStates()
     // booleans conflict, the integer does not.
     clearWindowsKeys();
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         module.load();
         CHECK(windowVisible(windowButton(module, "windowTilingFixButton")));
         CHECK(!windowVisible(windowButton(module, "windowTilingRevertButton")));
@@ -511,7 +516,8 @@ void windowRowAndButtonStates()
     // Single conflict flips only its own button.
     seedWindows(false, true, 0);
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         module.load();
         CHECK(!windowVisible(windowButton(module, "windowTilingFixButton")));
         CHECK(windowVisible(windowButton(module, "windowTilingRevertButton")));
@@ -524,7 +530,8 @@ void windowRowAndButtonStates()
 void windowFixPersistsAndRevertDeletesKey()
 {
     seedWindows(true, true, 0);
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     const bool needsSaveBefore = module.needsSave();
     module.scriptSucceed = true;
@@ -545,7 +552,8 @@ void windowFixPersistsAndRevertDeletesKey()
 
     // Readback into a fresh page reflects the persisted values.
     {
-        KWin::ScriptConfigModule reloaded(nullptr, KPluginMetaData());
+        QWidget reloadedWidgetOwner;
+        KWin::ScriptConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
         reloaded.load();
         CHECK(!windowVisible(windowButton(reloaded, "windowTilingFixButton")));
         CHECK(windowVisible(windowButton(reloaded, "windowTilingRevertButton")));
@@ -569,7 +577,8 @@ void windowFixPersistsAndRevertDeletesKey()
 void windowBordersFixDeletesKey()
 {
     seedWindows(false, false, 4);
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     CHECK(windowVisible(windowRow(module, "windowBordersRow")));
     const bool needsSaveBefore = module.needsSave();
@@ -582,7 +591,8 @@ void windowBordersFixDeletesKey()
     CHECK(windowConflictStatusLabel(module)->text().contains(QStringLiteral("No window edge conflicts")));
     CHECK(module.needsSave() == needsSaveBefore);
     {
-        KWin::ScriptConfigModule reloaded(nullptr, KPluginMetaData());
+        QWidget reloadedWidgetOwner;
+        KWin::ScriptConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
         reloaded.load();
         CHECK(!windowVisible(windowRow(reloaded, "windowBordersRow")));
     }
@@ -592,7 +602,8 @@ void windowBordersFixDeletesKey()
 void windowFailedSendShowsError()
 {
     seedWindows(true, false, 0);
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     module.scriptSucceed = false;
     module.requestWindowFix(QStringLiteral("ElectricBorderTiling"));
@@ -615,7 +626,8 @@ void windowOperationsLogOneLinePerOperation()
     capturedWindowConflictMessages.clear();
     const QtMessageHandler previous = qInstallMessageHandler(captureWindowConflictMessage);
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         module.scriptSucceed = true;
         module.requestWindowFix(QStringLiteral("ElectricBorderTiling"));
@@ -658,7 +670,8 @@ void gapContractNormalizesBoundsAndPersists()
     }
 
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         QSpinBox *inner = innerGapSpinBox(module);
         QSpinBox *outer = outerGapSpinBox(module);
         CHECK(inner != nullptr);
@@ -684,7 +697,8 @@ void gapContractNormalizesBoundsAndPersists()
     }
 
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         QSpinBox *inner = innerGapSpinBox(module);
         QSpinBox *outer = outerGapSpinBox(module);
         CHECK(inner != nullptr);
@@ -709,7 +723,8 @@ void gapContractNormalizesBoundsAndPersists()
     }
 
     {
-        KWin::ScriptConfigModule reloaded(nullptr, KPluginMetaData());
+        QWidget reloadedWidgetOwner;
+        KWin::ScriptConfigModule reloaded(&reloadedWidgetOwner, KPluginMetaData());
         reloaded.load();
         QSpinBox *inner = innerGapSpinBox(reloaded);
         QSpinBox *outer = outerGapSpinBox(reloaded);
@@ -731,7 +746,8 @@ void gapContractNormalizesBoundsAndPersists()
     }
 
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         QSpinBox *inner = innerGapSpinBox(module);
         QSpinBox *outer = outerGapSpinBox(module);
         CHECK(inner != nullptr);
@@ -753,7 +769,8 @@ void gapContractNormalizesBoundsAndPersists()
     }
 
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         QSpinBox *inner = innerGapSpinBox(module);
         QSpinBox *outer = outerGapSpinBox(module);
         CHECK(inner != nullptr);
@@ -798,7 +815,8 @@ void sameAxisMoveContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = sameAxisMoveCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -813,7 +831,8 @@ void sameAxisMoveContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = sameAxisMoveCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -833,7 +852,8 @@ void sameAxisMoveContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = sameAxisMoveCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -847,7 +867,8 @@ void sameAxisMoveContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = sameAxisMoveCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -863,7 +884,8 @@ void sameAxisMoveContractDefaultsValidatesAndPersists()
     // A same-axis change persists, sends one live reconfigure, and never
     // requires a session restart.
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         QComboBox *combo = sameAxisMoveCombo(module);
         CHECK(combo != nullptr);
@@ -903,7 +925,8 @@ void fixedSizePredicateContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = fixedSizePredicateCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -918,7 +941,8 @@ void fixedSizePredicateContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = fixedSizePredicateCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -934,7 +958,8 @@ void fixedSizePredicateContractDefaultsValidatesAndPersists()
     // A predicate change persists, sends one live reconfigure, and never
     // requires a session restart.
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         QComboBox *combo = fixedSizePredicateCombo(module);
         CHECK(combo != nullptr);
@@ -973,7 +998,8 @@ void bornMaximizedContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = bornMaximizedCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -988,7 +1014,8 @@ void bornMaximizedContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = bornMaximizedCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -1004,7 +1031,8 @@ void bornMaximizedContractDefaultsValidatesAndPersists()
     // A born-maximized change persists, sends one live reconfigure, and
     // never requires a session restart.
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         QComboBox *combo = bornMaximizedCombo(module);
         CHECK(combo != nullptr);
@@ -1043,7 +1071,8 @@ void migrationSourceRefillContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = migrationSourceRefillCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -1058,7 +1087,8 @@ void migrationSourceRefillContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         QComboBox *combo = migrationSourceRefillCombo(module);
         CHECK(combo != nullptr);
         module.load();
@@ -1074,7 +1104,8 @@ void migrationSourceRefillContractDefaultsValidatesAndPersists()
     // A refill change persists, sends one live reconfigure, and never
     // requires a session restart.
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         QComboBox *combo = migrationSourceRefillCombo(module);
         CHECK(combo != nullptr);
@@ -1116,7 +1147,8 @@ void outputTargetingContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
         QComboBox *target = switchTargetCombo(module);
         QComboBox *placement = freshPlacementCombo(module);
         QCheckBox *hover = focusFollowsCursorCheckBox(module);
@@ -1143,7 +1175,8 @@ void outputTargetingContractDefaultsValidatesAndPersists()
         group.sync();
     }
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         QComboBox *target = switchTargetCombo(module);
         QComboBox *placement = freshPlacementCombo(module);
         QCheckBox *hover = focusFollowsCursorCheckBox(module);
@@ -1178,7 +1211,8 @@ void outputTargetingContractDefaultsValidatesAndPersists()
             KConfigGroup group = scriptGroup();
             group.writeEntry(QStringLiteral("switchTarget"), token);
             group.sync();
-            KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+            QWidget widgetOwner;
+            KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
             QComboBox *combo = switchTargetCombo(module);
             CHECK(combo != nullptr);
             module.load();
@@ -1190,7 +1224,8 @@ void outputTargetingContractDefaultsValidatesAndPersists()
             KConfigGroup group = scriptGroup();
             group.writeEntry(QStringLiteral("freshPlacement"), token);
             group.sync();
-            KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+            QWidget widgetOwner;
+            KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
             QComboBox *combo = freshPlacementCombo(module);
             CHECK(combo != nullptr);
             module.load();
@@ -1203,7 +1238,8 @@ void outputTargetingContractDefaultsValidatesAndPersists()
             KConfigGroup group = scriptGroup();
             group.writeEntry(QStringLiteral("focusFollowsCursor"), value);
             group.sync();
-            KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+            QWidget widgetOwner;
+            KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
             QCheckBox *box = focusFollowsCursorCheckBox(module);
             CHECK(box != nullptr);
             module.load();
@@ -1219,7 +1255,8 @@ void outputTargetingContractDefaultsValidatesAndPersists()
     }
     // Targeting change persists, sends one live reconfigure, never restarts.
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         QComboBox *target = switchTargetCombo(module);
         QComboBox *placement = freshPlacementCombo(module);
@@ -1299,7 +1336,8 @@ void outputTargetingSaveFailureArmsRetryOnNextSave()
 {
     // Mirror of gapSaveSendFailureArmsRetryOnNextSave for targeting-only
     // change: persists, arms retry, names the key, never claims applied.
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *target = switchTargetCombo(module);
     CHECK(target != nullptr);
@@ -1355,7 +1393,8 @@ void unsupportedControlsAreAbsentAndLegacyValuesUntouched()
     group.writeEntry(QStringLiteral("dropOutlinePreview"), true);
     group.sync();
 
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.scriptSucceed = true;
     module.load();
     CHECK(module.widget()->findChild<QComboBox *>(QStringLiteral("tilingAlgorithmCombo")) == nullptr);
@@ -1370,7 +1409,8 @@ void unsupportedControlsAreAbsentAndLegacyValuesUntouched()
 
 void unchangedSaveSendsNothing()
 {
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     CHECK(!module.isScriptRestartRequired());
     CHECK(scriptStatusLabel(module) != nullptr);
@@ -1388,7 +1428,8 @@ void unchangedSaveSendsNothing()
 
 void gapSavePersistsThenSendsUnconfirmed()
 {
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QSpinBox *inner = innerGapSpinBox(module);
     CHECK(inner != nullptr);
@@ -1414,7 +1455,8 @@ void gapSavePersistsThenSendsUnconfirmed()
 
 void gapSaveSendFailureArmsRetryOnNextSave()
 {
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QSpinBox *inner = innerGapSpinBox(module);
     CHECK(inner != nullptr);
@@ -1463,7 +1505,8 @@ void sameAxisMoveSaveFailureArmsRetryOnNextSave()
     // Mirror of gapSaveSendFailureArmsRetryOnNextSave for a same-axis-only
     // change: one queued reconfigure call per save, the saved mode retained,
     // and no session restart required at any point.
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *combo = sameAxisMoveCombo(module);
     CHECK(combo != nullptr);
@@ -1516,7 +1559,8 @@ void combinedGapAndSameAxisMoveSaveSendsOnce()
 {
     // One save carrying both a gap and a same-axis change persists both keys
     // with a single live reconfigure and no restart requirement.
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *combo = sameAxisMoveCombo(module);
     QSpinBox *inner = innerGapSpinBox(module);
@@ -1553,7 +1597,8 @@ void combinedGapAndSameAxisMoveSaveFailureMentionsBothKeys()
 {
     // A failing combined save persists both keys, arms the retry with one
     // queued call, and names both keys in the failure status.
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *combo = sameAxisMoveCombo(module);
     QSpinBox *inner = innerGapSpinBox(module);
@@ -1594,7 +1639,8 @@ void combinedGapAndSameAxisMoveSaveFailureMentionsBothKeys()
 
 void startupOnlySaveDisablesSendWithRestartMessage()
 {
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *mode = workspaceModeCombo(module);
     CHECK(mode != nullptr);
@@ -1641,7 +1687,8 @@ void hiddenShortcutProfileIsAbsentAndPreservedUntouched()
             group.writeEntry(QStringLiteral("shortcutProfile"), seeded);
             group.sync();
         }
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         CHECK(shortcutProfileCombo(module) == nullptr);
         CHECK(module.widget()->findChild<QWidget *>(QStringLiteral("label_shortcutProfile")) == nullptr);
@@ -1692,7 +1739,8 @@ void hiddenShortcutProfileIsAbsentAndPreservedUntouched()
         group.sync();
     }
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         CHECK(shortcutProfileCombo(module) == nullptr);
         CHECK(!scriptGroup().hasKey(QStringLiteral("shortcutProfile")));
@@ -1723,7 +1771,8 @@ void hiddenShortcutProfileIsAbsentAndPreservedUntouched()
 
 void combinedGapAndStartupSaveSendsWithResidualRestart()
 {
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *mode = workspaceModeCombo(module);
     QSpinBox *inner = innerGapSpinBox(module);
@@ -1774,7 +1823,8 @@ void combinedGapAndStartupSaveSendsWithResidualRestart()
 
 void combinedGapAndStartupSendFailureKeepsResidualRestart()
 {
-    CountingScriptModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CountingScriptModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *mode = workspaceModeCombo(module);
     QSpinBox *inner = innerGapSpinBox(module);
@@ -1836,7 +1886,8 @@ void combinedEffectAndScriptSavePreservesScriptOnEffectFailure()
     // border change and script gap/workspace changes persists the script
     // keys even when the effect reconfigure is disabled/missing, and keeps
     // the effect retry plus Apply enabled without disturbing script state.
-    CombinedReconfigureModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    CombinedReconfigureModule module(&widgetOwner, KPluginMetaData());
     module.load();
     QComboBox *mode = workspaceModeCombo(module);
     QSpinBox *inner = innerGapSpinBox(module);
@@ -1898,7 +1949,8 @@ void combinedEffectAndScriptSavePreservesScriptOnEffectFailure()
 
 void poisonedBusScriptSendFailsClosed()
 {
-    KWin::ScriptConfigModule module(nullptr, KPluginMetaData());
+    QWidget widgetOwner;
+    KWin::ScriptConfigModule module(&widgetOwner, KPluginMetaData());
     module.load();
     CHECK(!module.requestScriptReconfigure());
 }
@@ -1927,7 +1979,8 @@ void startupRestartLogEnumeratesOnlyChangedKeys()
     capturedScriptConfigMessages.clear();
     const QtMessageHandler previous = qInstallMessageHandler(captureScriptConfigMessage);
     {
-        CountingScriptModule module(nullptr, KPluginMetaData());
+        QWidget widgetOwner;
+        CountingScriptModule module(&widgetOwner, KPluginMetaData());
         module.load();
         QComboBox *mode = workspaceModeCombo(module);
         CHECK(mode != nullptr);

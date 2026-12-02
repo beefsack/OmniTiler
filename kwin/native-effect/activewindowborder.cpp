@@ -524,10 +524,10 @@ ActiveWindowBorderEffect::ActiveWindowBorderEffect()
 
 ActiveWindowBorderEffect::~ActiveWindowBorderEffect()
 {
-    // The fence uninstalls itself on delete (InputEventFilter contract), so
-    // no live dispatch can arm a dying source.
-    delete m_gestureFence;
-    m_gestureFence = nullptr;
+    // The fence uninstalls itself on destruction (InputEventFilter contract),
+    // so no live dispatch can arm a dying source. Owned by unique_ptr; reset
+    // first to keep the original teardown order.
+    m_gestureFence.reset();
     // Release only endpoints this effect registered, never an endpoint owned
     // elsewhere after a failed or partial registration. The ActiveBorder
     // endpoint tears down on its exact owned connection (unregister there,
@@ -541,18 +541,19 @@ ActiveWindowBorderEffect::~ActiveWindowBorderEffect()
         m_groupBus.unregisterService(QStringLiteral("com.omnitiler.Gesture"));
     }
     m_gestureDbusAvailable = false;
-    delete m_gestureSource;
-    m_gestureSource = nullptr;
+    m_gestureSource.reset();
     if (m_groupDbusAvailable) {
         m_groupBus.unregisterObject(QStringLiteral("/com/omnitiler/ActiveBorder"));
         m_groupBus.unregisterService(QStringLiteral("com.omnitiler.ActiveBorder"));
     }
+    // The stage holds a non-owning facts observer. Unbind it before the owner
+    // is reset so no teardown path can reach a freed source.
+    m_stage.bindFacts(nullptr);
     // A held script waiter is owned by the facts source on the well-known
     // object: destroying the object completes any pending waiter as
     // explicitly unavailable, so the script hides immediately instead of
     // holding a stale snapshot through its lease.
-    delete m_groupDbusObject;
-    m_groupDbusObject = nullptr;
+    m_groupDbusObject.reset();
     if (!m_groupBusName.isEmpty()) {
         QDBusConnection::disconnectFromBus(m_groupBusName);
     }
@@ -1419,19 +1420,18 @@ bool ActiveWindowBorderEffect::ensureGestureEndpointRegistered()
         // A (re)connected bus invalidates the previous binding: the source
         // holds exactly the registering connection, so rebind and re-mint
         // the instance (the script treats it as unknown until fresh facts).
-        delete m_gestureSource;
-        m_gestureSource = nullptr;
+        m_gestureSource.reset();
         m_gestureDbusAvailable = false;
     } else if (m_gestureDbusAvailable && m_gestureSource != nullptr) {
         return true;
     }
     if (m_gestureSource == nullptr) {
-        m_gestureSource = new GestureFactsSource(m_groupBus, this);
+        m_gestureSource = std::make_unique<GestureFactsSource>(m_groupBus);
     }
     bool serviceOk = false;
     bool objectOk = false;
     if (ensureDbusEndpointOn(m_groupBus, QStringLiteral("com.omnitiler.Gesture"),
-            QStringLiteral("/com/omnitiler/Gesture"), m_gestureSource, &serviceOk, &objectOk)) {
+            QStringLiteral("/com/omnitiler/Gesture"), m_gestureSource.get(), &serviceOk, &objectOk)) {
         m_gestureDbusAvailable = true;
         emitGestureEndpoint();
         return true;
@@ -1456,8 +1456,8 @@ void ActiveWindowBorderEffect::ensureGestureFence()
     if (input() == nullptr) {
         return;
     }
-    m_gestureFence = new GestureEscFence(this);
-    input()->installInputEventFilter(m_gestureFence);
+    m_gestureFence = std::make_unique<GestureEscFence>(this);
+    input()->installInputEventFilter(m_gestureFence.get());
 }
 
 bool ActiveWindowBorderEffect::ensureDbusEndpoint(
@@ -1522,15 +1522,16 @@ bool ActiveWindowBorderEffect::ensureGroupEndpointRegistered()
         // source holds exactly the registering connection, so rebind the
         // object to the current one. The instance identity resets, which
         // the script treats as unknown (hide) until fresh facts arrive.
-        delete m_groupDbusObject;
-        m_groupDbusObject = nullptr;
+        // Unbind the stage's non-owning observer before its owner dies.
+        m_stage.bindFacts(nullptr);
+        m_groupDbusObject.reset();
         m_groupDbusAvailable = false;
     } else if (m_groupDbusAvailable && m_groupDbusObject != nullptr) {
         // Healthy and connected: never re-register while well.
         return true;
     }
     if (m_groupDbusObject == nullptr) {
-        m_groupDbusObject = new GroupHighlightObject(this, m_groupBus, this);
+        m_groupDbusObject = std::make_unique<GroupHighlightObject>(this, m_groupBus);
         // Seed the fresh source before registration/first call: the actual
         // rendered style triple, the current observed chord, and the
         // current invalidation witness. An unseeded source serves
@@ -1539,14 +1540,14 @@ bool ActiveWindowBorderEffect::ensureGroupEndpointRegistered()
         // counter once, then namespaces the router to it.
         noteFactsStyle();
         noteFactsChord();
-        if (auto *seeded = static_cast<GroupHighlightObject *>(m_groupDbusObject)) {
+        if (auto *seeded = static_cast<GroupHighlightObject *>(m_groupDbusObject.get())) {
             m_stage.bindFacts(seeded->facts());
         }
     }
     bool serviceOk = false;
     bool objectOk = false;
     if (ensureDbusEndpointOn(m_groupBus, QStringLiteral("com.omnitiler.ActiveBorder"),
-            QStringLiteral("/com/omnitiler/ActiveBorder"), m_groupDbusObject, &serviceOk, &objectOk)) {
+            QStringLiteral("/com/omnitiler/ActiveBorder"), m_groupDbusObject.get(), &serviceOk, &objectOk)) {
         m_groupDbusAvailable = true;
         // Transition diagnostic only: initial success or recovery once.
         // Never affects gate, visibility, or repaint decisions.
@@ -1991,7 +1992,7 @@ void ActiveWindowBorderEffect::onMouseChanged(const QPointF &pos, const QPointF 
 // snapshots on (instance, rev).
 void ActiveWindowBorderEffect::noteFactsChord()
 {
-    if (auto *dbusObject = static_cast<GroupHighlightObject *>(m_groupDbusObject)) {
+    if (auto *dbusObject = static_cast<GroupHighlightObject *>(m_groupDbusObject.get())) {
         if (PresentationFactsSource *facts = dbusObject->facts()) {
             facts->noteChord(m_chordHeld, m_firstMouseSeen);
         }
@@ -2013,7 +2014,7 @@ QString ActiveWindowBorderEffect::factsInstance() const
 
 void ActiveWindowBorderEffect::noteFactsStyle()
 {
-    if (auto *dbusObject = static_cast<GroupHighlightObject *>(m_groupDbusObject)) {
+    if (auto *dbusObject = static_cast<GroupHighlightObject *>(m_groupDbusObject.get())) {
         if (PresentationFactsSource *facts = dbusObject->facts()) {
             facts->noteStyle(ActiveBorderConfig::borderGap(), ActiveBorderConfig::borderWidth(),
                 ActiveBorderConfig::groupUnderlayExtension());

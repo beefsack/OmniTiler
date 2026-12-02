@@ -54,7 +54,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 `*.test.mjs`) and all P0 live bugs fixed with offline regressions.
 
 - **CI, C++ safety (`D2.1`) & repo hygiene**:
-  - `[host: linux]` Remove owning raw pointers in KDE C++ (`activewindowborder.h`, `unifiedsettings_module.h`) and enable `-DOMNITILER_SANITIZERS=ON` (ASan + UBSan) in `kwin/native-effect/CMakeLists.txt`, `flake.nix`, and `.github/workflows/ci.yml` ([R21 decision](decisions/engine.md#kde-effect-rust-migration-sequence-r21)).
   - `[host: linux, windows]` Close CI gaps: run `node --test scripts/*.test.mjs`, `nix build .#checks.x86_64-linux.module-boundary`, `just check-portable`, `--locked` on Linux Rust CI, Windows PowerShell offline seam/mock checks, frozen-fixture SHA-256 verification, and Leg G1-A static anti-cheat audit ([gaming protocol](changes/gaming-verification-protocol.md)).
   - `[host: linux]` Fix `tiler-macos` fixture code failing `cargo check --workspace` on Linux (unguarded macOS-only imports).
   - `[host: linux]` Clean repo/recipe baggage: remove tracked `dist/omnitiler-kwin.kwinscript*` and untracked root `CMakeFiles/` + empty `tests/`; strip Rust crates/`THIRD-PARTY-NOTICES` from `flake.nix` `nativeEffectSource`; drop dead `OMNITILER_VENDOR_DIR` / `THIRD-PARTY-NOTICES` from `omnitiler-native-effect` recipes; replace placeholder `noreply@example.com`.
