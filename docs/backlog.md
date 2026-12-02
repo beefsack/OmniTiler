@@ -54,7 +54,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 `*.test.mjs`) and all P0 live bugs fixed with offline regressions.
 
 - **Core P0s & hygiene**:
-  - `[host: any]` Fix `AttemptLaneV4::State` missing cap and duplicate-identity check (`crates/tiler-core/src/world_report_v4_checks.rs`).
   - `[host: any]` Pass already-computed `graded_effective_v4` from `world_admit_v4.rs` into `world_run_v4.rs` to eliminate duplicate grading/cloning.
   - `[host: any]` Apply review 7/8 M4 Desktop-return proof in `proves_bound_desktop_return` (including `staged.held_screens` non-empty check and unaffected-output / Shared-mode / non-explicit selection regressions).
   - `[host: any]` Fix post-exact-readback mismatch pinning a permanent frame clamp in `world_frames.rs` (avoid permanent `FrameMemory.clamped = true` after exact setter readback; rely on `FrameBurst` for real fighting).

@@ -19,7 +19,7 @@ use crate::world_report::{
     MAX_WORLD_CLOSED, MAX_WORLD_CREATION_ATTEMPTS, MAX_WORLD_FACTS, MAX_WORLD_FOCUS_FEEDBACK,
     MAX_WORLD_FRAMES, MAX_WORLD_MEMBER_ATTEMPTS, MAX_WORLD_NATIVE, MAX_WORLD_PROPERTY_ATTEMPTS,
     MAX_WORLD_SCREENS, MAX_WORLD_STATE_ATTEMPTS, MAX_WORLD_VIEW_ATTEMPTS,
-    MAX_WORLD_VISIBILITY_ATTEMPTS, PresentationRowV4, RenderTarget, RowDiagnosticKind,
+    MAX_WORLD_VISIBILITY_ATTEMPTS, PresentationRowV4, RenderTarget, RowDiagnosticKind, StateProperty,
     VisibilityAttempt, WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef, WorldCommand,
     WorldReportV4, check_screen_structure, check_window_structure, conflicting_window,
     gradable_screen, gradable_window, graded_held_row, graded_held_window_row,
@@ -108,6 +108,10 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
     if !crate::ids::is_generation_id(&report.core_generation) {
         return Some("generation-invalid");
     }
+    let state_count = report
+        .state_attempts
+        .len()
+        .saturating_add(held_in_lane(report, AttemptLaneV4::State));
     if report
         .screens
         .len()
@@ -140,7 +144,7 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
             .len()
             .saturating_add(held_in_lane(report, AttemptLaneV4::Creation))
             > MAX_WORLD_CREATION_ATTEMPTS
-        || report.state_attempts.len() > MAX_WORLD_STATE_ATTEMPTS
+        || state_count > MAX_WORLD_STATE_ATTEMPTS
         || report
             .visibility_attempts
             .len()
@@ -154,7 +158,7 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
             .saturating_add(held_in_lane(report, AttemptLaneV4::Member))
             .saturating_add(report.view_attempts.len())
             .saturating_add(held_in_lane(report, AttemptLaneV4::View))
-            .saturating_add(report.state_attempts.len())
+            .saturating_add(state_count)
             .saturating_add(report.visibility_attempts.len())
             .saturating_add(held_in_lane(report, AttemptLaneV4::Visibility))
             > MAX_WORLD_PROPERTY_ATTEMPTS
@@ -546,7 +550,20 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
             if !is_opaque_id(&attempt.window.0) {
                 return Some("state-window-invalid");
             }
-            if !seen_states.insert((attempt.window.0.clone(), attempt.property)) {
+            if !seen_states.insert((attempt.window.0.as_str(), attempt.property)) {
+                return Some("duplicate-state-attempt");
+            }
+        }
+        for held in report
+            .held_attempts
+            .iter()
+            .filter(|held| held.lane == AttemptLaneV4::State)
+        {
+            // A held row may lack an identifiable (window, property) pair.
+            if let [win, property] = held.identity.as_slice()
+                && let Some(property) = StateProperty::parse(property)
+                && !seen_states.insert((win.as_str(), property))
+            {
                 return Some("duplicate-state-attempt");
             }
         }

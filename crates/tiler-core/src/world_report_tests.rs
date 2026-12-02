@@ -1100,6 +1100,74 @@ fn screen_section_cap_counts_valid_plus_held_rows() {
     assert!(grade_invalid_screens_v4(&all_held).is_none());
 }
 
+fn state_attempt_row(window: String, property: StateProperty) -> StateAttempt {
+    StateAttempt {
+        window: WindowId(window),
+        property,
+        target: true,
+        revision: 1,
+        disposition: FrameSetter::Accepted,
+        pre: Some(false),
+        post: Some(false),
+        attempt_ms: 7,
+    }
+}
+
+fn held_state_attempt_row(ordinal: usize, identity: Vec<String>) -> HeldAttemptRow {
+    HeldAttemptRow {
+        lane: AttemptLaneV4::State,
+        ordinal,
+        identity,
+        has_native_ref: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }
+}
+
+#[test]
+fn v4_held_state_attempt_cap_counts_valid_plus_held_rows() {
+    let mut report = test_report();
+    report.state_attempts = (0..MAX_WORLD_STATE_ATTEMPTS - 1)
+        .map(|n| state_attempt_row(format!("win-{n:05}"), StateProperty::Fullscreen))
+        .collect();
+    report.held_attempts.push(held_state_attempt_row(
+        MAX_WORLD_STATE_ATTEMPTS - 1,
+        vec!["win-held".to_owned(), StateProperty::Sticky.as_str().to_owned()],
+    ));
+    assert!(validate_report_v4_reason(&report).is_none());
+
+    // Even a hold without a carried identity counts toward the cap.
+    report.held_attempts.push(held_state_attempt_row(
+        MAX_WORLD_STATE_ATTEMPTS,
+        Vec::new(),
+    ));
+    assert_eq!(validate_report_v4_reason(&report), Some("section-over-cap"));
+}
+
+#[test]
+fn v4_held_state_attempt_identity_is_win_and_property() {
+    let id = |property: StateProperty| vec!["win-a".to_owned(), property.as_str().to_owned()];
+    let mut report = test_report();
+    report.state_attempts = [StateProperty::Fullscreen, StateProperty::Maximized]
+        .map(|property| state_attempt_row("win-a".to_owned(), property))
+        .into();
+    report.held_attempts = vec![
+        held_state_attempt_row(2, id(StateProperty::Sticky)),
+        held_state_attempt_row(3, id(StateProperty::Above)),
+        held_state_attempt_row(4, Vec::new()),
+    ];
+    assert!(validate_report_v4_reason(&report).is_none());
+
+    // The same key collides across valid/held and held/held rows.
+    for property in [StateProperty::Fullscreen, StateProperty::Sticky] {
+        report.held_attempts[2].identity = id(property);
+        assert_eq!(
+            validate_report_v4_reason(&report),
+            Some("duplicate-state-attempt")
+        );
+    }
+}
+
 #[test]
 fn effect_cause_wire_tokens_round_trip_closed() {
     // Closed vocabulary: every cause spells its wire token and parses it
