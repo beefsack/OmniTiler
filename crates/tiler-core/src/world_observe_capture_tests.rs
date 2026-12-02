@@ -2645,7 +2645,7 @@ fn settle_frames_learned_counterevidence_vetoes_and_relearns() {
     let grown = rect(0, 0, 120, 90);
     let target = rect(0, 0, 40, 90);
     let small = rect(0, 0, 40, 90);
-    // Async clamp shape: readback proves dispatch at target, the later
+    // Asynchronous growth: readback proves dispatch at target, then the
     // staged fact holds the larger stable size.
     let learn = frame_attempt(target, Some(target), FrameSetter::Accepted, 1000);
     stage_frames(&mut engine, 1, grown, vec![learn], 1000);
@@ -2669,6 +2669,12 @@ fn settle_frames_learned_counterevidence_vetoes_and_relearns() {
     stage_frames(&mut engine, 4, grown, vec![relearn], 4000);
     engine.tx(|tx| tx.settle_frames());
     assert_eq!(learned_of(&engine), Some((Some(120), None)), "relearn");
+    assert!(engine.world.settlement.frames.is_empty(), "no async clamp");
+    // Populate the clamp map with an actual inexact synchronous readback
+    // so the close leg still proves removal from all four maps.
+    let clamped = frame_attempt(target, Some(grown), FrameSetter::Accepted, 4100);
+    stage_frames(&mut engine, 5, grown, vec![clamped], 4100);
+    engine.tx(|tx| tx.settle_frames());
     // Explicit close retires all four maps even though retained
     // membership would otherwise keep the lifetime.
     let id = WindowId("win-a".to_owned());
@@ -2688,7 +2694,7 @@ fn settle_frames_learned_counterevidence_vetoes_and_relearns() {
             && engine.world.settlement.frame_bursts.contains_key(&id),
         "populated before close"
     );
-    let close_v4 = v4_report(5, Vec::new(), vec![id.clone()]);
+    let close_v4 = v4_report(6, Vec::new(), vec![id.clone()]);
     stage_v4_ingested(&mut engine, &close_v4);
     engine.tx(|tx| tx.settle_frames());
     assert!(

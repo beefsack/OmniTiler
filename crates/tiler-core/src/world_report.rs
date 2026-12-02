@@ -843,11 +843,6 @@ impl FramePurpose {
             Self::FloatPlacement { prewrite, .. } => *prewrite,
         }
     }
-
-    #[must_use]
-    pub const fn is_layout(&self) -> bool {
-        matches!(self, Self::Layout)
-    }
 }
 
 /// One normalized raw frame attempt: the mechanical facts behind a single

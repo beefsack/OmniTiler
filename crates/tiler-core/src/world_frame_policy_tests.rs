@@ -5,7 +5,8 @@
 //! adapter, transport, or clock.
 
 use super::world_frames::{
-    FrameMemory, consume_attempt, dpi_basis_changed, is_stale_replay, transient_backoff_ms,
+    FRAME_BURST_MAX_ATTEMPTS, FrameMemory, consume_attempt, dpi_basis_changed, is_stale_replay,
+    transient_backoff_ms,
 };
 use crate::directional::{OutputId, WindowId};
 use crate::geometry::Rect;
@@ -1174,7 +1175,31 @@ fn engine_suppresses_stable_clamp_and_clears_on_exact_match() {
         frame_row(&second, "w1").frame_authority,
         ScopeAuthority::Hold(HoldReason::ConstraintClamp)
     );
-    // Stable identical pair stays suppressed with no new attempt.
+    // The corroborated clamp owns the unchanged pair with only one burst
+    // attempt spent: the hold is authority, not an exhausted budget.
+    let budget = engine
+        .world
+        .settlement
+        .frame_bursts
+        .get(&WindowId("w1".to_owned()))
+        .expect("attempt spent budget")
+        .attempts;
+    assert!(
+        budget < FRAME_BURST_MAX_ATTEMPTS,
+        "the clamp, not an exhausted burst, must explain the hold"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .frames
+            .get(&WindowId("w1".to_owned()))
+            .is_some_and(|memory| memory.clamped),
+        "the corroborated mismatch retains a clamp"
+    );
+    // The stable identical pair stays suppressed with no new attempt across
+    // a >=500ms quiet gap. The burst budget remains below cap, so only the
+    // clamp can explain the hold.
     let third = accepted(
         &mut engine,
         &report(
@@ -1189,6 +1214,26 @@ fn engine_suppresses_stable_clamp_and_clears_on_exact_match() {
     assert_eq!(
         frame_row(&third, "w1").frame_authority,
         ScopeAuthority::Hold(HoldReason::ConstraintClamp)
+    );
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .frame_bursts
+            .get(&WindowId("w1".to_owned()))
+            .expect("budget retained")
+            .attempts,
+        budget,
+        "a below-cap budget stays below cap across quiet"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .frames
+            .get(&WindowId("w1".to_owned()))
+            .is_some_and(|memory| memory.clamped),
+        "the retained clamp explains the hold"
     );
     // Exact arrival clears: back to controlled with no memory.
     let fourth = accepted(
@@ -2045,8 +2090,9 @@ fn learned_async_clamp_with_exact_readback_still_converges() {
     // Production shape from dogfooding: a small tiled window (heavily tiled
     // workspace) reports an exact synchronous readback, then settles
     // asynchronously at a larger stable size. The staged fact is the later
-    // stable observation and must own completion/suppression, not the
-    // premature readback; the stable growth still proves a floor.
+    // stable observation and owns the pair; the exact readback proves the
+    // write landed, so it clears pair suppression instead of pinning the
+    // mismatch, while the stable growth still proves a floor.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let first = accepted(
         &mut engine,
@@ -2077,9 +2123,10 @@ fn learned_async_clamp_with_exact_readback_still_converges() {
             true,
         ),
     );
-    // The premature exact readback must not clear suppression: the stable
-    // staged fact still mismatches, so the pair suppresses.
+    // The exact readback clears pair suppression rather than pinning the
+    // later mismatch; the stable growth still learns and grows the target.
     assert_eq!(learned_of(&engine, "w1"), (Some(grown.w), None));
+    assert!(engine.world.settlement.frames.is_empty());
     let next = frame_row(&second, "w1").effective_frame.expect("tiled");
     assert!(
         next.w >= grown.w,
@@ -2110,8 +2157,8 @@ fn learned_async_clamp_with_exact_readback_still_converges() {
 #[test]
 fn learned_async_clamp_heavy_layout_converges_without_rewrites() {
     // Heavily tiled production shape (ten managed windows in the dogfood
-    // log, six tiled on one output with small tiles): the async clamp still
-    // learns the floor and the next layout stops rewriting.
+    // log, six tiled on one output with small tiles): the async growth
+    // still learns the floor and the next layout stops rewriting.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let facts: Vec<WindowFact> = (1..=6)
         .map(|i| fact(&format!("w{i}"), Some(rect(0, 0, 40, 90))))
@@ -2181,10 +2228,12 @@ fn learned_async_clamp_heavy_layout_converges_without_rewrites() {
 }
 
 #[test]
-fn learned_async_overconstrained_pair_holds_stable_without_rewrites() {
+fn learned_async_overconstrained_pair_holds_under_burst_not_permanent_clamp() {
     // Impossible fit: both windows prove floors whose sum overflows the
-    // 800-wide work area. The allocator keeps proportional targets and the
-    // stable mismatched pair suppresses instead of rewriting forever.
+    // 800-wide work area. The allocator keeps proportional targets, so the
+    // learned floors cannot change the layout. Exact readbacks prove the
+    // writes landed, so the repeated stable mismatches are anti-fought by
+    // the burst budget, not a permanent clamp; proven quiet re-arms it.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let first = accepted(
         &mut engine,
@@ -2233,22 +2282,35 @@ fn learned_async_overconstrained_pair_holds_stable_without_rewrites() {
     );
     assert_eq!(learned_of(&engine, "w1"), (Some(grown1.w), None));
     assert_eq!(learned_of(&engine, "w2"), (Some(grown2.w), None));
-    // Re-observe the same stable facts with no new attempts: the identical
-    // pairs suppress (Hold), so the adapter skips rewrites.
+    assert!(
+        engine.world.settlement.frames.is_empty(),
+        "exact readbacks leave no permanent clamp"
+    );
     let target1 = frame_row(&second, "w1").effective_frame.expect("tiled");
     let target2 = frame_row(&second, "w2").effective_frame.expect("tiled");
+    // Re-observe the same stable facts with fresh exact-readback attempts:
+    // the second consumed attempt spends each burst budget.
     let third = accepted(
         &mut engine,
         &report(
             3,
             vec![fact("w1", Some(grown1)), fact("w2", Some(grown2))],
             vec![],
-            vec![],
-            2000,
+            vec![
+                attempt("w1", baseline, FrameSetter::Accepted, Some(baseline), 1100),
+                attempt(
+                    "w2",
+                    baseline_w2,
+                    FrameSetter::Accepted,
+                    Some(baseline_w2),
+                    1100,
+                ),
+            ],
+            1100,
             true,
         ),
     );
-    // Targets are stable across the suppressed reply: no layout churn.
+    // Targets stay stable and the burst budget holds the unchanged pairs.
     assert_eq!(
         frame_row(&third, "w1").effective_frame.expect("tiled"),
         target1
@@ -2261,9 +2323,60 @@ fn learned_async_overconstrained_pair_holds_stable_without_rewrites() {
         assert_eq!(
             frame_row(&third, window).frame_authority,
             ScopeAuthority::Hold(HoldReason::ConstraintClamp),
-            "{window} holds its stable overconstrained pair"
+            "{window} holds its unchanged overconstrained pair"
+        );
+        assert_eq!(
+            engine
+                .world
+                .settlement
+                .frame_bursts
+                .get(&WindowId(window.to_owned()))
+                .expect("budget spent")
+                .attempts,
+            FRAME_BURST_MAX_ATTEMPTS
         );
     }
+    assert!(engine.world.settlement.frames.is_empty());
+    assert_eq!(learned_of(&engine, "w1"), (Some(grown1.w), None));
+    assert_eq!(learned_of(&engine, "w2"), (Some(grown2.w), None));
+    // A proven quiet gap re-arms the budget instead of a permanent clamp:
+    // the stable pairs remain actionable with their learned floors intact.
+    let fourth = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![fact("w1", Some(grown1)), fact("w2", Some(grown2))],
+            vec![],
+            vec![],
+            2000,
+            true,
+        ),
+    );
+    for window in ["w1", "w2"] {
+        assert_eq!(
+            frame_row(&fourth, window).frame_authority,
+            ScopeAuthority::Controlled,
+            "{window} re-arms after quiet instead of pinning a clamp"
+        );
+        assert_eq!(
+            engine
+                .world
+                .settlement
+                .frame_bursts
+                .get(&WindowId(window.to_owned()))
+                .expect("budget retained")
+                .attempts,
+            0
+        );
+    }
+    assert_eq!(
+        frame_row(&fourth, "w1").effective_frame.expect("tiled"),
+        target1
+    );
+    assert_eq!(
+        frame_row(&fourth, "w2").effective_frame.expect("tiled"),
+        target2
+    );
     assert_eq!(learned_of(&engine, "w1"), (Some(grown1.w), None));
     assert_eq!(learned_of(&engine, "w2"), (Some(grown2.w), None));
 }
@@ -2338,8 +2451,9 @@ fn async_clockless_or_dpi_changed_never_learns() {
         w: baseline.w + 120,
         h: baseline.h,
     };
-    // Clockless exact readback plus larger stable fact: suppression may pin
-    // the pair, but no floor learns without an ordering claim.
+    // Clockless exact readback plus larger stable fact: the exact proof
+    // clears pair suppression, but no floor learns without an ordering
+    // claim.
     accepted(
         &mut engine,
         &report(
@@ -2358,6 +2472,7 @@ fn async_clockless_or_dpi_changed_never_learns() {
         ),
     );
     assert!(engine.world.settlement.learned_mins.is_empty());
+    assert!(engine.world.settlement.frames.is_empty());
     // Same async shape across a DPI change: neither learns nor clamps.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let first = accepted(
@@ -5350,7 +5465,8 @@ fn burst_accepted_exact_readback_spends_budget() {
     // Async accepted shape: the synchronous readback proves the write
     // landed exactly at target while the later staged fact holds the
     // app-pulled size. The accepted attempt spends burst budget like any
-    // other setter.
+    // other setter and, absent a corroborated mismatch, authorizes one
+    // correction; the second attempt spends the last retry and holds.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let first = accepted(
         &mut engine,
@@ -5390,8 +5506,15 @@ fn burst_accepted_exact_readback_spends_budget() {
         .expect("accepted attempt spends budget");
     assert_eq!(burst.attempts, 1);
     assert_eq!(burst.desired, desired);
-    assert!(is_hold(&second, "w1"));
-    // A second accepted attempt in the same burst spends the last retry.
+    assert_eq!(
+        frame_row(&second, "w1").frame_authority,
+        ScopeAuthority::Controlled,
+        "the first exact-readback attempt authorizes a correction"
+    );
+    assert_eq!(frame_row(&second, "w1").effective_frame, Some(desired));
+    assert!(engine.world.settlement.frames.is_empty());
+    // A second exact-readback attempt in the same burst spends the last
+    // retry; the hold is the burst budget, not a clamp.
     let drifted = shrink(desired, 50);
     let third = accepted(
         &mut engine,
@@ -5403,7 +5526,7 @@ fn burst_accepted_exact_readback_spends_budget() {
                 "w1",
                 desired,
                 FrameSetter::Accepted,
-                Some(drifted),
+                Some(desired),
                 1100,
             )],
             1100,
@@ -5421,6 +5544,38 @@ fn burst_accepted_exact_readback_spends_budget() {
         2
     );
     assert!(is_hold(&third, "w1"));
+    assert!(engine.world.settlement.frames.is_empty());
+    // A >=500ms quiet gap in observed changes re-arms the budget: the
+    // unchanged target becomes actionable again. This distinguishes the
+    // burst hold from a stable clamp, which the corroborated control test
+    // keeps held past quiet.
+    let rearmed = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![fact("w1", Some(drifted))],
+            vec![],
+            vec![],
+            1600,
+            true,
+        ),
+    );
+    assert_eq!(
+        frame_row(&rearmed, "w1").frame_authority,
+        ScopeAuthority::Controlled
+    );
+    assert_eq!(frame_row(&rearmed, "w1").effective_frame, Some(desired));
+    assert!(engine.world.settlement.frames.is_empty());
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .frame_bursts
+            .get(&WindowId("w1".to_owned()))
+            .expect("budget retained")
+            .attempts,
+        0
+    );
 }
 
 #[test]

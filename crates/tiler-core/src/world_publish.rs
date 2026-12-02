@@ -1002,8 +1002,12 @@ impl WorldTransaction<'_> {
                     .iter()
                     .find(|held| held.window == window);
                 let retained_target = retained_float.map(|held| held.target);
-                let mut frame_operation = retained_float.map(|held| held.operation_id.clone());
-                let mut frame_seq = retained_float.map(|held| held.command_seq);
+                // A correlated setter receipt spends the token even if the
+                // target is still outstanding. Don't rely on an adapter
+                // retaining its duplicate guard until geometry settles.
+                let unspent_float = retained_float.filter(|held| held.pending.is_none());
+                let mut frame_operation = unspent_float.map(|held| held.operation_id.clone());
+                let mut frame_seq = unspent_float.map(|held| held.command_seq);
                 if frame_operation.is_some() {
                     let target = retained_target.or_else(|| {
                         self.world

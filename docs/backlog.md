@@ -54,7 +54,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 `*.test.mjs`) and all P0 live bugs fixed with offline regressions.
 
 - **Core P0s & hygiene**:
-  - `[host: any]` Fix post-exact-readback mismatch pinning a permanent frame clamp in `world_frames.rs` (avoid permanent `FrameMemory.clamped = true` after exact setter readback; rely on `FrameBurst` for real fighting).
   - `[host: any]` Land dedicated `cargo fmt --all` cleanup pass across the workspace.
 - **CI, C++ safety (`D2.1`) & repo hygiene**:
   - `[host: linux]` Update `devenv.nix`: add `valgrind` (hermetic Callgrind report-cost CI) and `glib` (GNOME `glib-compile-schemas`); drop unused `license_finder`.

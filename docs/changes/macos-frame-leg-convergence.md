@@ -1,6 +1,6 @@
 # macOS frame-setter convergence
 
-- **Status:** the adapter fix passed offline tests and the signed directional burst converged at both cadences. The depth-one feedback repair passed offline regression tests. Main-only socket resize churn still misses at 25 ms without frame supersession.
+- **Status:** the adapter fix passed offline tests and the signed directional burst converged at both cadences. The depth-one feedback repair passed offline regression tests. The shared-core fix for the remaining main-only 25 ms socket churn miss is verified offline; see [diagnosis and outcome](#review-8-shared-core-diagnosis).
 - **Goal:** prevent unrelated replies from aborting a still-authorized frame transaction and deliver its attempt feedback with fresh owner facts. No stale setter replay, fence weakening, application-specific timing, or retry loop. Explicit float placement and fullscreen policies are unchanged.
 - **Companion:** [diagnostic implementation and offline evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-fenced-frame-convergence.md).
 
@@ -131,3 +131,30 @@ settlement with post-write facts and newest-attempt overflow at both
 queue boundaries. The locked macOS library suite passed 2,049 tests
 with three ignored. Strict Clippy again stopped on the nine existing
 Windows log-sink dead-code errors. Live fixtures were not rerun.
+
+## Review 8 shared-core diagnosis
+
+Review 8 traced the three undersized tiles to exact setter readbacks
+followed by owner snapshots taken after the fixture shrank the windows.
+Core treated those later frames as permanent clamps. Neither transient
+backoff expiry nor the burst cap explains the lack of correction: the
+setters were accepted, only one burst attempt was spent per affected
+window, and later reconciles ran. A timed wake would not have helped.
+
+The [shared frame evidence rule](../porting/world-contract.md#coordinates-and-safety)
+distinguishes this drift from a real synchronous clamp. The existing burst
+budget bounds repeated fighting. The native socket churn arm has not been
+rerun with the core fix.
+
+Before the core fix, the offline reproduction returned
+`Hold(ConstraintClamp)` instead of `Controlled` after the first size
+mismatch. The final core tests distinguish that recovery from a second
+drift within the burst (held until quiet) and a corroborated synchronous
+clamp (still held after quiet). A correlated explicit float attempt also
+withholds the spent operation token while keeping the target: a repeat
+write must not depend on the adapter retaining its bounded duplicate
+guard. The exact-readback float regression proves this independently
+of clamp memory.
+
+`cargo test -p tiler-core --quiet`: 2,918 passed.
+`cargo clippy -p tiler-core --all-targets -- -D warnings`: passed.

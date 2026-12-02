@@ -185,10 +185,13 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   explicitly per platform.
 - Size hints are client sizes; convert to decorated frames using the platform's
   own live frame facts (for example KWin `clientGeometry` vs `frameGeometry`),
-  never another platform's compensation. Learned minima ride the shared
-  clamp/suppression lane: core prefers a later staged frame over an immediate
-  readback (exact immediate target plus eligible later same-origin growth learns
-  minima), and later facts are not native completion.
+  never another platform's compensation. Core prefers a readable later staged
+  frame over immediate setter readback for the observed pair. A stable clamp
+  requires an accepted setter and an inexact immediate readback matching that
+  observed frame. A later mismatch after exact readback is drift; repeated
+  tiled fighting is subject to core's burst budget. Learning minima is separate:
+  exact immediate readback followed by eligible same-origin growth can still
+  establish a minimum, but does not prove completion.
 - Gaming safety wins over every overlay and input route: suppress border,
   underlay, pager, and preview work while a focused fullscreen window holds the
   output. Never add game-costing hooks or polling; honor explicit user commands
@@ -1312,9 +1315,11 @@ that step's ordered proof and requiring the exact planned ID for removal.
   float-placement write (`None` on a float row authorizes no float write);
   repeatable tiled reconcile is separate (a `Controlled` tiled scope with an
   allocation actuates mismatch corrections under the clamp/suppression lane in
-  `world_frames.rs`). One-shot frame/state/clear tokens clear on confirmation,
-  proven refusal, supersession, close, newer intent, or generation reset and
-  are never re-actuated.
+  `world_frames.rs`). A correlated float-placement attempt spends the token
+  even if the retained target is still awaiting settlement. One-shot
+  frame/state/clear tokens clear on confirmation, proven refusal,
+  supersession, close, newer intent, or generation reset and are never
+  re-actuated.
 - `WorkspaceDesire` publishes stable logical id, owning output, scope, order,
   planner-owned tiling mode, and removal eligibility (`exist:false` is removal
   eligibility only after re-checking occupants, pins, and minimum count;

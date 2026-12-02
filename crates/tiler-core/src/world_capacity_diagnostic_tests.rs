@@ -790,6 +790,15 @@ fn all_minimized_scope_stays_controlled() {
 
 #[test]
 fn float_ambiguous_third_frame_holds_across_ack() {
+    assert_float_ambiguous_third_frame_holds_across_ack(false);
+}
+
+#[test]
+fn float_exact_readback_then_drift_withholds_spent_token_without_clamp() {
+    assert_float_ambiguous_third_frame_holds_across_ack(true);
+}
+
+fn assert_float_ambiguous_third_frame_holds_across_ack(exact_readback: bool) {
     use crate::world_report::FrameSetter;
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let roomy = vec![screen_sized("out-a", 0, 800, 560)];
@@ -800,11 +809,9 @@ fn float_ambiguous_third_frame_holds_across_ack() {
     let source = rect(0, 0, 40, 90);
     let target = rect(10, 10, 200, 150);
     place_float(&mut engine, 2, two_tiled(), "win-a", Some(target));
-    // A clamping setter leaves a third frame (neither source nor target):
-    // the raw accepted attempt with a mismatching readback latches
-    // ambiguity under the operation identity. The same evidence also feeds
-    // clamp suppression, so the token is withheld while the retained target
-    // stays outstanding: no re-actuation, no verdict.
+    // A later third frame leaves the placement ambiguous whether the
+    // immediate readback was exact or already clamped. Only the inexact
+    // readback pins a clamp, but neither case authorizes another write.
     let third = rect(400, 300, 210, 160);
     let ambiguous = accepted(
         &mut engine,
@@ -824,7 +831,7 @@ fn float_ambiguous_third_frame_holds_across_ack() {
                 target,
                 FrameSetter::Accepted,
                 Some(source),
-                Some(third),
+                Some(if exact_readback { target } else { third }),
                 4000,
             )],
         ),
@@ -835,8 +842,9 @@ fn float_ambiguous_third_frame_holds_across_ack() {
         "ambiguous retains"
     );
     let row = row_of(&ambiguous, "win-a");
-    assert_eq!(row.frame_operation, None, "clamp withholds while held");
+    assert_eq!(row.frame_operation, None, "spent token must not reappear");
     assert_eq!(row.effective_frame, Some(target));
+    assert_eq!(engine.world.settlement.frames.is_empty(), exact_readback);
     // Ack disappears but the same third frame persists: never infer external
     // input from ambiguity. The token holds with no re-actuation.
     let (held_outcome, held_settlements) = engine.handle_report(
@@ -953,10 +961,12 @@ fn float_dpi_change_blocks_confirmation_until_fresh_evidence() {
         ),
     );
     assert_eq!(
-        row_of(&dpi_flip, "win-a").frame_operation.as_deref(),
-        Some("op-12"),
+        engine.world.settlement.retained_floats.len(),
+        1,
         "DPI-changing basis never confirms"
     );
+    assert_eq!(row_of(&dpi_flip, "win-a").frame_operation, None);
+    assert_eq!(row_of(&dpi_flip, "win-a").effective_frame, Some(target));
     // Fresh stable evidence afterwards confirms through observation alone.
     let settled = accepted(
         &mut engine,
@@ -972,11 +982,11 @@ fn float_dpi_change_blocks_confirmation_until_fresh_evidence() {
             None,
         ),
     );
-    assert_eq!(
-        row_of(&settled, "win-a").frame_operation,
-        None,
+    assert!(
+        engine.world.settlement.retained_floats.is_empty(),
         "fresh stable observation confirms"
     );
+    assert_eq!(row_of(&settled, "win-a").frame_operation, None);
 }
 
 #[test]

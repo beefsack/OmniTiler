@@ -17,11 +17,11 @@
 //! Two suppression lanes, a persistent floor, and a burst budget, all keyed
 //! by exact window lifetime:
 //!
-//! - `clamp`: an accepted setter with a corroborated synchronous mismatch
-//!   or a later mismatch after exact readback. For ordinary frame writes,
-//!   the latter must include a size change: position-only drift is not
-//!   pinned as a clamp. A clamp suppresses the identical `(desired, observed)`
-//!   pair until either side genuinely changes.
+//! - `clamp`: an accepted setter whose inexact synchronous readback matches
+//!   the resolved observed frame. An exact readback proves the write landed;
+//!   a later observation mismatch is drift, not clamp evidence, and clears
+//!   suppression instead. A clamp suppresses the identical
+//!   `(desired, observed)` pair until either side genuinely changes.
 //! - `transient`: a refused/throwing setter (or an unreadable proof).
 //!   Retried with bounded backoff (500ms doubling, capped at 5s) against
 //!   the neutral adapter clock; any change re-arms, and an unreported
@@ -143,10 +143,11 @@ pub(crate) struct FrameBurst {
 /// observation, which may still be in flight, while the readback is the
 /// synchronous post-write proof; when they disagree the staged fact owns
 /// the pair, so a premature exact readback never proves completion for a
-/// still-mismatched window. A staged fact that disagrees with an already
-/// mismatched readback does not prove a clamp for the new pair (see
-/// `consume_attempt`). `None` means unreadable evidence: the core
-/// records nothing for the attempt.
+/// still-mismatched window. A staged fact that disagrees with the readback
+/// never proves a clamp: an exact readback only proves the write landed,
+/// and a mismatched readback pins only when it matches the resolved
+/// observed frame (see `consume_attempt`). `None` means unreadable
+/// evidence: the core records nothing for the attempt.
 #[must_use]
 pub(crate) fn attempt_observed(attempt: &FrameAttemptEvidence, fact: Option<Rect>) -> Option<Rect> {
     fact.or(attempt.readback)
@@ -164,12 +165,13 @@ pub(crate) fn attempt_observed(attempt: &FrameAttemptEvidence, fact: Option<Rect
 ///   watermark (`frame_watermark_stale` in `settle_frames`);
 /// - an accepted setter with a changed DPI basis records nothing
 ///   (invalidated placement retries under fresh state);
-/// - an accepted setter with readable post-write proof and a corroborated
-///   mismatch pins the clamp lane. A changed pair after mismatched readback
-///   or position-only drift after an exact ordinary write clears pair
-///   suppression instead. The independent tiled burst budget still applies;
-///   explicit float operations keep their separate settlement behavior;
-///   an accepted setter with unreadable post-write proof is a
+/// - an accepted setter with an exact post-write readback clears pair
+///   suppression: the write landed at target, so a later staged mismatch is
+///   drift, not clamp evidence. A mismatched readback pins the clamp lane
+///   only when the resolved observed frame matches it; an inconsistent
+///   staged fact clears instead. The independent tiled burst budget still
+///   applies; explicit float operations keep their separate settlement
+///   behavior; an accepted setter with unreadable post-write proof is a
 ///   transient like any refused/throwing setter (keyed on the staged
 ///   fact), never a permanent clamp;
 /// - a refused/throwing setter (or an unreadable proof) advances the
@@ -203,15 +205,15 @@ pub(crate) fn consume_attempt(
     // Without a post-write proof, acceptance alone cannot distinguish a
     // size clamp from a setter that never landed. It rides the transient lane.
     let proven_dispatch = attempt.readback.is_some();
-    // A mismatched readback never proved a changed pair; after an exact
-    // ordinary write, position-only drift is not evidence of a size constraint.
+    // Clamp evidence needs a corroborated synchronous mismatch. An exact
+    // readback proves the write landed at target, so a later staged mismatch
+    // is drift that clears suppression rather than a stable clamp; the burst
+    // budget still bounds real fighting. A mismatched readback that matches
+    // the resolved observed frame pins below, while an inconsistent pair
+    // proves nothing and clears.
     if attempt.disposition == AttemptDisposition::Accepted
         && let Some(readback) = attempt.readback
-        && if readback == attempt.target {
-            attempt.purpose.is_layout() && observed.w == readback.w && observed.h == readback.h
-        } else {
-            observed != readback
-        }
+        && (readback == attempt.target || observed != readback)
     {
         return None;
     }
