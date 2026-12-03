@@ -475,16 +475,12 @@ impl WorldTransaction<'_> {
             return false;
         }
         let derived = self.derived_for(window);
-        if derived.hold
+        !(derived.hold
             || derived.hidden
             || derived.overlay_fullscreen
             || derived.overlay_maximized
             || derived.excluded
-            || derived.own_excluded
-        {
-            return false;
-        }
-        true
+            || derived.own_excluded)
     }
 
     /// Latest intent wins on a changed selection: drop retained active
@@ -564,10 +560,7 @@ impl WorldTransaction<'_> {
             return false;
         }
         let derived = self.derived_for(window);
-        if derived.excluded || derived.own_excluded || derived.hold || derived.hidden {
-            return false;
-        }
-        true
+        !(derived.excluded || derived.own_excluded || derived.hold || derived.hidden)
     }
 
     /// Hard per-window skip shared by the grant-time map build and the

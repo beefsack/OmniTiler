@@ -196,8 +196,8 @@ impl WorldTransaction<'_> {
         }
         // Migration-gap safety: incomplete inventory with an outstanding
         // migration touching home holds, mirroring the sweep gap fence.
-        if !self.world.staged.observation.inventory_complete
-            && self.world.settlement.retained.iter().any(|r| {
+        self.world.staged.observation.inventory_complete
+            || !self.world.settlement.retained.iter().any(|r| {
                 matches!(&r.target.kind, crate::world_report::TransferKind::Migration)
                     && (DomainKey {
                         output: r.source_output.clone(),
@@ -210,10 +210,6 @@ impl WorldTransaction<'_> {
                             ),
                         } == *home)
             })
-        {
-            return false;
-        }
-        true
     }
 
     /// Report-independent born-clear minting for the parallel v4 accepted

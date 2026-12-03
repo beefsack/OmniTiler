@@ -481,16 +481,12 @@ impl WorldTransaction<'_> {
             None => return false,
         }
         let derived = self.derived_for(window);
-        if derived.hold
+        !(derived.hold
             || derived.hidden
             || derived.overlay_fullscreen
             || derived.overlay_maximized
             || derived.excluded
-            || derived.own_excluded
-        {
-            return false;
-        }
-        true
+            || derived.own_excluded)
     }
 }
 

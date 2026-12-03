@@ -443,10 +443,7 @@ fn host_would_delete(
         .iter()
         .filter(|row| row.output.0 == output && row.existence && row.native_binding.is_some())
         .count();
-    if live_bound <= 1 {
-        return false;
-    }
-    true
+    live_bound > 1
 }
 
 #[test]

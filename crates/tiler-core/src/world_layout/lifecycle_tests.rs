@@ -240,8 +240,8 @@ fn sibling_insert_after_focus_when_axes_match() {
         assert!(r.w > 0 && r.h > 0);
         assert!(r.x >= outer.x && r.y >= outer.y);
         assert!(r.x + r.w <= outer.x + outer.w && r.y + r.h <= outer.y + outer.h);
-        for j in (i + 1)..outcome.geometry.len() {
-            assert!(!rects_intersect(&r, &outcome.geometry[j].rect), "overlap");
+        for later in &outcome.geometry[i + 1..] {
+            assert!(!rects_intersect(&r, &later.rect), "overlap");
         }
     }
 }
