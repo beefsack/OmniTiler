@@ -249,7 +249,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `kind` | `""` or ProtocolKind | empty | Empty on acceptance; refusal kind otherwise. |
 | `HostCapabilities` | `hostOwned,equalCount,birthClear` | bool | no | Existing native-domain/equal-count/automatic-birth-clear mechanisms. `equalCount` ordinarily applies to logical lengths; on the slot route it applies to pager projection lengths. |
 | | `sharedNativeRoster` | bool | no | One native desktop identity roster across outputs; ignored when hostOwned=false. Independent of `equalCount` and view-selector coupling. Does not alone enable the slot route. |
-| | `nativeSelectorScope` | `per-output/all-outputs` | no | Effective native view selector coupling, not just API availability; ignored when hostOwned=false. |
+| | `nativeSelectorScope` | `per-output/all-outputs/primary-only` | no | Effective native view selector coupling, not just API availability; ignored when hostOwned=false. Other values are invalid. |
 | | `windowSuppression` | bool | no | Independent recoverable per-window hide mechanism. |
 | | `maximize,fullscreen,nativeSticky,above,warp` | bool | no | Native state/stacking/cursor actuation support, not semantic command support or permission. |
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
@@ -272,8 +272,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 - `nativeSelectorScope:all-outputs` makes core's effective workspace mode
   `shared`, preserving the existing global-selector behavior. Retain the raw
   requested mode and diagnose an incompatible separate-output mode; adapters
-  never substitute settings or select policy. A native coupling option change
-  requires reconnect/new handshake before further world writes.
+  never substitute settings or select policy.
   KWin advertises `per-output` only when `currentDesktopForScreen` exists
   and `options.perOutputVirtualDesktops` is strictly `true`. Otherwise it
   advertises `all-outputs`, including on KWin 6.6. KWin option notifications
@@ -282,6 +281,11 @@ identical bare ID in a Desktop position remains a Desktop ID.
   On newer KWin, shared actuation also requires a readable `false`; an
   unreadable option does not prove a global switch. The 6.6 shared setter
   remains available without the option.
+- `nativeSelectorScope:primary-only` means native workspace switching acts on
+  the primary output; each secondary output keeps one static workspace
+  ([D5.2](../decisions/workspaces.md#workspace-scope-vocabulary)).
+- A change to native selector coupling requires a new handshake before further
+  world writes ([D5.2](../decisions/contract.md#host-capabilities-and-settings)).
 - `above:false` forbids persistent project stacking targets; `warp:false`
   forbids any non-null `warpRequest`, even when cursorWarp is requested, and
   such hosts emit and accept only `null`. Read-only
@@ -342,7 +346,10 @@ identical bare ID in a Desktop position remains a Desktop ID.
 
 - A valid requested separate-output `mode` with native all-output selectors
   receives `unsupported-mode`; core uses effective shared behavior without
-  replacing the raw setting. `cursorWarp:true` with `warp:false` receives
+  replacing the raw setting. With host-owned `primary-only`, a requested
+  `shared` or `global-unique` mode similarly receives `unsupported-mode` and
+  uses effective `per-output-local` ([tentative D5.2 decision](../decisions.md#tentative-decisions)).
+  `cursorWarp:true` with `warp:false` receives
   `unsupported-capability`; retain the setting but authorize no warp. These
   diagnostics do not refuse startup or valid siblings. Existing validation and
   restart-required diagnostics take precedence for the same field, so there
