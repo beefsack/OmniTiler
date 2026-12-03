@@ -31,7 +31,8 @@ use crate::world_engine::{
 };
 use crate::world_layout::{LayoutFailure, WorkspaceMigrationFailure, WorkspaceSwapSide};
 use crate::world_report::{
-    CommandResult, OneShotEffect, SendSource, TransferKind, TransferTarget, WorldCommand,
+    CommandResult, FocusDirectionalSubject, OneShotEffect, SendSource, TransferKind,
+    TransferTarget, WorldCommand,
 };
 
 impl WorldTransaction<'_> {
@@ -76,7 +77,9 @@ impl WorldTransaction<'_> {
     /// carries the pre-execution resolved window only when the original
     /// command carried `CurrentFocus`; `from_current_focus` preserves the
     /// settled-native maximize focus-gate bypass only for execution-time
-    /// maximize requests.
+    /// maximize requests. A directional `CurrentFocus` authoritatively
+    /// resolved to `NoFocus` is the only carry-less subject allowed to
+    /// execute.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_resolved_command(
         &mut self,
@@ -89,7 +92,16 @@ impl WorldTransaction<'_> {
         frozen_send_source: Option<OutputId>,
         frozen_migration_source: Option<(OutputId, String)>,
     ) -> CommandApplied {
-        if from_current_focus && resolved_focus.is_none() {
+        if from_current_focus
+            && resolved_focus.is_none()
+            && !matches!(
+                command,
+                WorldCommand::FocusDirectional {
+                    window: FocusDirectionalSubject::NoFocus,
+                    ..
+                }
+            )
+        {
             return CommandApplied::Rejected {
                 kind: KIND_FOCUS,
                 message: MSG_FOCUS,

@@ -70,6 +70,9 @@ pub(crate) struct StagedObservation {
     pub(crate) warp_spent: Option<String>,
     pub(crate) cursor_hit: Option<WindowId>,
     pub(crate) focused_global: String,
+    /// Provenance of `focused_global`: `true` plus empty is positively
+    /// known no-client; `false` requires empty and means unknown.
+    pub(crate) foreground_known: bool,
     pub(crate) action_foreground: Option<OutputId>,
     pub(crate) action_cached: Option<OutputId>,
     pub(crate) action_outputs: Vec<OutputId>,

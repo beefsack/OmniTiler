@@ -4,7 +4,7 @@
 use crate::directional::WindowId;
 use crate::gesture::GestureSettled;
 use crate::world_engine::ExcludedIntent;
-use crate::world_report::WorldCommand;
+use crate::world_report::{FocusDirectionalSubject, WorldCommand};
 use crate::world_staged::{RawRouting, StagedObservation};
 use crate::world_transaction::WorldTransaction;
 
@@ -367,12 +367,15 @@ impl WorldTransaction<'_> {
 
     /// Resolve one command to its pre-execution subject and bookkeeping
     /// identity once per command: a `CurrentFocus` command resolves
-    /// `execution_subject()` into `(Some(window), Cow::Owned(resolved))`
-    /// (or `(None, Cow::Borrowed(command))` when no canonical focus is
-    /// available, preserving the original command for diagnostics/bookkeeping);
-    /// already-explicit commands return `(None, Cow::Borrowed(command))`
-    /// with zero cloning. Call BEFORE execution: the subject is the
-    /// pre-execution slot, never focus after the action.
+    /// `execution_subject()` into `(Some(window), Cow::Owned(resolved))`.
+    /// A directional `CurrentFocus` whose subject is authoritatively
+    /// windowless resolves to the existing explicit `NoFocus` route; every
+    /// other empty subject returns `(None, Cow::Borrowed(command))`,
+    /// preserving the original command for diagnostics/bookkeeping and the
+    /// existing refusal. Already-explicit commands return
+    /// `(None, Cow::Borrowed(command))` with zero cloning. Call BEFORE
+    /// execution: the subject is the pre-execution slot, never focus after
+    /// the action.
     pub(crate) fn resolve_command_subject<'a>(
         &self,
         command: &'a WorldCommand,
@@ -382,6 +385,20 @@ impl WorldTransaction<'_> {
                 && let Some(resolved) = command.resolve_current_focus(window.clone())
             {
                 return (Some(window), std::borrow::Cow::Owned(resolved));
+            }
+            if let WorldCommand::FocusDirectional {
+                window: FocusDirectionalSubject::CurrentFocus,
+                direction,
+            } = command
+                && self.authoritative_windowless_directional_focus()
+            {
+                return (
+                    None,
+                    std::borrow::Cow::Owned(WorldCommand::FocusDirectional {
+                        window: FocusDirectionalSubject::NoFocus,
+                        direction: *direction,
+                    }),
+                );
             }
             return (None, std::borrow::Cow::Borrowed(command));
         }

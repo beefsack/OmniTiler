@@ -14,8 +14,9 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, CommandResult, PresentationIngressV4, PresentationRowV4, ScreenReport,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReportV4,
+    CommandRejectKind, CommandResult, FocusDirectionalSubject, PresentationIngressV4,
+    PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand,
+    WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -249,6 +250,55 @@ fn no_focus_command(direction: &str) -> WorldCommand {
     }
 }
 
+fn current_focus_command(direction: &str) -> WorldCommand {
+    WorldCommand::FocusDirectional {
+        window: crate::world_report::FocusDirectionalSubject::CurrentFocus,
+        direction: crate::directional::Direction::parse_wire(direction).expect("direction"),
+    }
+}
+
+/// The two subjects that share the explicit no-focus route: explicit
+/// `NoFocus` keeps its unknown-foreground fixture, while `CurrentFocus`
+/// must first be proven authoritatively windowless.
+#[derive(Clone, Copy, Debug)]
+enum FocusRoute {
+    ExplicitNoFocus,
+    AuthoritativeCurrentFocus,
+}
+
+const FOCUS_ROUTES: [FocusRoute; 2] = [
+    FocusRoute::ExplicitNoFocus,
+    FocusRoute::AuthoritativeCurrentFocus,
+];
+
+impl FocusRoute {
+    fn command(self, direction: &str) -> WorldCommand {
+        match self {
+            Self::ExplicitNoFocus => no_focus_command(direction),
+            Self::AuthoritativeCurrentFocus => current_focus_command(direction),
+        }
+    }
+
+    fn prepare(self, report: WorldReportV4) -> WorldReportV4 {
+        match self {
+            Self::ExplicitNoFocus => report,
+            Self::AuthoritativeCurrentFocus => proven_no_focus(report),
+        }
+    }
+}
+
+/// Mark an empty global focus read as positively known no-client
+/// (`foreground_known`), the only state that authoritatively proves that no
+/// window owns keyboard focus.
+fn proven_no_focus(mut report: WorldReportV4) -> WorldReportV4 {
+    assert!(
+        report.focused_global.is_empty(),
+        "proven no-focus requires an empty global focus read"
+    );
+    report.foreground_known = true;
+    report
+}
+
 fn retained_outcome(
     settlements: &[crate::world_report::BatchSettlement],
 ) -> (String, Option<String>) {
@@ -321,24 +371,179 @@ fn seeded_history() -> WorldEngine {
             None,
         ),
     );
-    // Host-caused focus loss: no command, no focused window.
+    // Host-caused focus loss: no command, positively known no-client.
     let loss = accepted(
         &mut engine,
-        &report(4, screens, windows(), vec![], "", None, None, None, None),
+        &proven_no_focus(report(
+            4,
+            screens,
+            windows(),
+            vec![],
+            "",
+            None,
+            None,
+            None,
+            None,
+        )),
     );
     assert!(loss.focus_request.is_none());
     engine
 }
 
+/// Resolver-level table: the authoritative baseline maps literal
+/// `CurrentFocus` to `NoFocus`, and flipping exactly one retained fact
+/// leaves the original `CurrentFocus` unresolved, except a logical cursor
+/// which resolves to its explicit window.
+#[test]
+fn authoritative_windowless_resolution_flips_each_guard_term() {
+    #[derive(Clone, Copy, Debug)]
+    enum Expected {
+        NoFocus,
+        CurrentFocus,
+        Window(&'static str),
+    }
+
+    type Setup = fn(&mut WorldEngine);
+    let cases: [(&str, Setup, Expected); 7] = [
+        ("authoritative baseline", |_| {}, Expected::NoFocus),
+        (
+            "logical focus cursor",
+            |engine| {
+                engine.tx(|tx| {
+                    tx.world.focus.logical_focus_cursor = Some(WindowId("win-a1".to_owned()));
+                });
+            },
+            Expected::Window("win-a1"),
+        ),
+        (
+            "same-batch focus issuance",
+            |engine| {
+                engine.tx(|tx| tx.world.staged.batch_focus_issued = true);
+            },
+            Expected::CurrentFocus,
+        ),
+        (
+            "retained pending focus",
+            |engine| {
+                engine.tx(|tx| {
+                    tx.world.focus.pending_focus = Some(crate::world_close_focus::PendingFocus {
+                        id: "focus-pending".to_owned(),
+                        target: WindowId("win-b1".to_owned()),
+                        output: OutputId("out-b".to_owned()),
+                        workspace: "workspace-b".to_owned(),
+                        issued_revision: 1,
+                        cause: crate::world_report::FocusRequestCause::ExplicitCommand,
+                        cmd_seq: Some(1),
+                        after_shown: None,
+                        feedback: None,
+                    });
+                });
+            },
+            Expected::CurrentFocus,
+        ),
+        (
+            "nonempty global focus",
+            |engine| {
+                engine.tx(|tx| {
+                    std::sync::Arc::make_mut(&mut tx.world.staged.observation).focused_global =
+                        "win-ghost".to_owned();
+                });
+            },
+            Expected::CurrentFocus,
+        ),
+        (
+            "unknown foreground provenance",
+            |engine| {
+                engine.tx(|tx| {
+                    std::sync::Arc::make_mut(&mut tx.world.staged.observation).foreground_known =
+                        false;
+                });
+            },
+            Expected::CurrentFocus,
+        ),
+        (
+            "incomplete inventory",
+            |engine| {
+                engine.tx(|tx| {
+                    std::sync::Arc::make_mut(&mut tx.world.staged.observation).inventory_complete =
+                        false;
+                });
+            },
+            Expected::CurrentFocus,
+        ),
+    ];
+
+    for (case, setup, expected) in cases {
+        let mut engine = seeded_history();
+        setup(&mut engine);
+        let command = current_focus_command("right");
+        let (focus, resolved) = engine.tx_ro(|tx| {
+            let (focus, resolved) = tx.resolve_command_subject(&command);
+            (focus, resolved.into_owned())
+        });
+        match expected {
+            Expected::NoFocus => {
+                assert!(focus.is_none(), "{case}: unexpected resolved window");
+                assert!(
+                    matches!(
+                        &resolved,
+                        WorldCommand::FocusDirectional {
+                            window: FocusDirectionalSubject::NoFocus,
+                            direction: Direction::Right,
+                        }
+                    ),
+                    "{case}: expected literal NoFocus, got {resolved:?}"
+                );
+            }
+            Expected::CurrentFocus => {
+                assert!(focus.is_none(), "{case}: unexpected resolved window");
+                assert!(
+                    matches!(
+                        &resolved,
+                        WorldCommand::FocusDirectional {
+                            window: FocusDirectionalSubject::CurrentFocus,
+                            direction: Direction::Right,
+                        }
+                    ),
+                    "{case}: expected unresolved CurrentFocus, got {resolved:?}"
+                );
+            }
+            Expected::Window(window) => {
+                assert_eq!(
+                    focus.as_ref().map(|id| id.0.as_str()),
+                    Some(window),
+                    "{case}: cursor subject"
+                );
+                assert!(
+                    matches!(
+                        &resolved,
+                        WorldCommand::FocusDirectional {
+                            window: FocusDirectionalSubject::Window(id),
+                            direction: Direction::Right,
+                        } if id.0.as_str() == window
+                    ),
+                    "{case}: expected resolved Window({window}), got {resolved:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn no_focus_crosses_occupied_origin_to_existing_selection() {
+    for route in FOCUS_ROUTES {
+        occupied_origin_route(route);
+    }
+}
+
+fn occupied_origin_route(route: FocusRoute) {
     // Occupied source with two windows: tall facts admit stacked, so
     // both destination leaves touch the Right entry edge and the seeded
     // MRU leaf (win-b2) wins. Never a current-workspace window.
     let mut engine = seeded_history();
     let (reply, settlements) = accepted_with_settlements(
         &mut engine,
-        &report(
+        &route.prepare(report(
             5,
             side_by_side(),
             vec![
@@ -350,10 +555,10 @@ fn no_focus_crosses_occupied_origin_to_existing_selection() {
             vec![],
             "",
             Some(11),
-            Some(no_focus_command("right")),
+            Some(route.command("right")),
             Some("out-a"),
             None,
-        ),
+        )),
     );
     let request = reply
         .focus_request
@@ -382,6 +587,12 @@ fn no_focus_crosses_occupied_origin_to_existing_selection() {
 
 #[test]
 fn no_focus_crosses_empty_origin() {
+    for route in FOCUS_ROUTES {
+        empty_origin_route(route);
+    }
+}
+
+fn empty_origin_route(route: FocusRoute) {
     // Empty source workspace: no local subject exists, yet the adjacent
     // output's selection is still reached.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
@@ -402,17 +613,17 @@ fn no_focus_crosses_empty_origin() {
     );
     let reply = accepted(
         &mut engine,
-        &report(
+        &route.prepare(report(
             2,
             screens,
             vec![fact("win-b1", "out-b", 810)],
             vec![],
             "",
             Some(11),
-            Some(no_focus_command("right")),
+            Some(route.command("right")),
             Some("out-a"),
             None,
-        ),
+        )),
     );
     let request = reply
         .focus_request
@@ -746,6 +957,12 @@ fn no_focus_resolves_source_from_cursor_when_foreground_unknown() {
 
 #[test]
 fn no_focus_without_adjacent_output_is_noop() {
+    for route in FOCUS_ROUTES {
+        without_adjacent_output_route(route);
+    }
+}
+
+fn without_adjacent_output_route(route: FocusRoute) {
     // Single output: no strict neighbor, so no effect and no
     // current-workspace pick.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
@@ -766,17 +983,17 @@ fn no_focus_without_adjacent_output_is_noop() {
     );
     let (reply, settlements) = accepted_with_settlements(
         &mut engine,
-        &report(
+        &route.prepare(report(
             2,
             screens,
             vec![fact("win-a1", "out-a", 10), fact("win-a2", "out-a", 100)],
             vec![],
             "",
             Some(11),
-            Some(no_focus_command("right")),
+            Some(route.command("right")),
             Some("out-a"),
             None,
-        ),
+        )),
     );
     assert!(reply.focus_request.is_none());
     assert_eq!(
@@ -1071,6 +1288,12 @@ fn host_focus_loss_observation_emits_no_focus() {
 
 #[test]
 fn no_focus_floating_source_stops_navigation() {
+    for route in FOCUS_ROUTES {
+        floating_source_route(route);
+    }
+}
+
+fn floating_source_route(route: FocusRoute) {
     // A floating current workspace stops directional navigation like the
     // subject path: same refusal vocabulary, no crossing.
     let mut engine = seeded_history();
@@ -1100,7 +1323,7 @@ fn no_focus_floating_source_stops_navigation() {
     );
     let (reply, settlements) = accepted_with_settlements(
         &mut engine,
-        &report(
+        &route.prepare(report(
             6,
             side_by_side(),
             vec![
@@ -1112,10 +1335,10 @@ fn no_focus_floating_source_stops_navigation() {
             vec![],
             "",
             Some(12),
-            Some(no_focus_command("right")),
+            Some(route.command("right")),
             Some("out-a"),
             None,
-        ),
+        )),
     );
     assert!(reply.focus_request.is_none());
     assert_eq!(settlements.len(), 1);
@@ -1188,6 +1411,12 @@ fn no_focus_floating_destination_is_noop() {
 
 #[test]
 fn no_focus_unreadable_source_refuses() {
+    for route in FOCUS_ROUTES {
+        unreadable_source_route(route);
+    }
+}
+
+fn unreadable_source_route(route: FocusRoute) {
     // An unreadable current workspace never authorizes a crossing: refuse
     // with the operation vocabulary and no mutation.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
@@ -1210,7 +1439,7 @@ fn no_focus_unreadable_source_refuses() {
         ),
     );
     let revision_before = engine.state_revision();
-    let report = report(
+    let probe = route.prepare(report(
         2,
         screens,
         vec![
@@ -1220,11 +1449,11 @@ fn no_focus_unreadable_source_refuses() {
         vec![],
         "",
         Some(11),
-        Some(no_focus_command("right")),
+        Some(route.command("right")),
         Some("out-a"),
         None,
-    );
-    match engine.handle_report(&report, &[]) {
+    ));
+    match engine.handle_report(&probe, &[]) {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(

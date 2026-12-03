@@ -235,6 +235,7 @@ impl WorldEngine {
             warp_spent: report.warp_spent.clone(),
             cursor_hit: report.cursor_hit.clone(),
             focused_global: report.focused_global.clone(),
+            foreground_known: report.foreground_known,
             action_foreground: report.action_foreground.clone(),
             action_cached: report.action_cached.clone(),
             action_outputs: report.action_outputs.clone(),

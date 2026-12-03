@@ -382,6 +382,22 @@ impl WorldTransaction<'_> {
         self.observed_focus_subject()
     }
 
+    /// True only when every retained and observed focus fact proves there
+    /// is no keyboard subject: no logical execution cursor, no same-batch
+    /// focus issuance, no retained request, an empty global focus read
+    /// whose `foreground_known` provenance proves no client, and complete
+    /// inventory. Directional `CurrentFocus` may use the explicit
+    /// `NoFocus` route only under this conjunction; any other empty
+    /// execution subject keeps its prior refusal.
+    pub(crate) fn authoritative_windowless_directional_focus(&self) -> bool {
+        self.world.focus.logical_focus_cursor.is_none()
+            && !self.world.staged.batch_focus_issued
+            && self.world.focus.pending_focus.is_none()
+            && self.world.staged.observation.focused_global.is_empty()
+            && self.world.staged.observation.foreground_known
+            && self.world.staged.observation.inventory_complete
+    }
+
     /// Resolve only a live bound observation; no fallback to logical history.
     fn observed_focus_subject(&self) -> Option<WindowId> {
         let observed = &self.world.staged.observation.focused_global;
