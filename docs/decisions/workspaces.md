@@ -40,6 +40,7 @@
 - Assumes / revisit if: native delivery and equivalent reference-WM receipt protocols remain TBD; revisit if observed-arrival completion ever hides a genuine wrong-desktop landing.
 - Status: active, 2026-11-06; observed-arrival `switchSettled` completion approved 2026-12-02 (D2.2).
 - Evidence: [discriminator](../spec/reference-outcomes.md#selection-accounting-without-logical-echoes), [contract](../porting/world-contract.md#normative-apply-rule).
+- [Private KWin evidence](https://github.com/beefsack/OmniTiler/blob/cca371e9c14ebfb2ba6ab0a911aa62dbe1885f2e/docs/changes/settlement-convergence-simplification.md#implementation-evidence): after dropping the issuing publication, a later correlated member move still reached `switchSettled` `complete/proven`, with no failed members or fallback.
 
 ### Capacity hold and best-effort policy
 - Decision: Preserve topology when projection cannot allocate positive extents after gaps, using narrow recoverable `constraint-clamp` hold with complete held-lifetime rows; unaffected domains continue. Keep classification in one replaceable core policy location. No admission fallback is implied by this hold; see [layout and admission](layout-and-admission.md).
