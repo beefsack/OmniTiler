@@ -41,6 +41,7 @@ fn enter_suspend(
 ) {
     if !state.suspended {
         state.suspended = true;
+        super::observe::set_location_snapshot_suspended(true);
         state.suspended_limited = limited;
         state.snap_advance = None;
         // Monotonic suspend start for the resume elapsed timing below;
@@ -518,6 +519,7 @@ pub(super) fn run_active_tick(
     if state.suspended {
         let was_limited = state.suspended_limited;
         state.suspended = false;
+        super::observe::set_location_snapshot_suspended(false);
         state.suspended_limited = false;
         // Resume re-arms the cursor-motion tap when still wanted; motion
         // that arrived while parked never wakes.

@@ -55,7 +55,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 
 - **Windows P0s**:
   - `[host: windows]` Fix 1000 Hz `WM_INPUT` (`RIDEV_INPUTSINK`) owner-thread wake + `SHAppBarMessage` + `OpenProcess` storm on game PIDs (`ffi/tray.rs`, `observe.rs`, `run_loop.rs`, `pager_host.rs`).
-  - `[host: windows]` Skip `EVENT_OBJECT_LOCATIONCHANGE` `snapshot_delivery` (`GetPropW`) when `--trace` is off and short-circuit while suspended.
   - `[host: windows]` Reconcile `SendInput(0xE8)` per [anti-cheat limits](decisions/gaming.md#anti-cheat-mechanism-limits) (`D4.1`): eliminate `prime_foreground_key(0xE8)` or prove and narrowly allow its retry-only call after failed `SetForegroundWindow`; ordinary focus switches must emit zero `SendInput`. Delete both D4.1 G1-A baseline entries.
   - `[host: windows]` Replace the production `WH_MOUSE_LL` hook with a protocol-compliant motion source while preserving cursor-wake behavior; delete its G1-A baseline entry.
   - `[host: windows]` Restrict production `OpenProcess` access to `PROCESS_QUERY_LIMITED_INFORMATION` per G1-A, separating or replacing wait/terminate handling as needed; delete the G1-A baseline entries.

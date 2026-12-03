@@ -501,12 +501,23 @@ fn snapshot_delivery(event: u32, hwnd_u64: u64) -> DeliverySnapshot {
     }
 }
 
+thread_local! {
+    // The owner updates this at its fullscreen suspension transitions.
+    // Out-of-context callbacks read it on the same installing thread.
+    static LOCATION_SNAPSHOT_SUSPENDED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn set_location_snapshot_suspended(suspended: bool) {
+    LOCATION_SNAPSHOT_SUSPENDED.set(suspended);
+}
+
 /// Owner-loop hook-event sink: the `extern` trampoline lives in
 /// `crate::ffi` and forwards here; this filtering (which edges become
 /// wakes, event-time cursor/sequence capture) is unchanged policy.
 pub(super) struct LoopEventSink;
 
-/// Selected only for trace runs; the default sink has no diagnostic branch.
+/// Selected only for trace runs; the default sink takes no delivery snapshot.
 pub(super) struct JourneyEventSink;
 
 impl crate::ffi::WinEventSink for JourneyEventSink {
@@ -517,13 +528,23 @@ impl crate::ffi::WinEventSink for JourneyEventSink {
             record_journey(ev.hwnd, ev.event, ev.thread, ev.time);
         }
         if !is_switch_event(ev.event) {
-            LoopEventSink.on_win_event(ev);
+            LoopEventSink::dispatch(ev, true, snapshot_delivery);
         }
     }
 }
 
 impl crate::ffi::WinEventSink for LoopEventSink {
     fn on_win_event(&self, ev: crate::ffi::WinEvent) {
+        Self::dispatch(ev, false, snapshot_delivery);
+    }
+}
+
+impl LoopEventSink {
+    fn dispatch(
+        ev: crate::ffi::WinEvent,
+        trace: bool,
+        snapshot: impl FnOnce(u32, u64) -> DeliverySnapshot,
+    ) {
         if ev.event == EVENT_SYSTEM_MOVESIZESTART {
             // Event-time Esc sequence sampled directly from the shared atomic
             // clock, so a physical Esc between the real START and the owner
@@ -554,8 +575,16 @@ impl crate::ffi::WinEventSink for LoopEventSink {
             if matches!(cause, HookCause::Visibility) {
                 bump_visibility_generation();
             }
-            let hwnd_u64 = ev.hwnd;
-            let delivery = snapshot_delivery(ev.event, hwnd_u64);
+            // Only short-circuit diagnostics. A fullscreen foreground can
+            // resize without changing focus, so keep its ordinary wake:
+            // the owner needs to recheck whether fullscreen still blocks.
+            let delivery = if trace
+                && (ev.event != EVENT_OBJECT_LOCATIONCHANGE || !LOCATION_SNAPSHOT_SUSPENDED.get())
+            {
+                snapshot(ev.event, ev.hwnd)
+            } else {
+                DeliverySnapshot::Unknown
+            };
             push_hook(HookEvent::Wake(WakeEdge {
                 hwnd: ev.hwnd as isize,
                 cause,
@@ -1627,6 +1656,49 @@ mod cause_tests {
         assert!(hook_edges_pending(), "diag peek must not drain");
         assert_eq!(hook_cause_summary(), vec![("other", 10)]);
         clear_queue();
+    }
+
+    #[test]
+    fn location_callback_snapshots_only_when_tracing_and_not_suspended() {
+        clear_queue();
+        let event = crate::ffi::WinEvent {
+            event: EVENT_OBJECT_LOCATIONCHANGE,
+            hwnd: 42,
+            id_object: OBJID_WINDOW,
+            thread: 11,
+            time: 12,
+        };
+        let captured = DeliverySnapshot::DeliveryRead {
+            pid: Some(400),
+            tag: Some("tag-f".to_string()),
+        };
+        let mut calls = 0;
+        for (trace, suspended, expect_capture) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            set_location_snapshot_suspended(suspended);
+            LoopEventSink::dispatch(event, trace, |kind, hwnd| {
+                assert_eq!((kind, hwnd), (EVENT_OBJECT_LOCATIONCHANGE, 42));
+                calls += 1;
+                captured.clone()
+            });
+            let HookEvent::Wake(edge) = hook_queue().lock().unwrap().pop().unwrap() else {
+                panic!("location must remain a product wake");
+            };
+            assert_eq!(edge.kind_str(), "location");
+            assert_eq!((edge.hwnd, edge.thread, edge.time), (42, 11, 12));
+            assert_eq!(
+                edge.delivery,
+                if expect_capture {
+                    captured.clone()
+                } else {
+                    DeliverySnapshot::Unknown
+                }
+            );
+            assert_eq!(calls, i32::from(expect_capture));
+        }
     }
 
     #[test]

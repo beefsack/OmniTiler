@@ -425,6 +425,7 @@ pub(super) fn run_tile_loop(
     // The `extern` trampoline lives in `crate::ffi`; the safe sink below
     // carries the unchanged hook-queue policy. Guards unhook on drop, so a
     // failed install cleans up simply by returning.
+    super::observe::set_location_snapshot_suspended(false);
     crate::ffi::set_win_event_sink(if trace {
         std::sync::Arc::new(super::observe::JourneyEventSink)
     } else {
@@ -849,6 +850,7 @@ pub(super) fn run_tile_loop(
         let initial_limited = is_limited_fullscreen(&initial_suspend) && initial_fg != 0;
         if initial_suspend.veto.block {
             state.suspended = true;
+            super::observe::set_location_snapshot_suspended(true);
             state.suspended_limited = initial_limited;
             state.snap_advance = None;
             state.suspend_started = Some(Instant::now());
