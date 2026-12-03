@@ -970,20 +970,7 @@ impl WorldTransaction<'_> {
                 .cloned()
                 .collect();
             for window in exceptions {
-                let in_flight =
-                    self.world
-                        .settlement
-                        .retained
-                        .iter()
-                        .any(|r| match &r.target.kind {
-                            TransferKind::Window(w) => w == &window,
-                            TransferKind::Migration => {
-                                r.target.target_output == key.output
-                                    && r.target.target_workspace == key.workspace.0
-                                    && r.members.iter().any(|m| m == &window)
-                            }
-                            TransferKind::View => false,
-                        });
+                let in_flight = self.exception_transfer_in_flight(&key, &window);
                 emitted.insert(window.0.clone());
                 // Explicit retained float target, if outstanding: the row
                 // carries the stable property operation id so the adapter

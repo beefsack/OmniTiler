@@ -423,6 +423,9 @@ impl WorldTransaction<'_> {
                 .settlement
                 .retained_floats
                 .retain(|held| held.window != *window);
+            if !was && derived.floating {
+                self.reset_frame_burst(window);
+            }
             self.world.runtime.composed_maximized.insert(window.clone());
             self.world.command_result = Some(CommandResult::Maximize {
                 window: window.clone(),
@@ -507,6 +510,9 @@ impl WorldTransaction<'_> {
                 .settlement
                 .retained_floats
                 .retain(|held| held.window != *window);
+            if derived.floating {
+                self.reset_frame_burst(window);
+            }
             self.world.runtime.composed_maximized.insert(window.clone());
         }
         self.world.command_result = Some(CommandResult::Maximize {

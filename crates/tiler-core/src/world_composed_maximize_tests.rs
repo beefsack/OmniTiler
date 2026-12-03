@@ -946,6 +946,85 @@ fn composed_float_suppressed_pair_holds_clamp_without_retry() {
     );
 }
 
+#[test]
+fn composed_float_exact_readback_then_shrink_spends_burst_budget() {
+    let mut engine = engine();
+    let facts = || vec![cfact("win-a", "out-a", 0)];
+    let window = WindowId("win-a".to_owned());
+    accepted(&mut engine, &bootstrap(1, facts(), "win-a"));
+    accepted(
+        &mut engine,
+        &cmd(2, 1, facts(), "win-a", toggle_float("win-a")),
+    );
+    let composed = accepted(&mut engine, &cmd(3, 2, facts(), "win-a", toggle("win-a")));
+    let row = desire(&composed, "win-a");
+    assert!(row.floating);
+    assert_eq!(row.frame_authority, ScopeAuthority::Controlled);
+    let target = row.effective_frame.expect("composed frame");
+    for (seq, clock, width_delta) in [
+        (4, 1000, -100),
+        (5, 1100, -120),
+        (6, 1200, -140),
+        (7, 1800, 20),
+        (8, 1900, -150),
+    ] {
+        let mut facts = facts();
+        facts[0].rect = Some(Rect {
+            w: target.w + width_delta,
+            ..target
+        });
+        let mut report = bootstrap(seq, facts, "win-a");
+        report.monotonic_ms = clock;
+        if seq != 6 {
+            report.frames.push(FrameAttempt {
+                window: window.clone(),
+                target,
+                disposition: FrameSetter::Accepted,
+                readback: Some(target),
+                dpi_before: None,
+                dpi_after: None,
+                attempt_id: seq,
+                attempt_ms: Some(report.monotonic_ms),
+                purpose: crate::world_report::FramePurpose::Layout,
+            });
+        }
+        let reply = accepted(&mut engine, &report);
+        let row = desire(&reply, "win-a");
+        assert_eq!(row.effective_frame, Some(target));
+        assert_eq!(
+            row.frame_authority,
+            if matches!(seq, 4 | 7) {
+                ScopeAuthority::Controlled
+            } else {
+                ScopeAuthority::Hold(crate::world_report::HoldReason::ConstraintClamp)
+            },
+            "the second correction exhausts the burst; only a quiet gap re-arms it (seq {seq})"
+        );
+        assert!(!engine.world.settlement.frames.contains_key(&window));
+        assert!(!engine.world.settlement.learned_mins.contains_key(&window));
+    }
+    // An explicit off/on cycle starts a new overlay even at the same work area.
+    let mut drifted = facts();
+    drifted[0].rect = Some(Rect {
+        w: target.w - 150,
+        ..target
+    });
+    let cleared = accepted(
+        &mut engine,
+        &cmd(9, 3, drifted.clone(), "win-a", toggle("win-a")),
+    );
+    assert_eq!(
+        desire(&cleared, "win-a").frame_authority,
+        ScopeAuthority::Untouched
+    );
+    let recomposed = accepted(&mut engine, &cmd(10, 4, drifted, "win-a", toggle("win-a")));
+    assert_eq!(desire(&recomposed, "win-a").effective_frame, Some(target));
+    assert_eq!(
+        desire(&recomposed, "win-a").frame_authority,
+        ScopeAuthority::Controlled
+    );
+}
+
 fn fullscreen_revision(engine: &WorldEngine, window: &str) -> u64 {
     engine
         .world

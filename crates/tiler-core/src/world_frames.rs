@@ -38,7 +38,8 @@
 //!   target echoes never reset the count. Unreadable, minimized, or missing
 //!   facts break continuity without spending budget, and a zero clock never
 //!   time-rearms, so a resume from an observation gap can never reset the
-//!   count. Tiled rows only; the float token path never consults it.
+//!   count. Covers tiled rows and active composed float frames, never
+//!   explicit float-placement tokens.
 //!
 //! Evidence rules: unreadable evidence, minimized lifetimes, unknown
 //! lifetimes, and explicit closes record nothing. Unknown DPI on either
@@ -55,11 +56,14 @@
 use crate::bounds::GEOMETRY_BOUND;
 use crate::directional::WindowId;
 use crate::geometry::Rect;
+use crate::session::DomainKey;
 use crate::size_hints::WindowSizeHints;
+use crate::window_classify::ClassifiedWindow;
 use crate::world_attempts::{
     AttemptDisposition, FrameAttemptEvidence, PropertyAttempt, frame_watermark_stale,
     retain_frame_watermark,
 };
+use crate::world_report::{FramePurpose, TilingMode, TransferKind, WindowFact};
 use crate::world_transaction::WorldTransaction;
 
 #[cfg(test)]
@@ -325,13 +329,11 @@ impl WorldTransaction<'_> {
         out
     }
 
-    /// Shared row eligibility for learning and counter-evidence: a readable
-    /// fact on a genuinely controlled tiled row under complete inventory
-    /// without a gesture barrier. Vetoes minimized, floating, fullscreen,
-    /// maximized, fit-excluded, sticky and fixed-auto/suppress flags, plus
-    /// missing/unreadable facts, unknown homing, unreadable domains and
-    /// floating tiling modes. Neither growth nor DPI is judged here.
-    fn eligible_fact(&self, window: &WindowId) -> Option<Rect> {
+    /// Common evidence used by tiled learning and layout burst accounting.
+    fn readable_frame(
+        &self,
+        window: &WindowId,
+    ) -> Option<(&WindowFact, &DomainKey, ClassifiedWindow)> {
         if !self.world.staged.observation.inventory_complete || self.world.staged.gesture_barrier {
             return None;
         }
@@ -340,16 +342,11 @@ impl WorldTransaction<'_> {
         if derived.hidden
             || derived.hold
             || derived.excluded
-            || derived.floating
             || derived.overlay_fullscreen
             || derived.overlay_maximized
         {
             return None;
         }
-        if derived.fit_excluded || derived.sticky || derived.fixed_auto || derived.fixed_suppress {
-            return None;
-        }
-        let rect = fact.rect?;
         let key = self.world.staged.homing.get(window)?;
         let domain = self
             .world
@@ -365,11 +362,68 @@ impl WorldTransaction<'_> {
             .workspace
             .tiling
             .get(key)
-            .is_some_and(|mode| *mode != crate::world_report::TilingMode::Tiled)
+            .is_some_and(|mode| *mode != TilingMode::Tiled)
         {
             return None;
         }
-        Some(rect)
+        Some((fact, key, derived))
+    }
+
+    fn eligible_tiled_frame(derived: ClassifiedWindow) -> bool {
+        !derived.floating
+            && !derived.fit_excluded
+            && !derived.sticky
+            && !derived.fixed_auto
+            && !derived.fixed_suppress
+    }
+
+    /// Tiled learning and counter-evidence exclude every float base.
+    fn eligible_fact(&self, window: &WindowId) -> Option<Rect> {
+        let (fact, _, derived) = self.readable_frame(window)?;
+        if !Self::eligible_tiled_frame(derived) {
+            return None;
+        }
+        fact.rect
+    }
+
+    /// Unlike learning, the burst budget also protects a float's owned
+    /// work-area overlay. Use current staging here: the publish-time scope
+    /// maps have not been rebuilt when frame attempts settle.
+    fn burst_fact(&self, window: &WindowId, target: Rect) -> Option<Rect> {
+        let (fact, key, derived) = self.readable_frame(window)?;
+        let rect = fact.rect?;
+        if Self::eligible_tiled_frame(derived) {
+            return Some(rect);
+        }
+        let active_float = self.world.runtime.composed_maximized.contains(window)
+            && !self
+                .connection
+                .capabilities()
+                .is_some_and(|caps| caps.maximize)
+            && self.world.layout().exception_record(key, window).is_some()
+            && fact.fullscreen == Some(false)
+            && fact.hints.is_some()
+            && !self.fullscreen_entry_pending(window)
+            && !self.exception_transfer_in_flight(key, window)
+            && self.composed_work_area(&key.output) == Some(target);
+        active_float.then_some(rect)
+    }
+
+    /// Membership transfers fence exception frame writes.
+    pub(crate) fn exception_transfer_in_flight(&self, key: &DomainKey, window: &WindowId) -> bool {
+        self.world
+            .settlement
+            .retained
+            .iter()
+            .any(|flight| match &flight.target.kind {
+                TransferKind::Window(subject) => subject == window,
+                TransferKind::Migration => {
+                    flight.target.target_output == key.output
+                        && flight.target.target_workspace == key.workspace.0
+                        && flight.members.contains(window)
+                }
+                TransferKind::View => false,
+            })
     }
 
     /// True when one frame attempt proves a learned minimum: fresh accepted
@@ -550,18 +604,16 @@ impl WorldTransaction<'_> {
             }
         }
     }
-    /// Re-arm the tiled burst budget after an accepted core placement-mode
-    /// transition (float, unfloat, sticky on/off/clear): the budget bounds
-    /// client drift against an unchanged core target, never core state
-    /// transitions. Call only on applied transitions (never refusals or
-    /// same-state no-ops); observation gaps and native-only fact flaps keep
-    /// the budget via the untouched continuity path.
+    /// Re-arm after an accepted core frame-lane transition (float,
+    /// unfloat, sticky on/off/clear, or a new composed float overlay).
+    /// The budget bounds client drift against an unchanged core target.
+    /// Observation gaps, native fact flaps, refusals and no-ops keep it.
     pub(crate) fn reset_frame_burst(&mut self, window: &WindowId) {
         self.world.settlement.frame_bursts.remove(window);
     }
 
     /// Refresh burst continuity from the current staged facts before
-    /// consuming this report's attempts: eligible readable tiled rows only.
+    /// consuming this report's attempts: readable eligible layout rows only.
     /// Identical observations change nothing; exact target echoes refresh
     /// continuity without resetting the count; other changes reset the
     /// count only on proven quiet (>=500ms between reliably observed
@@ -572,7 +624,8 @@ impl WorldTransaction<'_> {
         let now_ms = self.world.staged.observation.monotonic_ms;
         let windows: Vec<WindowId> = self.world.settlement.frame_bursts.keys().cloned().collect();
         for window in windows {
-            let Some(current) = self.eligible_fact(&window) else {
+            let target = self.world.settlement.frame_bursts[&window].desired;
+            let Some(current) = self.burst_fact(&window, target) else {
                 if let Some(entry) = self.world.settlement.frame_bursts.get_mut(&window) {
                     entry.last_change_ms = 0;
                 }
@@ -596,13 +649,13 @@ impl WorldTransaction<'_> {
         }
     }
 
-    /// True when the tiled burst budget vetoes a frame write for this exact
+    /// True when the layout burst budget vetoes a frame write for this exact
     /// desired target: two consumed attempts already spent inside the
     /// current observed-change burst with no proven quiet gap since. No
     /// entry, an unreadable observation, an exact desired/observed match, a
     /// changed desired target (which drops the old budget), or fewer than
     /// two attempts all permit; proven quiet re-arms the count without a
-    /// timer. Tiled rows only: the float token path never calls this.
+    /// timer. Explicit float placement never calls this.
     /// Takes the burst map (not `self`) so the tiled publish loop can hold
     /// its retained-session borrow across the call.
     pub(crate) fn frame_burst_gate(
@@ -686,12 +739,12 @@ impl WorldTransaction<'_> {
             if frame_watermark_stale(&self.world.settlement.consumed_frames, attempt) {
                 continue;
             }
-            // Burst budget: every non-stale attempt on an eligible readable
-            // tiled row spends one attempt against the current desired
-            // target, whatever the setter or DPI basis. An unchanged target
-            // accumulates; a changed target opens a fresh budget. Ineligible
-            // rows (floats, overlays, unreadable facts, ...) never spend.
-            if let Some(current) = self.eligible_fact(&attempt.window) {
+            // Every fresh layout attempt on an eligible row spends budget,
+            // whatever the setter or DPI basis. A changed target starts a
+            // fresh budget; explicit float placements never spend it.
+            if matches!(attempt.purpose, FramePurpose::Layout)
+                && let Some(current) = self.burst_fact(&attempt.window, attempt.target)
+            {
                 match self.world.settlement.frame_bursts.get_mut(&attempt.window) {
                     Some(entry) if entry.desired == attempt.target => {
                         entry.attempts = entry.attempts.saturating_add(1);

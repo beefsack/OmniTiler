@@ -189,7 +189,8 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   frame over immediate setter readback for the observed pair. A stable clamp
   requires an accepted setter and an inexact immediate readback matching that
   observed frame. A later mismatch after exact readback is drift; repeated
-  tiled fighting is subject to core's burst budget. Learning minima is separate:
+  fighting against a tiled frame or active composed float overlay is subject
+  to core's burst budget. Learning minima is separate and remains tiled-only:
   exact immediate readback followed by eligible same-origin growth can still
   establish a minimum, but does not prove completion.
 - Gaming safety wins over every overlay and input route: suppress border,
