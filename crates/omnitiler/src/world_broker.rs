@@ -4034,8 +4034,8 @@ mod tests {
         // Combine an identifiable future-stamped frame row (win-a), an
         // identifiable codec-held frame row (win-c), a valid null-stamped
         // frame row (win-b), and a valid in-epoch refused state sibling
-        // (win-a). The valid state sibling must settle and move win-a's
-        // fullscreen desire to auth:hold.
+        // (win-a). The valid state sibling must settle the refusal and
+        // retire win-a's inert fullscreen desire on this readable capture.
         let future_ms = "9999999999999";
         let attempts = format!(
             "[{{\"kind\":\"frame\",\"win\":\"win-a\",\"target\":[0,0,200,200],\
@@ -4066,15 +4066,11 @@ mod tests {
                 wins.iter().any(|w| {
                     w["win"] == "win-a"
                         && w["state"].as_array().is_some_and(|states| {
-                            states.iter().any(|s| {
-                                s["property"] == "fullscreen"
-                                    && s["value"] == true
-                                    && s["auth"] == "hold"
-                            })
+                            !states.iter().any(|s| s["property"] == "fullscreen")
                         })
                 })
             }),
-            "valid in-epoch state sibling must settle win-a fullscreen desire to auth:hold, got {reply}"
+            "valid in-epoch state sibling must retire win-a's fullscreen desire, got {reply}"
         );
     }
 
