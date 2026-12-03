@@ -65,7 +65,7 @@ impl WorldTransaction<'_> {
         // invalid and capability grading may move rows into held rows
         // while the observation keeps the original facts. Like the legacy
         // restage, this never ingests intent.
-        let graded = graded_effective_v4_for_connection(&self.connection, report);
+        let graded = graded_effective_v4_for_connection(self.connection, report);
         let effective = graded.as_ref().unwrap_or(report);
         let observation = WorldEngine::capture_effective_observation_v4(report, effective);
         self.stage_captured_v4(effective, observation);
