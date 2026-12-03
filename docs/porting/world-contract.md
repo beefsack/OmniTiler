@@ -587,7 +587,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | `owner,parent` | WindowId | yes | Known live relationship, null if unavailable/unmanaged binding unknown. |
 | `role,appId` | bounded text | yes | Native role/application values without policy verdicts. |
 | `executable` | executable identity | yes | Neutral native executable identity, not an appId alias or eligibility verdict. |
-| `processId` | Id | yes | Native owning process identity, comparable only to this connection's applicationIdentity.processId. |
+| `processId` | Id or `pid-absent` | yes | Known identity (comparable only to this connection's own processId), `pid-absent` (known absent or incomparable), or null (unreadable if supported; otherwise unavailable). |
 | `class,title` | bounded text | yes | Native class/title values without policy verdicts. |
 | `type` | WindowType | yes | Mechanically normalized native kind, not admission or eligibility. |
 | `activationPolicy` | `regular/accessory/prohibited` | yes | Native application activation policy, not inferred from acceptsInput. |
@@ -768,6 +768,10 @@ identical bare ID in a Desktop position remains a Desktop ID.
   compare exactly within the handshake lifetime only. Native PID encodings may
   use decimal Id text; fixtures use synthetic identities. Do not infer process
   identity from metadata or persist it across handshakes.
+- `pid-absent` is reserved for window facts whose native PID is known absent or
+  incomparable (for example KWin's native zero). It is not a process identity:
+  it neither excludes as own nor holds the row by itself, and is invalid as
+  the handshake's own processId. Do not use it for failed or uncertain reads.
 - Declaring `processId` unavailable requires null own and window processIds;
   support requires a non-null own processId at handshake. A supported-but-unreadable
   window processId remains null and holds only dependent classification/actions.

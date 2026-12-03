@@ -81,11 +81,12 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
   application identity and capabilities without synthesising them. KDE supports
   `processId`: own identity is the fixed opaque token `kwin-internal`; a window's
   native `pid` exactly `-1` maps to the same token, positive client PIDs to decimal
-  Id text, and zero/other non-positive/unreadable values to null under the existing
-  dependent-classification hold. KWin internal windows inherit the base `pid=-1`,
+  Id text, and zero to the window-only `pid-absent` token. Other negative values
+  and unreadable values remain null under the existing dependent-classification
+  hold. KWin internal windows inherit the base `pid=-1`,
   not the compositor's OS PID. A D-Bus OS-PID lookup would match no internal
   window; declaring processId unavailable would lose their own-process exclusion.
-  No asynchronous identity lookup or core/contract change is needed. Native
+  No asynchronous identity lookup is needed. Native
   sentinel reads, candidate filtering and token exclusion still require live proof.
 - Every handshake starts fresh, even for the same producer lifetime. Handshake
   only when unbound or after `generation-mismatch`; a bound host-deadline timeout
