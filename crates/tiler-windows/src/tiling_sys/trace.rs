@@ -47,7 +47,6 @@ pub(super) fn refresh_border_timed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log_sink::{AppendOutcome, LOG_LINE_CAP_BYTES, RunLogSink};
     use std::path::{Path, PathBuf};
 
     fn temp_log(tag: &str) -> PathBuf {
@@ -56,60 +55,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("trace log dir");
         dir.join("run.log")
-    }
-
-    #[test]
-    fn trace_log_sink_caps_growth_and_keeps_one_closure_row() {
-        let path = temp_log("cap");
-        let mut sink = RunLogSink::default();
-        let cap = 1024u64;
-        let row = "{\"event\":\"routine\"}";
-        let mut outcome = AppendOutcome::Written;
-        for _ in 0..200 {
-            outcome = sink.append(&path, row, cap).expect("append");
-            if outcome == AppendOutcome::Capped {
-                break;
-            }
-        }
-        assert_eq!(outcome, AppendOutcome::Capped);
-        let bounded = std::fs::metadata(&path).expect("log metadata").len();
-        assert!(bounded <= cap, "run log stays bounded: {bounded} <= {cap}");
-        let text = std::fs::read_to_string(&path).expect("read log");
-        let last = text.lines().last().expect("closure row");
-        let marker: serde_json::Value = serde_json::from_str(last).expect("marker parses");
-        assert_eq!(marker["event"], serde_json::json!("log-capped"));
-        assert_eq!(marker["cap_bytes"], serde_json::json!(cap));
-        // A capped sink is idempotent: no second marker and no further bytes.
-        assert_eq!(
-            sink.append(&path, row, cap).expect("capped append"),
-            AppendOutcome::Capped
-        );
-        assert_eq!(
-            std::fs::metadata(&path).expect("log metadata").len(),
-            bounded
-        );
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
-    }
-
-    #[test]
-    fn trace_log_sink_omits_oversized_row_with_parseable_marker() {
-        let path = temp_log("oversized");
-        let mut sink = RunLogSink::default();
-        let oversized = "x".repeat(LOG_LINE_CAP_BYTES + 1);
-        assert_eq!(
-            sink.append(&path, &oversized, 4096).expect("append"),
-            AppendOutcome::LineOmitted
-        );
-        let text = std::fs::read_to_string(&path).expect("read log");
-        let marker: serde_json::Value =
-            serde_json::from_str(text.trim_end()).expect("marker parses");
-        assert_eq!(marker["event"], serde_json::json!("log-line-omitted"));
-        assert_eq!(
-            marker["bytes"],
-            serde_json::json!(LOG_LINE_CAP_BYTES + 1),
-            "the marker names the rejected size, never the content"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
     #[test]
@@ -122,34 +67,6 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(lines[0]).expect("row parses");
         assert_eq!(value["event"], serde_json::json!("probe"));
         assert!(value["mono_ms"].is_u64(), "common clock stamp is present");
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
-    }
-
-    #[test]
-    fn trace_panic_lane_records_at_cap_but_not_past_headroom() {
-        let path = temp_log("emergency");
-        let cap = 256u64;
-        let cap_bytes = usize::try_from(cap).expect("test cap fits usize");
-        let row = "{\"event\":\"panic\"}";
-        std::fs::write(&path, vec![b'x'; cap_bytes]).expect("full log");
-        assert_eq!(
-            crate::log_sink::append_emergency_line_with_cap(&path, row, cap)
-                .expect("capped emergency append"),
-            AppendOutcome::Capped
-        );
-        assert_eq!(
-            std::fs::metadata(&path).expect("log metadata").len(),
-            cap,
-            "no bytes beyond the emergency cap"
-        );
-        std::fs::write(&path, vec![b'x'; cap_bytes - row.len() - 1]).expect("room below cap");
-        assert_eq!(
-            crate::log_sink::append_emergency_line_with_cap(&path, row, cap)
-                .expect("emergency append"),
-            AppendOutcome::Written
-        );
-        let text = std::fs::read_to_string(&path).expect("read log");
-        assert!(text.ends_with("{\"event\":\"panic\"}\n"));
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
