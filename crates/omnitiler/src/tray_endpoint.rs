@@ -1498,6 +1498,8 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use crate::test_private_bus::PrivateBus;
+
     use super::{
         KWIN_SERVICE, REGISTER_STATUS_NOTIFIER_ITEM, SERVICE, STATUS_NOTIFIER_WATCHER_INTERFACE,
         STATUS_NOTIFIER_WATCHER_OBJECT, STATUS_NOTIFIER_WATCHER_SERVICE, WatcherState,
@@ -3157,93 +3159,20 @@ mod tests {
         assert_eq!(line, None);
     }
 
-    /// Throwaway private bus for hermetic tests. Private unix socket, no
-    /// host session bus contact, no KWin, no mutation outside the temp dir.
-    /// Skips (returns `None`) when `dbus-daemon` cannot run here.
-    struct PrivateBus {
-        child: std::process::Child,
-        socket_dir: std::path::PathBuf,
-        address: String,
-    }
-
-    impl PrivateBus {
-        fn start() -> Option<Self> {
-            let socket_dir = std::env::temp_dir().join(format!(
-                "omnitiler-test-bus-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_nanos())
-                    .unwrap_or_default()
-            ));
-            std::fs::create_dir_all(&socket_dir).ok()?;
-            let address = format!("unix:path={}", socket_dir.join("bus.sock").display());
-            let child = std::process::Command::new("dbus-daemon")
-                .arg("--session")
-                .arg(format!("--address={address}"))
-                .arg("--nofork")
-                .arg("--nopidfile")
-                .arg("--nosyslog")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
-            Some(Self {
-                child,
-                socket_dir,
-                address,
-            })
-        }
-
-        /// Connects to the private bus, waiting briefly for daemon startup.
-        /// Returns `None` (skip) when the daemon never listens.
-        fn session(&self) -> Option<zbus::blocking::Connection> {
-            let start = std::time::Instant::now();
-            loop {
-                match zbus::blocking::connection::Builder::address(self.address.as_str())
-                    .and_then(|builder| builder.build())
-                {
-                    Ok(connection) => return Some(connection),
-                    Err(_) if start.elapsed() < std::time::Duration::from_secs(3) => {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    Err(_) => return None,
-                }
-            }
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = std::fs::remove_dir_all(&self.socket_dir);
-        }
-    }
-
     #[test]
     fn private_bus_second_request_surfaces_name_taken() {
         // End-to-end proof of the zbus 5.19 behavior the single-instance
         // path depends on: a taken `DoNotQueue` name arrives as
         // `Err(NameTaken)`, and only that error maps to exit 0.
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic name-taken test");
-            return;
-        };
-        let Some(first) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let first = bus.session();
         first
             .request_name_with_flags(
                 super::SERVICE,
                 zbus::fdo::RequestNameFlags::DoNotQueue.into(),
             )
             .expect("first holder acquires the tray name");
-        let Some(second) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the second connection");
-            return;
-        };
+        let second = bus.session();
         let taken = second.request_name_with_flags(
             super::SERVICE,
             zbus::fdo::RequestNameFlags::DoNotQueue.into(),
@@ -3266,20 +3195,11 @@ mod tests {
         // so the production order (subscribe, then resolve, then loop) can
         // never wedge the cached epoch on a racing change.
         use zbus::fdo::NameOwnerChanged;
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic owner-change test");
-            return;
-        };
-        let Some(monitor) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let monitor = bus.session();
         let owner_changes = super::monitor_owner_changes(&monitor).expect("subscribe first");
         // Change AFTER subscription: acquire the KWin name on a new peer.
-        let Some(holder) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the holder connection");
-            return;
-        };
+        let holder = bus.session();
         holder
             .request_name_with_flags(
                 super::KWIN_SERVICE,
@@ -3291,10 +3211,7 @@ mod tests {
             .map(|name| name.to_string())
             .expect("holder has a unique name");
         // A query issued after subscription observes the racing change.
-        let Some(serving) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the serving connection");
-            return;
-        };
+        let serving = bus.session();
         let queried = zbus::blocking::fdo::DBusProxy::new(&serving)
             .expect("proxy builds")
             .get_name_owner(super::KWIN_SERVICE.try_into().unwrap())
@@ -3337,21 +3254,12 @@ mod tests {
         // test reproduces the wedge shape (it visits stale epochs) while
         // the production path never does.
         use zbus::fdo::NameOwnerChanged;
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic convergence test");
-            return;
-        };
-        let Some(monitor) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let monitor = bus.session();
         let owner_changes = super::monitor_owner_changes(&monitor).expect("subscribe first");
-        let Some(serving) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the serving connection");
-            return;
-        };
+        let serving = bus.session();
         // Epoch B: acquire then release (A->B->A prefix of the storm).
-        let h1 = bus.session().expect("holder one connects");
+        let h1 = bus.session();
         h1.request_name_with_flags(
             super::KWIN_SERVICE,
             zbus::fdo::RequestNameFlags::DoNotQueue.into(),
@@ -3362,7 +3270,7 @@ mod tests {
         // retry until the daemon has processed holder one's release; the
         // successful round-trip then orders every signal below ahead of
         // the drain, which therefore cannot block.
-        let h2 = bus.session().expect("holder two connects");
+        let h2 = bus.session();
         let start = std::time::Instant::now();
         loop {
             match h2.request_name_with_flags(
@@ -3469,23 +3377,11 @@ mod tests {
         // on the live owner, so a stale acquire event can never mask a loss
         // and a transient query failure never evicts a healthy owner.
         use zbus::fdo::NameOwnerChanged;
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic loss test");
-            return;
-        };
-        let Some(monitor) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let monitor = bus.session();
         let mut owner_changes = super::monitor_owner_changes(&monitor).expect("subscribe first");
-        let Some(serving) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the serving connection");
-            return;
-        };
-        let Some(holder) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the holder connection");
-            return;
-        };
+        let serving = bus.session();
+        let holder = bus.session();
         holder
             .request_name_with_flags(
                 super::SERVICE,

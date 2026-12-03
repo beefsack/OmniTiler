@@ -1594,6 +1594,8 @@ fn serve(endpoint: PlannerEndpoint) -> zbus::Result<()> {
 mod tests {
     use super::*;
 
+    use crate::test_private_bus::PrivateBus;
+
     #[test]
     fn contract_identity_is_exact() {
         assert_eq!(SERVICE, "com.omnitiler.Planner");
@@ -1822,70 +1824,6 @@ mod tests {
         );
     }
 
-    /// Throwaway private bus for hermetic intent tests. Private unix socket,
-    /// no host session bus contact, no KWin, no mutation outside the temp
-    /// dirs. Skips (returns `None`) when `dbus-daemon` cannot run here.
-    struct PrivateBus {
-        child: std::process::Child,
-        socket_dir: std::path::PathBuf,
-        address: String,
-    }
-
-    impl PrivateBus {
-        fn start() -> Option<Self> {
-            let socket_dir = std::env::temp_dir().join(format!(
-                "omnitiler-test-intent-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_nanos())
-                    .unwrap_or_default()
-            ));
-            std::fs::create_dir_all(&socket_dir).ok()?;
-            let address = format!("unix:path={}", socket_dir.join("bus.sock").display());
-            let child = std::process::Command::new("dbus-daemon")
-                .arg("--session")
-                .arg(format!("--address={address}"))
-                .arg("--nofork")
-                .arg("--nopidfile")
-                .arg("--nosyslog")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
-            Some(Self {
-                child,
-                socket_dir,
-                address,
-            })
-        }
-
-        /// Connects to the private bus, waiting briefly for daemon startup.
-        /// Returns `None` (skip) when the daemon never listens.
-        fn session(&self) -> Option<Connection> {
-            let start = std::time::Instant::now();
-            loop {
-                match zbus::blocking::connection::Builder::address(self.address.as_str())
-                    .and_then(|builder| builder.build())
-                {
-                    Ok(connection) => return Some(connection),
-                    Err(_) if start.elapsed() < std::time::Duration::from_secs(3) => {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    Err(_) => return None,
-                }
-            }
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = std::fs::remove_dir_all(&self.socket_dir);
-        }
-    }
-
     fn fresh_intent_root_with_nanos(nanos: u128) -> std::io::Result<std::path::PathBuf> {
         static NEXT_INTENT_ROOT_SEQ: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
@@ -1979,14 +1917,8 @@ mod tests {
     fn private_bus_intent_without_kwin_owner_is_unavailable() {
         use crate::float_intent_store::READ_METHOD as READ;
         use crate::float_intent_store::WRITE_METHOD as WRITE;
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic intent test");
-            return;
-        };
-        let Some(server) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = match fresh_intent_root() {
             Ok(root) => root,
             Err(err) => {
@@ -1995,10 +1927,7 @@ mod tests {
             }
         };
         serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
-        let Some(client) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the second connection");
-            return;
-        };
+        let client = bus.session();
         // Nobody owns org.kde.KWin here, so the bus-derived namespace is
         // unresolvable: reads degrade empty, writes stay unavailable, and
         // nothing is persisted.
@@ -2032,14 +1961,8 @@ mod tests {
     fn private_bus_kwin_owner_roundtrip_persists_opaque_snapshot() {
         use crate::float_intent_store::READ_METHOD as READ;
         use crate::float_intent_store::WRITE_METHOD as WRITE;
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic intent test");
-            return;
-        };
-        let Some(server) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = match fresh_intent_root() {
             Ok(root) => root,
             Err(err) => {
@@ -2048,10 +1971,7 @@ mod tests {
             }
         };
         serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
-        let Some(client) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the second connection");
-            return;
-        };
+        let client = bus.session();
         // The caller becomes the current KWin owner on the private bus, so
         // its sender unique name authorizes the intent calls.
         client
@@ -2059,10 +1979,7 @@ mod tests {
             .expect("claim KWin name on private bus");
         let proxy = intent_proxy(&client);
         // A stale peer that is not the KWin owner is rejected in-band.
-        let Some(outsider) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the third connection");
-            return;
-        };
+        let outsider = bus.session();
         let outsider_proxy = intent_proxy(&outsider);
         let rejected: serde_json::Value = serde_json::from_str(&call_intent(
             &outsider_proxy,
@@ -2164,14 +2081,8 @@ mod tests {
     fn private_bus_old_v1_file_degrades_and_next_write_replaces() {
         use crate::float_intent_store::READ_METHOD as READ;
         use crate::float_intent_store::WRITE_METHOD as WRITE;
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic intent test");
-            return;
-        };
-        let Some(server) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = match fresh_intent_root() {
             Ok(root) => root,
             Err(err) => {
@@ -2180,10 +2091,7 @@ mod tests {
             }
         };
         serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
-        let Some(client) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the second connection");
-            return;
-        };
+        let client = bus.session();
         client
             .request_name(KWIN_SERVICE)
             .expect("claim KWin name on private bus");
@@ -2248,14 +2156,8 @@ mod tests {
     #[test]
     fn private_bus_intent_proceeds_while_world_flight_held() {
         use crate::float_intent_store::WRITE_METHOD as WRITE;
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic intent test");
-            return;
-        };
-        let Some(server) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = match fresh_intent_root() {
             Ok(root) => root,
             Err(err) => {
@@ -2275,10 +2177,7 @@ mod tests {
             .try_acquire_guard()
             .expect("world lock idle in test");
         serve_intent_endpoint(&server, endpoint);
-        let Some(client) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the second connection");
-            return;
-        };
+        let client = bus.session();
         client
             .request_name(KWIN_SERVICE)
             .expect("claim KWin name on private bus");
@@ -2297,12 +2196,8 @@ mod tests {
     fn private_bus_cross_store_reads_do_not_contend_same_store_stays_busy() {
         use crate::float_intent_store::READ_METHOD as INTENT_READ;
         use crate::native_preimage_store::READ_METHOD as PREIMAGE_READ;
-        let Some(bus) = PrivateBus::start() else {
-            panic!("dbus-daemon unavailable for hermetic cross-store test");
-        };
-        let Some(server) = bus.session() else {
-            panic!("private bus daemon never listened");
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = fresh_intent_root().unwrap_or_else(|err| {
             panic!("temp dir unavailable for hermetic cross-store test: {err}")
         });
@@ -2320,9 +2215,7 @@ mod tests {
             .try_lock()
             .expect("intent lock idle in test");
         serve_intent_endpoint(&server, endpoint);
-        let Some(client) = bus.session() else {
-            panic!("private bus daemon dropped the second connection");
-        };
+        let client = bus.session();
         claim_kwin_name(&client);
         let proxy = intent_proxy(&client);
         // Same store stays non-queuing busy while its guard is held.
@@ -2414,18 +2307,12 @@ mod tests {
     fn private_bus_preimage_without_kwin_owner_is_unavailable() {
         use crate::native_preimage_store::READ_METHOD as READ;
         use crate::native_preimage_store::WRITE_METHOD as WRITE;
-        let Some(bus) = PrivateBus::start() else {
-            panic!("dbus-daemon unavailable for hermetic preimage test");
-        };
-        let Some(server) = bus.session() else {
-            panic!("private bus daemon never listened");
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = fresh_intent_root()
             .unwrap_or_else(|err| panic!("temp dir unavailable for hermetic preimage test: {err}"));
         serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
-        let Some(client) = bus.session() else {
-            panic!("private bus daemon dropped the second connection");
-        };
+        let client = bus.session();
         // Nobody owns org.kde.KWin here, so the bus-derived namespace is
         // unresolvable: reads degrade empty, writes stay unavailable, and
         // nothing is persisted.
@@ -2464,27 +2351,19 @@ mod tests {
         use crate::float_intent_store::WRITE_METHOD as INTENT_WRITE;
         use crate::native_preimage_store::READ_METHOD as READ;
         use crate::native_preimage_store::WRITE_METHOD as WRITE;
-        let Some(bus) = PrivateBus::start() else {
-            panic!("dbus-daemon unavailable for hermetic preimage test");
-        };
-        let Some(server) = bus.session() else {
-            panic!("private bus daemon never listened");
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = fresh_intent_root()
             .unwrap_or_else(|err| panic!("temp dir unavailable for hermetic preimage test: {err}"));
         serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
-        let Some(client) = bus.session() else {
-            panic!("private bus daemon dropped the second connection");
-        };
+        let client = bus.session();
         // The caller becomes the current KWin owner on the private bus, so
         // its sender unique name authorizes the preimage calls.
         claim_kwin_name(&client);
         let proxy = intent_proxy(&client);
         // A stale peer that is not the KWin owner is rejected in-band on
         // both routes (same-UID alone never authorizes).
-        let Some(outsider) = bus.session() else {
-            panic!("private bus daemon dropped the third connection");
-        };
+        let outsider = bus.session();
         let outsider_proxy = intent_proxy(&outsider);
         for method in [READ, WRITE] {
             let body = if method == WRITE {
@@ -2704,18 +2583,12 @@ mod tests {
     fn private_bus_preimage_namespace_mismatch_reads_empty() {
         use crate::native_preimage_store::READ_METHOD as READ;
         use crate::native_preimage_store::WRITE_METHOD as WRITE;
-        let Some(bus) = PrivateBus::start() else {
-            panic!("dbus-daemon unavailable for hermetic preimage test");
-        };
-        let Some(server) = bus.session() else {
-            panic!("private bus daemon never listened");
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = fresh_intent_root()
             .unwrap_or_else(|err| panic!("temp dir unavailable for hermetic preimage test: {err}"));
         serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
-        let Some(first) = bus.session() else {
-            panic!("private bus daemon dropped the second connection");
-        };
+        let first = bus.session();
         claim_kwin_name(&first);
         {
             let proxy = intent_proxy(&first);
@@ -2734,9 +2607,7 @@ mod tests {
         // usable empty (ok, zero counts) instead of stale preimages, and
         // its next write atomically replaces the stale file.
         drop(first);
-        let Some(second) = bus.session() else {
-            panic!("private bus daemon dropped the replacement connection");
-        };
+        let second = bus.session();
         claim_kwin_name(&second);
         let proxy = intent_proxy(&second);
         let read: serde_json::Value = serde_json::from_str(&call_intent(
@@ -2776,18 +2647,12 @@ mod tests {
     fn private_bus_preimage_symlinked_slot_fails_closed() {
         use crate::native_preimage_store::READ_METHOD as READ;
         use crate::native_preimage_store::WRITE_METHOD as WRITE;
-        let Some(bus) = PrivateBus::start() else {
-            panic!("dbus-daemon unavailable for hermetic preimage test");
-        };
-        let Some(server) = bus.session() else {
-            panic!("private bus daemon never listened");
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         let root = fresh_intent_root()
             .unwrap_or_else(|err| panic!("temp dir unavailable for hermetic preimage test: {err}"));
         serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
-        let Some(client) = bus.session() else {
-            panic!("private bus daemon dropped the second connection");
-        };
+        let client = bus.session();
         claim_kwin_name(&client);
         let proxy = intent_proxy(&client);
         // Plant a linked slot file plus foreign bytes through paths (test
@@ -2905,28 +2770,16 @@ mod tests {
     fn private_bus_world_broker_splits_capture_and_query_roles() {
         use crate::world_service::WORLD_METHOD;
         use crate::world_service::{DISCOVERY_METHOD, QUEUE_METHOD, READ_METHOD, TAKE_METHOD};
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic world test");
-            return;
-        };
-        let Some(server) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         serve_intent_endpoint(&server, PlannerEndpoint::new());
-        let Some(owner) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the second connection");
-            return;
-        };
+        let owner = bus.session();
         // The actuator holds the live KWin name; the outsider shares only
         // the UID.
         owner
             .request_name(KWIN_SERVICE)
             .expect("claim KWin name on private bus");
-        let Some(outsider) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the third connection");
-            return;
-        };
+        let outsider = bus.session();
         let owner_proxy = intent_proxy(&owner);
         let outsider_proxy = intent_proxy(&outsider);
         let generation = discover_full(&owner_proxy, "test-adapter", "d-1");
@@ -3024,26 +2877,14 @@ mod tests {
     #[test]
     fn private_bus_wait_wake_end_to_end_does_not_block_queue() {
         use crate::world_service::{QUEUE_METHOD, TAKE_METHOD, WAIT_METHOD, WORLD_METHOD};
-        let Some(bus) = PrivateBus::start() else {
-            eprintln!("SKIP: dbus-daemon unavailable for hermetic wait test");
-            return;
-        };
-        let Some(server) = bus.session() else {
-            eprintln!("SKIP: private bus daemon never listened");
-            return;
-        };
+        let bus = PrivateBus::start();
+        let server = bus.session();
         serve_intent_endpoint(&server, PlannerEndpoint::new());
-        let Some(owner) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the second connection");
-            return;
-        };
+        let owner = bus.session();
         owner
             .request_name(KWIN_SERVICE)
             .expect("claim KWin name on private bus");
-        let Some(outsider) = bus.session() else {
-            eprintln!("SKIP: private bus daemon dropped the third connection");
-            return;
-        };
+        let outsider = bus.session();
         let owner_proxy = intent_proxy(&owner);
         let outsider_proxy = intent_proxy(&outsider);
         let generation = discover_full(&owner_proxy, "test-adapter", "d-wait-e2e");
@@ -3315,9 +3156,9 @@ mod tests {
         bus: &PrivateBus,
         endpoint: PlannerEndpoint,
     ) -> (Connection, std::thread::JoinHandle<()>) {
-        let monitor = bus.session().expect("private bus monitor connection");
+        let monitor = bus.session();
         let owner_changes = super::monitor_owner_changes(&monitor).expect("arm owner monitor");
-        let server = bus.session().expect("private bus server connection");
+        let server = bus.session();
         let world = endpoint.world.clone();
         server
             .object_server()
@@ -3343,14 +3184,14 @@ mod tests {
         use crate::world_broker::{MAX_COMMAND_CLIENTS, MAX_SETTLED_RESULTS};
         use crate::world_service::{QUEUE_METHOD, TAKE_METHOD, WORLD_METHOD};
 
-        let bus = PrivateBus::start().expect("private dbus-daemon required (must not skip)");
+        let bus = PrivateBus::start();
         let endpoint = PlannerEndpoint::without_intent_store();
         let world = endpoint.world.clone();
         let auth_gate_slot = endpoint.queue_auth_gate.clone();
         let auth_calls_counter = endpoint.queue_auth_calls.clone();
         let (server, monitor_thread) = serve_world_with_owner_monitor(&bus, endpoint);
 
-        let actuator = bus.session().expect("actuator connection");
+        let actuator = bus.session();
         actuator
             .request_name(KWIN_SERVICE)
             .expect("claim KWin name on private bus");
@@ -3412,7 +3253,7 @@ mod tests {
 
         // 1. Live dedup after result eviction: live sender settles > MAX_SETTLED_RESULTS
         //    commands so cmd_id=1 evicts from settled, yet Queue and Take still dedup.
-        let s_live = bus.session().expect("s_live connection");
+        let s_live = bus.session();
         let s_live_proxy = intent_proxy(&s_live);
         assert_eq!(queue_cmd(&s_live_proxy, "live-c", 1)["outcome"], "queued");
         drain_capture(&mut capture_seq);
@@ -3441,7 +3282,7 @@ mod tests {
         );
 
         // 3. Loss frees bounded namespace space (MAX_COMMAND_CLIENTS).
-        let s_filler = bus.session().expect("s_filler connection");
+        let s_filler = bus.session();
         let s_filler_unique = s_filler.unique_name().expect("filler unique").to_string();
         let s_filler_proxy = intent_proxy(&s_filler);
         for idx in 0..(MAX_COMMAND_CLIENTS - 1) {
@@ -3453,7 +3294,7 @@ mod tests {
         }
         drain_capture(&mut capture_seq);
 
-        let s_other = bus.session().expect("s_other connection");
+        let s_other = bus.session();
         let s_other_proxy = intent_proxy(&s_other);
         let full_rep = queue_cmd(&s_other_proxy, "other-c", 1);
         assert_eq!(full_rep["kind"], "queue-full", "{full_rep}");
@@ -3484,7 +3325,7 @@ mod tests {
                 .expect("seed two windows");
         assert_eq!(seed_two["ready"], true, "{seed_two}");
 
-        let s_victim = bus.session().expect("s_victim connection");
+        let s_victim = bus.session();
         let s_victim_unique = s_victim.unique_name().expect("victim unique").to_string();
         let s_victim_proxy = intent_proxy(&s_victim);
         assert_eq!(
@@ -3583,7 +3424,7 @@ mod tests {
         assert_eq!(other_take["outcome"], "ready", "{other_take}");
         assert_eq!(other_take["result"]["win"], "win-b", "{other_take}");
 
-        let s_fresh = bus.session().expect("s_fresh connection");
+        let s_fresh = bus.session();
         let s_fresh_proxy = intent_proxy(&s_fresh);
         assert_eq!(
             take_cmd(&s_fresh_proxy, "shared-client", 1)["kind"],
@@ -3602,7 +3443,7 @@ mod tests {
         // 5. Positive-auth barrier: unrelated unique-sender loss does NOT
         //    reauthorize or refuse a live caller, while exact-sender loss
         //    invalidates only that sender's in-flight commit.
-        let s_unrelated = bus.session().expect("s_unrelated connection");
+        let s_unrelated = bus.session();
         let s_unrelated_unique = s_unrelated
             .unique_name()
             .expect("unrelated unique")
@@ -3652,7 +3493,7 @@ mod tests {
 
         // Exact-sender loss at the positive-auth barrier refuses unauthorized
         // without recreating the retired scope.
-        let s_race = bus.session().expect("s_race connection");
+        let s_race = bus.session();
         let s_race_unique = s_race.unique_name().expect("race unique").to_string();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -3723,14 +3564,14 @@ mod tests {
             QUEUE_METHOD, READ_METHOD, TAKE_METHOD, WAIT_METHOD, WORLD_METHOD,
             WORLD_SERVICE_MAX_REQUEST,
         };
-        let bus = PrivateBus::start().expect("dbus-daemon required for B6 proof");
-        let server = bus.session().expect("server bus connection");
+        let bus = PrivateBus::start();
+        let server = bus.session();
         serve_intent_endpoint(&server, PlannerEndpoint::new());
-        let owner = bus.session().expect("owner bus connection");
+        let owner = bus.session();
         owner
             .request_name(KWIN_SERVICE)
             .expect("claim KWin name on private bus");
-        let outsider = bus.session().expect("outsider bus connection");
+        let outsider = bus.session();
         let owner_proxy = intent_proxy(&owner);
         let outsider_proxy = intent_proxy(&outsider);
 

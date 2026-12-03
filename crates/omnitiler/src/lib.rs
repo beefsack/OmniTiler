@@ -12,3 +12,6 @@ pub mod tray;
 pub mod tray_endpoint;
 pub mod world_broker;
 pub mod world_service;
+
+#[cfg(test)]
+mod test_private_bus;
