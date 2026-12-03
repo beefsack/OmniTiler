@@ -4605,12 +4605,14 @@ mod send_join_tests {
         }
         let transfers = session.engine_mut().retained_transfers();
         assert!(
-            transfers.iter().any(|t| t.operation_id == operation),
+            transfers
+                .iter()
+                .any(|t| t.operation_id == operation && t.held),
             "contradicted arrival holds the flight instead of settling it"
         );
-        // No replay: an identical redispatch against unchanged truth is a
-        // duplicate with no new retained operation.
-        let before = session.engine_mut().retained_transfers().len();
+        // Hold on contradiction, then abandon to the observed home on
+        // stable readback without issuing another send.
+        let before = transfers.len();
         match dispatch_report(
             &mut session,
             &mut retained,
@@ -4628,13 +4630,39 @@ mod send_join_tests {
             0,
             0,
         ) {
-            DispatchVerdict::Applied { .. } | DispatchVerdict::Duplicate => {}
-            other => panic!("quiet redispatch must not refuse, got {other:?}"),
+            DispatchVerdict::Applied {
+                select_operation: None,
+            }
+            | DispatchVerdict::Duplicate => {}
+            other => panic!("quiet redispatch must apply without another send, got {other:?}"),
         }
-        assert_eq!(
-            session.engine_mut().retained_transfers().len(),
-            before,
-            "held flight never re-actuates or duplicates"
+        let settled = session.engine_mut().retained_transfers();
+        assert!(settled.len() <= before);
+        assert!(
+            settled.iter().all(|flight| {
+                flight.operation_id != operation
+                    && transfers
+                        .iter()
+                        .any(|original| original.operation_id == flight.operation_id)
+            }),
+            "the held send retires without minting a new transfer"
+        );
+        let reply = session.sequencer().last_reply().expect("applied reply");
+        let subject_id = window_id(4242, 7);
+        let subject = reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == subject_id)
+            .expect("reply reports the subject's home");
+        assert_eq!(subject.output, output());
+        let observed_native_home = workspace_key(99);
+        assert!(
+            reply.workspaces.iter().any(|workspace| {
+                workspace.output == subject.output
+                    && workspace.id == subject.workspace
+                    && workspace.native_binding.as_deref() == Some(observed_native_home.as_str())
+            }),
+            "the subject is homed at the logical workspace bound to its observed Space"
         );
     }
 
