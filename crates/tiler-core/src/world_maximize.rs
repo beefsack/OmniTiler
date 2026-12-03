@@ -168,14 +168,11 @@ impl WorldTransaction<'_> {
                     pending: None,
                     spent: false,
                     disposition: AttemptOutcome::Unattempted,
-                    sticky_meta: None,
-                    fullscreen_meta: Some(NativeFullscreenMeta {
+                    issued_obs: self.world.staged.observation.observation_seq,
+                    meta: crate::world_state::StateBindingMeta::Fullscreen(NativeFullscreenMeta {
                         command_seq,
                         home: home.clone(),
                     }),
-                    maximize_meta: None,
-                    above_meta: None,
-                    clear_meta: None,
                 },
             );
         }
@@ -192,15 +189,12 @@ impl WorldTransaction<'_> {
                     pending: None,
                     spent: false,
                     disposition: AttemptOutcome::Unattempted,
-                    sticky_meta: None,
-                    fullscreen_meta: None,
-                    maximize_meta: Some(NativeMaximizeMeta {
+                    issued_obs: self.world.staged.observation.observation_seq,
+                    meta: crate::world_state::StateBindingMeta::Maximize(NativeMaximizeMeta {
                         command_seq,
                         home,
                         clear_fullscreen: decision.clear_fullscreen,
                     }),
-                    above_meta: None,
-                    clear_meta: None,
                 },
             );
             self.retire_superseded_born_clear(window, previous);
@@ -406,14 +400,11 @@ impl WorldTransaction<'_> {
                     pending: None,
                     spent: false,
                     disposition: AttemptOutcome::Unattempted,
-                    sticky_meta: None,
-                    fullscreen_meta: Some(NativeFullscreenMeta {
+                    issued_obs: self.world.staged.observation.observation_seq,
+                    meta: crate::world_state::StateBindingMeta::Fullscreen(NativeFullscreenMeta {
                         command_seq,
                         home: home.clone(),
                     }),
-                    maximize_meta: None,
-                    above_meta: None,
-                    clear_meta: None,
                 },
             );
             // A new explicit max-on revokes the obsolete same-window float
@@ -482,7 +473,6 @@ impl WorldTransaction<'_> {
                     source,
                     output: home.output.clone(),
                     workspace: home.workspace.0.clone(),
-                    ambiguous: false,
                     pending: None,
                 });
             }
@@ -594,7 +584,7 @@ impl WorldTransaction<'_> {
         else {
             return;
         };
-        let Some(clear_meta) = binding.clear_meta.as_ref() else {
+        let Some(clear_meta) = binding.clear_meta() else {
             return;
         };
         if desire
@@ -752,11 +742,11 @@ impl WorldTransaction<'_> {
             {
                 continue;
             }
-            if binding.clear_meta.is_some() {
+            if binding.clear_meta().is_some() {
                 self.decorate_automatic_clear_target(desire, AutomaticClearRoute::None);
                 continue;
             }
-            let Some(meta) = binding.maximize_meta.as_ref() else {
+            let Some(meta) = binding.maximize_meta() else {
                 continue;
             };
             let home = self.staged_homing(&window).unwrap_or(meta.home.clone());
@@ -820,7 +810,7 @@ impl WorldTransaction<'_> {
                     .is_some_and(|full| {
                         full.target.value
                             && full.pending.is_none()
-                            && full.fullscreen_meta.is_some()
+                            && full.fullscreen_meta().is_some()
                             && full.target.revision > binding.target.revision
                     })
             {
@@ -831,18 +821,18 @@ impl WorldTransaction<'_> {
                 controlled = false;
             }
             if controlled && raw_full == Some(true) {
-                let paired =
-                    self.world
-                        .settlement
-                        .retained_states
-                        .get(&(window.clone(), StateProperty::Fullscreen))
-                        .filter(|full| {
-                            !full.target.value
-                                && full.target.revision == binding.target.revision
-                                && full.fullscreen_meta.as_ref().is_some_and(|full_meta| {
-                                    full_meta.command_seq == meta.command_seq
-                                })
-                        });
+                let paired = self
+                    .world
+                    .settlement
+                    .retained_states
+                    .get(&(window.clone(), StateProperty::Fullscreen))
+                    .filter(|full| {
+                        !full.target.value
+                            && full.target.revision == binding.target.revision
+                            && full
+                                .fullscreen_meta()
+                                .is_some_and(|full_meta| full_meta.command_seq == meta.command_seq)
+                    });
                 let clear_controlled = desire.state.iter().any(|row| {
                     row.property == StateProperty::Fullscreen
                         && !row.value

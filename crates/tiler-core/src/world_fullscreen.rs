@@ -251,11 +251,11 @@ impl WorldTransaction<'_> {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: Some(NativeFullscreenMeta { command_seq, home }),
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: self.world.staged.observation.observation_seq,
+                meta: crate::world_state::StateBindingMeta::Fullscreen(NativeFullscreenMeta {
+                    command_seq,
+                    home,
+                }),
             },
         );
         self.note_command(command_seq);
@@ -299,7 +299,7 @@ impl WorldTransaction<'_> {
             else {
                 continue;
             };
-            let Some(meta) = binding.fullscreen_meta.as_ref() else {
+            let Some(meta) = binding.fullscreen_meta() else {
                 continue;
             };
             if desire

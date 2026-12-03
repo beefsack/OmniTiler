@@ -848,7 +848,7 @@ fn v4_unsupported_sticky_attempt_emits_diagnostic_and_preserves_raw() {
 #[test]
 fn v4_unsupported_attempt_does_not_settle() {
     use crate::world_report::AttemptOutcome;
-    use crate::world_state::{RetainedStateBinding, RetainedStateTarget};
+    use crate::world_state::{RetainedStateBinding, RetainedStateTarget, StateBindingMeta};
     let mut engine = engine_with_caps(caps_sticky_native_free());
     engine.world.settlement.retained_states.insert(
         (WindowId("win-a".to_owned()), StateProperty::Sticky),
@@ -862,11 +862,8 @@ fn v4_unsupported_attempt_does_not_settle() {
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: StateBindingMeta::Unattributed,
         },
     );
     let attempt = state_attempt("win-a", StateProperty::Sticky, true, 1);

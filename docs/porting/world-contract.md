@@ -1634,6 +1634,10 @@ v2 presentation relay are unchanged.
   alternate target, unhide, unminimize, Space switch or retry. Explicit
   focus and send-follow keep their existing exemptions and view
   authority, subject to native identity, session and game safety.
+  For a request with `afterShown`, foreground equality alone does not retire
+  the request while its target is still at the source. Equality retirement
+  requires a fresh known foreground, the destination views satisfied, and
+  the target readably visible at its frozen destination home.
 - Every publication retains the identical id/target/issuing revision/cause
   until satisfied, superseded, ineligible or refused. Core ingests reports even
   when adapters skip publications. Adapters need only apply the latest
@@ -2059,6 +2063,12 @@ v2 presentation relay are unchanged.
   lane, retries or adapter policy; retained settlement outcomes are unchanged.
   KDE emits the row on its already-at-target transfer branch; macOS and Windows
   adopt the same row later.
+- Core retains at most eight published predecessors per window transfer.
+  It prunes proven non-writes and deduplicates equivalent destinations. If
+  history overflows, bare target equality still cannot settle a move with
+  an unconsumed predecessor (including an A-to-B-to-A cycle). Proof that
+  consumes the latest move and establishes call source or arrival clears
+  both predecessor history and the overflow fence.
 - Frame and maximized-false state rows retain their kind-specific readback
   facts (frame target, readback, DPI and float prewrite; state target and
   pre/post-maximized) in `propertyAttempts`. Native creation remains separate,
@@ -2206,10 +2216,23 @@ v2 presentation relay are unchanged.
 6. Issued writes stay spent across supersession/reset; report late visibility
    attempt evidence without letting an old target override the new desired target.
 
-- Core freezes switch target sets internally, derives each member's
-  confirmed/refused/ambiguous/blocked state, and emits SwitchEvent only when
-  every member has a correlated verdict. Arrival and proven focus never replace
-  a missing show attempt; the member stays pending, with no SwitchEvent.
+- Core freezes switch target sets internally. An exact correlated visibility
+  verdict takes precedence, and a latched failure is not overwritten by
+  observation. Without a verdict, a newer complete, unbarred observation can
+  confirm a member still readably at its frozen home: shown for a show, or
+  hidden with project-owned suppression for a hide. Minimized, host-hidden,
+  excluded, held, and closed windows cannot supply this proof. Held scopes
+  and unresolved membership or roster transfers cannot prove convergence.
+  Ordinary native Desktop views converge on newer complete current-view
+  observations; detached views still require either observed detached
+  current proof or an accepted post with its matching member proof.
+  Without correlated focus feedback, a focus-bearing switch can complete
+  when the views and visibility obligations are satisfied and the same fresh
+  observation proves arrival and known, unsuperseded target foreground.
+  Arrival needs frozen destination homing, readable visible facts, and a
+  readable frame for each arrival member. A frozen frame must match exactly
+  or match a recorded clamp pair. A correlated focus refusal still produces
+  `completed-with-failures`; observed equality does not grant another setter.
   [Per-member decision](../decisions/workspaces.md#selection-visibility-accounting).
   Later admissions enter the next target revision,
   not the old switch silently. There are no visibility work/group ids,
@@ -2259,6 +2282,23 @@ v2 presentation relay are unchanged.
   so old effects never leak across replacement; the adapter re-discovers and
   re-observes. These vetoes and same-turn application of a core decision are
   the only adapter-side decisions allowed ([G4](../decisions/engine.md#host-synchronous-adapter-exception-g4)).
+- Transient faults clear on evidence, not time. Newer complete, readable
+  observations can settle possibly-executed state, frame or move targets
+  once the host agrees, preserving the strict proof fences for unsafe
+  effects. A proven external change can abandon stale bindings. A complete,
+  readable observation can retire an inert explicit state refusal (sticky
+  only after its follow-up is done). On a topology/work-area/scale change
+  or a transition from held to readable, recovery can reconcile a held
+  ambiguous move to truthful observed homing without replaying its command.
+  Policy keep-above and identical refused shared-roster baselines can
+  re-evaluate at most once per eligible recovery edge and at most three
+  times per window lifetime or baseline, respectively. User relinquishment
+  is preserved. Recovery never replays explicit commands or ambiguous
+  native creation.
+  This does not prevent an in-progress shared-roster command from continuing
+  on an ordinary observation that proves both the applied prefix and the
+  preimage of the remaining steps; the settled lookup stays frozen until
+  the [slot plan proof](#shared-native-roster-slot-plans) completes.
 - Before hide, stripped fullscreen chrome, project keep-above or sticky stacking
   writes, persist original native state atomically in a lifetime-bound native or
   adapter-owned external slot outliving the tiler, under the storage obligations

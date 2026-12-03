@@ -316,7 +316,7 @@ impl WorldTransaction<'_> {
             .settlement
             .retained_states
             .values()
-            .filter_map(|binding| match binding.clear_meta.as_ref() {
+            .filter_map(|binding| match binding.clear_meta() {
                 Some(crate::world_state::ClearProvenance::Born(meta)) => Some(meta.home.clone()),
                 _ => None,
             })

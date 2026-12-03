@@ -188,6 +188,19 @@ pub(crate) fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> Worl
     accepted_with_settlements(engine, report).0
 }
 
+/// Accepted reply plus the transaction-local scratch left after finalization.
+/// White-box tests assert ephemeral carriers and drop buffers drained here
+/// rather than reading engine-owned settlement state.
+pub(crate) fn accepted_with_scratch(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+) -> (WorldReplyV4, crate::world_transaction::TransactionScratch) {
+    match engine.handle_report_with_scratch(report, &[]) {
+        (WorldOutcome::Accepted(reply), _, scratch) => (reply, scratch),
+        (other, _, _) => panic!("expected accepted, got {other:?}"),
+    }
+}
+
 pub(crate) fn accepted_with_settlements(
     engine: &mut WorldEngine,
     report: &WorldReportV4,

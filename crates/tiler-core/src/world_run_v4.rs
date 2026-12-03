@@ -24,7 +24,7 @@
 //! discard the candidate when it returns
 //! [`V4RunOutcome::Rejected`], exactly like the legacy staged path.
 
-use crate::world_transaction::WorldTransaction;
+use crate::world_transaction::{TransactionScratch, WorldTransaction};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::boundary::CoreCommand;
@@ -104,7 +104,7 @@ impl WorldTransaction<'_> {
         issuing_revision: u64,
     ) -> V4RunOutcome {
         let predecessor = (self.world.state_revision != 0).then_some(self.world.state_revision);
-        let (outcome, _) = self.run_accepted_v4_batched_graded(
+        let (outcome, _, _) = self.run_accepted_v4_batched_graded(
             report,
             issue,
             consumed,
@@ -132,7 +132,7 @@ impl WorldTransaction<'_> {
         predecessor: Option<u64>,
         queued: &[(u64, WorldCommand)],
         roster_feedback: Option<&crate::world_roster::RosterFeedback>,
-    ) -> (V4RunOutcome, Vec<BatchDisposition>) {
+    ) -> (V4RunOutcome, Vec<BatchDisposition>, TransactionScratch) {
         let graded = graded_effective_v4_for_connection(self.connection, report);
         let effective = graded.as_ref().unwrap_or(report);
         self.run_accepted_v4_batched(
@@ -177,6 +177,31 @@ impl WorldTransaction<'_> {
         predecessor: Option<u64>,
         queued: &[(u64, WorldCommand)],
         roster_feedback: Option<&crate::world_roster::RosterFeedback>,
+    ) -> (V4RunOutcome, Vec<BatchDisposition>, TransactionScratch) {
+        let (outcome, dispositions) = self.run_accepted_v4_batched_inner(
+            report,
+            effective,
+            issue,
+            consumed,
+            issuing_revision,
+            predecessor,
+            queued,
+            roster_feedback,
+        );
+        (outcome, dispositions, std::mem::take(&mut self.scratch))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_accepted_v4_batched_inner(
+        &mut self,
+        report: &WorldReportV4,
+        effective: &WorldReportV4,
+        issue: &EventIssue,
+        consumed: bool,
+        issuing_revision: u64,
+        predecessor: Option<u64>,
+        queued: &[(u64, WorldCommand)],
+        roster_feedback: Option<&crate::world_roster::RosterFeedback>,
     ) -> (V4RunOutcome, Vec<BatchDisposition>) {
         // Admitted-candidate precondition without implementing admission:
         // an exhausted counter refuses and re-bootstraps under a new
@@ -195,11 +220,11 @@ impl WorldTransaction<'_> {
             self.world.state_revision + 1,
             "admitted issuing revision must be exactly the next live revision"
         );
-        if !self.world.settlement.staged_dropped_operations.is_empty() {
-            self.world.settlement.staged_dropped_operations.clear();
+        if !self.scratch.staged_dropped_operations.is_empty() {
+            self.scratch.staged_dropped_operations.clear();
         }
-        if !self.world.settlement.staged_dropped_switches.is_empty() {
-            self.world.settlement.staged_dropped_switches.clear();
+        if !self.scratch.staged_dropped_switches.is_empty() {
+            self.scratch.staged_dropped_switches.clear();
         }
         self.world.gesture.staged_drag_preview_reason = None;
         // Freeze implicit send sources from pre-observation retained
@@ -353,7 +378,10 @@ impl WorldTransaction<'_> {
         self.build_staged_domains();
         self.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::States);
         self.settle_selection_feedback();
-        self.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::Visibility);
+        self.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::Visibility {
+            report: Some(report),
+            predecessor,
+        });
         self.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::Frames);
         self.world.floating_scopes = self
             .world
@@ -559,7 +587,7 @@ impl WorldTransaction<'_> {
             }
             self.mint_born_clears_v4(&pre_known, &slotted_before);
         }
-        for (key, window) in std::mem::take(&mut self.world.settlement.pending_forget) {
+        for (key, window) in std::mem::take(&mut self.scratch.pending_forget) {
             self.world.layout.forget_minimized_slot(&key, &window);
         }
         for (key, window) in self.confirmed_minimized_rehomes() {
@@ -739,6 +767,7 @@ impl WorldTransaction<'_> {
             // batch effects stay published while this command's partial
             // mutation never survives.
             let precommand = self.world.clone();
+            let precommand_scratch = self.scratch.clone();
             // The first batch command reuses the contracted pre-observation
             // freeze above; every later subject re-freezes from staged
             // post-previous-command state.
@@ -802,6 +831,7 @@ impl WorldTransaction<'_> {
             if roster_in_flight && self.world.settlement.retained != precommand.settlement.retained
             {
                 *self.world = precommand;
+                self.scratch = precommand_scratch;
                 self.note_command(command_seq);
                 dispositions.push(BatchDisposition {
                     seq: command_seq,
@@ -855,6 +885,7 @@ impl WorldTransaction<'_> {
                         return (V4RunOutcome::Rejected { kind, message }, Vec::new());
                     }
                     *self.world = precommand;
+                    self.scratch = precommand_scratch;
                     crate::world_engine::emit_resize_refusal(self.command_refusal_diagnostic_v4(
                         report,
                         dispatched.as_ref(),

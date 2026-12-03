@@ -23,7 +23,7 @@ fn retained_clears(engine: &WorldEngine) -> Vec<&crate::world_state::Directional
         .settlement
         .retained_states
         .values()
-        .filter_map(|b| match &b.clear_meta {
+        .filter_map(|b| match b.clear_meta() {
             Some(crate::world_state::ClearProvenance::Directional(meta)) => Some(meta),
             _ => None,
         })

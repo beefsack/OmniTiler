@@ -237,12 +237,12 @@ impl WorldTransaction<'_> {
         };
         let rev = self.world.state_revision + 1;
         let obs = self.world.staged.observation.observation_seq;
-        self.world
-            .settlement
+        self.scratch
             .pending_policy_selections
             .retain(|pending| pending.focus_home.output != *output);
-        self.world.settlement.pending_policy_selections.push(
-            crate::world_selection::PendingSelection {
+        self.scratch
+            .pending_policy_selections
+            .push(crate::world_selection::PendingSelection {
                 command_seq: None,
                 parent_op: operation_id,
                 focus: None,
@@ -254,8 +254,7 @@ impl WorldTransaction<'_> {
                 obs,
                 follow_mover: false,
                 view_plan: BTreeMap::new(),
-            },
-        );
+            });
     }
 
     /// Shared view retention: latest view command wins per output. The
@@ -308,6 +307,7 @@ impl WorldTransaction<'_> {
             migration_selection_rev: None,
             pending_member: None,
             member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination,
@@ -352,7 +352,7 @@ impl WorldTransaction<'_> {
         // keeps a live sibling's plan and clears the carrier once an
         // all-exact batch has no obligations left.
         let clear = {
-            let Some(pending) = self.world.settlement.pending_selection.as_mut() else {
+            let Some(pending) = self.scratch.pending_selection.as_mut() else {
                 return;
             };
             if !retired
@@ -373,7 +373,7 @@ impl WorldTransaction<'_> {
             pending.affected_outputs.is_empty()
         };
         if clear {
-            self.world.settlement.pending_selection = None;
+            self.scratch.pending_selection = None;
         }
     }
 
@@ -822,20 +822,19 @@ impl WorldTransaction<'_> {
                     workspace: crate::directional::WorkspaceId(workspace.to_owned()),
                 })
                 .collect();
-            self.world.settlement.pending_selection =
-                Some(crate::world_selection::PendingSelection {
-                    command_seq: Some(command_seq),
-                    parent_op: format!("op-{command_seq}"),
-                    focus: None,
-                    focus_home: target_key,
-                    selected,
-                    departing,
-                    affected_outputs: affected,
-                    rev,
-                    obs: self.world.staged.observation.observation_seq,
-                    follow_mover: false,
-                    view_plan,
-                });
+            self.scratch.pending_selection = Some(crate::world_selection::PendingSelection {
+                command_seq: Some(command_seq),
+                parent_op: format!("op-{command_seq}"),
+                focus: None,
+                focus_home: target_key,
+                selected,
+                departing,
+                affected_outputs: affected,
+                rev,
+                obs: self.world.staged.observation.observation_seq,
+                follow_mover: false,
+                view_plan,
+            });
             return CommandApplied::NoEffect;
         };
         // Native-free suppression-capable route: an actual resolved focus
@@ -873,7 +872,7 @@ impl WorldTransaction<'_> {
             follow_mover: false,
             view_plan,
         };
-        self.world.settlement.pending_selection = Some(pending);
+        self.scratch.pending_selection = Some(pending);
         if !eligible {
             // Best-effort memory (same contract as the direct focus lane).
             let _ = self.record_command_focus(&window, held_scopes);

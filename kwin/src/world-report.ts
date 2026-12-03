@@ -3124,7 +3124,7 @@ const V4_WINDOW_TYPES = new Set([
     "menu", "tooltip", "notification", "splash", "other",
 ]);
 
-function encodeV4WindowRow(w: RawWindowFact, hostOwned: boolean): string | null {
+function encodeV4WindowRow(w: RawWindowFact, hostOwned: boolean, shown: boolean): string | null {
     if (!isOpaqueId(w.win) || !isOpaqueId(w.out)) {
         return null;
     }
@@ -3145,19 +3145,11 @@ function encodeV4WindowRow(w: RawWindowFact, hostOwned: boolean): string | null 
             return null;
         }
     }
-    // Native shown state (KWin `Window::isShown`, src/window.cpp at both
-    // pins): !deleted && !hidden && !hiddenByShowDesktop && !minimized.
-    // Deleted rows never reach this lane; minimized/hidden are
-    // script-readable; hiddenByShowDesktop has no script Q_PROPERTY at
-    // either pin, so `true` is unprovable on the general row and rides
-    // null (honest unknown per the core VisibilityFact contract).
-    // `false` is proven whenever minimized||hidden. Never an inferred
-    // `true` here: the narrower positive witness lives only in the
-    // focus-feedback arrival brackets, where a synchronous
-    // workspace.windowAt(frameCentre, -1) hit-test proves a listed live
-    // lifetime shown without reading the private show-desktop flag.
-    // Absence or unreadability there stays null, never false.
-    const visible: boolean | null = (w.minimized || w.hidden) ? false : null;
+    // The minimized/hidden flags prove false; the private show-desktop
+    // flag is not script-readable. True needs the same-capture positive
+    // windowAt witness; neither a missing hit nor being on the selected
+    // desktop alone proves visibility.
+    const visible: boolean | null = (w.minimized || w.hidden) ? false : (shown ? true : null);
     const esc = encodeV4String;
     const maximized = w.maximizeMode !== 0;
     let row = `{"win":${esc(w.win)},"out":${esc(w.out)},"rect":${rect},` +
@@ -3549,8 +3541,9 @@ export function freezeWorldReportV4InnerJson(input: Omit<WorldReportV4Input, "fo
     }
     const windows: string[] = [];
     const seenWindows = new Set<string>();
+    const shown = typeof observation.localInvalidWatermark === "string" ? observation.shownWindows : undefined;
     for (const w of observation.windowFacts) {
-        const row = encodeV4WindowRow(w, observation.hostOwned);
+        const row = encodeV4WindowRow(w, observation.hostOwned, shown?.has(w.win) === true);
         if (row === null) {
             return null;
         }

@@ -1995,16 +1995,12 @@ fn sticky_restart_reacquires_native_and_off_restores_prior() {
         assert!(binding.target.value, "prior={prior}");
         assert!(!binding.spent, "prior={prior}");
         assert_eq!(
-            binding.sticky_meta.as_ref().expect("meta").command_seq,
+            binding.sticky_meta().expect("meta").command_seq,
             None,
             "prior={prior}: commandless restart mints no sequence"
         );
         assert_eq!(
-            binding
-                .sticky_meta
-                .as_ref()
-                .expect("meta")
-                .prior_restored_sticky,
+            binding.sticky_meta().expect("meta").prior_restored_sticky,
             Some(prior),
             "prior={prior}"
         );
@@ -2100,8 +2096,7 @@ fn sticky_restart_reacquires_native_and_off_restores_prior() {
                 .retained_states
                 .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
                 .expect("off binding")
-                .sticky_meta
-                .as_ref()
+                .sticky_meta()
                 .expect("meta")
                 .command_seq,
             Some(1),
@@ -2283,7 +2278,7 @@ fn sticky_restart_ambiguous_evidence_keeps_import_without_retry() {
     assert!(binding.spent);
     assert_eq!(binding.disposition, AttemptOutcome::PossiblyExecuted);
     assert!(
-        !binding.sticky_meta.as_ref().expect("meta").followup_done,
+        !binding.sticky_meta().expect("meta").followup_done,
         "ambiguous never completes"
     );
     assert_eq!(
@@ -2381,10 +2376,7 @@ fn sticky_restart_unknown_holds_then_record_free_recovers() {
     );
     let binding = restart_binding(&fresh, "win-a");
     assert!(!binding.spent);
-    assert_eq!(
-        binding.sticky_meta.as_ref().expect("meta").command_seq,
-        None
-    );
+    assert_eq!(binding.sticky_meta().expect("meta").command_seq, None);
 }
 
 #[test]
@@ -2463,10 +2455,7 @@ fn sticky_restart_floating_route_mints_binding_next_observation() {
         .retained_states
         .get(&(WindowId("win-n".to_owned()), StateProperty::Sticky))
         .expect("floating binding");
-    assert_eq!(
-        binding.sticky_meta.as_ref().expect("meta").command_seq,
-        None
-    );
+    assert_eq!(binding.sticky_meta().expect("meta").command_seq, None);
     assert!(
         reply
             .windows
@@ -2531,8 +2520,7 @@ fn sticky_restart_import_shapes_share_binding_policy() {
     );
     assert_eq!(
         restart_binding(&fresh, "win-a")
-            .sticky_meta
-            .as_ref()
+            .sticky_meta()
             .expect("meta")
             .command_seq,
         None

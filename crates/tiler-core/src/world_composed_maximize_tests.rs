@@ -3305,7 +3305,7 @@ fn composed_tiled_focus_crosses_adjacent_output() {
                 .settlement
                 .retained_states
                 .values()
-                .any(|b| b.clear_meta.is_some())
+                .any(|b| b.clear_meta().is_some())
         );
     }
 }
@@ -3435,7 +3435,7 @@ fn composed_float_focus_single_output_retains() {
                 .settlement
                 .retained_states
                 .values()
-                .any(|b| b.clear_meta.is_some()),
+                .any(|b| b.clear_meta().is_some()),
             "retain mints no native clear ({dir})"
         );
     }
@@ -3600,7 +3600,7 @@ fn composed_float_focus_crosses_to_remembered_target() {
                 .settlement
                 .retained_states
                 .values()
-                .any(|b| b.clear_meta.is_some())
+                .any(|b| b.clear_meta().is_some())
         );
     }
 }
@@ -4012,7 +4012,7 @@ fn composed_tiled_move_clears_bit_without_native_clear() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "no native clear bound"
     );
     assert!(
@@ -4076,7 +4076,7 @@ fn composed_move_fullscreen_refuses_without_clear() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some())
+            .any(|b| b.clear_meta().is_some())
     );
 }
 
@@ -4185,7 +4185,7 @@ fn b9_float_unfloat_clears_bit_and_tiles() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some())
+            .any(|b| b.clear_meta().is_some())
     );
 }
 
@@ -4881,7 +4881,7 @@ fn composed_float_move_constrained_halfsnap_restores_base_with_token() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "no native clear bound"
     );
     let row = desire(&reply, "win-a");
@@ -4944,7 +4944,7 @@ fn composed_float_move_halfsnap_applies_half_token() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "no native clear bound"
     );
     let half =
@@ -5006,7 +5006,7 @@ fn composed_float_move_unreadable_work_area_retains_bit_without_token() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "no deferred clear"
     );
     // Commandless recovery retains the bit: no autorecovery, no deferred
@@ -5031,7 +5031,7 @@ fn composed_float_move_unreadable_work_area_retains_bit_without_token() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some())
+            .any(|b| b.clear_meta().is_some())
     );
     // A fresh move with readable geometry clears normally.
     let mut fresh_fact = cfact("win-a", "out-a", 0);

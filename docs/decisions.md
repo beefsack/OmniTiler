@@ -84,6 +84,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 
 - macOS event-first AX recovery with deduplicated 1 s reread remains provisional/tunable, not renderer/paint proof; configuration and scoped defaults are active ([macOS](decisions/macos.md#fixture-and-scoped-input-defaults)).
 - macOS preview presets and remaining native shortcut ownership remain tentative until unified `tiler-core::shortcuts` lands in Wave 2; explicit Apply only is active ([shortcuts](decisions/reference-and-shortcuts.md#macos-preview-presets-and-native-shortcut-ownership)).
+- A failed Above release keeps ownership and does not retry under R3, which authorizes re-acquisition only. Revisit when the [failed release outcome](spec/reference-outcomes.md#failed-above-release-on-recovery) is decided; indefinite hold may conflict with [Resilience](principles.md#resilience).
 
 ## Topics
 

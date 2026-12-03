@@ -428,6 +428,13 @@ async function makeLifecycleHarness(opts: MakeOpts = {}): Promise<Harness> {
     };
     const surface: Record<string, unknown> = {
         windowList: (): FakeWindow[] => [...harness.wins],
+        windowAt: ({ x, y }: { x: number; y: number }) => harness.wins.filter((win) => {
+            const frame = win.frameGeometry;
+            return !win.deleted && !win.minimized && !win.hidden
+                && win.desktops.some((desk) => desk.id === harness.currents.get(win.output.name))
+                && x >= frame.x && x < frame.x + frame.width
+                && y >= frame.y && y < frame.y + frame.height;
+        }),
         screens: harness.screens,
         get desktops(): FakeDesktop[] {
             return harness.hideNatives ? [] : harness.desktops;

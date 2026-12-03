@@ -19,8 +19,9 @@ use crate::world_focus::{FocusVerdict, classify_focus_feedback};
 use crate::world_focus_state::DetachedCursorGuard;
 use crate::world_report::{
     AfterShown, FocusChange, FocusDisposition, FocusFeedback, FocusNoCallReason, FocusRequest,
-    FocusRequestCause, FrameSetter, ViewRef, VisibilityReason, WorldReportV4,
+    FocusRequestCause, FrameSetter, OneShotEffect, ViewRef, VisibilityReason, WorldReportV4,
 };
+use crate::world_selection::RetainedSelection;
 
 /// One retained focus request: the frozen target of the winning focus
 /// decision plus its frozen activation scope. Zero or one row per engine,
@@ -141,6 +142,22 @@ fn focus_feedback_retires(pending: &PendingFocus, row: &FocusFeedback) -> bool {
         } => terminal_focus_called_reason(reason),
         FocusDisposition::Called { .. } => false,
     }
+}
+
+/// A first exact-tuple proven feedback row can satisfy the pending focus
+/// via its own call proof. Later contradictory rows cannot replace it.
+fn report_feedback_proves(pending: &PendingFocus, report: &WorldReportV4) -> bool {
+    pending
+        .feedback
+        .as_ref()
+        .or_else(|| {
+            report.focus_feedback.iter().find(|row| {
+                row.id == pending.id
+                    && row.target == pending.target
+                    && row.revision == pending.issued_revision
+            })
+        })
+        .is_some_and(|row| classify_focus_feedback(&pending.target, row) == FocusVerdict::Proven)
 }
 
 enum FocusEvidenceVerdict {
@@ -743,46 +760,54 @@ impl WorldTransaction<'_> {
             ("no-call", "target-excluded")
         } else if pending.cause == FocusRequestCause::PositiveClose && !report.foreground_known {
             ("no-call", "focus-unproven")
-        } else if let Some(verdict) = self.adjudicate_focus_changes(report, &pending, predecessor) {
-            match verdict {
-                FocusEvidenceVerdict::Arrival => ("equality", "already-target"),
-                FocusEvidenceVerdict::Superseded(reason) => ("no-call", reason),
-            }
-        } else if report.focused_global == pending.target.0 {
-            ("equality", "already-target")
         } else {
-            // First exact-tuple feedback wins across and within reports.
-            if pending.feedback.is_none() {
-                pending.feedback = report
-                    .focus_feedback
-                    .iter()
-                    .find(|row| {
-                        row.id == pending.id
-                            && row.target == pending.target
-                            && row.revision == pending.issued_revision
-                    })
-                    .cloned();
-            }
-            if let Some(row) = pending
-                .feedback
-                .as_ref()
-                .filter(|row| focus_feedback_retires(&pending, row))
-            {
-                let (decision, reason) = match row.disposition {
-                    FocusDisposition::NotCalled { reason } => ("no-call", reason.as_str()),
-                    FocusDisposition::Called { setter, reason } => (
-                        "called",
-                        if reason == VisibilityReason::Empty {
-                            setter.as_str()
-                        } else {
-                            reason.as_str()
-                        },
-                    ),
-                };
-                (decision, reason)
-            } else {
-                self.world.focus.pending_focus = Some(pending);
-                return;
+            let adjudicated = self.adjudicate_focus_changes(report, &pending, predecessor);
+            match &adjudicated {
+                Some(FocusEvidenceVerdict::Superseded(reason)) => ("no-call", *reason),
+                // A selection without exact call proof waits for the joint
+                // view/member/frame/foreground check after staging homing.
+                _ if (matches!(&adjudicated, Some(FocusEvidenceVerdict::Arrival))
+                    || report.focused_global == pending.target.0)
+                    && (pending.after_shown.is_none()
+                        || report_feedback_proves(&pending, report)) =>
+                {
+                    ("equality", "already-target")
+                }
+                _ => {
+                    // First exact-tuple feedback wins across and within reports.
+                    if pending.feedback.is_none() {
+                        pending.feedback = report
+                            .focus_feedback
+                            .iter()
+                            .find(|row| {
+                                row.id == pending.id
+                                    && row.target == pending.target
+                                    && row.revision == pending.issued_revision
+                            })
+                            .cloned();
+                    }
+                    if let Some(row) = pending
+                        .feedback
+                        .as_ref()
+                        .filter(|row| focus_feedback_retires(&pending, row))
+                    {
+                        let (decision, reason) = match row.disposition {
+                            FocusDisposition::NotCalled { reason } => ("no-call", reason.as_str()),
+                            FocusDisposition::Called { setter, reason } => (
+                                "called",
+                                if reason == VisibilityReason::Empty {
+                                    setter.as_str()
+                                } else {
+                                    reason.as_str()
+                                },
+                            ),
+                        };
+                        (decision, reason)
+                    } else {
+                        self.world.focus.pending_focus = Some(pending);
+                        return;
+                    }
+                }
             }
         };
         if crate::world_engine::core_trace_enabled() {
@@ -800,6 +825,83 @@ impl WorldTransaction<'_> {
         // arrival keeps it because the point still awaits adapter spend.
         if decision != "equality" {
             self.world.focus.pending_warp = None;
+        }
+    }
+
+    /// Whether this report's ordered focus interval or selector change
+    /// supersedes a retained selection's frozen focus effect, using the
+    /// same adjudication as request retirement. A synthetic frozen request
+    /// carries the selection's exact destination membership and projected
+    /// dependencies, so no supersession proof survives from an older
+    /// report.
+    pub(crate) fn observed_selection_focus_superseded(
+        &self,
+        report: &WorldReportV4,
+        predecessor: Option<u64>,
+        binding: &RetainedSelection,
+    ) -> bool {
+        let Some(effect) = binding.effect.as_ref() else {
+            return false;
+        };
+        let home = binding
+            .members
+            .iter()
+            .find(|member| member.window == effect.target)
+            .map(|member| member.home.clone())
+            .unwrap_or_else(|| binding.home.clone());
+        let pending = PendingFocus {
+            id: effect.id.clone(),
+            target: effect.target.clone(),
+            output: home.output,
+            workspace: home.workspace.0,
+            issued_revision: effect.issued_revision,
+            cause: FocusRequestCause::ExplicitCommand,
+            cmd_seq: effect.command_seq,
+            after_shown: Some(
+                binding.after_shown_projection(&self.world.settlement.selection_scopes),
+            ),
+            feedback: None,
+        };
+        matches!(
+            self.adjudicate_focus_changes(report, &pending, predecessor),
+            Some(FocusEvidenceVerdict::Superseded(_))
+        )
+    }
+
+    /// Retire the retained focus request for an observed equality
+    /// completion without granting another setter. Only the exact frozen
+    /// tuple is spent; the pending warp is preserved exactly like the
+    /// shared equality retirement path because the arrival point still
+    /// awaits adapter spend.
+    pub(crate) fn retire_observed_selection_focus(
+        &mut self,
+        effect: &OneShotEffect,
+        report: &WorldReportV4,
+    ) {
+        let matches = self
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.id == effect.id
+                    && pending.target == effect.target
+                    && pending.issued_revision == effect.issued_revision
+            });
+        if !matches {
+            return;
+        }
+        let Some(pending) = self.world.focus.pending_focus.take() else {
+            return;
+        };
+        if crate::world_engine::core_trace_enabled() {
+            emit_pending_focus_trace(
+                report,
+                self.world.staged.revision,
+                &pending,
+                "equality",
+                "already-target",
+            );
         }
     }
 

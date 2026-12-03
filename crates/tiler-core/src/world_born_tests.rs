@@ -380,7 +380,7 @@ fn disabled_explicit_directional_clear_unaffected() {
             .retained_states
             .get(&(WindowId("win-max".to_owned()), StateProperty::Maximized))
             .is_some_and(|b| matches!(
-                &b.clear_meta,
+                b.clear_meta(),
                 Some(crate::world_state::ClearProvenance::Directional(m)) if m.operation_id == "op-13"
             ))
     );
@@ -2334,7 +2334,6 @@ fn explicit_float_intent_supersedes_birth() {
         source: None,
         output: OutputId("out-a".to_owned()),
         workspace: "ws-1".to_owned(),
-        ambiguous: false,
         pending: None,
     });
     let superseded = accepted(
@@ -2565,6 +2564,7 @@ fn empty_native_free_migration_retires_echoless_born_clear_proceeds() {
         migration_selection_rev: None,
         pending_member: None,
         member_predecessors: Vec::new(),
+        predecessor_overflowed: false,
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,

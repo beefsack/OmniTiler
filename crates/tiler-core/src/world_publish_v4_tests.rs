@@ -273,6 +273,7 @@ fn retained_window(
         migration_selection_rev: None,
         pending_member: None,
         member_predecessors: Vec::new(),
+        predecessor_overflowed: false,
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
@@ -881,17 +882,14 @@ fn born_tokens_withhold_on_style_held_output() {
                 pending: None,
                 spent: false,
                 disposition: crate::world_report::AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: Some(crate::world_state::ClearProvenance::Born(
-                    crate::world_state::BornClearMeta {
+                issued_obs: 0,
+                meta: crate::world_state::StateBindingMeta::Clear(
+                    crate::world_state::ClearProvenance::Born(crate::world_state::BornClearMeta {
                         operation_id: op.to_owned(),
                         home,
                         ambiguous: false,
-                    },
-                )),
+                    }),
+                ),
             },
         );
     }
@@ -1687,7 +1685,6 @@ fn retained_operation_phase_slots_and_q1_q2_pruning_with_trace() {
             source: Some(rect(0, 0, 100, 100)),
             output: OutputId("out-a".to_owned()),
             workspace: "ws-1".to_owned(),
-            ambiguous: false,
             pending: None,
         });
     let r2 = engine.tx(|tx| tx.publish_v4(envelope(8), None, Vec::new(), &BTreeSet::new()));
@@ -1700,24 +1697,25 @@ fn retained_operation_phase_slots_and_q1_q2_pruning_with_trace() {
         .closed
         .push(WindowId("win-a".to_owned()));
     let mut r3_opt = None;
+    let mut scratch = crate::world_transaction::TransactionScratch::default();
     let premature = crate::world_engine::with_focus_trace_capture(|| {
-        let r3 = engine.tx(|tx| tx.publish_v4(envelope(9), None, Vec::new(), &BTreeSet::new()));
-        assert!(r3.operation_settled.is_empty());
-        r3_opt = Some(r3);
+        engine.tx(|tx| {
+            let r3 = tx.publish_v4(envelope(9), None, Vec::new(), &BTreeSet::new());
+            assert!(r3.operation_settled.is_empty());
+            scratch = std::mem::take(&mut tx.scratch);
+            r3_opt = Some(r3);
+        });
     });
     assert!(
         premature.is_empty(),
         "direct publish_v4 must buffer, not emit premature drops: {premature:?}"
     );
-    assert_eq!(engine.world.settlement.staged_dropped_operations.len(), 2);
+    assert_eq!(scratch.staged_dropped_operations.len(), 2);
     let r3 = r3_opt.expect("r3");
     let lines = crate::world_engine::with_focus_trace_capture(|| {
-        engine
-            .world
-            .settlement
-            .emit_staged_dropped_settlement_trace(&r3);
+        scratch.emit_staged_dropped_settlement_trace(&r3);
     });
-    assert!(engine.world.settlement.staged_dropped_operations.is_empty());
+    assert!(scratch.staged_dropped_operations.is_empty());
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("ev=operation-settled-dropped"));
     assert!(lines[0].contains("req=req-9"));
@@ -1765,24 +1763,25 @@ fn retained_switch_outcome_retains_and_prunes_on_output_departure() {
         .screens
         .retain(|screen| screen.output != OutputId("out-b".to_owned()));
     let mut r2_opt = None;
+    let mut scratch = crate::world_transaction::TransactionScratch::default();
     let premature = crate::world_engine::with_focus_trace_capture(|| {
-        let r2 = engine.tx(|tx| tx.publish_v4(envelope(8), None, Vec::new(), &BTreeSet::new()));
-        assert!(r2.switch_settled.is_empty());
-        r2_opt = Some(r2);
+        engine.tx(|tx| {
+            let r2 = tx.publish_v4(envelope(8), None, Vec::new(), &BTreeSet::new());
+            assert!(r2.switch_settled.is_empty());
+            scratch = std::mem::take(&mut tx.scratch);
+            r2_opt = Some(r2);
+        });
     });
     assert!(
         premature.is_empty(),
         "direct publish_v4 must buffer, not emit premature drops: {premature:?}"
     );
-    assert_eq!(engine.world.settlement.staged_dropped_switches.len(), 1);
+    assert_eq!(scratch.staged_dropped_switches.len(), 1);
     let r2 = r2_opt.expect("r2");
     let lines = crate::world_engine::with_focus_trace_capture(|| {
-        engine
-            .world
-            .settlement
-            .emit_staged_dropped_settlement_trace(&r2);
+        scratch.emit_staged_dropped_settlement_trace(&r2);
     });
-    assert!(engine.world.settlement.staged_dropped_switches.is_empty());
+    assert!(scratch.staged_dropped_switches.is_empty());
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("ev=switch-settled-dropped"));
     assert!(lines[0].contains("req=req-8"));
@@ -1998,7 +1997,7 @@ fn retained_born_clear_reserves_operation_slot_at_1024_cap() {
             .retained_states
             .values()
             .filter(|b| matches!(
-                b.clear_meta,
+                b.clear_meta(),
                 Some(crate::world_state::ClearProvenance::Born(_))
             ))
             .count(),
@@ -2166,7 +2165,7 @@ fn staged_automatic_born_clear_at_1024_cap_rejects_transactionally_without_wedgi
                 crate::world_report::StateProperty::Maximized
             ))
             .is_some_and(|b| matches!(
-                b.clear_meta,
+                b.clear_meta(),
                 Some(crate::world_state::ClearProvenance::Born(_))
             ))
     );
@@ -2193,7 +2192,7 @@ fn staged_automatic_born_clear_at_1024_cap_rejects_transactionally_without_wedgi
             .retained_states
             .values()
             .any(|b| matches!(
-                b.clear_meta,
+                b.clear_meta(),
                 Some(crate::world_state::ClearProvenance::Born(_))
             )),
         "candidate discarded"
@@ -2223,7 +2222,7 @@ fn staged_pending_operation_future_gate_refusal_rolls_back_transactionally() {
     use crate::world_report_v4_checks::report_digest_v4;
     use crate::world_run_v4::V4RunOutcome;
     use crate::world_state::{
-        BornClearMeta, ClearProvenance, RetainedStateBinding, RetainedStateTarget,
+        BornClearMeta, ClearProvenance, RetainedStateBinding, RetainedStateTarget, StateBindingMeta,
     };
 
     struct LocalFutureReserveGate {
@@ -2329,6 +2328,7 @@ fn staged_pending_operation_future_gate_refusal_rolls_back_transactionally() {
             &next_rep,
             digest,
             reply.clone(),
+            &mut Default::default(),
             &[],
             &ok_gate,
             |_| {
@@ -2370,11 +2370,8 @@ fn staged_pending_operation_future_gate_refusal_rolls_back_transactionally() {
                 pending: None,
                 spent: false,
                 disposition: crate::world_report::AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: Some(ClearProvenance::Born(BornClearMeta {
+                issued_obs: 0,
+                meta: StateBindingMeta::Clear(ClearProvenance::Born(BornClearMeta {
                     operation_id: format!("op-born-{i}"),
                     home: DomainKey {
                         output: OutputId("DP-1".to_owned()),
@@ -2399,6 +2396,7 @@ fn staged_pending_operation_future_gate_refusal_rolls_back_transactionally() {
             &next_rep,
             digest,
             reply,
+            &mut Default::default(),
             &[],
             &rej_gate,
             |_| {
@@ -2437,7 +2435,7 @@ fn staged_pending_operation_future_gate_refusal_rolls_back_transactionally() {
             .settlement
             .retained_states
             .values()
-            .any(|b| matches!(b.clear_meta, Some(ClearProvenance::Born(_)))),
+            .any(|b| matches!(b.clear_meta(), Some(ClearProvenance::Born(_)))),
         "staged born obligations not installed"
     );
     assert!(
@@ -3490,7 +3488,8 @@ fn published_settlement_trace_gesture_lifecycle_and_rejected_candidate() {
     let staged = engine.clone();
     let r5 = report_v4(6, screens, windows, "win-a", ingress_v4("win-a"));
     let rejected_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let outcome = engine.finalize_v4_candidate(staged.world, &r5, 0, forged);
+        let outcome =
+            engine.finalize_v4_candidate(staged.world, &r5, 0, forged, &mut Default::default());
         assert!(matches!(outcome, V4RunOutcome::Rejected { .. }));
     });
     assert!(rejected_lines.is_empty());
@@ -3669,16 +3668,20 @@ fn q2_dropped_trace_rejects_outbound_gate_preserves_same_obs_and_dedups() {
         ingress_v4("win-b"),
     );
     r4_rej.closed = vec![WindowId("win-a".to_owned())];
+    let mut scratch = crate::world_transaction::TransactionScratch::default();
     let rej_drops = crate::world_engine::with_focus_trace_capture(|| {
-        let mut forged =
-            staged.tx(|tx| tx.publish_v4(envelope(4), None, Vec::new(), &BTreeSet::new()));
+        let mut forged = staged.tx(|tx| {
+            let reply = tx.publish_v4(envelope(4), None, Vec::new(), &BTreeSet::new());
+            scratch = std::mem::take(&mut tx.scratch);
+            reply
+        });
         assert!(forged.operation_settled.is_empty());
-        assert_eq!(staged.world.settlement.staged_dropped_operations.len(), 1);
+        assert_eq!(scratch.staged_dropped_operations.len(), 1);
         forged.intent_desired = vec![crate::world_report::IntentDesire {
             win: WindowId("bad id".to_owned()),
             data: None,
         }];
-        let outcome = engine.finalize_v4_candidate(staged.world, &r4_rej, 0, forged);
+        let outcome = engine.finalize_v4_candidate(staged.world, &r4_rej, 0, forged, &mut scratch);
         assert!(matches!(outcome, V4RunOutcome::Rejected { .. }));
     });
     assert!(
@@ -3686,7 +3689,11 @@ fn q2_dropped_trace_rejects_outbound_gate_preserves_same_obs_and_dedups() {
         "rejected candidate must emit no drop trace: {rej_drops:?}"
     );
     assert_eq!(engine.world.settlement.operation_settled.len(), 1);
-    assert!(engine.world.settlement.staged_dropped_operations.is_empty());
+    assert_eq!(
+        scratch.staged_dropped_operations.len(),
+        1,
+        "a rejected candidate retains its buffered drops un-emitted"
+    );
 
     // 3. Different req with SAME obs=4 accepted retaining win-a -> no misattributed drop.
     let mut r4_keep = report_v4(
@@ -3713,9 +3720,15 @@ fn q2_dropped_trace_rejects_outbound_gate_preserves_same_obs_and_dedups() {
     let mut r5_drop = report_v4(5, screens, vec![win_b], "win-b", ingress_v4("win-b"));
     r5_drop.request_id = "req-5-drop".to_owned();
     r5_drop.closed = vec![WindowId("win-a".to_owned())];
+    let mut drop_scratch = None;
     let dep_drops: Vec<String> = crate::world_engine::with_focus_trace_capture(|| {
-        let reply_drop = accepted_v4(&mut engine, &r5_drop);
+        let (outcome, _, scratch) = engine.handle_report_with_scratch(&r5_drop, &[]);
+        let reply_drop = match outcome {
+            V4RunOutcome::Accepted(reply) => reply,
+            other => panic!("accepted report expected, got {other:?}"),
+        };
         assert!(reply_drop.operation_settled.is_empty());
+        drop_scratch = Some(scratch);
     })
     .into_iter()
     .filter(|l| {
@@ -3728,7 +3741,13 @@ fn q2_dropped_trace_rejects_outbound_gate_preserves_same_obs_and_dedups() {
             "omnitiler:core:trace ev=operation-settled-dropped gen=gen-1 req=req-5-drop rev=5 obs=5 win=win-a kind=float op=op-2 outcome=float-frame-proven cause=-"
         ]
     );
-    assert!(engine.world.settlement.staged_dropped_operations.is_empty());
+    assert!(
+        drop_scratch
+            .expect("accepted report scratch")
+            .staged_dropped_operations
+            .is_empty(),
+        "accepted finalization clears emitted drops"
+    );
 
     let dup_drops = crate::world_engine::with_focus_trace_capture(|| {
         let (outcome, _) = engine.handle_report(&r5_drop, &[]);

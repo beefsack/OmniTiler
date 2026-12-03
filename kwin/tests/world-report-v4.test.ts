@@ -96,7 +96,7 @@ function makeSurfaceWithScreens(
     };
 }
 
-function observe(surface: object) {
+function observe(surface: object, visibilityWindows?: ReadonlySet<string>) {
     const obs = captureWorldObservation({
         nativePerOutput: true,
         workspace: surface,
@@ -107,6 +107,7 @@ function observe(surface: object) {
         knownClosed: () => [],
         logicalBindingOf: (nativeId) => ({ logical: `desk-${nativeId}`, out: "out-a", pin: false, disp: false, managed: true }),
         isFloating: () => false,
+        ...(visibilityWindows === undefined ? {} : { visibilityWindows }),
     });
     assert.ok(obs !== null);
     return obs;
@@ -311,8 +312,14 @@ describe("v4 screen physical identity", () => {
     });
 });
 
-function buildInner(surface: object, focusChanges: FocusChanges | null = null) {
-    const obs = observe(surface);
+function buildInner(
+    surface: object,
+    focusChanges: FocusChanges | null = null,
+    visibilityWindows?: ReadonlySet<string>,
+    watermark: string | null = "5",
+) {
+    const obs = observe(surface, visibilityWindows);
+    if (visibilityWindows !== undefined) obs.localInvalidWatermark = watermark;
     const json = buildWorldReportV4InnerJson({
         focusChanges,
         observation: obs,
@@ -542,6 +549,27 @@ describe("v4 inner report shape", () => {
         assert.equal(row["hostHidden"], false);
         assert.deepEqual(row["visibility"], { visible: false, suppressionOwned: false });
         assert.ok(!("primary" in (value as Record<string, unknown>)), "active screen is not primary proof");
+    });
+
+    it("carries positive shown facts only for exact visible lifetimes in a fenced cohort", () => {
+        const member = makeWin({ internalId: "member" });
+        const absent = makeWin({ internalId: "absent" });
+        const minimized = makeWin({ internalId: "minimized", minimized: true });
+        const other = makeWin({ internalId: "other" });
+        const surface = {
+            ...makeSurface([member, absent, minimized, other]),
+            windowAt: (_point: unknown, count: number) => count === -1 ? [other, member] : [other],
+        };
+        const cohort = new Set(["member", "absent", "minimized"]);
+        const visibility = (watermark: string | null) =>
+            (buildInner(surface, null, cohort, watermark).value["windows"] as Array<Record<string, unknown>>)
+                .map((row) => [row["win"], (row["visibility"] as Record<string, unknown>)["visible"]]);
+        assert.deepEqual(visibility("5"), [
+            ["member", true], ["absent", null], ["minimized", false], ["other", null],
+        ]);
+        assert.deepEqual(visibility(null), [
+            ["member", null], ["absent", null], ["minimized", false], ["other", null],
+        ]);
     });
 
     it("maps dialog candidates to the dialog type with pid token for own windows", () => {

@@ -451,11 +451,8 @@ impl WorldTransaction<'_> {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: Some(meta),
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: self.world.staged.observation.observation_seq,
+                meta: crate::world_state::StateBindingMeta::Sticky(meta),
             },
         );
     }
@@ -691,11 +688,8 @@ impl WorldTransaction<'_> {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: Some(meta),
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: self.world.staged.observation.observation_seq,
+                meta: crate::world_state::StateBindingMeta::Sticky(meta),
             },
         );
         self.note_command(command_seq);
@@ -1298,7 +1292,6 @@ impl WorldTransaction<'_> {
                         source: rect,
                         output: dest.output.clone(),
                         workspace: dest.workspace.0.clone(),
-                        ambiguous: false,
                         pending: None,
                     });
             }
@@ -1500,7 +1493,7 @@ impl WorldTransaction<'_> {
             return;
         }
         if let Some(binding) = staged.world.settlement.retained_states.get_mut(key)
-            && let Some(meta_mut) = binding.sticky_meta.as_mut()
+            && let Some(meta_mut) = binding.sticky_meta_mut()
         {
             meta_mut.followup_done = true;
         }
@@ -1548,7 +1541,7 @@ impl WorldTransaction<'_> {
             .collect();
         for key in keys {
             let (meta, disposition, spent) = match self.world.settlement.retained_states.get(&key) {
-                Some(binding) => match binding.sticky_meta.as_ref() {
+                Some(binding) => match binding.sticky_meta() {
                     Some(meta) => (meta.clone(), binding.disposition, binding.spent),
                     None => continue,
                 },
@@ -1572,7 +1565,7 @@ impl WorldTransaction<'_> {
             }
             if meta.requested {
                 if let Some(binding) = self.world.settlement.retained_states.get_mut(&key)
-                    && let Some(meta_mut) = binding.sticky_meta.as_mut()
+                    && let Some(meta_mut) = binding.sticky_meta_mut()
                 {
                     meta_mut.followup_done = true;
                 }
@@ -1681,7 +1674,7 @@ impl WorldTransaction<'_> {
             }
             self.world.command_result = pre_result;
             if let Some(binding) = self.world.settlement.retained_states.get_mut(&key)
-                && let Some(meta_mut) = binding.sticky_meta.as_mut()
+                && let Some(meta_mut) = binding.sticky_meta_mut()
             {
                 meta_mut.followup_done = true;
             }
@@ -1877,7 +1870,7 @@ impl WorldTransaction<'_> {
             else {
                 continue;
             };
-            let Some(meta) = binding.sticky_meta.as_ref() else {
+            let Some(meta) = binding.sticky_meta() else {
                 continue;
             };
             if desire

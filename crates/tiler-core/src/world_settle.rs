@@ -22,11 +22,13 @@ use std::collections::BTreeSet;
 use crate::directional::{OutputId, WindowId};
 use crate::session::DomainKey;
 use crate::world_attempts::{
-    AttemptDisposition, MemberAttemptDisposition, MemberAttemptEvidence, RetentionPolicy,
-    ViewAttemptEvidence, retain_matching_attempt, view_evidence_matches,
+    AttemptDisposition, MemberAttemptDisposition, MemberAttemptEvidence, PropertyAttempt,
+    RetentionPolicy, ViewAttemptEvidence, retain_matching_attempt, view_evidence_matches,
 };
 use crate::world_engine::{RetainedFloat, RetainedTransfer};
-use crate::world_report::{AttemptOutcome, TransferKind, WorkspaceRef, WorldCommand};
+use crate::world_report::{
+    AttemptOutcome, TransferKind, TransferTarget, WorkspaceRef, WorldCommand,
+};
 
 impl WorldTransaction<'_> {
     /// Effective logical pre homing for one member attempt, capability-gated
@@ -200,6 +202,52 @@ impl WorldTransaction<'_> {
                     output != target_output || workspace != target_workspace
                 })
         }
+    }
+
+    /// Whether one superseded predecessor attempt proves the predecessor did
+    /// not write, so it carries zero own-write disambiguation value and is
+    /// pruned eagerly:
+    /// an explicit no-call, or an explicit refusal whose readable preimage is
+    /// unchanged and not the target. Unknown/moved preimages never prune.
+    pub(crate) fn predecessor_proven_non_executing(
+        &self,
+        pred_target: &TransferTarget,
+        attempt: &PropertyAttempt,
+        host_owned: bool,
+    ) -> bool {
+        let Some(attempt) = attempt.as_member() else {
+            return false;
+        };
+        if attempt.disposition == MemberAttemptDisposition::AlreadyAtTarget {
+            return true;
+        }
+        let Some(source_output) = attempt.pre.as_ref().map(|pre| match pre {
+            WorkspaceRef::Logical { output, .. } | WorkspaceRef::Native { output, .. } => output,
+        }) else {
+            return false;
+        };
+        self.member_refused(
+            attempt,
+            source_output,
+            &pred_target.target_output,
+            &pred_target.target_workspace,
+            host_owned,
+        )
+    }
+
+    /// Eagerly drop predecessor rows that prove their call did not write
+    /// before push on supersession and again at settlement, so a proven non-executing row
+    /// never widens the A->B->A fence nor outlives the evidence that clears it.
+    pub(crate) fn prune_non_executing_predecessors(
+        &self,
+        predecessors: &mut Vec<(TransferTarget, Option<PropertyAttempt>)>,
+    ) {
+        let host_owned = self.connection.host_owned_workspace_domains();
+        predecessors.retain(|(pred_target, pred_attempt)| {
+            !pred_attempt.as_ref().is_some_and(|attempt| {
+                self.predecessor_proven_non_executing(pred_target, attempt, host_owned)
+            })
+        });
     }
 
     /// Proven refusal from one view attempt over effective views: same
@@ -1052,6 +1100,9 @@ impl WorldTransaction<'_> {
             // Consumption spends the operation, not settlement. Calls always
             // spend; no-call requires exact target proof.
             let host_owned = self.connection.host_owned_workspace_domains();
+            // A predecessor proven not to have written carries no own-write
+            // disambiguation value, so drop it before the fence decision.
+            self.prune_non_executing_predecessors(&mut retained.member_predecessors);
             let latest_consumed = match &retained.target.kind {
                 TransferKind::Window(_) => {
                     raw_member.is_some_and(|attempt| match attempt.disposition {
@@ -1070,13 +1121,25 @@ impl WorldTransaction<'_> {
             // to protect the latest over an exact old own arrival.
             if latest_consumed && (call_source.is_some() || raw_arrival_proves) {
                 retained.member_predecessors.clear();
+                retained.predecessor_overflowed = false;
             }
-            let outstanding_predecessors = !retained.member_predecessors.is_empty();
+            let outstanding_predecessors =
+                !retained.member_predecessors.is_empty() || retained.predecessor_overflowed;
             // Without latest consumption, and with any outstanding
             // predecessor, a bare independent target fact must not retire
             // the latest transfer. `raw_arrival_proves` above is left
             // untouched so an exact valid raw arrival still settles.
             let independent_blocked_by_predecessors = !latest_consumed && outstanding_predecessors;
+            let predecessor_own_write = |observed: &DomainKey| {
+                retained.member_predecessors.iter().any(|(pred, attempt)| {
+                    attempt
+                        .as_ref()
+                        .and_then(PropertyAttempt::as_member)
+                        .is_some()
+                        && pred.target_output == observed.output
+                        && pred.target_workspace == observed.workspace.0
+                })
+            };
             match &retained.target.kind {
                 TransferKind::Window(window) => {
                     let homing = self.staged_homing(window);
@@ -1091,6 +1154,31 @@ impl WorldTransaction<'_> {
                             retained.target.target_workspace.clone(),
                         ),
                     };
+                    // Held moves only: adopt readable external third-home
+                    // evidence, or reconcile to the observed home on a
+                    // recovery edge. Neither path reauthorizes the write.
+                    // A possibly executed predecessor (including evicted
+                    // history) cannot prove the move was external.
+                    if retained.target.held
+                        && !closed
+                        && !retained.predecessor_overflowed
+                        && let Some(observed) = homing.as_ref().filter(|key| *key != &target_key)
+                        && (observed != &source_key || !raw_arrival_proves)
+                        && (self.world.staged.recovery_epoch_advanced
+                            || (observed != &source_key
+                                && (observed.output != retained.source_output
+                                    || observed.workspace.0 != retained.source_workspace)))
+                        && !predecessor_own_write(observed)
+                        && self.held_transfer_home_readable(window, observed, host_owned)
+                    {
+                        // Rebuilding domains without the retained flight
+                        // adopts this receipt through the normal homing
+                        // route. The sweep must not keep its optimistic slot.
+                        self.scratch
+                            .pending_forget
+                            .push((target_key, window.clone()));
+                        continue;
+                    }
                     // Ambiguous raw evidence (any correlated attempt that
                     // is neither proof nor proven refusal) holds the
                     // target without re-actuation; no raw at all holds
@@ -1201,7 +1289,7 @@ impl WorldTransaction<'_> {
                                 // Deferred until after the sweep: the
                                 // unshielded sweep may re-store the slot
                                 // while converging back to observed.
-                                self.world.settlement.pending_forget.push((
+                                self.scratch.pending_forget.push((
                                     DomainKey {
                                         output: retained.target.target_output.clone(),
                                         workspace: crate::directional::WorkspaceId(
@@ -1243,53 +1331,16 @@ impl WorldTransaction<'_> {
                             // keeps it unheld; ambiguous raw evidence latches
                             // held so spent calls cannot reauthorize
                             // actuation.
-                            let predecessor_own_write =
-                                retained.member_predecessors.iter().any(
-                                    |(pred_target, pred_attempt)| {
-                                        pred_target.target_output == key.output
-                                        && pred_target.target_workspace == key.workspace.0.as_str()
-                                        && pred_attempt.as_ref().and_then(
-                                            crate::world_attempts::PropertyAttempt::as_member
-                                        ).is_some_and(|attempt| {
-                                            match attempt.disposition {
-                                                MemberAttemptDisposition::Called(
-                                                    AttemptDisposition::Accepted
-                                                    | AttemptDisposition::Threw,
-                                                ) => true,
-                                                MemberAttemptDisposition::Called(
-                                                    AttemptDisposition::Refused,
-                                                ) => {
-                                                    // Unknown pre/post cannot prove no write.
-                                                    let Some(pre) = attempt.pre.as_ref() else {
-                                                        return true;
-                                                    };
-                                                    let source_output = match pre {
-                                                        WorkspaceRef::Logical {
-                                                            output, ..
-                                                        }
-                                                        | WorkspaceRef::Native { output, .. } => {
-                                                            output
-                                                        }
-                                                    };
-                                                    !self.member_refused(
-                                                        attempt,
-                                                        source_output,
-                                                        &attempt.target_output,
-                                                        &attempt.target_workspace,
-                                                        host_owned,
-                                                    )
-                                                }
-                                                MemberAttemptDisposition::AlreadyAtTarget => false,
-                                            }
-                                        })
-                                    },
-                                );
-                            if predecessor_own_write {
+                            if predecessor_own_write(&key) {
                                 retained.source_output = key.output.clone();
                                 retained.source_workspace = key.workspace.0.clone();
                                 if ambiguous {
                                     retained.target.held = true;
                                 }
+                                keep.push(retained);
+                            } else if retained.target.held {
+                                // Only the readable recovery path above may
+                                // abandon a held move without exact proof.
                                 keep.push(retained);
                             } else if retained.policy {
                                 // Newer external input off both transfer screens
@@ -1399,6 +1450,38 @@ impl WorldTransaction<'_> {
         }
         self.world.settlement.retained = keep;
         self.settle_floats();
+    }
+
+    fn held_transfer_home_readable(
+        &self,
+        window: &WindowId,
+        home: &DomainKey,
+        host_owned: bool,
+    ) -> bool {
+        if !self.world.staged.observation.inventory_complete
+            || self.world.staged.gesture_barrier
+            || self.is_held_window(window)
+            || self.is_excluded_window(window)
+            || self.derived_for(window).hold
+            || self.screen_complete(&home.output) != Some(true)
+            || !self.known_workspace(&home.output, &home.workspace.0)
+        {
+            return false;
+        }
+        self.world.staged.facts.get(window).is_some_and(|fact| {
+            fact.rect.is_some()
+                && fact.minimized == Some(false)
+                && fact.output.as_ref().is_some_and(|output| {
+                    if host_owned {
+                        // A floating receipt can name a logical home on
+                        // another output without moving the physical frame.
+                        self.effective_logical_receipt(fact).as_deref()
+                            == Some(home.workspace.0.as_str())
+                    } else {
+                        output == &home.output
+                    }
+                })
+        })
     }
 
     /// Settle one outstanding whole-workspace migration against staged
@@ -2443,18 +2526,13 @@ impl WorldTransaction<'_> {
             // write an excluded window. (Held rows carry no facts, so the
             // readable gate below already holds them.)
             if self.is_excluded_window(&retained.window) {
-                if retained.pending.is_some() {
-                    retained.ambiguous = true;
-                }
                 keep.push(retained);
                 continue;
             }
             // Every verdict below except close needs truthful readable
             // complete data: complete inventory, no gesture barrier, and a
-            // non-minimized readable fact. Anything less holds without
-            // settling, but latches conservatively from retained evidence
-            // so a later readable report reconciles instead of dropping
-            // the operation as external input.
+            // non-minimized readable fact. Anything less holds with the
+            // captured receipt, which spends the operation even while held.
             let readable = self.world.staged.observation.inventory_complete
                 && !self.world.staged.gesture_barrier
                 && self
@@ -2473,13 +2551,6 @@ impl WorldTransaction<'_> {
                 })
                 .flatten()
             else {
-                if retained.pending.is_some() {
-                    // Accepted clamp/throw/unreadable/DPI evidence and
-                    // not-yet-provable refusal all latch no-reactuation
-                    // ambiguity: the spent operation never retries, and
-                    // the core never reissues it.
-                    retained.ambiguous = true;
-                }
                 keep.push(retained);
                 continue;
             };
@@ -2521,15 +2592,9 @@ impl WorldTransaction<'_> {
                 continue;
             }
             if fresh_evidence {
-                // Any fresh correlated evidence that is neither confirmation
-                // nor proven refusal latches ambiguity: accepted mismatch,
-                // throw, unreadable proof, refused-with-moved-preimage, and
-                // DPI-invalidated writes all hold without re-actuation.
-                retained.ambiguous = true;
-                keep.push(retained);
-                continue;
-            }
-            if retained.ambiguous {
+                // Do not read a fresh clamp, throw, or DPI transition as
+                // external input on the very report that consumed the write.
+                // The retained receipt already prevents re-actuation.
                 keep.push(retained);
                 continue;
             }
@@ -2557,15 +2622,17 @@ impl WorldTransaction<'_> {
                     .get(&retained.window)
                     .and_then(|watermark| watermark.timed_echo),
             };
-            if echo_target == Some(current) {
-                keep.push(retained);
-                continue;
-            }
-            if retained.source.is_some_and(|source| current != source) {
-                // Native frame matches neither the command-time
-                // source nor the target or latest issued write: newer external
-                // input (manual move/resize) wins; the stale target drops
-                // rather than fighting it.
+            let pending_readback = retained
+                .pending
+                .as_ref()
+                .and_then(PropertyAttempt::as_frame)
+                .and_then(|attempt| attempt.readback);
+            if retained.source.is_some_and(|source| current != source)
+                && echo_target != Some(current)
+                && pending_readback != Some(current)
+            {
+                // Neither command preimage nor a known write echo explains
+                // the new frame. Adopt the external move without replay.
                 self.emit_operation(
                     retained.operation_id.clone(),
                     retained.window.clone(),

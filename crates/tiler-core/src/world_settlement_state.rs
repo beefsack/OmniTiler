@@ -10,18 +10,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::directional::{OutputId, WindowId};
 use crate::geometry::Rect;
-use crate::session::DomainKey;
 use crate::world_attempts::{ConsumedFrameWatermark, PropertyAttempt};
-use crate::world_engine::{core_trace_enabled, diag_id, emit_focus_trace, format_bounded_failed};
 use crate::world_frames::{FrameBurst, FrameMemory, LearnedMin};
 use crate::world_report::{
     AttemptOutcome, NativeCreationAttempt, OperationEvent, OperationKind, StateProperty,
-    SwitchEvent, TransferKind, TransferTarget, WorldReplyV4,
+    SwitchEvent, TransferKind, TransferTarget,
 };
-use crate::world_selection::{
-    PendingSelection, RetainedSelection, SelectionScope, SelectionTarget,
-};
+use crate::world_selection::{RetainedSelection, SelectionScope, SelectionTarget};
 use crate::world_state::RetainedStateBinding;
+
+/// Maximum superseded published predecessors retained per in-flight window
+/// transfer. Eight exceeds the simultaneous in-flight window moves of the
+/// single-flight/synchronous adapters and bounds clone/correlation cost.
+/// Overflow still fences A->B->A equality until the latest move is consumed
+/// and its immediate call source or arrival is established.
+pub(crate) const MAX_MEMBER_PREDECESSORS: usize = 8;
+
+/// At most three retries across distinct recovery edges per lifetime or
+/// identical refused roster baseline. A permanently refusing host is not
+/// fought indefinitely, and a steady capture never authorizes a retry.
+pub(crate) const MAX_LIFETIME_RECOVERY_RETRIES: u8 = 3;
 
 /// Retained transfer plus the source homing needed for shielding and
 /// settlement. The reply projects only the [`TransferTarget`]. Policy
@@ -73,6 +81,10 @@ pub(crate) struct RetainedTransfer {
     /// Superseded published window-transfer correlations plus canonical
     /// evidence, never native authority.
     pub(crate) member_predecessors: Vec<(TransferTarget, Option<PropertyAttempt>)>,
+    /// Latched when [`MAX_MEMBER_PREDECESSORS`] evicts a predecessor whose
+    /// execution is still unknown: the A->B->A fence must outlive the bounded
+    /// list until the latest transfer is consumed.
+    pub(crate) predecessor_overflowed: bool,
     /// Per-member latest canonical evidence for a migration parent, keyed by
     /// member window.
     pub(crate) pending_members: BTreeMap<WindowId, PropertyAttempt>,
@@ -97,7 +109,6 @@ pub(crate) struct RetainedFloat {
     pub(crate) source: Option<Rect>,
     pub(crate) output: OutputId,
     pub(crate) workspace: String,
-    pub(crate) ambiguous: bool,
     pub(crate) pending: Option<PropertyAttempt>,
 }
 
@@ -120,6 +131,10 @@ pub(crate) struct SettlementState {
     pub(crate) retained: Vec<RetainedTransfer>,
     pub(crate) retained_floats: Vec<RetainedFloat>,
     pub(crate) retained_states: BTreeMap<(WindowId, StateProperty), RetainedStateBinding>,
+    pub(crate) recovery_epoch: u64,
+    /// Only windows that spent an Above recovery attempt need a counter.
+    /// Survives replacement of the Above binding, not the window lifetime.
+    pub(crate) above_recovery_retries: BTreeMap<WindowId, u8>,
     pub(crate) born_seq: u64,
     pub(crate) born_attempted: BTreeSet<WindowId>,
     pub(crate) born_held_fullscreen: BTreeSet<WindowId>,
@@ -143,13 +158,8 @@ pub(crate) struct SettlementState {
     pub(crate) native_map: BTreeMap<(String, String), String>,
     pub(crate) retired_natives: BTreeMap<(String, String), String>,
     pub(crate) shared_roster: crate::world_roster::RosterState,
-    pub(crate) pending_forget: Vec<(DomainKey, WindowId)>,
     pub(crate) operation_settled: BTreeMap<(WindowId, OperationKind), OperationEvent>,
-    pub(crate) staged_dropped_operations: BTreeMap<(WindowId, OperationKind), OperationEvent>,
     pub(crate) switch_settled: BTreeMap<OutputId, SwitchEvent>,
-    pub(crate) staged_dropped_switches: BTreeMap<OutputId, SwitchEvent>,
-    pub(crate) pending_selection: Option<PendingSelection>,
-    pub(crate) pending_policy_selections: Vec<PendingSelection>,
     pub(crate) selection_targets: BTreeMap<WindowId, SelectionTarget>,
     pub(crate) retained_selection: BTreeMap<OutputId, RetainedSelection>,
     pub(crate) selection_scopes: BTreeMap<OutputId, SelectionScope>,
@@ -168,6 +178,8 @@ impl SettlementState {
             retained: Vec::new(),
             retained_floats: Vec::new(),
             retained_states: BTreeMap::new(),
+            recovery_epoch: 0,
+            above_recovery_retries: BTreeMap::new(),
             born_seq: 0,
             born_attempted: BTreeSet::new(),
             born_held_fullscreen: BTreeSet::new(),
@@ -185,13 +197,8 @@ impl SettlementState {
             native_map: BTreeMap::new(),
             retired_natives: BTreeMap::new(),
             shared_roster: crate::world_roster::RosterState::default(),
-            pending_forget: Vec::new(),
             operation_settled: BTreeMap::new(),
-            staged_dropped_operations: BTreeMap::new(),
             switch_settled: BTreeMap::new(),
-            staged_dropped_switches: BTreeMap::new(),
-            pending_selection: None,
-            pending_policy_selections: Vec::new(),
             selection_targets: BTreeMap::new(),
             retained_selection: BTreeMap::new(),
             selection_scopes: BTreeMap::new(),
@@ -223,7 +230,7 @@ impl SettlementState {
             OperationKind::Clear => self
                 .retained_states
                 .get(&(window.clone(), StateProperty::Maximized))
-                .and_then(|binding| match binding.clear_meta.as_ref() {
+                .and_then(|binding| match binding.clear_meta() {
                     Some(crate::world_state::ClearProvenance::Directional(meta)) => {
                         Some(meta.operation_id.as_str())
                     }
@@ -240,7 +247,7 @@ impl SettlementState {
                 .or_else(|| {
                     self.retained_states
                         .get(&(window.clone(), StateProperty::Maximized))
-                        .and_then(|binding| match binding.clear_meta.as_ref() {
+                        .and_then(|binding| match binding.clear_meta() {
                             Some(crate::world_state::ClearProvenance::Directional(meta))
                                 if meta.float_route =>
                             {
@@ -250,69 +257,5 @@ impl SettlementState {
                         })
                 }),
         }
-    }
-
-    /// Emit and clear trace-only Q2 dropped outcome diagnostics at actual
-    /// final publication/adoption, correlated to the final published reply's
-    /// `(gen, req, rev, obs)` (`OMNITILER_TRACE=1`, zero cost when disabled).
-    pub(crate) fn emit_staged_dropped_settlement_trace(&mut self, reply: &WorldReplyV4) {
-        if !core_trace_enabled() {
-            self.staged_dropped_operations.clear();
-            self.staged_dropped_switches.clear();
-            return;
-        }
-        let gen_str = diag_id(&reply.core_generation);
-        let req_str = diag_id(&reply.request_id);
-        let rev = reply.state_revision;
-        let obs = reply.based_on_observation_seq;
-        for event in self.staged_dropped_operations.values() {
-            emit_focus_trace(format!(
-                "omnitiler:core:trace ev=operation-settled-dropped gen={} req={} rev={} obs={} win={} kind={} op={} outcome={} cause={}",
-                gen_str,
-                req_str,
-                rev,
-                obs,
-                diag_id(&event.window.0),
-                event.kind.as_str(),
-                diag_id(&event.operation_id),
-                event.outcome.as_str(),
-                event.cause.as_deref().map_or("-", diag_id),
-            ));
-        }
-        for event in self.staged_dropped_switches.values() {
-            let (failed_shown, omitted) = format_bounded_failed(&event.failed);
-            if omitted > 0 {
-                emit_focus_trace(format!(
-                    "omnitiler:core:trace ev=switch-settled-dropped gen={} req={} rev={} obs={} out={} op={} outcome={} focus={} fallback={} failed={} failedOmitted={}",
-                    gen_str,
-                    req_str,
-                    rev,
-                    obs,
-                    diag_id(&event.output.0),
-                    diag_id(&event.operation_id),
-                    event.outcome.as_str(),
-                    event.focus.as_str(),
-                    event.fallback,
-                    failed_shown,
-                    omitted,
-                ));
-            } else {
-                emit_focus_trace(format!(
-                    "omnitiler:core:trace ev=switch-settled-dropped gen={} req={} rev={} obs={} out={} op={} outcome={} focus={} fallback={} failed={}",
-                    gen_str,
-                    req_str,
-                    rev,
-                    obs,
-                    diag_id(&event.output.0),
-                    diag_id(&event.operation_id),
-                    event.outcome.as_str(),
-                    event.focus.as_str(),
-                    event.fallback,
-                    failed_shown,
-                ));
-            }
-        }
-        self.staged_dropped_operations.clear();
-        self.staged_dropped_switches.clear();
     }
 }

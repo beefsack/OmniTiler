@@ -15,12 +15,16 @@
 //! narrow `conflicting-fact` holds before staging; unsupported state attempts
 //! keep their raw rows and emit `state_offroute` attempt diagnostics.
 
+use crate::directional::WindowId;
 use crate::world_classification::{
     StageClassificationContext, StageClassificationInput, StateAttemptSource, classify_stage,
 };
 use crate::world_engine::{StagedObservation, StagedReport, WorldEngine};
-use crate::world_report::{PresentationRowV4, RendererInput, RowDiagnostic, WorldReportV4};
+use crate::world_report::{
+    PresentationRowV4, RendererInput, RowDiagnostic, StateProperty, WorldReportV4,
+};
 use crate::world_report_v4_checks::graded_effective_v4_for_connection;
+use crate::world_state::state_fact_value;
 use crate::world_transaction::WorldTransaction;
 
 /// Read-only staged census for protocol tests: counts and verbatim rows
@@ -104,7 +108,7 @@ impl WorldTransaction<'_> {
             &derived.facts,
             &held_windows,
         );
-        let staged = StagedReport {
+        let mut staged = StagedReport {
             observation: std::sync::Arc::new(observation),
             screens: effective.screens.clone(),
             held_screens: effective.held_screens.clone(),
@@ -123,7 +127,104 @@ impl WorldTransaction<'_> {
             closes: derived.closes,
             ..StagedReport::default()
         };
+        self.stage_recovery_edges(&mut staged);
         self.world.staged = staged;
+    }
+
+    /// Compare only incorporated captures. A rejected candidate drops its
+    /// epoch with the rest of the staged world.
+    fn stage_recovery_edges(&mut self, staged: &mut StagedReport) {
+        let prior = &self.world.staged;
+        if prior.presentation_v4.is_none()
+            || staged.observation.observation_seq <= prior.observation.observation_seq
+        {
+            return;
+        }
+        let contains_output = |output| {
+            prior.screens.iter().any(|screen| &screen.output == output)
+                || prior
+                    .held_screens
+                    .iter()
+                    .any(|screen| &screen.output == output)
+        };
+        let topology = staged.screens.len() + staged.held_screens.len()
+            != prior.screens.len() + prior.held_screens.len()
+            || staged
+                .screens
+                .iter()
+                .any(|screen| !contains_output(&screen.output))
+            || staged
+                .held_screens
+                .iter()
+                .any(|screen| !contains_output(&screen.output))
+            || staged
+                .screens
+                .iter()
+                .filter(|screen| screen.complete)
+                .any(|screen| {
+                    prior.screens.iter().any(|old| {
+                        old.complete
+                            && old.output == screen.output
+                            && (old.work_area != screen.work_area || old.scale != screen.scale)
+                    })
+                });
+        staged.roster_recovery_edge = topology
+            || (!prior.observation.inventory_complete && staged.observation.inventory_complete);
+        let screen_recovered = || {
+            staged
+                .screens
+                .iter()
+                .filter(|screen| screen.complete)
+                .any(|screen| {
+                    prior
+                        .screens
+                        .iter()
+                        .any(|old| old.output == screen.output && !old.complete)
+                        || prior
+                            .held_screens
+                            .iter()
+                            .any(|old| old.output == screen.output)
+                })
+        };
+        let readable =
+            |capture: &StagedReport, window: &WindowId, property: Option<StateProperty>| {
+                !capture.excluded.contains(window)
+                    && !capture.closes.contains(window)
+                    && capture.derived.get(window).is_some_and(|row| !row.hold)
+                    && capture.facts.get(window).is_some_and(|fact| {
+                        fact.output.is_some()
+                            && fact.rect.is_some()
+                            && fact.minimized.is_some()
+                            && property
+                                .is_none_or(|property| state_fact_value(fact, property).is_some())
+                    })
+            };
+        let lifetime_recovered = |window, property| {
+            readable(staged, window, property)
+                && !readable(prior, window, property)
+                && (prior.facts.contains_key(window)
+                    || prior.held_windows.iter().any(|held| &held.window == window))
+        };
+        let settlement = &mut self.world.settlement;
+        if (staged.roster_recovery_edge
+            || screen_recovered()
+            || settlement
+                .retained_states
+                .keys()
+                .any(|(window, property)| lifetime_recovered(window, Some(*property)))
+            || prior
+                .facts
+                .keys()
+                .any(|window| readable(staged, window, None) && !readable(prior, window, None))
+            || prior
+                .held_windows
+                .iter()
+                .any(|held| readable(staged, &held.window, None)))
+            && let Some(next) = settlement.recovery_epoch.checked_add(1)
+        {
+            settlement.recovery_epoch = next;
+            staged.recovery_epoch_advanced = true;
+        }
     }
 }
 

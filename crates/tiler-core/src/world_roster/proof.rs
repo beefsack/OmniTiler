@@ -16,21 +16,44 @@ impl WorldTransaction<'_> {
         if roster.settled.as_ref() != Some(&pending.plan.baseline) {
             return;
         }
-        let was_refused = pending.refused;
+        let obs = self.world.staged.observation.observation_seq;
         if let Some(feedback) = feedback.filter(|feedback| {
             feedback.operation_id == pending.plan.operation_id
                 && feedback.generation == pending.plan.generation
                 && feedback.revision == pending.plan.revision
         }) {
-            merge_feedback(pending, feedback);
+            merge_feedback(pending, feedback, obs);
         }
-        if pending.refused {
-            if can_recover_refused(pending, &self.world.staged) {
-                if !was_refused {
-                    roster.last_refused = Some(RefusedRosterWork::from_pending(pending));
-                }
-                roster.pending = None;
+        if let Some(refused_obs) = pending.refused_obs {
+            if !can_recover_refused(pending, &self.world.staged) {
+                return;
             }
+            if pending.transfer_ids.is_empty() {
+                roster.last_refused = Some(RefusedRosterWork::from_pending(pending, refused_obs));
+            } else {
+                // R3 §4.2 item 3 forbids explicit replay on recovery. A
+                // positively proved partial prefix on an ordinary report
+                // instead continues the original intent from actual state
+                // (docs/decisions/workspaces.md:12).
+                let on_edge = self.world.staged.recovery_epoch_advanced;
+                let has_prefix = !pending.proofs.is_empty();
+                if !on_edge {
+                    let prefix_matches = proves_refused_prefix(pending, &self.world.staged);
+                    if !prefix_matches || !(has_prefix || pending.exact_no_write_refusal) {
+                        self.scratch.release_unrelated_roster_frames = prefix_matches
+                            && !has_prefix
+                            && pending.refused_without_readback
+                            && matches_baseline_occupants(pending, &self.world.staged);
+                        return;
+                    }
+                }
+                if on_edge || !has_prefix {
+                    self.world.settlement.retained.retain(|transfer| {
+                        !pending.transfer_ids.contains(&transfer.target.operation_id)
+                    });
+                }
+            }
+            roster.pending = None;
             return;
         }
         // A complete prefix can land before the full readback. Keep it for
@@ -55,6 +78,32 @@ impl WorldTransaction<'_> {
     }
 }
 
+fn matches_baseline_occupants(pending: &PendingRoster, staged: &StagedReport) -> bool {
+    if staged.screens.len() != pending.plan.baseline_currents.len() {
+        return false;
+    }
+    let baseline = &pending.plan.baseline_occupants;
+    let mut observed = 0_usize;
+    for fact in &staged.observation.raw_windows {
+        if fact.sticky != Some(false) || staged.closes.contains(&fact.window) {
+            continue;
+        }
+        let Some(members) = fact
+            .native_workspace
+            .as_deref()
+            .and_then(|native| baseline.get(native))
+        else {
+            continue;
+        };
+        let expected = members.get(&fact.window);
+        if expected.is_none() || expected != fact.output.as_ref() {
+            return false;
+        }
+        observed += 1;
+    }
+    observed == baseline.values().map(BTreeMap::len).sum::<usize>()
+}
+
 fn dependencies_proved(proofs: &BTreeMap<String, LatchedStepProof>, deps: &[String]) -> bool {
     deps.iter().all(|dep| {
         matches!(
@@ -77,12 +126,49 @@ fn resolve_slot_from_proofs<'a>(
     }
 }
 
-fn merge_feedback(pending: &mut PendingRoster, feedback: &RosterFeedback) {
-    if pending.refused {
+/// Retry only an exact refusal of the first physical step. A refused
+/// dependent step, partial feedback, or a prior landed prefix cannot
+/// distinguish no-write from possibly executed append/removal.
+fn exact_no_write_refusal(pending: &PendingRoster, feedback: &RosterFeedback) -> bool {
+    if !pending.proofs.is_empty() || feedback.steps.len() != 1 {
+        return false;
+    }
+    let plan = &pending.plan;
+    let Some((step, row)) = feedback.steps.first_key_value() else {
+        return false;
+    };
+    let Some(before) = row.before.as_ref() else {
+        return false;
+    };
+    if row.status != RosterStepStatus::Refused || row.after.as_ref() != Some(before) {
+        return false;
+    }
+    if let Some(append) = plan.slots.iter().find_map(|slot| match slot {
+        RosterSlot::Append(append) => Some(append),
+        RosterSlot::Existing(_) => None,
+    }) {
+        return step == append
+            && matches!(before, RosterReadback::Order(order) if order == &plan.baseline.native_order);
+    }
+    if let Some(member) = plan.members.first() {
+        return step == &member.step_id
+            && matches!(before, RosterReadback::Home(home) if home == &member.before);
+    }
+    if let Some(view) = plan.views.first() {
+        return step == &view.step_id
+            && matches!(before, RosterReadback::Current(native) if native == &view.before);
+    }
+    plan.removals.first().is_some_and(|removal| {
+        step == &removal.step_id
+            && matches!(before, RosterReadback::Order(order) if order == &plan.baseline.native_order)
+    })
+}
+
+fn merge_feedback(pending: &mut PendingRoster, feedback: &RosterFeedback, obs: u64) {
+    if pending.refused_obs.is_some() {
         return;
     }
     let plan = &pending.plan;
-    let proofs = &mut pending.proofs;
 
     // Refused readbacks may be null or show partial state and are never
     // success receipts. Any correlated refusal on a step belonging to this
@@ -105,9 +191,15 @@ fn merge_feedback(pending: &mut PendingRoster, feedback: &RosterFeedback) {
                 .is_some_and(|row| row.status == RosterStepStatus::Refused)
         });
     if has_refused {
-        pending.refused = true;
-        return;
+        pending.refused_obs = Some(obs);
+        pending.exact_no_write_refusal = exact_no_write_refusal(pending, feedback);
+        pending.refused_without_readback = feedback.steps.len() == 1
+            && feedback
+                .steps
+                .values()
+                .all(|row| row.before.is_none() && row.after.is_none());
     }
+    let proofs = &mut pending.proofs;
 
     // Appends have an implicit dependency on the preceding append: its
     // fresh ID is the preimage of the next ordered slot.
@@ -219,6 +311,61 @@ fn merge_feedback(pending: &mut PendingRoster, feedback: &RosterFeedback) {
             _ => break,
         }
     }
+}
+
+fn proves_refused_prefix(pending: &PendingRoster, staged: &StagedReport) -> bool {
+    let plan = &pending.plan;
+    let applied = |step| matches!(pending.proofs.get(step), Some(LatchedStepProof::Applied));
+    let expected_order = plan
+        .baseline
+        .native_order
+        .iter()
+        .map(String::as_str)
+        .chain(plan.slots.iter().filter_map(|slot| match slot {
+            RosterSlot::Append(_) => resolve_slot(pending, slot),
+            RosterSlot::Existing(_) => None,
+        }))
+        .filter(|native| {
+            !plan
+                .removals
+                .iter()
+                .any(|step| step.native == *native && applied(&step.step_id))
+        });
+    let native = &staged.observation.native;
+    // Called after complete, mutually consistent order and occupancy proof.
+    // Unproved steps must still be at their preimage, not merely readable.
+    native[0]
+        .native_order
+        .iter()
+        .map(String::as_str)
+        .eq(expected_order)
+        && plan.members.iter().all(|step| {
+            !staged.closes.contains(&step.window)
+                && staged.facts.get(&step.window).is_some_and(|fact| {
+                    let (output, target) = if applied(&step.step_id) {
+                        (&step.output, resolve_slot(pending, &step.target))
+                    } else {
+                        (&step.before.output, Some(step.before.native.as_str()))
+                    };
+                    target.is_some()
+                        && fact.output.as_ref() == Some(output)
+                        && fact.sticky == Some(false)
+                        && fact.native_workspace.as_deref() == target
+                })
+        })
+        && plan.baseline_currents.iter().all(|(output, before)| {
+            let expected = plan
+                .views
+                .iter()
+                .find(|step| step.output == *output && applied(&step.step_id))
+                .map_or(Some(before.as_str()), |step| {
+                    resolve_slot(pending, &step.target)
+                });
+            expected.is_some()
+                && native
+                    .iter()
+                    .any(|row| row.output == *output && row.current_native.as_deref() == expected)
+        })
 }
 
 fn can_recover_refused(pending: &PendingRoster, staged: &StagedReport) -> bool {

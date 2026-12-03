@@ -8,6 +8,7 @@ import { decodeList } from "./qml-list";
 import { normalizeNativeId } from "./native-id";
 import { readNativeAlias } from "./native-alias";
 import type { NativeGestureSnapshot } from "./world-gesture";
+import { windowAtIncludesLifetime } from "./world-native";
 import { normalizeScopeClassList, windowMatchesScopeClass } from "./scope-class";
 import {
     FIXED_SIZE_PREDICATE_DEFAULT,
@@ -271,6 +272,9 @@ export interface WorldObservation {
     // shared Rust predicates; the adapter never preselects verdicts here.
     screens: ObservedScreenFact[];
     windowFacts: RawWindowFact[];
+    // Positive show-state witnesses sampled for an outstanding switch only.
+    // The report encoder also requires the entry capture fence to hold.
+    shownWindows?: ReadonlySet<string>;
     // Adapter-retained intent inputs for the broker classification
     // (mechanical retentions, never verdicts): converged intentional-float
     // membership and fixed-window tile overrides. Absent reads as empty.
@@ -646,6 +650,8 @@ export interface ObserveEnv {
     readOuterGap: () => number;
     gestureActive: () => boolean;
     knownClosed: () => ReadonlyArray<string>;
+    // Frozen outstanding switch lifetimes, not a cache of visible windows.
+    visibilityWindows?: ReadonlySet<string>;
     logicalBindingOf: (nativeId: string, out?: string) => { logical: string; out: string; pin: boolean; disp: boolean; managed: boolean } | null;
     // Per-output bindings can map the same native desktop to distinct
     // logical identities. Preserve each (output, native) row instead of
@@ -835,6 +841,7 @@ export function captureWorldObservation(env: ObserveEnv): WorldObservation | nul
     // readable identity and frame; cleared wholesale when the inventory is
     // unreadable, exactly like the legacy projected set below.
     const rawFacts: RawWindowFact[] = [];
+    let shownWindows: Set<string> | undefined;
     // Native lifecycle closes observed on enumerated-but-gone objects:
     // identity plus known lifecycle facts alone emit the close (geometry
     // of a gone object is meaningless and never holds the scope). Merged
@@ -1153,6 +1160,11 @@ export function captureWorldObservation(env: ObserveEnv): WorldObservation | nul
                 title: titleV4,
                 windowType: windowTypeV4,
             });
+            if (!minimized && !hidden && env.visibilityWindows?.has(rawId) === true
+                && windowAtIncludesLifetime(target, readProp, rawId,
+                    rawFrame.x + rawFrame.width / 2, rawFrame.y + rawFrame.height / 2)) {
+                (shownWindows ??= new Set()).add(rawId);
+            }
             try {
                 if (env.isFloating !== undefined && env.isFloating(rawId)) {
                     floatIntent.push(rawId);
@@ -1835,6 +1847,7 @@ export function captureWorldObservation(env: ObserveEnv): WorldObservation | nul
         foregroundKnown,
         foregroundSample,
         screens: screenFacts, windowFacts, views, closed, hostOwned, equalCount, native,
+        ...(shownWindows === undefined ? {} : { shownWindows }),
         floatIntent: floatIntentDeduped, tileIntent: tileIntentDeduped,
         cursor, cursorWindow, actionForeground: activeName, actionCached: null,
         actionOutputs: screenEntries.map((s) => s.name),

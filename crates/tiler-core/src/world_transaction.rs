@@ -2,20 +2,119 @@
 //! connection/policy state and prior published transfer evidence over a
 //! mutable candidate [`crate::world_engine::WorldState`].
 
+use std::collections::BTreeMap;
+
+use crate::directional::{OutputId, WindowId};
+use crate::session::DomainKey;
 use crate::world_connection_state::WorldConnectionState;
-use crate::world_engine::WorldState;
-use crate::world_report::TransferTargetV4;
+use crate::world_engine::{
+    WorldState, core_trace_enabled, diag_id, emit_focus_trace, format_bounded_failed,
+};
+use crate::world_report::{
+    OperationEvent, OperationKind, SwitchEvent, TransferTargetV4, WorldReplyV4,
+};
+use crate::world_selection::PendingSelection;
+
+/// Provisional state owned by exactly one report transaction.
+///
+/// These carriers are populated and drained inside the same accepted run's
+/// transaction: command dispatch stages a selection for publication to freeze,
+/// settlement defers minimized slots to forget, and outcome pruning buffers
+/// trace-only dropped rows until the candidate passes every outbound gate.
+/// They are never persisted on [`WorldState`](crate::world_engine::WorldState)
+/// or `SettlementState`, so an empty transaction pays no heap allocation and
+/// no scratch can survive into the next reply.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TransactionScratch {
+    pub(crate) pending_forget: Vec<(DomainKey, WindowId)>,
+    pub(crate) pending_selection: Option<PendingSelection>,
+    pub(crate) pending_policy_selections: Vec<PendingSelection>,
+    pub(crate) staged_dropped_operations: BTreeMap<(WindowId, OperationKind), OperationEvent>,
+    pub(crate) staged_dropped_switches: BTreeMap<OutputId, SwitchEvent>,
+    pub(crate) release_unrelated_roster_frames: bool,
+}
+
+impl TransactionScratch {
+    /// Emit and clear trace-only Q2 dropped outcome diagnostics at actual
+    /// final publication/adoption, correlated to the final published reply's
+    /// `(gen, req, rev, obs)` (`OMNITILER_TRACE=1`, zero cost when disabled).
+    pub(crate) fn emit_staged_dropped_settlement_trace(&mut self, reply: &WorldReplyV4) {
+        if !core_trace_enabled() {
+            self.staged_dropped_operations.clear();
+            self.staged_dropped_switches.clear();
+            return;
+        }
+        let gen_str = diag_id(&reply.core_generation);
+        let req_str = diag_id(&reply.request_id);
+        let rev = reply.state_revision;
+        let obs = reply.based_on_observation_seq;
+        for event in self.staged_dropped_operations.values() {
+            emit_focus_trace(format!(
+                "omnitiler:core:trace ev=operation-settled-dropped gen={} req={} rev={} obs={} win={} kind={} op={} outcome={} cause={}",
+                gen_str,
+                req_str,
+                rev,
+                obs,
+                diag_id(&event.window.0),
+                event.kind.as_str(),
+                diag_id(&event.operation_id),
+                event.outcome.as_str(),
+                event.cause.as_deref().map_or("-", diag_id),
+            ));
+        }
+        for event in self.staged_dropped_switches.values() {
+            let (failed_shown, omitted) = format_bounded_failed(&event.failed);
+            if omitted > 0 {
+                emit_focus_trace(format!(
+                    "omnitiler:core:trace ev=switch-settled-dropped gen={} req={} rev={} obs={} out={} op={} outcome={} focus={} fallback={} failed={} failedOmitted={}",
+                    gen_str,
+                    req_str,
+                    rev,
+                    obs,
+                    diag_id(&event.output.0),
+                    diag_id(&event.operation_id),
+                    event.outcome.as_str(),
+                    event.focus.as_str(),
+                    event.fallback,
+                    failed_shown,
+                    omitted,
+                ));
+            } else {
+                emit_focus_trace(format!(
+                    "omnitiler:core:trace ev=switch-settled-dropped gen={} req={} rev={} obs={} out={} op={} outcome={} focus={} fallback={} failed={}",
+                    gen_str,
+                    req_str,
+                    rev,
+                    obs,
+                    diag_id(&event.output.0),
+                    diag_id(&event.operation_id),
+                    event.outcome.as_str(),
+                    event.focus.as_str(),
+                    event.fallback,
+                    failed_shown,
+                ));
+            }
+        }
+        self.staged_dropped_operations.clear();
+        self.staged_dropped_switches.clear();
+    }
+}
 
 /// Synchronous execution context for one admitted report or staged census.
 /// Borrows immutable connection/policy and prior published transfer evidence;
-/// mutates only the candidate [`WorldState`].
+/// mutates only the candidate [`WorldState`] and its own
+/// [`TransactionScratch`].
 pub(crate) struct WorldTransaction<'a> {
     pub(crate) connection: &'a WorldConnectionState,
     pub(crate) prev_reply_transfers: &'a [TransferTargetV4],
     pub(crate) world: &'a mut WorldState,
+    pub(crate) scratch: TransactionScratch,
 }
 
 impl<'a> WorldTransaction<'a> {
+    /// Each transaction owns an empty scratch: nested sticky candidates
+    /// stage a separate provisional state and never inherit or publish the
+    /// outer transaction's carriers.
     #[must_use]
     pub(crate) fn new(
         connection: &'a WorldConnectionState,
@@ -26,6 +125,7 @@ impl<'a> WorldTransaction<'a> {
             connection,
             prev_reply_transfers,
             world,
+            scratch: TransactionScratch::default(),
         }
     }
 }

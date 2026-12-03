@@ -1,13 +1,17 @@
 //! Internal state-attempt settlement.
 
-use crate::directional::{OutputId, WindowId};
+use crate::directional::{OutputId, WindowId, WorkspaceId};
+use crate::session::DomainKey;
 use crate::world_attempts::PropertyAttempt;
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
     AttemptOutcome, FrameSetter, RowDiagnosticKind, RowDiagnosticLane, StateAttempt, StateProperty,
     WorldReportV4,
 };
-use crate::world_state::{RetainedStateBinding, RetainedStateTarget};
+use crate::world_state::{
+    BornClearMeta, ClearProvenance, NativeStickyMeta, RetainedStateBinding, RetainedStateTarget,
+    StateBindingMeta,
+};
 use crate::world_v4_support_tests::{accepted, fact, report_full, screen};
 
 fn caps_all() -> crate::connection::HostCapabilities {
@@ -64,11 +68,8 @@ fn insert(engine: &mut WorldEngine, window: &str, property: StateProperty, value
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: StateBindingMeta::Unattributed,
         },
     );
 }
@@ -119,6 +120,78 @@ fn property_fact(
         StateProperty::Above => row.above = value,
     }
     row
+}
+
+fn test_home(output: &str, workspace: &str) -> DomainKey {
+    DomainKey {
+        output: OutputId(output.to_owned()),
+        workspace: WorkspaceId(workspace.to_owned()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_sticky(
+    engine: &mut WorldEngine,
+    window: &str,
+    value: bool,
+    rev: u64,
+    home: DomainKey,
+    spent: bool,
+    disposition: AttemptOutcome,
+    followup_done: bool,
+) {
+    let meta = NativeStickyMeta {
+        command_seq: None,
+        prior_saved: None,
+        prior_restored_sticky: None,
+        prior_restored_floats: false,
+        prior_float: false,
+        home: home.clone(),
+        dest: home,
+        requested: value,
+        requested_save: crate::intent_data::IntentData::new(Some(true), None),
+        is_toggle_float_clear: false,
+        followup_done,
+    };
+    engine.world.settlement.retained_states.insert(
+        (WindowId(window.to_owned()), StateProperty::Sticky),
+        RetainedStateBinding {
+            target: RetainedStateTarget {
+                window: WindowId(window.to_owned()),
+                property: StateProperty::Sticky,
+                value,
+                revision: rev,
+            },
+            pending: None,
+            spent,
+            disposition,
+            issued_obs: 0,
+            meta: StateBindingMeta::Sticky(meta),
+        },
+    );
+}
+
+fn insert_born_clear(engine: &mut WorldEngine, window: &str, rev: u64, home: DomainKey) {
+    engine.world.settlement.retained_states.insert(
+        (WindowId(window.to_owned()), StateProperty::Maximized),
+        RetainedStateBinding {
+            target: RetainedStateTarget {
+                window: WindowId(window.to_owned()),
+                property: StateProperty::Maximized,
+                value: false,
+                revision: rev,
+            },
+            pending: None,
+            spent: false,
+            disposition: AttemptOutcome::Unattempted,
+            issued_obs: 0,
+            meta: StateBindingMeta::Clear(ClearProvenance::Born(BornClearMeta {
+                operation_id: "op-born-1".to_owned(),
+                home,
+                ambiguous: false,
+            })),
+        },
+    );
 }
 
 #[test]
@@ -299,6 +372,447 @@ fn refusal_needs_unchanged_preimage_and_current_fact() {
 }
 
 #[test]
+fn possibly_executed_fullscreen_promotes_on_later_observed_target() {
+    let mut engine = engine_with(caps_all());
+    let rev = accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![property_fact(
+                "win-a",
+                "out-a",
+                StateProperty::Fullscreen,
+                Some(false),
+            )],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    )
+    .state_revision;
+    insert(&mut engine, "win-a", StateProperty::Fullscreen, true, rev);
+    // A throwing setter leaves no readable post: the exact attempt is
+    // possibly-executed, never confirmation.
+    accepted(
+        &mut engine,
+        &with_attempts(
+            report_full(
+                2,
+                2,
+                vec![screen("out-a", 0)],
+                vec![property_fact(
+                    "win-a",
+                    "out-a",
+                    StateProperty::Fullscreen,
+                    Some(false),
+                )],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+            vec![attempt(
+                "win-a",
+                StateProperty::Fullscreen,
+                true,
+                rev,
+                FrameSetter::Threw,
+                Some(false),
+                None,
+                7,
+            )],
+        ),
+    );
+    let unresolved = binding(&engine, "win-a", StateProperty::Fullscreen).expect("binding");
+    assert!(unresolved.spent);
+    assert_eq!(unresolved.disposition, AttemptOutcome::PossiblyExecuted);
+    // A later healthy observation converges to the target value with zero
+    // additional writes: observed-target convergence promotes to Applied.
+    accepted(
+        &mut engine,
+        &report_full(
+            3,
+            3,
+            vec![screen("out-a", 0)],
+            vec![property_fact(
+                "win-a",
+                "out-a",
+                StateProperty::Fullscreen,
+                Some(true),
+            )],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let converged = binding(&engine, "win-a", StateProperty::Fullscreen).expect("binding");
+    assert!(converged.spent);
+    assert_eq!(converged.disposition, AttemptOutcome::Applied);
+}
+
+#[test]
+fn refused_fullscreen_retires_as_inert_on_complete_readable_report() {
+    let mut engine = engine_with(caps_all());
+    let rev = accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![property_fact(
+                "win-a",
+                "out-a",
+                StateProperty::Fullscreen,
+                Some(false),
+            )],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    )
+    .state_revision;
+    insert(&mut engine, "win-a", StateProperty::Fullscreen, true, rev);
+    accepted(
+        &mut engine,
+        &with_attempts(
+            report_full(
+                2,
+                2,
+                vec![screen("out-a", 0)],
+                vec![property_fact(
+                    "win-a",
+                    "out-a",
+                    StateProperty::Fullscreen,
+                    Some(false),
+                )],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+            vec![attempt(
+                "win-a",
+                StateProperty::Fullscreen,
+                true,
+                rev,
+                FrameSetter::Refused,
+                Some(false),
+                Some(false),
+                7,
+            )],
+        ),
+    );
+    assert!(
+        binding(&engine, "win-a", StateProperty::Fullscreen).is_none(),
+        "proven explicit refusal retires its inert retained row on a readable report"
+    );
+}
+
+#[test]
+fn stale_possibly_executed_retires_on_external_change_away_from_preimage() {
+    let mut engine = engine_with(caps_all());
+    let rev = accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![property_fact(
+                "win-a",
+                "out-a",
+                StateProperty::Fullscreen,
+                Some(true),
+            )],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    )
+    .state_revision;
+    // Idempotent reauthorization: the retained preimage already equals the
+    // target. A later external clear is user input, not our outstanding
+    // write, so the stale binding must retire rather than hold forever.
+    insert(&mut engine, "win-a", StateProperty::Fullscreen, true, rev);
+    accepted(
+        &mut engine,
+        &with_attempts(
+            report_full(
+                2,
+                2,
+                vec![screen("out-a", 0)],
+                vec![property_fact(
+                    "win-a",
+                    "out-a",
+                    StateProperty::Fullscreen,
+                    Some(false),
+                )],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+            vec![attempt(
+                "win-a",
+                StateProperty::Fullscreen,
+                true,
+                rev,
+                FrameSetter::Accepted,
+                Some(true),
+                None,
+                7,
+            )],
+        ),
+    );
+    assert!(
+        binding(&engine, "win-a", StateProperty::Fullscreen).is_none(),
+        "external change away from the call preimage supersedes the stale row"
+    );
+}
+
+#[test]
+fn possibly_executed_sticky_promotes_and_runs_normal_followup() {
+    let mut engine = engine_with(caps_all());
+    let rev = accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![property_fact(
+                "win-a",
+                "out-a",
+                StateProperty::Sticky,
+                Some(false),
+            )],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    )
+    .state_revision;
+    insert_sticky(
+        &mut engine,
+        "win-a",
+        true,
+        rev,
+        test_home("out-a", "ws-1"),
+        false,
+        AttemptOutcome::Unattempted,
+        false,
+    );
+    accepted(
+        &mut engine,
+        &with_attempts(
+            report_full(
+                2,
+                2,
+                vec![screen("out-a", 0)],
+                vec![property_fact(
+                    "win-a",
+                    "out-a",
+                    StateProperty::Sticky,
+                    Some(true),
+                )],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+            vec![attempt(
+                "win-a",
+                StateProperty::Sticky,
+                true,
+                rev,
+                FrameSetter::Threw,
+                Some(false),
+                None,
+                7,
+            )],
+        ),
+    );
+    let bound = binding(&engine, "win-a", StateProperty::Sticky).expect("binding");
+    assert!(bound.spent);
+    assert_eq!(bound.disposition, AttemptOutcome::Applied);
+    assert!(
+        bound.sticky_meta().expect("meta").followup_done,
+        "the normal applied followup runs after observed-target promotion"
+    );
+}
+
+#[test]
+fn refused_sticky_retires_only_after_followup_done() {
+    let mut engine = engine_with(caps_all());
+    let rev = accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![property_fact(
+                "win-a",
+                "out-a",
+                StateProperty::Sticky,
+                Some(false),
+            )],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    )
+    .state_revision;
+    // The unreadable rollback home intentionally defers the normal
+    // two-phase rollback, so the refusal proof stays retained.
+    insert_sticky(
+        &mut engine,
+        "win-a",
+        true,
+        rev,
+        test_home("out-z", "ws-z"),
+        false,
+        AttemptOutcome::Unattempted,
+        false,
+    );
+    accepted(
+        &mut engine,
+        &with_attempts(
+            report_full(
+                2,
+                2,
+                vec![screen("out-a", 0)],
+                vec![property_fact(
+                    "win-a",
+                    "out-a",
+                    StateProperty::Sticky,
+                    Some(false),
+                )],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+            vec![attempt(
+                "win-a",
+                StateProperty::Sticky,
+                true,
+                rev,
+                FrameSetter::Refused,
+                Some(false),
+                Some(false),
+                7,
+            )],
+        ),
+    );
+    let held = binding(&engine, "win-a", StateProperty::Sticky).expect("refusal retained");
+    assert_eq!(held.disposition, AttemptOutcome::RefusedProven);
+    assert!(
+        !held.sticky_meta().expect("meta").followup_done,
+        "rollback was deferred, so the refusal is not yet inert"
+    );
+    if let Some(binding) = engine
+        .world
+        .settlement
+        .retained_states
+        .get_mut(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
+    {
+        binding.sticky_meta_mut().expect("meta").followup_done = true;
+    }
+    accepted(
+        &mut engine,
+        &report_full(
+            3,
+            3,
+            vec![screen("out-a", 0)],
+            vec![property_fact(
+                "win-a",
+                "out-a",
+                StateProperty::Sticky,
+                Some(false),
+            )],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    assert!(
+        binding(&engine, "win-a", StateProperty::Sticky).is_none(),
+        "a refused sticky row retires only once its two-phase followup completed"
+    );
+}
+
+#[test]
+fn clear_binding_is_never_promoted_by_observed_convergence() {
+    let mut caps = caps_all();
+    caps.birth_clear = true;
+    let mut engine = engine_with(caps);
+    let rev = accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![property_fact(
+                "win-a",
+                "out-a",
+                StateProperty::Maximized,
+                Some(false),
+            )],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    )
+    .state_revision;
+    insert_born_clear(&mut engine, "win-a", rev, test_home("out-a", "ws-1"));
+    accepted(
+        &mut engine,
+        &with_attempts(
+            report_full(
+                2,
+                2,
+                vec![screen("out-a", 0)],
+                vec![property_fact(
+                    "win-a",
+                    "out-a",
+                    StateProperty::Maximized,
+                    Some(false),
+                )],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+            vec![attempt(
+                "win-a",
+                StateProperty::Maximized,
+                false,
+                rev,
+                FrameSetter::Threw,
+                Some(true),
+                None,
+                7,
+            )],
+        ),
+    );
+    let held = binding(&engine, "win-a", StateProperty::Maximized).expect("clear retained");
+    assert!(held.clear_meta().is_some());
+    assert_ne!(
+        held.disposition,
+        AttemptOutcome::Applied,
+        "clear continuations keep their own two-phase settlement"
+    );
+}
+
+#[test]
 fn accepted_setter_alone_never_confirms() {
     let mut engine = engine_with(caps_all());
     let rev = accepted(
@@ -376,7 +890,11 @@ fn threw_and_null_proof_stay_ambiguous() {
                     2,
                     2,
                     vec![screen("out-a", 0)],
-                    vec![base_fact_above("win-a", "out-a", Some(true))],
+                    // The host still reads the non-target value: the
+                    // attempt alone (throw or missing post) must not
+                    // confirm. Observed-target convergence is covered
+                    // separately.
+                    vec![base_fact_above("win-a", "out-a", Some(false))],
                     vec![],
                     "win-a",
                     None,
@@ -1440,11 +1958,8 @@ fn bounds_upsert_and_lifecycle_cleanup() {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: 0,
+                meta: StateBindingMeta::Unattributed,
             },
         );
     }
@@ -1518,11 +2033,8 @@ fn bounds_upsert_and_lifecycle_cleanup() {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: 0,
+                meta: StateBindingMeta::Unattributed,
             });
     }
     engine.world.settlement.retained_states.insert(
@@ -1537,11 +2049,8 @@ fn bounds_upsert_and_lifecycle_cleanup() {
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: StateBindingMeta::Unattributed,
         },
     );
     assert_eq!(

@@ -206,13 +206,12 @@ fn set_entry_mints_retained_target_with_typed_seq() {
     assert_eq!(binding.target.revision, rev_before + 1);
     assert_eq!(
         binding
-            .fullscreen_meta
-            .as_ref()
+            .fullscreen_meta()
             .expect("typed carrier")
             .command_seq,
         1
     );
-    assert!(binding.sticky_meta.is_none());
+    assert!(binding.sticky_meta().is_none());
     assert!(!binding.spent);
     assert_eq!(binding.disposition, AttemptOutcome::Unattempted);
     // No geometry or topology writes while fullscreen: member home and
@@ -454,10 +453,7 @@ fn observation_only_retains_tuple_without_blind_retry() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Fullscreen))
         .expect("retained");
     assert_eq!(after.target.revision, binding.target.revision);
-    assert_eq!(
-        after.fullscreen_meta.as_ref().expect("carrier").command_seq,
-        1
-    );
+    assert_eq!(after.fullscreen_meta().expect("carrier").command_seq, 1);
     assert!(!after.spent);
     assert_eq!(after.disposition, AttemptOutcome::Unattempted);
     assert!(after.pending.is_none());
@@ -567,10 +563,7 @@ fn correlated_attempt_settles_and_fresh_command_reauthorizes() {
     assert!(!fresh.spent);
     assert_eq!(fresh.disposition, AttemptOutcome::Unattempted);
     assert!(fresh.target.revision > first_rev);
-    assert_eq!(
-        fresh.fullscreen_meta.as_ref().expect("carrier").command_seq,
-        2
-    );
+    assert_eq!(fresh.fullscreen_meta().expect("carrier").command_seq, 2);
 }
 
 #[test]
@@ -676,11 +669,8 @@ fn binding_cap_replacement_allowed_but_new_key_refused_atomic() {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: 0,
+                meta: crate::world_state::StateBindingMeta::Unattributed,
             },
         );
     }
@@ -720,11 +710,8 @@ fn binding_cap_replacement_allowed_but_new_key_refused_atomic() {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: 0,
+                meta: crate::world_state::StateBindingMeta::Unattributed,
             },
         );
     }
@@ -1857,10 +1844,7 @@ fn consecutive_toggles_resolve_from_raw_facts_not_queued_intent() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Fullscreen))
         .expect("binding");
     assert!(fresh.target.value, "stale raw false still resolves true");
-    assert_eq!(
-        fresh.fullscreen_meta.as_ref().expect("carrier").command_seq,
-        2
-    );
+    assert_eq!(fresh.fullscreen_meta().expect("carrier").command_seq, 2);
     assert!(fresh.target.revision > first_rev);
     accepted(
         &mut engine,
@@ -1944,16 +1928,16 @@ fn spent_same_value_binding_consumes_same_state_without_renewal() {
             .expect("spent tuple preserved");
         assert_eq!(binding.target.revision, rev, "desired {desired}");
         assert_eq!(
-            binding
-                .fullscreen_meta
-                .as_ref()
-                .expect("carrier")
-                .command_seq,
+            binding.fullscreen_meta().expect("carrier").command_seq,
             1,
             "desired {desired}"
         );
         assert!(binding.spent, "desired {desired}");
-        assert_eq!(binding.disposition, AttemptOutcome::PossiblyExecuted);
+        assert_eq!(
+            binding.disposition,
+            AttemptOutcome::Applied,
+            "desired {desired}: observed target converges to Applied"
+        );
         let (value, authority, seq) = target_row(&reply, "win-a").expect("target");
         assert_eq!(value, desired);
         assert!(

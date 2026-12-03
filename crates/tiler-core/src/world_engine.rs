@@ -69,7 +69,7 @@ use crate::world_run_v4::V4RunOutcome;
 pub(crate) use crate::world_staged::{
     EventIssue, RawRouting, StagedDomain, StagedObservation, StagedReport,
 };
-use crate::world_transaction::WorldTransaction;
+use crate::world_transaction::{TransactionScratch, WorldTransaction};
 
 pub(crate) const KIND_OWNER: &str = "owner-invalid";
 pub(crate) const KIND_CORRELATION: &str = "correlation-invalid";
@@ -1164,6 +1164,27 @@ impl WorldEngine {
         feedback: Option<&crate::world_roster::RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
+        let mut scratch = TransactionScratch::default();
+        self.handle_report_with_optional_roster_feedback_into(
+            report,
+            queued,
+            gate,
+            feedback,
+            prepare,
+            &mut scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_report_with_optional_roster_feedback_into<E, G: CoreAdmissionGate + ?Sized>(
+        &mut self,
+        report: &WorldReportV4,
+        queued: &[(u64, WorldCommand)],
+        gate: &G,
+        feedback: Option<&crate::world_roster::RosterFeedback>,
+        prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
+        scratch: &mut TransactionScratch,
+    ) -> Result<TransitionResult, E> {
         let Some(owner) = self.connection.connection_owner.clone() else {
             return Ok(TransitionResult {
                 outcome: V4RunOutcome::Rejected {
@@ -1187,13 +1208,14 @@ impl WorldEngine {
                 });
             }
         };
-        self.admit_report_v4_with_roster_feedback(
+        self.admit_report_v4_with_roster_feedback_into(
             report,
             &EventIssue { owner, correlation },
             queued,
             gate,
             feedback,
             prepare,
+            scratch,
         )
     }
 }
@@ -1212,6 +1234,36 @@ impl WorldEngine {
             .unwrap_or(&[]);
         let mut tx = WorldTransaction::new(&self.connection, prev_transfers, &mut self.world);
         f(&mut tx)
+    }
+
+    /// Run one full report transition and return the transaction-local scratch
+    /// left after finalization. White-box tests use this to assert ephemeral
+    /// carriers drained instead of reading engine-owned settlement state.
+    pub(crate) fn handle_report_with_scratch(
+        &mut self,
+        report: &WorldReportV4,
+        queued: &[(u64, WorldCommand)],
+    ) -> (
+        V4RunOutcome,
+        Vec<crate::world_report::BatchSettlement>,
+        TransactionScratch,
+    ) {
+        let mut scratch = TransactionScratch::default();
+        let result = self
+            .handle_report_with_optional_roster_feedback_into(
+                report,
+                queued,
+                &crate::world_admit_v4::StructuralCoreAdmissionGate,
+                None,
+                |_| Ok::<(), std::convert::Infallible>(()),
+                &mut scratch,
+            )
+            .unwrap_or_else(|e| match e {});
+        (
+            result.outcome,
+            crate::world_admit_v4::dispositions_to_legacy_settlements(&result.dispositions, queued),
+            scratch,
+        )
     }
 
     pub(crate) fn has_last_v4(&self) -> bool {

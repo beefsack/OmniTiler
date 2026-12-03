@@ -58,7 +58,7 @@ use crate::window_policy::{
 use crate::world_attempts::{PropertyAttempt, clear_accepted, clear_refused};
 use crate::world_report::{AttemptOutcome, OperationOutcome, StateProperty, TilingMode};
 use crate::world_state::{
-    BornClearMeta, ClearProvenance, RetainedStateBinding, RetainedStateTarget,
+    BornClearMeta, ClearProvenance, RetainedStateBinding, RetainedStateTarget, StateBindingMeta,
 };
 
 impl WorldTransaction<'_> {
@@ -79,7 +79,7 @@ impl WorldTransaction<'_> {
         previous: Option<RetainedStateBinding>,
     ) {
         if let Some(RetainedStateBinding {
-            clear_meta: Some(ClearProvenance::Born(born)),
+            meta: StateBindingMeta::Clear(ClearProvenance::Born(born)),
             ..
         }) = previous
         {
@@ -237,10 +237,9 @@ impl WorldTransaction<'_> {
         // explicit directional clear lane is untouched (separate retained
         // lane, separate settlement).
         if !self.connection.birth_clear() {
-            self.world
-                .settlement
-                .retained_states
-                .retain(|_, binding| !matches!(binding.clear_meta, Some(ClearProvenance::Born(_))));
+            self.world.settlement.retained_states.retain(|_, binding| {
+                !matches!(binding.clear_meta(), Some(ClearProvenance::Born(_)))
+            });
             self.world.settlement.born_attempted.clear();
             self.world.settlement.born_held_fullscreen.clear();
             self.world.settlement.born_floating_first.clear();
@@ -277,7 +276,8 @@ impl WorldTransaction<'_> {
                 .settlement
                 .retained_states
                 .retain(|(w, _), binding| {
-                    !(w == &closed && matches!(binding.clear_meta, Some(ClearProvenance::Born(_))))
+                    !(w == &closed
+                        && matches!(binding.clear_meta(), Some(ClearProvenance::Born(_))))
                 });
         }
         // Complete-inventory departures prune every born lifetime set (the
@@ -478,11 +478,8 @@ impl WorldTransaction<'_> {
                         pending: None,
                         spent: false,
                         disposition: AttemptOutcome::Unattempted,
-                        sticky_meta: None,
-                        fullscreen_meta: None,
-                        maximize_meta: None,
-                        above_meta: None,
-                        clear_meta: Some(ClearProvenance::Born(BornClearMeta {
+                        issued_obs: self.world.staged.observation.observation_seq,
+                        meta: StateBindingMeta::Clear(ClearProvenance::Born(BornClearMeta {
                             operation_id,
                             home,
                             ambiguous: false,
@@ -559,11 +556,8 @@ impl WorldTransaction<'_> {
                         pending: None,
                         spent: false,
                         disposition: AttemptOutcome::Unattempted,
-                        sticky_meta: None,
-                        fullscreen_meta: None,
-                        maximize_meta: None,
-                        above_meta: None,
-                        clear_meta: Some(ClearProvenance::Born(BornClearMeta {
+                        issued_obs: self.world.staged.observation.observation_seq,
+                        meta: StateBindingMeta::Clear(ClearProvenance::Born(BornClearMeta {
                             operation_id,
                             home,
                             ambiguous: false,
@@ -605,10 +599,9 @@ impl WorldTransaction<'_> {
         // covers direct settlement callers. Silent: no verdict attaches to
         // a lane that never ran.
         if !self.connection.birth_clear() {
-            self.world
-                .settlement
-                .retained_states
-                .retain(|_, binding| !matches!(binding.clear_meta, Some(ClearProvenance::Born(_))));
+            self.world.settlement.retained_states.retain(|_, binding| {
+                !matches!(binding.clear_meta(), Some(ClearProvenance::Born(_)))
+            });
             return;
         }
         let born_keys: Vec<(WindowId, StateProperty)> = self
@@ -617,7 +610,8 @@ impl WorldTransaction<'_> {
             .retained_states
             .iter()
             .filter_map(|(key, binding)| {
-                matches!(binding.clear_meta, Some(ClearProvenance::Born(_))).then_some(key.clone())
+                matches!(binding.clear_meta(), Some(ClearProvenance::Born(_)))
+                    .then_some(key.clone())
             })
             .collect();
         let mut keep: Vec<((WindowId, StateProperty), RetainedStateBinding)> = Vec::new();
@@ -625,15 +619,20 @@ impl WorldTransaction<'_> {
             let Some(mut binding) = self.world.settlement.retained_states.remove(&key) else {
                 continue;
             };
-            let Some(ClearProvenance::Born(mut retained)) = binding.clear_meta.take() else {
-                self.world.settlement.retained_states.insert(key, binding);
-                continue;
-            };
+            let mut retained =
+                match std::mem::replace(&mut binding.meta, StateBindingMeta::Unattributed) {
+                    StateBindingMeta::Clear(ClearProvenance::Born(retained)) => retained,
+                    other => {
+                        binding.meta = other;
+                        self.world.settlement.retained_states.insert(key, binding);
+                        continue;
+                    }
+                };
             let window = binding.target.window.clone();
             let push_keep = |keep: &mut Vec<((WindowId, StateProperty), RetainedStateBinding)>,
                              mut binding: RetainedStateBinding,
                              retained: BornClearMeta| {
-                binding.clear_meta = Some(ClearProvenance::Born(retained));
+                binding.meta = StateBindingMeta::Clear(ClearProvenance::Born(retained));
                 keep.push((key.clone(), binding));
             };
             // Explicit close prunes even across gaps, and re-arms the id:
@@ -916,7 +915,7 @@ impl WorldTransaction<'_> {
             .settlement
             .retained_states
             .values()
-            .filter(|binding| matches!(binding.clear_meta, Some(ClearProvenance::Born(_))))
+            .filter(|binding| matches!(binding.clear_meta(), Some(ClearProvenance::Born(_))))
             .count()
     }
 
@@ -925,7 +924,7 @@ impl WorldTransaction<'_> {
             .settlement
             .retained_states
             .get(&(window.clone(), StateProperty::Maximized))
-            .and_then(|binding| match binding.clear_meta.as_ref() {
+            .and_then(|binding| match binding.clear_meta() {
                 Some(ClearProvenance::Born(meta)) => Some(meta.operation_id.clone()),
                 _ => None,
             })

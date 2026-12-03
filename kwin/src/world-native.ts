@@ -173,6 +173,25 @@ export function isLiveWindowListed(surface: object, readProp: NativeReadProp, re
     }
 }
 
+// Positive shown-state witness for a lifetime the caller has live-listed.
+// KWin filters off-desktop, hidden, minimized and show-desktop-hidden
+// windows. A negative count includes occluded matches; absence is unknown.
+export function windowAtIncludesLifetime(
+    surface: object, readProp: NativeReadProp, win: string, x: number, y: number,
+): boolean {
+    try {
+        const windowAt = readProp(surface, "windowAt");
+        if (typeof windowAt !== "function") return false;
+        const items = decodeList(Reflect.apply(windowAt, surface, [{ x, y }, -1]), MAX_NATIVE_WINDOWS);
+        return items !== null && items.some((item) =>
+            typeof item === "object" && item !== null && liveWindowId(readProp, item) === win,
+        );
+    } catch (error) {
+        void error;
+        return false;
+    }
+}
+
 export function createWorldNativeToggles(env: WorldNativeEnv): WorldNativeToggles {
     const { surface, log, token, readProp } = env;
 
@@ -755,29 +774,12 @@ export function createWorldApplyHost(
                 if (typeof x !== "number" || typeof y !== "number" || typeof w !== "number" || typeof h !== "number") {
                     return { minimized, hostHidden, visible: null };
                 }
-                const fn = readProp(surface, "windowAt");
-                if (typeof fn !== "function") {
-                    return { minimized, hostHidden, visible: null };
-                }
-                const found = Reflect.apply(
-                    fn as (...a: ReadonlyArray<unknown>) => unknown,
-                    surface,
-                    [{ x: x + w / 2, y: y + h / 2 }, -1],
-                );
-                const items = decodeList(found, MAX_NATIVE_WINDOWS);
-                if (items === null) {
-                    return { minimized, hostHidden, visible: null };
-                }
                 const want = liveWindowId(readProp, ref);
-                if (want === null || !isLiveWindowListed(surface, readProp, ref)) {
-                    return { minimized, hostHidden, visible: null };
-                }
-                for (const item of items) {
-                    if (typeof item === "object" && item !== null && liveWindowId(readProp, item) === want) {
-                        return { minimized, hostHidden, visible: true };
-                    }
-                }
-                return { minimized, hostHidden, visible: null };
+                const visible = want !== null
+                    && windowAtIncludesLifetime(surface, readProp, want, x + w / 2, y + h / 2)
+                    && isLiveWindowListed(surface, readProp, ref)
+                    ? true : null;
+                return { minimized, hostHidden, visible };
             } catch (error) {
                 void error;
                 return null;

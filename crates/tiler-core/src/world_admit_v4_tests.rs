@@ -1264,6 +1264,7 @@ fn forged_staged_reply_never_adopts() {
             &first,
             digest,
             genuine,
+            &mut Default::default(),
             &[],
             &exact_gate,
             |_| {
@@ -1313,6 +1314,7 @@ fn forged_staged_reply_never_adopts() {
             &first,
             digest,
             forged,
+            &mut Default::default(),
             &[],
             &fail_gate,
             |_| {
@@ -1547,6 +1549,7 @@ fn forged_after_shown_over_cap_never_adopts() {
                 &first,
                 digest,
                 forged,
+                &mut Default::default(),
                 &[],
                 &FailIfExactCalledGate,
                 |_| Ok::<(), std::convert::Infallible>(()),
@@ -3119,6 +3122,7 @@ fn unit_p_intrinsic_reply_validation_enforces_semantics_and_host_capabilities() 
             &r2,
             report_digest_v4(&r2),
             bad_rect_reply,
+            &mut Default::default(),
             &[],
             &StructuralCoreAdmissionGate,
             |_| {
@@ -3153,6 +3157,7 @@ fn unit_p_intrinsic_reply_validation_enforces_semantics_and_host_capabilities() 
             &r2,
             report_digest_v4(&r2),
             show_fallback_reply,
+            &mut Default::default(),
             &[],
             &StructuralCoreAdmissionGate,
             |_| Ok::<(), ()>(()),
@@ -3187,6 +3192,7 @@ fn unit_p_intrinsic_reply_validation_enforces_semantics_and_host_capabilities() 
             &r2,
             report_digest_v4(&r2),
             above_reply,
+            &mut Default::default(),
             &[],
             &StructuralCoreAdmissionGate,
             |_| Ok::<(), ()>(()),
@@ -3415,6 +3421,7 @@ fn unit_p_c5_size_and_wake_fences_beat_invalid_candidate() {
             &r2,
             digest,
             invalid_reply.clone(),
+            &mut Default::default(),
             &[],
             &SizeAndWakeGate {
                 refuse_exact: true,
@@ -3439,6 +3446,7 @@ fn unit_p_c5_size_and_wake_fences_beat_invalid_candidate() {
             &r2,
             digest,
             invalid_reply.clone(),
+            &mut Default::default(),
             &[],
             &SizeAndWakeGate {
                 refuse_exact: false,
@@ -3463,6 +3471,7 @@ fn unit_p_c5_size_and_wake_fences_beat_invalid_candidate() {
             &r2,
             digest,
             invalid_reply,
+            &mut Default::default(),
             &[],
             &SizeAndWakeGate {
                 refuse_exact: false,
@@ -3575,6 +3584,7 @@ fn unit_p_trailing_workspace_minting_skips_global_collisions_and_rolls_back() {
             &r3,
             report_digest_v4(&r3),
             reply2,
+            &mut Default::default(),
             &[],
             &StructuralCoreAdmissionGate,
             |_| Err("prepare-fail"),

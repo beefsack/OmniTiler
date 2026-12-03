@@ -4560,7 +4560,11 @@ describe("world entry trace probe", () => {
 // (witness null with healthy setter+foreground) fails it exactly once
 // with no upgrade on retry. No hand-built replies on asserted paths.
 describe("world entry focus feedback production regression", () => {
-    async function driveSelect(witnessPresent: boolean, syncViewSignals = false, awayFirst = false): Promise<{
+    async function driveSelect(
+        witnessPresent: boolean,
+        syncViewSignals = false,
+        awayFirst?: "arrived" | "unreadable",
+    ): Promise<{
         selectReply: Record<string, unknown>;
         feedbackWire: Array<Record<string, unknown>>;
         feedbackId: unknown;
@@ -4753,10 +4757,17 @@ describe("world entry focus feedback production regression", () => {
             createDesktop: () => null,
             removeDesktop: () => false,
         };
+        const windowAt = ({ x, y }: { x: number; y: number }): FakeWindow[] => [w1, w2].filter((win) => {
+            const frame = win.frameGeometry;
+            return !win.deleted && !win.minimized && !win.hidden
+                && win.desktops.some((desktop) => desktop.id === currents.get(win.output.name))
+                && x >= frame.x && x < frame.x + frame.width
+                && y >= frame.y && y < frame.y + frame.height;
+        });
         if (witnessPresent) {
             // Genuine shown witness: the live frame centre hit-tests the
             // exact listed lifetime among all matches.
-            surface["windowAt"] = () => [w1, w2];
+            surface["windowAt"] = windowAt;
         }
         const handle = startWorldAdapterEntry({
             workspace: surface,
@@ -4974,31 +4985,56 @@ describe("world entry focus feedback production regression", () => {
                     assert.ok(supersedeReq !== null, "select away publishes a focus grant");
                     assert.notEqual(supersedeReq!["id"], deadIds[0], "newer focus decision mints a new id over the unstarted grant");
                     assert.equal(focusSets, 0, "superseding grant defers while the witness is still missing");
-                    // Null-retirement leg: the core already retired the
-                    // superseding grant (its target names the undisturbed
-                    // foreground), so the next reply after the witness
-                    // restore carries a null envelope. The adapter retires
-                    // its unstarted record with no row and no setter call.
-                    surface["windowAt"] = () => [w1, w2];
                     invalidate();
                     runTimers();
-                    const retired = await flushNextDescribe();
-                    const retiredInner = (retired.req["report"] ?? retired.req) as Record<string, unknown>;
-                    assert.equal(((retiredInner["focusFeedback"] ?? []) as Array<unknown>).length, 0, "retired capture carries no feedback row");
-                    assert.equal(retired.reply["focusRequest"], null, "core retires the satisfied grant with a null envelope");
-                    assert.equal(focusSets, 0, "null retirement actuates nothing");
+                    const held = await flushNextDescribe();
+                    const heldInner = (held.req["report"] ?? held.req) as Record<string, unknown>;
+                    type WindowWitness = { win: string; nativeWs: string; visibility: { visible: boolean | null } };
+                    const targetWitness = (capture: Record<string, unknown>): WindowWitness | undefined =>
+                        (capture["windows"] as WindowWitness[]).find((window) => window.win === supersedeReq["target"]);
+                    assert.equal(heldInner["focused"], supersedeReq["target"], "foreground equality alone is not arrival");
+                    assert.equal(targetWitness(heldInner)?.visibility.visible, null, "the destination shown witness remains unreadable");
+                    assert.equal((held.reply["focusRequest"] as Record<string, unknown> | null)?.["id"], supersedeReq["id"], "the newer unstarted grant stays held");
+                    assert.deepEqual(heldInner["focusFeedback"] ?? [], [], "neither unstarted grant produces feedback");
+                    assert.deepEqual(held.reply["switchSettled"] ?? [], [], "unreadable destination cannot complete the switch");
+                    assert.equal(focusSets, 0, "held grant actuates nothing");
+
+                    let retiredNull = false;
+                    let switchEvents: Array<Record<string, unknown>> = [];
+                    if (awayFirst === "arrived") {
+                        // Model the compositor finishing the switch back to
+                        // the foreground window's desktop before the next
+                        // capture. No focus setter or attempt row accompanies
+                        // this native observation.
+                        currents.set("out-a", ws1.id);
+                        surface["windowAt"] = windowAt;
+                        invalidate();
+                        runTimers();
+                        const retired = await flushNextDescribe();
+                        const arrival = (retired.req["report"] ?? retired.req) as Record<string, unknown>;
+                        assert.equal(arrival["focused"], supersedeReq["target"]);
+                        assert.equal(targetWitness(arrival)?.nativeWs, ws1.id, "target is at its destination home");
+                        assert.equal(targetWitness(arrival)?.visibility.visible, true, "destination member is readably shown");
+                        const natives = arrival["native"] as Array<{ out: string; current: string }>;
+                        assert.deepEqual(natives.map(({ out, current }) => [out, current]), [["out-a", ws1.id]], "the frozen view target has arrived");
+                        assert.deepEqual(arrival["focusFeedback"] ?? [], [], "neither grant produces a row");
+                        assert.equal(retired.reply["focusRequest"], null, "core retires the satisfied grant with a null envelope");
+                        assert.equal(focusSets, 0, "null retirement actuates nothing");
+                        retiredNull = true;
+                        switchEvents = (retired.reply["switchSettled"] ?? []) as Array<Record<string, unknown>>;
+                    }
                     return {
                         selectReply: select.reply,
                         feedbackWire: [],
                         feedbackId: null,
                         feedbackAttemptMs: null,
-                        switchEvents: [],
+                        switchEvents,
                         laterSwitchEvents: [],
                         laterFeedbackWire: [],
                         deferProof,
                         supersededId,
                         deadIds,
-                        retiredNull: true,
+                        retiredNull,
                         focusSets,
                         selectPayload,
                         feedbackPayload: "",
@@ -5008,7 +5044,7 @@ describe("world entry focus feedback production regression", () => {
                 // the retained id and resumes it exactly once. This apply
                 // flush actuates and records the genuine row; the shared
                 // tail below then loss-tests, retries, and settles it.
-                surface["windowAt"] = () => [w1, w2];
+                surface["windowAt"] = windowAt;
                 invalidate();
                 runTimers();
                 const resumed = await flushNextDescribe();
@@ -5170,7 +5206,7 @@ describe("world entry focus feedback production regression", () => {
     });
 
     it("superseded unstarted grant never actuates or rows: null envelope retires it", { timeout: 120000 }, async () => {
-        const driven = await driveSelect(false, false, true);
+        const driven = await driveSelect(false, false, "arrived");
         // New-id plus null cancellation proof (driven inside the helper):
         // the away select minted a strictly newer id over the unstarted
         // first grant, neither grant ever actuated or rowed, and the
@@ -5182,7 +5218,18 @@ describe("world entry focus feedback production regression", () => {
         assert.deepEqual(driven.deadIds, [grantId], "only the first grant is superseded");
         assert.equal(driven.retiredNull, true, "null envelope retired the unstarted record");
         assert.equal(driven.focusSets, 0, "zero focus setter calls end to end");
-        assert.equal(driven.switchEvents.length, 0, "no switch event without a resumed grant");
+        assert.equal(driven.switchEvents.length, 1, "only the arrived switch completes");
+        assert.equal(driven.switchEvents[0]?.["outcome"], "complete");
+        assert.equal(driven.switchEvents[0]?.["focus"], "proven");
+    });
+
+    it("superseded unstarted grant never actuates or rows: unreadable destination holds equality", { timeout: 120000 }, async () => {
+        const driven = await driveSelect(false, false, "unreadable");
+        assert.deepEqual(driven.deadIds, [(driven.selectReply["focusRequest"] as Record<string, unknown>)["id"]]);
+        assert.equal(driven.retiredNull, false, "the newer grant remains held without readable arrival");
+        assert.equal(driven.focusSets, 0);
+        assert.deepEqual(driven.feedbackWire, []);
+        assert.deepEqual(driven.switchEvents, []);
     });
 
     it("sync view-switch own echoes satisfy zero-setter with arrival and complete/proven", { timeout: 120000 }, async () => {

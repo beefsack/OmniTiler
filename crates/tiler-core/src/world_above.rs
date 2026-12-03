@@ -55,6 +55,7 @@ use crate::world_report::{
     AttemptOutcome, HoldReason, ScopeAuthority, StateProperty, StateTarget, TransferKind,
     WindowDesire,
 };
+use crate::world_settlement_state::MAX_LIFETIME_RECOVERY_RETRIES;
 use crate::world_state::{MAX_RETAINED_STATE_BINDINGS, NativeAboveMeta};
 
 impl WorldTransaction<'_> {
@@ -85,9 +86,9 @@ impl WorldTransaction<'_> {
     }
 
     /// Single mutating above reconcile plus central decoration. Mints on
-    /// actual policy transitions only (acquire, release, suspension,
-    /// resume); observation-only replies never renew. Then publishes one
-    /// `StateTarget` per producer-owned binding, skipping latched tombstones.
+    /// actual policy transitions (acquire, release, suspension, resume) or
+    /// a bounded recovery edge. Publishes one `StateTarget` per producer-owned
+    /// binding, skipping latched tombstones.
     pub(crate) fn reconcile_and_decorate_native_above_state(
         &mut self,
         held_scopes: &BTreeSet<DomainKey>,
@@ -124,7 +125,7 @@ impl WorldTransaction<'_> {
             if *property != StateProperty::Above {
                 continue;
             }
-            let Some(meta) = binding.above_meta.as_ref() else {
+            let Some(meta) = binding.above_meta() else {
                 continue;
             };
             if !meta.latched {
@@ -154,7 +155,7 @@ impl WorldTransaction<'_> {
             if *property != StateProperty::Above {
                 continue;
             }
-            let Some(meta) = binding.above_meta.as_mut() else {
+            let crate::world_state::StateBindingMeta::Above(meta) = &mut binding.meta else {
                 continue;
             };
             if meta.latched {
@@ -180,9 +181,29 @@ impl WorldTransaction<'_> {
         let mut used = self.world.settlement.retained_states.len();
         for window in &float_now {
             let key = (window.clone(), StateProperty::Above);
-            if self.world.settlement.retained_states.contains_key(&key) {
-                continue;
-            }
+            let recovery = if let Some(binding) = self.world.settlement.retained_states.get(&key) {
+                // Failed releases keep ownership; see reference-outcomes.md
+                // #failed-above-release-on-recovery for the undecided retry.
+                if !self.world.staged.recovery_epoch_advanced
+                    || !binding.target.value
+                    || !matches!(
+                        binding.disposition,
+                        AttemptOutcome::PossiblyExecuted | AttemptOutcome::RefusedProven
+                    )
+                    || !binding.above_meta().is_some_and(|meta| !meta.latched)
+                    || self
+                        .world
+                        .settlement
+                        .above_recovery_retries
+                        .get(window)
+                        .is_some_and(|used| *used >= MAX_LIFETIME_RECOVERY_RETRIES)
+                {
+                    continue;
+                }
+                true
+            } else {
+                false
+            };
             let home = homes.get(window).cloned().unwrap_or_else(|| {
                 self.staged_homing(window).unwrap_or(DomainKey {
                     output: crate::directional::OutputId(String::new()),
@@ -213,10 +234,21 @@ impl WorldTransaction<'_> {
             if fact.below == Some(true) {
                 continue;
             }
-            if used >= MAX_RETAINED_STATE_BINDINGS {
-                continue;
+            if recovery {
+                // The healthy mint below replaces this failed acquire;
+                // spend a lifetime slot only when it can publish now.
+                *self
+                    .world
+                    .settlement
+                    .above_recovery_retries
+                    .entry(window.clone())
+                    .or_default() += 1;
+            } else {
+                if used >= MAX_RETAINED_STATE_BINDINGS {
+                    continue;
+                }
+                used += 1;
             }
-            used += 1;
             acquire.push((window.clone(), home));
         }
         // Release/suspend/resume over producer-owned bindings only (manual
@@ -228,7 +260,7 @@ impl WorldTransaction<'_> {
             if *property != StateProperty::Above {
                 continue;
             }
-            let Some(meta) = binding.above_meta.as_ref() else {
+            let Some(meta) = binding.above_meta() else {
                 continue;
             };
             if meta.latched {
@@ -296,14 +328,11 @@ impl WorldTransaction<'_> {
                     pending: None,
                     spent: false,
                     disposition: AttemptOutcome::Unattempted,
-                    sticky_meta: None,
-                    fullscreen_meta: None,
-                    maximize_meta: None,
-                    above_meta: Some(NativeAboveMeta {
+                    issued_obs: self.world.staged.observation.observation_seq,
+                    meta: crate::world_state::StateBindingMeta::Above(NativeAboveMeta {
                         home,
                         latched: false,
                     }),
-                    clear_meta: None,
                 },
             );
         }
@@ -320,14 +349,11 @@ impl WorldTransaction<'_> {
                     pending: None,
                     spent: false,
                     disposition: AttemptOutcome::Unattempted,
-                    sticky_meta: None,
-                    fullscreen_meta: None,
-                    maximize_meta: None,
-                    above_meta: Some(NativeAboveMeta {
+                    issued_obs: self.world.staged.observation.observation_seq,
+                    meta: crate::world_state::StateBindingMeta::Above(NativeAboveMeta {
                         home,
                         latched: false,
                     }),
-                    clear_meta: None,
                 },
             );
         }
@@ -336,8 +362,8 @@ impl WorldTransaction<'_> {
         }
         // Central decoration: producer-owned bindings publish exactly one
         // Above row except latched tombstones (no row). Commandless always:
-        // command_seq None. Spent bindings never reauthorize;
-        // observation-only replies renew nothing. True targets hold (never
+        // command_seq None. Spent bindings never reauthorize on steady
+        // observations. True targets hold (never
         // Controlled) on the suspended scope; false transitions stay
         // Controlled there.
         for desire in windows.iter_mut() {
@@ -350,7 +376,7 @@ impl WorldTransaction<'_> {
             else {
                 continue;
             };
-            let Some(meta) = binding.above_meta.as_ref() else {
+            let Some(meta) = binding.above_meta() else {
                 continue;
             };
             if meta.latched {
@@ -561,8 +587,84 @@ mod tests {
             .expect("binding retained");
         assert!(binding.target.value);
         assert_eq!(binding.target.revision, reply.state_revision);
-        assert!(binding.above_meta.is_some());
+        assert!(binding.above_meta().is_some());
         assert!(!binding.spent);
+    }
+
+    #[test]
+    fn refused_acquire_retries_once_per_healthy_edge_and_three_per_lifetime() {
+        let mut engine = engine_above();
+        let window = WindowId("win-a".to_owned());
+        let capture = |seq, scale| {
+            let mut screen = screen("out-a", 0);
+            screen.scale = scale;
+            report_full(
+                seq,
+                seq,
+                vec![screen],
+                vec![float_fact("win-a", "out-a", 100, 100)],
+                vec![],
+                "win-a",
+                None,
+                None,
+            )
+        };
+        let mut seq = 1;
+        let mut scale = 1.0;
+        let mut issued = accepted(&mut engine, &capture(seq, scale));
+        for used in 0..=MAX_LIFETIME_RECOVERY_RETRIES {
+            assert_eq!(
+                above_row(&issued, "win-a").unwrap().authority,
+                ScopeAuthority::Controlled
+            );
+            seq += 1;
+            let mut refusal = capture(seq, scale);
+            refusal.state_attempts.push(StateAttempt {
+                window: window.clone(),
+                property: StateProperty::Above,
+                target: true,
+                revision: issued.state_revision,
+                disposition: FrameSetter::Refused,
+                pre: Some(false),
+                post: Some(false),
+                attempt_ms: seq,
+            });
+            let refused = accepted(&mut engine, &refusal);
+            assert_ne!(
+                above_row(&refused, "win-a").unwrap().authority,
+                ScopeAuthority::Controlled
+            );
+            seq += 1;
+            let steady = accepted(&mut engine, &capture(seq, scale));
+            assert_ne!(
+                above_row(&steady, "win-a").unwrap().authority,
+                ScopeAuthority::Controlled
+            );
+            seq += 1;
+            scale += 0.25;
+            issued = accepted(&mut engine, &capture(seq, scale));
+            assert_eq!(
+                above_row(&issued, "win-a").unwrap().authority == ScopeAuthority::Controlled,
+                used < MAX_LIFETIME_RECOVERY_RETRIES,
+            );
+        }
+        assert_eq!(
+            engine.world.settlement.above_recovery_retries.get(&window),
+            Some(&MAX_LIFETIME_RECOVERY_RETRIES),
+        );
+        let mut closed = capture(seq + 1, scale);
+        closed.windows.clear();
+        closed.closed.push(window.clone());
+        closed.focused_global.clear();
+        closed.foreground_known = false;
+        accepted(&mut engine, &closed);
+        assert!(
+            !engine
+                .world
+                .settlement
+                .above_recovery_retries
+                .contains_key(&window)
+        );
     }
 
     #[test]
@@ -1050,6 +1152,86 @@ mod tests {
     }
 
     #[test]
+    fn observed_above_target_promotes_and_adopts_ownership() {
+        // R1 Above arm: an adapter-invoked but unreported acquire converges
+        // when the host later reads the target true. The promoted Applied
+        // binding is adopted as owned producer state (Controlled row), not
+        // retired, and no retry/write is issued.
+        let mut engine = engine_above();
+        let first = accepted(
+            &mut engine,
+            &report_full(
+                1,
+                1,
+                vec![screen("out-a", 0)],
+                vec![float_fact("win-a", "out-a", 100, 100)],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let rev = first.state_revision;
+        let mut unresolved = report_full(
+            2,
+            2,
+            vec![screen("out-a", 0)],
+            vec![float_fact("win-a", "out-a", 100, 100)],
+            vec![],
+            "win-a",
+            None,
+            None,
+        );
+        unresolved.state_attempts = vec![StateAttempt {
+            window: WindowId("win-a".to_owned()),
+            property: StateProperty::Above,
+            target: true,
+            revision: rev,
+            disposition: FrameSetter::Threw,
+            pre: Some(false),
+            post: None,
+            attempt_ms: 7,
+        }];
+        accepted(&mut engine, &unresolved);
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
+            .expect("binding retained");
+        assert_eq!(binding.disposition, AttemptOutcome::PossiblyExecuted);
+        let mut owned = float_fact("win-a", "out-a", 100, 100);
+        owned.above = Some(true);
+        let reply = accepted(
+            &mut engine,
+            &report_full(
+                3,
+                3,
+                vec![screen("out-a", 0)],
+                vec![owned],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
+            .expect("owned binding retained");
+        assert_eq!(binding.disposition, AttemptOutcome::Applied);
+        assert!(binding.target.value, "owned target retained");
+        let row = above_row(&reply, "win-a").expect("target row retained");
+        assert!(row.value);
+        assert!(
+            row.authority != ScopeAuthority::Controlled,
+            "spent convergence never renews Controlled authority"
+        );
+    }
+
+    #[test]
     fn raw_true_alone_never_invents_ownership() {
         // No binding exists: raw true with no exact proof mints nothing
         // and records nothing, even though the fact reads applied.
@@ -1331,7 +1513,7 @@ mod tests {
             .retained_states
             .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
             .expect("latch tombstone");
-        assert!(binding.above_meta.as_ref().is_some_and(|meta| meta.latched));
+        assert!(binding.above_meta().is_some_and(|meta| meta.latched));
         // Latch preserves the exact tuple/proof: no new rev, no fabricated
         // settlement evidence.
         assert_eq!(binding.target, owned.target);
@@ -1361,10 +1543,7 @@ mod tests {
                 .settlement
                 .retained_states
                 .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
-                .is_some_and(|binding| binding
-                    .above_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.latched))
+                .is_some_and(|binding| binding.above_meta().is_some_and(|meta| meta.latched))
         );
         // Native preowned-above resets the latch and stays untouched.
         let mut preowned = float_fact("win-a", "out-a", 100, 100);
@@ -1450,10 +1629,7 @@ mod tests {
                 .settlement
                 .retained_states
                 .get(&(WindowId("win-b".to_owned()), StateProperty::Above))
-                .is_some_and(|binding| binding
-                    .above_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.latched))
+                .is_some_and(|binding| binding.above_meta().is_some_and(|meta| meta.latched))
         );
     }
 
@@ -1508,7 +1684,7 @@ mod tests {
             .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
             .expect("latched")
             .clone();
-        assert!(binding.above_meta.as_ref().is_some_and(|meta| meta.latched));
+        assert!(binding.above_meta().is_some_and(|meta| meta.latched));
         assert_eq!(binding.target, owned.target);
         assert_eq!(binding.pending, owned.pending);
         assert_eq!(binding.spent, owned.spent);
@@ -1535,10 +1711,7 @@ mod tests {
                 .settlement
                 .retained_states
                 .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
-                .is_some_and(|binding| binding
-                    .above_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.latched))
+                .is_some_and(|binding| binding.above_meta().is_some_and(|meta| meta.latched))
         );
     }
 
@@ -1613,7 +1786,7 @@ mod tests {
             .expect("latched binding retained")
             .clone();
         assert!(binding.spent);
-        assert!(binding.above_meta.as_ref().is_some_and(|meta| meta.latched));
+        assert!(binding.above_meta().is_some_and(|meta| meta.latched));
         let reply = accepted(
             &mut engine,
             &report_full(
@@ -1634,10 +1807,7 @@ mod tests {
                 .settlement
                 .retained_states
                 .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
-                .is_some_and(|binding| binding
-                    .above_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.latched))
+                .is_some_and(|binding| binding.above_meta().is_some_and(|meta| meta.latched))
         );
     }
 
@@ -1710,7 +1880,7 @@ mod tests {
             .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
             .expect("latched")
             .clone();
-        assert!(binding.above_meta.as_ref().is_some_and(|meta| meta.latched));
+        assert!(binding.above_meta().is_some_and(|meta| meta.latched));
         assert_eq!(binding.target, owned.target);
         assert_eq!(binding.pending, owned.pending);
         assert_eq!(binding.spent, owned.spent);
@@ -1740,10 +1910,7 @@ mod tests {
                 .settlement
                 .retained_states
                 .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
-                .is_some_and(|binding| binding
-                    .above_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.latched))
+                .is_some_and(|binding| binding.above_meta().is_some_and(|meta| meta.latched))
         );
     }
 
@@ -1795,7 +1962,7 @@ mod tests {
             .expect("pending binding retained");
         assert_eq!(binding.target.revision, rev);
         assert!(!binding.spent);
-        assert!(!binding.above_meta.as_ref().is_some_and(|meta| meta.latched));
+        assert!(!binding.above_meta().is_some_and(|meta| meta.latched));
     }
 
     #[test]
@@ -1847,7 +2014,7 @@ mod tests {
             .retained_states
             .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
             .expect("latched");
-        assert!(binding.above_meta.as_ref().is_some_and(|meta| meta.latched));
+        assert!(binding.above_meta().is_some_and(|meta| meta.latched));
         assert_eq!(binding.target.revision, owned_rev);
         assert_eq!(binding.disposition, AttemptOutcome::Applied);
     }
@@ -2243,11 +2410,8 @@ mod tests {
                     pending: None,
                     spent: false,
                     disposition: AttemptOutcome::Unattempted,
-                    sticky_meta: None,
-                    fullscreen_meta: None,
-                    maximize_meta: None,
-                    above_meta: None,
-                    clear_meta: None,
+                    issued_obs: 0,
+                    meta: crate::world_state::StateBindingMeta::Unattributed,
                 },
             );
         }
@@ -2340,11 +2504,8 @@ mod tests {
                     pending: None,
                     spent: false,
                     disposition: AttemptOutcome::Unattempted,
-                    sticky_meta: None,
-                    fullscreen_meta: None,
-                    maximize_meta: None,
-                    above_meta: None,
-                    clear_meta: None,
+                    issued_obs: 0,
+                    meta: crate::world_state::StateBindingMeta::Unattributed,
                 },
             );
         }

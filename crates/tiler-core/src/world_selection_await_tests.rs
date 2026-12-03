@@ -28,7 +28,14 @@ use crate::world_report::{
     VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
     WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
 };
-use crate::world_v4_support_tests::empty_ingress;
+use crate::world_v4_support_tests::{accepted_with_scratch, empty_ingress};
+
+fn feedback_proves(binding: &crate::world_selection::RetainedSelection) -> bool {
+    binding.feedback.as_ref().is_some_and(|row| {
+        crate::world_focus::classify_focus_feedback(&row.target, row)
+            == crate::world_focus::FocusVerdict::Proven
+    })
+}
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect { x, y, w, h }
@@ -512,10 +519,7 @@ fn selection_arrival_proof_needs_every_frozen_shown_member() {
         .get(&OutputId("out-a".to_owned()))
         .expect("binding");
     assert!(binding.feedback.is_some(), "first tuple latches");
-    assert!(
-        binding.foreground_proven,
-        "ordinary equality proof recorded"
-    );
+    assert!(feedback_proves(binding), "ordinary equality proof recorded");
     assert!(
         binding.arrival_ready,
         "full frozen arrival proves readiness"
@@ -573,7 +577,7 @@ fn selection_arrival_rejects_partial_or_mismatched_evidence() {
             .retained_selection
             .get(&OutputId("out-a".to_owned()))
             .expect("binding");
-        assert!(binding.foreground_proven, "{name}: foreground still proves");
+        assert!(feedback_proves(binding), "{name}: foreground still proves");
         assert!(!binding.arrival_ready, "{name}: never proves readiness");
     }
 }
@@ -722,7 +726,7 @@ fn selection_accepted_setter_without_foreground_proves_arrival_only() {
         .expect("binding");
     assert!(binding.feedback.is_some(), "first tuple latches");
     assert!(
-        !binding.foreground_proven,
+        !feedback_proves(binding),
         "setter alone never proves foreground"
     );
     assert!(binding.arrival_ready, "full arrival proves on its own");
@@ -778,7 +782,7 @@ fn selection_arrival_rejects_watermark_violations() {
             .retained_selection
             .get(&OutputId("out-a".to_owned()))
             .expect("binding");
-        assert!(binding.foreground_proven, "{name}: foreground still proves");
+        assert!(feedback_proves(binding), "{name}: foreground still proves");
         assert!(!binding.arrival_ready, "{name}: never proves readiness");
     }
 }
@@ -984,7 +988,7 @@ fn selection_refusal_consumed_and_envelope_keep_first_feedback() {
             .get(&OutputId("out-a".to_owned()))
             .expect("binding survives");
         assert!(binding.feedback.is_some(), "first row stays latched");
-        assert!(binding.foreground_proven, "verdict stays");
+        assert!(feedback_proves(binding), "verdict stays");
         assert!(binding.arrival_ready, "readiness stays");
     };
     check_latched(&engine);
@@ -1256,7 +1260,7 @@ fn selection_multimember_snapshot_needs_every_member() {
         .retained_selection
         .get(&OutputId("out-a".to_owned()))
         .expect("binding");
-    assert!(binding.foreground_proven, "foreground still proves");
+    assert!(feedback_proves(binding), "foreground still proves");
     assert!(!binding.arrival_ready, "partial arrival never proves");
     // The full snapshot proves once every frozen member brackets: fresh
     // engine, same scenario, both brackets in the first row.
@@ -2505,7 +2509,6 @@ fn unrelated_output_grant_cannot_shield_stale_scope() {
             switch_members: Vec::new(),
             switch_evidence: std::collections::BTreeMap::new(),
             feedback: None,
-            foreground_proven: false,
             arrival_ready: false,
             view_targets: std::collections::BTreeMap::new(),
             view_raw: std::collections::BTreeMap::new(),
@@ -3575,7 +3578,7 @@ fn host_owned_follow_source_home_bracket_never_proves_arrival() {
         .retained_selection
         .get(&OutputId("out-a".to_owned()))
         .expect("binding pends");
-    assert!(latched.foreground_proven, "foreground still proves");
+    assert!(feedback_proves(latched), "foreground still proves");
     assert!(!latched.arrival_ready, "arrival never proves");
     // A later corrected row never upgrades the first latch: still no
     // terminal with the binding pending.
@@ -4476,7 +4479,7 @@ fn selection_composed_sticky_members_join_frozen_arrival_with_precedence() {
         .get(&OutputId("out-a".to_owned()))
         .expect("binding");
     assert!(binding.feedback.is_some(), "first tuple latches");
-    assert!(binding.foreground_proven, "foreground still proves");
+    assert!(feedback_proves(binding), "foreground still proves");
     assert!(!binding.arrival_ready, "w2 alone never proves w2+w3");
     // Full evidence on a separate engine: both brackets prove readiness
     // with the first row latched.
@@ -4512,7 +4515,7 @@ fn selection_composed_sticky_members_join_frozen_arrival_with_precedence() {
         .get(&OutputId("out-a".to_owned()))
         .expect("binding");
     assert!(binding.feedback.is_some(), "first tuple latches");
-    assert!(binding.foreground_proven, "foreground proves");
+    assert!(feedback_proves(binding), "foreground proves");
     assert!(
         binding.arrival_ready,
         "every frozen member proves readiness"
@@ -4562,7 +4565,7 @@ fn selection_historical_readiness_does_not_authorize_fresh_visibility() {
             .get(&OutputId("out-a".to_owned()))
             .expect("binding survives");
         assert!(binding.feedback.is_some(), "first row stays latched");
-        assert!(binding.foreground_proven, "foreground verdict stays");
+        assert!(feedback_proves(binding), "foreground verdict stays");
         assert!(binding.arrival_ready, "readiness stays");
     };
     check_latched(&engine);
@@ -4713,6 +4716,91 @@ fn notcalled_feedback(id: &str, target: &str, revision: u64) -> FocusFeedback {
         arrival: Vec::new(),
         attempt_ms: 7,
     }
+}
+
+#[test]
+fn switch_observed_show_and_hide_converge_without_receipts_or_feedback() {
+    // The dropped-visibility interleaving: the select issued op-3 with
+    // show/hide obligations, the host performed both, but the receipt
+    // lane lost the attempts and no focus feedback arrived. One fresh
+    // complete capture re-observes the mover shown at its destination and
+    // the departing member project-hidden; observed state alone proves the
+    // switch and the same-report foreground retires the retained focus.
+    let (mut engine, home, away) = select_setup();
+    // Resolve the setup stay-send on the same report that issues the select:
+    // its accepted member receipt lands first, so the observed-visibility
+    // gate is fenced only by the select's own View parent, never a stale
+    // Window transfer.
+    let mut select_report = report(
+        3,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        vec![],
+        Some(3),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(away.clone()),
+        }),
+        vec![],
+        "",
+    );
+    select_report.member_attempts = vec![MemberAttempt {
+        operation_id: "op-2".to_owned(),
+        window: WindowId("w2".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: away.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(home),
+        }),
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(away.clone()),
+        }),
+        attempt_ms: 7,
+    }];
+    let granted = accepted(&mut engine, &select_report);
+    assert!(
+        granted.switch_settled.is_empty(),
+        "no terminal before observed evidence"
+    );
+    let effect = granted
+        .focus_request
+        .clone()
+        .expect("retained focus request");
+    let frozen_frame = row(&granted, "w2").effective_frame;
+    let mut departed = sfact("w1", "out-a", 0);
+    departed.visibility.visible = Some(false);
+    departed.visibility.suppression_owned = Some(true);
+    let mut arrived = sfact("w2", "out-a", 100);
+    arrived.rect = frozen_frame;
+    let reply = accepted(
+        &mut engine,
+        &report(4, vec![departed, arrived], vec![], None, None, vec![], "w2"),
+    );
+    assert_eq!(reply.switch_settled.len(), 1, "one terminal: {reply:?}");
+    let event = &reply.switch_settled[0];
+    assert_eq!(event.operation_id, "op-3");
+    assert_eq!(event.outcome, SwitchOutcome::Complete);
+    assert_eq!(event.focus, SwitchFocus::Proven);
+    assert!(event.failed.is_empty());
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "observed completion releases the binding"
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_none_or(|pending| pending.id != effect.id),
+        "observed equality retires the matching focus request"
+    );
 }
 
 #[test]
@@ -7242,7 +7330,7 @@ fn host_owned_focus_bearing_arrival_without_selector_holds() {
         .retained_selection
         .get(&OutputId("out-a".to_owned()))
         .expect("binding holds");
-    assert!(binding.foreground_proven, "foreground still proves");
+    assert!(feedback_proves(binding), "foreground still proves");
     assert!(binding.arrival_ready, "arrival still proves");
 }
 
@@ -7396,7 +7484,7 @@ fn host_owned_focus_bearing_rejects_wrong_native_evidence() {
             .retained_selection
             .get(&OutputId("out-a".to_owned()))
             .expect("binding holds");
-        assert!(binding.foreground_proven, "{name}: foreground still proves");
+        assert!(feedback_proves(binding), "{name}: foreground still proves");
         assert!(!binding.arrival_ready, "{name}: never proves readiness");
     }
 }
@@ -11451,7 +11539,7 @@ fn migration_focused_producer_binds_both_outputs_and_settles_terminal() {
         .find(|b| b.parent_op == "op-5")
         .expect("binding pends");
     assert!(latched.feedback.is_some(), "first feedback latches");
-    assert!(latched.foreground_proven, "foreground proves");
+    assert!(feedback_proves(latched), "foreground proves");
     assert!(latched.arrival_ready, "real frame proves arrival");
     // Full verdicts complete with ONE terminal event; the repeated
     // feedback never upgrades the first latch.
@@ -11610,9 +11698,11 @@ fn migration_zero_member_issues_unproven_and_retires_parent_echoless() {
 }
 
 #[test]
-fn migration_empty_with_refill_stayer_pends_switch_but_retires_parent() {
-    // Empty move whose refill still obligates a stayer: the Switch pends
-    // on the stayer verdict while no zero-member parent is ever retained.
+fn migration_empty_with_refill_stayer_settles_switch_on_observed_state() {
+    // Empty move whose refill still obligates a stayer: the next complete
+    // capture re-observes the stayer readably at its frozen home, which is
+    // current-state proof, so the Switch terminal completes without a
+    // correlated receipt while no zero-member parent is ever retained.
     let mut engine = engine_migration();
     let screens = vec![screen("out-a", 0), screen("out-b", 800)];
     let boot = accepted(
@@ -11698,10 +11788,18 @@ fn migration_empty_with_refill_stayer_pends_switch_but_retires_parent() {
             .settlement
             .retained_selection
             .values()
-            .any(|b| b.parent_op == "op-2"),
-        "visibility obligations stay held in the binding"
+            .all(|b| b.parent_op != "op-2"),
+        "current-state proof retires the binding"
     );
-    assert!(next.switch_settled.is_empty());
+    assert_eq!(
+        next.switch_settled.len(),
+        1,
+        "observed stayer settles the switch"
+    );
+    let event = &next.switch_settled[0];
+    assert_eq!(event.operation_id, "op-2");
+    assert_eq!(event.outcome, SwitchOutcome::Complete);
+    assert_eq!(event.focus, SwitchFocus::Unproven);
 }
 
 #[test]
@@ -12564,7 +12662,7 @@ fn policy_displaced_view_binds_focusless_under_own_parent_and_completes() {
     let home_b = ring_ids(&boot, "out-b")[0].clone();
     // out-b disconnects while w-b is focused and homed in the moving
     // workspace: the survivor retains its view under a policy parent.
-    let displaced = accepted(
+    let (displaced, scratch) = accepted_with_scratch(
         &mut engine,
         &report_multi(
             2,
@@ -12596,11 +12694,11 @@ fn policy_displaced_view_binds_focusless_under_own_parent_and_completes() {
         "policy view retained on the survivor"
     );
     assert!(
-        engine.world.settlement.pending_selection.is_none(),
+        scratch.pending_selection.is_none(),
         "policy never touches the command slot"
     );
     assert!(
-        engine.world.settlement.pending_policy_selections.is_empty(),
+        scratch.pending_policy_selections.is_empty(),
         "policy carrier drains at publish"
     );
     let binding = engine
@@ -12702,7 +12800,7 @@ fn policy_pending_loses_to_overlapping_command_in_the_same_cycle() {
         ),
     );
     let home_a = ring_ids(&boot, "out-a")[0].clone();
-    let raced = accepted(
+    let (raced, scratch) = accepted_with_scratch(
         &mut engine,
         &report_multi(
             2,
@@ -12735,7 +12833,7 @@ fn policy_pending_loses_to_overlapping_command_in_the_same_cycle() {
         .clone();
     assert_eq!(binding.parent_op, "op-2");
     assert!(
-        engine.world.settlement.pending_policy_selections.is_empty(),
+        scratch.pending_policy_selections.is_empty(),
         "overlapping policy carrier dropped"
     );
 }

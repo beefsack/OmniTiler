@@ -852,7 +852,7 @@ impl WorldState {
                 .values()
                 .filter(|b| {
                     matches!(
-                        b.clear_meta,
+                        b.clear_meta(),
                         Some(crate::world_state::ClearProvenance::Directional(_))
                     )
                 })
@@ -862,7 +862,7 @@ impl WorldState {
                 .values()
                 .filter(|b| {
                     matches!(
-                        b.clear_meta,
+                        b.clear_meta(),
                         Some(crate::world_state::ClearProvenance::Born(_))
                     )
                 })
@@ -880,8 +880,7 @@ impl WorldState {
             let win_str = diag_id(&binding.target.window.0);
             let prop_str = binding.target.property.as_str();
             let latched = binding
-                .above_meta
-                .as_ref()
+                .above_meta()
                 .map_or("-", |meta| if meta.latched { "1" } else { "0" });
             let published = reply
                 .windows

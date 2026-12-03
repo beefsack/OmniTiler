@@ -9,13 +9,15 @@ use crate::boundary::CoreCommand;
 use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
+use crate::world_close_focus::PendingFocus;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    BatchSettlement, CommandResult, FocusFeedback, FocusRequestCause, PresentationIngressV4,
-    PresentationRowV4, ScreenReport, VisibilityReason, WORLD_CONTRACT_VERSION_V4, WindowFact,
-    WorldCommand, WorldReportV4,
+    AfterShown, AfterShownMember, BatchSettlement, CommandResult, FocusFeedback, FocusRequestCause,
+    OneShotEffect, PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityReason,
+    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
+use crate::world_selection::{FrozenArrivalMember, RetainedSelection};
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect { x, y, w, h }
@@ -2283,5 +2285,114 @@ fn trace_emits_retained_equality_and_terminal_retirements_for_admission_and_clos
     assert!(
         captured_while_disabled.is_empty(),
         "disabled trace must emit zero lines: {captured_while_disabled:?}"
+    );
+}
+
+#[test]
+fn after_shown_equality_holds_at_source_until_destination_arrival() {
+    // Foreground equality alone must not retire a selection-backed request
+    // while the frozen mover is still readably at its source home: KWin
+    // retains activation authority until the destination observation.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let target = WindowId("win-a".to_owned());
+    let output = OutputId("out-a".to_owned());
+    let source = crate::session::DomainKey {
+        output: output.clone(),
+        workspace: WorkspaceId("ws-1".to_owned()),
+    };
+    let destination = crate::session::DomainKey {
+        output: output.clone(),
+        workspace: WorkspaceId("ws-2".to_owned()),
+    };
+    let frame = rect(8, 8, 784, 584);
+    let effect = OneShotEffect::explicit_focus(3, target.clone(), 3);
+    engine.world.settlement.retained_selection.insert(
+        output.clone(),
+        RetainedSelection {
+            effect: Some(effect.clone()),
+            parent_op: "op-3".to_owned(),
+            home: destination.clone(),
+            rev: 1,
+            obs: 1,
+            members: vec![FrozenArrivalMember {
+                window: target.clone(),
+                home: destination.clone(),
+                frame: Some(frame),
+            }],
+            switch_members: Vec::new(),
+            switch_evidence: std::collections::BTreeMap::new(),
+            feedback: None,
+            arrival_ready: false,
+            view_targets: std::collections::BTreeMap::new(),
+            view_raw: std::collections::BTreeMap::new(),
+            selected: vec![destination.clone()],
+            affected: vec![output.clone()],
+        },
+    );
+    engine.world.focus.pending_focus = Some(PendingFocus {
+        id: effect.id,
+        target: target.clone(),
+        output: output.clone(),
+        workspace: "ws-2".to_owned(),
+        issued_revision: 3,
+        cause: FocusRequestCause::ExplicitCommand,
+        cmd_seq: Some(3),
+        after_shown: Some(AfterShown {
+            op: "op-3".to_owned(),
+            obs: 1,
+            members: vec![AfterShownMember {
+                win: target.clone(),
+                out: output.clone(),
+                ws: "ws-2".to_owned(),
+                frame: Some(frame),
+            }],
+            views: Vec::new(),
+            selected: Vec::new(),
+            departing: Vec::new(),
+        }),
+        feedback: None,
+    });
+    let mut row = fact("win-a", "out-a", 8);
+    row.rect = Some(frame);
+    engine
+        .world
+        .staged
+        .facts
+        .insert(target.clone(), row.clone());
+    engine
+        .world
+        .staged
+        .homing
+        .insert(target.clone(), source.clone());
+    let source_report = report(4, vec![row.clone()], vec![], "win-a", true, None, None);
+    engine.world.staged.screens = source_report.screens.clone();
+    let staged_observation = std::sync::Arc::make_mut(&mut engine.world.staged.observation);
+    staged_observation.inventory_complete = source_report.inventory_complete;
+    staged_observation.observation_seq = source_report.observation_seq;
+    engine.tx(|tx| {
+        tx.freeze_close_focus(&source_report, 4, None);
+        tx.settle_selection_switch(Some(&source_report), None);
+    });
+    assert!(
+        engine.world.focus.pending_focus.is_some(),
+        "source-home equality holds the request"
+    );
+    // The next observation joins the mover at its frozen destination; the
+    // same equality now retires without minting another setter.
+    engine
+        .world
+        .staged
+        .homing
+        .insert(target.clone(), destination);
+    let arrival_report = report(5, vec![row], vec![], "win-a", true, None, None);
+    std::sync::Arc::make_mut(&mut engine.world.staged.observation).observation_seq =
+        arrival_report.observation_seq;
+    engine.tx(|tx| {
+        tx.freeze_close_focus(&arrival_report, 5, None);
+        tx.settle_selection_switch(Some(&arrival_report), None);
+    });
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "destination arrival retires equality"
     );
 }

@@ -790,16 +790,16 @@ fn all_minimized_scope_stays_controlled() {
 
 #[test]
 fn float_ambiguous_third_frame_holds_across_ack() {
-    assert_float_ambiguous_third_frame_holds_across_ack(false);
+    assert_float_third_frame_after_ack(false);
 }
 
 #[test]
-fn float_exact_readback_then_drift_withholds_spent_token_without_clamp() {
-    assert_float_ambiguous_third_frame_holds_across_ack(true);
+fn float_exact_readback_then_drift_retires_spent_token_without_clamp() {
+    assert_float_third_frame_after_ack(true);
 }
 
-fn assert_float_ambiguous_third_frame_holds_across_ack(exact_readback: bool) {
-    use crate::world_report::FrameSetter;
+fn assert_float_third_frame_after_ack(exact_readback: bool) {
+    use crate::world_report::{FrameSetter, OperationOutcome};
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let roomy = vec![screen_sized("out-a", 0, 800, 560)];
     accepted(
@@ -809,9 +809,8 @@ fn assert_float_ambiguous_third_frame_holds_across_ack(exact_readback: bool) {
     let source = rect(0, 0, 40, 90);
     let target = rect(10, 10, 200, 150);
     place_float(&mut engine, 2, two_tiled(), "win-a", Some(target));
-    // A later third frame leaves the placement ambiguous whether the
-    // immediate readback was exact or already clamped. Only the inexact
-    // readback pins a clamp, but neither case authorizes another write.
+    // The report that carries the receipt cannot itself distinguish a
+    // third frame from an in-progress write. Neither case permits replay.
     let third = rect(400, 300, 210, 160);
     let ambiguous = accepted(
         &mut engine,
@@ -845,9 +844,9 @@ fn assert_float_ambiguous_third_frame_holds_across_ack(exact_readback: bool) {
     assert_eq!(row.frame_operation, None, "spent token must not reappear");
     assert_eq!(row.effective_frame, Some(target));
     assert_eq!(engine.world.settlement.frames.is_empty(), exact_readback);
-    // Ack disappears but the same third frame persists: never infer external
-    // input from ambiguity. The token holds with no re-actuation.
-    let (held_outcome, held_settlements) = engine.handle_report(
+    // Once a later capture independently sees the same third frame, only
+    // actual clamped readback can explain it as the earlier write's echo.
+    let (next_outcome, next_settlements) = engine.handle_report(
         &report(
             4,
             roomy.clone(),
@@ -861,18 +860,24 @@ fn assert_float_ambiguous_third_frame_holds_across_ack(exact_readback: bool) {
         ),
         &[],
     );
-    let WorldOutcome::Accepted(held) = held_outcome else {
-        panic!("expected accepted, got {held_outcome:?}");
+    let WorldOutcome::Accepted(next) = next_outcome else {
+        panic!("expected accepted, got {next_outcome:?}");
     };
-    let row = row_of(&held, "win-a");
-    assert_eq!(
-        engine.world.settlement.retained_floats.len(),
-        1,
-        "ambiguous holds across ack"
-    );
-    assert_eq!(row.frame_operation, None, "still withheld: {row:?}");
-    assert_eq!(row.effective_frame, Some(target));
-    assert!(held_settlements.is_empty(), "no replay while held");
+    let row = row_of(&next, "win-a");
+    assert_eq!(row.frame_operation, None, "never replay: {row:?}");
+    assert!(next_settlements.is_empty(), "not a new command");
+    if exact_readback {
+        assert!(engine.world.settlement.retained_floats.is_empty());
+        assert!(next.operation_settled.iter().any(|event| {
+            event.operation_id == "op-12"
+                && event.outcome == OperationOutcome::FloatAbandoned
+                && event.cause.as_deref() == Some("external")
+        }));
+    } else {
+        assert_eq!(engine.world.settlement.retained_floats.len(), 1);
+        assert_eq!(row.effective_frame, Some(target));
+        assert!(next.operation_settled.is_empty());
+    }
 }
 
 #[test]

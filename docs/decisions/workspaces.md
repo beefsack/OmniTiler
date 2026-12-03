@@ -10,6 +10,7 @@
 ### Transfer and view settlement
 - Decision: Stable-identity targets remain outstanding until observed confirmation, newer external input or proven native refusal. Arm possibly-executed feedback before dispatch; hold ambiguous causality; never repeat possibly executed transfer without fresh unambiguous proof. Setter return is not confirmation. Focus/raise/stacking are at-most-once attempts; report partial multi-window application honestly. Follow requires arrival proof before switch and switch proof before focus.
 - On the [shared-roster slot route](#dynamic-workspace-lifecycle-and-kde-pager-backing), desired backing does not replace the settled lookup until exact membership, roster and view proof. A partial apply is not permission to reinterpret windows or release a migration source.
+- See [raw settlement](../porting/world-contract.md#raw-attempts-and-settlement) for bounded membership history and [recovery](../porting/world-contract.md#freshness-and-recovery) for zero-replay abandonment of held moves.
 - Why: not recorded.
 - Assumes / revisit if: this supersedes strictly one-shot settlement, not safety fences.
 - Status: active, 2026-10-16
@@ -32,9 +33,9 @@
 - Evidence: [contract](../porting/world-contract.md#visibility-and-focus-ordering), [discriminator](../spec/reference-outcomes.md#empty-workspace-focus-across-outputs).
 
 ### Selection visibility accounting
-- Decision: Every frozen visibility member needs its own correlated LastWrite verdict before switch completion. Arrival and proven focus do not substitute for a missing show verdict; that member remains pending and no SwitchEvent is emitted. Supplying the matching show evidence permits the common completion predicate to proceed, without a special arrival-as-accounting path.
-- Why: arrival readiness and visibility-write accounting prove different obligations; one per-member rule covers shows and hides.
-- Follow-switch `switchSettled` terminal rule (User 2026-12-02, D2.2): treat observed arrival (`already-target` / observed desktop + foreground matching desired state) as completing `switchSettled`, aligned with [desired-state settlement convergence](engine.md#core-derived-native-settlement) (D1.2). This closes the KDE send-follow stall where KWin deferred focus as `not-ready` and core retired it as `already-target` before a separate arrival receipt arrived.
+- Decision: Each frozen visibility member needs its own proof, not necessarily a receipt. Correlated attempt evidence takes precedence, including failures. Otherwise a fresh complete observation can confirm the desired polarity at the frozen home; a hide requires project-owned suppression. Arrival and focus do not substitute for a missing visibility proof.
+- Why: arrival readiness and visibility accounting prove different obligations, but a dropped idempotent write receipt does not invalidate readable host state.
+- Follow-switch `switchSettled` terminal rule (User 2026-12-02, D2.2): readable observed arrival can prove focus without a separate receipt when the foreground, frozen destination, and all target views agree. The normal visibility and frame obligations still apply. This closes the KDE send-follow stall where KWin deferred focus as `not-ready` and core retired it as `already-target` before a separate arrival receipt arrived; see [desired-state settlement convergence](engine.md#core-derived-native-settlement).
 - Rejected: blocking `switchSettled` indefinitely on receipt-only completion when observed host state already matches desired state, or adding a synthetic timeout.
 - Assumes / revisit if: native delivery and equivalent reference-WM receipt protocols remain TBD; revisit if observed-arrival completion ever hides a genuine wrong-desktop landing.
 - Status: active, 2026-11-06; observed-arrival `switchSettled` completion approved 2026-12-02 (D2.2).

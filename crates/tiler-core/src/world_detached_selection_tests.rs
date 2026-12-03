@@ -22,7 +22,7 @@ use crate::world_report::{
     RowDiagnosticKind, RowDiagnosticLane, TransferKind, ViewAttempt, ViewRef, WindowFact,
     WorldCommand, WorldReportV4,
 };
-use crate::world_v4_support_tests::{accepted, fact, report, screen};
+use crate::world_v4_support_tests::{accepted, accepted_with_scratch, fact, report, screen};
 
 fn detached_caps() -> HostCapabilities {
     HostCapabilities {
@@ -2249,14 +2249,14 @@ fn redundant_desktop_report(seq: u64) -> WorldReportV4 {
 fn standalone_redundant_desktop_select_is_no_effect_without_detached_capability() {
     let mut engine = desktop_engine(false, false);
     seed_redundant_desktop(&mut engine);
-    let reply = accepted(&mut engine, &redundant_desktop_report(10));
+    let (reply, scratch) = accepted_with_scratch(&mut engine, &redundant_desktop_report(10));
     assert!(
         reply.focus_request.is_none(),
         "a redundant Desktop select never invents focus: {:?}",
         reply.focus_request
     );
     assert!(
-        engine.world.settlement.pending_selection.is_none(),
+        scratch.pending_selection.is_none(),
         "a redundant Desktop select freezes no pending selection"
     );
     assert!(
@@ -2278,14 +2278,14 @@ fn standalone_redundant_desktop_select_is_no_effect_without_detached_capability(
 fn standalone_redundant_desktop_select_is_no_effect_with_detached_capability() {
     let mut engine = desktop_engine(true, false);
     seed_redundant_desktop(&mut engine);
-    let reply = accepted(&mut engine, &redundant_desktop_report(10));
+    let (reply, scratch) = accepted_with_scratch(&mut engine, &redundant_desktop_report(10));
     assert!(
         reply.focus_request.is_none(),
         "a redundant Desktop select never invents focus: {:?}",
         reply.focus_request
     );
     assert!(
-        engine.world.settlement.pending_selection.is_none(),
+        scratch.pending_selection.is_none(),
         "a redundant Desktop select freezes no pending selection"
     );
     assert!(
@@ -2323,7 +2323,7 @@ fn single_batch_select_round_trip_mints_no_selection_for_the_redundant_return() 
         vec![native_row("out-a", &["n-1", "n-2"], "n-1")],
     );
     let queued = [(10, select("out-a", "ws-2")), (11, select("out-a", "ws-1"))];
-    let (outcome, settlements) = engine.handle_report(&report, &queued);
+    let (outcome, settlements, scratch) = engine.handle_report_with_scratch(&report, &queued);
     let reply = match outcome {
         WorldOutcome::Accepted(reply) => reply,
         other => panic!("batch must accept, got {other:?}"),
@@ -2354,7 +2354,7 @@ fn single_batch_select_round_trip_mints_no_selection_for_the_redundant_return() 
         "the redundant return freezes no binding of its own"
     );
     assert!(
-        engine.world.settlement.pending_selection.is_none(),
+        scratch.pending_selection.is_none(),
         "no pending selection survives publication"
     );
     assert_eq!(
@@ -2881,7 +2881,7 @@ fn detached_same_batch_all_exact_supersession_drops_the_pending_carrier() {
         (10, select("out-a", "ws-away")),
         (11, select("out-a", "ws-home")),
     ];
-    let (outcome, settlements) = engine.handle_report(&report, &queued);
+    let (outcome, settlements, scratch) = engine.handle_report_with_scratch(&report, &queued);
     let reply = match outcome {
         WorldOutcome::Accepted(reply) => reply,
         other => panic!("batch must accept, got {other:?}"),
@@ -2893,7 +2893,7 @@ fn detached_same_batch_all_exact_supersession_drops_the_pending_carrier() {
         "both selects settle successfully: {settlements:?}"
     );
     assert!(
-        engine.world.settlement.pending_selection.is_none(),
+        scratch.pending_selection.is_none(),
         "an all-exact batch drops its superseded pending carrier"
     );
     assert!(
@@ -3135,12 +3135,12 @@ fn desktop_return_refuses_held_screen_elsewhere() {
     seed_unhomed_return(&mut engine);
     let mut report = explicit_return_report(10, unhomed_return_windows(), unhomed_return_native());
     report.held_screens.push(held_screen_row("out-b"));
-    accepted(&mut engine, &report);
+    let (_, scratch) = accepted_with_scratch(&mut engine, &report);
     assert!(
         view_flights(&engine).is_empty(),
         "a held screen refuses the whole proof even when the source output is valid"
     );
-    assert!(engine.world.settlement.pending_selection.is_none());
+    assert!(scratch.pending_selection.is_none());
 }
 
 #[test]
@@ -3150,12 +3150,12 @@ fn desktop_return_refuses_held_native_elsewhere() {
     let mut report = explicit_return_report(10, unhomed_return_windows(), unhomed_return_native());
     report.screens.push(screen("out-b", 800));
     report.held_native.push(held_native_row("out-b"));
-    accepted(&mut engine, &report);
+    let (_, scratch) = accepted_with_scratch(&mut engine, &report);
     assert!(
         view_flights(&engine).is_empty(),
         "a held native row refuses the whole proof"
     );
-    assert!(engine.world.settlement.pending_selection.is_none());
+    assert!(scratch.pending_selection.is_none());
 }
 
 #[test]
@@ -3166,12 +3166,12 @@ fn desktop_return_refuses_held_window_elsewhere() {
     report
         .held_windows
         .push(held_window_row("win-bad", "out-b"));
-    accepted(&mut engine, &report);
+    let (_, scratch) = accepted_with_scratch(&mut engine, &report);
     assert!(
         view_flights(&engine).is_empty(),
         "a held window row refuses the whole proof"
     );
-    assert!(engine.world.settlement.pending_selection.is_none());
+    assert!(scratch.pending_selection.is_none());
 }
 
 #[test]
@@ -3182,7 +3182,7 @@ fn desktop_return_refuses_intrinsic_held_source_peer() {
     peer.minimized = None;
     let mut windows = unhomed_return_windows();
     windows.push(peer);
-    accepted(
+    let (_, scratch) = accepted_with_scratch(
         &mut engine,
         &explicit_return_report(10, windows, unhomed_return_native()),
     );
@@ -3195,7 +3195,7 @@ fn desktop_return_refuses_intrinsic_held_source_peer() {
         view_flights(&engine).is_empty(),
         "an intrinsically held peer on the exact source surface invalidates the whole proof"
     );
-    assert!(engine.world.settlement.pending_selection.is_none());
+    assert!(scratch.pending_selection.is_none());
 }
 
 #[test]
@@ -3239,12 +3239,12 @@ fn desktop_return_requires_explicit_selection_intent() {
         }),
     );
     report.native = unhomed_return_native();
-    accepted(&mut engine, &report);
+    let (_, scratch) = accepted_with_scratch(&mut engine, &report);
     assert!(
         view_flights(&engine).is_empty(),
         "Selection intent never uses the explicit Desktop return proof"
     );
-    assert!(engine.world.settlement.pending_selection.is_none());
+    assert!(scratch.pending_selection.is_none());
 }
 
 #[test]
@@ -3367,7 +3367,7 @@ fn shared_desktop_return_missing_sibling_proof_never_falls_back() {
         detached_row("out-a", &["n-home"], "surf-a"),
         detached_row("out-b", &["n-home"], "surf-b"),
     ];
-    accepted(&mut engine, &report);
+    let (_, scratch) = accepted_with_scratch(&mut engine, &report);
     let sibling = engine.world.staged.derived[&WindowId("win-peer-b".to_owned())];
     assert!(
         sibling.hold && !sibling.hold_for_missing_detached_home,
@@ -3391,7 +3391,7 @@ fn shared_desktop_return_missing_sibling_proof_never_falls_back() {
         "the unproved sibling keeps the shared logical target"
     );
     assert!(
-        engine.world.settlement.pending_selection.is_none(),
+        scratch.pending_selection.is_none(),
         "a missing sibling proof writes no Desktop fallback obligation"
     );
 }

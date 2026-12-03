@@ -15,6 +15,7 @@ use crate::world_report::{
     FrameAttempt, FramePurpose, FrameSetter, LastWritePath, MemberAttempt, MemberDisposition,
     StateAttempt, StateProperty, TransferKind, ViewAttempt, ViewRef, VisibilityAttempt,
     VisibilityDisposition, VisibilityReason, VisibilitySample, WorkspaceRef, WorldCommand,
+    WorldReportV4,
 };
 
 /// Shared mechanical call disposition carried by canonical attempts. The
@@ -532,7 +533,13 @@ pub(crate) enum PropertyAttemptPhase<'a> {
     },
     Views,
     Members,
-    Visibility,
+    /// Visibility/convergence phase at the old `settle_selection_switch`
+    /// position: carries this report's raw focus interval and the retained
+    /// predecessor revision for its continuity.
+    Visibility {
+        report: Option<&'a WorldReportV4>,
+        predecessor: Option<u64>,
+    },
     Frames,
 }
 
@@ -552,6 +559,10 @@ impl crate::world_transaction::WorldTransaction<'_> {
                 let latest = self.world.state_revision;
                 self.correlate_retain_state_attempts(latest, false);
                 self.evaluate_state_bindings();
+                // R1/R2 after exact verdicts: observed-target convergence
+                // and external supersession never override a fresh exact
+                // attempt classification, and issue zero native writes.
+                self.converge_state_bindings();
             }
             PropertyAttemptPhase::Clears {
                 current_command,
@@ -568,7 +579,10 @@ impl crate::world_transaction::WorldTransaction<'_> {
             // Visibility keeps its direct policy entry for existing callers;
             // the phase routes through it at the old settle position. The
             // shared keyed intake and proof policy stay in `world_selection`.
-            PropertyAttemptPhase::Visibility => self.settle_selection_switch(),
+            PropertyAttemptPhase::Visibility {
+                report,
+                predecessor,
+            } => self.settle_selection_switch(report, predecessor),
             // The frame lane shares the common exact-window correlation and
             // replay gate above before its own tiled anti-fighting policy.
             // Float evidence was already staged in the earlier Members window
@@ -605,7 +619,7 @@ impl crate::world_transaction::WorldTransaction<'_> {
             let Some(binding) = self.world.settlement.retained_states.get_mut(&key) else {
                 continue;
             };
-            if automatic_only != binding.clear_meta.is_some() {
+            if automatic_only != binding.clear_meta().is_some() {
                 continue;
             }
             if binding.target.window != evidence.window

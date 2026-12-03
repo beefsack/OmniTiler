@@ -18,6 +18,7 @@ use crate::directional::{
 use crate::geometry::Rect;
 use crate::seed::EngineWindow;
 use crate::session::{DomainKey, OutputDomain, RefusalKind};
+use crate::world_attempts::PropertyAttempt;
 use crate::world_engine::{
     KIND_DIRECTION, KIND_MIGRATION, KIND_OPERATION, KIND_SCOPE_HELD, KIND_SEND_TARGET,
     KIND_SEND_WINDOW, MSG_DIRECTION, MSG_MIGRATION_TOPOLOGY, MSG_MIGRATION_TOPOLOGY_UNREADABLE,
@@ -31,6 +32,7 @@ use crate::world_report::{
     CommandResult, FocusDirectionalSubject, OneShotEffect, TransferKind, TransferTarget,
     WorldCommand,
 };
+use crate::world_settlement_state::MAX_MEMBER_PREDECESSORS;
 
 use crate::world_commands::CommandApplied;
 
@@ -592,6 +594,7 @@ impl WorldTransaction<'_> {
                         migration_selection_rev: None,
                         pending_member: None,
                         member_predecessors: Vec::new(),
+                        predecessor_overflowed: false,
                         pending_members: BTreeMap::new(),
                         pending_view: None,
                         detached_destination: None,
@@ -633,6 +636,7 @@ impl WorldTransaction<'_> {
                     migration_selection_rev: None,
                     pending_member: None,
                     member_predecessors: Vec::new(),
+                    predecessor_overflowed: false,
                     pending_members: BTreeMap::new(),
                     pending_view: None,
                     detached_destination: None,
@@ -1227,23 +1231,22 @@ impl WorldTransaction<'_> {
                         pending: None,
                         spent: false,
                         disposition: crate::world_report::AttemptOutcome::Unattempted,
-                        sticky_meta: None,
-                        fullscreen_meta: None,
-                        maximize_meta: None,
-                        above_meta: None,
-                        clear_meta: Some(crate::world_state::ClearProvenance::Directional(
-                            crate::world_state::DirectionalClearMeta {
-                                operation_id,
-                                command_seq,
-                                direction: direction.as_wire_str().to_owned(),
-                                home: home.clone(),
-                                view: view.clone(),
-                                focus: self.world.staged.observation.focused_global.clone(),
-                                float_route: source_row.floating || source_row.sticky,
-                                same_axis,
-                                ambiguous: false,
-                            },
-                        )),
+                        issued_obs: self.world.staged.observation.observation_seq,
+                        meta: crate::world_state::StateBindingMeta::Clear(
+                            crate::world_state::ClearProvenance::Directional(
+                                crate::world_state::DirectionalClearMeta {
+                                    operation_id,
+                                    command_seq,
+                                    direction: direction.as_wire_str().to_owned(),
+                                    home: home.clone(),
+                                    view: view.clone(),
+                                    focus: self.world.staged.observation.focused_global.clone(),
+                                    float_route: source_row.floating || source_row.sticky,
+                                    same_axis,
+                                    ambiguous: false,
+                                },
+                            ),
+                        ),
                     },
                 );
                 self.retire_superseded_born_clear(&window, previous);
@@ -1362,7 +1365,6 @@ impl WorldTransaction<'_> {
                                 source: Some(source_row.rect),
                                 output: effective.output.clone(),
                                 workspace: effective.workspace.0.clone(),
-                                ambiguous: false,
                                 pending: None,
                             },
                         );
@@ -1403,7 +1405,6 @@ impl WorldTransaction<'_> {
                     source: Some(source_row.rect),
                     output: effective.output.clone(),
                     workspace: effective.workspace.0.clone(),
-                    ambiguous: false,
                     pending: None,
                 });
             return CommandApplied::NoEffect;
@@ -1778,6 +1779,7 @@ impl WorldTransaction<'_> {
                         migration_selection_rev: None,
                         pending_member: None,
                         member_predecessors: Vec::new(),
+                        predecessor_overflowed: false,
                         pending_members: BTreeMap::new(),
                         pending_view: None,
                         detached_destination: None,
@@ -2337,35 +2339,90 @@ impl WorldTransaction<'_> {
         // Retain the latest window transfer: older same-window entries
         // are retired into `member_predecessors` so skipped same-batch
         // publications add no predecessor, while published predecessors
-        // retain raw correlation until latest consumption.
+        // retain raw correlation until latest consumption. The predecessor
+        // set is pruned of proven non-executing rows, target-deduplicated,
+        // and hard-capped.
         let TransferKind::Window(window) = next.target.kind.clone() else {
             self.world.settlement.retained.push(next);
             return;
         };
         let observed_source = self.staged_homing(&window);
-        let prev_reply_transfers = self.prev_reply_transfers;
-        self.world.settlement.retained.retain_mut(|old| {
-            let remove = matches!(&old.target.kind, TransferKind::Window(w) if w == &window);
-            if !remove {
-                return true;
-            }
+        let mut retained = std::mem::take(&mut self.world.settlement.retained);
+        for mut old in retained.extract_if(
+            ..,
+            |old| matches!(&old.target.kind, TransferKind::Window(w) if w == &window),
+        ) {
             // Settlement source is the observation-derived baseline, not the superseded logical home.
             if let Some(key) = &observed_source {
                 next.source_output = key.output.clone();
                 next.source_workspace = key.workspace.0.clone();
             }
-            next.member_predecessors
-                .append(&mut old.member_predecessors);
-            let published = prev_reply_transfers
+            if next.member_predecessors.is_empty() {
+                std::mem::swap(&mut next.member_predecessors, &mut old.member_predecessors);
+            } else {
+                next.member_predecessors
+                    .append(&mut old.member_predecessors);
+            }
+            next.predecessor_overflowed |= old.predecessor_overflowed;
+            self.prune_non_executing_predecessors(&mut next.member_predecessors);
+            let published = self
+                .prev_reply_transfers
                 .iter()
                 .any(|transfer| transfer.operation_id == old.target.operation_id);
-            if old.pending_member.is_some() || published {
-                next.member_predecessors
-                    .push((old.target.clone(), old.pending_member.take()));
+            let attempt = old.pending_member;
+            if (attempt.is_some() || published)
+                && !attempt.as_ref().is_some_and(|attempt| {
+                    self.predecessor_proven_non_executing(
+                        &old.target,
+                        attempt,
+                        self.connection.host_owned_workspace_domains(),
+                    )
+                })
+            {
+                next.predecessor_overflowed |= Self::push_member_predecessor(
+                    &mut next.member_predecessors,
+                    old.target,
+                    attempt,
+                );
             }
-            false
-        });
-        self.world.settlement.retained.push(next);
+        }
+        retained.push(next);
+        self.world.settlement.retained = retained;
+    }
+
+    /// Target-keyed destination retention for one published predecessor.
+    /// The newer published row for the same `(output, workspace)` replaces an older row
+    /// without possibly-executed evidence; evidence is never lost to a newer
+    /// unevidenced row. A distinct target past [`MAX_MEMBER_PREDECESSORS`]
+    /// evicts the oldest row without evidence, else index 0, and latches the
+    /// overflow fence because the evicted execution is no longer tracked.
+    /// Returns whether the overflow latch must be set.
+    fn push_member_predecessor(
+        predecessors: &mut Vec<(TransferTarget, Option<PropertyAttempt>)>,
+        target: TransferTarget,
+        attempt: Option<PropertyAttempt>,
+    ) -> bool {
+        if let Some(index) = predecessors.iter().position(|(held, _)| {
+            held.target_output == target.target_output
+                && held.target_workspace == target.target_workspace
+        }) {
+            if predecessors[index].1.is_none() || attempt.is_some() {
+                predecessors.remove(index);
+                predecessors.push((target, attempt));
+            }
+            return false;
+        }
+        let mut overflowed = false;
+        while predecessors.len() >= MAX_MEMBER_PREDECESSORS {
+            let evict = predecessors
+                .iter()
+                .position(|(_, attempt)| attempt.is_none())
+                .unwrap_or(0);
+            predecessors.remove(evict);
+            overflowed = true;
+        }
+        predecessors.push((target, attempt));
+        overflowed
     }
 
     fn settle_float_retention(
@@ -2404,7 +2461,6 @@ impl WorldTransaction<'_> {
                         source,
                         output,
                         workspace,
-                        ambiguous: false,
                         pending: None,
                     });
             }

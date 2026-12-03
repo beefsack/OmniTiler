@@ -1337,6 +1337,7 @@ impl WorldTransaction<'_> {
                 migration_selection_rev: None,
                 pending_member: None,
                 member_predecessors: Vec::new(),
+                predecessor_overflowed: false,
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,
@@ -1453,21 +1454,16 @@ impl WorldTransaction<'_> {
             r.target.target_workspace == candidate
                 || r.source_workspace == candidate
                 || r.migration_refill.as_deref() == Some(candidate)
+        }) || s.retained_states.values().any(|b| match b.clear_meta() {
+            Some(crate::world_state::ClearProvenance::Directional(c)) => {
+                c.home.workspace.0 == candidate || c.view.as_deref() == Some(candidate)
+            }
+            Some(crate::world_state::ClearProvenance::Born(b)) => b.home.workspace.0 == candidate,
+            None => false,
         }) || s
-            .retained_states
-            .values()
-            .any(|b| match b.clear_meta.as_ref() {
-                Some(crate::world_state::ClearProvenance::Directional(c)) => {
-                    c.home.workspace.0 == candidate || c.view.as_deref() == Some(candidate)
-                }
-                Some(crate::world_state::ClearProvenance::Born(b)) => {
-                    b.home.workspace.0 == candidate
-                }
-                None => false,
-            })
-            || s.retained_creations
-                .iter()
-                .any(|c| c.logical_workspace == candidate)
+            .retained_creations
+            .iter()
+            .any(|c| c.logical_workspace == candidate)
             || s.pending_source_releases
                 .iter()
                 .any(|(_, ws)| ws == candidate)
@@ -1484,13 +1480,19 @@ impl WorldTransaction<'_> {
             })
             || s.native_map.values().any(|ws| ws == candidate)
             || s.retired_natives.values().any(|ws| ws == candidate)
-            || s.pending_forget
+            || self
+                .scratch
+                .pending_forget
                 .iter()
                 .any(|(key, _)| key.workspace.0 == candidate)
-            || s.pending_selection
+            || self
+                .scratch
+                .pending_selection
                 .as_ref()
                 .is_some_and(|pending| pending.uses_workspace(candidate))
-            || s.pending_policy_selections
+            || self
+                .scratch
+                .pending_policy_selections
                 .iter()
                 .any(|pending| pending.uses_workspace(candidate))
             || s.selection_targets

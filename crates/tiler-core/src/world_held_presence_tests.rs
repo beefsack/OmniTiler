@@ -251,7 +251,7 @@ fn born_binding_survives_hold_and_recovers_same_operation() {
         .get(&born_key)
         .expect("born clear binding");
     assert!(matches!(
-        born_binding.clear_meta,
+        born_binding.clear_meta(),
         Some(crate::world_state::ClearProvenance::Born(_))
     ));
     let born_rev = born_binding.target.revision;

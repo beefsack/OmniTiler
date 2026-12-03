@@ -443,7 +443,7 @@ impl WorldTransaction<'_> {
                             })
                             .collect();
                         let rev = self.world.state_revision + 1;
-                        self.world.settlement.pending_selection =
+                        self.scratch.pending_selection =
                             Some(crate::world_selection::PendingSelection {
                                 command_seq: Some(command_seq),
                                 parent_op: format!("op-{command_seq}"),
@@ -725,6 +725,7 @@ impl WorldTransaction<'_> {
                     migration_selection_rev: None,
                     pending_member: None,
                     member_predecessors: Vec::new(),
+                    predecessor_overflowed: false,
                     pending_members: BTreeMap::new(),
                     pending_view: None,
                     detached_destination: None,
@@ -834,6 +835,7 @@ impl WorldTransaction<'_> {
                         migration_selection_rev: None,
                         pending_member: None,
                         member_predecessors: Vec::new(),
+                        predecessor_overflowed: false,
                         pending_members: BTreeMap::new(),
                         pending_view: None,
                         detached_destination: None,

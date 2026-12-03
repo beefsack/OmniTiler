@@ -1543,6 +1543,7 @@ impl WorldTransaction<'_> {
                     migration_selection_rev: None,
                     pending_member: None,
                     member_predecessors: Vec::new(),
+                    predecessor_overflowed: false,
                     pending_members: BTreeMap::new(),
                     pending_view: None,
                     detached_destination: None,

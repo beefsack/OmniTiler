@@ -486,6 +486,7 @@ impl WorldTransaction<'_> {
                                 migration_selection_rev: None,
                                 pending_member: None,
                                 member_predecessors: Vec::new(),
+                                predecessor_overflowed: false,
                                 pending_members: BTreeMap::new(),
                                 pending_view: None,
                                 detached_destination: None,
@@ -516,6 +517,7 @@ impl WorldTransaction<'_> {
                                 migration_selection_rev: None,
                                 pending_member: None,
                                 member_predecessors: Vec::new(),
+                                predecessor_overflowed: false,
                                 pending_members: BTreeMap::new(),
                                 pending_view: None,
                                 detached_destination: None,
@@ -1591,7 +1593,7 @@ impl WorldTransaction<'_> {
                         .affected_outputs
                         .contains(&retained.target.target_output))
             });
-            self.world.settlement.pending_selection = Some(pending);
+            self.scratch.pending_selection = Some(pending);
         }
         // R-WS-12 source-refill actuation: retain the core-chosen
         // refill view on the source output so the adapter shows it
@@ -1629,6 +1631,7 @@ impl WorldTransaction<'_> {
                 migration_selection_rev: None,
                 pending_member: None,
                 member_predecessors: Vec::new(),
+                predecessor_overflowed: false,
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,
@@ -1668,6 +1671,7 @@ impl WorldTransaction<'_> {
                 migration_selection_rev: selection_rev,
                 pending_member: None,
                 member_predecessors: Vec::new(),
+                predecessor_overflowed: false,
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,

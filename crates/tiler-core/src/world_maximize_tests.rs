@@ -191,11 +191,8 @@ fn ordinary_max_mints_binding_and_revokes_stale_fullscreen_entry() {
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Unattributed,
         },
     );
     let rev_before = engine.state_revision();
@@ -239,7 +236,7 @@ fn ordinary_max_mints_binding_and_revokes_stale_fullscreen_entry() {
         .expect("maximized binding");
     assert!(binding.target.value);
     assert_eq!(binding.target.revision, rev_before + 1);
-    let meta = binding.maximize_meta.as_ref().expect("typed meta");
+    let meta = binding.maximize_meta().expect("typed meta");
     assert_eq!(meta.command_seq, 1);
     assert!(!meta.clear_fullscreen);
 }
@@ -292,14 +289,8 @@ fn fullscreen_replacement_pairs_same_rev_seq() {
     assert!(max.target.value);
     assert_eq!(full.target.revision, rev_before + 1);
     assert_eq!(max.target.revision, full.target.revision, "same revision");
-    assert_eq!(
-        full.fullscreen_meta
-            .as_ref()
-            .expect("full meta")
-            .command_seq,
-        1,
-    );
-    let max_meta = max.maximize_meta.as_ref().expect("max meta");
+    assert_eq!(full.fullscreen_meta().expect("full meta").command_seq, 1,);
+    let max_meta = max.maximize_meta().expect("max meta");
     assert_eq!(max_meta.command_seq, 1, "same command sequence");
     assert!(max_meta.clear_fullscreen);
 }
@@ -323,11 +314,8 @@ fn both_true_mints_only_fullscreen_leg_and_cancels_obsolete_max() {
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Unattributed,
         },
     );
     let (_reply, settlements) = accepted_with_settlements(
@@ -455,11 +443,8 @@ fn dual_pair_cap_refusal_mints_neither_leg() {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: 0,
+                meta: crate::world_state::StateBindingMeta::Unattributed,
             },
         );
     }
@@ -523,11 +508,8 @@ fn fill_above(engine: &mut WorldEngine, prefix: &str, count: usize) {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: 0,
+                meta: crate::world_state::StateBindingMeta::Unattributed,
             },
         );
     }
@@ -788,8 +770,8 @@ fn dual_pair_both_controlled_same_rev_seq() {
         .expect("max leg");
     assert_eq!(max.target.revision, full.target.revision);
     assert_eq!(
-        max.maximize_meta.as_ref().expect("meta").command_seq,
-        full.fullscreen_meta.as_ref().expect("meta").command_seq
+        max.maximize_meta().expect("meta").command_seq,
+        full.fullscreen_meta().expect("meta").command_seq
     );
 }
 
@@ -972,8 +954,7 @@ fn superseded_mismatched_and_spent_clear_hold_max_while_raw_full() {
         .retained_states
         .get_mut(&(WindowId("win-a".to_owned()), StateProperty::Fullscreen))
         .expect("clear leg")
-        .fullscreen_meta
-        .as_mut()
+        .fullscreen_meta_mut()
         .expect("meta")
         .command_seq = 99;
     let held = accepted(
@@ -1123,14 +1104,14 @@ fn matched_max_attempt_settles_without_renewal() {
         Some(false),
     )];
     accepted(&mut engine, &refused);
-    let stuck = engine
-        .world
-        .settlement
-        .retained_states
-        .get(&(WindowId("win-a".to_owned()), StateProperty::Maximized))
-        .expect("binding");
-    assert!(stuck.spent);
-    assert_eq!(stuck.disposition, AttemptOutcome::RefusedProven);
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_states
+            .contains_key(&(WindowId("win-a".to_owned()), StateProperty::Maximized)),
+        "proven refusal retires the inert retained max row"
+    );
     // Ambiguous: a throw latches PossiblyExecuted, still spent, no retry.
     let mut engine = max_engine();
     accepted(

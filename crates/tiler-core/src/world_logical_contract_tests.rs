@@ -914,6 +914,40 @@ fn queued_cross_output_lagging_capture(request_seq: u64) -> WorldReportV4 {
     )
 }
 
+fn cross_output_screens(count: usize) -> Vec<ScreenReport> {
+    (0..count)
+        .map(|i| {
+            screen(
+                &format!(
+                    "out-{}",
+                    char::from(b'a' + u8::try_from(i).expect("small screen count"))
+                ),
+                800 * i as i32,
+            )
+        })
+        .collect()
+}
+
+fn cross_output_capture_on(
+    request_seq: u64,
+    screens: &[ScreenReport],
+    windows: Vec<WindowFact>,
+) -> WorldReportV4 {
+    report(
+        request_seq,
+        request_seq,
+        screens.to_vec(),
+        windows,
+        vec![],
+        vec![],
+        "win-a",
+        None,
+        None,
+        true,
+        false,
+    )
+}
+
 fn assert_queued_cross_output_final_out_a(reply: &crate::world_report::WorldReplyV4) {
     assert_eq!(
         window_row(reply, "win-a").output.0,
@@ -1052,7 +1086,8 @@ fn queued_cross_output_alternating_eight_separate_captures_drain_and_consume() {
     // 11..18 each land in their own lagging capture (request_seq 2..9), the
     // native raw fact stays at out-a, and every command therefore evaluates
     // exactly the latest logical world without a native ack. The batch
-    // composes net-zero back to out-a; all seven published predecessors stay
+    // composes net-zero back to out-a; published predecessors are
+    // target-deduplicated to the latest row per destination and stay
     // correlated until the latest is consumed; a spent replay cannot re-mint.
     use crate::world_report::MemberDisposition;
 
@@ -1101,8 +1136,8 @@ fn queued_cross_output_alternating_eight_separate_captures_drain_and_consume() {
     assert_queued_cross_output_final_out_a(&last_reply.expect("last reply"));
 
     // Eight moves end at logical out-a: latest op18 targets A unheld, with
-    // all seven earlier published operations retained as predecessors. No
-    // cap is invented, so the full published history must be present.
+    // the newest predecessor per destination retained (op17 targets B and
+    // op16 targets A). Older same-target rows are replaced, not duplicated.
     assert_eq!(latest.operation_id, "op-18");
     assert_eq!(latest.target_output.0, "out-a");
     assert!(!latest.held);
@@ -1111,20 +1146,27 @@ fn queued_cross_output_alternating_eight_separate_captures_drain_and_consume() {
         1,
         "one latest retained entry"
     );
-    let predecessor_ops: Vec<String> = engine.world.settlement.retained[0]
+    let predecessors: Vec<(String, String)> = engine.world.settlement.retained[0]
         .member_predecessors
         .iter()
-        .map(|(target, _)| target.operation_id.clone())
+        .map(|(target, _)| (target.operation_id.clone(), target.target_output.0.clone()))
         .collect();
     assert_eq!(
-        predecessor_ops,
-        (11..18).map(|s| format!("op-{s}")).collect::<Vec<_>>(),
-        "all seven published earlier moves retained, no cap invented"
+        predecessors,
+        vec![
+            ("op-16".to_owned(), "out-a".to_owned()),
+            ("op-17".to_owned(), "out-b".to_owned()),
+        ],
+        "one retained predecessor per distinct destination, oldest first"
+    );
+    assert!(
+        !engine.world.settlement.retained[0].predecessor_overflowed,
+        "two destinations stay below the cap"
     );
 
     // Commandless capture10: the raw fact at out-a now matches the latest
-    // target, but seven outstanding predecessors block a bare fact from
-    // retiring the latest. It stays retained unheld.
+    // target, but outstanding predecessors block a bare fact from retiring
+    // the latest. It stays retained unheld.
     let commandless = accepted(&mut engine, &queued_cross_output_lagging_capture(10));
     assert_eq!(commandless.transfers.len(), 1, "{commandless:?}");
     assert_eq!(commandless.transfers[0].operation_id, latest.operation_id);
@@ -1167,6 +1209,268 @@ fn queued_cross_output_alternating_eight_separate_captures_drain_and_consume() {
         replay.transfers.is_empty(),
         "spent latest evidence cannot re-mint on a fresh capture: {replay:?}"
     );
+}
+
+#[test]
+fn rapid_cross_output_sends_bound_member_predecessors() {
+    // Stress the bounded predecessor retention: 100 rapid
+    // alternating sends across the same two destinations never retain more
+    // than `MAX_MEMBER_PREDECESSORS` superseded rows per window flight.
+    const MAX: usize = crate::world_settlement_state::MAX_MEMBER_PREDECESSORS;
+
+    let mut engine = queued_cross_output_bootstrap();
+    for i in 0..100u64 {
+        let seq = 11 + i;
+        let capture = queued_cross_output_lagging_capture(2 + i);
+        let direction = if i % 2 == 0 { "right" } else { "left" };
+        let (outcome, settlements) = engine.handle_report(
+            &capture,
+            &[(seq, queued_cross_output_move_dir("win-a", direction))],
+        );
+        let reply = match outcome {
+            WorldOutcome::Accepted(reply) => reply,
+            other => panic!("stress capture {} must accept, got {other:?}", 2 + i),
+        };
+        assert_eq!(
+            settlements[0].result, None,
+            "move {seq} must settle, not transfer-in-flight: {settlements:?}"
+        );
+        assert_eq!(
+            reply.transfers.len(),
+            1,
+            "move {seq} retains exactly the latest transfer: {reply:?}"
+        );
+        let retained = engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .find(|transfer| {
+                matches!(&transfer.target.kind, TransferKind::Window(window)
+                    if window == &WindowId("win-a".to_owned()))
+            })
+            .expect("latest window transfer retained");
+        assert!(
+            retained.member_predecessors.len() <= MAX,
+            "move {seq} retained {} predecessors, above the {MAX} bound",
+            retained.member_predecessors.len()
+        );
+        assert!(
+            !retained.predecessor_overflowed,
+            "two alternating destinations never overflow the cap"
+        );
+    }
+}
+
+#[test]
+fn member_predecessor_cap_overflow_fence_survives_pruning_until_consumption() {
+    use crate::world_report::MemberDisposition;
+
+    const MAX: usize = crate::world_settlement_state::MAX_MEMBER_PREDECESSORS;
+
+    // Eleven outputs give ten distinct right-move destinations, so the
+    // tenth send must evict the oldest predecessor past the hard cap.
+    let screens = cross_output_screens(11);
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("valid generation");
+    accepted(
+        &mut engine,
+        &cross_output_capture_on(1, &screens, vec![fact("win-a", "out-a", 0)]),
+    );
+    for i in 0..10u64 {
+        let seq = 11 + i;
+        let capture = cross_output_capture_on(2 + i, &screens, vec![fact("win-a", "out-a", 0)]);
+        let (outcome, settlements) = engine.handle_report(
+            &capture,
+            &[(seq, queued_cross_output_move_dir("win-a", "right"))],
+        );
+        let reply = match outcome {
+            WorldOutcome::Accepted(reply) => reply,
+            other => panic!("cap capture {} must accept, got {other:?}", 2 + i),
+        };
+        assert_eq!(settlements[0].result, None, "move {seq}: {settlements:?}");
+        assert_eq!(reply.transfers.len(), 1, "move {seq}: {reply:?}");
+        let retained = &engine.world.settlement.retained[0];
+        assert!(retained.member_predecessors.len() <= MAX);
+    }
+    let latest = engine.world.settlement.retained[0].target.clone();
+    assert_eq!(latest.operation_id, "op-20");
+    assert_eq!(latest.target_output.0, "out-k");
+    assert_eq!(
+        engine.world.settlement.retained[0]
+            .member_predecessors
+            .len(),
+        MAX
+    );
+    assert!(
+        engine.world.settlement.retained[0].predecessor_overflowed,
+        "the cap eviction latches the overflow fence"
+    );
+
+    // Prove every retained predecessor did not write. Pruning empties the
+    // list, but the evicted history may still execute: the overflow fence
+    // must keep a bare target observation from self-confirming the latest.
+    let attempts: Vec<MemberAttempt> = engine.world.settlement.retained[0]
+        .member_predecessors
+        .iter()
+        .map(|(target, _)| MemberAttempt {
+            operation_id: target.operation_id.clone(),
+            window: WindowId("win-a".to_owned()),
+            target_output: target.target_output.clone(),
+            target_workspace: target.target_workspace.clone(),
+            disposition: MemberDisposition::AlreadyAtTarget,
+            pre: None,
+            post: None,
+            attempt_ms: 40,
+        })
+        .collect();
+    let mut arrival = cross_output_capture_on(22, &screens, vec![fact("win-a", "out-k", 8000)]);
+    arrival.monotonic_ms = 60;
+    arrival.member_attempts = attempts;
+    let reply = accepted(&mut engine, &arrival);
+    let retained = &engine.world.settlement.retained[0];
+    assert!(
+        retained.member_predecessors.is_empty(),
+        "proven non-executing predecessors prune eagerly"
+    );
+    assert!(
+        retained.predecessor_overflowed,
+        "the overflow fence outlives the pruned list"
+    );
+    assert_eq!(
+        reply.transfers.len(),
+        1,
+        "bare target fact must not retire the latest under the overflow fence: {reply:?}"
+    );
+    assert_eq!(reply.transfers[0].operation_id, latest.operation_id);
+    assert_eq!(reply.transfers[0].target_output.0, "out-k");
+    assert!(!reply.transfers[0].held);
+
+    // Consuming the latest with a readable source clears both the list and
+    // the overflow latch.
+    let source_workspace = engine.world.settlement.retained[0].source_workspace.clone();
+    let mut consumed = cross_output_capture_on(23, &screens, vec![fact("win-a", "out-a", 0)]);
+    consumed.monotonic_ms = 70;
+    consumed.member_attempts = vec![MemberAttempt {
+        operation_id: latest.operation_id.clone(),
+        window: WindowId("win-a".to_owned()),
+        target_output: latest.target_output.clone(),
+        target_workspace: latest.target_workspace.clone(),
+        disposition: MemberDisposition::Called(FrameSetter::Threw),
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(source_workspace),
+        }),
+        post: None,
+        attempt_ms: 65,
+    }];
+    let reply = accepted(&mut engine, &consumed);
+    assert_eq!(reply.transfers.len(), 1, "{reply:?}");
+    assert_eq!(reply.transfers[0].operation_id, latest.operation_id);
+    assert!(reply.transfers[0].held);
+    let retained = &engine.world.settlement.retained[0];
+    assert!(retained.member_predecessors.is_empty());
+    assert!(
+        !retained.predecessor_overflowed,
+        "latest consumption resets the overflow latch"
+    );
+
+    // A fresh successor inherits neither the cleared list nor the latch.
+    let capture = cross_output_capture_on(24, &screens, vec![fact("win-a", "out-a", 0)]);
+    let (outcome, settlements) = engine.handle_report(
+        &capture,
+        &[(21, queued_cross_output_move_dir("win-a", "left"))],
+    );
+    let _ = settlements;
+    assert!(matches!(outcome, WorldOutcome::Accepted(_)), "{outcome:?}");
+    let retained = &engine.world.settlement.retained[0];
+    assert!(
+        !retained.predecessor_overflowed,
+        "the reset latch is not inherited by the successor"
+    );
+    assert_eq!(
+        retained.member_predecessors.len(),
+        1,
+        "only the immediately superseded holding flight becomes a predecessor"
+    );
+}
+
+#[test]
+fn proven_non_executing_predecessors_prune_eagerly() {
+    use crate::world_report::MemberDisposition;
+
+    enum Case {
+        AlreadyAtTarget,
+        ProvenRefusal,
+        UnreadableRefusal,
+    }
+
+    for case in [
+        Case::AlreadyAtTarget,
+        Case::ProvenRefusal,
+        Case::UnreadableRefusal,
+    ] {
+        let (mut engine, prior, latest) = queued_cross_output_published_roundtrip();
+        let home_a = WorkspaceRef::Logical {
+            output: latest.target_output.clone(),
+            workspace: WorkspaceId(latest.target_workspace.clone()),
+        };
+        let home_b = WorkspaceRef::Logical {
+            output: prior.target_output.clone(),
+            workspace: WorkspaceId(prior.target_workspace.clone()),
+        };
+        let (disposition, pre, post, prunes) = match case {
+            Case::AlreadyAtTarget => (
+                MemberDisposition::AlreadyAtTarget,
+                Some(home_b.clone()),
+                Some(home_b),
+                true,
+            ),
+            Case::ProvenRefusal => (
+                MemberDisposition::Called(FrameSetter::Refused),
+                Some(home_a.clone()),
+                Some(home_a),
+                true,
+            ),
+            Case::UnreadableRefusal => (
+                MemberDisposition::Called(FrameSetter::Refused),
+                Some(home_a),
+                None,
+                false,
+            ),
+        };
+        let mut capture = queued_cross_output_lagging_capture(4);
+        capture.monotonic_ms = 50;
+        capture.member_attempts = vec![MemberAttempt {
+            operation_id: prior.operation_id.clone(),
+            window: WindowId("win-a".to_owned()),
+            target_output: prior.target_output.clone(),
+            target_workspace: prior.target_workspace.clone(),
+            disposition,
+            pre,
+            post,
+            attempt_ms: 40,
+        }];
+        let reply = accepted(&mut engine, &capture);
+        assert_eq!(
+            reply.transfers.len(),
+            1,
+            "pruning a predecessor never settles the latest flight: {reply:?}"
+        );
+        assert_eq!(reply.transfers[0].operation_id, latest.operation_id);
+        let retained = &engine.world.settlement.retained[0];
+        if prunes {
+            assert!(
+                retained.member_predecessors.is_empty(),
+                "proven non-executing predecessor is pruned eagerly"
+            );
+        } else {
+            assert_eq!(
+                retained.member_predecessors.len(),
+                1,
+                "unreadable refusal cannot prove non-execution"
+            );
+        }
+    }
 }
 
 fn queued_cross_output_published_roundtrip() -> (

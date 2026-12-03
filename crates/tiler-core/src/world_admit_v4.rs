@@ -53,7 +53,7 @@ use crate::world_report_v4_checks::{
 };
 use crate::world_roster::RosterFeedback;
 use crate::world_run_v4::V4RunOutcome;
-use crate::world_transaction::WorldTransaction;
+use crate::world_transaction::{TransactionScratch, WorldTransaction};
 
 /// Format-neutral decision returned by [`CoreAdmissionGate`] checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,11 +384,20 @@ impl WorldEngine {
         gate: &G,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
-        self.admit_report_v4_with_roster_feedback(report, issue, queued, gate, None, prepare)
+        let mut scratch = TransactionScratch::default();
+        self.admit_report_v4_with_roster_feedback_into(
+            report,
+            issue,
+            queued,
+            gate,
+            None,
+            prepare,
+            &mut scratch,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn admit_report_v4_with_roster_feedback<E, G: CoreAdmissionGate + ?Sized>(
+    pub(crate) fn admit_report_v4_with_roster_feedback_into<E, G: CoreAdmissionGate + ?Sized>(
         &mut self,
         report: &WorldReportV4,
         issue: &EventIssue,
@@ -396,6 +405,7 @@ impl WorldEngine {
         gate: &G,
         feedback: Option<&RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
+        scratch: &mut TransactionScratch,
     ) -> Result<TransitionResult, E> {
         // Internal admitted-envelope defense: the bound adapter, generation,
         // owner, and request correlation must match before any estimate,
@@ -815,7 +825,7 @@ impl WorldEngine {
             .replay
             .as_ref()
             .map(|replay| replay.reply.state_revision);
-        let (outcome, dispositions) =
+        let (outcome, dispositions, run_scratch) =
             WorldTransaction::new(&self.connection, prev_transfers, &mut staged)
                 .run_accepted_v4_batched(
                     report,
@@ -827,6 +837,7 @@ impl WorldEngine {
                     queued,
                     feedback,
                 );
+        *scratch = run_scratch;
         match outcome {
             V4RunOutcome::Accepted(reply) | V4RunOutcome::CommandConsumed(reply) => {
                 let consumed_reply = reply.command_consumed;
@@ -839,6 +850,7 @@ impl WorldEngine {
                     gate,
                     feedback,
                     prepare,
+                    scratch,
                 )? {
                     V4RunOutcome::Accepted(reply) => {
                         debug_assert!(!consumed_reply);
@@ -942,12 +954,14 @@ impl WorldEngine {
         report: &WorldReportV4,
         digest: u64,
         reply: WorldReplyV4,
+        scratch: &mut TransactionScratch,
     ) -> V4RunOutcome {
         self.finalize_v4_candidate_with_gate_and_prepare(
             staged,
             report,
             digest,
             reply,
+            scratch,
             &[],
             &StructuralCoreAdmissionGate,
             |_| Ok::<(), std::convert::Infallible>(()),
@@ -963,6 +977,7 @@ impl WorldEngine {
         report: &WorldReportV4,
         digest: u64,
         reply: WorldReplyV4,
+        scratch: &mut TransactionScratch,
         dispositions: &[BatchDisposition],
         gate: &G,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
@@ -976,13 +991,14 @@ impl WorldEngine {
             gate,
             None,
             prepare,
+            scratch,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn finalize_v4_candidate_with_roster_feedback<E, G: CoreAdmissionGate + ?Sized>(
         &mut self,
-        mut staged: WorldState,
+        staged: WorldState,
         report: &WorldReportV4,
         digest: u64,
         reply: WorldReplyV4,
@@ -990,6 +1006,7 @@ impl WorldEngine {
         gate: &G,
         feedback: Option<&RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
+        scratch: &mut TransactionScratch,
     ) -> Result<V4RunOutcome, E> {
         if staged.workspace.members.len() > crate::world_report::MAX_RETAINED_MEMBERSHIPS {
             return Ok(V4RunOutcome::Rejected {
@@ -1061,9 +1078,7 @@ impl WorldEngine {
             redundant_detached: &staged.staged.redundant_detached,
         };
         prepare(candidate)?;
-        staged
-            .settlement
-            .emit_staged_dropped_settlement_trace(&reply);
+        scratch.emit_staged_dropped_settlement_trace(&reply);
         staged.emit_published_settlement_trace(
             self.replay.as_ref().map(|replay| &replay.reply),
             &reply,

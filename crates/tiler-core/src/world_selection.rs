@@ -48,7 +48,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::directional::{OutputId, WindowId};
+use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
 use crate::session::DomainKey;
 use crate::world_attempts::{
@@ -61,7 +61,7 @@ use crate::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, DetachedDestination, EffectKind, FocusFeedback,
     HeldScreenRow, HoldReason, OneShotEffect, ScopeAuthority, ScreenReport, SwitchEvent,
     SwitchFocus, SwitchOutcome, TransferKind, ViewRef, VisibilityTarget, WindowDesire,
-    WorldCommand,
+    WorldCommand, WorldReportV4,
 };
 use crate::world_transaction::WorldTransaction;
 
@@ -188,19 +188,17 @@ impl SelectionScope {
     }
 }
 
-/// One latched per-member switch verdict: the first target-and-revision
-/// correlated canonical [`PropertyAttempt`] visibility evidence, the
-/// receiving report observation (receipt watermark), and the confirmation
-/// verdict computed once at receipt. The wire `LastWrite` DTO is normalized
-/// once at the staged boundary and never reconstructed here. Later reports
-/// never re-evaluate the historical post bound against a newer watermark: a
-/// future-dated post stays failed, raw facts are preserved verbatim in the
-/// canonical attempt, and later facts never upgrade the original.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LatchedSwitchEvidence {
-    pub attempt: PropertyAttempt,
-    pub receipt_obs: u64,
-    pub confirmed: bool,
+/// One latched per-member switch verdict: either a correlated canonical
+/// visibility attempt confirmed the granted state at receipt, or a newer
+/// complete, unbarred observation proved the member still readably at its
+/// frozen home with the granted polarity. A correlated `Failed` verdict is
+/// terminal and later observed convergence never upgrades it; the first
+/// verdict latches once and later reports never re-evaluate the historical
+/// post bound against a newer watermark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchMemberVerdict {
+    Confirmed,
+    Failed,
 }
 
 /// One frozen native view obligation per output: the selected logical home,
@@ -282,9 +280,8 @@ pub(crate) struct RetainedSelection {
     pub obs: u64,
     pub members: Vec<FrozenArrivalMember>,
     pub switch_members: Vec<SwitchMember>,
-    pub switch_evidence: BTreeMap<WindowId, LatchedSwitchEvidence>,
+    pub switch_evidence: BTreeMap<WindowId, SwitchMemberVerdict>,
     pub feedback: Option<FocusFeedback>,
-    pub foreground_proven: bool,
     pub arrival_ready: bool,
     pub view_targets: BTreeMap<OutputId, SelectionViewTarget>,
     pub view_raw: BTreeMap<OutputId, PropertyAttempt>,
@@ -502,8 +499,7 @@ impl WorldTransaction<'_> {
             .retained_selection
             .retain(|output, _| !affected.contains(output));
         if self
-            .world
-            .settlement
+            .scratch
             .pending_selection
             .as_ref()
             .is_some_and(|pending| {
@@ -513,20 +509,17 @@ impl WorldTransaction<'_> {
                     .any(|out| affected.contains(out))
             })
         {
-            self.world.settlement.pending_selection = None;
+            self.scratch.pending_selection = None;
         }
         // Latest intent wins over policy carriers too: a command on an
         // overlapping output supersedes the policy pending there (policy
         // never supersedes a command).
-        self.world
-            .settlement
-            .pending_policy_selections
-            .retain(|pending| {
-                !pending
-                    .affected_outputs
-                    .iter()
-                    .any(|out| affected.contains(out))
-            });
+        self.scratch.pending_policy_selections.retain(|pending| {
+            !pending
+                .affected_outputs
+                .iter()
+                .any(|out| affected.contains(out))
+        });
     }
 
     /// Whether one resolved selection focus target may take the
@@ -879,16 +872,10 @@ impl WorldTransaction<'_> {
     /// keep the issuing revision; later facts never rewrite it.
     pub(crate) fn apply_pending_selection(&mut self) {
         let mut pendings: Vec<PendingSelection> = Vec::new();
-        if let Some(pending) = self.world.settlement.pending_selection.clone() {
+        if let Some(pending) = self.scratch.pending_selection.clone() {
             pendings.push(pending);
         }
-        pendings.extend(
-            self.world
-                .settlement
-                .pending_policy_selections
-                .iter()
-                .cloned(),
-        );
+        pendings.extend(self.scratch.pending_policy_selections.iter().cloned());
         for pending in &pendings {
             self.apply_one_pending_selection(pending);
         }
@@ -1356,12 +1343,10 @@ impl WorldTransaction<'_> {
         windows: &[WindowDesire],
     ) {
         let mut pendings: Vec<PendingSelection> = Vec::new();
-        if let Some(pending) = self.world.settlement.pending_selection.take() {
+        if let Some(pending) = self.scratch.pending_selection.take() {
             pendings.push(pending);
         }
-        pendings.extend(std::mem::take(
-            &mut self.world.settlement.pending_policy_selections,
-        ));
+        pendings.extend(std::mem::take(&mut self.scratch.pending_policy_selections));
         for pending in pendings {
             self.freeze_one_selection(effects, windows, pending);
         }
@@ -1598,7 +1583,6 @@ impl WorldTransaction<'_> {
                 switch_members,
                 switch_evidence: BTreeMap::new(),
                 feedback: None,
-                foreground_proven: false,
                 arrival_ready: false,
                 view_targets,
                 view_raw: BTreeMap::new(),
@@ -1675,9 +1659,9 @@ impl WorldTransaction<'_> {
             .retained_selection
             .get(&focus_output)
             .cloned()
-            && let Some(event) = selection_terminal(&focus_output, &binding)
+            && let Some(event) = selection_terminal(&focus_output, &binding, false)
         {
-            self.stage_selection_terminal(&focus_output, event);
+            let _ = self.stage_selection_terminal(&focus_output, event);
         }
     }
 
@@ -1757,8 +1741,6 @@ impl WorldTransaction<'_> {
                     && row.target == effect.target
                     && row.revision == effect.issued_revision
                 {
-                    binding.foreground_proven = classify_focus_feedback(&effect.target, row)
-                        == crate::world_focus::FocusVerdict::Proven;
                     binding.arrival_ready = prove_selection_arrival(
                         &binding.members,
                         row,
@@ -1841,29 +1823,16 @@ impl WorldTransaction<'_> {
         pending
     }
 
-    /// Settle retained selection switches against first-correlated canonical
-    /// visibility attempts plus (focus-bearing only) the latched focus
-    /// feedback, once per accepted report before the command-only rollback
-    /// boundary (so consumed and observation-only reports settle exactly
-    /// like command reports, and a rejected command's pre-command image
-    /// keeps the staged terminals). Per frozen switch member the first
-    /// target-and-revision-correlated row latches: raw evidence is
-    /// preserved, later contradictory rows and observation gaps never
-    /// upgrade the original attempt, and held rows keep latched evidence.
-    /// Absence or uncorrelated/mismatched rows are no verdict (never a
-    /// timeout failure); every correlated member verdict completes the
-    /// switch, confirmed or failed, without retry.
+    /// Settle the frozen switch before the command rollback boundary.
+    /// Exact-correlated visibility attempts latch a verdict first and never
+    /// upgrade. Without a receipt, a fresh complete capture can confirm a
+    /// member's desired visibility at its frozen home. Missing proof holds;
+    /// a proven refusal reports failure without retry.
     ///
-    /// Focusless bindings need no feedback and no arrival: every correlated
-    /// member verdict (zero vacuously) completes with `focus:unproven`,
-    /// gate is conditional on the minted effect: bindings with an effect
-    /// need the first correlated feedback; focusless bindings (`None`)
-    /// report `Unproven`. Completion needs every frozen member verdict
-    /// confirmed-equivalent (zero vacuously complete) AND, for focus-bearing
-    /// bindings, proven focus with full arrival readiness, AND, for
-    /// native-obligated bindings, a proven native selector readback. A
-    /// proven native refusal terminates through the same predicate with a
-    /// failure outcome (never a second mint path).
+    /// Focusless bindings need only view and visibility verdicts. A
+    /// focus-bearing binding first uses correlated feedback and its arrival
+    /// brackets; otherwise it needs same-report proof of arrival and target
+    /// foreground with no newer intent.
     ///
     /// Completion mints one [`SwitchEvent`] on the existing parent
     /// operation into the take-once store, releases the finite feedback
@@ -1877,10 +1846,15 @@ impl WorldTransaction<'_> {
     /// event, like the existing grant prune. Empty native-free focusless
     /// bindings already complete at the issuing reply; they never reach
     /// this settle.
-    pub(crate) fn settle_selection_switch(&mut self) {
+    pub(crate) fn settle_selection_switch(
+        &mut self,
+        report: Option<&WorldReportV4>,
+        predecessor: Option<u64>,
+    ) {
         if self.world.settlement.retained_selection.is_empty() {
             return;
         }
+        let held_scopes = self.selection_held_scopes();
         let report_obs = self.world.staged.observation.observation_seq;
         let closed: BTreeSet<WindowId> = self.world.staged.closes.iter().cloned().collect();
         let outputs: Vec<OutputId> = self
@@ -1953,30 +1927,355 @@ impl WorldTransaction<'_> {
                 });
                 binding.switch_evidence.insert(
                     window,
-                    LatchedSwitchEvidence {
-                        attempt,
-                        receipt_obs: report_obs,
-                        confirmed,
+                    if confirmed {
+                        SwitchMemberVerdict::Confirmed
+                    } else {
+                        SwitchMemberVerdict::Failed
                     },
                 );
             }
-            // One common terminal for both optional-focus states: the
-            // shared predicate gates feedback only when an effect was
-            // minted, reports Unproven without one, and folds visibility,
-            // focus, and every latched per-output native verdict into one
-            // event construction. Missing verdicts hold (never a failure);
-            // every verdict present terminates, confirmed or failed,
-            // without retry.
-            let event = match self.world.settlement.retained_selection.get(&output) {
-                Some(current) => selection_terminal(&output, current),
-                None => continue,
-            };
-            let Some(event) = event else {
+            // Observed-state convergence (Rule 1): only members with no
+            // correlated attempt verdict latch from this fresh, complete,
+            // unbarred capture. A latched correlated failure above is never
+            // upgraded here.
+            let Some(current) = self.world.settlement.retained_selection.get(&output) else {
                 continue;
             };
-            let output_key = output.clone();
-            self.stage_selection_terminal(&output_key, event);
+            let fresh = self.selection_obs_fresh_and_complete(current, &held_scopes);
+            let observed_members: Vec<WindowId> = if fresh {
+                current
+                    .switch_members
+                    .iter()
+                    .filter(|member| !current.switch_evidence.contains_key(&member.window))
+                    .filter(|member| self.observed_member_confirms(member, &closed))
+                    .map(|member| member.window.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !observed_members.is_empty()
+                && let Some(current) = self.world.settlement.retained_selection.get_mut(&output)
+            {
+                for window in observed_members {
+                    current
+                        .switch_evidence
+                        .entry(window)
+                        .or_insert(SwitchMemberVerdict::Confirmed);
+                }
+            }
+            let Some(current) = self.world.settlement.retained_selection.get(&output) else {
+                continue;
+            };
+            // Snapshot proof lives only on this report. Correlated focus
+            // feedback keeps precedence and its own retained arrival.
+            let observed_focus = fresh
+                && current.feedback.is_none()
+                && report.is_some_and(|report| {
+                    self.observed_selection_focus_ready(current, report, predecessor)
+                });
+            let Some(event) = selection_terminal(&output, current, observed_focus) else {
+                continue;
+            };
+            let binding = self.stage_selection_terminal(&output, event);
+            if observed_focus
+                && let (Some(effect), Some(report)) =
+                    (binding.and_then(|binding| binding.effect), report)
+            {
+                // Consume the exact grant, preserving pending warp.
+                self.retire_observed_selection_focus(&effect, report);
+            }
         }
+    }
+
+    /// Report-local held scopes available at the visibility phase: unreadable
+    /// or held staged domains, held-window homes and held visibility rows,
+    /// the host-owned unproved-affinity fence, native-order ambiguity, and
+    /// incomplete-inventory migration scopes. Mirrors the publish-time hold
+    /// sources that are knowable before the sweep runs.
+    fn selection_held_scopes(&self) -> BTreeSet<DomainKey> {
+        let mut held: BTreeSet<DomainKey> = self
+            .world
+            .staged
+            .domains
+            .iter()
+            .filter(|domain| !domain.readable || domain.hold.is_some())
+            .map(|domain| domain.key.clone())
+            .collect();
+        if self.connection.host_owned_workspace_domains() {
+            for (window, fact) in &self.world.staged.facts {
+                let authoritative = match fact.output.as_ref() {
+                    Some(_) => self.native_authoritative(),
+                    None => self.connection.host_owned_workspace_domains(),
+                };
+                if !authoritative || self.effective_logical_receipt(fact).is_some() {
+                    continue;
+                }
+                if let Some(key) = self.world.staged.homing.get(window) {
+                    let all_desktop = fact.sticky == Some(true)
+                        && fact.native_workspace.as_deref().is_none()
+                        && self.core_homing(window).is_some();
+                    let retained_detached = self.retained_detached_home(window) == Some(key);
+                    if !all_desktop && !retained_detached {
+                        held.insert(key.clone());
+                    }
+                }
+            }
+            if self.native_order_conflict() {
+                held.extend(
+                    self.world
+                        .staged
+                        .domains
+                        .iter()
+                        .map(|domain| domain.key.clone()),
+                );
+            }
+        }
+        for row in &self.world.staged.held_windows {
+            if let Some(key) = self
+                .core_homing(&row.window)
+                .or_else(|| self.staged_homing(&row.window))
+            {
+                held.insert(key);
+            }
+        }
+        for row in &self.world.staged.held_attempts {
+            if row.lane == crate::world_report::AttemptLaneV4::Visibility
+                && let Some(win) = row.identity.first().map(|id| WindowId(id.clone()))
+                && let Some(key) = self.core_homing(&win).or_else(|| self.staged_homing(&win))
+            {
+                held.insert(key);
+            }
+        }
+        if !self.world.staged.observation.inventory_complete {
+            for retained in &self.world.settlement.retained {
+                if matches!(retained.target.kind, TransferKind::Migration) {
+                    held.insert(DomainKey {
+                        output: retained.source_output.clone(),
+                        workspace: WorkspaceId(retained.source_workspace.clone()),
+                    });
+                    held.insert(DomainKey {
+                        output: retained.target.target_output.clone(),
+                        workspace: WorkspaceId(retained.target.target_workspace.clone()),
+                    });
+                }
+            }
+        }
+        held
+    }
+
+    /// Shared fresh, complete observation gate for observed-state
+    /// convergence: strictly newer than the issuing report, complete
+    /// inventory with no gesture barrier, every affected screen complete,
+    /// no selected home held, and no unsettled window/migration transfer or
+    /// shared-roster plan covering the parent operation or a frozen member.
+    fn selection_obs_fresh_and_complete(
+        &self,
+        binding: &RetainedSelection,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> bool {
+        let observation = &self.world.staged.observation;
+        if observation.observation_seq <= binding.obs
+            || !observation.inventory_complete
+            || self.world.staged.gesture_barrier
+        {
+            return false;
+        }
+        if binding
+            .affected
+            .iter()
+            .any(|output| self.screen_complete(output) != Some(true))
+        {
+            return false;
+        }
+        if binding
+            .selected
+            .iter()
+            .any(|home| held_scopes.contains(home))
+        {
+            return false;
+        }
+        let staged = &self.world.staged;
+        if binding.selected.iter().any(|home| {
+            !staged
+                .screens
+                .iter()
+                .any(|screen| screen.output == home.output)
+                && !staged
+                    .held_screens
+                    .iter()
+                    .any(|screen| screen.output == home.output)
+        }) {
+            return false;
+        }
+        let owns_window = |window: &WindowId| {
+            binding
+                .members
+                .iter()
+                .any(|member| &member.window == window)
+                || binding
+                    .switch_members
+                    .iter()
+                    .any(|member| &member.window == window)
+        };
+        let blocked_by_transfer = self.world.settlement.retained.iter().any(|transfer| {
+            if transfer.target.operation_id == binding.parent_op {
+                return matches!(
+                    transfer.target.kind,
+                    TransferKind::Window(_) | TransferKind::Migration
+                );
+            }
+            match &transfer.target.kind {
+                TransferKind::Window(window) => owns_window(window),
+                TransferKind::Migration => transfer.members.iter().any(owns_window),
+                TransferKind::View => false,
+            }
+        });
+        if blocked_by_transfer {
+            return false;
+        }
+        if self.connection.shared_roster_slots()
+            && let Some(plan) = self.world.settlement.shared_roster.pending_plan()
+            && (plan.operation_id == binding.parent_op
+                || plan.members.iter().any(|step| {
+                    binding
+                        .members
+                        .iter()
+                        .any(|member| member.window == step.window)
+                }))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// One frozen switch member's observed convergence: still at its frozen
+    /// home this capture, readable and non-minimized/non-hidden, shown with
+    /// native visibility for a show, or hidden with project-owned
+    /// suppression for a hide. The caller applies this only to members with
+    /// no correlated attempt verdict.
+    fn observed_member_confirms(&self, member: &SwitchMember, closed: &BTreeSet<WindowId>) -> bool {
+        if closed.contains(&member.window)
+            || self.is_held_window(&member.window)
+            || self.is_excluded_window(&member.window)
+        {
+            return false;
+        }
+        let Some(fact) = self.world.staged.facts.get(&member.window) else {
+            return false;
+        };
+        if self.staged_homing(&member.window).as_ref() != Some(&member.home) {
+            return false;
+        }
+        if fact.minimized != Some(false) || fact.host_hidden != Some(false) {
+            return false;
+        }
+        if member.shown {
+            fact.visibility.visible == Some(true)
+        } else {
+            fact.visibility.visible == Some(false)
+                && fact.visibility.suppression_owned == Some(true)
+        }
+    }
+
+    /// Rule 3 Path B: every frozen obligation and the same-report foreground
+    /// must prove on one fresh complete capture, with no superseding focus
+    /// interval or selector change and no wrong-destination landing.
+    fn observed_selection_focus_ready(
+        &self,
+        binding: &RetainedSelection,
+        report: &WorldReportV4,
+        predecessor: Option<u64>,
+    ) -> bool {
+        let Some(effect) = binding.effect.as_ref() else {
+            return false;
+        };
+        if binding
+            .view_targets
+            .values()
+            .any(|target| target.verdict != ViewTargetVerdict::Settled)
+        {
+            return false;
+        }
+        if !binding.switch_members.iter().all(|member| {
+            binding.switch_evidence.get(&member.window) == Some(&SwitchMemberVerdict::Confirmed)
+        }) {
+            return false;
+        }
+        if !report.foreground_known
+            || report.focused_global != effect.target.0
+            || self.observed_selection_focus_superseded(report, predecessor, binding)
+        {
+            return false;
+        }
+        self.observed_selection_arrival_ready(binding, effect)
+    }
+
+    /// DC.1 observed arrival: every frozen focus-output member is readably
+    /// visible at its frozen home with the frozen frame exact, or with the
+    /// recorded clamp pair when the final desired frame was clamped.
+    fn observed_selection_arrival_ready(
+        &self,
+        binding: &RetainedSelection,
+        effect: &OneShotEffect,
+    ) -> bool {
+        if binding.members.is_empty() {
+            return false;
+        }
+        let host_owned = self.connection.host_owned_workspace_domains();
+        if host_owned
+            && !binding
+                .members
+                .iter()
+                .any(|member| member.window == effect.target)
+        {
+            return false;
+        }
+        binding.members.iter().all(|member| {
+            if self.world.staged.closes.contains(&member.window)
+                || self.is_held_window(&member.window)
+                || self.is_excluded_window(&member.window)
+            {
+                return false;
+            }
+            let Some(fact) = self.world.staged.facts.get(&member.window) else {
+                return false;
+            };
+            if self.staged_homing(&member.window).as_ref() != Some(&member.home) {
+                return false;
+            }
+            if fact.minimized != Some(false)
+                || fact.host_hidden != Some(false)
+                || fact.visibility.visible != Some(true)
+                || fact.visibility.suppression_owned == Some(true)
+            {
+                return false;
+            }
+            if fact.output.as_ref() != Some(&member.home.output) {
+                return false;
+            }
+            if host_owned
+                && self.effective_logical_receipt(fact).as_deref()
+                    != Some(member.home.workspace.0.as_str())
+            {
+                return false;
+            }
+            let Some(live) = fact.rect else {
+                return false;
+            };
+            let Some(desired) = member.frame else {
+                return true;
+            };
+            if live == desired {
+                return true;
+            }
+            self.world
+                .settlement
+                .frames
+                .get(&member.window)
+                .is_some_and(|memory| {
+                    memory.clamped && memory.desired == desired && memory.observed == live
+                })
+        })
     }
 
     /// Latch every still-pending per-output view verdict on one binding from
@@ -2236,7 +2535,11 @@ impl WorldTransaction<'_> {
     /// the output's retained `switch_settled` slot latest-wins. The single
     /// stager for both the normal settle path and the zero-obligation
     /// issuing point.
-    fn stage_selection_terminal(&mut self, output: &OutputId, event: SwitchEvent) {
+    fn stage_selection_terminal(
+        &mut self,
+        output: &OutputId,
+        event: SwitchEvent,
+    ) -> Option<RetainedSelection> {
         let parent = event.operation_id.clone();
         let binding = self.world.settlement.retained_selection.remove(output);
         if let Some(binding) = &binding {
@@ -2250,6 +2553,7 @@ impl WorldTransaction<'_> {
             .settlement
             .switch_settled
             .insert(output.clone(), event);
+        binding
     }
 }
 
@@ -2592,12 +2896,18 @@ impl WorldTransaction<'_> {
 /// has a latched verdict, `None` while any of them is still pending. Zero
 /// obligations are vacuously terminal. The feedback gate applies only when
 /// an effect was minted; without one the focus reports
-/// [`SwitchFocus::Unproven`]. One output's refusal or settled verdict never
+/// [`SwitchFocus::Unproven`]. A focus-bearing binding without correlated
+/// feedback terminates only on same-report observed foreground convergence;
+/// otherwise it holds. One output's refusal or settled verdict never
 /// retires a sibling's pending obligation: the terminal waits for every
 /// planned output. Outcome is [`SwitchOutcome::Complete`] iff nothing
 /// failed, no focus proof was required-or-missing, and no native refusal
 /// latched.
-fn selection_terminal(output: &OutputId, binding: &RetainedSelection) -> Option<SwitchEvent> {
+fn selection_terminal(
+    output: &OutputId,
+    binding: &RetainedSelection,
+    observed_focus: bool,
+) -> Option<SwitchEvent> {
     if binding
         .switch_members
         .iter()
@@ -2607,20 +2917,25 @@ fn selection_terminal(output: &OutputId, binding: &RetainedSelection) -> Option<
     }
     let mut failed: Vec<WindowId> = Vec::new();
     for member in &binding.switch_members {
-        let evidence = binding.switch_evidence.get(&member.window)?;
-        if !evidence.confirmed {
+        let verdict = binding.switch_evidence.get(&member.window)?;
+        if *verdict != SwitchMemberVerdict::Confirmed {
             failed.push(member.window.clone());
         }
     }
     let focus = match binding.effect.as_ref() {
         None => SwitchFocus::Unproven,
         Some(effect) => {
-            let feedback = binding.feedback.as_ref()?;
-            match classify_focus_feedback(&effect.target, feedback) {
-                FocusVerdict::Proven if binding.arrival_ready => SwitchFocus::Proven,
-                FocusVerdict::Proven => SwitchFocus::Unproven,
-                FocusVerdict::Refused => SwitchFocus::Refused,
-                FocusVerdict::Unproven => SwitchFocus::Unproven,
+            if let Some(feedback) = binding.feedback.as_ref() {
+                match classify_focus_feedback(&effect.target, feedback) {
+                    FocusVerdict::Proven if binding.arrival_ready => SwitchFocus::Proven,
+                    FocusVerdict::Proven => SwitchFocus::Unproven,
+                    FocusVerdict::Refused => SwitchFocus::Refused,
+                    FocusVerdict::Unproven => SwitchFocus::Unproven,
+                }
+            } else if observed_focus {
+                SwitchFocus::Proven
+            } else {
+                return None;
             }
         }
     };

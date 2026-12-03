@@ -142,6 +142,11 @@ impl WorldTransaction<'_> {
         }
         let mut windows = rows.windows;
         let roster_plan = self.world.settlement.shared_roster.plan();
+        let released_frames = self
+            .scratch
+            .release_unrelated_roster_frames
+            .then(|| self.world.settlement.shared_roster.pending_plan())
+            .flatten();
         if roster_unproved {
             for row in &mut windows {
                 if !self.shared_output_write_held(&row.output) {
@@ -166,13 +171,21 @@ impl WorldTransaction<'_> {
                     row.output = home.output;
                     row.workspace = home.workspace.0;
                 }
-                if !arriving {
-                    row.allocation = None;
-                    row.effective_frame = None;
-                    row.frame_authority =
-                        crate::world_report::ScopeAuthority::Hold(HoldReason::Unreadable);
+                // Unchanged truth releases unrelated frames, not the frozen
+                // mutation/homing bind (docs/decisions/workspaces.md:12).
+                // See unrecovered_refusal_suppresses_plan_while_preserving_scoped_guards
+                // and recovered_suppressed_transfer_does_not_hold_output_writes_indefinitely.
+                if !released_frames.is_some_and(|plan| {
+                    !plan.members.iter().any(|step| step.window == row.lifetime)
+                }) {
+                    if !arriving {
+                        row.allocation = None;
+                        row.effective_frame = None;
+                        row.frame_authority =
+                            crate::world_report::ScopeAuthority::Hold(HoldReason::Unreadable);
+                    }
+                    row.frame_operation = None;
                 }
-                row.frame_operation = None;
                 let hold = crate::world_report::ScopeAuthority::Hold(HoldReason::Unreadable);
                 for target in &mut row.state {
                     if target.automatic_clear

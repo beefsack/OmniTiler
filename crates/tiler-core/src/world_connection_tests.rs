@@ -1260,7 +1260,7 @@ fn ordinary_maximized_null_without_maximize_stays_controlled() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "no retained clear"
     );
 

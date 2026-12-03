@@ -13,7 +13,7 @@ use crate::session::DomainKey;
 use crate::world_attempts::{PropertyAttempt, clear_accepted, clear_refused};
 use crate::world_engine::{RetainedFloat, WorldEngine, WorldState};
 use crate::world_report::{OperationEvent, OperationOutcome, StateProperty, WorldCommand};
-use crate::world_state::ClearProvenance;
+use crate::world_state::{ClearProvenance, StateBindingMeta};
 use crate::world_transaction::WorldTransaction;
 
 impl WorldState {
@@ -35,7 +35,7 @@ impl WorldState {
             slots.insert((window.0.as_str(), *kind));
         }
         for binding in self.settlement.retained_states.values() {
-            match binding.clear_meta.as_ref() {
+            match binding.clear_meta() {
                 Some(ClearProvenance::Directional(meta)) => {
                     slots.insert((binding.target.window.0.as_str(), OperationKind::Clear));
                     if meta.float_route {
@@ -201,7 +201,7 @@ impl WorldTransaction<'_> {
             .retained_states
             .iter()
             .filter_map(|(key, binding)| {
-                matches!(binding.clear_meta, Some(ClearProvenance::Directional(_)))
+                matches!(binding.clear_meta(), Some(ClearProvenance::Directional(_)))
                     .then_some(key.clone())
             })
             .collect();
@@ -222,10 +222,15 @@ impl WorldTransaction<'_> {
             let Some(mut binding) = self.world.settlement.retained_states.remove(&key) else {
                 continue;
             };
-            let Some(ClearProvenance::Directional(mut retained)) = binding.clear_meta.take() else {
-                self.world.settlement.retained_states.insert(key, binding);
-                continue;
-            };
+            let mut retained =
+                match std::mem::replace(&mut binding.meta, StateBindingMeta::Unattributed) {
+                    StateBindingMeta::Clear(ClearProvenance::Directional(retained)) => retained,
+                    other => {
+                        binding.meta = other;
+                        self.world.settlement.retained_states.insert(key, binding);
+                        continue;
+                    }
+                };
             let window = binding.target.window.clone();
             let push_keep =
                 |keep: &mut Vec<(
@@ -234,7 +239,7 @@ impl WorldTransaction<'_> {
                 )>,
                  mut binding: crate::world_state::RetainedStateBinding,
                  retained: crate::world_state::DirectionalClearMeta| {
-                    binding.clear_meta = Some(ClearProvenance::Directional(retained));
+                    binding.meta = StateBindingMeta::Clear(ClearProvenance::Directional(retained));
                     keep.push((key.clone(), binding));
                 };
             // Explicit close prunes even across gaps.
@@ -614,7 +619,6 @@ impl WorldTransaction<'_> {
                     source: fact.rect,
                     output: effective.output.clone(),
                     workspace: effective.workspace.0.clone(),
-                    ambiguous: false,
                     pending: None,
                 });
                 self.emit_operation(

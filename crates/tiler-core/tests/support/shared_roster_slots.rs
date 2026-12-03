@@ -1587,11 +1587,19 @@ fn refusal_with_missing_or_mismatched_prefix_is_still_terminal_and_unknown_step_
         "refused plan must not be re-emitted before fresh complete observation"
     );
 
-    // Later fresh complete observation recovers and replans a new op.
+    // A healthy readback can reconcile truth, but the refused send is
+    // explicit and the missing prefix could have written. Do not replay it.
     accepted(&mut engine, &reference_capture(5, true));
+    assert!(engine.desired_shared_roster_plan().is_none());
+    assert_eq!(engine.settled_shared_roster(), Some(&plan.baseline));
+
+    let mut fresh_send = reference_capture(6, true);
+    send_append(&mut fresh_send, 0, true);
+    fresh_send.command_seq = Some(2);
+    accepted(&mut engine, &fresh_send);
     let replanned = engine
         .desired_shared_roster_plan()
-        .expect("fresh complete observation should replan");
+        .expect("a new explicit command can plan a fresh send");
     assert_ne!(replanned.operation_id, plan.operation_id);
 }
 

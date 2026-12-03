@@ -730,7 +730,7 @@ fn native_spent_retry_reemits_canonical_save_preserving_prior() {
         .expect("binding");
     assert!(!rebound.spent, "replacement binding is fresh");
     assert_eq!(rebound.disposition, AttemptOutcome::Unattempted);
-    let meta = rebound.sticky_meta.as_ref().expect("meta");
+    let meta = rebound.sticky_meta().expect("meta");
     assert_eq!(meta.command_seq, Some(3));
     assert_eq!(meta.prior_restored_sticky, Some(false));
     assert_eq!(
@@ -816,7 +816,7 @@ fn native_on_applied_marks_done_no_extra_save() {
         .expect("binding");
     assert_eq!(binding.disposition, AttemptOutcome::Applied);
     assert!(binding.spent);
-    let meta = binding.sticky_meta.as_ref().expect("meta");
+    let meta = binding.sticky_meta().expect("meta");
     assert!(meta.followup_done, "on applied marks done");
     assert_eq!(meta.command_seq, Some(1));
     assert_eq!(reply.intent_desired.len(), 1, "no extra save on applied");
@@ -875,7 +875,7 @@ fn native_off_unmatched_keeps_float_no_premature_tile() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert_ne!(binding.disposition, AttemptOutcome::Applied);
-    assert!(!binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(!binding.sticky_meta().expect("meta").followup_done);
     let member = engine
         .world
         .workspace
@@ -915,8 +915,7 @@ fn native_off_matched_applied_lands_dest_tile() {
         .retained_states
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding")
-        .sticky_meta
-        .as_ref()
+        .sticky_meta()
         .expect("meta")
         .dest
         .clone();
@@ -937,7 +936,7 @@ fn native_off_matched_applied_lands_dest_tile() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert_eq!(binding.disposition, AttemptOutcome::Applied);
-    assert!(binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(binding.sticky_meta().expect("meta").followup_done);
     assert_eq!(reply.intent_desired.len(), 1, "no extra save on followup");
     assert_eq!(
         reply.intent_desired[0].data,
@@ -1164,8 +1163,7 @@ fn native_off_floating_dest_lands_floated_with_tile_base() {
         .retained_states
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding")
-        .sticky_meta
-        .as_ref()
+        .sticky_meta()
         .expect("meta")
         .dest
         .clone();
@@ -1252,8 +1250,7 @@ fn native_off_cross_workspace_prior_false_lands_dest_tile() {
         .retained_states
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding")
-        .sticky_meta
-        .as_ref()
+        .sticky_meta()
         .expect("meta")
         .clone();
     assert_ne!(meta.home, meta.dest, "cross-workspace setup");
@@ -1283,7 +1280,7 @@ fn native_off_cross_workspace_prior_false_lands_dest_tile() {
         .retained_states
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
-    assert!(binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(binding.sticky_meta().expect("meta").followup_done);
 }
 
 #[test]
@@ -1326,8 +1323,7 @@ fn native_off_cross_workspace_prior_true_lands_dest_float() {
         .retained_states
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding")
-        .sticky_meta
-        .as_ref()
+        .sticky_meta()
         .expect("meta")
         .clone();
     assert_ne!(meta.home, meta.dest, "cross-workspace setup");
@@ -1395,7 +1391,7 @@ fn native_off_held_and_minimized_retain_proof_then_recover_once() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert_ne!(mid.disposition, AttemptOutcome::Applied);
-    assert!(!mid.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(!mid.sticky_meta().expect("meta").followup_done);
     // Minimized attempt on the same spent binding never unlocks the tile.
     let mut minimized_fact = sticky_fact("win-a", "out-a", 0, Some(false));
     minimized_fact.minimized = Some(true);
@@ -1429,7 +1425,7 @@ fn native_off_held_and_minimized_retain_proof_then_recover_once() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert_eq!(done.disposition, AttemptOutcome::Applied);
-    assert!(done.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(done.sticky_meta().expect("meta").followup_done);
     let member = engine
         .world
         .workspace
@@ -1501,7 +1497,7 @@ fn native_off_duplicate_attempt_no_repeat() {
         .retained_states
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
-    assert!(binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(binding.sticky_meta().expect("meta").followup_done);
     let member = engine
         .world
         .workspace
@@ -1640,7 +1636,7 @@ fn native_on_refused_proven_null_clears_and_returns_tile() {
     let binding = rollback_binding(&engine, "win-a");
     assert!(binding.spent);
     assert_eq!(binding.disposition, AttemptOutcome::RefusedProven);
-    assert!(binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(binding.sticky_meta().expect("meta").followup_done);
     let (_, authority, seq) = target_row(&reply, "win-a").expect("target retained");
     assert_eq!(seq, Some(1));
     assert_ne!(authority, ScopeAuthority::Controlled);
@@ -1751,7 +1747,7 @@ fn native_off_refused_proven_restores_prior_and_keeps_sticky() {
     assert!(member.floating, "sticky runtime preserved");
     let binding = rollback_binding(&engine, "win-a");
     assert_eq!(binding.disposition, AttemptOutcome::RefusedProven);
-    assert!(binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(binding.sticky_meta().expect("meta").followup_done);
     let (_, authority, _) = target_row(&reply, "win-a").expect("target retained");
     assert_ne!(authority, ScopeAuthority::Controlled);
 }
@@ -1822,7 +1818,7 @@ fn native_refused_restores_all_nine_prior_shapes() {
         };
         accepted(&mut engine, &cmd(2, 1, vec![fact_row.clone()], command));
         let home = rollback_binding(&engine, "win-a")
-            .sticky_meta
+            .sticky_meta()
             .expect("meta")
             .home
             .clone();
@@ -1888,7 +1884,7 @@ fn native_refused_restores_all_nine_prior_shapes() {
             AttemptOutcome::RefusedProven,
             "{prior:?}"
         );
-        assert!(binding.sticky_meta.as_ref().expect("meta").followup_done);
+        assert!(binding.sticky_meta().expect("meta").followup_done);
     }
 }
 
@@ -2013,7 +2009,7 @@ fn native_ambiguous_keeps_requested_without_retry() {
     );
     let binding = rollback_binding(&engine, "win-a");
     assert_eq!(binding.disposition, AttemptOutcome::PossiblyExecuted);
-    assert!(!binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(!binding.sticky_meta().expect("meta").followup_done);
     assert!(
         engine
             .world
@@ -2138,7 +2134,7 @@ fn native_refused_overlay_held_then_healthy_recovery_emits_once() {
     assert_eq!(held.intent_desired.len(), 1, "held retains");
     assert!(
         !rollback_binding(&engine, "win-a")
-            .sticky_meta
+            .sticky_meta()
             .expect("meta")
             .followup_done
     );
@@ -2157,7 +2153,7 @@ fn native_refused_overlay_held_then_healthy_recovery_emits_once() {
     );
     assert!(
         rollback_binding(&engine, "win-a")
-            .sticky_meta
+            .sticky_meta()
             .expect("meta")
             .followup_done
     );
@@ -2221,7 +2217,7 @@ fn native_rollback_same_window_replacement_owns_new_intent() {
     assert_eq!(binding_rev(&engine, "win-a"), second_rev);
     assert!(
         !rollback_binding(&engine, "win-a")
-            .sticky_meta
+            .sticky_meta()
             .expect("meta")
             .followup_done
     );
@@ -2361,7 +2357,7 @@ fn native_rollback_consumed_report_still_emits() {
     }
     assert!(
         rollback_binding(&engine, "win-a")
-            .sticky_meta
+            .sticky_meta()
             .expect("meta")
             .followup_done
     );
@@ -2455,9 +2451,8 @@ fn native_off_cross_workspace_refused_rolls_back_home() {
             set_sticky("win-a", false),
         ),
     );
-    let meta = rollback_binding(&engine, "win-a")
-        .sticky_meta
-        .expect("meta");
+    let binding = rollback_binding(&engine, "win-a");
+    let meta = binding.sticky_meta().expect("meta");
     assert_ne!(meta.home, meta.dest, "cross-workspace setup");
     let rev = binding_rev(&engine, "win-a");
     let reply = accepted(
@@ -2489,7 +2484,7 @@ fn native_off_cross_workspace_refused_rolls_back_home() {
     assert!(member.floating, "prior sticky keeps float");
     assert!(
         rollback_binding(&engine, "win-a")
-            .sticky_meta
+            .sticky_meta()
             .expect("meta")
             .followup_done
     );
@@ -2607,13 +2602,7 @@ fn native_rollback_reserve_rejects_before_mutation_and_small_retry_rolls_back() 
     let revision = engine.state_revision();
     let binding_before = rollback_binding(&engine, "win-a");
     assert!(!binding_before.spent);
-    assert!(
-        !binding_before
-            .sticky_meta
-            .as_ref()
-            .expect("meta")
-            .followup_done
-    );
+    assert!(!binding_before.sticky_meta().expect("meta").followup_done);
     let restored = engine.world.intent.restored_sticky.clone();
     let saved = engine.world.intent.intent_desired.clone();
     let floats = engine.world.intent.restored_floats.clone();
@@ -2689,7 +2678,7 @@ fn native_rollback_reserve_rejects_before_mutation_and_small_retry_rolls_back() 
     );
     let done = rollback_binding(&engine, "win-a");
     assert_eq!(done.disposition, AttemptOutcome::RefusedProven);
-    assert!(done.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(done.sticky_meta().expect("meta").followup_done);
 }
 
 #[test]
@@ -2755,8 +2744,7 @@ fn native_rollback_queue_cap_refuses_at_cap_preserving_queue() {
     assert_eq!(engine.world.intent.intent_desired.len(), MAX_INTENT_DESIRED);
     assert!(
         rollback_binding(&engine, "win-a")
-            .sticky_meta
-            .as_ref()
+            .sticky_meta()
             .expect("meta")
             .followup_done,
         "rollback marks done at cap"
@@ -2919,7 +2907,7 @@ fn native_rollback_cap_blocked_retains_proof_without_fencing_sibling() {
         Some(AttemptDisposition::Refused),
         "A retains pending refusal proof"
     );
-    assert!(!a_binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(!a_binding.sticky_meta().expect("meta").followup_done);
     assert!(
         engine
             .world
@@ -2987,8 +2975,7 @@ fn native_rollback_cap_blocked_retains_proof_without_fencing_sibling() {
     );
     assert!(
         !rollback_binding(&engine, "win-a")
-            .sticky_meta
-            .as_ref()
+            .sticky_meta()
             .expect("meta")
             .followup_done
     );
@@ -3073,7 +3060,7 @@ fn native_rollback_cap_blocked_retains_proof_without_fencing_sibling() {
     assert!(!a_member.floating, "A returns to original tile");
     let a_done = rollback_binding(&engine, "win-a");
     assert_eq!(a_done.disposition, AttemptOutcome::RefusedProven);
-    assert!(a_done.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(a_done.sticky_meta().expect("meta").followup_done);
     assert!(!engine.world.intent.sticky_saved_incomplete);
 
     // Subsequent observation repeats nothing.
@@ -3086,11 +3073,12 @@ fn native_rollback_cap_blocked_retains_proof_without_fencing_sibling() {
     );
     assert_eq!(repeat.intent_desired, recovered.intent_desired);
     assert!(
-        rollback_binding(&engine, "win-a")
-            .sticky_meta
-            .as_ref()
-            .expect("meta")
-            .followup_done
+        !engine
+            .world
+            .settlement
+            .retained_states
+            .contains_key(&(win_a.clone(), StateProperty::Sticky)),
+        "inert proven refusal retires after its followup completes"
     );
     assert_eq!(
         target_row(&repeat, "win-b"),
@@ -3152,8 +3140,7 @@ fn native_rollback_ledger_cap_holds_proof_for_retry() {
     );
     assert!(
         !rollback_binding(&engine, "win-a")
-            .sticky_meta
-            .as_ref()
+            .sticky_meta()
             .expect("meta")
             .followup_done,
         "ledger breach holds proof for retry"
@@ -3204,8 +3191,7 @@ fn native_off_overlay_deferred_restick_holds_until_fresh_false() {
         .retained_states
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding")
-        .sticky_meta
-        .as_ref()
+        .sticky_meta()
         .expect("meta")
         .dest
         .clone();
@@ -3232,7 +3218,7 @@ fn native_off_overlay_deferred_restick_holds_until_fresh_false() {
     assert_eq!(binding.disposition, AttemptOutcome::Applied);
     assert!(binding.spent);
     assert!(
-        !binding.sticky_meta.as_ref().expect("meta").followup_done,
+        !binding.sticky_meta().expect("meta").followup_done,
         "overlay defers the dependent landing"
     );
     assert_eq!(proof_reply.intent_desired.len(), 1);
@@ -3266,12 +3252,9 @@ fn native_off_overlay_deferred_restick_holds_until_fresh_false() {
         "original attempt stays spent with no new target"
     );
     assert_eq!(held.target.revision, rev, "no new target minted");
-    assert_eq!(
-        held.sticky_meta.as_ref().expect("meta").command_seq,
-        Some(2)
-    );
+    assert_eq!(held.sticky_meta().expect("meta").command_seq, Some(2));
     assert!(
-        !held.sticky_meta.as_ref().expect("meta").followup_done,
+        !held.sticky_meta().expect("meta").followup_done,
         "restick retains proof with no completion"
     );
     assert!(
@@ -3314,7 +3297,7 @@ fn native_off_overlay_deferred_restick_holds_until_fresh_false() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert_eq!(done.disposition, AttemptOutcome::Applied);
-    assert!(done.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(done.sticky_meta().expect("meta").followup_done);
     assert_eq!(recovered.intent_desired.len(), 1, "followup retains");
     let member = engine
         .world
@@ -3374,7 +3357,7 @@ fn native_toggle_float_overlay_deferred_null_holds_until_false() {
         .expect("binding");
     assert_eq!(deferred.disposition, AttemptOutcome::Applied);
     assert!(
-        !deferred.sticky_meta.as_ref().expect("meta").followup_done,
+        !deferred.sticky_meta().expect("meta").followup_done,
         "overlay defers the toggle-float landing"
     );
     // Unknown current: no landing, no completion.
@@ -3398,7 +3381,7 @@ fn native_toggle_float_overlay_deferred_null_holds_until_false() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert!(
-        !held.sticky_meta.as_ref().expect("meta").followup_done,
+        !held.sticky_meta().expect("meta").followup_done,
         "null current retains proof"
     );
     assert_eq!(nulled.intent_desired.len(), 1, "observation retains");
@@ -3440,7 +3423,7 @@ fn native_toggle_float_overlay_deferred_null_holds_until_false() {
         .retained_states
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
-    assert!(done.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(done.sticky_meta().expect("meta").followup_done);
     assert_eq!(recovered.intent_desired.len(), 1, "followup retains");
     let member = engine
         .world
@@ -3497,7 +3480,7 @@ fn native_off_overlay_deferred_null_then_false_recovers() {
         .expect("binding");
     assert_eq!(deferred.disposition, AttemptOutcome::Applied);
     assert!(
-        !deferred.sticky_meta.as_ref().expect("meta").followup_done,
+        !deferred.sticky_meta().expect("meta").followup_done,
         "maximized overlay defers the dependent landing"
     );
     let win = WindowId("win-a".to_owned());
@@ -3520,7 +3503,7 @@ fn native_off_overlay_deferred_null_then_false_recovers() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert!(
-        !held.sticky_meta.as_ref().expect("meta").followup_done,
+        !held.sticky_meta().expect("meta").followup_done,
         "null current retains proof"
     );
     assert_eq!(nulled.intent_desired.len(), 1, "observation retains");
@@ -3552,7 +3535,7 @@ fn native_off_overlay_deferred_null_then_false_recovers() {
         .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert_eq!(done.disposition, AttemptOutcome::Applied);
-    assert!(done.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(done.sticky_meta().expect("meta").followup_done);
     assert_eq!(recovered.intent_desired.len(), 1, "followup retains");
     let member = engine
         .world
@@ -3582,11 +3565,8 @@ fn insert_generic_binding(
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Unattributed,
         },
     );
 }
@@ -3669,10 +3649,7 @@ fn native_binding_cap_replacement_allowed_but_distinct_refused_atomic() {
     let binding = rollback_binding(&engine, "win-a");
     assert!(!binding.spent);
     assert!(!binding.target.value);
-    assert_eq!(
-        binding.sticky_meta.as_ref().expect("meta").command_seq,
-        Some(2)
-    );
+    assert_eq!(binding.sticky_meta().expect("meta").command_seq, Some(2));
     assert_eq!(reply.intent_desired.len(), 1);
 
     // Distinct new binding at the cap refuses with a typed result: the
@@ -3892,8 +3869,8 @@ fn native_producer_lifecycle_close_own_handshake_and_incomplete_retains() {
         Some(crate::world_attempts::AttemptDisposition::Threw),
         "incomplete retains the exact proof"
     );
-    assert!(held.sticky_meta.is_some(), "metadata retained");
-    assert!(!held.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(held.sticky_meta().is_some(), "metadata retained");
+    assert!(!held.sticky_meta().expect("meta").followup_done);
     assert_eq!(
         gapped.world.intent.intent_desired, saved,
         "records untouched"
@@ -4047,7 +4024,7 @@ fn native_unmatched_proof_never_lands_or_rewrites() {
             "no settlement {case}"
         );
         assert!(
-            !binding.sticky_meta.as_ref().expect("meta").followup_done,
+            !binding.sticky_meta().expect("meta").followup_done,
             "no landing {case}"
         );
         let member = engine
@@ -4142,6 +4119,7 @@ fn pending_window_transfer_holds_sticky_publication() {
             migration_selection_rev: None,
             pending_member: None,
             member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
             pending_members: std::collections::BTreeMap::new(),
             pending_view: None,
             detached_destination: None,

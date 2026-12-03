@@ -268,7 +268,7 @@ pub fn produce_order_failure() -> Vec<(String, String)> {
     );
     check_focus(&reply, "apply-3", Some("win-a"), Some(true));
 
-    // Flip-flop, retire via observed focus, then apply-4 (obs 3): no focus.
+    // Flip-flop, then retire the carried grant with its exact call receipt.
     rec.run(
         "dummy-flip-c1",
         3,
@@ -279,7 +279,7 @@ pub fn produce_order_failure() -> Vec<(String, String)> {
         "win-old",
         false,
     );
-    rec.run(
+    let issuing = rec.run(
         "dummy-flip-c2",
         3,
         Some(WorldCommand::SelectWorkspace {
@@ -289,6 +289,21 @@ pub fn produce_order_failure() -> Vec<(String, String)> {
         "win-old",
         false,
     );
+    let focus = issuing.focus_request.expect("selection focus grant");
+    rec.base.focus_feedback.push(FocusFeedback {
+        id: focus.id,
+        revision: focus.issued_revision,
+        pre: Some(WindowId("win-old".to_owned())),
+        post: Some(focus.target.clone()),
+        target: focus.target,
+        disposition: FocusDisposition::Called {
+            setter: FrameSetter::Accepted,
+            reason: VisibilityReason::Empty,
+        },
+        foreground_proven: true,
+        arrival: Vec::new(),
+        attempt_ms: 0,
+    });
     let reply = rec.run("apply-4", 3, None, "win-a", true);
     check_focus(&reply, "apply-4", None, None);
     assert!(!row(&reply, "win-old").0);

@@ -152,6 +152,10 @@ pub(crate) struct StagedReport {
     pub(crate) homing: BTreeMap<WindowId, DomainKey>,
     /// Carried gesture barrier for the staged run.
     pub(crate) gesture_barrier: bool,
+    /// This fresh observation crossed a discrete native recovery boundary.
+    pub(crate) recovery_epoch_advanced: bool,
+    /// Roster recovery uses only topology and inventory restoration edges.
+    pub(crate) roster_recovery_edge: bool,
     /// Issuing revision of the accepted run that staged this report (`0`
     /// for standalone staging probes outside `run_accepted_v4_batched`).
     pub(crate) revision: u64,

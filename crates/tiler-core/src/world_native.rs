@@ -1020,24 +1020,23 @@ impl WorldTransaction<'_> {
         }
     }
 
-    /// Drop retained creations whose logical workspace left every ring or
-    /// whose output left the live set (lifecycle/disconnect cleanup).
+    /// Discard a creation only when its ring or output disappeared. An
+    /// identifiable but unreadable screen is still present.
     fn prune_retained_creations(&mut self) {
-        let live: BTreeSet<String> = self
-            .world
-            .staged
-            .screens
-            .iter()
-            .map(|screen| screen.output.0.clone())
-            .collect();
+        let staged = &self.world.staged;
+        let mapping = &self.world.workspace.mapping;
         self.world.settlement.retained_creations.retain(|retained| {
-            live.contains(&retained.target_output.0)
-                && self
-                    .world
-                    .workspace
-                    .mapping
-                    .get(&retained.target_output.0)
-                    .is_some_and(|ring| ring.iter().any(|id| id == &retained.logical_workspace))
+            mapping
+                .get(&retained.target_output.0)
+                .is_some_and(|ring| ring.iter().any(|id| id == &retained.logical_workspace))
+                && (staged
+                    .screens
+                    .iter()
+                    .any(|screen| screen.output == retained.target_output)
+                    || staged
+                        .held_screens
+                        .iter()
+                        .any(|screen| screen.output == retained.target_output))
         });
     }
 

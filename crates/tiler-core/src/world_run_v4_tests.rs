@@ -203,7 +203,7 @@ fn run_with_settlements(
         .state_revision()
         .checked_add(1)
         .expect("test issuing");
-    let (outcome, dispositions) = engine.tx(|tx| {
+    let (outcome, dispositions, _) = engine.tx(|tx| {
         tx.run_accepted_v4_batched_graded(
             report,
             &issue(report.request_seq),
@@ -643,7 +643,7 @@ fn consumed_rerun_with_new_observation_reconciles_without_revalidation() {
             None,
         )
     }) {
-        (V4RunOutcome::CommandConsumed(reply), settlements) => {
+        (V4RunOutcome::CommandConsumed(reply), settlements, _) => {
             assert!(reply.command_consumed);
             assert_eq!(
                 settlements,
@@ -2172,7 +2172,7 @@ fn retained_all_desktop_core_sticky_on_off_roundtrip() {
         .get(&(WindowId("win-s".to_owned()), StateProperty::Sticky))
         .expect("binding");
     assert_eq!(binding.disposition, AttemptOutcome::Applied);
-    assert!(binding.sticky_meta.as_ref().expect("meta").followup_done);
+    assert!(binding.sticky_meta().expect("meta").followup_done);
     let member = engine
         .world
         .workspace

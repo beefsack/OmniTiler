@@ -11,6 +11,7 @@ use crate::session::DomainKey;
 use crate::workspace::{WorkspaceFacts, plan_trailing};
 use crate::world_engine::WorldEngine;
 use crate::world_report::{FocusRequest, TransferKind, WindowFact};
+use crate::world_settlement_state::MAX_LIFETIME_RECOVERY_RETRIES;
 use crate::world_transaction::WorldTransaction;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +136,9 @@ pub(crate) struct RefusedRosterWork {
     members: Vec<(WindowId, NativeHome, OutputId, RefusedSlotTarget)>,
     views: Vec<(OutputId, String, RefusedSlotTarget)>,
     removals: Vec<String>,
-    transfer_ids: BTreeSet<String>,
+    retryable: bool,
+    refused_obs: u64,
+    recovery_retries: u8,
 }
 
 struct RosterPlanCandidate<'a> {
@@ -145,11 +148,10 @@ struct RosterPlanCandidate<'a> {
     members: &'a [RosterMemberStep],
     views: &'a [RosterViewStep],
     removals: &'a [RosterRemovalStep],
-    transfer_ids: &'a BTreeSet<String>,
 }
 
 impl RefusedRosterWork {
-    pub(crate) fn from_pending(pending: &PendingRoster) -> Self {
+    fn from_pending(pending: &PendingRoster, refused_obs: u64) -> Self {
         let plan = &pending.plan;
         let slot_target = |slot: &RosterSlot| match slot {
             RosterSlot::Existing(native) => RefusedSlotTarget::Existing(native.clone()),
@@ -203,14 +205,15 @@ impl RefusedRosterWork {
                 .iter()
                 .map(|step| step.native.clone())
                 .collect(),
-            transfer_ids: pending.transfer_ids.clone(),
+            retryable: pending.exact_no_write_refusal,
+            refused_obs,
+            recovery_retries: pending.recovery_retries,
         }
     }
 
     fn matches(&self, candidate: &RosterPlanCandidate<'_>) -> bool {
         if self.baseline != *candidate.baseline
             || self.baseline_currents != *candidate.baseline_currents
-            || self.transfer_ids != *candidate.transfer_ids
             || self.members.len() != candidate.members.len()
             || self.views.len() != candidate.views.len()
             || self.removals.len() != candidate.removals.len()
@@ -272,7 +275,10 @@ pub(crate) struct PendingRoster {
     plan: SharedRosterPlan,
     proofs: BTreeMap<String, LatchedStepProof>,
     transfer_ids: BTreeSet<String>,
-    refused: bool,
+    refused_obs: Option<u64>,
+    exact_no_write_refusal: bool,
+    refused_without_readback: bool,
+    recovery_retries: u8,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -287,7 +293,7 @@ impl RosterState {
     pub(crate) fn plan(&self) -> Option<&SharedRosterPlan> {
         self.pending
             .as_ref()
-            .filter(|pending| !pending.refused)
+            .filter(|pending| pending.refused_obs.is_none())
             .map(|pending| &pending.plan)
     }
 
@@ -372,16 +378,6 @@ impl WorldTransaction<'_> {
                     .any(|member| member.before.output == *output || member.output == *output);
         }
         state.retained.iter().any(|transfer| {
-            let suppressed = state
-                .shared_roster
-                .last_refused
-                .as_ref()
-                .is_some_and(|refused| {
-                    refused.transfer_ids.contains(&transfer.target.operation_id)
-                });
-            if suppressed && !matches!(transfer.target.kind, TransferKind::Migration) {
-                return false;
-            }
             transfer.source_output == *output || transfer.target.target_output == *output
         })
     }
@@ -1124,28 +1120,28 @@ impl WorldTransaction<'_> {
             })
             .collect();
 
-        if (!preceding.is_empty() || !removals.is_empty())
-            && self
-                .world
-                .settlement
-                .shared_roster
-                .last_refused
-                .as_ref()
-                .is_some_and(|refused| {
-                    refused.matches(&RosterPlanCandidate {
-                        baseline: &baseline,
-                        baseline_currents: &currents,
-                        slots: &slots,
-                        members: &members,
-                        views: &views,
-                        removals: &removals,
-                        transfer_ids: &transfer_ids,
-                    })
-                })
+        let mut recovery_retries = 0;
+        if transfer_ids.is_empty()
+            && (!preceding.is_empty() || !removals.is_empty())
+            && let Some(refused) = self.world.settlement.shared_roster.last_refused.as_ref()
+            && refused.matches(&RosterPlanCandidate {
+                baseline: &baseline,
+                baseline_currents: &currents,
+                slots: &slots,
+                members: &members,
+                views: &views,
+                removals: &removals,
+            })
         {
-            return;
+            if !refused.retryable
+                || !self.world.staged.roster_recovery_edge
+                || self.world.staged.observation.observation_seq <= refused.refused_obs
+                || refused.recovery_retries >= MAX_LIFETIME_RECOVERY_RETRIES
+            {
+                return;
+            }
+            recovery_retries = refused.recovery_retries + 1;
         }
-        self.world.settlement.shared_roster.last_refused = None;
 
         for (out, ring) in &mut rings {
             if append_spares.contains(out) {
@@ -1164,6 +1160,7 @@ impl WorldTransaction<'_> {
         {
             return;
         }
+        self.world.settlement.shared_roster.last_refused = None;
         if preceding.is_empty() && removals.is_empty() {
             self.finish_shared_roster_epoch(baseline, order, rings, &transfer_ids);
         } else {
@@ -1226,8 +1223,11 @@ impl WorldTransaction<'_> {
                     focus: None,
                 },
                 proofs: BTreeMap::new(),
+                refused_without_readback: false,
                 transfer_ids,
-                refused: false,
+                refused_obs: None,
+                exact_no_write_refusal: false,
+                recovery_retries,
             });
         }
     }

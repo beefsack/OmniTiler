@@ -2516,6 +2516,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         } catch (error) {
             void error;
         }
+        const focus = state.lastReply?.focusRequest;
+        const afterShown = focus?.afterShown;
+        let visibilityWindows: Set<string> | undefined;
+        if (focus != null && afterShown != null) {
+            visibilityWindows = new Set([focus.target]);
+            for (const member of afterShown.members) visibilityWindows.add(member.win);
+        }
         const observation = captureWorldObservation({
         workspace: surface,
         readMode: readRequestedMode,
@@ -2524,6 +2531,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         readOuterGap: () => settings.readOuterGapLive(),
         gestureActive,
         knownClosed: () => closeTracker.snapshotClosed(),
+        ...(visibilityWindows === undefined ? {} : { visibilityWindows }),
         scopeClass,
         logicalBindingOf: (nativeId, out) => {
             // Core-owned bindings only: the converged core mapping published

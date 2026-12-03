@@ -31,6 +31,7 @@ use crate::world_report::{
 };
 use crate::world_selection::{
     FrozenArrivalMember, RetainedSelection, SelectionScope, SelectionTarget, SwitchMember,
+    SwitchMemberVerdict,
 };
 use crate::world_state::{RetainedStateBinding, RetainedStateTarget};
 use crate::world_transaction::WorldTransaction;
@@ -1513,11 +1514,8 @@ fn insert_state_binding(engine: &mut WorldEngine, window: &str) {
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Unattributed,
         },
     );
 }
@@ -1572,7 +1570,6 @@ fn seed_lifetime_ledgers(engine: &mut WorldEngine, window: &str, output: &str) {
             }],
             switch_evidence: BTreeMap::new(),
             feedback: None,
-            foreground_proven: false,
             arrival_ready: false,
             view_targets: BTreeMap::new(),
             view_raw: BTreeMap::new(),
@@ -2440,11 +2437,13 @@ fn settle_state_gates_latch_first_evidence_then_recovers() {
         );
     }
     // A contradictory SAME-tuple accepted row cannot replace the latch.
+    // Leave the current Sticky value unreadable here: a readable match
+    // would independently converge without upgrading the retained receipt.
     let contra = state_attempt(true, 1, FrameSetter::Accepted, Some(false), Some(true));
     stage_state(
         &mut engine,
         3,
-        vec![sticky_fact("win-a", Some(true))],
+        vec![sticky_fact("win-a", None)],
         vec![contra],
         true,
         false,
@@ -2470,14 +2469,26 @@ fn settle_state_gates_latch_first_evidence_then_recovers() {
         false,
         Vec::new(),
     );
-    engine
-        .tx(|tx| tx.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::States));
-    assert_state(
-        &engine,
-        true,
-        Some(refused.clone()),
-        AttemptOutcome::RefusedProven,
-        "recovery proves",
+    let key = (WindowId("win-a".to_owned()), StateProperty::Sticky);
+    let binding = &engine.world.settlement.retained_states[&key];
+    let target = binding.target.clone();
+    let evidence = binding
+        .pending
+        .as_ref()
+        .and_then(crate::world_attempts::PropertyAttempt::as_state)
+        .expect("retained original refusal")
+        .clone();
+    engine.tx(|tx| {
+        assert_eq!(
+            tx.classify_state_attempt(&target, &evidence),
+            AttemptOutcome::RefusedProven,
+            "the record-free recovery proves the original refusal",
+        );
+        tx.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::States);
+    });
+    assert!(
+        !engine.world.settlement.retained_states.contains_key(&key),
+        "the proven refusal retires; this unattributed binding has no follow-up",
     );
 }
 
@@ -2841,7 +2852,6 @@ fn seed_selection_binding(
             switch_members: Vec::new(),
             switch_evidence: BTreeMap::new(),
             feedback: None,
-            foreground_proven: false,
             arrival_ready: false,
             view_targets,
             view_raw: BTreeMap::new(),
@@ -2902,8 +2912,12 @@ fn assert_selection(
         .expect("binding retained");
     assert_eq!(binding.view_raw.len(), views, "{what} views");
     assert_eq!(binding.feedback, feedback, "{what} feedback");
+    let classified = binding.feedback.as_ref().is_some_and(|row| {
+        crate::world_focus::classify_focus_feedback(&WindowId("win-a".to_owned()), row)
+            == crate::world_focus::FocusVerdict::Proven
+    });
     assert_eq!(
-        (binding.foreground_proven, binding.arrival_ready),
+        (classified, binding.arrival_ready),
         (proven, ready),
         "{what} flags"
     );
@@ -4542,23 +4556,22 @@ fn seed_clear_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: Some(crate::world_state::ClearProvenance::Directional(
-                crate::world_state::DirectionalClearMeta {
-                    operation_id: operation.to_owned(),
-                    command_seq: 13,
-                    direction: "right".to_owned(),
-                    home: home_key("out-a"),
-                    view: Some("ws-1".to_owned()),
-                    focus: "win-a".to_owned(),
-                    float_route: false,
-                    same_axis: crate::directional::SameAxisMove::default(),
-                    ambiguous: false,
-                },
-            )),
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Clear(
+                crate::world_state::ClearProvenance::Directional(
+                    crate::world_state::DirectionalClearMeta {
+                        operation_id: operation.to_owned(),
+                        command_seq: 13,
+                        direction: "right".to_owned(),
+                        home: home_key("out-a"),
+                        view: Some("ws-1".to_owned()),
+                        focus: "win-a".to_owned(),
+                        float_route: false,
+                        same_axis: crate::directional::SameAxisMove::default(),
+                        ambiguous: false,
+                    },
+                ),
+            ),
         },
     );
 }
@@ -4576,17 +4589,14 @@ fn seed_born_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: Some(crate::world_state::ClearProvenance::Born(
-                crate::world_state::BornClearMeta {
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Clear(
+                crate::world_state::ClearProvenance::Born(crate::world_state::BornClearMeta {
                     operation_id: operation.to_owned(),
                     home: home_key("out-a"),
                     ambiguous: false,
-                },
-            )),
+                }),
+            ),
         },
     );
 }
@@ -4620,6 +4630,7 @@ fn seed_window_transfer_4b2d(engine: &mut WorldEngine, operation: &str) {
             migration_selection_rev: None,
             pending_member: None,
             member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
@@ -4655,6 +4666,7 @@ fn seed_view_transfer_4b2d(engine: &mut WorldEngine, operation: &str) {
             migration_selection_rev: None,
             pending_member: None,
             member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
@@ -4703,6 +4715,7 @@ fn seed_migration_4b2d(engine: &mut WorldEngine, operation: &str) {
             migration_selection_rev: None,
             pending_member: None,
             member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
@@ -4735,6 +4748,7 @@ fn seed_migration_4b2d(engine: &mut WorldEngine, operation: &str) {
             migration_selection_rev: None,
             pending_member: None,
             member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
@@ -4870,23 +4884,22 @@ fn seed_float_clear_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: Some(crate::world_state::ClearProvenance::Directional(
-                crate::world_state::DirectionalClearMeta {
-                    operation_id: operation.to_owned(),
-                    command_seq: 13,
-                    direction: "right".to_owned(),
-                    home: home_key("out-a"),
-                    view: Some("ws-1".to_owned()),
-                    focus: "win-a".to_owned(),
-                    float_route: true,
-                    same_axis: crate::directional::SameAxisMove::default(),
-                    ambiguous: false,
-                },
-            )),
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Clear(
+                crate::world_state::ClearProvenance::Directional(
+                    crate::world_state::DirectionalClearMeta {
+                        operation_id: operation.to_owned(),
+                        command_seq: 13,
+                        direction: "right".to_owned(),
+                        home: home_key("out-a"),
+                        view: Some("ws-1".to_owned()),
+                        focus: "win-a".to_owned(),
+                        float_route: true,
+                        same_axis: crate::directional::SameAxisMove::default(),
+                        ambiguous: false,
+                    },
+                ),
+            ),
         },
     );
 }
@@ -4908,7 +4921,6 @@ fn seed_float_4b2d(
             source: Some(source),
             output: OutputId("out-a".to_owned()),
             workspace: "ws-1".to_owned(),
-            ambiguous: false,
             pending: None,
         });
 }
@@ -4950,7 +4962,7 @@ fn settle_clear_uses_staged_lane_not_passed_report() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "staged refusal retires despite contradictory report"
     );
     assert!(
@@ -5008,7 +5020,7 @@ fn settle_clear_uses_staged_lane_not_passed_report() {
                 .settlement
                 .retained_states
                 .values()
-                .filter(|b| b.clear_meta.is_some())
+                .filter(|b| b.clear_meta().is_some())
                 .count(),
             1,
             "{what} holds"
@@ -5091,7 +5103,7 @@ fn settle_clear_uses_staged_lane_not_passed_report() {
                 .settlement
                 .retained_states
                 .values()
-                .filter(|b| b.clear_meta.is_some())
+                .filter(|b| b.clear_meta().is_some())
                 .count(),
             1,
             "{what} holds"
@@ -5142,7 +5154,7 @@ fn settle_clear_uses_staged_lane_not_passed_report() {
                 .settlement
                 .retained_states
                 .values()
-                .any(|b| b.clear_meta.is_some()),
+                .any(|b| b.clear_meta().is_some()),
             "{what} recovers readable"
         );
         assert!(
@@ -5200,7 +5212,7 @@ fn settle_born_uses_staged_lane_with_gates_and_recovery() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "staged refusal retires"
     );
     assert!(
@@ -5256,7 +5268,7 @@ fn settle_born_uses_staged_lane_with_gates_and_recovery() {
                 .settlement
                 .retained_states
                 .values()
-                .filter(|b| b.clear_meta.is_some())
+                .filter(|b| b.clear_meta().is_some())
                 .count(),
             1,
             "{what} holds"
@@ -5326,7 +5338,7 @@ fn settle_born_uses_staged_lane_with_gates_and_recovery() {
                 .settlement
                 .retained_states
                 .values()
-                .filter(|b| b.clear_meta.is_some())
+                .filter(|b| b.clear_meta().is_some())
                 .count(),
             1,
             "{what} holds"
@@ -5371,7 +5383,7 @@ fn settle_born_uses_staged_lane_with_gates_and_recovery() {
                 .settlement
                 .retained_states
                 .values()
-                .any(|b| b.clear_meta.is_some()),
+                .any(|b| b.clear_meta().is_some()),
             "{what} recovers readable"
         );
     }
@@ -5558,21 +5570,211 @@ fn settle_transfer_uses_staged_member_lane_not_passed_report() {
         Vec::new(),
     );
     seed_join_4b2d(&mut gated, "win-a", "ws-9");
-    gated.tx(|tx| {
+    let pending_forget = gated.tx(|tx| {
         tx.settle_rest(
             passed_report_v4_4b2d(91).command.as_ref(),
             &test_issue(&passed_report_v4_4b2d(91)),
             false,
-        )
+        );
+        tx.scratch.pending_forget.len()
     });
     assert!(
         gated.world.settlement.retained.is_empty(),
         "readable recovery settles the refused flight"
     );
+    assert_eq!(pending_forget, 1, "refusal defers the target forget");
+}
+
+#[test]
+fn shared_roster_recovery_requires_exact_refusal_and_caps_edge_retries() {
+    use crate::world_roster::{
+        RosterFeedback, RosterReadback, RosterSlot, RosterStepFeedback, RosterStepStatus,
+    };
+    for exact in [true, false] {
+        let mut engine = WorldEngine::new_test_bound_with_capabilities(
+            "gen-1",
+            "adapter-1",
+            HostCapabilities {
+                host_owned: true,
+                shared_native_roster: true,
+                native_sticky: true,
+                maximize: true,
+                ..HostCapabilities::default()
+            },
+        )
+        .expect("generation");
+        let capture =
+            |engine: &mut WorldEngine, seq, scale, complete, feedback: Option<&RosterFeedback>| {
+                let mut output = screen("out-a", 0);
+                output.scale = scale;
+                let mut window = fact("win-a", "out-a", 0);
+                window.native_workspace = NativeWorkspaceFact::Value("n-a".to_owned());
+                let mut report = report_v4_simple(
+                    seq,
+                    vec![output],
+                    Vec::new(),
+                    vec![window],
+                    Vec::new(),
+                    Vec::new(),
+                );
+                report.inventory_complete = complete;
+                report.native.push(NativeObservation {
+                    output: OutputId("out-a".to_owned()),
+                    native_order: vec!["n-a".to_owned()],
+                    current_native: Some("n-a".to_owned()),
+                    occupancy: vec![NativeOccupancy {
+                        native: "n-a".to_owned(),
+                        count: Some(1),
+                    }],
+                    current_known: true,
+                    detached_current: None,
+                });
+                stage_v4_ingested(engine, &report);
+                engine.tx(|tx| {
+                    tx.world.staged.revision = seq;
+                    tx.settle_shared_roster(feedback);
+                    tx.observe_shared_slots();
+                    tx.build_staged_domains();
+                    tx.plan_shared_roster(&BTreeSet::new());
+                });
+            };
+        capture(&mut engine, 1, 1.0, true, None);
+        let mut seq = 1;
+        let mut scale = 1.0;
+        for issue_count in 1..=if exact { 4 } else { 1 } {
+            let plan = engine
+                .desired_shared_roster_plan()
+                .expect("occupied tail must grow");
+            let step = plan
+                .slots
+                .iter()
+                .find_map(|slot| match slot {
+                    RosterSlot::Append(step) => Some(step.clone()),
+                    RosterSlot::Existing(_) => None,
+                })
+                .expect("append step");
+            let before = RosterReadback::Order(plan.baseline.native_order.clone());
+            let refusal = RosterFeedback {
+                operation_id: plan.operation_id.clone(),
+                generation: plan.generation.clone(),
+                revision: plan.revision,
+                steps: BTreeMap::from([(
+                    step,
+                    RosterStepFeedback {
+                        status: RosterStepStatus::Refused,
+                        before: Some(before.clone()),
+                        after: exact.then_some(before),
+                    },
+                )]),
+            };
+            // The first refusal is latched before inventory becomes
+            // coherent, so its observed recovery can be the retry edge.
+            let complete = issue_count != 1;
+            seq += 1;
+            capture(&mut engine, seq, scale, complete, Some(&refusal));
+            assert!(
+                engine.desired_shared_roster_plan().is_none(),
+                "refused plan"
+            );
+            seq += 1;
+            capture(&mut engine, seq, scale, complete, None);
+            assert!(
+                engine.desired_shared_roster_plan().is_none(),
+                "steady-state retry"
+            );
+            seq += 1;
+            if complete {
+                scale += 0.25;
+            }
+            capture(&mut engine, seq, scale, true, None);
+            assert_eq!(
+                engine.desired_shared_roster_plan().is_some(),
+                exact && issue_count < 4,
+                "only proven no-write refusals may retry, three times",
+            );
+        }
+    }
+}
+
+#[test]
+fn held_member_abandons_exact_third_workspace_on_same_output() {
+    assert_held_member_recovery("n-third", 1.0);
+}
+
+#[test]
+fn held_member_reconciles_readable_source_on_scale_recovery() {
+    assert_held_member_recovery("n-source", 1.25);
+}
+
+fn assert_held_member_recovery(native: &str, scale: f64) {
+    let mut engine = engine_settle_host();
+    let output = "out-a";
+    let window = WindowId("win-a".to_owned());
+    engine.world.workspace.mapping.insert(
+        output.to_owned(),
+        vec!["ws-1".to_owned(), "ws-9".to_owned(), "ws-third".to_owned()],
+    );
+    for (native, logical) in [
+        ("n-target", "ws-1"),
+        ("n-source", "ws-9"),
+        ("n-third", "ws-third"),
+    ] {
+        engine
+            .world
+            .settlement
+            .native_map
+            .insert((output.to_owned(), native.to_owned()), logical.to_owned());
+    }
+    let capture = |engine: &mut WorldEngine, seq, native: &str, scale| {
+        let mut output_row = screen(output, 0);
+        output_row.scale = scale;
+        let mut row = fact(&window.0, output, 0);
+        row.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+        let mut report = report_v4_simple(
+            seq,
+            vec![output_row],
+            Vec::new(),
+            vec![row],
+            Vec::new(),
+            Vec::new(),
+        );
+        report.native.push(NativeObservation {
+            output: OutputId(output.to_owned()),
+            native_order: ["n-target", "n-source", "n-third"]
+                .map(str::to_owned)
+                .to_vec(),
+            current_native: Some("n-source".to_owned()),
+            occupancy: Vec::new(),
+            current_known: true,
+            detached_current: None,
+        });
+        stage_v4_ingested(engine, &report);
+        engine.tx(|tx| {
+            tx.build_staged_domains();
+            tx.settle_rest(None, &test_issue(&report), false);
+            tx.build_staged_domains();
+            tx.scratch.pending_forget.len()
+        })
+    };
+    capture(&mut engine, 1, "n-source", 1.0);
+    seed_window_transfer_4b2d(&mut engine, "op-held");
+    engine.world.settlement.retained[0].target.held = true;
+    capture(&mut engine, 2, "n-source", 1.0);
+    assert!(engine.world.settlement.retained[0].target.held);
+
+    let pending_forget = capture(&mut engine, 3, native, scale);
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "held move retired"
+    );
+    assert_eq!(pending_forget, 1);
     assert_eq!(
-        gated.world.settlement.pending_forget.len(),
-        1,
-        "refusal defers the target forget"
+        engine.world.staged.homing[&window].workspace.0,
+        if native == "n-source" {
+            "ws-9"
+        } else {
+            "ws-third"
+        },
     );
 }
 
@@ -5745,7 +5947,6 @@ fn settle_float_uses_staged_frames_with_replay_dpi_and_close() {
                 source: Some(source),
                 output: OutputId("out-a".to_owned()),
                 workspace: "ws-1".to_owned(),
-                ambiguous: false,
                 pending: None,
             });
     };
@@ -5898,8 +6099,8 @@ fn settle_float_uses_staged_frames_with_replay_dpi_and_close() {
         "fresh evidence holds"
     );
     assert!(
-        fresh.world.settlement.retained_floats[0].ambiguous,
-        "fresh evidence latches ambiguity"
+        fresh.world.settlement.retained_floats[0].pending.is_some(),
+        "fresh evidence spends the write"
     );
     assert!(
         fresh.world.settlement.operation_settled.is_empty(),
@@ -6781,7 +6982,7 @@ fn settle_clear_focus_view_home_read_staged_not_passed_report() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "staged focus divergence retires"
     );
     assert!(
@@ -6835,7 +7036,7 @@ fn settle_clear_focus_view_home_read_staged_not_passed_report() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "staged view divergence retires"
     );
     assert!(
@@ -6881,7 +7082,7 @@ fn settle_clear_focus_view_home_read_staged_not_passed_report() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "staged home divergence retires"
     );
     assert!(
@@ -6943,7 +7144,7 @@ fn settle_clear_float_continuation_uses_staged_geometry() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "proven clear continues"
     );
     assert!(
@@ -7026,10 +7227,6 @@ fn settle_float_receipt_before_gap_with_empty_lane_recovery() {
             "{what} latches receipt before the hold"
         );
         assert!(
-            engine.world.settlement.retained_floats[0].ambiguous,
-            "{what} marks no-retry ambiguity"
-        );
-        assert!(
             engine.world.settlement.operation_settled.is_empty(),
             "{what} emits nothing"
         );
@@ -7064,6 +7261,58 @@ fn settle_float_receipt_before_gap_with_empty_lane_recovery() {
             "{what} recovery proves the frame"
         );
     }
+}
+
+#[test]
+fn ambiguous_float_holds_own_readback_but_abandons_a_later_external_frame() {
+    use crate::world_report::OperationOutcome;
+
+    let target = rect(404, 8, 388, 544);
+    let source = rect(100, 100, 200, 200);
+    let readback = rect(404, 8, 400, 544);
+    let external = rect(32, 42, 500, 400);
+    let mut receipt = frame_4b2d(target, FrameSetter::Accepted, 5, (None, None));
+    receipt.readback = Some(readback);
+    let mut engine = settle_engine_4b2d();
+    seed_float_4b2d(&mut engine, target, source);
+    let capture = |engine: &mut WorldEngine, seq, frame, frames| {
+        let mut window = fact("win-a", "out-a", 0);
+        window.rect = Some(frame);
+        stage_attempts_4b2d(
+            engine,
+            seq,
+            vec![screen("out-a", 0)],
+            vec![window],
+            "win-a",
+            true,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            frames,
+            Vec::new(),
+        );
+        engine.tx(|tx| tx.settle_floats());
+    };
+    capture(&mut engine, 1, readback, vec![receipt]);
+    assert!(engine.world.settlement.retained_floats[0].pending.is_some());
+    capture(&mut engine, 2, readback, Vec::new());
+    assert_eq!(engine.world.settlement.retained_floats.len(), 1);
+    capture(&mut engine, 3, external, Vec::new());
+    assert!(engine.world.settlement.retained_floats.is_empty());
+    assert!(
+        engine
+            .world
+            .settlement
+            .operation_settled
+            .values()
+            .any(|event| {
+                event.operation_id == "op-f"
+                    && event.outcome == OperationOutcome::FloatAbandoned
+                    && event.cause.as_deref() == Some("external")
+            })
+    );
 }
 
 // 4b-2e: raw observation gates consume the staged capture on the v4 intake.
@@ -7591,6 +7840,7 @@ fn touching_migration() -> RetainedTransfer {
         migration_selection_rev: None,
         pending_member: None,
         member_predecessors: Vec::new(),
+        predecessor_overflowed: false,
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
@@ -7778,7 +8028,6 @@ fn seed_switch_binding(engine: &mut WorldEngine, members: Vec<SwitchMember>) {
             switch_members: members,
             switch_evidence: BTreeMap::new(),
             feedback: None,
-            foreground_proven: false,
             arrival_ready: false,
             view_targets: BTreeMap::new(),
             view_raw: BTreeMap::new(),
@@ -7809,7 +8058,7 @@ fn staged_switch_receipt_and_close_win_over_passed_report() {
         vec![confirm_visibility_attempt("win-a", true, 1, 5)],
     );
     stage_v4_ingested(&mut engine, &v4report);
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     let binding = engine
         .world
         .settlement
@@ -7844,7 +8093,7 @@ fn staged_switch_receipt_and_close_win_over_passed_report() {
         vec![confirm_visibility_attempt("win-a", true, 1, 5)],
     );
     stage_v4_ingested(&mut engine, &v4report);
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert!(
         engine.world.settlement.switch_settled.is_empty(),
         "pending member holds terminal"
@@ -7858,7 +8107,7 @@ fn staged_switch_receipt_and_close_win_over_passed_report() {
         vec![confirm_visibility_attempt("win-a", true, 1, 2)],
     );
     stage_v4_ingested(&mut engine, &v4report);
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     let latched = engine
         .world
         .settlement
@@ -7868,9 +8117,13 @@ fn staged_switch_receipt_and_close_win_over_passed_report() {
             binding
                 .switch_evidence
                 .get(&WindowId("win-a".to_owned()))
-                .map(|evidence| (evidence.confirmed, evidence.receipt_obs))
+                .copied()
         });
-    assert_eq!(latched, Some((false, 2)), "first verdict never upgrades");
+    assert_eq!(
+        latched,
+        Some(SwitchMemberVerdict::Failed),
+        "first verdict never upgrades"
+    );
     // Staged close suppresses receipt and terminal despite passed empty
     // closes; a passed-only close changes nothing.
     let mut engine = engine_settle();
@@ -7884,7 +8137,7 @@ fn staged_switch_receipt_and_close_win_over_passed_report() {
         vec![confirm_visibility_attempt("win-a", true, 1, 2)],
     );
     stage_v4_ingested(&mut engine, &v4report);
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert!(
         engine.world.settlement.switch_settled.is_empty()
             && engine
@@ -7903,7 +8156,7 @@ fn staged_switch_receipt_and_close_win_over_passed_report() {
     stage_v4_ingested(&mut engine, &v4report);
     let mut _contra_closed = contra_v4(2, Vec::new());
     _contra_closed.closed = vec![WindowId("win-a".to_owned())];
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert_eq!(
         engine.world.settlement.switch_settled.len(),
         1,
@@ -9380,14 +9633,13 @@ fn fullscreen_binding(engine: &mut WorldEngine, window: &str, home: &DomainKey, 
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: Some(crate::world_state::NativeFullscreenMeta {
-                command_seq,
-                home: home.clone(),
-            }),
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Fullscreen(
+                crate::world_state::NativeFullscreenMeta {
+                    command_seq,
+                    home: home.clone(),
+                },
+            ),
         },
     );
 }
@@ -9819,23 +10071,22 @@ fn sticky_binding(engine: &mut WorldEngine, window: &str, home: &DomainKey, comm
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: Some(crate::world_state::NativeStickyMeta {
-                command_seq: Some(command_seq),
-                prior_saved: None,
-                prior_restored_sticky: None,
-                prior_restored_floats: false,
-                prior_float: false,
-                home: home.clone(),
-                dest: home.clone(),
-                requested: false,
-                requested_save: IntentData::new(None, None),
-                is_toggle_float_clear: false,
-                followup_done: false,
-            }),
-            fullscreen_meta: None,
-            maximize_meta: None,
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Sticky(
+                crate::world_state::NativeStickyMeta {
+                    command_seq: Some(command_seq),
+                    prior_saved: None,
+                    prior_restored_sticky: None,
+                    prior_restored_floats: false,
+                    prior_float: false,
+                    home: home.clone(),
+                    dest: home.clone(),
+                    requested: false,
+                    requested_save: IntentData::new(None, None),
+                    is_toggle_float_clear: false,
+                    followup_done: false,
+                },
+            ),
         },
     );
 }
@@ -9853,15 +10104,14 @@ fn maximize_binding(engine: &mut WorldEngine, window: &str, home: &DomainKey, co
             pending: None,
             spent: false,
             disposition: AttemptOutcome::Unattempted,
-            sticky_meta: None,
-            fullscreen_meta: None,
-            maximize_meta: Some(crate::world_state::NativeMaximizeMeta {
-                command_seq,
-                home: home.clone(),
-                clear_fullscreen: false,
-            }),
-            above_meta: None,
-            clear_meta: None,
+            issued_obs: 0,
+            meta: crate::world_state::StateBindingMeta::Maximize(
+                crate::world_state::NativeMaximizeMeta {
+                    command_seq,
+                    home: home.clone(),
+                    clear_fullscreen: false,
+                },
+            ),
         },
     );
 }
@@ -10160,14 +10410,13 @@ fn staged_above_health_fallback_holds_rows_over_contra() {
                 pending: None,
                 spent: false,
                 disposition: AttemptOutcome::Unattempted,
-                sticky_meta: None,
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: Some(crate::world_state::NativeAboveMeta {
-                    home: home_key("out-a"),
-                    latched: false,
-                }),
-                clear_meta: None,
+                issued_obs: 0,
+                meta: crate::world_state::StateBindingMeta::Above(
+                    crate::world_state::NativeAboveMeta {
+                        home: home_key("out-a"),
+                        latched: false,
+                    },
+                ),
             },
         );
         engine
@@ -10287,23 +10536,22 @@ fn staged_native_sticky_followup_uses_staged_gates_and_original_seq() {
                 pending: None,
                 spent: true,
                 disposition: AttemptOutcome::Applied,
-                sticky_meta: Some(crate::world_state::NativeStickyMeta {
-                    command_seq: Some(7),
-                    prior_saved: None,
-                    prior_restored_sticky: None,
-                    prior_restored_floats: false,
-                    prior_float: false,
-                    home: home.clone(),
-                    dest: home.clone(),
-                    requested: false,
-                    requested_save: IntentData::new(None, None),
-                    is_toggle_float_clear: false,
-                    followup_done: false,
-                }),
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: 0,
+                meta: crate::world_state::StateBindingMeta::Sticky(
+                    crate::world_state::NativeStickyMeta {
+                        command_seq: Some(7),
+                        prior_saved: None,
+                        prior_restored_sticky: None,
+                        prior_restored_floats: false,
+                        prior_float: false,
+                        home: home.clone(),
+                        dest: home.clone(),
+                        requested: false,
+                        requested_save: IntentData::new(None, None),
+                        is_toggle_float_clear: false,
+                        followup_done: false,
+                    },
+                ),
             },
         );
         (engine, v4report)
@@ -10315,8 +10563,7 @@ fn staged_native_sticky_followup_uses_staged_gates_and_original_seq() {
             .retained_states
             .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
             .expect("binding retained")
-            .sticky_meta
-            .as_ref()
+            .sticky_meta()
             .expect("sticky meta")
             .followup_done
     };
@@ -10357,11 +10604,7 @@ fn staged_native_sticky_followup_uses_staged_gates_and_original_seq() {
         .expect("binding retained");
     assert_eq!(binding.target.revision, 1);
     assert_eq!(
-        binding
-            .sticky_meta
-            .as_ref()
-            .expect("sticky meta")
-            .command_seq,
+        binding.sticky_meta().expect("sticky meta").command_seq,
         Some(7)
     );
 }
@@ -10416,23 +10659,22 @@ fn v4_staged_native_sticky_refused_proven_rolls_back_with_original_seq() {
                 pending: None,
                 spent: true,
                 disposition: AttemptOutcome::RefusedProven,
-                sticky_meta: Some(crate::world_state::NativeStickyMeta {
-                    command_seq: Some(7),
-                    prior_saved: None,
-                    prior_restored_sticky: None,
-                    prior_restored_floats: false,
-                    prior_float: false,
-                    home: home.clone(),
-                    dest: home.clone(),
-                    requested: true,
-                    requested_save: IntentData::new(Some(true), Some(false)),
-                    is_toggle_float_clear: false,
-                    followup_done: false,
-                }),
-                fullscreen_meta: None,
-                maximize_meta: None,
-                above_meta: None,
-                clear_meta: None,
+                issued_obs: 0,
+                meta: crate::world_state::StateBindingMeta::Sticky(
+                    crate::world_state::NativeStickyMeta {
+                        command_seq: Some(7),
+                        prior_saved: None,
+                        prior_restored_sticky: None,
+                        prior_restored_floats: false,
+                        prior_float: false,
+                        home: home.clone(),
+                        dest: home.clone(),
+                        requested: true,
+                        requested_save: IntentData::new(Some(true), Some(false)),
+                        is_toggle_float_clear: false,
+                        followup_done: false,
+                    },
+                ),
             },
         );
         engine
@@ -10452,7 +10694,7 @@ fn v4_staged_native_sticky_refused_proven_rolls_back_with_original_seq() {
     held.insert(home.clone());
     held_engine.tx(|tx| tx.run_native_sticky_followups(&held));
     let held_binding = binding_of(&held_engine);
-    assert!(!held_binding.sticky_meta.expect("meta").followup_done);
+    assert!(!held_binding.sticky_meta().expect("meta").followup_done);
     assert_eq!(
         held_engine
             .world
@@ -10470,7 +10712,7 @@ fn v4_staged_native_sticky_refused_proven_rolls_back_with_original_seq() {
         false;
     gapped_engine.tx(|tx| tx.run_native_sticky_followups(&BTreeSet::new()));
     let gapped_binding = binding_of(&gapped_engine);
-    assert!(!gapped_binding.sticky_meta.expect("meta").followup_done);
+    assert!(!gapped_binding.sticky_meta().expect("meta").followup_done);
     assert_eq!(
         gapped_engine
             .world
@@ -10485,7 +10727,7 @@ fn v4_staged_native_sticky_refused_proven_rolls_back_with_original_seq() {
     let mut engine = setup();
     engine.tx(|tx| tx.run_native_sticky_followups(&BTreeSet::new()));
     let binding = binding_of(&engine);
-    let meta = binding.sticky_meta.expect("meta");
+    let meta = binding.sticky_meta().expect("meta");
     assert!(meta.followup_done);
     assert!(!engine.world.intent.restored_sticky.contains_key(&win));
     assert!(!engine.world.intent.restored_floats.contains(&win));
@@ -10636,7 +10878,6 @@ fn staged_frame_clock_drives_suppression_and_burst() {
             source: None,
             output: OutputId("out-a".to_owned()),
             workspace: float_home,
-            ambiguous: false,
             pending: None,
         });
     let mut contra = staged.clone();
@@ -11305,6 +11546,31 @@ fn retained_creation_5a(minted_ms: u64) -> crate::world_engine::RetainedNativeCr
 }
 
 #[test]
+fn ambiguous_native_creation_survives_screen_hold_but_not_departure() {
+    let mut engine = engine_settle_host();
+    engine.world.workspace.mapping.insert(
+        "out-a".to_owned(),
+        vec!["ws-1".to_owned(), "ws-9".to_owned()],
+    );
+    let mut creation = retained_creation_5a(0);
+    creation.ambiguous = true;
+    engine.world.settlement.retained_creations.push(creation);
+
+    let mut held = v4_report(2, Vec::new(), Vec::new());
+    held.screens.clear();
+    held.held_screens.push(held_screen_row("out-a", 0));
+    stage_v4_ingested(&mut engine, &held);
+    engine.tx(|tx| tx.converge_native_pre());
+    assert_eq!(engine.world.settlement.retained_creations.len(), 1);
+
+    let mut departed = v4_report(3, Vec::new(), Vec::new());
+    departed.screens = vec![screen("out-b", 0)];
+    stage_v4_ingested(&mut engine, &departed);
+    engine.tx(|tx| tx.converge_native_pre());
+    assert!(engine.world.settlement.retained_creations.is_empty());
+}
+
+#[test]
 fn staged_native_creation_exact_tuple_clocks_and_first_receipt() {
     // Eligible positive: the exact-tuple Accepted attempt inside both
     // clocks latches pending, and the unconsumed creation still reads
@@ -11503,7 +11769,7 @@ fn staged_selection_native_proof_success_refusal_and_latched_hold() {
         "ws-1".to_owned(),
     );
     stage_native_5a(&mut engine, 2, vec![native_row("out-a")], Vec::new(), true);
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert_eq!(
         engine.world.settlement.switch_settled.len(),
         1,
@@ -11533,7 +11799,7 @@ fn staged_selection_native_proof_success_refusal_and_latched_hold() {
         "ws-1".to_owned(),
     );
     stage_native_5a(&mut engine, 2, vec![native_row("out-a")], Vec::new(), false);
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert!(
         engine.world.settlement.switch_settled.is_empty()
             && engine
@@ -11580,7 +11846,7 @@ fn staged_selection_native_proof_success_refusal_and_latched_hold() {
         vec![refused.clone()],
         true,
     );
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert_eq!(
         engine.world.settlement.switch_settled.len(),
         1,
@@ -11630,7 +11896,7 @@ fn staged_selection_native_proof_success_refusal_and_latched_hold() {
             .is_empty(),
         "wrong-tuple source row never latches"
     );
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert!(
         engine.world.settlement.switch_settled.is_empty()
             && engine
@@ -11700,7 +11966,7 @@ fn selection_native_proof_fresh_fallback_scans_past_unrelated_first_view() {
             .is_empty(),
         "no latched view"
     );
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert_eq!(
         engine.world.settlement.switch_settled.len(),
         1,
@@ -12416,7 +12682,7 @@ fn staged_selection_feedback_first_latch_across_restage() {
         true,
     );
     engine.tx(|tx| tx.settle_selection_feedback());
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert_eq!(
         engine.world.settlement.switch_settled.len(),
         1,
@@ -12462,7 +12728,7 @@ fn staged_selection_feedback_first_latch_across_restage() {
         true,
     );
     engine.tx(|tx| tx.settle_selection_feedback());
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert!(
         engine.world.settlement.switch_settled.is_empty(),
         "ambiguous original holds"
@@ -12481,7 +12747,7 @@ fn staged_selection_feedback_first_latch_across_restage() {
         true,
     );
     engine.tx(|tx| tx.settle_selection_feedback());
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert!(
         engine.world.settlement.switch_settled.is_empty(),
         "contradiction never upgrades"
@@ -12531,7 +12797,7 @@ fn staged_selection_feedback_first_latch_across_restage() {
         true,
     );
     control.tx(|tx| tx.settle_selection_feedback());
-    control.tx(|tx| tx.settle_selection_switch());
+    control.tx(|tx| tx.settle_selection_switch(None, None));
     assert_eq!(
         control.world.settlement.switch_settled.len(),
         1,
@@ -12557,7 +12823,7 @@ fn staged_selection_feedback_first_latch_across_restage() {
         true,
     );
     engine.tx(|tx| tx.settle_selection_feedback());
-    engine.tx(|tx| tx.settle_selection_switch());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
     assert_eq!(
         engine.world.settlement.switch_settled.len(),
         1,
@@ -13712,6 +13978,7 @@ fn settle_policy_hold_ignores_value_without_capability() {
         migration_selection_rev: None,
         pending_member: None,
         member_predecessors: Vec::new(),
+        predecessor_overflowed: false,
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
@@ -14286,6 +14553,7 @@ fn publish_v4_projects_explicit_refill_parent_for_unrelated_opaque_ids() {
             migration_selection_rev: None,
             pending_member: None,
             member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,

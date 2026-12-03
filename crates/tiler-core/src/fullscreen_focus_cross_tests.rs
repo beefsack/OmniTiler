@@ -1326,7 +1326,7 @@ fn assert_no_native_focus_writes(
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "focus navigation must not mint native clears ({dir})"
     );
 }
@@ -1635,7 +1635,7 @@ fn fullscreen_origin_tiled_no_adjacent_retains() {
                 .settlement
                 .retained_states
                 .values()
-                .any(|b| b.clear_meta.is_some()),
+                .any(|b| b.clear_meta().is_some()),
             "no adjacent output mints no native clear ({dir})"
         );
     }

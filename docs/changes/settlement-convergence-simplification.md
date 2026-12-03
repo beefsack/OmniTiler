@@ -16,6 +16,30 @@ Authority and related records:
 - [docs/porting/world-contract.md](../porting/world-contract.md)
 - Live KDE send-follow stall evidence: [docs/changes/protocol-wire-live-smoke.md](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/protocol-wire-live-smoke.md#open-finding-no-terminal-for-a-successful-sendfollow)
 
+## Implementation evidence
+
+- Before the fix, the rapid-send regression retained a ninth predecessor.
+  The post-fix tests also exercise overflow across distinct destinations,
+  the fence with an empty retained list, reset on latest consumption, and
+  proven non-write pruning.
+- In private KWin, three fixture windows joined one-to-one by sentinel and
+  PID. Numbered selections in both directions produced `complete/proven`
+  for their exact operations. The fixture-only `dev-skip-world-reply`
+  control dropped the send-follow issuing publication; a later publication
+  applied its member write. Native readback showed the mover arrived and
+  was visible/foreground, but no `complete/proven` terminal arrived for
+  that send-follow operation. This is separate from offline fault-latch
+  proofs; no synthetic capture entered the live broker.
+- With the fix, the same private KWin fixture dropped the send-follow
+  issuing publication at revision 11. Revision 12 applied one correlated
+  member move; the next capture at revision 13 published `complete` with
+  focus `proven`, no failed members, and no fallback. Native membership,
+  visibility, and foreground readbacks joined the same fixture lifetimes.
+- The KDE capture row has `visibility.visible:null` for an unminimized,
+  unhidden window absent a shown witness. The companion capture change must
+  obtain positive shown proof for frozen `afterShown` members without
+  mistaking membership or a false `hidden` flag for native visibility.
+
 ---
 
 ## 1. Complete Field-by-Field Audit of `SettlementState`

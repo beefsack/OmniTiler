@@ -745,7 +745,6 @@ fn float_echo_fallback_survives_clockless_watermark_advance() {
             source: Some(source),
             output: OutputId("out-1".to_owned()),
             workspace: "1".to_owned(),
-            ambiguous: false,
             pending: None,
         });
     accepted(

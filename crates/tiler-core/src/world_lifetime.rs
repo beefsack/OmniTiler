@@ -234,7 +234,7 @@ impl WorldTransaction<'_> {
                 .iter()
                 .cloned()
                 .collect();
-            let dropped_ops = &mut self.world.settlement.staged_dropped_operations;
+            let dropped_ops = &mut self.scratch.staged_dropped_operations;
             self.world
                 .settlement
                 .operation_settled
@@ -281,7 +281,7 @@ impl WorldTransaction<'_> {
                 .filter(|win| self.world.engine_knows_window_any(win))
                 .cloned()
                 .collect();
-            let dropped_ops = &mut self.world.settlement.staged_dropped_operations;
+            let dropped_ops = &mut self.scratch.staged_dropped_operations;
             self.world
                 .settlement
                 .operation_settled
@@ -316,7 +316,7 @@ impl WorldTransaction<'_> {
                         .map(|held| held.output.clone()),
                 )
                 .collect();
-            let dropped_switches = &mut self.world.settlement.staged_dropped_switches;
+            let dropped_switches = &mut self.scratch.staged_dropped_switches;
             self.world
                 .settlement
                 .switch_settled

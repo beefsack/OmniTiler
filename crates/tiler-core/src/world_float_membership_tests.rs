@@ -1295,7 +1295,7 @@ fn hints_null_float_move_refuses_without_side_effects() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "no clear kickoff: {:?}",
         engine.world.settlement.retained_states
     );
@@ -1362,7 +1362,7 @@ fn hints_null_float_move_refuses_without_side_effects() {
             .settlement
             .retained_states
             .values()
-            .any(|b| b.clear_meta.is_some()),
+            .any(|b| b.clear_meta().is_some()),
         "no clear kickoff: {:?}",
         cleared_engine.world.settlement.retained_states
     );
