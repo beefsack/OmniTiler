@@ -2888,9 +2888,9 @@ ShortcutReconciler::ShortcutReconciler(ShortcutStore *store, ClearedActionsStore
 {
 }
 
-ShortcutStore *createLiveShortcutStore()
+std::unique_ptr<ShortcutStore> createLiveShortcutStore()
 {
-    return new KGlobalAccelStore;
+    return std::make_unique<KGlobalAccelStore>();
 }
 
 namespace
@@ -3028,9 +3028,9 @@ bool KConfigClearedActions::clear(QString *error)
     return true;
 }
 
-ClearedActionsStore *createLiveClearedActionsStore(const QString &filePath)
+std::unique_ptr<ClearedActionsStore> createLiveClearedActionsStore(const QString &filePath)
 {
-    return new KConfigClearedActions(filePath);
+    return std::make_unique<KConfigClearedActions>(filePath);
 }
 
 QString defaultClearedActionsPath()

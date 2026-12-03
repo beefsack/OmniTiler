@@ -11,6 +11,7 @@
 #include <QVariant>
 
 #include <functional>
+#include <memory>
 
 // Exact (ai)/a(ai) framing for QKeySequence/QSet<QKeySequence>> matching the
 // KF6 KGlobalAccel encoding: each sequence is a struct holding exactly four
@@ -1175,8 +1176,8 @@ private:
 
 // Live backend factories for KCM integration. The KCM calls only these and
 // the allowlisted reconciler API; no other identities are exposed here.
-ShortcutStore *createLiveShortcutStore();
-ClearedActionsStore *createLiveClearedActionsStore(const QString &filePath);
+std::unique_ptr<ShortcutStore> createLiveShortcutStore();
+std::unique_ptr<ClearedActionsStore> createLiveClearedActionsStore(const QString &filePath);
 // Host-independent project config path (GenericConfigLocation,
 // project-owned) for the durable cleared-ID list.
 QString defaultClearedActionsPath();

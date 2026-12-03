@@ -150,12 +150,12 @@ UnifiedSettingsModule::UnifiedSettingsModule(QObject *parent, const KPluginMetaD
     connect(m_ui.outerGapSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this,
             &UnifiedSettingsModule::updateScriptState);
 
-    m_liveShortcutStore.reset(createLiveShortcutStore());
+    m_liveShortcutStore = createLiveShortcutStore();
     m_shortcutStore = m_liveShortcutStore.get();
     // Project-owned cleared-actions config only. Constructing the
     // backends writes nothing. Opening, refreshing, previewing,
     // or cancelling never writes config.
-    m_liveClearedStore.reset(createLiveClearedActionsStore(defaultClearedActionsPath()));
+    m_liveClearedStore = createLiveClearedActionsStore(defaultClearedActionsPath());
     m_clearedStore = m_liveClearedStore.get();
     // Static catalogs are read-only after first construction: touch them on
     // the UI thread before the worker can, so no first-use race remains.

@@ -4265,9 +4265,8 @@ void clearedPathIsNewAndAbsolute()
     CHECK(QDir::isAbsolutePath(path));
     CHECK(path.endsWith(QStringLiteral("shortcut-clearedrc")));
     CHECK(path.contains(QStringLiteral("omnitiler")));
-    ClearedActionsStore *live = createLiveClearedActionsStore(path);
+    const auto live = createLiveClearedActionsStore(path);
     CHECK(live != nullptr);
-    delete live;
 }
 
 // Full-catalog quiet state: every catalog project at its canonical chord
