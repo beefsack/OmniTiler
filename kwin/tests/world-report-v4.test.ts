@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { captureWorldObservation } from "../src/world-observe";
 import { FocusChangesTracker, MAX_FOCUS_CHANGES, type FocusChanges } from "../src/world-focus-changes";
 import { buildWorldReportV4InnerJson, deriveLocalFrameWitness, encodeV4String } from "../src/world-report";
-import { mapNativePid } from "../src/world-connection";
+import { ABSENT_PROCESS_ID_TOKEN, mapNativePid } from "../src/world-connection";
 
 function makeDesk(id: string) {
     return { id };
@@ -430,10 +430,10 @@ describe("v4 canonical string writer", () => {
 });
 
 describe("v4 pid mapping", () => {
-    it("maps -1 to the own token, positives to decimal text, others to null", () => {
+    it("maps -1 to the own token, 0 to the absent token, positives to decimal text, others to null", () => {
         assert.equal(mapNativePid(-1), "kwin-internal");
+        assert.equal(mapNativePid(0), ABSENT_PROCESS_ID_TOKEN);
         assert.equal(mapNativePid(1234), "1234");
-        assert.equal(mapNativePid(0), null);
         assert.equal(mapNativePid(-2), null);
         assert.equal(mapNativePid(Number.NaN), null);
         assert.equal(mapNativePid("1234"), null);
@@ -582,6 +582,14 @@ describe("v4 inner report shape", () => {
         assert.equal(row["type"], "dialog");
         assert.equal(row["processId"], "kwin-internal");
         assert.equal(row["owner"], null);
+    });
+
+    it("serializes the window-only absent token for native zero pid", () => {
+        const absent = makeWin({ internalId: "win-absent", pid: 0 });
+        const { json, value } = buildInner(makeSurface([absent]));
+        const row = (value["windows"] as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
+        assert.equal(row["processId"], ABSENT_PROCESS_ID_TOKEN);
+        assert.ok(json.includes(`"processId":"${ABSENT_PROCESS_ID_TOKEN}"`));
     });
 
     it("fails closed on a closed id that overlaps a live lifetime", () => {

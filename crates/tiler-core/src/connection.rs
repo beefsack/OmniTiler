@@ -184,11 +184,12 @@ impl ApplicationIdentity {
             && (unavailable.contains(&FactName::ProcessId) == self.process_id.is_none())
     }
 
-    /// Grammar gate for carried identity text. This is the single source
+    /// Grammar gate for carried own identity text. This is the single source
     /// the strict wire codec calls: `appId`/`executable` accept any
     /// non-empty text within the metadata bound without NUL, while
-    /// `processId` lives in the opaque Id namespace. Nulls carry no text
-    /// and always pass; support coupling stays in [`Self::support_consistent`].
+    /// `processId` lives in the opaque Id namespace minus the window-only
+    /// [`ABSENT_PROCESS_ID`] token. Nulls carry no text and always pass;
+    /// support coupling stays in [`Self::support_consistent`].
     #[must_use]
     pub fn grammar_valid(&self) -> bool {
         self.app_id.as_deref().is_none_or(valid_identity_text)
@@ -196,7 +197,7 @@ impl ApplicationIdentity {
             && self
                 .process_id
                 .as_deref()
-                .is_none_or(valid_process_identity_text)
+                .is_none_or(valid_own_process_identity_text)
     }
 }
 
@@ -209,12 +210,29 @@ pub fn valid_identity_text(value: &str) -> bool {
         && !value.contains('\0')
 }
 
-/// Carried `processId` grammar shared with the wire codec: the existing
-/// opaque Id namespace, never a JSON number on the wire and never inferred
-/// from executable/appId/class.
+/// Carried window `processId` grammar shared with the wire codec: the
+/// existing opaque Id namespace, unchanged (the reserved
+/// [`ABSENT_PROCESS_ID`] token is already an opaque Id), never a JSON
+/// number on the wire and never inferred from executable/appId/class.
 #[must_use]
 pub fn valid_process_identity_text(value: &str) -> bool {
     crate::bounds::is_opaque_id(value)
+}
+
+/// Window-only process identity token for a native PID known to be absent
+/// or incomparable (for example a sandboxed client). It is not a process
+/// identity: it never equals a valid own identity, so a window carrying it
+/// is known-not-own and neither excludes nor holds by itself. A supported
+/// but merely unreadable PID remains null and holds; declaring
+/// `ProcessId` unavailable still requires the null.
+pub const ABSENT_PROCESS_ID: &str = "pid-absent";
+
+/// Carried own `processId` grammar shared with the wire codec: the opaque
+/// Id namespace minus the window-only [`ABSENT_PROCESS_ID`] token. Own
+/// identity can never be known-absent.
+#[must_use]
+pub fn valid_own_process_identity_text(value: &str) -> bool {
+    value != ABSENT_PROCESS_ID && valid_process_identity_text(value)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -33,6 +33,13 @@ export const WORLD_CONNECTION_VERSION = 4;
 // native decimal PID without ever colliding with one.
 export const OWN_PROCESS_ID_TOKEN = "kwin-internal";
 
+// Window-only process identity token for a native PID known to be absent
+// or incomparable (KWin's exact zero pid). Mirrors ABSENT_PROCESS_ID in
+// crates/tiler-core/src/connection.rs; keep both spellings identical. It
+// is never own identity: core treats it as known-not-own, so the row
+// neither excludes nor holds by itself.
+export const ABSENT_PROCESS_ID_TOKEN = "pid-absent";
+
 // Closed FactName catalog in contract order. Unavailable facts ride unique
 // and in this order; unknown names refuse.
 export const FACT_NAME_CATALOG: ReadonlyArray<string> = [
@@ -149,10 +156,13 @@ export function ownApplicationIdentity(): KwinApplicationIdentity {
 // carried v4 processId text in the opaque Id namespace. The native -1 is
 // the KWin base-class value inherited by InternalWindows (own internals,
 // verified at both pins): it maps to the own token so the core own-process
-// exclusion holds. Real positive client PIDs ride as decimal Id text.
-// Zero, other non-positive values, non-integers, and unreadables carry
-// null (supported-but-unreadable holds only the dependent row, never a
-// fabricated negative). Never substitutes appId/resourceClass text.
+// exclusion holds. Exact native zero is the no-PID/absent value and maps
+// to the window-only absent token, which core treats as known-not-own
+// instead of a supported-but-unreadable null. Real positive client PIDs
+// ride as decimal Id text. Other negative values, non-integers, and
+// unreadables carry null (supported-but-unreadable holds only the
+// dependent row, never a fabricated negative). Never substitutes
+// appId/resourceClass text.
 export function mapNativePid(value: unknown): string | null {
     if (typeof value !== "number" || !Number.isInteger(value)) {
         return null;
@@ -160,7 +170,10 @@ export function mapNativePid(value: unknown): string | null {
     if (value === -1) {
         return OWN_PROCESS_ID_TOKEN;
     }
-    if (value <= 0) {
+    if (value === 0) {
+        return ABSENT_PROCESS_ID_TOKEN;
+    }
+    if (value < 0) {
         return null;
     }
     const text = String(value);

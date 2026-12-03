@@ -4117,6 +4117,29 @@ fn bad_process_grammar_holds_with_invalid_kind_parity() {
 }
 
 #[test]
+fn window_absent_process_token_round_trips_as_carried_identity_text() {
+    // `pid-absent` is a valid window fact in the carried Id namespace.
+    // The protocol decoder accepts it without a hold and canonical
+    // re-encoding preserves the exact token.
+    let mut value: serde_json::Value = serde_json::from_str(&one_window_request()).expect("valid");
+    value["windows"][0]["processId"] = serde_json::json!(tiler_core::connection::ABSENT_PROCESS_ID);
+    let decoded = decode_report_v4(&value.to_string()).expect("absent token decodes");
+    assert!(decoded.report.held_windows.is_empty());
+    assert_eq!(decoded.report.windows.len(), 1);
+    assert_eq!(
+        decoded.report.windows[0].process_id.as_deref(),
+        Some(tiler_core::connection::ABSENT_PROCESS_ID)
+    );
+    let encoded = tiler_protocol::world_protocol::encode_report_v4(&decoded)
+        .expect("absent token re-encodes");
+    let reparsed: serde_json::Value = serde_json::from_str(&encoded).expect("canonical json");
+    assert_eq!(
+        reparsed["windows"][0]["processId"],
+        serde_json::json!(tiler_core::connection::ABSENT_PROCESS_ID)
+    );
+}
+
+#[test]
 fn masked_owner_with_overbound_refuses_decoder() {
     // A hold cause (retired key) must not mask a bad owner reference.
     let mut value: serde_json::Value = serde_json::from_str(&one_window_request()).expect("valid");

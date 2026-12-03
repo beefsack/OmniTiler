@@ -347,8 +347,9 @@ fn typed_handshake(identity: ApplicationIdentity, caps: HostCapabilities) -> Han
 #[test]
 fn handshake_refuses_ill_formed_identity_text_without_binding() {
     // Grammar gate mirrors the strict wire codec: empty, NUL-bearing, or
-    // overbound appId/executable text and non-opaque processId spellings
-    // refuse before any generation is minted or state mutates.
+    // overbound appId/executable text, non-opaque processId spellings, and
+    // the window-only absent token as own identity refuse before any
+    // generation is minted or state mutates.
     let overlong_text = "x".repeat(4097);
     let overlong_pid = "x".repeat(129);
     let bad_identities = [
@@ -396,6 +397,11 @@ fn handshake_refuses_ill_formed_identity_text_without_binding() {
             app_id: None,
             executable: Some("example".into()),
             process_id: Some(overlong_pid),
+        },
+        ApplicationIdentity {
+            app_id: None,
+            executable: Some("example".into()),
+            process_id: Some(ABSENT_PROCESS_ID.into()),
         },
     ];
     for identity in bad_identities {
@@ -994,6 +1000,94 @@ fn supported_null_process_holds_only_dependent_row_while_unavailable_admits() {
         "no window hold once unavailable: {:?}",
         admitted.diagnostics
     );
+}
+
+#[test]
+fn absent_process_token_is_known_not_own_and_never_holds() {
+    // The window-only absent token is not a process identity: against a
+    // known own process it is known-not-own, so the row tiles ordinarily
+    // instead of excluding as own or holding as unreadable. Known equality
+    // still excludes in the same report.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let reply = accepted_reply(
+        &mut engine,
+        &identity_report(
+            1,
+            vec![
+                identity_fact(
+                    "win-absent",
+                    None,
+                    Some("test-own-executable"),
+                    Some(ABSENT_PROCESS_ID),
+                    "Synthetic",
+                ),
+                identity_fact(
+                    "win-own",
+                    None,
+                    Some("test-own-executable"),
+                    Some("test-own-pid"),
+                    "Synthetic",
+                ),
+            ],
+        ),
+    );
+    assert!(reply.ready);
+    let controlled = controlled_lifetimes(&reply);
+    assert!(
+        controlled.contains(&"win-absent".to_owned()),
+        "absent token is known not own and never holds: {controlled:?}"
+    );
+    assert!(
+        !reply
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.row == RowDiagnosticLane::Window
+                && diagnostic.id.as_deref() == Some("win-absent")),
+        "absent token mints no hold diagnostic: {:?}",
+        reply.diagnostics
+    );
+    assert!(
+        !reply.windows.iter().any(|row| row.lifetime.0 == "win-own"),
+        "known own equality still excludes: {:?}",
+        reply.windows
+    );
+    let members = engine.logical_members_all();
+    assert!(
+        members.iter().any(|member| member.0 == "win-absent"),
+        "absent token row is homed: {members:?}"
+    );
+    assert!(
+        !members.iter().any(|member| member.0 == "win-own"),
+        "own row is never homed: {members:?}"
+    );
+}
+
+#[test]
+fn unavailable_process_id_still_requires_null_for_absent_token() {
+    use crate::world_report::RowDiagnosticKind;
+    // The absent token is a non-null captured value like any other: a
+    // connection declaring ProcessId unavailable rejects it as a
+    // conflicting fact (null is the only admissible unavailability
+    // spelling). Grading is unchanged; this locks the token in that rule.
+    let token_row = identity_fact(
+        "win-absent",
+        None,
+        Some("test-own-executable"),
+        Some(ABSENT_PROCESS_ID),
+        "Synthetic",
+    );
+    let mut base = report(1, true);
+    base.windows = vec![token_row];
+    let graded = grade_conflicting_windows(&base, &[FactName::ProcessId], true, true)
+        .expect("absent token contradicts unavailable processId");
+    assert!(graded.windows.is_empty());
+    assert_eq!(graded.held_windows.len(), 1);
+    let held = &graded.held_windows[0];
+    assert_eq!(held.window.0, "win-absent");
+    assert_eq!(held.kind, RowDiagnosticKind::ConflictingFact);
+    let diagnostic = held.diagnostic.as_ref().expect("scoped diagnostic");
+    assert_eq!(diagnostic.kind, RowDiagnosticKind::ConflictingFact);
+    assert_eq!(diagnostic.row, RowDiagnosticLane::Window);
 }
 
 #[test]

@@ -38,9 +38,10 @@
 //! generic-XAML windows are not excluded by resemblance. Activation policy
 //! `accessory`/`prohibited` refuses; a nonordinary (nonzero) layer refuses
 //! only after the recognized float exceptions. Process identity excludes
-//! only on known equality with this connection's own process id; a
-//! separate process of the same executable is never excluded by identity
-//! alone, and Settings is ordinary on every platform.
+//! only on known equality with this connection's own process id; the
+//! window-only absent token is known-not-own and neither excludes nor
+//! holds by itself, a separate process of the same executable is never
+//! excluded by identity alone, and Settings is ordinary on every platform.
 
 use crate::connection::FactName;
 use crate::size_hints::{FixedSizePredicate, is_fixed_size_with};
@@ -140,8 +141,9 @@ pub struct ClassifiedWindow {
     pub(crate) hold_for_missing_detached_home: bool,
     /// Membership refusal: never a tile or float member.
     pub excluded: bool,
-    /// Own-process window: known process equality with this connection.
-    /// The engine drops these facts before closes.
+    /// Own-process window: known process equality with this connection
+    /// (the window-only absent token is never equality). The engine drops
+    /// these facts before closes.
     pub own_excluded: bool,
     /// Generic-XAML shell-host surface signal. Separate from membership
     /// and fit: never tiled, floated, or excluded by this flag. The
@@ -234,16 +236,22 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
         (input.native_sticky_supported && fact.sticky == Some(true)) || input.semantic_sticky;
     let hidden = fact.minimized == Some(true) || fact.host_hidden == Some(true);
 
-    // Own-process exclusion needs known equality on both sides; a
-    // supported-but-unreadable window process id holds instead.
-    let own_known = input.own_process_id.is_some();
-    let process_supported = !skipped(FactName::ProcessId);
-    let own_excluded = own_known
-        && process_supported
-        && fact
-            .process_id
-            .as_deref()
-            .is_some_and(|pid| input.own_process_id.is_some_and(|own| own == pid));
+    // One process-identity decision: unavailable skips the rule, known
+    // equality excludes, the window-only absent token is known-not-own
+    // (never excluding or holding by itself), and a supported null with a
+    // known own identity holds.
+    let (own_excluded, process_hold) = match (
+        skipped(FactName::ProcessId),
+        input.own_process_id,
+        fact.process_id.as_deref(),
+    ) {
+        (true, _, _) | (false, None, _) => (false, false),
+        (false, Some(own), Some(pid)) => (
+            pid != crate::connection::ABSENT_PROCESS_ID && own == pid,
+            false,
+        ),
+        (false, Some(_), None) => (false, true),
+    };
 
     // Nullable predicate states for the membership gates.
     let managed = PredicateState::resolve(fact.managed, FactName::Managed, unavailable);
@@ -468,9 +476,7 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     }
     // Supported-but-unreadable process identity holds: own-exclusion
     // cannot be decided.
-    if process_supported && own_known && fact.process_id.is_none() {
-        hold = true;
-    }
+    hold |= process_hold;
 
     if hold {
         return ClassifiedWindow {

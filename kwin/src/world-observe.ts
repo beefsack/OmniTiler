@@ -138,10 +138,10 @@ export interface RawWindowFact {
     // `m_hiddenByShowDesktop`, off-desktop, Activity, or minimized state).
     hidden: boolean;
     // v4 native-fact projection (mechanical reads, never verdicts). The
-    // strict v4 report carries these directly; absent/unreadable string
-    // and pid facts ride null (supported-but-unreadable), never invented
-    // values. resizable/above/below ride null when unreadable so
-    // incomplete fakes hold narrowly instead of clearing the lane.
+    // strict v4 report carries these directly. Unreadable facts ride null;
+    // a known absent PID carries the window-only token from mapNativePid.
+    // Unreadable resizable/above/below facts stay null so incomplete fakes
+    // hold narrowly instead of clearing the lane.
     rectV4: { x: number; y: number; w: number; h: number };
     hintsV4: { minW: number | null; minH: number | null; maxW: number | null; maxH: number | null };
     // Single enumerated homing desktop id, or null when the membership is

@@ -734,6 +734,19 @@ fn process_id_rejects_wrong_type_and_non_opaque_values() {
         Some("4242")
     );
     assert_eq!(encode_handshake_request(&request).unwrap(), decimal);
+    // The window-only absent token is opaque but invalid as own identity:
+    // it refuses through the same identity-field path as other bad text.
+    let absent = valid.replace(
+        "\"processId\":\"pid-own-1\"",
+        &format!(
+            "\"processId\":{}",
+            encode_json_string(tiler_core::connection::ABSENT_PROCESS_ID)
+        ),
+    );
+    assert_eq!(
+        decode_handshake_request(&absent),
+        Err(CodecError("identity"))
+    );
 }
 
 #[test]

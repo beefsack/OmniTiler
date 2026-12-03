@@ -167,13 +167,14 @@ fn scalar_identity(v: &Value) -> Result<Option<String>, CodecError> {
 /// Nullable native owning-process identity in the existing opaque Id
 /// namespace (session-local exact comparison, bound to the handshake
 /// lifetime): null when unavailable, otherwise a non-empty bounded opaque
-/// token. Never a JSON number and never inferred from executable/appId.
+/// token other than the window-only absent token. Never a JSON number and
+/// never inferred from executable/appId.
 fn process_identity(v: &Value) -> Result<Option<String>, CodecError> {
     if v.is_null() {
         return Ok(None);
     }
     let s = strv(v)?;
-    if !valid_process_identity_text(s) {
+    if !valid_own_process_identity_text(s) {
         return Err(CodecError("identity"));
     }
     Ok(Some(s.to_owned()))

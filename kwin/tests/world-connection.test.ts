@@ -11,6 +11,7 @@ import { startWorldAdapterEntry, WAIT_HOST_DEADLINE_MS } from "../src/world-entr
 import { WorldBridge } from "./world-producer-harness";
 import { isOpaqueId } from "../src/world-seq";
 import {
+    ABSENT_PROCESS_ID_TOKEN,
     KWIN_UNAVAILABLE_FACTS,
     OWN_PROCESS_ID_TOKEN,
     buildHandshakeRequest,
@@ -347,14 +348,16 @@ describe("v4 connection codecs (handshake + settings)", () => {
         );
     });
 
-    it("native pid maps -1 to the own token, positives to decimal Id text, else null", () => {
+    it("native pid maps -1 to the own token, 0 to the absent token, positives to decimal Id text, else null", () => {
         assert.equal(mapNativePid(-1), OWN_PROCESS_ID_TOKEN);
+        assert.equal(mapNativePid(0), ABSENT_PROCESS_ID_TOKEN);
         assert.equal(mapNativePid(1), "1");
         assert.equal(mapNativePid(4194304), "4194304");
-        for (const bad of [0, -2, 1.5, Number.NaN, "12", null, undefined, {}, []]) {
+        for (const bad of [-2, 1.5, Number.NaN, "12", null, undefined, {}, []]) {
             assert.equal(mapNativePid(bad), null);
         }
         assert.ok(isOpaqueId(mapNativePid(-1) as string));
+        assert.ok(isOpaqueId(mapNativePid(0) as string));
         assert.ok(isOpaqueId(mapNativePid(42) as string));
     });
 });
