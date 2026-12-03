@@ -2,11 +2,12 @@
 //
 // Protocol: docs/changes/gaming-verification-protocol.md section 2.1 and
 // docs/decisions/gaming.md. The scan is LEXICAL, not a semantic proof: it
-// strips comments and string literals, looks for the exact blocked API names
-// at whole-token boundaries, and checks the narrow allowlist sites. Dynamic
-// loading by computed names, function pointers, aliases, macro expansion,
-// reassigned wrapper parameters and transitive call graphs are outside this
-// guardrail.
+// strips comments, literal text and JS/TS regex literals (retaining string
+// values for literal rules and scanning template substitutions as code),
+// looks for the exact blocked API names at whole-token boundaries, and checks
+// the narrow allowlist sites. Dynamic loading by computed names, function
+// pointers, aliases, macro expansion, reassigned wrapper parameters and
+// transitive call graphs are outside this guardrail.
 //
 // Narrow argument checks where a bare name is not enough:
 // - OpenProcess: only process.rs, and only PROCESS_QUERY_LIMITED_INFORMATION
@@ -83,9 +84,10 @@ function id(text, extra = {}) {
 }
 
 // `call` matches only call expressions (not imports/definitions/reexports).
-// `literal` additionally matches an exact string literal whose value equals
-// the pattern; this covers runtime lookup/path/env literals without matching
-// incidental prose inside a longer format/error string.
+// `literal` additionally matches a runtime string value: an exact
+// C/byte-string value (after NUL termination), an absolute-path basename, an
+// env assignment name, or the first word of a command for `command: true`
+// executable patterns. Near-words inside ordinary prose stay unmatched.
 export const RULES = [
   {
     id: "process-memory-injection",
@@ -109,6 +111,8 @@ export const RULES = [
       "LoadLibraryA",
       "LoadLibraryW",
       "LoadLibraryEx",
+      "LoadLibraryExA",
+      "LoadLibraryExW",
       "DetourAttach",
       "MH_CreateHook",
     ].map((text) => id(text)),
@@ -128,7 +132,7 @@ export const RULES = [
       "NSAppleScript",
     ].map((text) => id(text)).concat([
       id("DYLD_INSERT_LIBRARIES", { literal: true }),
-      id("osascript", { literal: true }),
+      id("osascript", { literal: true, command: true }),
     ]),
   },
   {
@@ -142,8 +146,8 @@ export const RULES = [
     ].map((text) => id(text)).concat([
       id("/dev/uinput", { literal: true }),
       id("uinput", { literal: true }),
-      id("ydotool", { literal: true }),
-      id("xdotool", { literal: true }),
+      id("ydotool", { literal: true, command: true }),
+      id("xdotool", { literal: true, command: true }),
       id("LD_PRELOAD", { literal: true }),
     ]),
   },
@@ -311,8 +315,26 @@ function decodeEscapes(value) {
   });
 }
 
-function literalMatches(value, pattern) {
-  return value === pattern || decodeEscapes(value) === pattern;
+function stripCString(value) {
+  const nul = value.indexOf("\0");
+  return nul < 0 ? value : value.slice(0, nul);
+}
+
+// A literal is an exact value, an absolute path basename, a command's first
+// word (only for executable patterns), or an env assignment name. This keeps
+// command strings and NUL-terminated C/byte strings visible without matching
+// near-words inside prose.
+function literalTokenMatches(value, pattern) {
+  const text = stripCString(decodeEscapes(value));
+  if (text === pattern.text) return true;
+  if (pattern.text.includes("/")) return false;
+
+  const command = text.trimStart().split(/\s+/, 1)[0];
+  if (!command) return false;
+  const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(command);
+  if (assignment && assignment[1] === pattern.text) return true;
+  if (command.startsWith("/") && path.posix.basename(command) === pattern.text) return true;
+  return pattern.command === true && command === pattern.text;
 }
 
 // Rust raw string opener at `i`: r"..." / r#"..."# / br"..." / cr"..."#.
@@ -408,8 +430,245 @@ function matchCppChar(text, i) {
   return j + 1;
 }
 
+const JS_REGEX_PRECEDING_WORDS = new Set([
+  "await",
+  "case",
+  "delete",
+  "do",
+  "else",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
+
+const JS_CONTROL_HEADER_WORDS = new Set(["catch", "for", "if", "switch", "while", "with"]);
+
+function isJsIdentifierStart(c) {
+  return c !== undefined && /[A-Za-z_$]/.test(c);
+}
+
+function isJsIdentifierPart(c) {
+  return c !== undefined && /[A-Za-z0-9_$]/.test(c);
+}
+
+function jsTokenAllowsRegex(previous) {
+  if (!previous) return true;
+  if (previous.kind === "value" || previous.kind === "number") return false;
+  if (previous.kind === "word") return JS_REGEX_PRECEDING_WORDS.has(previous.text);
+  return true;
+}
+
+// JS/TS regex literal beginning at `start`; null when it is not closed on the
+// same line, in which case the slash is left as ordinary code.
+function matchJsRegex(text, start) {
+  let i = start + 1;
+  let inClass = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "\n" || c === "\r") return null;
+    if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) {
+      i += 1;
+      while (i < text.length && /[A-Za-z]/.test(text[i])) i += 1;
+      return { end: i };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+// Mask a backtick template while leaving ${...} expressions as code, so calls
+// and literals inside substitutions are scanned. Nested templates recurse.
+function maskJsTemplate(text, start, literals) {
+  const pieces = [];
+  let chunkStart = start;
+  let i = start + 1;
+  let hasSubstitution = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "`") {
+      pieces.push(blankSpan(text, chunkStart, i + 1));
+      if (!hasSubstitution) {
+        // Only a template with no substitution is one exact runtime string.
+        literals.push({ start, end: i + 1, value: text.slice(start + 1, i) });
+      }
+      return { end: i + 1, masked: pieces.join("") };
+    }
+    if (c === "$" && text[i + 1] === "{") {
+      hasSubstitution = true;
+      pieces.push(blankSpan(text, chunkStart, i));
+      pieces.push(text.slice(i, i + 2));
+      const expression = lexJsCode(text, i + 2, true, literals);
+      pieces.push(expression.code);
+      pieces.push("}");
+      i = expression.end + 1;
+      chunkStart = i;
+      continue;
+    }
+    i += 1;
+  }
+  throw new ScanError("unterminated template literal");
+}
+
+// Mask comments, strings, templates and regex literals in JS/TS code while
+// preserving offsets. In substitution mode it stops at the balancing `}`.
+function lexJsCode(text, start, stopAtClosingBrace, literals) {
+  const pieces = [];
+  let last = start;
+  let i = start;
+  let braces = 0;
+  let previous = null;
+  const parenContexts = [];
+
+  const blankTo = (end) => {
+    pieces.push(text.slice(last, i));
+    pieces.push(blankSpan(text, i, end));
+    last = end;
+    i = end;
+  };
+
+  while (i < text.length) {
+    const c = text[i];
+    const next = text[i + 1];
+
+    if (c === "/" && next === "/") {
+      const newline = text.indexOf("\n", i + 2);
+      blankTo(newline < 0 ? text.length : newline);
+      continue;
+    }
+
+    if (c === "/" && next === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close < 0) throw new ScanError("unterminated block comment");
+      blankTo(close + 2);
+      continue;
+    }
+
+    if (c === '"' || c === "'") {
+      const start = i;
+      const value = matchQuotedString(text, i, c, false);
+      blankTo(value.end);
+      literals.push({ start, end: value.end, value: value.value });
+      previous = { kind: "value" };
+      continue;
+    }
+
+    if (c === "`") {
+      const value = maskJsTemplate(text, i, literals);
+      pieces.push(text.slice(last, i));
+      pieces.push(value.masked);
+      last = value.end;
+      i = value.end;
+      previous = { kind: "value" };
+      continue;
+    }
+
+    // `</` is a JSX closing tag, not a regex; division after a value-like
+    // token also stays code so identifiers in it remain scannable.
+    const previousIsLessThan =
+      previous !== null && previous.kind === "punct" && previous.text === "<";
+    if (c === "/" && !previousIsLessThan && jsTokenAllowsRegex(previous)) {
+      const regex = matchJsRegex(text, i);
+      if (regex) {
+        blankTo(regex.end);
+        previous = { kind: "value" };
+        continue;
+      }
+    }
+
+    if (stopAtClosingBrace) {
+      if (c === "{") braces += 1;
+      else if (c === "}") {
+        if (braces === 0) {
+          pieces.push(text.slice(last, i));
+          return { code: pieces.join(""), end: i };
+        }
+        braces -= 1;
+      }
+    }
+
+    if (/\s/.test(c)) {
+      i += 1;
+      continue;
+    }
+
+    if (isJsIdentifierStart(c)) {
+      let j = i + 1;
+      while (j < text.length && isJsIdentifierPart(text[j])) j += 1;
+      previous = { kind: "word", text: text.slice(i, j) };
+      i = j;
+      continue;
+    }
+
+    if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(next ?? ""))) {
+      let j = i + 1;
+      while (j < text.length && /[0-9A-Za-z_.]/.test(text[j])) j += 1;
+      previous = { kind: "number" };
+      i = j;
+      continue;
+    }
+
+    if ((c === "+" && next === "+") || (c === "-" && next === "-")) {
+      previous = { kind: "value" };
+      i += 2;
+      continue;
+    }
+
+    if (c === "(") {
+      parenContexts.push(
+        previous !== null && previous.kind === "word" && JS_CONTROL_HEADER_WORDS.has(previous.text),
+      );
+      previous = { kind: "punct", text: c };
+      i += 1;
+      continue;
+    }
+
+    if (c === ")") {
+      // A regex can start a statement after `if (...)`, `while (...)`, etc.
+      const controlHeader = parenContexts.pop() === true;
+      previous = controlHeader ? { kind: "control" } : { kind: "value" };
+      i += 1;
+      continue;
+    }
+
+    if (c === "]" || c === "}") {
+      previous = { kind: "value" };
+      i += 1;
+      continue;
+    }
+
+    previous = { kind: "punct", text: c };
+    i += 1;
+  }
+
+  if (stopAtClosingBrace) throw new ScanError("unterminated template substitution");
+  pieces.push(text.slice(last, text.length));
+  return { code: pieces.join(""), end: text.length };
+}
+
 // Returns masked code with identical offsets and the exact string literals.
 function lexSource(text, family) {
+  if (family === "tsjs") {
+    const literals = [];
+    const { code } = lexJsCode(text, 0, false, literals);
+    return { code, literals };
+  }
+
   const pieces = [];
   const literals = [];
   let last = 0;
@@ -499,14 +758,6 @@ function lexSource(text, family) {
           continue;
         }
       }
-    } else {
-      if (c === '"' || c === "'" || c === "`") {
-        const value = matchQuotedString(text, i, c, c === "`");
-        blank(i, value.end);
-        literals.push({ start: i, end: value.end, value: value.value });
-        i = value.end;
-        continue;
-      }
     }
 
     i += 1;
@@ -587,18 +838,75 @@ function skipItem(code, start) {
     break;
   }
 
+  // Track generic `<...>` lists and `where` predicates so their commas do not
+  // end the item early. After a top-level `=`, `<` is a comparison in the
+  // item's value expression, so angle tracking stays off to avoid swallowing
+  // following production items.
   let parens = 0;
   let brackets = 0;
+  let angles = 0;
+  let expression = false;
+  let whereClause = false;
   for (; i < code.length; i += 1) {
     const c = code[i];
-    if (c === "(") parens += 1;
-    else if (c === ")") parens = Math.max(0, parens - 1);
-    else if (c === "[") brackets += 1;
-    else if (c === "]") brackets = Math.max(0, brackets - 1);
-    else if (parens === 0 && brackets === 0 && c === "{") {
+    if (c === "(") {
+      parens += 1;
+      continue;
+    }
+    if (c === ")") {
+      parens = Math.max(0, parens - 1);
+      continue;
+    }
+    if (c === "[") {
+      brackets += 1;
+      continue;
+    }
+    if (c === "]") {
+      brackets = Math.max(0, brackets - 1);
+      continue;
+    }
+    if (parens !== 0 || brackets !== 0) continue;
+
+    if (c === "{") {
+      if (angles > 0) {
+        // A brace inside const generic arguments is not the item body.
+        i = skipBalanced(code, i, "{", "}") - 1;
+        continue;
+      }
       return skipBalanced(code, i, "{", "}");
-    } else if (parens === 0 && brackets === 0 && (c === ";" || c === ",")) {
-      return i + 1;
+    }
+    if (c === ";") return i + 1;
+    if (c === "," && angles === 0 && !whereClause) return i + 1;
+
+    if (c === "=" && angles === 0) {
+      // A const/static/type value is an expression; `<` there is comparison.
+      expression = true;
+      continue;
+    }
+    if (!expression && c === "<" && (code[i + 1] === "<" || code[i + 1] === "=")) {
+      // Shift and comparison operators in const generic defaults are not
+      // generic openers; counting them could swallow the following item.
+      i += 1;
+      continue;
+    }
+    if (c === "<" && !expression) {
+      angles += 1;
+      continue;
+    }
+    if (c === ">" && angles > 0) {
+      const previous = code[i - 1];
+      if (previous !== "-" && previous !== "=") angles -= 1;
+      continue;
+    }
+    if (
+      !expression &&
+      angles === 0 &&
+      !whereClause &&
+      code.startsWith("where", i) &&
+      !/[A-Za-z0-9_]/.test(code[i - 1] ?? "") &&
+      !/[A-Za-z0-9_]/.test(code[i + 5] ?? "")
+    ) {
+      whereClause = true;
     }
   }
   return code.length;
@@ -1056,7 +1364,7 @@ function patternRegex(pattern) {
   return new RegExp(`\\b${pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/::/g, "\\s*::\\s*")}\\b`, "g");
 }
 
-function findOccurrences(prepared, pattern) {
+function findOccurrences(prepared, pattern, rulePatterns = [pattern]) {
   const { code, literals, rel } = prepared;
   if (pattern.custom) return [];
   const tokens = tokensOf(code);
@@ -1080,8 +1388,16 @@ function findOccurrences(prepared, pattern) {
       if (token.text === pattern.text) found.push({ start: token.start, end: token.end });
     }
     if (pattern.literal) {
+      // One literal contributes only its most specific blocked token, so
+      // `/dev/uinput` does not also count as a bare `uinput` occurrence.
+      const candidates = rulePatterns.filter((candidate) => candidate.literal && !candidate.custom);
       for (const literal of literals) {
-        if (literalMatches(literal.value, pattern.text)) {
+        const matches = candidates.filter((candidate) =>
+          literalTokenMatches(literal.value, candidate),
+        );
+        if (matches.length === 0) continue;
+        const longest = Math.max(...matches.map((candidate) => candidate.text.length));
+        if (matches.some((candidate) => candidate.text === pattern.text && candidate.text.length === longest)) {
           found.push({ start: literal.start, end: literal.end });
         }
       }
@@ -1180,7 +1496,7 @@ export function scanRepository(root = REPO_ROOT) {
       }
       for (const pattern of rule.patterns) {
         if (pattern.custom) continue;
-        for (const occurrence of findOccurrences(file, pattern)) {
+        for (const occurrence of findOccurrences(file, pattern, rule.patterns)) {
           violations.push({
             rule: rule.id,
             pattern: pattern.text,

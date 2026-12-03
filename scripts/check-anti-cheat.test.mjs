@@ -75,6 +75,26 @@ test("process-memory rule scans all Rust and C++ production trees only", () => {
   assert.equal(result.violations.length, 0);
 });
 
+test("LoadLibraryEx A/W and the other A/W API variants stay blocked", () => {
+  for (const symbol of ["LoadLibraryA", "LoadLibraryW", "LoadLibraryEx", "LoadLibraryExA", "LoadLibraryExW"]) {
+    const result = auditFixture({
+      "crates/tiler-core/src/a.rs": `pub fn f() { unsafe { ${symbol}(core::ptr::null(), 0); } }\n`,
+    });
+    assert.deepEqual(patterns(result), [symbol]);
+  }
+
+  let result = auditFixture({
+    "kwin/native-effect/a.cpp": "void f() { LoadLibraryExW(0, 0, 0); }\n",
+  });
+  assert.deepEqual(patterns(result), ["LoadLibraryExW"]);
+
+  result = auditFixture({
+    "crates/tiler-windows/src/ffi/llhook.rs":
+      "fn f() { unsafe { SetWindowsHookExA(WH_KEYBOARD_LL, None, 0, 0); } }\n",
+  });
+  assert.deepEqual(patterns(result), ["SetWindowsHookExA"]);
+});
+
 test("windows, linux and gnome rule scopes stay on their declared roots", () => {
   let result = auditFixture({
     "crates/tiler-windows/src/a.rs": "pub fn f() { AttachThreadInput(); }\n",
@@ -498,6 +518,97 @@ test("comments, strings, raw strings and multi-line strings do not match API nam
   assert.equal(result.violations.length, 0);
 });
 
+test("TS/JS template substitutions are scanned and regex literals do not hide code", () => {
+  let result = auditFixture({
+    "gnome/src/a.js": "const label = `value ${disable_unredirect_for_display()} tail`;\n",
+  });
+  assert.deepEqual(patterns(result), ["disable_unredirect_for_display"]);
+
+  result = auditFixture({
+    "gnome/src/a.js":
+      "const label = `outer ${`inner ${disable_unredirect_for_display()}`}`;\n",
+  });
+  assert.deepEqual(patterns(result), ["disable_unredirect_for_display"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const path = `prefix ${'/dev/uinput'} suffix`;\n",
+  });
+  assert.deepEqual(patterns(result), ["/dev/uinput"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const path = `/dev/uinput`;\n",
+  });
+  assert.deepEqual(patterns(result), ["/dev/uinput"]);
+
+  result = auditFixture({
+    "gnome/src/a.js": "const label = `disable_unredirect_for_display`;\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "gnome/src/a.js": "const pattern = /[\"'`]disable_unredirect_for_display[\"'`]/;\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const pattern = /[\"']/;\nconst path = \"/dev/uinput\";\n",
+  });
+  assert.deepEqual(patterns(result), ["/dev/uinput"]);
+
+  result = auditFixture({
+    "gnome/src/a.jsx":
+      'const x = <div>{disable_unredirect_for_display()}</div>; const p = "/dev/uinput";\n',
+  });
+  assert.deepEqual(patterns(result), ["/dev/uinput", "disable_unredirect_for_display"]);
+
+  result = auditFixture({
+    "gnome/src/a.js": "if (ready) /[\"'`}]disable_unredirect_for_display/.test(value);\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "gnome/src/a.js":
+      "const s = `${(() => { if (ready) /[\"'`}]disable_unredirect_for_display/.test(value); return disable_unredirect_for_display(); })()}`;\n",
+  });
+  assert.deepEqual(patterns(result), ["disable_unredirect_for_display"]);
+
+  result = auditFixture({
+    "gnome/src/a.js": "if (ready) /[\"'`}]/.test(value);\ndisable_unredirect_for_display();\n",
+  });
+  assert.deepEqual(patterns(result), ["disable_unredirect_for_display"]);
+  assert.equal(result.violations[0].line, 2);
+
+  result = auditFixture({
+    "gnome/src/a.js": "const ratio = (a + b) / disable_unredirect_for_display / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["disable_unredirect_for_display"]);
+
+  result = auditFixture({
+    "gnome/src/a.js": "const ratio = f() / disable_unredirect_for_display / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["disable_unredirect_for_display"]);
+
+  result = auditFixture({
+    "gnome/src/a.js": "const ratio = total / disable_unredirect_for_display / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["disable_unredirect_for_display"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const ratio = total / xdotool / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const ratio = 4 / xdotool / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const ratio = total /* note */ / xdotool / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+});
+
 test("exact runtime path, env and dynamic-lookup literals are still caught", () => {
   let result = auditFixture({
     "kwin/src/a.ts": 'const p = "/dev/uinput";\n',
@@ -526,6 +637,71 @@ test("exact runtime path, env and dynamic-lookup literals are still caught", () 
 
   result = auditFixture({
     "kwin/src/a.ts": 'const p = "/dev/uinput"; // prose never uses /dev/uinput\n',
+  });
+  assert.deepEqual(patterns(result), ["/dev/uinput"]);
+});
+
+test("literal tokens catch NUL, path and command forms at word boundaries", () => {
+  let result = auditFixture({
+    "crates/tiler-macos/src/focus.rs": 'let name = b"SLPSPostEventRecordTo\\0";\n',
+  });
+  assert.deepEqual(patterns(result), ["SLPSPostEventRecordTo"]);
+
+  result = auditFixture({
+    "crates/tiler-macos/src/focus.rs": 'let name = c"SLPSPostEventRecordTo\\0";\n',
+  });
+  assert.deepEqual(patterns(result), ["SLPSPostEventRecordTo"]);
+
+  result = auditFixture({
+    "kwin/native-effect/a.cpp": 'const char *tool = "/usr/bin/ydotool\\0";\n',
+  });
+  assert.deepEqual(patterns(result), ["ydotool"]);
+
+  result = auditFixture({
+    "crates/tiler-macos/src/a.rs": 'let tool = "/usr/bin/osascript";\n',
+  });
+  assert.deepEqual(patterns(result), ["osascript"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": 'const tool = "/usr/bin/xdotool";\n',
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": 'const cmd = "xdotool key ctrl+c";\n',
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+
+  result = auditFixture({
+    "crates/tiler-macos/src/a.rs": 'let cmd = "osascript -e tell application";\n',
+  });
+  assert.deepEqual(patterns(result), ["osascript"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": 'const cmd = "/usr/bin/xdotool key ctrl+c";\n',
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": 'const env = "LD_PRELOAD=/tmp/override.so";\n',
+  });
+  assert.deepEqual(patterns(result), ["LD_PRELOAD"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": [
+      'const a = "/usr/bin/xdotoolkit";',
+      'const b = "xdotoolish";',
+      'const c = "do not use xdotool";',
+      'const d = "/dev/uinputfoo";',
+      'const e = "osascript-helper";',
+      'const f = "myuinput";',
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "kwin/src/a.ts": 'const p = "/dev/uinput";\n',
   });
   assert.deepEqual(patterns(result), ["/dev/uinput"]);
 });
@@ -666,6 +842,75 @@ test("cfg(test) excludes literals in const/use items while later production code
   });
   assert.deepEqual(patterns(result), ["/dev/uinput"]);
   assert.equal(result.violations.length, 1);
+});
+
+test("cfg(test) generic and where commas do not end an item early", () => {
+  const windows = "crates/tiler-windows/src/a.rs";
+  const sendInput = "unsafe { SendInput(1, core::ptr::null(), 0) }";
+
+  let result = auditFixture({
+    [windows]: [
+      "#[cfg(test)]",
+      `fn helper<T, U>(value: T) -> Result<T, U> { ${sendInput} }`,
+      "pub fn production() { let _ = 1; }",
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    [windows]: [
+      "#[cfg(test)]",
+      `fn helper<T, U>() where T: Fn(A, B), U: Fn(C, D) { ${sendInput} }`,
+      "pub fn production() { let _ = 1; }",
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    [windows]: [
+      "#[cfg(test)]",
+      "fn helper<T, U>() { let _ = 1; }",
+      `pub fn production() { ${sendInput} }`,
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 1);
+  assert.equal(result.violations[0].line, 3);
+
+  result = auditFixture({
+    [windows]: [
+      "#[cfg(test)]",
+      "fn helper<T, U>() where T: Fn(A, B), U: Fn(C, D) { let _ = 1; }",
+      `pub fn production() { ${sendInput} }`,
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 1);
+  assert.equal(result.violations[0].line, 3);
+
+  result = auditFixture({
+    [windows]: [
+      "#[cfg(test)]",
+      "fn helper<const N: usize = 1 << 2>() { let _ = 1; }",
+      `pub fn production() { ${sendInput} }`,
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 1);
+  assert.equal(result.violations[0].line, 3);
+
+  result = auditFixture({
+    [windows]: [
+      "#[cfg(test)]",
+      "const CHECK: bool = 1 < 2;",
+      `pub fn production() { ${sendInput} }`,
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 1);
+  assert.equal(result.violations[0].line, 3);
 });
 
 test("ratchet accepts an exact baseline and rejects extra or unlisted occurrences", () => {
