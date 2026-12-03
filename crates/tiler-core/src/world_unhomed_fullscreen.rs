@@ -312,13 +312,7 @@ pub(crate) fn proves_bound_desktop_return(
             continue;
         }
         peer_seen = true;
-        // Old candidate selection required a classified row for a
-        // non-member; an unclassified live peer stays fail-closed here.
-        let clean = staged
-            .derived
-            .get(&fact.window)
-            .is_some_and(|row| !row.hold || row.hold_for_missing_detached_home);
-        if !clean || !grounded(fact, source, workspace) {
+        if !proves_unhomed_peer(staged, workspace, fact, source) {
             return false;
         }
     }
@@ -327,8 +321,7 @@ pub(crate) fn proves_bound_desktop_return(
 
 /// Grounded detached surfaces for one proven output. A hold solely for lack
 /// of a Home still permits native Space selection, not window actuation.
-/// Every matching candidate must be clean; any live homed peer suppresses
-/// the whole surface, even when the peer cannot itself prove a slot.
+/// Every live peer must be clean and grounded for the surface to supply a slot.
 fn unhomed_slots(
     staged: &StagedReport,
     workspace: &WorkspaceState,
@@ -341,11 +334,14 @@ fn unhomed_slots(
         let Some(surface) = fact.detached_surface.as_ref() else {
             continue;
         };
-        if &surface.output != output || !slot_candidate(staged, workspace, fact) {
+        if &surface.output != output
+            || staged.excluded.contains(&fact.window)
+            || staged.closes.contains(&fact.window)
+        {
             continue;
         }
         let entry = surfaces.entry(&surface.surface).or_insert((surface, false));
-        if !grounded(fact, surface, workspace) {
+        if !proves_unhomed_peer(staged, workspace, fact, surface) {
             entry.1 = true;
         }
     }
@@ -359,14 +355,17 @@ fn unhomed_slots(
         .collect()
 }
 
-fn slot_candidate(staged: &StagedReport, workspace: &WorkspaceState, fact: &WindowFact) -> bool {
-    !staged.excluded.contains(&fact.window)
-        && !staged.closes.contains(&fact.window)
-        && (staged
-            .derived
-            .get(&fact.window)
-            .is_some_and(|row| !row.hold || row.hold_for_missing_detached_home)
-            || workspace.members.contains_key(&fact.window))
+fn proves_unhomed_peer(
+    staged: &StagedReport,
+    workspace: &WorkspaceState,
+    fact: &WindowFact,
+    surface: &DetachedRef,
+) -> bool {
+    staged
+        .derived
+        .get(&fact.window)
+        .is_some_and(|row| !row.hold || row.hold_for_missing_detached_home)
+        && grounded(fact, surface, workspace)
 }
 
 fn grounded(fact: &WindowFact, surface: &DetachedRef, workspace: &WorkspaceState) -> bool {

@@ -515,6 +515,27 @@ fn raw_fullscreen_rows_cannot_supply_slots_for_closed_or_held_lifetimes() {
             .outputs
             .is_empty()
     );
+
+    // A clean peer cannot supply a slot on the same surface as a held
+    // lifetime. This intrinsic hold does not hold the whole output.
+    let mut held = detached_fact("win-fs", "out-a", "surf-a", 100);
+    held.minimized = None;
+    accepted(
+        &mut engine,
+        &observation(
+            3,
+            vec![held, detached_fact("win-peer", "out-a", "surf-a", 100)],
+            vec![detached_row("out-a", &["n-one"], "surf-a")],
+        ),
+    );
+    assert!(
+        engine
+            .unhomed_fullscreen_snapshot()
+            .expect("physical current stays proven")
+            .outputs
+            .is_empty(),
+        "a held live peer suppresses the slot even when a clean peer matches"
+    );
 }
 
 #[test]
