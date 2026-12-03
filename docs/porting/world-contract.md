@@ -1,11 +1,11 @@
 # World contract (v4)
 
-Status: normative supported report/command v4 contract across `tiler-core`, `tiler-protocol`, `omnitiler` (extracting to shared `tiler-broker`), KDE, Windows, and macOS, with GNOME 48+ Wayland planned for Wave 3; see [migration and platform decisions](../decisions/contract.md#contract-authority-and-v4-migration) and [backlog](../backlog.md).
+Status: normative supported report/command v4 contract across `tiler-core`, `tiler-protocol`, `tiler-broker`, KDE, Windows, and macOS, with GNOME 48+ Wayland planned for Wave 3; see [migration and platform decisions](../decisions/contract.md#contract-authority-and-v4-migration) and [backlog](../backlog.md).
 v4 is the implemented v3 wire plus the approved deltas below, nothing else.
 
 ## Contract authority rule
 
-Current amended v4 is authoritative now for all supported consumers (`tiler-core`, `tiler-protocol`, `omnitiler`/`tiler-broker`, KDE, Windows, macOS, and planned GNOME). There are no dual message shapes, compatibility shims, or old-v4 fallbacks: unsupported `v:3` messages and frozen `v:4` reports missing required fields such as `propertyAttempts` refuse on supported routes. Frozen `test-fixtures/world-wire/v4`, `test-fixtures/stage5`, `test-fixtures/stage5-v4`, and `test-fixtures/kde-v4` (and historical [world-contract-v3.md](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/porting/world-contract-v3.md)) are historical only.
+Current amended v4 is authoritative now for all supported consumers (`tiler-core`, `tiler-protocol`, `tiler-broker`, KDE, Windows, macOS, and planned GNOME). There are no dual message shapes, compatibility shims, or old-v4 fallbacks: unsupported `v:3` messages and frozen `v:4` reports missing required fields such as `propertyAttempts` refuse on supported routes. Frozen `test-fixtures/world-wire/v4`, `test-fixtures/stage5`, `test-fixtures/stage5-v4`, and `test-fixtures/kde-v4` (and historical [world-contract-v3.md](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/porting/world-contract-v3.md)) are historical only.
 See the [authority decision](../decisions/contract.md#contract-authority-and-v4-migration).
 
 ## Per-host applicability

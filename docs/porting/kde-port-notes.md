@@ -113,8 +113,8 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
 
 ## Recommended topology
 
-- The external Rust service (`crates/omnitiler/src/`, planner) extends
-  the existing Planner and owns exactly one `WorldEngine`. The plain
+- The external Rust service (`crates/tiler-broker/src/`, served by
+  `omnitiler planner-service`) owns exactly one `WorldEngine`. The plain
   KWin JS observes, captures and actuates through the async
   session-bus `callDBus`; the native C++ effect
   (`kwin/native-effect/`) is a pure renderer of the serialized core
@@ -138,8 +138,8 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
 - Separate presentation/query/command authorization from the exclusive
   report/actuator authority. A reconnect gets the current accepted
   presentation.
-- Planner endpoints (`crates/omnitiler/src/planner_service.rs`,
-  `crates/omnitiler/src/world_service.rs`) now implement the paired strict v2
+- Planner endpoints (`crates/tiler-broker/src/planner_service.rs`,
+  `crates/tiler-broker/src/world_service.rs`) now implement the paired strict v2
   broker below. The stale alignment option and v1 discovery route are removed;
   there is no compatibility shim.
 
@@ -512,9 +512,9 @@ all-mode and actual page-opening checks remain TBD; see the
 - Linux shell: `devenv shell` (system deps come from `devenv.nix`
   only). KWin script lifecycle and fixture-first rules:
   [live-kwin-testing](../live-kwin-testing.md).
-- Planner/service: `cargo build --locked -p omnitiler`,
-  `cargo test --locked -p omnitiler`, strict clippy and `cargo fmt
-  --check` through the devenv shell.
+- Linux binary and broker: `cargo build --locked -p omnitiler`,
+  `cargo test --locked -p tiler-broker -p omnitiler`, strict Clippy and
+  `cargo fmt --check` through the devenv shell.
 - KWin script, from `kwin/`: `npm run typecheck` for the static
   declaration/bundle check, `npm run build` for the script bundle,
   and `npm test` for the full `kwin/tests/world-*.test.ts` suite

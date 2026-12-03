@@ -95,9 +95,9 @@ conformance target.
   - Reproduction route: `crates/tiler-protocol/tests/active_reply_v4_record.rs`
     verifies committed `messages/*.json` bytes against the same typed
     producers in normal mode, and writes only local active `WorldReply`
-    messages under `UPDATE_ACTIVE_REPLY_V4_FIXTURES=1 cargo test -q -p tiler-core -p tiler-protocol -p omnitiler -- --skip workspace_unsafe_posture`.
+    messages under `UPDATE_ACTIVE_REPLY_V4_FIXTURES=1 cargo test -q -p tiler-core -p tiler-protocol -p tiler-broker -- --skip workspace_unsafe_posture`.
     Combined active-reply, visibility, retained-intent, and settings recording runs with:
-    `UPDATE_ACTIVE_REPLY_V4_FIXTURES=1 UPDATE_VISIBILITY_V4_FIXTURES=1 UPDATE_INTENT_RETAINED_FIXTURE=1 UPDATE_SETTINGS_V4_FIXTURES=1 cargo test -q -p tiler-core -p tiler-protocol -p omnitiler -- --skip workspace_unsafe_posture`
+    `UPDATE_ACTIVE_REPLY_V4_FIXTURES=1 UPDATE_VISIBILITY_V4_FIXTURES=1 UPDATE_INTENT_RETAINED_FIXTURE=1 UPDATE_SETTINGS_V4_FIXTURES=1 cargo test -q -p tiler-core -p tiler-protocol -p tiler-broker -- --skip workspace_unsafe_posture`
     (existing visibility (`visibility_engine_record.rs`, shared real-engine
     producer) and intent (`intent_retained_record.rs`) recorders remain
     separate genuine `WorldEngine` producers; update-enabled reuse in
@@ -128,7 +128,7 @@ conformance target.
   by scenario bytes.
   Opt-in re-recording replaces those adapter messages from fresh engine
   products, preserving the scenario inputs and assertions:
-  `UPDATE_VISIBILITY_V4_FIXTURES=1 cargo test -q -p tiler-core -p tiler-protocol -p omnitiler -- --skip workspace_unsafe_posture`.
+  `UPDATE_VISIBILITY_V4_FIXTURES=1 cargo test -q -p tiler-core -p tiler-protocol -p tiler-broker -- --skip workspace_unsafe_posture`.
   Normal mode verifies the committed messages against the same producers.
 - Retained intent-desire amendment: the required `intentWrites` lane is now
   `intentDesired` (typed `IntentDesire`, unique by `win`, opaque canonical

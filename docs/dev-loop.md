@@ -169,6 +169,13 @@ rejected outright (the live scope is not provable); changing scope requires
    never retries unload; a verified Planner is still stopped before recovery is
    directed through logout/login. Detached `dev-on`/`dev-off` never start,
    stop, or record the tray.
+- `omnitiler planner-service [--host auto|kde|gnome]` serves the shared
+  `tiler-broker`. With no option (or with `--host auto`), the service reads
+  colon-separated `XDG_CURRENT_DESKTOP` tokens case-insensitively: KDE or
+  Plasma takes precedence over GNOME, and no recognised token falls back
+  to KDE. The service logs the selection and its reason at startup.
+  `--host gnome` selects `org.gnome.Shell` for compositor authorization
+  only; GNOME integration is not yet shipped.
 - `dev-on` disables the packaged KWin script, verifies `isScriptLoaded`
   `false`, requires `com.omnitiler.Planner` to be unowned (it does not
   stop units for you), builds, launches exactly
@@ -227,8 +234,8 @@ rejected outright (the live scope is not provable); changing scope requires
 CI (`.github/workflows/ci.yml`) is the baseline. Before handing off a core or
 KDE change, also run, inside the devenv shell:
 
-- `cargo fmt --all -- --check`, then `cargo clippy --locked --all-targets -p tiler-core -p tiler-protocol -p omnitiler -- -D warnings` and `cargo test --locked --all-targets -p tiler-core -p tiler-protocol -p omnitiler -- --test-threads=1`.
-- `cargo build --offline -p tiler-protocol --example world_eval` before `npm --prefix kwin run typecheck` and `npm --prefix kwin test`; KWin tests and recorders spawn the built evaluator.
+- `cargo fmt --all -- --check`, then `cargo clippy --locked --all-targets -p tiler-core -p tiler-protocol -p tiler-broker -p omnitiler -- -D warnings` and `cargo test --locked --all-targets -p tiler-core -p tiler-protocol -p tiler-broker -p omnitiler -- --test-threads=1`.
+- Build `cargo build --offline -p tiler-protocol --example world_eval` and `cargo build --offline -p tiler-broker --example broker_world_eval` before `npm --prefix kwin run typecheck` and `npm --prefix kwin test`; KWin tests and recorders spawn the evaluators.
 - The native leg of `kwin/tests/world-coordinate-closure.test.ts` runs only when both `OMNITILER_GESTURE_TEST_BIN` and `OMNITILER_PRES_TEST_BIN` point at the built `omnitiler-gesture-lifecycle-test` and `omnitiler-active-border-presentation-test` (native-effect build with `BUILD_TESTING=ON`); setting only one fails.
 - Frozen fixture roots stay byte-identical to `ff6eaddc`: `git diff --quiet ff6eaddc -- test-fixtures/world-wire/v4 test-fixtures/stage5 test-fixtures/stage5-v4 test-fixtures/kde-v4`. No CI job checks this.
 
@@ -512,7 +519,7 @@ Core (`OMNITILER_TRACE=1`, `crates/tiler-core/src/world_engine.rs`, `crates/tile
 - `omnitiler:core:trace ev=settlement-operation <corr> key=<win>:<kind> owner=<win> kind=<clear|float> op=<op> outcome=<outcome> cause=<cause|-> state=<new|retained> pending=<op|->`
 - `omnitiler:core:trace ev=settlement-switch <corr> key=<out> owner=<out> kind=switch op=<op> outcome=<outcome> focus=<focus> fallback=<true|false> state=<new|retained> pending=<op|-> failed=<ids> [failedOmitted=<N>]`
 - `omnitiler:core:trace ev=drag-preview <corr> ready=<true|false> dup=<true|false> preview=<present|none> id=<id|-> domainOut=<out|-> suspendedOut=<out|-> reason=<reason>`
-- Broker (`OMNITILER_TRACE=1`, `crates/omnitiler/src/world_broker.rs`):
+- Broker (`OMNITILER_TRACE=1`, `crates/tiler-broker/src/world_broker.rs`):
   - `omnitiler:broker:trace ev=drag-preview-projection <corr> corePreview=<present|none> id=<id|-> domainOut=<out|-> suspendedOutput=<out|-> assoc=<proven|none|-> decision=<absent|suspended|malformed|projected-proven|projected-unproven>`
 - Semantics and bounds:
   - Q2 drops (`*-settled-dropped`) are buffered only when trace is enabled and emitted/cleared after all outbound gates at actual publication (`world_admit_v4.rs`). Rejected candidates emit neither Q2 drops nor publication summaries; duplicate redelivery (`dup=true`) emits no Q2 removal.
