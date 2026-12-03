@@ -105,5 +105,20 @@ else
   cat "$OUTPUT" >&2
 fi
 
+# ---- Part 6: an unaudited workspace command in a string is caught ----
+mkdir -p "$WORK/src5"
+cp "$REPO_ROOT/kwin/src/"*.ts "$WORK/src5/"
+printf '\nconst action = "slotBrandNewApi";\nvoid action;\n' >> "$WORK/src5/world-entry.ts"
+if bash "$GUARD" "$WORK/src5" >"$OUTPUT" 2>&1; then
+  fail "new-slot-exit" "guard did not reject an unaudited workspace command"
+else
+  pass
+fi
+if grep -Fq "unaudited API symbol: slotBrandNewApi" "$OUTPUT"; then
+  pass
+else
+  fail "new-slot-marker" "missing unaudited workspace command diagnostic"
+fi
+
 echo "kwin-66-api-guard: PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" -eq 0 ]]

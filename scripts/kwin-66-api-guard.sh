@@ -28,6 +28,11 @@
 # isHidden NOTIFY hiddenChanged); void hiddenChanged() at :1519 (v6.6.4) /
 # :1524 (v6.7.4). Call sites read defensively and subscribe optionally.
 #
+# Window classification and metadata (caption, deleted, desktopFileName,
+# desktopWindow, fullScreenable, modal, pid, splash, toolbar, utility,
+# windowRole) are Q_PROPERTY entries in v6.6.4 src/window.h:165-552.
+# cursorPosChanged is in src/scripting/workspace_wrapper.h:151.
+#
 # Usage: scripts/kwin-66-api-guard.sh [SRC_DIR]
 # Exit 0 when clean, 1 with violations on stdout.
 set -uo pipefail
@@ -58,18 +63,17 @@ done < <(find "$SRC_DIR" -maxdepth 1 -name '*.ts' | sort)
 # Receiver patterns exclude parens (not commas) so TypeScript casts with
 # generic commas such as `Record<string, unknown>` do not hide a name.
 ALLOW=(
-    activeScreen activeWindow clientArea clientGeometry configChanged createDesktop
-    currentDesktop currentDesktopChanged currentDesktopForScreen cursorPos desktops
-    desktopsChanged frameGeometry frameGeometryChanged fullScreen
-    fullScreenChanged geometry hidden hiddenChanged id interactiveMoveResizeFinished
-    interactiveMoveResizeStarted interactiveMoveResizeStepped internalId
-    keepAbove keepBelow length managed maximizedChanged maximizeMode maxSize
-    minimized minSize move name normalWindow onAllDesktops output outputChanged
-    perOutputVirtualDesktops perOutputVirtualDesktopsChanged removeDesktop resize resizeable resourceClass
+    activeScreen activeWindow caption clientArea clientGeometry configChanged createDesktop
+    currentDesktop currentDesktopChanged currentDesktopForScreen cursorPos cursorPosChanged
+    deleted desktopFileName desktopWindow desktops desktopsChanged frameGeometry frameGeometryChanged
+    fullScreen fullScreenable fullScreenChanged geometry hidden hiddenChanged id interactiveMoveResizeFinished
+    interactiveMoveResizeStarted interactiveMoveResizeStepped internalId keepAbove keepBelow length managed
+    maximizedChanged maximizeMode maxSize minimized minSize modal move name normalWindow onAllDesktops output
+    outputChanged perOutputVirtualDesktops perOutputVirtualDesktopsChanged pid removeDesktop resize resizeable resourceClass
     screens screensChanged sendClientToScreen setCurrentDesktopForScreen
     setMaximize slotSwitchToAboveScreen slotSwitchToBelowScreen
-    slotSwitchToLeftScreen slotSwitchToRightScreen stackingOrder transient transientFor
-    windowActivated windowAdded windowAt windowList windowRemoved x11DesktopNumber
+    slotSwitchToLeftScreen slotSwitchToRightScreen splash stackingOrder toolbar transient transientFor utility
+    windowActivated windowAdded windowAt windowList windowRemoved windowRole x11DesktopNumber
 )
 
 allow_hit() {
@@ -89,7 +93,9 @@ used="$(
         grep -hoE 'Reflect\.(get|set)\([^()]+, "[^"]+"\)' "$SRC_DIR"/*.ts || true
         grep -hoE 'readSignal\([^()]+, "[^"]+"\)' "$SRC_DIR"/*.ts || true
         grep -hoE '(sub|subWindow[A-Za-z]*)\("[^"]+"' "$SRC_DIR"/*.ts || true
-        grep -hoE '"slot[A-Za-z]+"' "$SRC_DIR"/*.ts || true
+        # Workspace command names use slot followed by a PascalCase action,
+        # unlike ordinary lowercase keys such as the world report's "slots".
+        grep -hoE '"slot[A-Z][A-Za-z]*"' "$SRC_DIR"/*.ts || true
     } | grep -oE '"[^"]+"' | tr -d '"' | sort -u
 )"
 
