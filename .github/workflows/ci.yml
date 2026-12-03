@@ -54,6 +54,7 @@ jobs:
         # once its frame-pairing fixture is repaired (docs/backlog.md).
         run: >-
           devenv shell --impure -- cargo test --locked -p tiler-macos --test integration --
+          --exact
           --skip macos_classification::cold_born_fullscreen_only_holds_slotless
           --skip macos_classification::cold_mixed_fixed_and_tile_first_observation
           --skip macos_classification::dialog_subrole_floats_without_sibling_allocation
