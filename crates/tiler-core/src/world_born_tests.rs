@@ -835,30 +835,35 @@ fn later_fullscreen_on_admitted_tile_never_enters_held() {
 fn fixed_size_birth_floats_without_clear() {
     // A fixed-size maximized birth floats beneath its overlay with no
     // clear and no tile slot fight.
-    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
-    let reply = accepted(
-        &mut engine,
-        &report(
-            1,
-            1,
-            vec![screen("out-a", 0)],
-            vec![fixed_maximized("win-fixed", "out-a", 100)],
-            None,
-            None,
-        ),
-    );
-    assert_eq!(
-        engine.tx(|tx| tx.born_retained_len()),
-        0,
-        "fixed never clears"
-    );
-    let row = reply
-        .windows
-        .iter()
-        .find(|row| row.lifetime.0 == "win-fixed")
-        .expect("fixed keeps a row");
-    assert!(row.floating, "fixed floats beneath the overlay");
-    assert!(!row.state.iter().any(|t| t.automatic_clear));
+    use crate::born_maximized::BornMaximized::{KeepMaximizedOverlay, TileOnLaunch};
+
+    for mode in [TileOnLaunch, KeepMaximizedOverlay] {
+        let mut engine = born_clear_engine();
+        set_born_policy(&mut engine, 1, mode);
+        let reply = accepted(
+            &mut engine,
+            &report(
+                1,
+                1,
+                vec![screen("out-a", 0)],
+                vec![fixed_maximized("win-fixed", "out-a", 100)],
+                None,
+                None,
+            ),
+        );
+        let row = reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-fixed")
+            .expect("fixed keeps a row");
+        assert!(row.floating, "{mode:?}: fixed floats beneath the overlay");
+        assert!(
+            !engine.world.layout.is_tiled_window_any(&row.lifetime),
+            "{mode:?}: automatic fixed float reserves no tile"
+        );
+        assert!(!row.state.iter().any(|t| t.automatic_clear));
+        assert_eq!(engine.tx(|tx| tx.born_retained_len()), 0);
+    }
 }
 
 #[test]

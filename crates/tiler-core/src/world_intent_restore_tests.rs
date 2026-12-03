@@ -4,13 +4,15 @@
 //! successful runtime ToggleFloat in the same or a later report emits the
 //! canonical save (see `world_intent_save_tests`).
 
+use crate::born_maximized::BornMaximized;
 use crate::boundary::CoreCommand;
-use crate::directional::WindowId;
+use crate::connection::{HostCapabilities, RawSettingValue};
+use crate::directional::{NodeId, WindowId};
 use crate::geometry::Rect;
 use crate::intent_data::{IntentData, encode_intent_data};
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
-use crate::world_report::{IntentRecord, WorldCommand, WorldReportV4};
+use crate::world_report::{IntentRecord, StateProperty, WorldCommand, WorldReplyV4, WorldReportV4};
 use crate::world_v4_support_tests::{accepted, fact, report_full, screen};
 
 fn engine() -> WorldEngine {
@@ -2500,4 +2502,270 @@ fn same_report_true_restore_with_unfloat_then_late_ignored() {
             .pending_intent
             .contains_key(&WindowId("win-a".to_owned()))
     );
+}
+
+// D8.3 / REQ-SPC-04d: a durable fixed-origin tile override keeps a
+// reserved tiled base beneath native maximize in both born modes, even
+// when size hints are unreadable. These journey through the hydration
+// intent record (the restart lane) rather than a direct classifier call.
+const RESERVED_WINDOW: &str = "win-d83";
+const RESERVED_SIBLING: &str = "win-d83-sibling";
+
+fn fixed_maximize_engine() -> WorldEngine {
+    WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            // Exercise the native born-clear/maximize lane, not the
+            // composed route; fixtures carry native sticky/maximize facts.
+            birth_clear: true,
+            native_sticky: true,
+            maximize: true,
+            ..Default::default()
+        },
+    )
+    .expect("generation")
+}
+
+fn set_born_mode(engine: &mut WorldEngine, mode: BornMaximized) {
+    engine
+        .apply_test_settings(
+            1,
+            vec![(
+                "bornMaximized".to_owned(),
+                RawSettingValue::String(mode.as_wire_str().to_owned()),
+            )],
+        )
+        .expect("born setting accepted");
+}
+
+fn has_override(engine: &WorldEngine, window: &str) -> bool {
+    engine
+        .world
+        .layout
+        .has_fixed_tile_override_any(&WindowId(window.to_owned()))
+}
+
+fn tiled_leaf(engine: &WorldEngine, window: &str) -> Option<NodeId> {
+    engine
+        .world
+        .layout
+        .domain_keys()
+        .into_iter()
+        .find_map(|key| {
+            engine
+                .world
+                .layout
+                .bindings(&key)
+                .find(|(id, _)| id.0 == window)
+                .map(|(_, leaf)| leaf.clone())
+        })
+}
+
+/// The reserved tiled leaf, published independent of hint readability.
+/// Generic frame authority is deliberately not asserted: the allocation
+/// and override marker are the oracle.
+fn reserved_slot(reply: &WorldReplyV4, mode: BornMaximized, tag: &str) -> Rect {
+    row_for(reply, RESERVED_WINDOW)
+        .and_then(|row| row.allocation)
+        .unwrap_or_else(|| {
+            panic!(
+                "{mode:?}/{tag}: fixed-origin override must publish its reserved tiled leaf: {reply:?}"
+            )
+        })
+}
+
+fn publishes_clear(reply: &WorldReplyV4, window: &str) -> bool {
+    row_for(reply, window).is_some_and(|row| {
+        row.state.iter().any(|target| {
+            target.property == StateProperty::Maximized && !target.value && target.automatic_clear
+        })
+    })
+}
+
+/// One shared hydration journey: a durable `float:false` record plus a
+/// proven native-maximized first sighting, then readable empty constraints
+/// on unmaximize. The reserved allocation and override marker are the
+/// oracle, never generic frame authority.
+fn reserved_override_journey(
+    mode: BornMaximized,
+    seeded: bool,
+    first_hints: Option<WindowSizeHints>,
+    fixed_then_lost: bool,
+    tag: &str,
+) {
+    let mut engine = fixed_maximize_engine();
+    set_born_mode(&mut engine, mode);
+    let report = |seq: u64, hints: Option<WindowSizeHints>, maximized: bool| {
+        let mut target = fact(RESERVED_WINDOW, "out-a", 100);
+        target.hints = hints;
+        target.maximized = Some(maximized);
+        report_full(
+            seq,
+            seq,
+            vec![screen("out-a", 0)],
+            vec![target, fact(RESERVED_SIBLING, "out-a", 500)],
+            vec![],
+            "",
+            None,
+            None,
+        )
+    };
+    if seeded {
+        // Sibling-only startup burns the latch so the target's first
+        // sighting is an ordinary born-clear candidate.
+        accepted(
+            &mut engine,
+            &report_full(
+                1,
+                1,
+                vec![screen("out-a", 0)],
+                vec![fact(RESERVED_SIBLING, "out-a", 500)],
+                vec![],
+                "",
+                None,
+                None,
+            ),
+        );
+    }
+    let first_seq = if seeded { 2 } else { 1 };
+    let first = accepted(
+        &mut engine,
+        &with_records(
+            report(first_seq, first_hints, true),
+            vec![record(RESERVED_WINDOW, &tile_false())],
+        ),
+    );
+    assert_eq!(
+        engine
+            .world
+            .staged
+            .facts
+            .get(&WindowId(RESERVED_WINDOW.to_owned()))
+            .and_then(|fact| fact.hints),
+        first_hints,
+        "{mode:?}/{tag}: first sighting must carry the intended hint shape"
+    );
+    assert!(
+        !publishes_clear(&first, RESERVED_WINDOW),
+        "{mode:?}/{tag}: native overlay must not authorize an automatic clear"
+    );
+    assert_eq!(
+        engine.tx(|tx| tx.born_retained_len()),
+        0,
+        "{mode:?}/{tag}: no born clear may bind"
+    );
+    let reserved = reserved_slot(&first, mode, tag);
+    let row = row_for(&first, RESERVED_WINDOW).expect("reserved row above");
+    assert!(
+        row.frame_operation.is_none() && row.command_seq.is_none(),
+        "{mode:?}/{tag}: native maximize must not authorize a frame write: {row:?}"
+    );
+    let leaf = tiled_leaf(&engine, RESERVED_WINDOW).expect("tiled leaf above");
+    assert!(
+        has_override(&engine, RESERVED_WINDOW),
+        "{mode:?}/{tag}: override marker must persist"
+    );
+
+    // Fixed minimums may legitimately shift the reserved allocation when
+    // constraints disappear, but the logical leaf and override survive.
+    // The unmaximize comparison below uses the last maximized allocation
+    // measured under equivalent readable-empty constraints.
+    let mut max_allocation = reserved;
+    let mut next_seq = first_seq + 1;
+    if fixed_then_lost {
+        let lost = accepted(&mut engine, &report(next_seq, None, true));
+        next_seq += 1;
+        assert_eq!(
+            engine
+                .world
+                .staged
+                .facts
+                .get(&WindowId(RESERVED_WINDOW.to_owned()))
+                .and_then(|fact| fact.hints),
+            None,
+            "{mode:?}/{tag}: hint loss must remain unreadable"
+        );
+        assert!(
+            !publishes_clear(&lost, RESERVED_WINDOW),
+            "{mode:?}/{tag}: hint loss while maximized must not publish an automatic clear"
+        );
+        assert_eq!(
+            engine.tx(|tx| tx.born_retained_len()),
+            0,
+            "{mode:?}/{tag}: hint loss must not bind a born clear"
+        );
+        assert_eq!(
+            tiled_leaf(&engine, RESERVED_WINDOW).as_ref(),
+            Some(&leaf),
+            "{mode:?}/{tag}: hint loss must keep the same logical leaf"
+        );
+        assert!(
+            has_override(&engine, RESERVED_WINDOW),
+            "{mode:?}/{tag}: hint loss must keep the override marker"
+        );
+        max_allocation = reserved_slot(&lost, mode, "hint loss while maximized");
+    }
+
+    // Readable empty constraints at native unmaximize must leave the same
+    // logical leaf and override intact, restoring the maximized allocation.
+    let restored = accepted(
+        &mut engine,
+        &report(next_seq, Some(WindowSizeHints::none()), false),
+    );
+    assert!(
+        !publishes_clear(&restored, RESERVED_WINDOW),
+        "{mode:?}/{tag}: unmaximize must not publish an automatic clear"
+    );
+    assert_eq!(
+        reserved_slot(&restored, mode, "unmaximize"),
+        max_allocation,
+        "{mode:?}/{tag}: unmaximize must restore the reserved leaf"
+    );
+    assert_eq!(
+        tiled_leaf(&engine, RESERVED_WINDOW).as_ref(),
+        Some(&leaf),
+        "{mode:?}/{tag}: unmaximize must keep the same logical leaf"
+    );
+    assert!(
+        has_override(&engine, RESERVED_WINDOW),
+        "{mode:?}/{tag}: unmaximize must keep the override marker"
+    );
+}
+
+#[test]
+fn hydrated_fixed_override_reserves_leaf_beneath_native_maximize_both_born_modes() {
+    for mode in [
+        BornMaximized::TileOnLaunch,
+        BornMaximized::KeepMaximizedOverlay,
+    ] {
+        // The startup latch bypasses born clear, so cover both starting
+        // states: a first sighting after seeded startup (which does take
+        // the born-clear lane) and genuinely unreadable hints in the
+        // startup report itself. The fixed-hint journeys additionally
+        // lose their constraints while still maximized.
+        for (seeded, first_hints, fixed_then_lost, tag) in [
+            (
+                true,
+                Some(WindowSizeHints::none()),
+                false,
+                "post-bootstrap readable empty hints",
+            ),
+            (false, None, false, "startup unreadable hints"),
+            (
+                true,
+                Some(fixed_hints()),
+                true,
+                "post-bootstrap fixed hints then loss",
+            ),
+            (
+                false,
+                Some(fixed_hints()),
+                true,
+                "startup fixed hints then loss",
+            ),
+        ] {
+            reserved_override_journey(mode, seeded, first_hints, fixed_then_lost, tag);
+        }
+    }
 }

@@ -426,25 +426,29 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     }
     // Unknown hints hold dependent admission/geometry: never a default
     // empty hint set as truth. Hints carry no unavailable-fact name. A
-    // positively proven float origin needs no constraint facts for
-    // membership: explicit float, the retained automatic-fixed latch, or
-    // a known transient/modal/dialog-sheet origin (under the same
-    // precedence as admission below, with `fixed_now` false when hints
-    // are unreadable) stays floating without inventing an empty hint
-    // set. The fabricated `none` never authorizes a write.
-    // Ordinary newcomers (and tile-override carriers) still hold.
-    // Semantic sticky intent proves the sticky float without constraint
-    // facts, exactly like an explicit float origin.
-    let float_without_hints = if input.explicit_float || input.semantic_sticky {
+    // proven float origin needs no constraint facts: explicit float,
+    // semantic sticky, the automatic-fixed latch, or a known
+    // transient/modal/dialog-sheet origin. A native-maximized tile
+    // override likewise keeps its reserved tiled base without hint
+    // readability: the native overlay owns the frame, so fabricated
+    // hints authorize no write. Float/sticky intent dominates the
+    // override and fullscreen is excluded; every other candidate holds.
+    let native_max_override = input.maximize_supported
+        && input.tile_override
+        && !input.explicit_float
+        && !input.semantic_sticky
+        && fact.maximized == Some(true)
+        && fact.fullscreen == Some(false);
+    let membership_without_hints = if input.explicit_float || input.semantic_sticky {
         true
     } else if input.tile_override {
-        false
+        native_max_override
     } else if input.automatic_fixed {
         true
     } else {
         float_member
     };
-    if fact.hints.is_none() && !float_without_hints {
+    if fact.hints.is_none() && !membership_without_hints {
         hold = true;
     }
     // Unknown action properties hold their dependent action: never a
@@ -532,11 +536,12 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     // `fixed_auto` marks the automatic fixed-size origin only (never an
     // explicit or transient float); `fixed_suppress` marks the
     // retained-tile/explicit-tile suppression of that origin. The latch
-    // keeps its origin mark without current fixed proof; every other
-    // origin still needs it.
+    // keeps its mark without current fixed proof; every other origin
+    // still needs it. A native-maximized override keeps its mark through
+    // hint loss so the born-clear gate cannot reclaim the reserved base.
     let latched = input.automatic_fixed && !input.explicit_float && !input.tile_override;
     let fixed_auto = fixed_auto && (fixed_now || latched);
-    let fixed_suppress = fixed_suppress && fixed_now;
+    let fixed_suppress = fixed_suppress && (fixed_now || native_max_override);
 
     ClassifiedWindow {
         floating,
