@@ -263,7 +263,7 @@ do not broaden cleanup or repeatedly restart the experiment.
   rather than revealing an occupied hidden workspace.
 - `world-apply` accepted-desire rows: `desired_windows` (separate
   `allocation` vs `effective_frame`, per-property authority, `floating`,
-  homing, `frame_op`/`clear_op`), `desired_outputs` (core-owned logical
+  homing, `frame_op`/`automatic_clear_pending`), `desired_outputs` (core-owned logical
   views), and `desired_workspaces` ride the exact accepted reply, distinct
   from mechanical `members`/`views`/`clears`/`frames` attempt rows
   (`pre`/`post`/`base` proof) and terminal `operation_settled` verdicts.

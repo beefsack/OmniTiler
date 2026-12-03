@@ -217,6 +217,14 @@ jobs:
             mise exec -- $tool --version
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
+      - name: Windows live library seam check
+        run: mise exec -- just live-lib-check
+      - name: Windows live library mock
+        run: mise exec -- just live-lib-mock
+      - name: Windows world stress seam check
+        run: mise exec -- just world-stress-check
+      - name: Windows world stress mock
+        run: mise exec -- just world-stress-mock
       - name: Build live fixture
         run: mise exec -- cargo build --locked -p tiler-live-fixture
       - name: Test live fixture

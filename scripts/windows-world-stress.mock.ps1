@@ -127,7 +127,7 @@ function New-GoodRow([string]$Tok, [string]$Out, [string]$Ws, [int]$X, [int]$Y, 
     frame_authority = "controlled"; membership_authority = "controlled"
     frame_hold = $null; membership_hold = $null
     floating = $false; float_origin = $null
-    frame_op = ""; clear_op = ""
+    frame_op = $null; automatic_clear_pending = $false
   }
 }
 
@@ -375,10 +375,15 @@ $mid = Get-StressExpectedMini @{ x = 0; y = 0; w = 200; h = 40 } @(0, 0, 800, 56
 if (($mid -join ",") -ne "5,4,3,28") { Fail-Mock "midpoint rounds bankers: $($mid -join ',')" }
 Rec-Mock "midpoint-away-from-zero" @{ rect = ($mid -join ",") }
 
-$evPendingShape = @{ desired_transfers = @(); desired_operations = @(); held_scopes = @(); desired_windows = @(@{ window = "tok-a"; frame_op = "op-1"; clear_op = ""; frame_hold = $null; membership_hold = $null; floating = $false; float_origin = $null; frame_authority = "controlled"; membership_authority = "controlled" }) }
-if (-not (Test-StressApplyPending $evPendingShape)) { Fail-Mock "pending op not detected" }
-if (Test-StressApplyPending @{ desired_transfers = @(); desired_operations = @(); held_scopes = @(); desired_windows = @() }) { Fail-Mock "settled misread as pending" }
-Rec-Mock "pending-op-detected" @{ ok = $true }
+$pendingRow = New-GoodRow "tok-a" "o1" "ws-home" 0 0 800 560
+$evPendingShape = @{ desired_transfers = @(); desired_operations = @(); held_scopes = @(); desired_windows = @($pendingRow) }
+if (Test-StressApplyPending $evPendingShape) { Fail-Mock "settled row misread as pending" }
+$pendingRow.frame_op = "op-1"
+if (-not (Test-StressApplyPending $evPendingShape)) { Fail-Mock "pending frame op not detected" }
+$pendingRow.frame_op = $null
+$pendingRow.automatic_clear_pending = $true
+if (-not (Test-StressApplyPending $evPendingShape)) { Fail-Mock "pending automatic clear not detected" }
+Rec-Mock "pending-ops-detected" @{ ok = $true }
 
 $topoRebind = @{ NativeOut = 'o1'; HomeId = 'ws-home'; AwayId = 'ws-away'; Ring = @('ws-home', 'ws-away'); AliasOrd = @{ home = 1; away = 2 }; Seen = @{} }
 $evRebind = @{ desired_workspaces = @(@{ id = 'ws-home'; output = 'o1'; order = 0 }, @{ id = 'ws-new-away'; output = 'o1'; order = 1 }) }
@@ -704,7 +709,7 @@ function New-LoopApply([int]$Tick, [int]$Rev) {
     frame_authority = "controlled"; membership_authority = "controlled"
     frame_hold = $null; membership_hold = $null
     floating = $false; float_origin = $null
-    frame_op = ""; clear_op = ""
+    frame_op = $null; automatic_clear_pending = $false
   })
   $base.desired_outputs = @(@{ output = "o1"; logical_view = "ws-home" })
   $base.desired_workspaces = @(@{ id = "ws-home"; output = "o1"; order = 0 }, @{ id = "ws-away"; output = "o1"; order = 1 })
@@ -865,7 +870,7 @@ function New-FenceApply([int]$Tick, [int]$Rev, [int]$W) {
     frame_authority = "controlled"; membership_authority = "controlled"
     frame_hold = $null; membership_hold = $null
     floating = $false; float_origin = $null
-    frame_op = ""; clear_op = ""
+    frame_op = $null; automatic_clear_pending = $false
   })
   return $base
 }
@@ -1604,14 +1609,14 @@ function New-HiddenLoopApply([int]$Tick, [int]$Rev) {
        frame_authority = "controlled"; membership_authority = "controlled"
        frame_hold = $null; membership_hold = $null
        floating = $false; float_origin = $null
-       frame_op = ""; clear_op = "" },
+       frame_op = $null; automatic_clear_pending = $false },
     @{ window = "tok-b"; out = "o1"; ws = "ws-away"
        allocation = @{ x = 0; y = 0; w = 800; h = 560 }
        effective_frame = @{ x = 0; y = 0; w = 800; h = 560 }
        frame_authority = "controlled"; membership_authority = "controlled"
        frame_hold = $null; membership_hold = $null
        floating = $false; float_origin = $null
-       frame_op = ""; clear_op = "" }
+       frame_op = $null; automatic_clear_pending = $false }
   )
   $base.desired_outputs = @(@{ output = "o1"; logical_view = "ws-home" })
   $base.desired_workspaces = @(@{ id = "ws-home"; output = "o1"; order = 0 }, @{ id = "ws-away"; output = "o1"; order = 1 })
@@ -2061,7 +2066,7 @@ function New-BsRow([string]$Tok, [int]$X) {
     frame_authority = "controlled"; membership_authority = "controlled"
     frame_hold = $null; membership_hold = $null
     floating = $false; float_origin = $null
-    frame_op = ""; clear_op = "" }
+    frame_op = $null; automatic_clear_pending = $false }
 }
 function New-BsApply([int]$Tick, [int]$Rev, [int]$Ax, [int]$Bx) {
   $base = New-CleanApply $Tick $Rev "accepted"
@@ -2251,7 +2256,7 @@ function New-DepartApply([int]$Tick, [int]$Rev, [bool]$HoldB) {
     frame_authority = "controlled"; membership_authority = "controlled"
     frame_hold = $null; membership_hold = $null
     floating = $false; float_origin = $null
-    frame_op = ""; clear_op = ""
+    frame_op = $null; automatic_clear_pending = $false
   })
   if ($HoldB) {
     $null = $rows.Add(@{
@@ -2261,7 +2266,7 @@ function New-DepartApply([int]$Tick, [int]$Rev, [bool]$HoldB) {
       frame_authority = "controlled"; membership_authority = "controlled"
       frame_hold = $null; membership_hold = $null
       floating = $false; float_origin = $null
-      frame_op = ""; clear_op = ""
+      frame_op = $null; automatic_clear_pending = $false
     })
   }
   $b.desired_windows = @($rows)
