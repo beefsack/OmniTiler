@@ -1,6 +1,6 @@
 # macOS adapter coverage in Linux CI
 
-Restore offline Linux test and strict Clippy coverage for `tiler-macos`, following the [fixture Linux check](archive/macos-fixture-linux-check.md). Keep portable test assertions and the native macOS runtime, including audit identity and store ownership checks, unchanged. Native compilation and live validation are out of scope for this Linux change.
+Restore offline Linux test and strict Clippy coverage for `tiler-macos`. Keep portable test assertions and the native macOS runtime, including audit identity and store ownership checks, unchanged. Native compilation and live validation are out of scope for this Linux change.
 
 1. Make durable-intent fixtures use the owner of the actual Unix test files; separate native-only callers and helpers from portable test code using the existing target gates.
 2. Remove the adapter's Linux CI exclusions. Keep only unrelated verified lint blockers out of the strict gate and track their removal in the backlog.
