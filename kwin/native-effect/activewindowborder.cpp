@@ -558,6 +558,20 @@ ActiveWindowBorderEffect::~ActiveWindowBorderEffect()
     }
 }
 
+bool ActiveWindowBorderEffect::isActive() const
+{
+    // No paint callbacks: the scene graph owns item painting, so the effect
+    // needs no slot in the per-frame chain.
+    return false;
+}
+
+bool ActiveWindowBorderEffect::blocksDirectScanout() const
+{
+    // The scene's item/layer selection already accounts for the border,
+    // underlay and preview items; no blanket fullscreen veto is needed.
+    return false;
+}
+
 void ActiveWindowBorderEffect::reconfigure(ReconfigureFlags)
 {
     ensureEndpointsRegistered();

@@ -40,6 +40,15 @@ public:
     ActiveWindowBorderEffect();
     ~ActiveWindowBorderEffect() override;
 
+    // Scene items render through the scene graph, not the effect paint
+    // chain. KWin includes only isActive() effects in that chain and scans
+    // blocksDirectScanout() over exactly those effects (v6.8.1
+    // src/effect/effecthandler.cpp:424-435,1322-1326); both base defaults
+    // are true, which would add a forwarding chain step and force full
+    // compositing (src/scene/workspacescene.cpp:415). Decline both.
+    bool isActive() const override;
+    bool blocksDirectScanout() const override;
+
     // Read-only presentation paint (Stage 5, pure renderer): replaces the
     // held paint with accepted core shapes only (border, underlay, drop
     // preview) plus the serving generation/revision for order fencing and

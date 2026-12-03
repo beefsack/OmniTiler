@@ -200,6 +200,19 @@ describe("presentation native static contract", () => {
         assert.doesNotMatch(cmake, /OMNITILER_KWIN_PAINTSCREEN_BOOL|KWin_VERSION VERSION_GREATER_EQUAL "6\.8"/);
     });
 
+    it("declines paint-chain participation and direct-scanout blocking", () => {
+        // KWin v6.8.1 src/effect/effect.cpp:401,535 defaults both to true.
+        // src/effect/effecthandler.cpp:424-435 builds the paint chain from
+        // isActive() and :1322-1326 scans blocksDirectScanout() over exactly
+        // that chain; src/scene/workspacescene.cpp:415 falls back to full
+        // compositing for any blocker. Scene items paint through the scene
+        // graph, not these callbacks, so the effect opts out of both.
+        assert.match(effectHeader, /\bbool isActive\(\) const override;/);
+        assert.match(effectHeader, /\bbool blocksDirectScanout\(\) const override;/);
+        assert.match(extractBody(effectImpl, "bool ActiveWindowBorderEffect::isActive() const"), /return false;/);
+        assert.match(extractBody(effectImpl, "bool ActiveWindowBorderEffect::blocksDirectScanout() const"), /return false;/);
+    });
+
     it("hooks native start, step and finish to the one effect-owned gesture lifecycle", () => {
         // docs/decisions/engine.md#gesture-lifecycle-and-native-transport;
         // KWin v6.8.1 src/effect/effectwindow.h:674–710 declares the three
