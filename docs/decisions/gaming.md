@@ -13,6 +13,8 @@
 
 ### Pre-0.1 gaming verification thresholds and tooling
 - Decision (User 2026-12-02, GD.1-GD.2): adopt quantitative 0.1 gaming pass/fail thresholds (OmniTiler CPU <= 0.5% of 1 core, compositor delta <= +1.0%, steady wakeups <= 2.0/s, 1000 Hz sweep wakeups <= 5.0/s, p50 <= max(+1.0%, +0.10 ms), p99 <= max(+2.0%, +0.25 ms), 1%-low FPS drop <= 2.0%, 0 periodic spikes, 100% Wayland direct scanout / Windows Independent Flip, Windows `WH_KEYBOARD_LL` p99 <= 50 us, 0 unauthorized `OpenProcess`/`SendInput`) and list optional user-installed Windows `PresentMon`/`Procmon64` and host-side Linux `MangoHud` outside `devenv.nix` ([gaming verification protocol](../changes/gaming-verification-protocol.md)).
+- Decision (User 2026-12-03): run [G1-A](../changes/gaming-verification-protocol.md#21-part-g1-a-automated-static-symbol--api-guardrail-in-ci) in CI as a shrinking ratchet. The baseline names each existing violation by exact rule, file, symbol and count, with the backlog item that removes it. New and stale entries fail; `node scripts/check-anti-cheat.mjs --strict` requires zero violations for 0.1.
+- Reject new ordinary foreground priming until D4.1 removes it or proves a retry-only site after failed native focus. Reject Windows DWM writes unless the exact non-cloaking attribute is proven; read-only queries are unaffected.
 - Status: active, User 2026-12-02 (GD.1-GD.2).
 
 ### Fullscreen-state based protection

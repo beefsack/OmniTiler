@@ -36,6 +36,10 @@
 - Status: active, 2026-10-11.
 - Evidence: [repository naming and registered-domain record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/repository-record-hygiene.md).
 
+### Debian package contact
+- Decision (User 2026-12-03): use `232322+beefsack@users.noreply.github.com` in Debian maintainer and changelog fields, including generated entries. The [repository](https://github.com/beefsack/OmniTiler) is the project contact.
+- Why: identify the public repository owner without publishing a personal mailbox.
+
 ### Licensing
 - Decision: project default MIT, copyright Michael Alexander; Rust crates, KWin TypeScript, KCMs, tray/planner, scripts, packaging/docs MIT. The 15 audited KWin-free native effect logic/test sources are MIT. `activewindowborder.cpp/.h`, which include KWin headers, remain GPL-2.0-or-later; `metadata.json` and the combined effect binary remain GPL-2.0-or-later. Shared FFI/config inputs remain MIT. MIT source linked into a GPL binary retains its source license. Root LICENSE and copyright apply to MIT sources; MIT source files follow the project convention of no per-file license or copyright header. GPL source retains explicit SPDX headers; texts in LICENSES.
 - Why: keep the source boundary at direct KWin header use or actual KWin code reuse; independently matching observed behavior is not code reuse. Linking does not require changing MIT sources.
@@ -46,6 +50,7 @@
 
 ### Third-party notices
 - Decision: CI license gate uses `licenses`, `bans`, `sources`. Before 0.1 provide generated third-party notices, including MIT/Apache texts for binary dependencies. Use `cargo-about` 0.9.0; expand `scripts/third-party-notices.sh` via dynamic `cargo metadata` workspace discovery to cover all four shipping targets (`omnitiler`, `omnitiler-settings`, `tiler-windows`, `tiler-macos`), full selected texts/copyright/NOTICE. The native effect has no Rust staticlib linkage. Manual `just third-party-notices`; CI regenerates to temporary location and fails differences without updating tracked file. Debian `/usr/share/doc/<pkg>/`, RPM `%license`, Arch `/usr/share/licenses/<pkg>/`, Rust Nix outputs `$out/share/licenses/<pkg>/`, Windows installer/portable zip, macOS `.app` bundle, and source archive root. Generated files may contain non-ASCII; upstream bytes verbatim, authored files ASCII.
+- The npm toolchains are development-only and are not distributed. Retire the standalone npm license scanner; [recheck the inventory](../research/licensing.md#3-npm-inventory) when a lockfile changes license families or `gnome/` adds its first lockfile (User 2026-12-03).
 - Why: reverses earlier tentative no-notice choice and ensures all four shipping 0.1 platforms include complete third-party attribution.
 - Assumes / revisit if: re-verify `cargo deny --locked` when adding new UI/broker crates (`iced`/`tiny-skia`).
 - Status: active, 2026-10-13; expanded to all 4 shipping targets 2026-12-02 (D7.1-D7.3).
@@ -57,6 +62,10 @@
 - Assumes / revisit if: Windows native offline gates validated chosen VS route, separate from live/clean-runtime acceptance; installations remain user-owned.
 - Status: active, 2026-10-03
 - Evidence: [AGENTS operational commands](../../AGENTS.md), [Windows environment](../windows-dev-environment.md), [macOS environment](../macos-dev-environment.md).
+
+### Offline CI coverage boundaries
+- Decision (User 2026-12-03): run strict `tiler-macos` Clippy and the portable tests on Linux, skipping only the enumerated failing integration tests by exact name. Keep the filters Linux-only and remove each as its fixture is repaired.
+- Keep Windows PowerShell seam and mock checks out of CI until their paths and offline behavior are verified on Windows.
 
 ### Reference sources and design preference
 - Decision: reference implementations remain inputs to functional spec; upstreams/revisions in reference matrix. cosmic-comp n-ary splits is user's favorite tiling UX.
