@@ -373,7 +373,7 @@ function handshakeSends(calls: Call[]): Call[] {
     return discoverCalls(calls, "DiscoverWorld").filter((call) => payloadOf(call)["type"] === "handshake");
 }
 
-function startFlow() {
+function startFlow({ throwFirstHandshake = false } = {}) {
     const ws = { id: "ws1" };
     const wins = [{
         internalId: "win-a", normalWindow: true, managed: true, deleted: false, transient: false,
@@ -413,6 +413,11 @@ function startFlow() {
         adapter: "test-adapter",
         callDbus: (_s, _p, _i, method, payload, callback) => {
             calls.push({ method, payload, callback });
+            if (throwFirstHandshake && method === "DiscoverWorld" &&
+                (JSON.parse(payload) as Record<string, unknown>)["type"] === "handshake") {
+                throwFirstHandshake = false;
+                throw new Error("synchronous discovery transport failure");
+            }
             if (method === "ReadFloatIntent") {
                 let corr = "-";
                 try {
@@ -709,6 +714,48 @@ describe("entry connection sequencing (K1a)", () => {
             flow.handle.stop();
         }
     });
+
+    for (const failure of ["malformed", "generation-mismatch", "transport"] as const) {
+        it(`initial discovery recovers on the host deadline after ${failure}`, () => {
+            const flow = startFlow({ throwFirstHandshake: failure === "transport" });
+            try {
+                const [first] = handshakeSends(flow.calls);
+                assert.ok(first);
+                if (failure !== "transport") {
+                    first.callback(JSON.stringify({
+                        v: 4, outcome: "rejected", kind: failure, message: failure,
+                        gen: failure === "generation-mismatch" ? GEN : "",
+                    }));
+                }
+                const diagnostic = failure === "transport"
+                    ? "discover-transport"
+                    : `discover-rejected kind=${failure}`;
+                assert.ok(flow.logs.includes(`omnitiler:world:${diagnostic} recovery=host-deadline`));
+                assert.equal(discoverCalls(flow.calls, "DiscoverWorld").length, 1);
+                assert.equal(discoverCalls(flow.calls, "WaitWorldWake").length, 0);
+                assert.equal(discoverCalls(flow.calls, "DescribeWorld").length, 0);
+
+                flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+                assert.ok(flow.logs.includes("omnitiler:world:discover-host-timeout recovery=rediscover"));
+                const handshakes = handshakeSends(flow.calls);
+                assert.equal(handshakes.length, 2);
+                const retry = handshakes[1] as Call;
+                retry.callback(handshakeAccept("test-adapter", payloadOf(retry)["req"] as string, GEN));
+                const settings = discoverCalls(flow.calls, "DiscoverWorld")[2] as Call;
+                assert.equal(payloadOf(settings)["type"], "settings");
+                settings.callback(settingsAccept(
+                    "test-adapter", GEN, payloadOf(settings)["req"] as string, payloadOf(settings)["rev"] as string,
+                ));
+                assert.ok(discoverCalls(flow.calls, "DescribeWorld").some((call) => payloadOf(call)["gen"] === GEN));
+                assert.ok(discoverCalls(flow.calls, "WaitWorldWake").some((call) => payloadOf(call)["gen"] === GEN));
+
+                flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+                assert.equal(handshakeSends(flow.calls).length, 2, "binding retires the discovery deadline");
+            } finally {
+                flow.handle.stop();
+            }
+        });
+    }
 });
 
 describe("PW-IN-01: unbound setup rejections and KDE rediscovery", () => {

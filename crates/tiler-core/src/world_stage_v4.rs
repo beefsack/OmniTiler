@@ -19,11 +19,8 @@ use crate::world_classification::{
     StageClassificationContext, StageClassificationInput, StateAttemptSource, classify_stage,
 };
 use crate::world_engine::{StagedObservation, StagedReport, WorldEngine};
-use crate::world_report::{
-    PresentationRowV4, RendererInput, RowDiagnostic, StateProperty, WorldReportV4,
-};
-use crate::world_report_v4_checks::graded_effective_v4;
-use crate::world_state::state_property_supported;
+use crate::world_report::{PresentationRowV4, RendererInput, RowDiagnostic, WorldReportV4};
+use crate::world_report_v4_checks::graded_effective_v4_for_connection;
 use crate::world_transaction::WorldTransaction;
 
 /// Read-only staged census for protocol tests: counts and verbatim rows
@@ -68,22 +65,7 @@ impl WorldTransaction<'_> {
         // invalid and capability grading may move rows into held rows
         // while the observation keeps the original facts. Like the legacy
         // restage, this never ingests intent.
-        let unavailable: &[crate::connection::FactName] = self
-            .connection
-            .capabilities()
-            .map(|capabilities| capabilities.unavailable_facts.as_slice())
-            .unwrap_or(&[]);
-        let native_sticky_supported =
-            state_property_supported(self.connection.capabilities(), StateProperty::Sticky);
-        let maximize_supported =
-            state_property_supported(self.connection.capabilities(), StateProperty::Maximized);
-        let graded = graded_effective_v4(
-            report,
-            unavailable,
-            native_sticky_supported,
-            maximize_supported,
-            self.connection.detached_fullscreen_view(),
-        );
+        let graded = graded_effective_v4_for_connection(&self.connection, report);
         let effective = graded.as_ref().unwrap_or(report);
         let observation = WorldEngine::capture_effective_observation_v4(report, effective);
         self.stage_captured_v4(effective, observation);
@@ -152,22 +134,7 @@ impl WorldEngine {
     /// report fixture and scenario report without running the engine.
     #[doc(hidden)]
     pub fn stage_report_v4_census(&self, report: &WorldReportV4) -> StagedV4Census {
-        let unavailable: &[crate::connection::FactName] = self
-            .connection
-            .capabilities()
-            .map(|capabilities| capabilities.unavailable_facts.as_slice())
-            .unwrap_or(&[]);
-        let native_sticky_supported =
-            state_property_supported(self.connection.capabilities(), StateProperty::Sticky);
-        let maximize_supported =
-            state_property_supported(self.connection.capabilities(), StateProperty::Maximized);
-        let graded = graded_effective_v4(
-            report,
-            unavailable,
-            native_sticky_supported,
-            maximize_supported,
-            self.connection.detached_fullscreen_view(),
-        );
+        let graded = graded_effective_v4_for_connection(&self.connection, report);
         let effective = graded.as_ref().unwrap_or(report);
         let ctx = StageClassificationContext::new(&self.connection, &self.world);
         let input = StageClassificationInput {
