@@ -25,16 +25,17 @@
 //! Storage, namespace, and authorization reuse the float-intent primitives:
 //! `<root>/omnitiler/native-preimage.json` under the same anchored
 //! no-follow root/project gates, atomic replace, and temp discipline, with
-//! the serving bus id plus current `org.kde.KWin` owner as namespace
-//! (`IntentNamespace`, derived from the bus by the service layer, never from
+//! the serving bus id plus the current selected trusted-compositor owner as
+//! namespace (`IntentNamespace`, derived from the bus by the service layer, never from
 //! the caller). A bus-id or owner mismatch reads usable empty exactly
 //! like a missing file; the next full write atomically replaces the
 //! stale file. Missing content reads plain empty; unreadable, corrupt (including any
 //! non-`v:1` store body), or oversize content degrades with a fixed reason
 //! and zero counts. Write failures retain local preimages; no retry
 //! machinery. The server returns the stored snapshot only; joining it to
-//! exact live UUIDs is the executor's proof, not this slot's. A KWin restart
-//! invalidates the namespace so stale UUIDs cannot authorize restoration.
+//! exact live UUIDs is the executor's proof, not this slot's. A compositor
+//! restart invalidates the namespace so stale UUIDs cannot authorize
+//! restoration.
 //!
 //! Wire contract on `com.omnitiler.Planner1` (see planner_service):
 //! `ReadNativePreimage({"v":1,"correlation_id":..})` returns `ok` with
@@ -300,7 +301,7 @@ impl NativePreimageStore {
         let body = serde_json::to_string(&PreimageStoreWrite {
             v: PREIMAGE_STORE_VERSION,
             bus: namespace.bus_id(),
-            kwin: namespace.kwin_owner(),
+            kwin: namespace.trusted_owner(),
             records: &normalized,
         })
         .map_err(|_| "store-unavailable")?;
@@ -392,7 +393,7 @@ fn parse_store_bytes(
     if file.v != PREIMAGE_STORE_VERSION {
         return Err("corrupt");
     }
-    if file.bus != namespace.bus_id() || file.kwin != namespace.kwin_owner() {
+    if file.bus != namespace.bus_id() || file.kwin != namespace.trusted_owner() {
         return Ok(Vec::new());
     }
     let mut records = Vec::with_capacity(file.records.len());

@@ -29,8 +29,9 @@
 //! Every later access is dir-relative under the walked root fd, so a
 //! swapped link can never redirect reads or writes to foreign data.
 //!
-//! Namespace: serving bus id plus current `org.kde.KWin` owner, derived from
-//! the bus by the service layer, never from the caller. Mismatch degrades to
+//! Namespace: serving bus id plus the current selected trusted-compositor
+//! owner, derived from the bus by the service layer, never from the caller.
+//! Mismatch degrades to
 //! empty; the next full write replaces. Missing content reads plain empty;
 //! unreadable, corrupt (including any non-`v:2` store body: the old `v:1`
 //! membership format is unsupported with no conversion), or oversize content
@@ -87,33 +88,33 @@ const TEMP_FILE_PREFIX: &str = ".float-intent.json.tmp.";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Validated namespace: serving bus id plus current KWin owner.
+/// Validated namespace: serving bus id plus current selected trusted owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IntentNamespace {
     bus_id: String,
-    kwin_owner: String,
+    trusted_owner: String,
 }
 
 impl IntentNamespace {
     /// Both fields non-empty, bounded, and free of path separators,
     /// whitespace, and control bytes; the owner must parse as a unique name.
-    pub(crate) fn parse(bus_id: &str, kwin_owner: &str) -> Option<Self> {
-        if !valid_namespace_field(bus_id) || !valid_namespace_field(kwin_owner) {
+    pub(crate) fn parse(bus_id: &str, trusted_owner: &str) -> Option<Self> {
+        if !valid_namespace_field(bus_id) || !valid_namespace_field(trusted_owner) {
             return None;
         }
-        if zbus::names::UniqueName::try_from(kwin_owner).is_err() {
+        if zbus::names::UniqueName::try_from(trusted_owner).is_err() {
             return None;
         }
         Some(Self {
             bus_id: bus_id.to_owned(),
-            kwin_owner: kwin_owner.to_owned(),
+            trusted_owner: trusted_owner.to_owned(),
         })
     }
 
     /// Fail-closed sender check: sender equals the live-resolved owner and
     /// parses as a unique name.
     pub(crate) fn authorizes_sender(&self, sender: &str) -> bool {
-        sender == self.kwin_owner && zbus::names::UniqueName::try_from(sender).is_ok()
+        sender == self.trusted_owner && zbus::names::UniqueName::try_from(sender).is_ok()
     }
 
     /// Serving bus id for namespace binding in sibling slots.
@@ -121,9 +122,9 @@ impl IntentNamespace {
         &self.bus_id
     }
 
-    /// Current KWin owner for namespace binding in sibling slots.
-    pub(crate) fn kwin_owner(&self) -> &str {
-        &self.kwin_owner
+    /// Current selected trusted owner for namespace binding in sibling slots.
+    pub(crate) fn trusted_owner(&self) -> &str {
+        &self.trusted_owner
     }
 }
 
@@ -269,7 +270,7 @@ impl FloatIntentStore {
         let body = serde_json::to_string(&StoreFile {
             v: INTENT_STORE_VERSION,
             bus: namespace.bus_id.clone(),
-            kwin: namespace.kwin_owner.clone(),
+            kwin: namespace.trusted_owner.clone(),
             records: normalized.clone(),
         })
         .map_err(|_| "store-unavailable")?;
@@ -352,7 +353,7 @@ fn parse_store_bytes(
     if file.v != INTENT_STORE_VERSION {
         return Err("corrupt");
     }
-    if file.bus != namespace.bus_id || file.kwin != namespace.kwin_owner {
+    if file.bus != namespace.bus_id || file.kwin != namespace.trusted_owner {
         return Err("namespace-mismatch");
     }
     validate_records(&file.records).map_err(|_| "corrupt")

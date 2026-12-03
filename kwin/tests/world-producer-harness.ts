@@ -57,7 +57,7 @@ export class WorldBridge {
 
     static start(): WorldBridge {
         return new WorldBridge(
-            spawn("cargo", ["run", "--offline", "-q", "-p", "omnitiler", "--example", "broker_world_eval"], {
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
                 cwd: repoRoot(),
                 stdio: ["pipe", "pipe", "pipe"],
             }),
@@ -904,7 +904,7 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
                 // identically to before. Maximized/fullscreen/sticky journeys
                 // opt in: synchronous acks with v1 exact keys, mirroring the
                 // fullscreen-float-toggle fixture and the broker contract in
-                // crates/omnitiler/src/native_preimage_store.rs. The
+                // crates/tiler-broker/src/native_preimage_store.rs. The
                 // retained broker example serves no preimage lane, so the
                 // harness answers this adapter-side seam locally; core
                 // replies, take lane and native setters stay genuine. Reads

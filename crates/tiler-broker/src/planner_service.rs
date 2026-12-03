@@ -9,12 +9,13 @@
 //! session-scoped opaque intent snapshot; the preimage routes carry the
 //! separate adapter-owned native-state preimage snapshot.
 //!
-//! Boundary rules: no Rust-to-KWin calls except `org.freedesktop.DBus`
+//! Boundary rules: no Rust-to-compositor calls except `org.freedesktop.DBus`
 //! identity/owner queries (`GetConnectionUnixUser` for same-UID caller
-//! verification, `GetId` plus `GetNameOwner(org.kde.KWin)` for opaque-intent
-//! and native-preimage namespace derivation and live-KWin-owner authorization), no other
-//! persistence beyond the session-scoped opaque intent snapshot plus the
-//! separate native preimage snapshot, no
+//! verification, `GetId` plus `GetNameOwner(<selected trusted owner>)` for
+//! opaque-intent and native-preimage namespace derivation and live
+//! selected-owner authorization), no other persistence beyond the
+//! session-scoped opaque intent snapshot plus the separate native preimage
+//! snapshot, no
 //! tray coupling, no autostart, no native mutation. Bounded single-flight
 //! endpoint handling via independent world-capture, intent, and preimage
 //! non-queuing async locks (the query/command routes are short broker
@@ -24,14 +25,16 @@
 //! so back-to-back seed reads admit together). Name acquisition uses `DoNotQueue`;
 //! name loss is terminal. Capture/discovery calls authorize fail-closed: the
 //! caller unique name's Unix UID must equal the Planner geteuid AND the
-//! caller must be the current KWin unique owner (single live sender). The
+//! caller must be the current selected trusted-compositor unique owner
+//! (single live sender). The
 //! query/command routes authorize same-UID only (independent role):
 //! presenting, queueing, and collecting never actuate. WorldWake signals
 //! (`WorldWake(gen, rev, kind)`) wake the actuator after queued commands and
 //! subscribers after accepted captures; both are best-effort.
 //!
-//! Rust returns domain rejections in-band; the KWin adapter journals the
-//! bounded command and rejection lines after it receives each reply.
+//! Rust returns domain rejections in-band; the active compositor adapter
+//! journals the bounded command and rejection lines after it receives each
+//! reply.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -44,6 +47,7 @@ use zbus::{MatchRule, fdo::NameOwnerChanged};
 use crate::float_intent_store::{
     FloatIntentStore, INTENT_MAX_REPLY_BYTES, INTENT_MAX_REQUEST_BYTES, IntentNamespace,
 };
+use crate::host::{Host, HostSelection};
 use crate::native_preimage_store::NativePreimageStore;
 use crate::world_service::{
     WORLD_SERVICE_MAX_REPLY, WORLD_SERVICE_MAX_REQUEST, WorldService, world_egress_summary,
@@ -57,10 +61,6 @@ pub const INTERFACE: &str = "com.omnitiler.Planner1";
 /// `presentation-updated` (accepted capture, subscribers re-read) or
 /// `command-queued` (new queued command, actuator sends a fresh capture).
 pub const WORLD_WAKE_SIGNAL: &str = "WorldWake";
-/// Well-known KWin service name for intent caller authorization and
-/// namespace derivation. Never accepted from the caller.
-pub const KWIN_SERVICE: &str = "org.kde.KWin";
-
 /// Pure same-UID decision. Accepts iff `caller_uid` is present and equals
 /// `expected_uid`; missing or differing UIDs reject fail-closed.
 #[must_use]
@@ -68,7 +68,7 @@ pub fn caller_uid_authorized(caller_uid: Option<u32>, expected_uid: u32) -> bool
     matches!(caller_uid, Some(uid) if uid == expected_uid)
 }
 
-// No nested-KWin manifest binding, nested mode, manifest parsing,
+// No nested-compositor manifest binding, nested mode, manifest parsing,
 // forensics, or ambient environment authority in this service.
 
 #[derive(Clone, Copy)]
@@ -187,10 +187,29 @@ pub struct PlannerEndpoint {
 impl PlannerEndpoint {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_host(Host::default())
+    }
+
+    /// Production constructor for the selected host: runtime intent and
+    /// preimage stores, host-gated world backend.
+    #[must_use]
+    pub fn with_host(host: Host) -> Self {
+        Self::with_stores(
+            host,
+            FloatIntentStore::from_runtime_dir(),
+            NativePreimageStore::from_runtime_dir(),
+        )
+    }
+
+    fn with_stores(
+        host: Host,
+        intent_store: Option<FloatIntentStore>,
+        preimage_store: Option<NativePreimageStore>,
+    ) -> Self {
         Self {
-            world: WorldService::new(),
-            intent_store: FloatIntentStore::from_runtime_dir(),
-            preimage_store: NativePreimageStore::from_runtime_dir(),
+            world: WorldService::with_host(host),
+            intent_store,
+            preimage_store,
             intent_lock: Arc::new(async_lock::Mutex::new(())),
             preimage_lock: Arc::new(async_lock::Mutex::new(())),
             #[cfg(test)]
@@ -201,38 +220,33 @@ impl PlannerEndpoint {
     }
 
     /// Test seam: endpoint with the intent store rooted at a private
-    /// directory. Production always uses [`Self::new`] (runtime dir).
+    /// directory. The world uses the default host.
     #[must_use]
     pub fn with_intent_root(root: std::path::PathBuf) -> Self {
-        Self {
-            world: WorldService::new(),
-            intent_store: Some(FloatIntentStore::with_root(root.clone())),
-            preimage_store: Some(NativePreimageStore::with_root(root)),
-            intent_lock: Arc::new(async_lock::Mutex::new(())),
-            preimage_lock: Arc::new(async_lock::Mutex::new(())),
-            #[cfg(test)]
-            queue_auth_gate: Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(test)]
-            queue_auth_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }
+        Self::with_stores(
+            Host::default(),
+            Some(FloatIntentStore::with_root(root.clone())),
+            Some(NativePreimageStore::with_root(root)),
+        )
+    }
+
+    /// Test seam: selected host with stores rooted at a private directory.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_host_and_intent_root(host: Host, root: std::path::PathBuf) -> Self {
+        Self::with_stores(
+            host,
+            Some(FloatIntentStore::with_root(root.clone())),
+            Some(NativePreimageStore::with_root(root)),
+        )
     }
 
     /// Test seam: endpoint without an intent store (missing runtime dir).
     /// Intent and preimage calls degrade or report unavailable without
-    /// touching disk.
+    /// touching disk. The world uses the default host.
     #[must_use]
     pub fn without_intent_store() -> Self {
-        Self {
-            world: WorldService::new(),
-            intent_store: None,
-            preimage_store: None,
-            intent_lock: Arc::new(async_lock::Mutex::new(())),
-            preimage_lock: Arc::new(async_lock::Mutex::new(())),
-            #[cfg(test)]
-            queue_auth_gate: Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(test)]
-            queue_auth_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }
+        Self::with_stores(Host::default(), None, None)
     }
 }
 
@@ -265,13 +279,17 @@ async fn verify_planner_caller(connection: &zbus::Connection, caller: &str) -> b
 }
 
 /// Derive the float-intent namespace from the serving bus: the session bus
-/// id plus the current `org.kde.KWin` unique owner. `None` when either query
-/// fails or the bus values fail validation (missing KWin owner included).
-/// Never logs: callers carry only fixed reasons, never the queried values.
-async fn resolve_intent_namespace(connection: &zbus::Connection) -> Option<IntentNamespace> {
+/// id plus the current selected trusted-owner unique name. `None` when either
+/// query fails or the bus values fail validation (missing selected owner
+/// included). Never logs: callers carry only fixed reasons, never the queried
+/// values.
+async fn resolve_intent_namespace(
+    connection: &zbus::Connection,
+    host: Host,
+) -> Option<IntentNamespace> {
     let dbus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
     let bus_id = dbus.get_id().await.ok()?.to_string();
-    let service: zbus::names::BusName<'_> = KWIN_SERVICE.try_into().ok()?;
+    let service: zbus::names::BusName<'_> = host.trusted_owner_name().try_into().ok()?;
     let owner = dbus.get_name_owner(service).await.ok()?.to_string();
     IntentNamespace::parse(&bus_id, &owner)
 }
@@ -341,14 +359,16 @@ async fn admit_intent_call<'a>(
     }
 }
 
-/// Shared namespace-plus-sender authorization for both intent methods:
-/// derives the namespace from the serving bus and checks the verified sender
-/// against its live KWin owner. `Err` is the fixed in-band reason.
+/// Shared namespace-plus-sender authorization for the intent and preimage
+/// methods: derives the namespace from the serving bus and checks the
+/// verified sender against the live selected trusted owner. `Err` is the
+/// fixed in-band reason.
 async fn authorize_intent_sender(
     connection: &zbus::Connection,
     sender: &str,
+    host: Host,
 ) -> Result<IntentNamespace, &'static str> {
-    let Some(namespace) = resolve_intent_namespace(connection).await else {
+    let Some(namespace) = resolve_intent_namespace(connection, host).await else {
         return Err("namespace-unavailable");
     };
     if !namespace.authorizes_sender(sender) {
@@ -360,9 +380,10 @@ async fn authorize_intent_sender(
 #[zbus::interface(name = "com.omnitiler.Planner1")]
 impl PlannerEndpoint {
     /// World discovery/bootstrap route. Authenticated same-UID caller that
-    /// must also be the current KWin unique owner (single active adapter,
-    /// resolved live per call through the intent namespace seam, never from
-    /// the caller); alternating same-UID non-KWin senders are rejected
+    /// must also be the current selected trusted-compositor unique owner
+    /// (single active adapter, resolved live per call through the intent
+    /// namespace seam, never from the caller); alternating same-UID
+    /// non-owner senders are rejected
     /// before touching backend state, so they can neither read generations
     /// nor reset ordering. Returns the serving generation plus capabilities
     /// with `ready=false` and no applicable desired state. Malformed
@@ -370,8 +391,8 @@ impl PlannerEndpoint {
     /// errors bound to the serving generation; only oversize/closed surface
     /// as D-Bus errors. Lock-free: the backend mutex serializes against
     /// world flights, and poison replacement mints a fresh generation
-    /// rather than serving partial state. A new producer lifetime (KWin
-    /// restart) re-handshakes onto a fresh generation and re-observes
+    /// rather than serving partial state. A new producer lifetime
+    /// (compositor restart) re-handshakes onto a fresh generation and re-observes
     /// from rev 0; a service restart does the same and
     /// rejects stale reports until re-discovery.
     #[zbus(name = "DiscoverWorld")]
@@ -402,7 +423,9 @@ impl PlannerEndpoint {
             emit_plan_early_exit(PlanEarlyExit::Unauthorized);
             return Ok(self.world.setup_error_body("unauthorized", "unauthorized"));
         }
-        if let Err(reason) = authorize_intent_sender(emitter.connection(), caller).await {
+        if let Err(reason) =
+            authorize_intent_sender(emitter.connection(), caller, self.world.host()).await
+        {
             emit_plan_early_exit(PlanEarlyExit::Unauthorized);
             return Ok(self.world.setup_error_body(reason, reason));
         }
@@ -436,7 +459,7 @@ impl PlannerEndpoint {
     }
 
     /// World capture/actuator route. Bounded non-queuing single-flight with
-    /// same-UID verification plus the current-KWin-owner check (single live
+    /// same-UID verification plus the current-selected-owner check (single live
     /// sender; see [`PlannerEndpoint::discover_world`]), connection-loss,
     /// and reply-size checks. A delayed reply or request from a superseded
     /// generation or a non-owner sender can never reset ordering: generation
@@ -490,7 +513,9 @@ impl PlannerEndpoint {
             emit_plan_early_exit(PlanEarlyExit::Unauthorized);
             return Ok(self.world.error_body("unauthorized", "unauthorized"));
         }
-        if let Err(reason) = authorize_intent_sender(emitter.connection(), caller).await {
+        if let Err(reason) =
+            authorize_intent_sender(emitter.connection(), caller, self.world.host()).await
+        {
             drop(_guard);
             emit_plan_early_exit(PlanEarlyExit::Unauthorized);
             return Ok(self.world.error_body(reason, reason));
@@ -549,7 +574,7 @@ impl PlannerEndpoint {
     /// External command queue route. Same-UID only (independent
     /// query/command role): presenting clients file commands here without
     /// actuating anything themselves. The client namespace binds the
-    /// authenticated sender. No KWin-owner gate, no capture-lock
+    /// authenticated sender. No trusted-owner gate, no capture-lock
     /// contention: short broker critical section only. The command waits for
     /// the next fresh actuator capture, which drains at most one queued
     /// command per call; duplicates at or below the per-sender per-client
@@ -784,7 +809,7 @@ impl PlannerEndpoint {
     }
 
     /// External wait route. Same authentication as the capture/discovery
-    /// routes (same-UID plus the current live KWin owner as the single
+    /// routes (same-UID plus the current live selected trusted owner as the single
     /// active adapter); the generation and producer lifetime additionally
     /// bind inside the broker. The call parks while idle and completes on
     /// queued work (`wake`), supersession (`superseded`), or the idle
@@ -821,7 +846,9 @@ impl PlannerEndpoint {
             emit_plan_early_exit(PlanEarlyExit::Unauthorized);
             return Ok(self.world.error_body("unauthorized", "unauthorized"));
         }
-        if let Err(reason) = authorize_intent_sender(emitter.connection(), caller).await {
+        if let Err(reason) =
+            authorize_intent_sender(emitter.connection(), caller, self.world.host()).await
+        {
             emit_plan_early_exit(PlanEarlyExit::Unauthorized);
             return Ok(self.world.error_body(reason, reason));
         }
@@ -845,7 +872,7 @@ impl PlannerEndpoint {
     }
 
     /// Opaque-intent read route. Authenticated same-UID caller that must also
-    /// be the current KWin owner; the namespace is derived from the serving
+    /// be the current selected trusted owner; the namespace is derived from the serving
     /// bus, never from the caller. Returns the stored opaque snapshot, a
     /// degraded empty reply when the content is missing or unusable (the old
     /// v1 membership body degrades as corrupt with no conversion), or an
@@ -910,33 +937,34 @@ impl PlannerEndpoint {
                 ));
             }
         };
-        let namespace = match authorize_intent_sender(emitter.connection(), &sender).await {
-            Ok(namespace) => namespace,
-            Err("not-kwin-owner") => {
-                let reply = intent_rejection(&parsed.correlation, "not-kwin-owner");
-                return Ok(finish(
-                    guard,
-                    &parsed.correlation,
-                    "rejected",
-                    None,
-                    None,
-                    Some("not-kwin-owner"),
-                    reply,
-                ));
-            }
-            Err(reason) => {
-                let reply = read_degraded_reply(&parsed.correlation, reason);
-                return Ok(finish(
-                    guard,
-                    &parsed.correlation,
-                    "degraded",
-                    Some(0),
-                    Some(0),
-                    Some(reason),
-                    reply,
-                ));
-            }
-        };
+        let namespace =
+            match authorize_intent_sender(emitter.connection(), &sender, self.world.host()).await {
+                Ok(namespace) => namespace,
+                Err("not-kwin-owner") => {
+                    let reply = intent_rejection(&parsed.correlation, "not-kwin-owner");
+                    return Ok(finish(
+                        guard,
+                        &parsed.correlation,
+                        "rejected",
+                        None,
+                        None,
+                        Some("not-kwin-owner"),
+                        reply,
+                    ));
+                }
+                Err(reason) => {
+                    let reply = read_degraded_reply(&parsed.correlation, reason);
+                    return Ok(finish(
+                        guard,
+                        &parsed.correlation,
+                        "degraded",
+                        Some(0),
+                        Some(0),
+                        Some(reason),
+                        reply,
+                    ));
+                }
+            };
         let Some(store) = &self.intent_store else {
             let reply = read_degraded_reply(&parsed.correlation, "namespace-unavailable");
             return Ok(finish(
@@ -1050,31 +1078,32 @@ impl PlannerEndpoint {
                 ));
             }
         };
-        let namespace = match authorize_intent_sender(emitter.connection(), &sender).await {
-            Ok(namespace) => namespace,
-            Err("not-kwin-owner") => {
-                let reply = intent_rejection(&parsed.correlation, "not-kwin-owner");
-                return Ok(finish(
-                    guard,
-                    &parsed.correlation,
-                    "rejected",
-                    None,
-                    Some("not-kwin-owner"),
-                    reply,
-                ));
-            }
-            Err(reason) => {
-                let reply = write_failed_reply(&parsed.correlation, "unavailable", reason);
-                return Ok(finish(
-                    guard,
-                    &parsed.correlation,
-                    "unavailable",
-                    None,
-                    Some(reason),
-                    reply,
-                ));
-            }
-        };
+        let namespace =
+            match authorize_intent_sender(emitter.connection(), &sender, self.world.host()).await {
+                Ok(namespace) => namespace,
+                Err("not-kwin-owner") => {
+                    let reply = intent_rejection(&parsed.correlation, "not-kwin-owner");
+                    return Ok(finish(
+                        guard,
+                        &parsed.correlation,
+                        "rejected",
+                        None,
+                        Some("not-kwin-owner"),
+                        reply,
+                    ));
+                }
+                Err(reason) => {
+                    let reply = write_failed_reply(&parsed.correlation, "unavailable", reason);
+                    return Ok(finish(
+                        guard,
+                        &parsed.correlation,
+                        "unavailable",
+                        None,
+                        Some(reason),
+                        reply,
+                    ));
+                }
+            };
         let (outcome, stored, reason, reply) = match &self.intent_store {
             None => (
                 "unavailable",
@@ -1186,33 +1215,34 @@ impl PlannerEndpoint {
                 ));
             }
         };
-        let namespace = match authorize_intent_sender(emitter.connection(), &sender).await {
-            Ok(namespace) => namespace,
-            Err("not-kwin-owner") => {
-                let reply = preimage_rejection(&parsed.correlation, "not-kwin-owner");
-                return Ok(finish(
-                    guard,
-                    &parsed.correlation,
-                    "rejected",
-                    None,
-                    None,
-                    Some("not-kwin-owner"),
-                    reply,
-                ));
-            }
-            Err(reason) => {
-                let reply = preimage_degraded_reply(&parsed.correlation, reason);
-                return Ok(finish(
-                    guard,
-                    &parsed.correlation,
-                    "degraded",
-                    Some(0),
-                    Some(0),
-                    Some(reason),
-                    reply,
-                ));
-            }
-        };
+        let namespace =
+            match authorize_intent_sender(emitter.connection(), &sender, self.world.host()).await {
+                Ok(namespace) => namespace,
+                Err("not-kwin-owner") => {
+                    let reply = preimage_rejection(&parsed.correlation, "not-kwin-owner");
+                    return Ok(finish(
+                        guard,
+                        &parsed.correlation,
+                        "rejected",
+                        None,
+                        None,
+                        Some("not-kwin-owner"),
+                        reply,
+                    ));
+                }
+                Err(reason) => {
+                    let reply = preimage_degraded_reply(&parsed.correlation, reason);
+                    return Ok(finish(
+                        guard,
+                        &parsed.correlation,
+                        "degraded",
+                        Some(0),
+                        Some(0),
+                        Some(reason),
+                        reply,
+                    ));
+                }
+            };
         let Some(store) = &self.preimage_store else {
             let reply = preimage_degraded_reply(&parsed.correlation, "namespace-unavailable");
             return Ok(finish(
@@ -1326,31 +1356,32 @@ impl PlannerEndpoint {
                 ));
             }
         };
-        let namespace = match authorize_intent_sender(emitter.connection(), &sender).await {
-            Ok(namespace) => namespace,
-            Err("not-kwin-owner") => {
-                let reply = preimage_rejection(&parsed.correlation, "not-kwin-owner");
-                return Ok(finish(
-                    guard,
-                    &parsed.correlation,
-                    "rejected",
-                    None,
-                    Some("not-kwin-owner"),
-                    reply,
-                ));
-            }
-            Err(reason) => {
-                let reply = preimage_failed_reply(&parsed.correlation, "unavailable", reason);
-                return Ok(finish(
-                    guard,
-                    &parsed.correlation,
-                    "unavailable",
-                    None,
-                    Some(reason),
-                    reply,
-                ));
-            }
-        };
+        let namespace =
+            match authorize_intent_sender(emitter.connection(), &sender, self.world.host()).await {
+                Ok(namespace) => namespace,
+                Err("not-kwin-owner") => {
+                    let reply = preimage_rejection(&parsed.correlation, "not-kwin-owner");
+                    return Ok(finish(
+                        guard,
+                        &parsed.correlation,
+                        "rejected",
+                        None,
+                        Some("not-kwin-owner"),
+                        reply,
+                    ));
+                }
+                Err(reason) => {
+                    let reply = preimage_failed_reply(&parsed.correlation, "unavailable", reason);
+                    return Ok(finish(
+                        guard,
+                        &parsed.correlation,
+                        "unavailable",
+                        None,
+                        Some(reason),
+                        reply,
+                    ));
+                }
+            };
         let (outcome, stored, reason, reply) = match &self.preimage_store {
             None => (
                 "unavailable",
@@ -1523,13 +1554,16 @@ fn handle_name_owner_changed(
     Ok(())
 }
 
-/// Retained manually invoked planner service. Acquires the planner name
-/// without queueing and serves the world plus the narrow
-/// session-scoped opaque intent and native preimage routes until the serving
-/// connection or the planner name is lost. No tray coupling; the opaque-intent
-/// and native-preimage stores are the sole persistence exceptions.
-pub fn run() -> zbus::Result<()> {
-    serve(PlannerEndpoint::new())
+/// Retained manually invoked planner service for the selected host. Logs one
+/// bounded startup line (host plus selection reason, never the environment
+/// value), acquires the planner name without queueing, and serves the world
+/// plus the narrow session-scoped opaque intent and native preimage routes
+/// until the serving connection or the planner name is lost. No tray coupling;
+/// the opaque-intent and native-preimage stores are the sole persistence
+/// exceptions.
+pub fn run(selection: HostSelection) -> zbus::Result<()> {
+    eprintln!("{}", selection.startup_line());
+    serve(PlannerEndpoint::with_host(selection.host))
 }
 
 fn run_owner_monitor(
@@ -1596,6 +1630,10 @@ mod tests {
 
     use crate::test_private_bus::PrivateBus;
 
+    fn kwin_service() -> &'static str {
+        Host::default().trusted_owner_name()
+    }
+
     #[test]
     fn contract_identity_is_exact() {
         assert_eq!(SERVICE, "com.omnitiler.Planner");
@@ -1624,7 +1662,7 @@ mod tests {
         assert!(planner_name_lost(SERVICE, None, Some(":1.7")));
         assert!(planner_name_lost(SERVICE, Some(":1.9"), Some(":1.7")));
         assert!(!planner_name_lost(SERVICE, Some(":1.7"), Some(":1.7")));
-        assert!(!planner_name_lost(KWIN_SERVICE, None, Some(":1.7")));
+        assert!(!planner_name_lost(kwin_service(), None, Some(":1.7")));
     }
 
     #[test]
@@ -1635,7 +1673,7 @@ mod tests {
         assert_eq!(registered, None);
 
         let mut registered = Some(":1.7".to_owned());
-        let result = handle_name_owner_changed(&mut registered, KWIN_SERVICE, None, Some(":1.7"));
+        let result = handle_name_owner_changed(&mut registered, kwin_service(), None, Some(":1.7"));
         assert!(result.is_ok());
         assert_eq!(registered, Some(":1.7".to_owned()));
     }
@@ -1975,7 +2013,7 @@ mod tests {
         // The caller becomes the current KWin owner on the private bus, so
         // its sender unique name authorizes the intent calls.
         client
-            .request_name(KWIN_SERVICE)
+            .request_name(kwin_service())
             .expect("claim KWin name on private bus");
         let proxy = intent_proxy(&client);
         // A stale peer that is not the KWin owner is rejected in-band.
@@ -2078,6 +2116,67 @@ mod tests {
     }
 
     #[test]
+    fn private_bus_gnome_selected_owner_authorizes_and_fails_closed() {
+        use crate::float_intent_store::WRITE_METHOD as WRITE;
+        let bus = PrivateBus::start();
+        let server = bus.session();
+        let root = match fresh_intent_root() {
+            Ok(root) => root,
+            Err(err) => {
+                eprintln!("SKIP: temp dir unavailable for hermetic intent test: {err}");
+                return;
+            }
+        };
+        serve_intent_endpoint(
+            &server,
+            PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root.clone()),
+        );
+        // A peer owning only the KDE name is not the selected GNOME owner:
+        // the namespace stays unavailable and nothing is persisted.
+        let wrong_owner = bus.session();
+        wrong_owner
+            .request_name(Host::Kde.trusted_owner_name())
+            .expect("claim KDE name on private bus");
+        let owner = bus.session();
+        let owner_proxy = intent_proxy(&owner);
+        let unavailable: serde_json::Value = serde_json::from_str(&call_intent(
+            &owner_proxy,
+            WRITE,
+            r#"{"v":2,"correlation_id":"gnome-neg-1","records":[{"win":"win-a","data":"x"}]}"#,
+        ))
+        .expect("unavailable reply is JSON");
+        assert_eq!(unavailable["outcome"], "unavailable");
+        assert_eq!(unavailable["reason"], "namespace-unavailable");
+        assert!(
+            !root.join("omnitiler").exists(),
+            "refused writes persist nothing"
+        );
+        // Claiming the selected GNOME owner name authorizes that sender and
+        // rejects the same-UID KDE-name owner.
+        owner
+            .request_name(Host::Gnome.trusted_owner_name())
+            .expect("claim GNOME name on private bus");
+        let wrong_proxy = intent_proxy(&wrong_owner);
+        let rejected: serde_json::Value = serde_json::from_str(&call_intent(
+            &wrong_proxy,
+            WRITE,
+            r#"{"v":2,"correlation_id":"gnome-out-1","records":[{"win":"win-a","data":"x"}]}"#,
+        ))
+        .expect("rejection is JSON");
+        assert_eq!(rejected["outcome"], "rejected");
+        assert_eq!(rejected["reason"], "not-kwin-owner");
+        let stored: serde_json::Value = serde_json::from_str(&call_intent(
+            &owner_proxy,
+            WRITE,
+            r#"{"v":2,"correlation_id":"gnome-rt-1","records":[{"win":"win-a","data":"x"}]}"#,
+        ))
+        .expect("write reply is JSON");
+        assert_eq!(stored["outcome"], "stored");
+        assert_eq!(stored["stored"], 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn private_bus_old_v1_file_degrades_and_next_write_replaces() {
         use crate::float_intent_store::READ_METHOD as READ;
         use crate::float_intent_store::WRITE_METHOD as WRITE;
@@ -2093,7 +2192,7 @@ mod tests {
         serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
         let client = bus.session();
         client
-            .request_name(KWIN_SERVICE)
+            .request_name(kwin_service())
             .expect("claim KWin name on private bus");
         let proxy = intent_proxy(&client);
         // The rejected v1 membership body is unsupported: it degrades through
@@ -2179,7 +2278,7 @@ mod tests {
         serve_intent_endpoint(&server, endpoint);
         let client = bus.session();
         client
-            .request_name(KWIN_SERVICE)
+            .request_name(kwin_service())
             .expect("claim KWin name on private bus");
         let stored: serde_json::Value = serde_json::from_str(&call_intent(
             &intent_proxy(&client),
@@ -2286,10 +2385,10 @@ mod tests {
     /// name cannot become primary here.
     fn claim_kwin_name(connection: &Connection) {
         connection
-            .request_name(KWIN_SERVICE)
+            .request_name(kwin_service())
             .expect("request KWin name on private bus");
         let proxy = zbus::blocking::fdo::DBusProxy::new(connection).expect("bus proxy");
-        let service: zbus::names::BusName<'_> = KWIN_SERVICE.try_into().expect("service name");
+        let service: zbus::names::BusName<'_> = kwin_service().try_into().expect("service name");
         let ours = connection.unique_name().map(|name| name.to_string());
         let start = std::time::Instant::now();
         loop {
@@ -2777,7 +2876,7 @@ mod tests {
         // The actuator holds the live KWin name; the outsider shares only
         // the UID.
         owner
-            .request_name(KWIN_SERVICE)
+            .request_name(kwin_service())
             .expect("claim KWin name on private bus");
         let outsider = bus.session();
         let owner_proxy = intent_proxy(&owner);
@@ -2882,7 +2981,7 @@ mod tests {
         serve_intent_endpoint(&server, PlannerEndpoint::new());
         let owner = bus.session();
         owner
-            .request_name(KWIN_SERVICE)
+            .request_name(kwin_service())
             .expect("claim KWin name on private bus");
         let outsider = bus.session();
         let owner_proxy = intent_proxy(&owner);
@@ -3053,7 +3152,7 @@ mod tests {
         assert!(!line.contains('\n'), "{line}");
 
         let decision = super::decide_owner_signal(
-            owner_signal_message(KWIN_SERVICE, "", ":1.9"),
+            owner_signal_message(kwin_service(), "", ":1.9"),
             &mut registered,
             Some(our),
         )
@@ -3193,7 +3292,7 @@ mod tests {
 
         let actuator = bus.session();
         actuator
-            .request_name(KWIN_SERVICE)
+            .request_name(kwin_service())
             .expect("claim KWin name on private bus");
         let actuator_proxy = intent_proxy(&actuator);
         let hs_req = handshake_request("b5-adapter", "hs-1")
@@ -3569,7 +3668,7 @@ mod tests {
         serve_intent_endpoint(&server, PlannerEndpoint::new());
         let owner = bus.session();
         owner
-            .request_name(KWIN_SERVICE)
+            .request_name(kwin_service())
             .expect("claim KWin name on private bus");
         let outsider = bus.session();
         let owner_proxy = intent_proxy(&owner);

@@ -8,8 +8,8 @@
 //! Boundary values are realistic: UUID native desktop ids, opaque window
 //! and output ids, D-Bus unique-name senders, canonical decimal counters.
 
-use omnitiler::world_broker::{MAX_REMEMBERED_SOURCES, WorldBroker, parse_wait_request};
-use omnitiler::world_service::{WORLD_SERVICE_MAX_REPLY, WorldService, WorldServiceError};
+use tiler_broker::world_broker::{MAX_REMEMBERED_SOURCES, WorldBroker, parse_wait_request};
+use tiler_broker::world_service::{WORLD_SERVICE_MAX_REPLY, WorldService, WorldServiceError};
 
 const UUID_A: &str = "550e8400-e29b-41d4-a716-446655440001";
 const UUID_B: &str = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
@@ -5494,8 +5494,8 @@ fn projected_tiled_windows_preserve_nonlexical_workspace_ring_order_ws2_before_w
 
 #[test]
 fn unit_p_service_and_dbus_error_classification_and_recovery() {
-    use omnitiler::planner_service::PlannerError;
-    use omnitiler::world_service::{WORLD_SERVICE_MAX_REQUEST, WorldServiceError};
+    use tiler_broker::planner_service::PlannerError;
+    use tiler_broker::world_service::{WORLD_SERVICE_MAX_REQUEST, WorldServiceError};
     use zbus::DBusError;
 
     // 1. D-Bus error name separation: InvalidReply ("reply-invalid") vs Unavailable.

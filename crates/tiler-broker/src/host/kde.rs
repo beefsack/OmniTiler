@@ -43,6 +43,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::{Map, Value};
 use tiler_core::bounds::{COORDINATE_BOUND, is_opaque_id, valid_carried_rect};
 
+use super::Host;
+
 /// Bounded canonical decimal `u64` string (mirrors the broker gate: JSON
 /// numbers, signs, leading zeros, and overflow refuse). Local mirror of the
 /// broker helper so this module path-includes into the test-only eval seam
@@ -571,6 +573,67 @@ impl KdeGestureMap {
 impl Default for KdeGestureMap {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Runtime gate for the KDE-only gesture capture lane. Only the KDE host
+/// enables the map; every other host keeps the raw KDE lanes untouched (the
+/// strict codec then refuses them) and all association state inert. No GNOME
+/// gesture handling is invented here.
+#[derive(Debug, Clone)]
+pub(crate) struct GestureLane {
+    map: Option<KdeGestureMap>,
+}
+
+impl GestureLane {
+    pub(crate) fn for_host(host: Host) -> Self {
+        match host {
+            Host::Kde => Self {
+                map: Some(KdeGestureMap::new()),
+            },
+            Host::Gnome => Self { map: None },
+        }
+    }
+
+    pub(crate) fn normalize_gesture_lane(
+        &mut self,
+        inner: &mut Map<String, Value>,
+    ) -> Result<Option<GestureAssoc>, GestureLaneError> {
+        match self.map.as_mut() {
+            Some(map) => map.normalize_gesture_lane(inner),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn reconcile_pins(
+        &mut self,
+        active_id: Option<u64>,
+        settled_id: Option<u64>,
+        ingress_assoc: Option<&GestureAssoc>,
+    ) {
+        if let Some(map) = self.map.as_mut() {
+            map.reconcile_pins(active_id, settled_id, ingress_assoc);
+        }
+    }
+
+    pub(crate) fn terminal_assoc_for(&self, settled_id: Option<u64>) -> Option<&GestureAssoc> {
+        self.map.as_ref()?.terminal_assoc_for(settled_id)
+    }
+
+    pub(crate) fn active_assoc_for(&self, active_id: Option<u64>) -> Option<&GestureAssoc> {
+        self.map.as_ref()?.active_assoc_for(active_id)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        if let Some(map) = self.map.as_mut() {
+            *map = KdeGestureMap::new();
+        }
+    }
+}
+
+impl Default for GestureLane {
+    fn default() -> Self {
+        Self::for_host(Host::default())
     }
 }
 

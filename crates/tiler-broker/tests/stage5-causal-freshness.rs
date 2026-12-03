@@ -22,7 +22,7 @@
 //! consumer half lives in
 //! `kwin/native-effect/presentationconsumer_test.cpp`.
 
-use omnitiler::world_service::WorldService;
+use tiler_broker::world_service::WorldService;
 
 const ADAPTER: &str = "kwin-actuator-1";
 const SENDER: &str = ":1.42";

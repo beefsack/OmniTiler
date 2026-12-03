@@ -7,7 +7,7 @@
 //! `win:{"currentFocus":true}` stays the execution-time core-focus spelling; explicit by-id
 //! subjects and the empty `focus-directional` no-focus keep their meanings.
 
-use omnitiler::world_service::WorldService;
+use tiler_broker::world_service::WorldService;
 
 const SENDER_A: &str = ":1.42";
 const ADAPTER: &str = "kwin-actuator-1";
@@ -1457,7 +1457,7 @@ fn rapid_input_live_split_batch_unchanged_focus_matches_one_batch() {
 // full semantic workload exactly once per leg (200-window admission,
 // all 16 operations and their replays) so dev iterations stay fast.
 // Runnable (build first, then time alone, serially):
-//   cargo test --release --locked -p omnitiler --test rapid_input_burst \
+//   cargo test --release --locked -p tiler-broker --test rapid_input_burst \
 //     checked_service_release_latency_workload -- --exact --nocapture \
 //     --test-threads=1
 #[test]
@@ -1849,7 +1849,7 @@ fn checked_service_release_latency_workload() {
 // Offline, observational service sequence: the fixture supplies the cuts and
 // stages the corresponding reports. It does not exercise or prove producer
 // continuity, native capture cost, or physical key-to-publication latency.
-// cargo test --release --locked -p omnitiler --test rapid_input_burst \
+// cargo test --release --locked -p tiler-broker --test rapid_input_burst \
 //   checked_service_sealed_float_bursts -- --exact --nocapture --test-threads=1
 #[test]
 fn checked_service_sealed_float_bursts() {

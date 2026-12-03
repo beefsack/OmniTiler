@@ -28,7 +28,7 @@ jobs:
           # launched with `cargo run --offline`, so its dependency sources must
           # already be fetched and built before `npm test`.
           devenv shell --impure -- cargo build --locked -p tiler-protocol --example world_eval
-          devenv shell --impure -- cargo build --locked -p omnitiler --example broker_world_eval
+          devenv shell --impure -- cargo build --locked -p tiler-broker --example broker_world_eval
       - name: KWin tests
         run: devenv shell --impure -- npm test --prefix kwin
       - name: KWin typecheck

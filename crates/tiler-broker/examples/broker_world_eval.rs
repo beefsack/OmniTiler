@@ -46,12 +46,12 @@
 //! shipped service. Run with:
 //!
 //! ```sh
-//! cargo run -p omnitiler --example broker_world_eval
+//! cargo run -p tiler-broker --example broker_world_eval
 //! ```
 
 use std::io::{BufRead, Write};
 
-use omnitiler::world_service::{WORLD_SERVICE_MAX_REQUEST, WorldService, WorldServiceError};
+use tiler_broker::world_service::{WORLD_SERVICE_MAX_REQUEST, WorldService, WorldServiceError};
 
 /// Stdin envelope cap: the exact service request source constant. Envelope
 /// overhead counts toward the gate, so a body at the bound refuses here

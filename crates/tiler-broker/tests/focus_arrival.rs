@@ -19,8 +19,8 @@
 //! No wire or capability change. The positive case failed on the pre-fix
 //! core, whose focus request froze the source home.
 
-use omnitiler::world_service::WorldService;
 use serde_json::{Value, json};
+use tiler_broker::world_service::WorldService;
 
 const ADAPTER: &str = "kwin-focus-arrival-1";
 const UUID_A: &str = "550e8400-e29b-41d4-a716-446655440001";

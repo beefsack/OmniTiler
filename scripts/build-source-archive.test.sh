@@ -200,6 +200,8 @@ if [[ -f "$ENTRIES" ]]; then
   for member in "$TOP_DIR/kwin/contents/code/main.js" "$TOP_DIR/VERSION" \
     "$TOP_DIR/SOURCE_REV" "$TOP_DIR/kwin/package.json" "$TOP_DIR/Cargo.lock" \
     "$TOP_DIR/Cargo.toml" "$TOP_DIR/kwin/native-effect/CMakeLists.txt" \
+    "$TOP_DIR/crates/tiler-broker/Cargo.toml" \
+    "$TOP_DIR/crates/tiler-broker/src/lib.rs" \
     "$TOP_DIR/crates/tiler-kde-settings-exporter/Cargo.toml" \
     "$TOP_DIR/crates/tiler-kde-settings-exporter/src/main.rs" \
     "$TOP_DIR/kwin/native-effect/generated/kde_settings_descriptors.h" \

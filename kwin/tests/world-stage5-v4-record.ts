@@ -15,7 +15,7 @@
 // is `world-stage5-v4-record-cli.ts`.
 //
 // Run through the declared development environment, with fresh output paths:
-//   cargo build --locked -p omnitiler --example broker_world_eval
+//   cargo build --locked -p tiler-broker --example broker_world_eval
 //   kwin/node_modules/.bin/esbuild kwin/tests/world-stage5-v4-record-cli.ts --bundle --platform=node --format=cjs --target=es2020 --define:__OMNITILER_TRACE__='"1"' --outfile="$RECORDER_JS"
 //   node "$RECORDER_JS" --out-dir "$OUT_DIR" --chain both --bridge-binary "$BRIDGE_BIN"
 // BRIDGE_BIN follows Cargo's configured target directory. Existing per-chain
@@ -352,7 +352,7 @@ class BrokerBridge {
             );
         }
         return new BrokerBridge(
-            spawn("cargo", ["run", "--locked", "--quiet", "-p", "omnitiler", "--example", "broker_world_eval"], {
+            spawn("cargo", ["run", "--locked", "--quiet", "-p", "tiler-broker", "--example", "broker_world_eval"], {
                 cwd: repoRoot,
                 stdio: ["pipe", "pipe", "pipe"],
             }),

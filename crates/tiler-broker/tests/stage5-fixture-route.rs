@@ -34,7 +34,7 @@
 //! envelope's witness lane equals the covered witness of the projection it
 //! produced, and each facts input names the witness its captures cover.
 
-use omnitiler::world_service::WorldService;
+use tiler_broker::world_service::WorldService;
 
 const ADAPTER: &str = "kwin-stage5-v4";
 

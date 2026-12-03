@@ -12,7 +12,7 @@
 //!
 //! Roles (enforced in [`crate::planner_service`], never here):
 //!
-//! - Capture/actuator: the single live KWin sender. `DescribeWorld` takes one
+//! - Capture/actuator: the single live selected trusted sender. `DescribeWorld` takes one
 //!   broker capture envelope per call and returns one bound response. Native
 //!   work rides the actuator response only; a queued external command drains
 //!   into the next fresh capture, never into a stale or replayed one. The
@@ -130,15 +130,15 @@
 //!
 //! Wake signal (best-effort, emitted by the service layer, never here):
 //! `WorldWake(gen, rev, kind)` with kind `presentation-updated` after an
-//! accepted capture or `command-queued` after a new queue entry. The KWin
-//! scripting surface cannot hear signals, so the actuator additionally
+//! accepted capture or `command-queued` after a new queue entry. The
+//! compositor scripting surface cannot hear signals, so the actuator additionally
 //! holds one long-lived `WaitWorldWake` call per generation: the service
 //! parks it while idle and completes it when queued work can drain. The
 //! wait route never executes native work or engine logic; the follow-up
 //! capture does that.
 //!
 //! Wait wire (strict v4, same auth as capture/discover: same-UID plus the
-//! live KWin owner plus the bound producer lifetime and generation;
+//! live selected trusted owner plus the bound producer lifetime and generation;
 //! generation binds before lifetime, so a stale generation refuses first):
 //! wait:     {"v":4,"gen":G,"adapter":A,"nonce":N,"cursor":"C"}
 //!   `adapter` is the discovery-bound producer lifetime, `nonce` the
@@ -211,6 +211,9 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use serde_json::Map;
+
+use crate::host::Host;
+use crate::host::kde::GestureLane;
 
 use tiler_protocol::world_protocol::{
     WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BYTES, WorldEngine, WorldOutcome,
@@ -464,11 +467,14 @@ pub struct WorldBroker {
     test_reply_fault: Option<fn(&mut tiler_core::world_report::WorldReplyV4)>,
     /// Per-sender native invalidation high-water. Regressions refuse.
     watermarks: HashMap<String, u64>,
+    /// Selected host, preserved across rotation. Gates the KDE-only gesture
+    /// capture lane; other hosts never enter it.
+    host: Host,
     /// Broker-owned gesture identity map (one broker generation): raw
     /// native snapshots fold to core ingress ids here before stamping.
     /// Rotation replaces the whole broker, so the map resets with the
     /// engine.
-    gesture_map: crate::kde_gesture::KdeGestureMap,
+    gesture_lane: GestureLane,
     /// Per-source bound capture outcomes keyed by exact envelope bytes
     /// (accepted bound replies and bound in-band rejections alike), with
     /// oldest-first eviction. Byte-identical redelivery of a remembered
@@ -549,14 +555,21 @@ pub fn is_canonical_u64(text: &str) -> bool {
 }
 
 impl WorldBroker {
-    /// Fresh sole broker: new core generation seed (the Linux route; no stale
-    /// per-output alignment option exists in core).
+    /// Fresh sole broker for the default host: new core generation seed (the
+    /// Linux route; no stale per-output alignment option exists in core).
     #[must_use]
     pub fn new() -> Self {
-        Self::fresh()
+        Self::with_host(Host::default())
     }
 
-    fn fresh() -> Self {
+    /// Fresh sole broker for the selected host. The host gates the KDE-only
+    /// gesture capture lane; other hosts never enter it.
+    #[must_use]
+    pub fn with_host(host: Host) -> Self {
+        Self::fresh(host)
+    }
+
+    fn fresh(host: Host) -> Self {
         let generation = crate::world_service::mint_core_generation();
         let engine = WorldEngine::new(&generation).expect("minted generation is valid");
         Self {
@@ -578,7 +591,8 @@ impl WorldBroker {
             #[cfg(test)]
             test_reply_fault: None,
             watermarks: HashMap::new(),
-            gesture_map: crate::kde_gesture::KdeGestureMap::new(),
+            host,
+            gesture_lane: GestureLane::for_host(host),
             responses: HashMap::new(),
             response_order: VecDeque::new(),
             response_bytes: 0,
@@ -652,8 +666,8 @@ impl WorldBroker {
     }
 
     #[cfg(test)]
-    pub(crate) fn gesture_map_debug(&self) -> String {
-        format!("{:?}", self.gesture_map)
+    pub(crate) fn gesture_lane_debug(&self) -> String {
+        format!("{:?}", self.gesture_lane)
     }
 
     fn final_reply_max_bytes(&self) -> usize {
@@ -670,8 +684,9 @@ impl WorldBroker {
     /// parked waiter wakes immediately with generation-mismatch against the
     /// fresh generation instead of sleeping out its lease.
     pub fn rotate(&mut self) {
+        let host = self.host;
         let displaced = self.take_parked_waiter();
-        *self = Self::fresh();
+        *self = Self::fresh(host);
         if let Some(waiter) = displaced {
             self.complete_displaced(waiter);
         }
@@ -743,7 +758,7 @@ impl WorldBroker {
             self.presentation_covered = None;
             self.source_floor = 0;
             self.watermarks.clear();
-            self.gesture_map = crate::kde_gesture::KdeGestureMap::new();
+            self.gesture_lane.reset();
             self.responses.clear();
             self.response_order.clear();
             self.response_bytes = 0;
@@ -902,13 +917,13 @@ impl WorldBroker {
         // decode failure, engine rejection)
         // discards the staged mutation so a malformed report with a valid
         // native lane can never retire sources or spend identity/revision.
-        let mut staged_gesture_map = self.gesture_map.clone();
-        let gesture_assoc = match staged_gesture_map.normalize_gesture_lane(&mut raw_inner) {
+        let mut staged_gesture_lane = self.gesture_lane.clone();
+        let gesture_assoc = match staged_gesture_lane.normalize_gesture_lane(&mut raw_inner) {
             Ok(assoc) => assoc,
-            Err(crate::kde_gesture::GestureLaneError::Rotate) => {
+            Err(crate::host::kde::GestureLaneError::Rotate) => {
                 return Err(BrokerError::Rotate);
             }
-            Err(crate::kde_gesture::GestureLaneError::Reject(kind, message)) => {
+            Err(crate::host::kde::GestureLaneError::Reject(kind, message)) => {
                 let refused = ParsedCapture {
                     adapter,
                     generation,
@@ -1086,7 +1101,7 @@ impl WorldBroker {
                     max_reply_bytes,
                     &parsed,
                     clock,
-                    &mut staged_gesture_map,
+                    &mut staged_gesture_lane,
                     gesture_assoc.as_ref(),
                 )?);
                 Ok(())
@@ -1113,7 +1128,7 @@ impl WorldBroker {
             envelope,
             clock,
             covered,
-            staged_gesture_map,
+            staged_gesture_lane,
             drained,
             transition.incorporation,
             transition.outcome,
@@ -1130,8 +1145,8 @@ impl WorldBroker {
         envelope: &str,
         clock: u64,
         covered: Option<CoverWitness>,
-        mut staged_gesture_map: crate::kde_gesture::KdeGestureMap,
-        gesture_assoc: Option<crate::kde_gesture::GestureAssoc>,
+        mut staged_gesture_lane: crate::host::kde::GestureLane,
+        gesture_assoc: Option<crate::host::kde::GestureAssoc>,
         drained: VecDeque<QueuedCommand>,
         outcome: WorldOutcome,
         dispositions: Vec<tiler_core::world_report::BatchDisposition>,
@@ -1157,7 +1172,7 @@ impl WorldBroker {
                     self.final_reply_max_bytes(),
                     parsed,
                     clock,
-                    &mut staged_gesture_map,
+                    &mut staged_gesture_lane,
                     gesture_assoc.as_ref(),
                 )?)
             }
@@ -1168,7 +1183,7 @@ impl WorldBroker {
             envelope,
             clock,
             covered,
-            staged_gesture_map,
+            staged_gesture_lane,
             drained,
             incorporation,
             outcome,
@@ -1184,7 +1199,7 @@ impl WorldBroker {
         envelope: &str,
         clock: u64,
         covered: Option<CoverWitness>,
-        staged_gesture_map: crate::kde_gesture::KdeGestureMap,
+        staged_gesture_lane: crate::host::kde::GestureLane,
         drained: VecDeque<QueuedCommand>,
         incorporation: tiler_core::world_report::ReportIncorporation,
         outcome: WorldOutcome,
@@ -1205,7 +1220,7 @@ impl WorldBroker {
             WorldOutcome::Duplicate(reply) => {
                 // Defensive core duplicate returns cached publication with no
                 // transition: repark drained batch and return without
-                // installing gesture_map, projection, coverage, watermark,
+                // installing gesture_lane, projection, coverage, watermark,
                 // or source replay.
                 self.repark_batch(drained);
                 let bind = BrokerReplyBind {
@@ -1240,7 +1255,7 @@ impl WorldBroker {
         };
         // Staged gesture map, projection, coverage, watermark, and source
         // replay install only after final preparation and settlement succeed.
-        self.gesture_map = staged_gesture_map;
+        self.gesture_lane = staged_gesture_lane;
         if let Some(meta) = prepared.trace_meta {
             let decision = if prepared.suspended {
                 "suspended"
@@ -2300,7 +2315,7 @@ fn parse_read_request(request: &str) -> Result<String, (&'static str, &'static s
     Ok(req.to_owned())
 }
 
-fn to_broker_assoc(assoc: &crate::kde_gesture::GestureAssoc) -> BrokerGestureAssoc<'_> {
+fn to_broker_assoc(assoc: &crate::host::kde::GestureAssoc) -> BrokerGestureAssoc<'_> {
     BrokerGestureAssoc {
         instance: &assoc.instance,
         serial: &assoc.serial,
@@ -2317,21 +2332,21 @@ fn prepare_capture_reply(
     max_reply_bytes: usize,
     parsed: &ParsedCapture,
     clock: u64,
-    staged_gesture_map: &mut crate::kde_gesture::KdeGestureMap,
-    gesture_assoc: Option<&crate::kde_gesture::GestureAssoc>,
+    staged_gesture_lane: &mut crate::host::kde::GestureLane,
+    gesture_assoc: Option<&crate::host::kde::GestureAssoc>,
 ) -> Result<PreparedCapture, BrokerError> {
     let validated = candidate.reply;
     let reply = validated.reply();
     let trace_meta = BrokerPreviewTraceMeta::from_reply(reply);
     let preview_id = reply.drag_preview.as_ref().map(|preview| preview.id);
     if reconcile_pins {
-        staged_gesture_map.reconcile_pins(
+        staged_gesture_lane.reconcile_pins(
             candidate.active_gesture_id,
             reply.gesture_settled.map(|settled| settled.id),
             gesture_assoc,
         );
     }
-    let settled_assoc = staged_gesture_map
+    let settled_assoc = staged_gesture_lane
         .terminal_assoc_for(reply.gesture_settled.map(|settled| settled.id))
         .cloned();
     let bind = BrokerReplyBind {
@@ -2354,7 +2369,7 @@ fn prepare_capture_reply(
             .is_some_and(|suspended| preview.domain.output == *suspended)
     });
     let has_preview_geometry = !suspended && reply.drag_preview.is_some();
-    let preview_assoc = staged_gesture_map.active_assoc_for(preview_id);
+    let preview_assoc = staged_gesture_lane.active_assoc_for(preview_id);
     let producer = if has_preview_geometry {
         preview_assoc.map(|assoc| (assoc.instance.as_str(), assoc.serial.as_str()))
     } else {
@@ -2381,19 +2396,19 @@ fn prepare_capture_reply_checked(
     max_reply_bytes: usize,
     parsed: &ParsedCapture,
     clock: u64,
-    staged_gesture_map: &mut crate::kde_gesture::KdeGestureMap,
-    gesture_assoc: Option<&crate::kde_gesture::GestureAssoc>,
+    staged_gesture_lane: &mut crate::host::kde::GestureLane,
+    gesture_assoc: Option<&crate::host::kde::GestureAssoc>,
 ) -> Result<PreparedCapture, BrokerError> {
     let trace_meta = BrokerPreviewTraceMeta::from_reply(reply);
     let preview_id = reply.drag_preview.as_ref().map(|preview| preview.id);
     if reconcile_pins {
-        staged_gesture_map.reconcile_pins(
+        staged_gesture_lane.reconcile_pins(
             active_gesture_id,
             reply.gesture_settled.map(|settled| settled.id),
             gesture_assoc,
         );
     }
-    let settled_assoc = staged_gesture_map
+    let settled_assoc = staged_gesture_lane
         .terminal_assoc_for(reply.gesture_settled.map(|settled| settled.id))
         .cloned();
     let bind = BrokerReplyBind {
@@ -2415,7 +2430,7 @@ fn prepare_capture_reply_checked(
             .is_some_and(|suspended| preview.domain.output == *suspended)
     });
     let has_preview_geometry = !suspended && reply.drag_preview.is_some();
-    let preview_assoc = staged_gesture_map.active_assoc_for(preview_id);
+    let preview_assoc = staged_gesture_lane.active_assoc_for(preview_id);
     let producer = if has_preview_geometry {
         preview_assoc.map(|assoc| (assoc.instance.as_str(), assoc.serial.as_str()))
     } else {
@@ -2634,7 +2649,7 @@ struct CarriedPreview {
 impl CarriedPreview {
     fn proven(
         geometry: Option<serde_json::Value>,
-        assoc: &crate::kde_gesture::GestureAssoc,
+        assoc: &crate::host::kde::GestureAssoc,
     ) -> Option<Self> {
         geometry.map(|geometry| Self {
             geometry,
@@ -3296,7 +3311,7 @@ mod tests {
         // A proven preview binds its producing native gesture; an unproven
         // one rides the same geometry with null producer fields (the
         // renderer hides it, fail closed).
-        let assoc = crate::kde_gesture::GestureAssoc {
+        let assoc = crate::host::kde::GestureAssoc {
             instance: "gesture-1".to_owned(),
             serial: "1".to_owned(),
             core_id: 1,
@@ -3851,7 +3866,11 @@ mod tests {
     }
 
     fn bound_test_broker() -> (WorldBroker, &'static str, String) {
-        let mut broker = WorldBroker::new();
+        bound_test_broker_with_host(Host::default())
+    }
+
+    fn bound_test_broker_with_host(host: Host) -> (WorldBroker, &'static str, String) {
+        let mut broker = WorldBroker::with_host(host);
         let adapter = "kwin-stamp-gate-1";
         let hs = format!(
             "{{\"type\":\"handshake\",\"v\":4,\"adapter\":\"{adapter}\",\"req\":\"hs-1\",\
@@ -3915,6 +3934,81 @@ mod tests {
             \"source\":\"src-{source_seq}-t\",\"sourceSeq\":\"{source_seq}\",\"nativeInvalid\":\"{source_seq}\",\
             \"report\":{inner}}}"
         )
+    }
+
+    #[test]
+    fn gnome_host_never_enters_the_kde_gesture_lane() {
+        let gesture = serde_json::json!({
+            "v": 1, "instance": "gesture-host-gate-1", "serial": "1", "revision": "1",
+            "phase": "started", "win": "win-a", "kind": "move",
+            "startRect": [0, 0, 200, 200], "startCursor": [10, 10],
+            "cursor": [150, 50], "modalMove": 1, "changed": 1,
+            "superseded": 0, "available": 1
+        });
+        let with_gesture = |adapter: &str, generation: &str, seq: u64| {
+            bound_capture_env(adapter, generation, seq, "[]").replacen(
+                "\"nativeGesture\":null",
+                &format!("\"nativeGesture\":{gesture}"),
+                1,
+            )
+        };
+
+        let (mut gnome, adapter, generation) = bound_test_broker_with_host(Host::Gnome);
+        let gnome_lane_before = gnome.gesture_lane_debug();
+        let gnome_reply: serde_json::Value = serde_json::from_str(
+            &gnome
+                .dispatch_capture(&with_gesture(adapter, &generation, 1))
+                .expect("gnome capture"),
+        )
+        .expect("gnome reply");
+        assert_eq!(gnome_reply["outcome"], "rejected", "{gnome_reply}");
+        assert_eq!(gnome_reply["kind"], "unknown-field", "{gnome_reply}");
+        assert_eq!(
+            gnome.gesture_lane_debug(),
+            gnome_lane_before,
+            "GNOME must never strip or stage the KDE-native gesture lane"
+        );
+
+        gnome.rotate();
+        assert_eq!(
+            gnome.gesture_lane_debug(),
+            gnome_lane_before,
+            "rotation must preserve the selected host and keep the KDE lane disabled"
+        );
+        let _ = gnome
+            .discover_connection(&handshake_message(adapter, "hs-rotate"))
+            .expect("post-rotation handshake");
+        let rotated_generation = gnome.generation().to_owned();
+        let rotated_reply: serde_json::Value = serde_json::from_str(
+            &gnome
+                .dispatch_capture(&with_gesture(adapter, &rotated_generation, 1))
+                .expect("post-rotation gnome capture"),
+        )
+        .expect("post-rotation gnome reply");
+        assert_eq!(rotated_reply["outcome"], "rejected", "{rotated_reply}");
+        assert_eq!(rotated_reply["kind"], "unknown-field", "{rotated_reply}");
+        assert_eq!(gnome.gesture_lane_debug(), gnome_lane_before);
+
+        let (mut kde, adapter, generation) = bound_test_broker_with_host(Host::Kde);
+        let seed: serde_json::Value = serde_json::from_str(
+            &kde.dispatch_capture(&bound_capture_env(adapter, &generation, 1, "[]"))
+                .expect("seed"),
+        )
+        .expect("seed reply");
+        assert_ne!(seed["outcome"], "rejected", "{seed}");
+        let kde_lane_before = kde.gesture_lane_debug();
+        let kde_reply: serde_json::Value = serde_json::from_str(
+            &kde.dispatch_capture(&with_gesture(adapter, &generation, 2))
+                .expect("kde capture"),
+        )
+        .expect("kde reply");
+        assert_ne!(kde_reply["outcome"], "rejected", "{kde_reply}");
+        assert!(kde_reply["gestureAssoc"].is_object(), "{kde_reply}");
+        assert_ne!(
+            kde.gesture_lane_debug(),
+            kde_lane_before,
+            "the KDE host must consume the native gesture lane"
+        );
     }
 
     #[test]
@@ -4343,7 +4437,7 @@ mod tests {
             native_invalid: 4,
             inner: serde_json::Map::new(),
         };
-        let staged_map = broker.gesture_map.clone();
+        let staged_map = broker.gesture_lane.clone();
         let reply_str = broker
             .finish_capture_outcome(
                 &parsed,
@@ -4567,7 +4661,7 @@ mod tests {
             native_invalid: 4,
             inner: serde_json::Map::new(),
         };
-        let empty_map = crate::kde_gesture::KdeGestureMap::default();
+        let empty_map = crate::host::kde::GestureLane::default();
         let unproven = with_broker_trace_capture(|| {
             let _ = broker
                 .finish_capture_outcome(
@@ -4607,7 +4701,7 @@ mod tests {
             native_invalid: 5,
             inner: serde_json::Map::new(),
         };
-        let empty_map_2 = crate::kde_gesture::KdeGestureMap::default();
+        let empty_map_2 = crate::host::kde::GestureLane::default();
         let suspended = with_broker_trace_capture(|| {
             let _ = broker
                 .finish_capture_outcome(
@@ -4903,7 +4997,7 @@ mod tests {
         let covered_before = broker.presentation_covered.clone();
         let watermarks_before = broker.watermarks.clone();
         let responses_before = broker.responses.clone();
-        let gesture_map_before = broker.gesture_map.clone();
+        let gesture_lane_before = broker.gesture_lane.clone();
 
         let cmd = format!(
             "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\",\
@@ -4912,7 +5006,7 @@ mod tests {
         broker.queue_command(":1.42", &cmd).expect("queued");
         let drained = std::mem::take(&mut broker.pending);
 
-        let mut staged_map = broker.gesture_map.clone();
+        let mut staged_map = broker.gesture_lane.clone();
         let mut fake_raw = serde_json::Map::new();
         fake_raw.insert(
             "nativeGesture".to_owned(),
@@ -4928,7 +5022,10 @@ mod tests {
             .normalize_gesture_lane(&mut fake_raw)
             .expect("staged gesture");
         assert!(assoc.is_some());
-        assert_ne!(format!("{staged_map:?}"), format!("{gesture_map_before:?}"));
+        assert_ne!(
+            format!("{staged_map:?}"),
+            format!("{gesture_lane_before:?}")
+        );
 
         let mut cached_value: serde_json::Value =
             serde_json::from_str(&broker.responses.get("src-1").expect("cached").1)
@@ -4982,8 +5079,8 @@ mod tests {
         );
         assert_eq!(broker.pending.len(), 1, "drained batch reparked");
         assert_eq!(
-            format!("{:?}", broker.gesture_map),
-            format!("{gesture_map_before:?}")
+            format!("{:?}", broker.gesture_lane),
+            format!("{gesture_lane_before:?}")
         );
         assert_eq!(broker.presentation, presentation_before);
         assert_eq!(broker.presentation_covered, covered_before);
@@ -5127,7 +5224,7 @@ mod tests {
             native_invalid: parsed.native_invalid,
             inner: serde_json::Map::new(),
         };
-        let mut map = broker.gesture_map.clone();
+        let mut map = broker.gesture_lane.clone();
         let err = prepare_capture_reply_checked(
             &valid_reply,
             None,
@@ -5142,7 +5239,7 @@ mod tests {
         .expect("bad bind source must fail as InvalidReply");
         assert_eq!(err, BrokerError::InvalidReply("unknown-value"));
 
-        let mut map = broker.gesture_map.clone();
+        let mut map = broker.gesture_lane.clone();
         let err =
             prepare_capture_reply_checked(&valid_reply, None, true, 64, &parsed, 2, &mut map, None)
                 .err()

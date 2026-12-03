@@ -11,8 +11,8 @@
 //! reports `floating:false` while the member stays minimized (float
 //! resumes on restore); legacy safety exclusions stay unmanaged.
 
-use omnitiler::world_service::WorldService;
 use serde_json::{Value, json};
+use tiler_broker::world_service::WorldService;
 
 const ADAPTER: &str = "kwin-actuator-1";
 const UUID_A: &str = "550e8400-e29b-41d4-a716-446655440001";

@@ -1,6 +1,6 @@
 // World v4 report/reply/envelope JSON shapes (strict v4, no v1/v2/v3 route).
 // Keys mirror tiler-protocol/src/world_protocol.rs exactly; the broker
-// (crates/omnitiler/src/world_broker.rs) owns sequencing, so the inner
+// (crates/tiler-broker/src/world_broker.rs) owns sequencing, so the inner
 // report below carries NO broker-owned keys (owner, adapter, gen, obs,
 // reqSeq, req, cmdSeq, command, monotonicMs): carrying any of them refuses
 // as unknown-field server-side. Commands below are the SOLE workspace

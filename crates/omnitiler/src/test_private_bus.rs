@@ -1,5 +1,4 @@
-//! Test-only private D-Bus daemon fixture shared by `planner_service` and
-//! `tray_endpoint` hermetic tests.
+//! Test-only private D-Bus daemon fixture for hermetic tray endpoint tests.
 //!
 //! Everything runs on a throwaway unix socket: no host session bus contact, no
 //! KWin, no mutation outside the fixture's temp dir. `devenv` ships `dbus`, so

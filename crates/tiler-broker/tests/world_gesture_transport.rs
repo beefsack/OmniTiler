@@ -4,7 +4,7 @@
 //! broker, the first terminal with frozen start facts settles exactly
 //! once, replays stay dead, and a held open clears a stale drop preview.
 
-use omnitiler::world_service::WorldService;
+use tiler_broker::world_service::WorldService;
 
 const ADAPTER: &str = "kwin-actuator-1";
 

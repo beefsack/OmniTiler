@@ -6,15 +6,15 @@
 //!   1. combined single-capture batch,
 //!   2. split with modeled application of each eligible intermediate publication (native readback/attempt reports held late),
 //!   3. split with intermediate applications omitted (native feedback held late);
-//! - real checked broker (`omnitiler::world_service::WorldService`):
+//! - real checked broker (`tiler_broker::world_service::WorldService`):
 //!   4. combined single-capture drain,
 //!   5. split with modeled application of each eligible intermediate publication (native readback/attempt reports held late),
 //!   6. split with intermediate applications omitted (native feedback held late).
 //!
 //! Also verifies exact report/source redelivery with no command re-execution.
 
-use omnitiler::world_service::WorldService;
 use std::collections::{BTreeMap, BTreeSet};
+use tiler_broker::world_service::WorldService;
 use tiler_core::boundary::CoreCommand;
 use tiler_core::connection::{
     ApplicationIdentity, HandshakeRequest, HostCapabilities, NativeSelectorScope, RawSettingValue,

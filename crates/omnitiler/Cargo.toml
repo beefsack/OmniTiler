@@ -5,17 +5,14 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-tiler-core = { path = "../tiler-core" }
-tiler-protocol = { path = "../tiler-protocol" }
+tiler-broker = { path = "../tiler-broker" }
 async-io = "2"
 async-lock = "3"
-rustix = { version = "1", features = ["process", "fs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
-tiler-core = { path = "../tiler-core", features = ["test-support"] }
+serde_json = "1"
 
 [lints]
 workspace = true

@@ -27,7 +27,7 @@
 //
 // All four assert on visible renderer outcomes (SetPresentation payloads),
 // not field presence. Broker-projection contracts live in
-// crates/omnitiler/tests/stage5-causal-freshness.rs.
+// crates/tiler-broker/tests/stage5-causal-freshness.rs.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";

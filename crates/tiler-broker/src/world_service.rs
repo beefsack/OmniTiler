@@ -8,16 +8,17 @@
 //! returns one bound response, `QueueWorldCommand` files one external
 //! command, `TakeCommandResult` collects its terminal result exactly once,
 //! and `ReadWorldPresentation` reads the cached accepted presentation.
-//! The KDE production entry uses the capture route for actuation and the
-//! query/command routes for everything else.
+//! The active compositor adapter uses the capture route for actuation and
+//! the query/command routes for everything else.
 //!
 //! Rules mirrored from the legacy route: bounded 4 MiB request AND reply,
 //! non-queuing single-flight (contended capture callers fail fast as busy,
 //! never queue and never acknowledge), poisoned-lock replacement under a
 //! FRESH core generation (never silently continuing on a partial engine),
 //! and redacted diagnostics without payload bytes. D-Bus caller
-//! authentication (same-UID plus the current KWin unique owner as the single
-//! active adapter for the capture/discovery routes; same-UID only for the
+//! authentication (same-UID plus the current selected trusted-compositor
+//! unique owner as the single active adapter for the capture/discovery
+//! routes; same-UID only for the
 //! query/command routes) lives in [`crate::planner_service`]; this type
 //! never touches the bus and never authorizes.
 //!
@@ -47,6 +48,7 @@ use std::task::{Context, Poll};
 
 use tiler_protocol::world_protocol::{WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BYTES};
 
+use crate::host::Host;
 use crate::world_broker::{BrokerError, WorldBroker};
 
 /// World capture/actuator route: one broker capture envelope in, one bound
@@ -122,9 +124,9 @@ struct WorldBackend {
 }
 
 impl WorldBackend {
-    fn fresh() -> Self {
+    fn fresh(host: Host) -> Self {
         Self {
-            broker: WorldBroker::new(),
+            broker: WorldBroker::with_host(host),
         }
     }
 
@@ -157,11 +159,12 @@ impl Drop for InFlightQueueGuard {
 }
 
 /// World planner endpoint: pure request evaluation plus the single-flight
-/// lock. D-Bus authentication (same-UID, plus the KWin-owner check on the
+/// lock. D-Bus authentication (same-UID, plus the selected-owner check on the
 /// capture/discovery routes) lives in [`crate::planner_service`]; this type
 /// never touches the bus and never authorizes.
 #[derive(Clone, Debug)]
 pub struct WorldService {
+    host: Host,
     backend: Arc<Mutex<WorldBackend>>,
     world_lock: Arc<async_lock::Mutex<()>>,
     /// Short-lived per-sender in-flight `QueueWorldCommand` registrations
@@ -174,11 +177,21 @@ pub struct WorldService {
 }
 
 impl WorldService {
-    /// Fresh backend incarnation: new core generation seed, empty engine and command state.
+    /// Fresh backend incarnation for the default host: new core generation
+    /// seed, empty engine and command state.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_host(Host::default())
+    }
+
+    /// Fresh backend incarnation for the selected host. The host gates the
+    /// KDE-only gesture capture lane and supplies the trusted owner name used
+    /// by the planner service.
+    #[must_use]
+    pub fn with_host(host: Host) -> Self {
         Self {
-            backend: Arc::new(Mutex::new(WorldBackend::fresh())),
+            host,
+            backend: Arc::new(Mutex::new(WorldBackend::fresh(host))),
             world_lock: Arc::new(async_lock::Mutex::new(())),
             in_flight_queue: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
@@ -186,6 +199,12 @@ impl WorldService {
             #[cfg(test)]
             observed_alias_losses: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Selected trusted compositor host.
+    #[must_use]
+    pub fn host(&self) -> Host {
+        self.host
     }
 
     /// Serving core generation (the discovery/bootstrap binding).
@@ -477,7 +496,7 @@ impl WorldService {
             Err(poison) => {
                 let mut backend = poison.into_inner();
                 let displaced = backend.broker.take_parked_waiter();
-                *backend = WorldBackend::fresh();
+                *backend = WorldBackend::fresh(self.host);
                 if let Some(waiter) = displaced {
                     backend.broker.complete_displaced(waiter);
                 }
@@ -598,7 +617,7 @@ impl Future for WorldWait {
                 }
                 Err(poison) => {
                     let mut backend = poison.into_inner();
-                    *backend = WorldBackend::fresh();
+                    *backend = WorldBackend::fresh(this.service.host);
                     let reply = backend
                         .broker
                         .error_body("generation-mismatch", "generation mismatch");
@@ -651,7 +670,7 @@ impl Future for WorldWait {
             }
             Err(poison) => {
                 let mut backend = poison.into_inner();
-                *backend = WorldBackend::fresh();
+                *backend = WorldBackend::fresh(this.service.host);
                 let reply = backend
                     .broker
                     .error_body("generation-mismatch", "generation mismatch");
@@ -1990,7 +2009,7 @@ mod tests {
             .lock()
             .expect("lock")
             .broker
-            .gesture_map_debug();
+            .gesture_lane_debug();
 
         let over_env = make_cap("src-gesture-over-bound-2", 3, &gesture_inner);
         let err = service
@@ -2011,7 +2030,7 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .broker
-                .gesture_map_debug(),
+                .gesture_lane_debug(),
             pins_before,
             "oversize refusal must leave broker gesture pins untouched"
         );
@@ -2217,7 +2236,7 @@ mod tests {
             .lock()
             .expect("lock")
             .broker
-            .gesture_map_debug();
+            .gesture_lane_debug();
 
         // Inject invalid semantic reply through the actual service/broker/engine path.
         service
@@ -2262,7 +2281,7 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .broker
-                .gesture_map_debug(),
+                .gesture_lane_debug(),
             pins_before
         );
 
