@@ -483,7 +483,18 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
                     return Some("frame-operation-invalid");
                 }
             }
-            if !seen_frames.insert(attempt.window.0.clone()) {
+            if !seen_frames.insert(attempt.window.0.as_str()) {
+                return Some("duplicate-frame");
+            }
+        }
+        for held in report
+            .held_attempts
+            .iter()
+            .filter(|held| held.lane == AttemptLaneV4::Frame)
+        {
+            if let Some(win) = held.identity.first()
+                && !seen_frames.insert(win.as_str())
+            {
                 return Some("duplicate-frame");
             }
         }
@@ -502,7 +513,18 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
                     return Some("member-homing-invalid");
                 }
             }
-            if !seen_members.insert((attempt.operation_id.clone(), attempt.window.0.clone())) {
+            if !seen_members.insert((attempt.operation_id.as_str(), attempt.window.0.as_str())) {
+                return Some("duplicate-member");
+            }
+        }
+        for held in report
+            .held_attempts
+            .iter()
+            .filter(|held| held.lane == AttemptLaneV4::Member)
+        {
+            if let [op, win] = held.identity.as_slice()
+                && !seen_members.insert((op.as_str(), win.as_str()))
+            {
                 return Some("duplicate-member");
             }
         }
@@ -631,7 +653,7 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
         // Capability-named note: one execution authorization per op; exact
         // op-plus-logical-plus-output match, strict order bounds, replay
         // idempotent by op id.
-        let mut creation_triples: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut creation_triples = BTreeMap::new();
         let mut creation_receipts: BTreeSet<String> = BTreeSet::new();
         let mut total_creation_ids = 0usize;
         for attempt in &report.creation_attempts {
@@ -674,24 +696,14 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
                     }
                 }
             }
-            match creation_triples.insert(
-                attempt.operation_id.clone(),
-                (
-                    attempt.logical_workspace.clone(),
-                    attempt.target_output.0.clone(),
-                ),
-            ) {
+            let triple = (
+                attempt.logical_workspace.as_str(),
+                attempt.target_output.0.as_str(),
+            );
+            match creation_triples.insert(attempt.operation_id.as_str(), Some(triple)) {
                 None => {}
-                Some(prev)
-                    if prev
-                        == (
-                            attempt.logical_workspace.clone(),
-                            attempt.target_output.0.clone(),
-                        ) =>
-                {
-                    return Some("duplicate-creation-attempt");
-                }
-                Some(_) => return Some("creation-triple-mismatch"),
+                Some(Some(prev)) if prev != triple => return Some("creation-triple-mismatch"),
+                Some(_) => return Some("duplicate-creation-attempt"),
             }
             total_creation_ids += attempt.order_before.len() + attempt.order_after.len();
             if let Some(created) = attempt.created_native.as_deref() {
@@ -699,6 +711,18 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
                 if !creation_receipts.insert(created.to_owned()) {
                     return Some("creation-receipt-reused");
                 }
+            }
+        }
+        for held in report
+            .held_attempts
+            .iter()
+            .filter(|held| held.lane == AttemptLaneV4::Creation)
+        {
+            // A held creation carries the operation id, not the full triple.
+            if let Some(op) = held.identity.first()
+                && creation_triples.insert(op.as_str(), None).is_some()
+            {
+                return Some("duplicate-creation-attempt");
             }
         }
         if total_creation_ids > MAX_WORLD_NATIVE.saturating_mul(2) {

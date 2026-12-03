@@ -2590,6 +2590,47 @@ fn slice_7_1_mixed_invalid_structural_refused_atomically() {
 }
 
 #[test]
+fn typed_held_attempts_reject_duplicate_identities_across_all_ordinals() {
+    let reasons = [
+        (
+            AttemptLaneV4::Frame,
+            vec!["win-a"],
+            vec!["win-a", "placement"],
+        ),
+        (
+            AttemptLaneV4::Member,
+            vec!["op-1", "win-a"],
+            vec!["op-1", "win-a"],
+        ),
+        (AttemptLaneV4::Creation, vec!["op-1"], vec!["op-1"]),
+    ]
+    .map(|(lane, first, second)| {
+        let mut report = observe(1, facts_pair(), "win-a");
+        report.held_attempts = [first, second]
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, identity)| HeldAttemptRow {
+                lane,
+                ordinal,
+                identity: identity.into_iter().map(str::to_owned).collect(),
+                has_native_ref: false,
+                diagnostic: None,
+                kind: RowDiagnosticKind::InvalidFact,
+            })
+            .collect();
+        crate::world_report_v4_checks::validate_report_v4_reason(&report)
+    });
+    assert_eq!(
+        reasons,
+        [
+            Some("duplicate-frame"),
+            Some("duplicate-member"),
+            Some("duplicate-creation-attempt"),
+        ]
+    );
+}
+
+#[test]
 fn slice_7_1_invalid_version_and_unbound_owner_refused() {
     let mut engine = engine();
     let revision_before = engine.state_revision();
