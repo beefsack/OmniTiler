@@ -4991,17 +4991,10 @@ fn consumed_command_reconciles_without_replay() {
     }
 }
 
-// --- stage 3b2 production float path: command -> diff -> core, no verdicts ---
-//
-// A real `ToggleFloat` command through the production sequencer mints the
-// retained placement token; the real diff writes through the native seam
-// and reports the mechanical attempt with exact operation correlation plus
-// the immediate pre-write frame; the sequencer carries it into the core,
-// which holds the token on clamp ambiguity. No float outcome verdict is
-// ever emitted, and the held placement never re-actuates.
-
+// Production float path: the correlated setter receipt spends the write
+// token, but an ambiguous placement remains outstanding until native proof.
 #[test]
-fn float_production_seam_reports_raw_attempt_and_core_holds_token() {
+fn float_production_seam_spends_write_token_and_retains_ambiguous_target() {
     use tiler_core::boundary::CoreCommand;
     let mut rig = rig();
     let mut seq = WorldSequencer::bootstrap(ADAPTER, GENERATION).expect("bootstrap");
@@ -5040,8 +5033,7 @@ fn float_production_seam_reports_raw_attempt_and_core_holds_token() {
     seq_ack(&mut seq, &reply);
     // Real actuation under a throwing setter: the write may have executed,
     // so the seam reports the ambiguous attempt with the readable preimage
-    // and readback but no verdict. The transient backoff lapses by the next
-    // report, so the held token stays published while the core holds.
+    // and readback but no verdict.
     let captured = capture_world(
         &rig.state.inputs(),
         Some(&rig.observed),
@@ -5084,8 +5076,8 @@ fn float_production_seam_reports_raw_attempt_and_core_holds_token() {
     }
     diff.gate.note_applied(&reply);
     sync_observed_from_native(&mut rig, &native);
-    // The correlated attempt rides the next report; the core holds the token
-    // with no verdict and stages no replay.
+    // The correlated attempt rides the next report. Core retains the target
+    // without a verdict but withholds further write authority.
     seq.invalidate();
     let report2 = dispatch_obs(&mut seq, &rig, 1001, 4000);
     let carried = report2
@@ -5102,14 +5094,18 @@ fn float_production_seam_reports_raw_attempt_and_core_holds_token() {
         .iter()
         .find(|row| row.lifetime.0 == "w1")
         .expect("second row");
+    assert_eq!(row.effective_frame, Some(target));
     assert_eq!(
-        row.frame_operation.as_deref(),
-        Some(token.as_str()),
-        "ambiguous hold keeps the token"
+        row.frame_operation, None,
+        "correlated attempt spends the token"
+    );
+    assert!(
+        reply2.operation_settled.is_empty(),
+        "throw proves no outcome"
     );
     seq_ack(&mut seq, &reply2);
-    // After the acknowledgement the held placement still rides the token
-    // with no new attempt and no verdict.
+    // After acknowledgement, the hold survives without attempt redelivery
+    // or fresh write authority.
     seq.invalidate();
     let report3 = dispatch_obs(&mut seq, &rig, 1001, 5000);
     assert!(
@@ -5118,17 +5114,27 @@ fn float_production_seam_reports_raw_attempt_and_core_holds_token() {
         report3.frames
     );
     let reply3 = seq_deliver(&mut seq, &report3);
-    assert_eq!(
-        reply3
-            .windows
-            .iter()
-            .find(|row| row.lifetime.0 == "w1")
-            .and_then(|row| row.frame_operation.clone())
-            .as_deref(),
-        Some(token.as_str()),
-        "hold survives the ack"
-    );
+    let row = reply3
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "w1")
+        .expect("third row");
+    assert_eq!(row.effective_frame, Some(target), "hold survives the ack");
+    assert_eq!(row.frame_operation, None, "spent token stays withheld");
+    assert!(reply3.operation_settled.is_empty());
     seq_ack(&mut seq, &reply3);
+
+    // A later native observation can confirm the original operation even
+    // though its write token was withheld across intervening replies.
+    native.windows.get_mut("w1").unwrap().frame = Some(target);
+    sync_observed_from_native(&mut rig, &native);
+    seq.invalidate();
+    let report4 = dispatch_obs(&mut seq, &rig, 1001, 6000);
+    let reply4 = seq_deliver(&mut seq, &report4);
+    assert!(reply4.operation_settled.iter().any(|settled| {
+        settled.operation_id == token
+            && settled.outcome == tiler_core::world_report::OperationOutcome::FloatFrameProven
+    }));
 }
 
 fn maximized_facts() -> WindowFacts {
