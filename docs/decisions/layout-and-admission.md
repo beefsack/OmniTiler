@@ -68,7 +68,7 @@
 - Decision: Preserve durable tiled base beneath native maximize under either `core.born_maximized` value, including hint loss. This is shared policy affecting all targets, including KDE; Windows interim remains untouched until shared delivery.
 - Why: not recorded.
 - Assumes / revisit if: Tier 1 research found no exact durable-override/restart/maximize counterpart; neither shared precedence nor setting-led clearing is reference consensus. R-SPC-13 native discriminator stays TBD.
-- Status: active, 2026-10-17; queued for Wave 1 shared-core implementation before 0.1 (User 2026-12-02, D8.3).
+- Status: active, 2026-10-17; D8.3 implemented offline in shared core. Native R-SPC-13 outcome remains TBD.
 - Evidence: [fixed override research](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/fixed-override-born-maximized.md).
 
 ### Automatic fixed-float stacking and gaming safety
