@@ -104,7 +104,7 @@ export interface KwinHostCapabilities {
     readonly equalCount: boolean;
     readonly sharedNativeRoster: boolean;
     readonly birthClear: boolean;
-    readonly nativeSelectorScope: "per-output" | "all-outputs";
+    readonly nativeSelectorScope: "per-output" | "all-outputs" | "primary-only";
     readonly windowSuppression: boolean;
     readonly maximize: boolean;
     readonly fullscreen: boolean;
@@ -370,7 +370,8 @@ export function buildHandshakeRequest(
         typeof capabilities.sharedNativeRoster !== "boolean" ||
         typeof capabilities.birthClear !== "boolean" ||
         (capabilities.nativeSelectorScope !== "per-output" &&
-            capabilities.nativeSelectorScope !== "all-outputs") ||
+            capabilities.nativeSelectorScope !== "all-outputs" &&
+            capabilities.nativeSelectorScope !== "primary-only") ||
         typeof capabilities.windowSuppression !== "boolean" ||
         typeof capabilities.maximize !== "boolean" ||
         typeof capabilities.fullscreen !== "boolean" ||

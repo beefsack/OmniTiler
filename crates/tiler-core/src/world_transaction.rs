@@ -32,6 +32,7 @@ pub(crate) struct TransactionScratch {
     pub(crate) staged_dropped_operations: BTreeMap<(WindowId, OperationKind), OperationEvent>,
     pub(crate) staged_dropped_switches: BTreeMap<OutputId, SwitchEvent>,
     pub(crate) release_unrelated_roster_frames: bool,
+    pub(crate) primary_only_role_changed: bool,
 }
 
 impl TransactionScratch {

@@ -498,6 +498,16 @@ impl WorldTransaction<'_> {
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
         intent: ViewIntent,
     ) -> CommandApplied {
+        // A static primary-only secondary has no native view-write
+        // authority: refuse through the existing output refusal path
+        // instead of redirecting to the primary or retaining a (possibly
+        // redundant) native view flight.
+        if self.primary_only_static_output(&output.0) {
+            return CommandApplied::Rejected {
+                kind: KIND_VIEW_OUTPUT,
+                message: MSG_VIEW_OUTPUT,
+            };
+        }
         if !self.world.workspace.mapping.contains_key(&output.0) {
             return CommandApplied::Rejected {
                 kind: KIND_VIEW_OUTPUT,
@@ -1167,7 +1177,8 @@ impl WorldTransaction<'_> {
     /// resolves in core from the cursor-first switch target over the
     /// report cursor and retained focused facts, then the primary/first
     /// fallback. `None` only when every source is unknown: callers refuse
-    /// without inventing focus.
+    /// without inventing focus. View authorization is checked separately
+    /// after resolution.
     pub(crate) fn resolve_selection_output(
         &self,
         ctx: &crate::world_engine::RawRouting<'_>,

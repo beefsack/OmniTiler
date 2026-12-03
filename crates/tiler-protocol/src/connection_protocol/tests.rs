@@ -3,7 +3,8 @@ use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use tiler_core::connection::{
-    HostCapabilities, NativeSelectorScope, RawSettingValue, SettingsStatus,
+    ApplicationIdentity, FactName, HandshakeRequest, HostCapabilities, NativeSelectorScope,
+    RawSettingValue, SettingsStatus,
 };
 use tiler_core::settings_state::SettingsState;
 
@@ -70,11 +71,11 @@ fn manifest_connection_fixtures_round_trip_or_reject() {
         }
     }
     assert_eq!(
-        count, 92,
+        count, 93,
         "manifest fixture selection changed; update explicit family coverage deliberately"
     );
     assert_eq!(rejects, 54);
-    assert_eq!(accepted, 38);
+    assert_eq!(accepted, 39);
 }
 
 #[test]
@@ -645,6 +646,69 @@ fn non_overlay_pager_is_a_required_capability_with_no_wire_default() {
     let request = decode_handshake_request(&capable).unwrap();
     assert!(request.capabilities.non_overlay_pager);
     assert_eq!(encode_handshake_request(&request).unwrap(), capable);
+}
+
+#[test]
+fn primary_only_selector_round_trips_typed_and_unknown_tokens_refuse() {
+    let request = HandshakeRequest {
+        adapter: "adapter-a".to_owned(),
+        request: "handshake-a".to_owned(),
+        application_identity: ApplicationIdentity {
+            app_id: None,
+            executable: None,
+            process_id: Some("pid-own-1".to_owned()),
+        },
+        capabilities: HostCapabilities {
+            host_owned: true,
+            equal_count: false,
+            shared_native_roster: false,
+            birth_clear: false,
+            native_selector_scope: NativeSelectorScope::PrimaryOnly,
+            window_suppression: false,
+            maximize: false,
+            fullscreen: false,
+            native_sticky: false,
+            above: false,
+            warp: true,
+            tiled_float_transfer: false,
+            detached_fullscreen_view: false,
+            non_overlay_pager: true,
+            unavailable_facts: vec![FactName::Executable],
+        },
+    };
+    let wire = fixture_text("handshake-primary-only");
+    assert_eq!(
+        encode_handshake_request(&request).unwrap(),
+        wire,
+        "typed PrimaryOnly request encodes to the active conformance fixture"
+    );
+    let decoded = decode_handshake_request(&wire).unwrap();
+    assert_eq!(decoded, request);
+    assert_eq!(
+        decoded.capabilities.native_selector_scope,
+        NativeSelectorScope::PrimaryOnly
+    );
+    assert!(decoded.capabilities.warp);
+    assert!(decoded.capabilities.non_overlay_pager);
+    assert!(!decoded.capabilities.detached_fullscreen_view);
+    assert!(!decoded.capabilities.equal_count);
+    assert_eq!(encode_handshake_request(&decoded).unwrap(), wire);
+
+    // The selector vocabulary is closed: any other token refuses on value.
+    for token in [
+        "independent",
+        "primary_only",
+        "PrimaryOnly",
+        "primary-only ",
+        "",
+    ] {
+        let unknown = wire.replace("\"primary-only\"", &encode_json_string(token));
+        assert_eq!(
+            decode_handshake_request(&unknown),
+            Err(CodecError("value")),
+            "unknown selector token {token:?}"
+        );
+    }
 }
 
 #[test]

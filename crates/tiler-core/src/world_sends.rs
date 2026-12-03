@@ -16,8 +16,9 @@ use crate::workspace_scope::{TrailingSelection, resolve_numbered, resolve_traili
 use crate::world_commands::CommandApplied;
 use crate::world_engine::{
     KIND_CREATION_EXHAUSTED, KIND_IN_FLIGHT, KIND_SCOPE_HELD, KIND_SEND_REFUSED, KIND_SEND_TARGET,
-    KIND_SEND_WINDOW, MSG_CREATION_EXHAUSTED, MSG_IN_FLIGHT, MSG_SCOPE_HELD, MSG_SEND_REFUSED,
-    MSG_SEND_TARGET, MSG_SEND_WINDOW, RetainedTransfer, StagedDomain, WorldEngine,
+    KIND_SEND_WINDOW, KIND_VIEW_OUTPUT, MSG_CREATION_EXHAUSTED, MSG_IN_FLIGHT, MSG_SCOPE_HELD,
+    MSG_SEND_REFUSED, MSG_SEND_TARGET, MSG_SEND_WINDOW, MSG_VIEW_OUTPUT, RetainedTransfer,
+    StagedDomain, WorldEngine,
 };
 use crate::world_layout::{LayoutFailure, PairOperationContext, PairOperationFailure};
 use crate::world_report::{OneShotEffect, TransferKind, TransferTarget};
@@ -554,6 +555,18 @@ impl WorldTransaction<'_> {
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> Result<(RetainedTransfer, Option<WindowId>), (&'static str, &'static str)> {
+        if follow && self.primary_only_static_output(&target_output.0) {
+            // Follow may keep its normal focus path only when showing the
+            // destination would be redundant. A former primary can still
+            // have several rows, or a retained view newer than its echo.
+            let retained_view = self.world.workspace.views.get(&target_output.0);
+            let native_view = self.world.staged.echoes.get(&target_output.0);
+            if retained_view.map(String::as_str) != Some(target_workspace)
+                || native_view.map(String::as_str) != Some(target_workspace)
+            {
+                return Err((KIND_VIEW_OUTPUT, MSG_VIEW_OUTPUT));
+            }
+        }
         if self
             .world
             .settlement
@@ -1063,6 +1076,16 @@ impl WorldTransaction<'_> {
             match selection {
                 TrailingSelection::Reuse(target) => target,
                 TrailingSelection::Create => {
+                    // A static primary-only secondary keeps one stable
+                    // workspace: an occupied-triggered trailing append is
+                    // refused through the existing send-target path rather
+                    // than converting the static surface into a ring.
+                    if self.primary_only_static_output(&output.0) {
+                        return CommandApplied::Rejected {
+                            kind: KIND_SEND_TARGET,
+                            message: MSG_SEND_TARGET,
+                        };
+                    }
                     // Trailing workspaces exist immediately in the logical
                     // contract: mint, stage an empty readable domain for the
                     // fresh id, then commit the send. Without the staged

@@ -215,14 +215,14 @@ const WINDOW_SCHEMA: &[&str] = &[
 #[test]
 fn v4_fixture_census_matches_contract() {
     let fixtures = world_fixtures();
-    assert_eq!(fixtures.len(), 292, "WorldReport fixture family size");
+    assert_eq!(fixtures.len(), 293, "WorldReport fixture family size");
     let count = |expectation: &str| {
         fixtures
             .iter()
             .filter(|fixture| fixture.expectation == expectation)
             .count()
     };
-    assert_eq!(count("valid-wire"), 127, "valid-wire count");
+    assert_eq!(count("valid-wire"), 128, "valid-wire count");
     assert_eq!(count("accepted-held-row"), 81, "accepted-held-row count");
     assert_eq!(count("reject-wire"), 84, "reject-wire count");
 }
@@ -234,7 +234,7 @@ fn v4_valid_wire_accepts() {
         .iter()
         .filter(|fixture| fixture.expectation == "valid-wire")
         .collect();
-    assert_eq!(valid.len(), 127);
+    assert_eq!(valid.len(), 128);
     for fixture in valid {
         let decoded = decode_ok(&fixture.file);
         assert_eq!(decoded.report.contract_version, 4, "{}", fixture.id);
@@ -2130,7 +2130,7 @@ fn v4_writer_round_trips_all_accepted_fixtures() {
             fixture.expectation == "valid-wire" || fixture.expectation == "accepted-held-row"
         })
         .collect();
-    assert_eq!(accepted.len(), 208, "accepted fixture count");
+    assert_eq!(accepted.len(), 209, "accepted fixture count");
     for fixture in accepted {
         let text = fixture_text(&fixture.file);
         let decoded = decode_report_v4(&text).expect("accepted fixture decodes");
@@ -2162,7 +2162,7 @@ fn v4_writer_non_canonical_fixture_is_the_escaping_input() {
             fixture.expectation == "valid-wire" || fixture.expectation == "accepted-held-row"
         })
         .collect();
-    assert_eq!(accepted.len(), 208, "accepted fixture count");
+    assert_eq!(accepted.len(), 209, "accepted fixture count");
     let non_canonical: Vec<&ManifestFixture> = accepted
         .iter()
         .filter(|fixture| !fixture.canonical)

@@ -204,17 +204,16 @@ impl SettingsState {
             EffectiveSetting::Enum(token) => token,
             _ => unreachable!(),
         };
-        let workspace_mode = if caps.host_owned
-            && caps.native_selector_scope == NativeSelectorScope::AllOutputs
-            && requested_mode != "shared"
-        {
-            if !reply.diagnostics.iter().any(|d| d.key == "mode") {
-                reply.diagnostics.push(diag("mode", Kind::UnsupportedMode));
-            }
-            crate::workspace_scope::WorkspaceMode::Shared
-        } else {
-            crate::workspace_scope::parse_workspace_mode(requested_mode)
+        use crate::workspace_scope::{WorkspaceMode, parse_workspace_mode};
+        let requested_mode = parse_workspace_mode(requested_mode);
+        let workspace_mode = match caps.host_owned_selector_scope() {
+            Some(NativeSelectorScope::AllOutputs) => WorkspaceMode::Shared,
+            Some(NativeSelectorScope::PrimaryOnly) => WorkspaceMode::PerOutputLocal,
+            _ => requested_mode,
         };
+        if workspace_mode != requested_mode && !reply.diagnostics.iter().any(|d| d.key == "mode") {
+            reply.diagnostics.push(diag("mode", Kind::UnsupportedMode));
+        }
         if matches!(
             effective[catalog::FIELD_CURSOR_WARP],
             EffectiveSetting::Bool(true)
@@ -562,6 +561,47 @@ mod tests {
             state.workspace_mode,
             crate::workspace_scope::WorkspaceMode::Shared
         );
+    }
+
+    #[test]
+    fn primary_only_preserves_incompatible_requested_modes() {
+        for mode in ["shared", "global-unique", "per-output-local"] {
+            let mut state = SettingsState::default();
+            let mut capabilities = caps(NativeSelectorScope::PrimaryOnly, true);
+            let request = req(1, vec![("mode", s(mode))]);
+            let reply = state.process(&request, &capabilities);
+            assert_eq!(
+                state.workspace_mode,
+                crate::workspace_scope::WorkspaceMode::PerOutputLocal
+            );
+            assert_eq!(
+                reply
+                    .diagnostics
+                    .contains(&diag("mode", Kind::UnsupportedMode)),
+                mode != "per-output-local"
+            );
+            assert_eq!(
+                state.requested[catalog::FIELD_WORKSPACE_MODE],
+                EffectiveSetting::Enum(mode)
+            );
+            assert_eq!(
+                state.effective[catalog::FIELD_WORKSPACE_MODE],
+                EffectiveSetting::Enum(mode)
+            );
+
+            capabilities.host_owned = false;
+            let mut unowned = SettingsState::default();
+            let reply = unowned.process(&request, &capabilities);
+            assert!(
+                !reply
+                    .diagnostics
+                    .contains(&diag("mode", Kind::UnsupportedMode))
+            );
+            assert_eq!(
+                unowned.workspace_mode,
+                crate::workspace_scope::parse_workspace_mode(mode)
+            );
+        }
     }
 
     #[test]

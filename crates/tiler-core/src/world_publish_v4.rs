@@ -13,8 +13,8 @@ use crate::directional::{OutputId, WorkspaceId};
 use crate::session::DomainKey;
 use crate::world_presentation::PresentationUnderlay;
 use crate::world_report::{
-    BorderPresentationV4, HoldReason, OneShotEffect, TransferTargetV4, WORLD_CONTRACT_VERSION_V4,
-    WorldCommand, WorldPresentationV4, WorldReplyV4,
+    BorderPresentationV4, HoldReason, OneShotEffect, TransferKind, TransferTargetV4,
+    WORLD_CONTRACT_VERSION_V4, WorldCommand, WorldPresentationV4, WorldReplyV4,
 };
 
 /// Direct v4 publication envelope: the reply identity the legacy path reads
@@ -274,21 +274,30 @@ impl WorldTransaction<'_> {
             .settlement
             .retained
             .iter()
-            .map(|retained| TransferTargetV4 {
-                operation_id: retained.target.operation_id.clone(),
-                kind: retained.target.kind.clone(),
-                target_output: retained.target.target_output.clone(),
-                target_workspace: retained.target.target_workspace.clone(),
-                follow: retained.target.follow,
-                held: retained.target.held
-                    || roster_unproved
-                    || style_output.as_ref().is_some_and(|output| {
-                        *output == retained.target.target_output
-                            || *output == retained.source_output
-                    }),
-                command_seq: retained.command_seq,
-                parent: retained.migration_parent_op.clone(),
-                detached_destination: retained.detached_destination.clone(),
+            .filter_map(|retained| {
+                let target = &retained.target;
+                let static_output = (target.follow || matches!(target.kind, TransferKind::View))
+                    && self.primary_only_static_output(&target.target_output.0);
+                if static_output && matches!(target.kind, TransferKind::View) {
+                    return None;
+                }
+                Some(TransferTargetV4 {
+                    operation_id: target.operation_id.clone(),
+                    kind: target.kind.clone(),
+                    target_output: target.target_output.clone(),
+                    target_workspace: target.target_workspace.clone(),
+                    // Strip native view authority, not the Window transfer
+                    // or the core's existing selection/focus obligation.
+                    follow: target.follow && !static_output,
+                    held: target.held
+                        || roster_unproved
+                        || style_output.as_ref().is_some_and(|output| {
+                            *output == target.target_output || *output == retained.source_output
+                        }),
+                    command_seq: retained.command_seq,
+                    parent: retained.migration_parent_op.clone(),
+                    detached_destination: retained.detached_destination.clone(),
+                })
             })
             .collect();
         // Retained focus lane: post-convergence eligibility gates run

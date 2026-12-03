@@ -234,6 +234,7 @@ fn decode_handshake_request_value(v: &Value) -> Result<HandshakeRequest, CodecEr
     let scope = match strv(&cm["nativeSelectorScope"])? {
         "per-output" => NativeSelectorScope::PerOutput,
         "all-outputs" => NativeSelectorScope::AllOutputs,
+        "primary-only" => NativeSelectorScope::PrimaryOnly,
         _ => return Err(CodecError("value")),
     };
     let facts = cm["unavailableFacts"]
@@ -616,6 +617,7 @@ pub fn encode_handshake_request(v: &HandshakeRequest) -> Result<String, CodecErr
     let scope = match c.native_selector_scope {
         NativeSelectorScope::PerOutput => "per-output",
         NativeSelectorScope::AllOutputs => "all-outputs",
+        NativeSelectorScope::PrimaryOnly => "primary-only",
     };
     let facts = c
         .unavailable_facts

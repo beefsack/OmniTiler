@@ -21,12 +21,13 @@ use crate::workspace_scope::{
 };
 use crate::world_engine::{
     KIND_CREATION_EXHAUSTED, KIND_FOCUS, KIND_IN_FLIGHT, KIND_MIGRATION, KIND_OPERATION,
-    KIND_SCOPE_HELD, KIND_SELECT_UNKNOWN, KIND_SEND_TARGET, KIND_SEND_WINDOW,
+    KIND_SCOPE_HELD, KIND_SELECT_UNKNOWN, KIND_SEND_TARGET, KIND_SEND_WINDOW, KIND_VIEW_OUTPUT,
     MSG_CREATION_EXHAUSTED, MSG_FOCUS, MSG_IN_FLIGHT, MSG_MIGRATION, MSG_MIGRATION_FLIGHT,
     MSG_MIGRATION_INVENTORY, MSG_MIGRATION_RECIPROCAL, MSG_MIGRATION_RESIDUE, MSG_MIGRATION_SHARED,
     MSG_MIGRATION_SOURCE, MSG_MIGRATION_SOURCE_UNREADABLE, MSG_MIGRATION_TARGET_GEOMETRY,
     MSG_MIGRATION_TARGET_INCOMPLETE, MSG_OPERATION, MSG_SCOPE_HELD, MSG_SELECT_UNKNOWN,
-    MSG_SEND_TARGET, MSG_SEND_WINDOW, RetainedTransfer, SelectionResolution, WorldEngine,
+    MSG_SEND_TARGET, MSG_SEND_WINDOW, MSG_VIEW_OUTPUT, RetainedTransfer, SelectionResolution,
+    WorldEngine,
 };
 use crate::world_layout::{LayoutFailure, WorkspaceMigrationFailure, WorkspaceSwapSide};
 use crate::world_report::{
@@ -627,6 +628,12 @@ impl WorldTransaction<'_> {
                         output,
                         stale_previous,
                     } => {
+                        if self.primary_only_static_output(&output.0) {
+                            return CommandApplied::Rejected {
+                                kind: KIND_VIEW_OUTPUT,
+                                message: MSG_VIEW_OUTPUT,
+                            };
+                        }
                         if stale_previous {
                             self.forget_stale_previous(&output);
                         }
@@ -649,6 +656,12 @@ impl WorldTransaction<'_> {
                         by_id,
                     ),
                     SelectionTarget::TrailingCreate { output } => {
+                        if self.primary_only_static_output(&output.0) {
+                            return CommandApplied::Rejected {
+                                kind: KIND_VIEW_OUTPUT,
+                                message: MSG_VIEW_OUTPUT,
+                            };
+                        }
                         // Trailing workspaces exist immediately in the
                         // logical contract: mint, then select.
                         let created = self
@@ -1106,6 +1119,18 @@ impl WorldTransaction<'_> {
             return CommandApplied::Rejected {
                 kind: KIND_MIGRATION,
                 message: MSG_MIGRATION_SHARED,
+            };
+        }
+        // A static primary-only secondary keeps one stable workspace and
+        // authorizes no native create/delete/view: a migration naming one
+        // as source or target refuses before any mutation instead of
+        // refilling or appending on the secondary.
+        if self.primary_only_static_output(&source_output.0)
+            || self.primary_only_static_output(&target_output.0)
+        {
+            return CommandApplied::Rejected {
+                kind: KIND_MIGRATION,
+                message: MSG_MIGRATION,
             };
         }
         // Partial inventory fences: members and views must prove fully.

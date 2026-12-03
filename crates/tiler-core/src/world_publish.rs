@@ -1598,6 +1598,10 @@ impl WorldTransaction<'_> {
         };
         let mut rows = Vec::new();
         for output in outputs {
+            // A static primary-only secondary's one workspace is the
+            // static surface: it is never removal-eligible and no
+            // secondary native delete is authorized.
+            let static_output = self.primary_only_static_output(&output);
             let ring = if let Some(plan) = self.world.settlement.shared_roster.plan() {
                 plan.projections.get(&OutputId(output.clone()))
             } else if slots && self.shared_slot_transition_unproved() {
@@ -1650,7 +1654,7 @@ impl WorldTransaction<'_> {
                     },
                     order: index,
                     tiling_mode: self.workspace_tiling_mode(&OutputId(output.clone()), id),
-                    existence: !doomed.contains(&(output.clone(), id.clone())),
+                    existence: static_output || !doomed.contains(&(output.clone(), id.clone())),
                     hold,
                     trailing: marked.as_deref() == Some(id.as_str()),
                 });
@@ -1663,7 +1667,10 @@ impl WorldTransaction<'_> {
         // No new wire field: the adapter re-enumerates occupants,
         // visibility and its own floor before deleting, and omission alone
         // never removes.
-        if self.connection.host_owned_workspace_domains() && !slots {
+        if self.connection.host_owned_workspace_domains()
+            && !slots
+            && !self.scratch.primary_only_role_changed
+        {
             let mut per_output_index: BTreeMap<String, usize> = BTreeMap::new();
             let retired: Vec<((String, String), String)> = self
                 .world
@@ -1675,6 +1682,11 @@ impl WorldTransaction<'_> {
                 })
                 .collect();
             for ((output, native), logical) in retired {
+                if self.primary_only_static_output(&output) {
+                    // No secondary native delete is authorized under a
+                    // primary-only selector.
+                    continue;
+                }
                 if self
                     .world
                     .workspace
@@ -1694,7 +1706,6 @@ impl WorldTransaction<'_> {
                 let slot = per_output_index.entry(output.clone()).or_insert(0);
                 let order = ring_len + *slot;
                 *slot += 1;
-                let out = OutputId(output.clone());
                 // Tombstone absence intents never authorize actuation without
                 // a complete, readable, unheld readback: partial inventory,
                 // gesture, missing/coverage-gap native rows, and order
@@ -1735,6 +1746,7 @@ impl WorldTransaction<'_> {
                 } else {
                     None
                 };
+                let out = OutputId(output);
                 rows.push(WorkspaceDesire {
                     id: logical.clone(),
                     output: out.clone(),
@@ -1768,7 +1780,11 @@ impl WorldTransaction<'_> {
             .screens
             .iter()
             .map(|screen| {
-                let pending_view =
+                let pending_view = if self.primary_only_static_output(&screen.output.0) {
+                    // Static secondaries authorize no native view writes,
+                    // including redundant retained selects.
+                    None
+                } else {
                     self.world
                         .settlement
                         .retained
@@ -1778,7 +1794,8 @@ impl WorldTransaction<'_> {
                                 Some(r.target.target_workspace.clone())
                             }
                             _ => None,
-                        });
+                        })
+                };
                 let logical_view: Option<String> = pending_view.or_else(|| {
                     self.world
                         .workspace

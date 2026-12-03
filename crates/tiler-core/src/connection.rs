@@ -85,6 +85,7 @@ impl FactName {
 pub enum NativeSelectorScope {
     PerOutput,
     AllOutputs,
+    PrimaryOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +138,10 @@ impl Default for HostCapabilities {
 }
 
 impl HostCapabilities {
+    pub(crate) fn host_owned_selector_scope(&self) -> Option<NativeSelectorScope> {
+        self.host_owned.then_some(self.native_selector_scope)
+    }
+
     /// Closed detached-view capability invariant: an enabled detached
     /// fullscreen view requires a host-owned per-output selector. Shared by
     /// the typed engine handshake and the wire handshake codec.

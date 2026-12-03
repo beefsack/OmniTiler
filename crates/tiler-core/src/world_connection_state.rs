@@ -175,6 +175,17 @@ impl WorldConnectionState {
         )
     }
 
+    /// Whether the effective host-owned selector can switch only the
+    /// designated primary output. Secondary outputs are static: one
+    /// logical workspace with no native create/delete/view authority
+    /// ([D5.2](../../../docs/decisions/workspaces.md#workspace-scope-vocabulary)).
+    #[must_use]
+    pub(crate) fn primary_only_native_selector(&self) -> bool {
+        self.capabilities()
+            .and_then(HostCapabilities::host_owned_selector_scope)
+            == Some(crate::connection::NativeSelectorScope::PrimaryOnly)
+    }
+
     #[must_use]
     pub(crate) fn fixed_size_predicate_setting(&self) -> crate::size_hints::FixedSizePredicate {
         self.settings.fixed_size_predicate

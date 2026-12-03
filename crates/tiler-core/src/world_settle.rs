@@ -370,7 +370,10 @@ impl WorldTransaction<'_> {
         // pair is remembered and retried by native intake until it
         // releases exactly once — settling the flight must never orphan
         // a dormant binding.
-        if !self.native_list_complete(&source_output.0) {
+        if self.primary_only_static_output(&source_output.0)
+            || self.scratch.primary_only_role_changed
+            || !self.native_list_complete(&source_output.0)
+        {
             return self.defer_source_release(source_output, workspace);
         }
         // Ordinary adoption rule: while a creation is outstanding on this

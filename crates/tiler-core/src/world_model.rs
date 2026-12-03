@@ -13,7 +13,7 @@ use crate::seed::EngineWindow;
 use crate::session::{DomainKey, OutputDomain};
 #[cfg(test)]
 use crate::world_engine::WorldEngine;
-use crate::world_engine::{RetainedTransfer, StagedDomain, inset_world_domain};
+use crate::world_engine::{RetainedTransfer, StagedDomain, StagedReport, inset_world_domain};
 use crate::world_publish::SweepFailure;
 use crate::world_report::{
     EffectCause, EffectKind, HeldScreenRow, HoldReason, OneShotEffect, ScreenReport, TilingMode,
@@ -26,6 +26,29 @@ thread_local! {
 }
 
 impl WorldTransaction<'_> {
+    /// Use the host designation when valid, otherwise the first valid
+    /// screen in report order. Incomplete screens may name a role; held
+    /// screens cannot.
+    pub(crate) fn primary_output_in(staged: &StagedReport) -> Option<&OutputId> {
+        if let Some(designated) = staged.observation.primary_output.as_ref()
+            && staged
+                .screens
+                .iter()
+                .any(|screen| screen.output == *designated)
+        {
+            return Some(designated);
+        }
+        staged.screens.first().map(|screen| &screen.output)
+    }
+
+    /// Only the current primary has mutable native workspace structure.
+    /// A held or disconnected output is not the primary and must not
+    /// acquire indirect authority through workspace displacement.
+    pub(crate) fn primary_only_static_output(&self, output: &str) -> bool {
+        self.connection.primary_only_native_selector()
+            && Self::primary_output_in(&self.world.staged).is_none_or(|primary| primary.0 != output)
+    }
+
     /// Live output order for one staged observation: ordinal-interleaved
     /// merge of valid and held rows. Each held row returns to its carried
     /// `screens` ordinal while valid rows fill the remaining slots in
@@ -311,6 +334,12 @@ impl WorldTransaction<'_> {
         } else {
             let mut plans = BTreeMap::new();
             for output in &live {
+                // Static primary-only secondaries keep one logical
+                // workspace: no trailing lifecycle append/remove at all.
+                if self.scratch.primary_only_role_changed || self.primary_only_static_output(output)
+                {
+                    continue;
+                }
                 let complete = complete_map.get(output.as_str()).copied().unwrap_or(false);
                 if !complete || !inventory_complete {
                     continue;
@@ -432,8 +461,11 @@ impl WorldTransaction<'_> {
             || live
                 .iter()
                 .all(|output| native_nonempty.contains(output.as_str()));
-        let pad_equal_count =
-            (!shared_native_roster || shared) && self.connection.equal_workspace_count();
+        // Primary-only means one dynamic ring: equal-count padding would
+        // only try to widen a static secondary, so it never runs.
+        let pad_equal_count = !self.connection.primary_only_native_selector()
+            && (!shared_native_roster || shared)
+            && self.connection.equal_workspace_count();
         if pad_equal_count && inventories_readable && native_orders_known {
             let max_len = live
                 .iter()
@@ -572,6 +604,8 @@ impl WorldTransaction<'_> {
                 .collect();
             if let Some(handle) =
                 crate::workspace_scope::match_physical_return(entry, live_refs, &siblings)
+                && !self.primary_only_static_output(&entry.dest)
+                && !self.primary_only_static_output(&handle)
             {
                 matched.push((origin.clone(), handle));
             }
@@ -604,20 +638,16 @@ impl WorldTransaction<'_> {
         let shared = self.connection.workspace_mode_setting() == WorkspaceMode::Shared;
         let inventory_complete = self.world.staged.observation.inventory_complete;
         let staged_focused = self.world.staged.observation.focused_global.clone();
-        let staged_primary = self.world.staged.observation.primary_output.clone();
         let live: Vec<String> =
             Self::live_output_order(&self.world.staged.screens, &self.world.staged.held_screens);
-        let designated = staged_primary.as_ref().map(|out| out.0.clone());
-        // Narrow derived presence (output ids plus flags only, never whole
-        // rows): valid screens, screen completeness, and non-empty native
-        // orders.
-        let valid_set: BTreeSet<String> = self
+        let designated = self
             .world
             .staged
-            .screens
-            .iter()
-            .map(|screen| screen.output.0.clone())
-            .collect();
+            .observation
+            .primary_output
+            .as_ref()
+            .map(|out| out.0.as_str());
+        // Derive only output ids and flags, not whole rows.
         let complete_map: BTreeMap<String, bool> = self
             .world
             .staged
@@ -640,7 +670,7 @@ impl WorldTransaction<'_> {
                 screen.output.0.clone(),
                 OutputFacts {
                     rect: screen.full_rect,
-                    primary: designated.as_deref() == Some(screen.output.0.as_str()),
+                    primary: designated == Some(screen.output.0.as_str()),
                     identity: screen.identity.clone(),
                 },
             );
@@ -660,16 +690,7 @@ impl WorldTransaction<'_> {
                 },
             );
         }
-        // Host designation wins when it names a live valid screen;
-        // otherwise the first valid screen in stable report order. Never
-        // the active screen, never a held output.
-        let primary = designated
-            .filter(|output| valid_set.contains(output.as_str()))
-            .or_else(|| {
-                live.iter()
-                    .find(|output| valid_set.contains(output.as_str()))
-                    .cloned()
-            });
+        let primary = Self::primary_output_in(&self.world.staged).map(|out| out.0.clone());
         // Bootstrap: every live screen owns at least one logical workspace
         // plus a view. Fresh ids are stable within the generation. Shared
         // mode bootstraps one logical workspace on the first live output in
@@ -950,6 +971,10 @@ impl WorldTransaction<'_> {
                 .mapping
                 .keys()
                 .filter(|output| !live_set.contains(output.as_str()))
+                // A disconnected output cannot take part in the primary-only
+                // selector. Preserve its ring and let native membership
+                // observations rehome its windows without moving workspaces.
+                .filter(|output| !self.primary_only_static_output(output))
                 .cloned()
                 .collect();
             for origin in removed {

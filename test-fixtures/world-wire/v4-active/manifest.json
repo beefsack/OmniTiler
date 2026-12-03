@@ -36,6 +36,15 @@
       "canonical": true
     },
     {
+      "id": "handshake-primary-only",
+      "file": "messages/handshake-primary-only.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
       "id": "handshake-reply-pending",
       "file": "../v4/messages/handshake-reply-pending.json",
       "family": "HandshakeReply",
@@ -205,6 +214,19 @@
       "context": {
         "hostOwned": true
       }
+    },
+    {
+      "id": "report-primary-only",
+      "file": "messages/report-primary-only.json",
+      "family": "WorldReport",
+      "direction": "adapter-to-core",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true,
+      "context": {
+        "hostOwned": true
+      },
+      "note": "D5.2 primary-only snapshot: distinguishable native orders (primary out-a two rows, static secondary out-b one), pointerActivity null; pairs with handshake-primary-only and carries no command."
     },
     {
       "id": "report-command-focus",
@@ -11460,5 +11482,5 @@
     }
   ],
   "frozenSource": "../v4 (read-only history; unchanged vectors referenced by relative path)",
-  "activeNote": "Active world-wire family for the required sharedNativeRoster handshake capability. The eight valid HandshakeRequest vectors carry explicit per-profile assignments (never inferred from hostOwned): handshake-native, handshake-linked-selectors, handshake-unavailable-facts, handshake-application-identity-bound and handshake-application-appid-bound are shared-native (true); handshake-emulated, handshake-macos (hostOwned output-local Spaces) and handshake-sticky-native-free are independent (false). The ten listed scenario handshake inputs were regenerated with the real strict encoder with explicit sharedNativeRoster:false, preserving the pre-amendment independent-roster semantics none of those generic scenarios targets; every other scenario byte is unchanged (scenario diffs are the single inserted key lines). Frozen v4 bytes are untouched history: pre-key handshakes now reject under the strict shape (see frozen rejection test). All other vectors are referenced from ../v4, not copied."
+  "activeNote": "Active world-wire family for the required sharedNativeRoster handshake capability. The nine valid HandshakeRequest vectors carry explicit per-profile assignments (never inferred from hostOwned): handshake-native, handshake-linked-selectors, handshake-unavailable-facts, handshake-application-identity-bound and handshake-application-appid-bound are shared-native (true); handshake-emulated, handshake-macos (hostOwned output-local Spaces), handshake-primary-only and handshake-sticky-native-free are independent (false). The ten listed scenario handshake inputs were regenerated with the real strict encoder with explicit sharedNativeRoster:false, preserving the pre-amendment independent-roster semantics none of those generic scenarios targets; every other scenario byte is unchanged (scenario diffs are the single inserted key lines). Frozen v4 bytes are untouched history: pre-key handshakes now reject under the strict shape (see frozen rejection test). All other vectors are referenced from ../v4, not copied."
 }

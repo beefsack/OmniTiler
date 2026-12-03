@@ -858,6 +858,10 @@ impl WorldTransaction<'_> {
         if shared {
             self.converge_native_shared();
         } else if !slots {
+            // Static primary-only secondaries never adopt outside desktops,
+            // settle creations, prune vanished bindings, or reorder rings:
+            // their one logical workspace binds only a complete singleton
+            // native row and authorizes no native create/delete/view.
             let live: Vec<String> = self
                 .world
                 .staged
@@ -866,10 +870,16 @@ impl WorldTransaction<'_> {
                 .map(|screen| screen.output.0.clone())
                 .collect();
             for output in &live {
+                if self.primary_only_static_output(output) {
+                    continue;
+                }
                 self.prune_vanished_output(output);
                 self.settle_native_creations(output);
             }
             for output in &live {
+                if self.primary_only_static_output(output) {
+                    continue;
+                }
                 self.reorder_ring_to_native(output);
             }
             // Physical-return binding carry before adoption: a renamed
@@ -881,7 +891,11 @@ impl WorldTransaction<'_> {
             // (never steals a live binding, never double-binds).
             self.carry_return_bindings();
             for output in &live {
-                self.adopt_native_output(output);
+                if self.primary_only_static_output(output) {
+                    self.adopt_static_secondary_output(output);
+                } else {
+                    self.adopt_native_output(output);
+                }
             }
         }
         if !slots {
@@ -923,6 +937,9 @@ impl WorldTransaction<'_> {
                 .map(|screen| screen.output.0.clone())
                 .collect();
             for output in &live {
+                if self.primary_only_static_output(output) {
+                    continue;
+                }
                 self.ensure_native_creations(output);
             }
         }
@@ -1103,6 +1120,7 @@ impl WorldTransaction<'_> {
         let mut doomed: BTreeSet<(String, String)> = BTreeSet::new();
         if !self.connection.host_owned_workspace_domains()
             || !self.world.staged.observation.inventory_complete
+            || self.scratch.primary_only_role_changed
         {
             return doomed;
         }
@@ -1181,6 +1199,9 @@ impl WorldTransaction<'_> {
                     .is_some_and(|order| order.contains(native))
                 {
                     continue;
+                }
+                if self.primary_only_static_output(output) {
+                    continue 'candidate;
                 }
                 if !counts
                     .get(output)
@@ -1647,6 +1668,9 @@ impl WorldTransaction<'_> {
     /// vanished desktop's emptied logical is lifecycle removal, never a
     /// recreation.
     fn logical_needs_backing(&self, output: &str, logical: &str) -> bool {
+        if self.primary_only_static_output(output) {
+            return false;
+        }
         if self.native_binding_for(output, logical).is_some() {
             return false;
         }
@@ -2145,7 +2169,8 @@ impl WorldTransaction<'_> {
     /// replay idempotent; the adapter never treats an unbound row without a
     /// desire as permission.
     pub(crate) fn ensure_native_creations(&mut self, output: &str) {
-        if !self.connection.host_owned_workspace_domains() {
+        if !self.connection.host_owned_workspace_domains() || self.scratch.primary_only_role_changed
+        {
             return;
         }
         if !self.native_list_complete(output) {
@@ -2228,6 +2253,13 @@ impl WorldTransaction<'_> {
     pub(crate) fn prune_unneeded_creations(&mut self) {
         let mut drop: Vec<usize> = Vec::new();
         for (index, retained) in self.world.settlement.retained_creations.iter().enumerate() {
+            // A static primary-only secondary can never need or act on a
+            // native creation: drop any stale authorization, latched or
+            // not, instead of publishing a secondary create.
+            if self.primary_only_static_output(&retained.target_output.0) {
+                drop.push(index);
+                continue;
+            }
             if retained.ambiguous {
                 continue;
             }
@@ -2238,6 +2270,80 @@ impl WorldTransaction<'_> {
         for index in drop.into_iter().rev() {
             self.world.settlement.retained_creations.remove(index);
         }
+    }
+
+    /// Adopt one static secondary's single native surface under a
+    /// host-owned primary-only selector. The output keeps exactly one
+    /// logical workspace: an ordinary single-workspace bootstrap runs
+    /// when native readiness skipped it, and a complete singleton native
+    /// order binds (or truthfully rebinds) that workspace. Missing, empty,
+    /// retired, or conflicting multi-row observations bind nothing rather
+    /// than inventing a fact; no native create/delete/view write is
+    /// authorized.
+    fn adopt_static_secondary_output(&mut self, output: &str) {
+        if self
+            .world
+            .workspace
+            .mapping
+            .get(output)
+            .is_none_or(Vec::is_empty)
+        {
+            let out = OutputId(output.to_owned());
+            let _ = self.create_trailing_workspace(&out, self.connection.default_tiled());
+        }
+        if !self.native_list_complete(output) {
+            return;
+        }
+        let Some([native]) = self
+            .world
+            .staged
+            .observation
+            .native
+            .iter()
+            .find(|entry| entry.output.0 == output)
+            .map(|entry| entry.native_order.as_slice())
+        else {
+            return;
+        };
+        if self.is_locally_retired(output, native) {
+            return;
+        }
+        let Some(logical) = self
+            .world
+            .workspace
+            .mapping
+            .get(output)
+            .filter(|ring| ring.len() == 1)
+            .map(|ring| &ring[0])
+        else {
+            return;
+        };
+        let out = OutputId(output.to_owned());
+        if self
+            .native_logical(&out, native)
+            .is_some_and(|existing| existing != *logical)
+        {
+            return;
+        }
+        let bound = self.native_binding_for(output, logical);
+        if bound.as_deref() == Some(native.as_str()) {
+            return;
+        }
+        let native = native.clone();
+        let logical = logical.clone();
+        // A complete singleton readback is positive proof of this output's
+        // only native surface: drop a stale pair for the logical that is
+        // absent from it, then bind the proven pair.
+        if let Some(stale) = bound {
+            self.world
+                .settlement
+                .native_map
+                .remove(&(output.to_owned(), stale));
+        }
+        self.world
+            .settlement
+            .native_map
+            .insert((output.to_owned(), native), logical);
     }
 
     /// Adopt one output's native list (separate-view modes): initial
@@ -2879,7 +2985,8 @@ impl WorldTransaction<'_> {
     /// ambiguous rows carry no execution work (the workspace hold alone
     /// signals). Replay idempotent by op id.
     pub(crate) fn native_creation_desires(&self) -> Vec<crate::world_report::NativeCreationDesire> {
-        if !self.connection.host_owned_workspace_domains() {
+        if !self.connection.host_owned_workspace_domains() || self.scratch.primary_only_role_changed
+        {
             return Vec::new();
         }
         if !self.world.staged.observation.inventory_complete {
@@ -2899,6 +3006,7 @@ impl WorldTransaction<'_> {
             .settlement
             .retained_creations
             .iter()
+            .filter(|retained| !self.primary_only_static_output(&retained.target_output.0))
             .filter(|retained| retained.pending.is_none() && !retained.ambiguous)
             .filter(|retained| {
                 self.world

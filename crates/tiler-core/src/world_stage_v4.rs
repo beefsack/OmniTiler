@@ -128,6 +128,13 @@ impl WorldTransaction<'_> {
             ..StagedReport::default()
         };
         self.stage_recovery_edges(&mut staged);
+        // On the edge capture the new primary role is not yet proven
+        // stable. Hold automatic workspace writes on that capture only;
+        // compare the re-derived roles again on the next accepted capture.
+        self.scratch.primary_only_role_changed = self.connection.primary_only_native_selector()
+            && Self::primary_output_in(&self.world.staged)
+                .zip(Self::primary_output_in(&staged))
+                .is_some_and(|(previous, primary)| previous != primary);
         self.world.staged = staged;
     }
 

@@ -154,6 +154,36 @@ describe("v4 connection codecs (handshake + settings)", () => {
         );
     });
 
+    it("mirrors the closed selector vocabulary while producer declarations stay unchanged", () => {
+        const caps = defaultKwinCapabilities();
+        for (const scope of ["per-output", "all-outputs", "primary-only"] as const) {
+            const text = buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
+                ...caps,
+                nativeSelectorScope: scope,
+            });
+            assert.ok(text !== null, `${scope} is a valid selector token`);
+            const body = JSON.parse(text as string) as Record<string, unknown>;
+            const emitted = body["capabilities"] as Record<string, unknown>;
+            assert.equal(emitted["nativeSelectorScope"], scope);
+            assert.equal(emitted["detachedFullscreenView"], false);
+            assert.equal(emitted["nonOverlayPager"], false);
+        }
+        for (const token of ["independent", "PrimaryOnly", "", "primary-only "]) {
+            assert.equal(
+                buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
+                    ...caps,
+                    nativeSelectorScope: token as "per-output" | "all-outputs" | "primary-only",
+                }),
+                null,
+                `unknown selector token ${JSON.stringify(token)} refuses`,
+            );
+        }
+        // The mirror accepts the platform-neutral token, but KWin still
+        // produces only its two truthful host scopes.
+        assert.equal(defaultKwinCapabilities().nativeSelectorScope, "all-outputs");
+        assert.equal(defaultKwinCapabilities(true).nativeSelectorScope, "per-output");
+    });
+
     it("handshake-reply parses the exact contract shapes and refuses the rest", () => {
         const accept = parseHandshakeReply(handshakeAccept("adapter-a", "req-1", GEN));
         assert.deepEqual(accept, {

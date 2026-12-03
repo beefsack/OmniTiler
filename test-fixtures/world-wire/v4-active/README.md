@@ -10,13 +10,19 @@ conformance target.
   `focusChanges:null`: these profiles are snapshot-only. Accepted canonical
   vectors were recorded through the strict report encoder. Reject vectors
   retain the manifest's counterfactual mutation and verdict.
+- `messages/report-primary-only.json` is the D5.2 primary-only canonical
+  snapshot: primary `out-a` carries two distinguishable native rows while
+  static secondary `out-b` carries one stable native row, `pointerActivity`
+  is `null`, and the vector carries no command. Pair it with
+  `handshake-primary-only` (`nonOverlayPager:true`,
+  `detachedFullscreenView:false`, `warp:true`).
 - Changed bytes (generated with the real strict `encode_handshake_request`
   from typed requests, never string-patched):
-  - `messages/handshake-*.json` (8 valid requests). Rule: `sharedNativeRoster`
-    is true for shared-native vectors and false for emulated and output-local
-    Spaces vectors; this is fixture data, not an implication from `hostOwned`. `handshake-native`
-    (true) and `handshake-emulated` (false) give true/false encode round-trip
-    coverage.
+  - `messages/handshake-*.json` (9 valid requests). `sharedNativeRoster`
+    is explicit fixture data, not an implication of `hostOwned`.
+    `handshake-native` (true) and `handshake-emulated` (false) cover both
+    values. `handshake-primary-only` covers the D5.2 selector with
+    `nonOverlayPager:true`, `detachedFullscreenView:false`, and `warp:true`.
   - `messages/invalid-handshake-shared-roster-{missing,type,unknown}.json`
     (reject-wire negatives for the new key: shape on omission, type on
     wrong-type string, shape on unknown extra key alongside a valid new key).
