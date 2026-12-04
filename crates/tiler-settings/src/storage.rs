@@ -29,7 +29,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tiler_core::shortcuts::HostPlatform;
+use crate::shortcuts::HostPlatform;
 
 use crate::schema_v2::{
     DocumentError, PortableSettingsV2, SettingsRefusal, document_bytes, parse_document,

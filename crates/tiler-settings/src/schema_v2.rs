@@ -33,9 +33,10 @@ use serde_json::{Map, Value};
 
 use tiler_core::settings_catalog::{self as catalog, FieldDef, FieldType, SettingValue, Timing};
 use tiler_core::shortcuts::{
-    ActionId, Chord, ConflictMode, HostPlatform, PrimaryModifierRole, ShortcutOverrides,
-    ShortcutProfile, host_capabilities,
+    ActionId, Chord, ConflictMode, PrimaryModifierRole, ShortcutOverrides, ShortcutProfile,
 };
+
+use crate::shortcuts::HostPlatform;
 
 /// Supported JSON document version.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
@@ -167,12 +168,12 @@ impl PortableSettingsV2 {
     /// Host-aware seed for a missing file or a fresh in-memory document.
     ///
     /// Catalog leaves stay at their shared defaults; only the shortcut primary
-    /// role follows the core host policy, so macOS seeds Control while
+    /// role follows the host capability policy, so macOS seeds Control while
     /// Linux/Windows seed their fixed Super role.
     #[must_use]
     pub fn platform_default(host: HostPlatform) -> Self {
         let shortcuts = ShortcutSettings {
-            primary_modifier: host_capabilities(host).default_primary_role,
+            primary_modifier: host.capabilities().default_primary_role,
             ..ShortcutSettings::default()
         };
         Self::with_shortcuts(shortcuts)
@@ -1257,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn platform_defaults_follow_core_host_policy() {
+    fn platform_defaults_follow_host_capabilities() {
         assert_eq!(
             PortableSettingsV2::platform_default(HostPlatform::MacOs)
                 .shortcuts
@@ -1348,7 +1349,12 @@ mod tests {
         let live: Vec<&str> = changes.live.iter().map(|change| change.field).collect();
         assert_eq!(
             live,
-            vec!["gaps.inner", "output.focus-follows-cursor", "border.width",]
+            vec![
+                "gaps.inner",
+                "output.focus-follows-cursor",
+                "border.width",
+                "drag-preview.enabled",
+            ]
         );
         assert!(
             changes
@@ -1376,7 +1382,7 @@ mod tests {
                 .all(|change| change.timing == Timing::NextAdmission)
         );
         let restart: Vec<&str> = changes.restart.iter().map(|change| change.field).collect();
-        assert_eq!(restart, vec!["workspace.mode", "drag-preview.enabled"]);
+        assert_eq!(restart, vec!["workspace.mode"]);
         assert!(
             changes
                 .restart

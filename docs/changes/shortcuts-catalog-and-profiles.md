@@ -21,13 +21,22 @@ Authority and related records:
 
 `crates/tiler-core/Cargo.toml` carries zero runtime dependencies (`[dependencies]`
 is empty) and enforces `#![forbid(unsafe_code)]`. All types in
-`crates/tiler-core/src/shortcuts.rs` (or `crates/tiler-core/src/shortcuts/`
-submodules if kept below the 1,500-line soft cap) remain pure `std`-only safe
-Rust with deterministic string token codecs (`as_str` / `parse`).
+`crates/tiler-core/src/shortcuts/` remain pure `std`-only safe Rust with
+deterministic string token codecs (`as_str` / `parse`).
 
 `serde` derives, JSON v2 persistence, KConfig/GSettings codecs, and
 `ShortcutHostBackend` live in `crates/tiler-settings/` (also
 `#![forbid(unsafe_code)]`), consuming `tiler-core::shortcuts` directly.
+Concrete host identity, display labels, capability tables, static conflict
+rules, and fallback reservations live in `tiler-settings`. The core resolver
+receives those facts as data and makes the binding decisions once.
+Each host supplies the values through `tiler_settings::shortcuts::HostPlatform`.
+
+Wave 1 resolver verification: the targeted Rust suite covers the moved host
+tables and display labels, physical conflict matching across all primary
+roles, invalid overrides, action-scoped conflict reports, and advisory
+warnings on approved fallbacks. This verifies resolution, not native Apply
+or adapter adoption.
 
 ### 1.2 Complete `ActionId` Catalog and 0.1 Platform Coverage
 
@@ -208,15 +217,12 @@ Note on upstream Tier-1 actions deliberately **excluded** from `ActionId` in 0.1
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogicalModifier {
-    /// Tiler primary modifier: Super/Meta on Linux, Win on Windows,
-    /// user-selected Control (default) / Command / Option on macOS.
+    /// The tiler's primary logical modifier.
     Primary,
-    Shift,
-    Alt,
-    /// Secondary/auxiliary chord modifier (workspace/output arms).
-    /// Resolves to physical Ctrl on Linux/Windows and macOS Command-primary,
-    /// and to physical Command when macOS Primary == Control.
+    /// The auxiliary logical modifier used in workspace and output chords.
     Ctrl,
+    Alt,
+    Shift,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -276,7 +282,7 @@ selected, `Logical::Ctrl` -> physical `Command` matches
 `crates/tiler-macos/src/input_policy.rs:185-190` (`aux_flag_for(Ctrl) == COMMAND`)
 and `crates/tiler-macos/src/workspace_input.rs:29-34` chord-for-chord!
 
-Display formatting (`Chord::format_for_host`):
+Display formatting (`Chord::format_with_labels` takes `ModifierLabels`):
 - **Canonical storage format** (platform-independent): `Primary+Ctrl+Shift+H`
   (fixed modifier order: `Primary`, `Ctrl`, `Alt`, `Shift`, then key token).
 - **UI display format**: always resolves through `PrimaryModifierRole` and host
@@ -325,14 +331,15 @@ pub enum KeyCode {
 }
 ```
 
-Hard invariants enforced by `KeyCode` and `Chord::parse`:
+Hard invariants enforced by `KeyCode`, `Chord::parse`, and `Chord::validate`:
 1. Shifted US digit symbols (`!`, `@`, `#`, `$`, `%`, `^`, `&`, `*`, `(`, `)`)
    do **not** exist in `KeyCode`. `Chord::parse` rejects them with a clear error
    pointing to `Shift+1..0`.
 2. `Chord` requires at least one non-Shift modifier (`primary || ctrl || alt`)
    for ordinary keys (letters, digits, punctuation, Space, Return, Tab) so a
-   user cannot accidentally swallow plain typing; `F1..F24` and `Print`-class
-   keys may be bound bare if explicitly rebound by the user.
+   user cannot accidentally swallow plain typing; only `F1..F24` may be bound
+   bare, and only by explicit user rebinding (User 2026-12-05). Another bare
+   key needs its own `KeyCode` token and a recorded decision.
 3. Canonical key tokens: `"1".."9"`, `"0"`, `"A".."Z"`, `"Left"`, `"Down"`,
    `"Up"`, `"Right"`, `"Tab"`, `"Return"` (accepts `"Enter"` alias on parse),
    `"Space"`, `"Escape"` (accepts `"Esc"`), `"F1".."F24"`, `"Minus"`, `"Equal"`,
@@ -376,19 +383,18 @@ pub type ShortcutOverrides = std::collections::BTreeMap<ActionId, Vec<Chord>>;
 ```
 
 Resolution pipeline (pure function in `tiler-core::shortcuts`):
-1. Start from `profile_defaults(profile, action) -> &'static [Chord]`.
-2. Filter out actions unsupported by the host (`!capabilities.supports(action)`).
-3. If `overrides.contains_key(&action)`: use `overrides[&action]` verbatim (user
-   override always wins over profile and `ConflictMode`).
-4. Otherwise, if `conflict_mode == ConflictMode::KeepOs`: for each default chord
-   of `action`, query the host conflict policy (`HostConflictPolicy::for_chord(chord)`):
-   - If the host supplies an approved safe fallback chord (e.g. Windows Xbox
-     `Win+G -> Win+Ctrl+G`, `Win+F11 -> Win+Ctrl+F11`), substitute it only if
-     the fallback is not already claimed by another active action.
-   - Else if the chord has a known or live host conflict, drop that chord only
-     (preserving non-conflicting sibling chords on the same action! For example,
-     on macOS `Control`-primary `KeepOs`, `FocusLeft` drops `Ctrl+Left` while
-     keeping `Ctrl+H`!).
+1. Reject invalid programmatic override chords with `ResolveError::InvalidChord`.
+2. Filter out unsupported actions (`!capabilities.supports(action)`).
+3. For supported actions, preserve explicit overrides and report conflicts.
+   For actions without an override, use `profile_defaults(profile, action)`
+   unless the host lists the action in `default_unbound_actions`.
+4. Match `ResolveRequest` static rules by the chord's physical modifiers
+   (`primary_role.resolve(chord.modifiers)`) and portable key. Under `KeepOs`,
+   drop conflicting defaults per chord, preserving non-conflicting siblings.
+   For example, macOS Control-primary `KeepOs` drops `Ctrl+Left` for
+   `FocusLeft` but keeps `Ctrl+H`. Use an approved fallback only when no
+   active action claims it and host reservations, static policy, and live
+   evidence permit it. Report warnings on bindings that remain.
 5. Run `detect_duplicates(&resolved) -> Vec<DuplicateConflict>` over physical
    chords (after `PrimaryModifierRole::resolve`). Any duplicate blocks Apply and
    is surfaced inline in `omnitiler-settings` with `[Swap] [Cancel]`.
@@ -570,7 +576,7 @@ chords on the same action) and applying ONLY approved safe fallbacks:
 | **KDE Plasma** | `Meta+L` (Lock Session), `Meta+G` (Grid View), `Meta+M` (Krohnkite/Monocle if present), `Meta+Arrows` (Quick Tile), `Meta+Shift+Left/Right` (Prev/Next Screen), `Meta+Alt+K/L` (Keyboard Layout Switcher), `Meta+Alt+Arrows` (Switch Window), `Meta+Ctrl+Arrows` / `Meta+Ctrl+Shift+Arrows` (Switch/Move Desktop), plus Hyprland/Sway collisions: `Meta+V` (Klipper), `Meta+E` (Dolphin), `Meta+Q` (Activity Switcher), plus any live KGlobalAccel collision discovered at probe time. | Drop colliding chords only (no invented replacements; e.g., `FocusLeft` keeps `Meta+H` while dropping `Meta+Left`). Never relocates `Lock Session`. |
 | **GNOME (Mutter)** | `Super+L` (`screensaver`), `Super+H` (`minimize`), `Super+M`/`Super+V` (`toggle-message-tray`), `Super+Arrows` (`toggle-tiled-*`/`maximize`/`unmaximize`), `Super+Shift+Arrows` (`move-to-monitor-*`), `Super+1..9` (`switch-to-application-1..9`), `Super+Shift+Space` (`switch-input-source-backward`), `Super+Ctrl+Arrows` / `Super+Ctrl+Shift+Arrows` (if bound in distro overlays), plus any live GSettings collision in `org.gnome.{mutter,desktop.wm,shell}.keybindings` and `media-keys`. | Drop colliding chords only; zero GSettings mutations to GNOME schemas. Note: `Super+L` (`screensaver`) is never overridden even under `OverrideOs` unless a future explicit opt-in is approved (per `phase-5-gnome-plan.md:301`). |
 | **Windows 11** | `Win+H/J/K/L`, `Win+Arrows`, `Win+Shift+Arrows`, `Win+M`, `Win+O`, `Win+Y`, `Win+B`, `Win+T`, `Win+1..0`, `Win+Shift+1..0`, `Win+Ctrl+Left/Right`; Xbox: `Win+G` (Game Bar), `Win+F11` (Xbox mode); Hyprland/Sway additions: `Win+V` (Clipboard History), `Win+F` (Feedback Hub), `Win+E` (File Explorer), `Win+Q` (Search), `Win+Shift+Space` (Input Language). (`Win+Alt+*`, `Win+Ctrl+Shift+*`, `Win+Ctrl+Alt+*`, `Win+Return` are unverified -> kept under both modes.) | Approved `+Ctrl` safe fallbacks (`DA.3`, `reference-and-shortcuts.md:82`): `Win+G -> Win+Ctrl+G`, `Win+F11 -> Win+Ctrl+F11`, `Win+V -> Win+Ctrl+V`, `Win+F -> Win+Ctrl+F`, `Win+E -> Win+Ctrl+E`, `Win+Q -> Win+Ctrl+Q`, and `Win+Shift+Space -> Win+Ctrl+Shift+Space` (applied only when unused by another active action; never using Windows-reserved `Win+Ctrl+Left/Right/D`). All other documented conflicts are disabled. Unshifted `Win+L` stays opt-in (`allow_win_l`) under both modes, with explicit UI warnings on the `Override OS` toggle and OS-locked rows (`DA.3`). |
-| **macOS** | Under `Primary = Control` (default): `Ctrl+Arrows` (Mission Control) and `Ctrl+1..0` (Switch to Desktop N). Under `Primary = Command` / `Option`: no repo-established system hotkey table is disabled automatically (app conflicts like `Cmd+Q`/`Cmd+H`/`Cmd+M` are surfaced as advisory notes, not silently dropped, matching `input_policy.rs:125-128`). | Drop `Ctrl+Arrows` and `Ctrl+1..0` only (keeps `Ctrl+H/J/K/L`, `Ctrl+Shift+Arrows`, `Ctrl+Shift+1..0`, `Ctrl+Alt+*`, and `Ctrl+Cmd+*` auxiliary workspace chords). |
+| **macOS** | Physical `Ctrl+Arrows` (Mission Control), `Ctrl+1..0` (Switch to Desktop N), and application chords `Cmd+Q`/`Cmd+H`/`Cmd+M` match under all offered primary roles. | Drop defaults that map to those physical Control chords, preserving non-conflicting siblings. The Command application chords remain advisory; keep explicit overrides and report their conflicts. |
 
 ---
 
@@ -800,7 +806,9 @@ leaks into `tiler-core` or `tiler-settings-ui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutHostCapabilities {
     pub supported_actions: BTreeSet<ActionId>,
-    /// Allowed PrimaryModifierRole values (only macOS offers >1).
+    /// Supported actions with no inherited profile bindings.
+    pub default_unbound_actions: BTreeSet<ActionId>,
+    /// Allowed PrimaryModifierRole values from the backend.
     pub allowed_primary_roles: Vec<PrimaryModifierRole>,
     pub default_primary_role: PrimaryModifierRole,
     /// True if overriding host shortcuts requires explicit Apply/Confirm
@@ -967,7 +975,7 @@ pub trait ShortcutHostBackend: Send + Sync {
 ## 5. Approved Decisions (2026-12-02)
 
 All Deep-Dive A product decisions are resolved and approved for Wave 1
-implementation of `crates/tiler-core/src/shortcuts.rs`:
+implementation of the shared shortcuts catalog:
 
 - **`DA.1` -- Authentic `Hyprland v0.56.2` (`Focus*` vs `ToggleOrientation`)**:
   Bind `Focus*` to `Primary+Arrows` only, `Move*` to `Primary+Shift+Arrows`,

@@ -451,72 +451,105 @@ fn shifted_digit_is_positional_not_a_symbol() {
     assert_eq!(chord.key.class(), KeyClass::Positional);
     assert_eq!(chord.to_string(), "Primary+Shift+1");
     assert_eq!(
-        chord.format_for_host(HostPlatform::Kde, PrimaryModifierRole::Super),
-        "Meta+Shift+1"
+        chord.format_with_labels(labels(), PrimaryModifierRole::Super),
+        "Mod+Shift+1"
+    );
+}
+
+fn labels() -> ModifierLabels {
+    ModifierLabels {
+        super_or_cmd: "Mod",
+        ctrl: "Ctrl",
+        alt_or_opt: "Alt",
+        shift: "Shift",
+    }
+}
+
+#[test]
+fn label_formatting_resolves_roles_in_canonical_order() {
+    let tab = chord("Primary+Ctrl+Alt+Shift+Tab");
+    assert_eq!(
+        tab.format_with_labels(labels(), PrimaryModifierRole::Super),
+        "Mod+Ctrl+Alt+Shift+Tab"
     );
     assert_eq!(
-        chord.format_for_host(HostPlatform::Windows, PrimaryModifierRole::Super),
-        "Win+Shift+1"
+        tab.format_with_labels(labels(), PrimaryModifierRole::Control),
+        "Ctrl+Mod+Alt+Shift+Tab"
+    );
+    assert_eq!(
+        tab.format_with_labels(labels(), PrimaryModifierRole::Command),
+        "Mod+Ctrl+Alt+Shift+Tab"
+    );
+    assert_eq!(
+        tab.format_with_labels(labels(), PrimaryModifierRole::Option),
+        "Alt+Ctrl+Mod+Shift+Tab"
+    );
+    assert_eq!(
+        chord("Primary+Ctrl+Tab").format_with_labels(labels(), PrimaryModifierRole::Control),
+        "Ctrl+Mod+Tab",
+        "logical slots must never collapse to one physical slot"
+    );
+    assert_eq!(
+        chord("Primary+Alt+H").format_with_labels(labels(), PrimaryModifierRole::Control),
+        "Ctrl+Alt+H"
+    );
+    assert_eq!(
+        chord("Primary+Ctrl+Alt+H").format_with_labels(labels(), PrimaryModifierRole::Option),
+        "Alt+Ctrl+Mod+H"
+    );
+    assert_eq!(
+        chord("Primary+H").format_with_labels(labels(), PrimaryModifierRole::Super),
+        "Mod+H"
+    );
+    assert_eq!(
+        chord("Shift+F1").format_with_labels(labels(), PrimaryModifierRole::Super),
+        "Shift+F1"
+    );
+    assert_eq!(
+        chord("F1").format_with_labels(labels(), PrimaryModifierRole::Super),
+        "F1"
     );
 }
 
 #[test]
-fn host_formatting_resolves_role_and_host_names() {
-    let tab = chord("Primary+Ctrl+Alt+Shift+Tab");
+fn new_and_validate_enforce_the_non_function_modifier_invariant() {
     assert_eq!(
-        tab.format_for_host(HostPlatform::Kde, PrimaryModifierRole::Super),
-        "Meta+Ctrl+Alt+Shift+Tab"
+        Chord::new(ModifierMask::EMPTY, KeyCode::KeyA),
+        Err(ChordParseError::RequiresModifier(KeyCode::KeyA))
     );
     assert_eq!(
-        tab.format_for_host(HostPlatform::Gnome, PrimaryModifierRole::Super),
-        "Super+Ctrl+Alt+Shift+Tab"
+        Chord::new(
+            ModifierMask {
+                shift: true,
+                ..ModifierMask::EMPTY
+            },
+            KeyCode::KeyA,
+        ),
+        Err(ChordParseError::RequiresModifier(KeyCode::KeyA))
     );
     assert_eq!(
-        tab.format_for_host(HostPlatform::Windows, PrimaryModifierRole::Super),
-        "Win+Ctrl+Alt+Shift+Tab"
+        Chord::new(ModifierMask::EMPTY, KeyCode::F1),
+        Ok(chord("F1"))
     );
     assert_eq!(
-        tab.format_for_host(HostPlatform::MacOs, PrimaryModifierRole::Super),
-        "Cmd+Ctrl+Opt+Shift+Tab"
+        Chord::new(
+            ModifierMask {
+                primary: true,
+                ..ModifierMask::EMPTY
+            },
+            KeyCode::KeyA,
+        ),
+        Ok(chord("Primary+A"))
     );
+    let bare = chord("F1");
+    assert_eq!(bare.validate(), Ok(()));
+    let invalid = Chord {
+        modifiers: ModifierMask::EMPTY,
+        key: KeyCode::KeyA,
+    };
     assert_eq!(
-        tab.format_for_host(HostPlatform::MacOs, PrimaryModifierRole::Control),
-        "Ctrl+Cmd+Opt+Shift+Tab"
-    );
-    assert_eq!(
-        tab.format_for_host(HostPlatform::MacOs, PrimaryModifierRole::Command),
-        "Cmd+Ctrl+Opt+Shift+Tab"
-    );
-    assert_eq!(
-        tab.format_for_host(HostPlatform::MacOs, PrimaryModifierRole::Option),
-        "Opt+Ctrl+Cmd+Shift+Tab"
-    );
-    assert_eq!(
-        chord("Primary+Ctrl+Tab")
-            .format_for_host(HostPlatform::MacOs, PrimaryModifierRole::Control),
-        "Ctrl+Cmd+Tab",
-        "must never render Primary+Ctrl on macOS"
-    );
-    assert_eq!(
-        chord("Primary+Alt+H").format_for_host(HostPlatform::MacOs, PrimaryModifierRole::Control),
-        "Ctrl+Opt+H"
-    );
-    assert_eq!(
-        chord("Primary+Ctrl+Alt+H")
-            .format_for_host(HostPlatform::MacOs, PrimaryModifierRole::Option),
-        "Opt+Ctrl+Cmd+H"
-    );
-    assert_eq!(
-        chord("Primary+H").format_for_host(HostPlatform::Kde, PrimaryModifierRole::Super),
-        "Meta+H"
-    );
-    assert_eq!(
-        chord("Shift+F1").format_for_host(HostPlatform::Windows, PrimaryModifierRole::Super),
-        "Shift+F1"
-    );
-    assert_eq!(
-        chord("F1").format_for_host(HostPlatform::Gnome, PrimaryModifierRole::Super),
-        "F1"
+        invalid.validate(),
+        Err(ChordParseError::RequiresModifier(KeyCode::KeyA))
     );
 }
 
@@ -544,4 +577,18 @@ fn errors_explain_the_repair() {
     let unknown = Chord::parse("Primary+Whatever").unwrap_err();
     assert!(unknown.to_string().contains("Whatever"));
     assert!(unknown.to_string().contains("modifier or key"));
+}
+
+#[test]
+fn logical_modifier_ord_follows_canonical_order() {
+    let mut modifiers = [
+        LogicalModifier::Shift,
+        LogicalModifier::Alt,
+        LogicalModifier::Ctrl,
+        LogicalModifier::Primary,
+    ];
+    modifiers.sort();
+    assert_eq!(modifiers, LogicalModifier::ALL);
+    assert!(LogicalModifier::Ctrl < LogicalModifier::Alt);
+    assert!(LogicalModifier::Alt < LogicalModifier::Shift);
 }

@@ -4,9 +4,9 @@
 //! Canonical storage is platform independent: modifiers are written in the
 //! fixed order `Primary`, `Ctrl`, `Alt`, `Shift`, followed by one key token,
 //! for example `Primary+Ctrl+Shift+H`. Host display names are derived only
-//! when formatting for a UI, through [`PrimaryModifierRole`] and
-//! [`HostPlatform`]; the stored chord never contains `Meta`, `Super`, `Win`,
-//! `Cmd`, or a shifted US symbol such as `!`.
+//! when formatting for a UI, through [`PrimaryModifierRole`] and the
+//! host-supplied [`ModifierLabels`]; the stored chord never contains a host
+//! modifier name or a shifted US symbol such as `!`.
 //!
 //! Top-row digits are positional (`Shift+1` is Shift plus the first top-row
 //! key on every layout). Letters are mnemonic and base punctuation is the
@@ -20,15 +20,15 @@ use std::str::FromStr;
 /// with [`PrimaryModifierRole`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogicalModifier {
-    /// Tiler primary modifier: Super/Meta on Linux, Win on Windows,
-    /// user-selected Control (default) / Command / Option on macOS.
+    /// The host's principal command modifier slot; adapters map it through
+    /// [`PrimaryModifierRole`].
     Primary,
-    Shift,
-    Alt,
-    /// Secondary/auxiliary chord modifier (workspace/output arms).
-    /// Resolves to physical Ctrl on Linux/Windows and macOS Command-primary,
-    /// and to physical Command when macOS Primary == Control.
+    /// Secondary/auxiliary chord modifier (workspace/output arms). Resolves to
+    /// physical Ctrl unless the selected role assigns the Ctrl slot to the
+    /// host's principal command modifier.
     Ctrl,
+    Alt,
+    Shift,
 }
 
 impl LogicalModifier {
@@ -47,8 +47,7 @@ impl LogicalModifier {
     }
 
     /// Parse a modifier token case-insensitively. Only the canonical logical
-    /// names are accepted; host names such as `Meta` or `Win` are not storage
-    /// tokens.
+    /// names are accepted; host modifier names are not storage tokens.
     #[must_use]
     pub fn from_token(token: &str) -> Option<Self> {
         Self::ALL
@@ -121,8 +120,8 @@ impl ModifierMask {
 }
 
 /// Physical modifier state after resolving a [`ModifierMask`] through a
-/// [`PrimaryModifierRole`]. The fields are the four host modifier categories;
-/// platform names (`Meta`/`Super`/`Win`, `Alt`/`Opt`, `Cmd`) are presentation.
+/// [`PrimaryModifierRole`]. The fields are the four physical modifier
+/// categories; host-specific names are presentation.
 ///
 /// Ordered so callers can use it as part of a physical duplicate key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -149,21 +148,24 @@ impl PhysicalModifiers {
     }
 }
 
-/// Host-level mapping of [`LogicalModifier::Primary`] onto a physical OS
-/// modifier.
+/// Mapping of the logical modifier slots onto the four physical modifier
+/// categories for one host policy.
 ///
 /// Each role is a permutation of the four logical modifiers onto the four
 /// physical categories, so distinct logical chords never collapse onto one
 /// physical chord and a recorded physical chord maps uniquely back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PrimaryModifierRole {
-    /// KDE (Meta), GNOME (Super), Windows (Win).
+    /// Primary and Ctrl occupy the command and Ctrl categories respectively.
     Super,
-    /// macOS default: Primary = Control, logical Ctrl = Command.
+    /// Primary occupies physical Ctrl; logical Ctrl occupies the command
+    /// category.
     Control,
-    /// macOS opt-in: Primary = Command, logical Ctrl = Control.
+    /// Same physical mapping as [`Self::Super`]; an explicit token for hosts
+    /// that expose both mappings.
     Command,
-    /// macOS opt-in: Primary = Option, logical Alt = Command.
+    /// Primary occupies physical Alt; logical Alt occupies the command
+    /// category.
     Option,
 }
 
@@ -296,35 +298,28 @@ impl PhysicalModifiers {
     }
 }
 
-/// Host that supplies shortcut policy and native modifier names.
+/// Host-supplied display names for the four physical modifier categories.
 ///
-/// The resolver uses this to choose host conflict behavior and allowed primary
-/// roles; chord display uses it for native modifier labels. It is not a
-/// chord-storage token: canonical grammar never contains host names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HostPlatform {
-    /// KDE Plasma: `Meta`, `Ctrl`, `Alt`, `Shift`.
-    Kde,
-    /// GNOME: `Super`, `Ctrl`, `Alt`, `Shift`.
-    Gnome,
-    /// Windows: `Win`, `Ctrl`, `Alt`, `Shift`.
-    Windows,
-    /// macOS: `Cmd`, `Ctrl`, `Opt`, `Shift`.
-    MacOs,
+/// The host adapter owns these strings; `tiler-core` only maps a logical
+/// chord through [`PrimaryModifierRole`] and picks the matching label. A
+/// stored chord never contains these names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModifierLabels {
+    /// Host UI name for the command modifier category.
+    pub super_or_cmd: &'static str,
+    pub ctrl: &'static str,
+    /// Host UI name for the Alt category.
+    pub alt_or_opt: &'static str,
+    pub shift: &'static str,
 }
 
-impl HostPlatform {
-    /// UI name for one physical modifier category on this host.
-    const fn modifier_label(self, kind: PhysicalModifierKind) -> &'static str {
-        match (self, kind) {
-            (_, PhysicalModifierKind::Shift) => "Shift",
-            (_, PhysicalModifierKind::Ctrl) => "Ctrl",
-            (Self::MacOs, PhysicalModifierKind::SuperOrCmd) => "Cmd",
-            (Self::MacOs, PhysicalModifierKind::AltOrOpt) => "Opt",
-            (Self::Kde, PhysicalModifierKind::SuperOrCmd) => "Meta",
-            (Self::Gnome, PhysicalModifierKind::SuperOrCmd) => "Super",
-            (Self::Windows, PhysicalModifierKind::SuperOrCmd) => "Win",
-            (Self::Kde | Self::Gnome | Self::Windows, PhysicalModifierKind::AltOrOpt) => "Alt",
+impl ModifierLabels {
+    const fn for_kind(self, kind: PhysicalModifierKind) -> &'static str {
+        match kind {
+            PhysicalModifierKind::SuperOrCmd => self.super_or_cmd,
+            PhysicalModifierKind::Ctrl => self.ctrl,
+            PhysicalModifierKind::AltOrOpt => self.alt_or_opt,
+            PhysicalModifierKind::Shift => self.shift,
         }
     }
 }
@@ -537,6 +532,16 @@ fn shifted_digit_symbol(token: &str) -> Option<char> {
         .find(|candidate| *candidate == symbol)
 }
 
+/// One physical chord: physical modifier state plus one key.
+///
+/// Host policy supplies static rules and reserved fallback targets in this
+/// form, so matching is independent of the logical-to-physical role mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysicalChord {
+    pub modifiers: PhysicalModifiers,
+    pub key: KeyCode,
+}
+
 /// One logical chord: modifiers plus exactly one key. `Shift+1` is the first
 /// top-row key with Shift, not the `!` symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -588,10 +593,30 @@ impl Chord {
             }
         }
         let key = key.ok_or(ChordParseError::MissingKey)?;
-        if !key.is_function_key() && !(modifiers.primary || modifiers.ctrl || modifiers.alt) {
-            return Err(ChordParseError::RequiresModifier(key));
+        Self::new(modifiers, key)
+    }
+
+    /// Build a chord from programmatic parts, enforcing the same invariant as
+    /// parsing.
+    ///
+    /// Function keys may be bare; every other key requires `Primary`, `Ctrl`,
+    /// or `Alt`, so a bare letter or `Shift+letter` cannot swallow ordinary
+    /// typing.
+    pub fn new(modifiers: ModifierMask, key: KeyCode) -> Result<Self, ChordParseError> {
+        let chord = Self { modifiers, key };
+        chord.validate()?;
+        Ok(chord)
+    }
+
+    /// Validate the non-function modifier invariant for an already-built
+    /// chord.
+    pub fn validate(self) -> Result<(), ChordParseError> {
+        if !self.key.is_function_key()
+            && !(self.modifiers.primary || self.modifiers.ctrl || self.modifiers.alt)
+        {
+            return Err(ChordParseError::RequiresModifier(self.key));
         }
-        Ok(Self { modifiers, key })
+        Ok(())
     }
 
     /// Canonical platform-independent storage text.
@@ -600,17 +625,17 @@ impl Chord {
         self.to_string()
     }
 
-    /// UI text with this host's physical modifier names, resolving the logical
-    /// `Primary`/`Ctrl` slots through `role`. Modifier order stays canonical
-    /// logical order (`Primary`, `Ctrl`, `Alt`, `Shift`).
+    /// UI text with host-supplied physical modifier names, resolving the
+    /// logical `Primary`/`Ctrl` slots through `role`. Modifier order stays
+    /// canonical logical order (`Primary`, `Ctrl`, `Alt`, `Shift`).
     #[must_use]
-    pub fn format_for_host(self, host: HostPlatform, role: PrimaryModifierRole) -> String {
+    pub fn format_with_labels(self, labels: ModifierLabels, role: PrimaryModifierRole) -> String {
         let mut text = String::new();
         for logical in self.modifiers.present() {
             if !text.is_empty() {
                 text.push('+');
             }
-            text.push_str(host.modifier_label(role.physical_kind(logical)));
+            text.push_str(labels.for_kind(role.physical_kind(logical)));
         }
         if !text.is_empty() {
             text.push('+');

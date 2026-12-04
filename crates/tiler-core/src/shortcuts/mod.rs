@@ -23,12 +23,12 @@ mod resolve;
 
 pub use actions::{ActionCategory, ActionId, ActionMeta};
 pub use chord::{
-    Chord, ChordParseError, HostPlatform, KeyClass, KeyCode, LogicalModifier, ModifierMask,
-    PhysicalModifiers, PrimaryModifierRole, PrimaryModifierRoleParseError,
+    Chord, ChordParseError, KeyClass, KeyCode, LogicalModifier, ModifierLabels, ModifierMask,
+    PhysicalChord, PhysicalModifiers, PrimaryModifierRole, PrimaryModifierRoleParseError,
 };
 pub use profiles::{ShortcutProfile, profile_defaults};
 pub use resolve::{
-    ConflictMode, ConflictReport, ConflictSeverity, DuplicateConflict, HostConflict, ResolveError,
-    ResolveRequest, ResolvedKeymap, ShortcutHostCapabilities, ShortcutOverrides, detect_duplicates,
-    host_capabilities, host_supports_action, resolve_keymap, suppresses_profile_default,
+    ConflictMode, ConflictReport, ConflictSeverity, DuplicateConflict, HostConflict, KeepOsPolicy,
+    ResolveError, ResolveRequest, ResolvedKeymap, ShortcutHostCapabilities, ShortcutOverrides,
+    StaticConflictRule, detect_duplicates, resolve_keymap,
 };

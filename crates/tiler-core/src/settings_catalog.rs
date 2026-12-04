@@ -323,7 +323,7 @@ pub const MAX_CATALOG_UNDERLAY_EXTENSION: f64 = 32.0;
 /// Default drag-preview flag: retains the existing accepted default.
 pub const DEFAULT_CATALOG_DRAG_PREVIEW_ENABLED: bool = true;
 /// Default drag-preview fill: retains the existing accepted `#aarrggbb`
-/// default (alpha `0x40` over the accent blue, KDE parity).
+/// default (alpha `0x40` over the accent blue).
 pub const DEFAULT_CATALOG_DRAG_PREVIEW_COLOR: &str = "#402a82da";
 /// Default pager highlight color: retains the existing accepted default.
 pub const DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR: &str = "#2a82da";
@@ -839,8 +839,8 @@ pub const ALL_FIELDS: &[FieldDef] = &[
         min_float: None,
         max_float: None,
         options: &[],
-        timing: Timing::Restart,
-        timing_help: "Saved immediately; the running owner keeps its startup value until restart. macOS exposes this switch today.",
+        timing: Timing::Live,
+        timing_help: "Applies live without restart.",
         bounds_reason: "Boolean field; no numeric bound.",
     },
     FieldDef {
@@ -856,7 +856,7 @@ pub const ALL_FIELDS: &[FieldDef] = &[
         max_float: None,
         options: &[],
         timing: Timing::Live,
-        timing_help: "Applies live without restart in KDE; macOS resolves the drag preview at startup and keeps that value until restart.",
+        timing_help: "Applies live without restart.",
         bounds_reason: "Fixed #aarrggbb grammar; malformed colors refuse instead of guessing.",
     },
     FieldDef {
@@ -872,7 +872,7 @@ pub const ALL_FIELDS: &[FieldDef] = &[
         max_float: None,
         options: &[],
         timing: Timing::Live,
-        timing_help: "Applies live on Windows; macOS reads pager preferences only at startup.",
+        timing_help: "Applies live without restart.",
         bounds_reason: "Fixed #rrggbb grammar; malformed colors refuse instead of guessing.",
     },
     FieldDef {
@@ -888,7 +888,7 @@ pub const ALL_FIELDS: &[FieldDef] = &[
         max_float: None,
         options: &[],
         timing: Timing::Live,
-        timing_help: "Applies live on Windows; macOS reads pager preferences only at startup.",
+        timing_help: "Applies live without restart.",
         bounds_reason: "Boolean field; no numeric bound.",
     },
 ];
@@ -1142,6 +1142,20 @@ mod tests {
             validate_field_value(argb, &SettingValue::Text("#808080")),
             Validity::Invalid("needs #aarrggbb")
         );
+    }
+
+    #[test]
+    fn shared_appearance_preferences_use_live_timing() {
+        for id in [
+            FIELD_DRAG_PREVIEW_ENABLED,
+            FIELD_DRAG_PREVIEW_COLOR,
+            FIELD_PAGER_HIGHLIGHT_COLOR,
+            FIELD_PAGER_HIGHLIGHT_USE_THEME,
+        ] {
+            let field = find_field(id).expect("appearance field");
+            assert_eq!(field.timing, Timing::Live, "{id}");
+            assert_eq!(field.timing_help, "Applies live without restart.", "{id}");
+        }
     }
 
     #[test]
