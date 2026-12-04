@@ -15,8 +15,8 @@
 #       VERSION                      <VERSION> (e.g. 0.1.0)
 #       SOURCE_REV                   full commit SHA of the tag
 #   - The tag must already carry the committed generated union notice at
-#     root THIRD-PARTY-NOTICES (both shipping Rust roots, Linux
-#     x86_64/aarch64); the Rust-bearing distro and Nix outputs install that
+#     root THIRD-PARTY-NOTICES (declared shipping roots and targets);
+#     the Rust-bearing distro and Nix outputs install that
 #     same file, so the build fails closed when the tag lacks it.
 #   - The tarball is deterministic for a given tag (sorted entries, commit-time
 #     mtimes, numeric 0:0 ownership, gzip -n), so rebuilds hash identically.
@@ -31,12 +31,17 @@
 #         scripts/build-kpackage.sh skips its npm build step when
 #         OMNITILER_PREBUILT_BUNDLE=1.
 #   - Build identity: the tag must be vX.Y.Z and match kwin/package.json plus
-#     every workspace crate version. The baked SOURCE_REV is the tag commit
-#     SHA, never the tag name: kwin/src/world-entry.ts `resolveSourceRev`
-#     only accepts 40/64 lowercase hex and falls back to local-dev otherwise.
+#     every non-fixture workspace member version (including source-release
+#     tools such as tiler-kde-settings-exporter). Members and roles come from
+#     the extracted tagged tree via `cargo metadata --no-deps --frozen` and
+#     [package.metadata.omnitiler]; fixture-only crates are version-exempt but
+#     still packaged. The baked SOURCE_REV is the tag commit SHA, never the tag
+#     name: kwin/src/world-entry.ts `resolveSourceRev` only accepts 40/64
+#     lowercase hex and falls back to local-dev otherwise.
 set -euo pipefail
 
-REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 usage() {
   printf 'usage: build-source-archive.sh --tag <vX.Y.Z> [--output-dir <dir>]\n' >&2
@@ -78,7 +83,7 @@ done
 VERSION="${TAG#v}"
 TAG_REF="refs/tags/$TAG"
 
-for tool in git tar gzip sha256sum; do
+for tool in git tar gzip sha256sum node cargo; do
   command -v -- "$tool" >/dev/null 2>&1 || die "required tool '$tool' not found in PATH"
 done
 
@@ -86,19 +91,11 @@ TAG_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$TAG_REF^{commit}" 2>
   || die "tag '$TAG' does not exist in this repository"
 [[ "$TAG_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || die "tag commit SHA is malformed"
 
-# Version identity is checked against the tagged source, never the worktree.
-tagged_version() {
-  git -C "$REPO_ROOT" show "$TAG_REF:$1" 2>/dev/null || die "tagged source has no $1"
-}
-NPM_VERSION="$(tagged_version kwin/package.json | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{const v=JSON.parse(d).version;if(typeof v!=='string')process.exit(1);process.stdout.write(v)}catch{process.exit(1)}})")" \
-  || die "tagged kwin/package.json has no usable version"
-[[ "$NPM_VERSION" == "$VERSION" ]] \
-  || die "tagged kwin/package.json version $NPM_VERSION does not match tag $TAG"
-for member in tiler-core tiler-protocol tiler-broker tiler-log tiler-settings omnitiler tiler-windows tiler-macos tiler-kde-settings-exporter; do
-  CRATE_VERSION="$(tagged_version "crates/$member/Cargo.toml" | grep -E '^version = "' | head -n 1 | sed -E 's/^version = "(.*)"$/\1/')"
-  [[ "$CRATE_VERSION" == "$VERSION" ]] \
-    || die "tagged crates/$member/Cargo.toml version '${CRATE_VERSION:-missing}' does not match tag $TAG"
-done
+# Classification is invoked from this checkout so older tags do not need to
+# carry the helper; it reads only the extracted tagged tree.
+WORKSPACE_CRATES_HELPER="$SCRIPT_DIR/workspace-crates.mjs"
+[[ -f "$WORKSPACE_CRATES_HELPER" ]] \
+  || die "missing workspace crate helper: $WORKSPACE_CRATES_HELPER"
 
 mkdir -p -- "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd -- "$OUTPUT_DIR" && pwd -P)"
@@ -165,8 +162,26 @@ git -C "$REPO_ROOT" archive --format=tar --prefix="$TOP_DIR/" "$TAG_REF" | tar -
 [[ -f "$TREE/THIRD-PARTY-NOTICES" && ! -L "$TREE/THIRD-PARTY-NOTICES" ]] \
   || die "tagged source is missing root THIRD-PARTY-NOTICES (commit the generated union file before tagging)"
 
+# Version identity is checked against the extracted tagged tree, never the
+# worktree. Fixture-only crates are excluded; product crates (including
+# target-less shared libraries) and source-release tools must match the tag.
+NPM_VERSION="$(node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{const v=JSON.parse(d).version;if(typeof v!=='string')process.exit(1);process.stdout.write(v)}catch{process.exit(1)}})" < "$TREE/kwin/package.json")" \
+  || die "tagged kwin/package.json has no usable version"
+[[ "$NPM_VERSION" == "$VERSION" ]] \
+  || die "tagged kwin/package.json version $NPM_VERSION does not match tag $TAG"
+ARCHIVE_CRATES_LIST="$TMP_ROOT/archive-crates.tsv"
+node "$WORKSPACE_CRATES_HELPER" archive "$TREE" > "$ARCHIVE_CRATES_LIST" \
+  || die "could not discover workspace crate versions in tagged source"
+[[ -s "$ARCHIVE_CRATES_LIST" ]] \
+  || die "tagged source has no non-fixture workspace crates"
+while IFS=$'\t' read -r member crate_version; do
+  [[ -n "$member" && -n "$crate_version" ]] \
+    || die "tagged workspace crate list is malformed"
+  [[ "$crate_version" == "$VERSION" ]] \
+    || die "tagged workspace crate '$member' version '$crate_version' does not match tag $TAG"
+done < "$ARCHIVE_CRATES_LIST"
+
 command -v -- npm >/dev/null 2>&1 || die "required tool 'npm' not found in PATH"
-command -v -- cargo >/dev/null 2>&1 || die "required tool 'cargo' not found in PATH"
 
 # Prebuilt KWin bundle with the tag commit SHA baked in as build identity.
 # The installed bundle is always unscoped: clear any dev scope the invoking

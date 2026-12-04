@@ -38,15 +38,19 @@
 //   every call remains a violation, so a reintroduction fails. A retry-only
 //   prime cannot be distinguished lexically, so no blanket allow exists.
 //
-// Production trees only (absent future roots are skipped):
-// - Rust: tiler-core, tiler-protocol, tiler-broker, tiler-log, tiler-settings,
-//   tiler-settings-ui, omnitiler, tiler-windows, tiler-macos.
-// - C++/TS/JS: kwin/native-effect, kwin/src, gnome/src.
+// Production trees:
+// - Rust: every workspace member whose [package.metadata.omnitiler] role is
+//   product (the default), resolved as <manifest dir>/src from Cargo metadata.
+//   Fixture and release-tool members, directories Cargo does not list as
+//   workspace members, and absent source directories are skipped. Metadata
+//   failure aborts the scan instead of guessing roots.
+// - C++/TS/JS: fixed protocol roots kwin/native-effect, kwin/src, gnome/src.
 // Rust test-only files (`*_tests.rs`, `#[cfg(test)]` items, modules declared
 // by `#[cfg(test)] mod name;` including `#[path]` modules) and the submodule
 // directories they own are excluded. C++/TS test files are still
 // production-tree files because the protocol only names the Rust test
-// conventions; `crates/tiler-macos-harness/` is outside the declared roots.
+// conventions; non-member crates such as `crates/tiler-macos-harness/` are
+// outside the discovered roots.
 //
 // Usage: node scripts/check-anti-cheat.mjs [--strict]
 //        [--root <dir>] [--baseline <file>]
@@ -62,6 +66,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { classifyCrate, workspaceCrates } from "./workspace-crates.mjs";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DEFAULT_BASELINE_PATH = path.join(REPO_ROOT, "scripts", "anti-cheat-baseline.json");
@@ -72,16 +77,7 @@ const FAMILY_EXTENSIONS = {
   tsjs: [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
 };
 
-const TREES = [
-  { root: "crates/tiler-core/src", family: "rust" },
-  { root: "crates/tiler-protocol/src", family: "rust" },
-  { root: "crates/tiler-broker/src", family: "rust" },
-  { root: "crates/tiler-log/src", family: "rust" },
-  { root: "crates/tiler-settings/src", family: "rust" },
-  { root: "crates/tiler-settings-ui/src", family: "rust" },
-  { root: "crates/omnitiler/src", family: "rust" },
-  { root: "crates/tiler-windows/src", family: "rust" },
-  { root: "crates/tiler-macos/src", family: "rust" },
+const STATIC_TREES = [
   { root: "kwin/native-effect", family: "cpp" },
   { root: "kwin/src", family: "tsjs" },
   { root: "gnome/src", family: "tsjs" },
@@ -1169,6 +1165,40 @@ function relPath(root, file) {
   return path.relative(root, file).split(path.sep).join("/");
 }
 
+// Rust production roots are the src directories of product workspace members.
+// Fixture and release-tool members are intentionally outside the scan, and a
+// member manifest outside `root` is refused rather than guessed. Discovery
+// errors abort the scan; there is no hand-maintained fallback.
+function workspaceRustTrees(root) {
+  try {
+    // Cargo may canonicalize manifest paths (notably through tmp symlinks on
+    // macOS); compare canonical directories so a valid member is not mistaken
+    // for an escape, while a real escape is still refused.
+    const realRoot = fs.realpathSync(root);
+    return workspaceCrates(root)
+      .filter((pkg) => classifyCrate(pkg).role === "product")
+      .map((pkg) => {
+        const manifestDir = fs.realpathSync(path.dirname(pkg.manifest_path));
+        const sourceDir = path.join(manifestDir, "src");
+        const rel = relPath(realRoot, sourceDir);
+        if (
+          rel === ".." ||
+          rel.startsWith("../") ||
+          path.posix.isAbsolute(rel) ||
+          /^[A-Za-z]:\//.test(rel)
+        ) {
+          throw new ScanError(
+            `workspace member ${pkg.name} source tree ${sourceDir} is outside ${root}`,
+          );
+        }
+        return { root: rel, family: "rust" };
+      });
+  } catch (error) {
+    if (error instanceof ScanError) throw error;
+    throw new ScanError(`cannot discover workspace members: ${error.message}`);
+  }
+}
+
 function walkFiles(dir, out) {
   let entries;
   try {
@@ -1669,8 +1699,9 @@ export function scanRepository(root = REPO_ROOT) {
   const prepared = [];
   const testOnlyFileRels = [];
   const seen = new Set();
+  const trees = [...workspaceRustTrees(root), ...STATIC_TREES];
 
-  for (const tree of TREES) {
+  for (const tree of trees) {
     const dir = path.join(root, tree.root);
     /** @type {fs.Stats|undefined} */
     let stat;
@@ -1726,7 +1757,7 @@ export function scanRepository(root = REPO_ROOT) {
     if (excluded.has(file.rel)) continue;
     if (excludedPrefixes.some((prefix) => file.rel.startsWith(prefix))) continue;
     for (const rule of RULES) {
-      const tree = TREES.find((candidate) => file.rel === candidate.root || file.rel.startsWith(`${candidate.root}/`));
+      const tree = trees.find((candidate) => file.rel === candidate.root || file.rel.startsWith(`${candidate.root}/`));
       if (!tree || !treeInScope(tree, rule.scope)) continue;
       if (rule.check) {
         const check = CUSTOM_CHECKS[rule.check];

@@ -1,11 +1,13 @@
 # cargo-about configuration for the generated THIRD-PARTY-NOTICES file.
-# See about.hbs (render template) and scripts/third-party-notices.sh
-# (regenerate / freshness check, invoked via just recipes).
+# scripts/third-party-notices.sh (regenerate / freshness check, invoked via
+# just recipes) supplies the shipping roots and their targets from
+# scripts/workspace-crates.mjs; scripts/third-party-notices-render.mjs
+# aggregates the per-root JSON. This file supplies license policy only.
 #
-# Scope: UNION of the normal dependencies of the shipping Rust root
-# `omnitiler` (planner/tray), for the supported Linux targets, locked
-# Cargo.lock, default features, offline (local license files only, no
-# ClearlyDefined lookups).
+# Scope: UNION of the normal dependencies of every shipping Rust root
+# (product crates with [package.metadata.omnitiler] targets), for exactly the
+# targets declared there, locked Cargo.lock, default features, offline (local
+# license files only, no ClearlyDefined lookups).
 #
 # License priority is MIT first on purpose: every dual-licensed
 # MIT-or-Apache-2.0 crate in this closure ships a harvested MIT license file
@@ -16,7 +18,8 @@
 # harvested file breaks generation instead of rendering generic text.
 accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"]
 
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# Shipping targets are passed explicitly with --target by the notices script;
+# no target list is hardcoded here.
 
 # Shipping binaries never link crates used only to build or test them.
 ignore-build-dependencies = true
@@ -33,3 +36,103 @@ license = "Apache-2.0"
 path = "LICENSE-APACHE"
 license = "Apache-2.0"
 checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+
+# The windows-* crates ship lowercase license-mit files that cargo-about's
+# license-file detector does not recognize. Clarify the upstream-packaged
+# MIT text. The checksum is identical for every version in the closure (the
+# two windows-link versions share it); only that packaged text is accepted.
+[windows.clarify]
+license = "MIT"
+
+[[windows.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-collections.clarify]
+license = "MIT"
+
+[[windows-collections.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-core.clarify]
+license = "MIT"
+
+[[windows-core.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-future.clarify]
+license = "MIT"
+
+[[windows-future.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-implement.clarify]
+license = "MIT"
+
+[[windows-implement.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-interface.clarify]
+license = "MIT"
+
+[[windows-interface.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-link.clarify]
+license = "MIT"
+
+[[windows-link.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-numerics.clarify]
+license = "MIT"
+
+[[windows-numerics.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-result.clarify]
+license = "MIT"
+
+[[windows-result.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-strings.clarify]
+license = "MIT"
+
+[[windows-strings.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-sys.clarify]
+license = "MIT"
+
+[[windows-sys.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-threading.clarify]
+license = "MIT"
+
+[[windows-threading.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"

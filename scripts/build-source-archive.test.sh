@@ -3,9 +3,10 @@
 # scripts/trigger-obs-webhook.sh.
 #
 # Default (CI routine): fully offline. A disposable clone of this repository
-# under mktemp carries a scratch vX.Y.Z tag; npm/cargo are PATH stubs, so
-# there is no network and no full build. Nothing is created, tagged, or
-# modified in the user's repository: the clone carries HEAD plus the
+# under mktemp carries a scratch vX.Y.Z tag; npm and cargo vendor/build are
+# PATH stubs, while cargo metadata (workspace discovery) is the real frozen
+# tool, so there is no network and no full build. Nothing is created, tagged,
+# or modified in the user's repository: the clone carries HEAD plus the
 # worktree release scripts and settings crate inputs, with scratch commits
 # and tags only in the clone, which the EXIT trap removes wholesale.
 #
@@ -40,14 +41,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in bash git tar gzip sha256sum grep awk node python3 curl jq; do
+for tool in bash git tar gzip sha256sum grep awk node python3 curl jq cargo; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf 'FAIL: missing required tool: %s\n' "$tool" >&2
     FAIL=1
   fi
 done
 if [[ "$INTEGRATION" == "1" ]]; then
-  for tool in npm cargo; do
+  for tool in npm; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       printf 'FAIL: integration needs tool: %s\n' "$tool" >&2
       FAIL=1
@@ -57,6 +58,8 @@ fi
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
+REAL_CARGO="$(command -v cargo)"
+export REAL_CARGO
 
 fail() {
   printf 'FAIL: %s\n' "$1" >&2
@@ -78,17 +81,23 @@ git clone -q --no-tags "$REPO_ROOT" "$CLONE" >/dev/null 2>&1 || { fail "could no
 # below always fails closed before any toolchain runs (no real npm/network).
 git -C "$CLONE" rm -q --ignore-unmatch -- THIRD-PARTY-NOTICES >/dev/null 2>&1 \
   || { fail "could not drop union notice in clone"; exit 1; }
-cp -- "$ARCHIVE_SCRIPT_SRC" "$KPACKAGE_SCRIPT_SRC" "$CLONE/scripts/" \
+cp -- "$ARCHIVE_SCRIPT_SRC" "$KPACKAGE_SCRIPT_SRC" "$REPO_ROOT/scripts/workspace-crates.mjs" "$CLONE/scripts/" \
   || { fail "could not copy scripts under test into clone"; exit 1; }
 # Keep the release crate/version fixture usable before the workspace addition
 # is committed, while testing the same manifest and source as the worktree.
 cp -- "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" "$CLONE/" \
   && cp -R -- "$REPO_ROOT/crates/omnitiler/." "$CLONE/crates/omnitiler/" \
   && cp -R -- "$REPO_ROOT/crates/tiler-settings/." "$CLONE/crates/tiler-settings/" \
+  && cp -- "$REPO_ROOT/crates/tiler-live-fixture/Cargo.toml" \
+    "$CLONE/crates/tiler-live-fixture/Cargo.toml" \
+  && cp -- "$REPO_ROOT/crates/tiler-kde-settings-exporter/Cargo.toml" \
+    "$CLONE/crates/tiler-kde-settings-exporter/Cargo.toml" \
   || { fail "could not copy settings crate inputs into clone"; exit 1; }
 git -C "$CLONE" -c user.email=release-test@local -c user.name=release-test \
-  add scripts/build-source-archive.sh scripts/build-kpackage.sh Cargo.toml Cargo.lock \
-    crates/omnitiler crates/tiler-settings >/dev/null 2>&1 \
+  add scripts/build-source-archive.sh scripts/build-kpackage.sh scripts/workspace-crates.mjs \
+    Cargo.toml Cargo.lock crates/omnitiler crates/tiler-settings \
+    crates/tiler-live-fixture/Cargo.toml crates/tiler-kde-settings-exporter/Cargo.toml \
+    >/dev/null 2>&1 \
   || { fail "could not stage scripts in clone"; exit 1; }
 if ! git -C "$CLONE" diff --cached --quiet; then
   git -C "$CLONE" -c user.email=release-test@local -c user.name=release-test \
@@ -100,7 +109,8 @@ VERSION="$(node -e "process.stdout.write(require('$CLONE/kwin/package.json').ver
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { fail "clone version is not X.Y.Z: $VERSION"; exit 1; }
 # Offline toolchain stubs for the default suite: emulate npm ci, the
 # SOURCE_REV-baked bundle build, cargo vendor, and a successful offline
-# cargo build. Real network builds run only under INTEGRATION=1.
+# cargo build. cargo metadata always forwards to the real frozen tool (no
+# network); real network builds run only under INTEGRATION=1.
 # Installed before any archive run below, so even a regression that reaches
 # the toolchain in a negative fixture still hits stubs, never real npm.
 mkdir -p -- "$STUBS" "$OUT"
@@ -134,6 +144,10 @@ STUBEOF
 cat > "$STUBS/cargo" <<'STUBEOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == "metadata" ]]; then
+  [[ -n "${REAL_CARGO:-}" && -x "$REAL_CARGO" ]] || exit 1
+  exec "$REAL_CARGO" "$@"
+fi
 if [[ "${1:-}" == "vendor" ]]; then
   mkdir -p vendor
   printf '# stub vendor tree\n' > vendor/stub-crate-marker
@@ -154,6 +168,32 @@ TAG="v$VERSION"
 TOP_DIR="omnitiler-$VERSION"
 ARCHIVE_SCRIPT="$CLONE/scripts/build-source-archive.sh"
 KPACKAGE_SCRIPT="$CLONE/scripts/build-kpackage.sh"
+
+# Classification contract: cargo metadata drives the archive version gate
+# (non-fixtures only) and shipping notice roots (products with targets).
+ARCHIVE_SELECTION="$WORK/archive-selection.tsv"
+node "$CLONE/scripts/workspace-crates.mjs" archive "$CLONE" > "$ARCHIVE_SELECTION" \
+  || fail "workspace crate archive selection failed"
+grep -Fxq -- "omnitiler"$'\t'"$VERSION" "$ARCHIVE_SELECTION" \
+  || fail "archive selection lacks product crate omnitiler"
+grep -Fxq -- "tiler-kde-settings-exporter"$'\t'"$VERSION" "$ARCHIVE_SELECTION" \
+  || fail "archive selection lacks source-release tool crate"
+grep -Fxq -- "tiler-windows"$'\t'"$VERSION" "$ARCHIVE_SELECTION" \
+  || fail "archive selection lacks product crate tiler-windows"
+grep -Fxq -- "tiler-macos"$'\t'"$VERSION" "$ARCHIVE_SELECTION" \
+  || fail "archive selection lacks product crate tiler-macos"
+if grep -Fq -- "tiler-live-fixture"$'\t' "$ARCHIVE_SELECTION"; then
+  fail "archive selection must exclude fixture-only crates"
+fi
+SHIPPING_SELECTION="$WORK/shipping-selection.tsv"
+node "$CLONE/scripts/workspace-crates.mjs" shipping "$CLONE" > "$SHIPPING_SELECTION" \
+  || fail "workspace crate shipping selection failed"
+grep -Fxq -- "$CLONE/crates/omnitiler/Cargo.toml"$'\t'"x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu" \
+  "$SHIPPING_SELECTION" || fail "shipping selection lacks omnitiler Linux targets"
+if grep -Fq -- "$CLONE/crates/tiler-core/Cargo.toml" "$SHIPPING_SELECTION"; then
+  fail "shipping selection must exclude target-less shared libraries"
+fi
+
 git -C "$CLONE" tag "$TAG" >/dev/null 2>&1 || { fail "could not tag clone"; exit 1; }
 # Fail closed: a tag without the committed union notice must not archive.
 expect_failure "missing THIRD-PARTY-NOTICES" bash "$ARCHIVE_SCRIPT" --tag "$TAG" --output-dir "$OUT"
@@ -213,6 +253,9 @@ if [[ -f "$ENTRIES" ]]; then
     "$TOP_DIR/crates/tiler-settings/src/lib.rs" \
     "$TOP_DIR/crates/tiler-kde-settings-exporter/Cargo.toml" \
     "$TOP_DIR/crates/tiler-kde-settings-exporter/src/main.rs" \
+    "$TOP_DIR/crates/tiler-live-fixture/Cargo.toml" \
+    "$TOP_DIR/crates/tiler-live-fixture/src/main.rs" \
+    "$TOP_DIR/scripts/workspace-crates.mjs" \
     "$TOP_DIR/kwin/native-effect/generated/kde_settings_descriptors.h" \
     "$TOP_DIR/kwin/native-effect/kdesettings_adapter.h" \
     "$TOP_DIR/kwin/native-effect/kdesettings_adapter.cpp" \
@@ -262,6 +305,88 @@ if [[ "$INTEGRATION" != "1" ]]; then
   DIGEST_B="$(sha256sum "$OUT2/$TOP_DIR.tar.gz" | awk '{print $1}')"
   [[ "$DIGEST_A" == "$DIGEST_B" ]] || fail "rebuild digest differs: $DIGEST_A vs $DIGEST_B"
 fi
+
+# Version-gate regression: a fixture-only crate may drift without blocking the
+# release, while a newly added non-fixture crate must still match the tag.
+# This would wrongly pass with the previous hard-coded crate list.
+REGRESSION="$WORK/regression"
+git clone -q --no-tags "$CLONE" "$REGRESSION" >/dev/null 2>&1 \
+  || { fail "could not clone archive regression fixture"; exit 1; }
+FIXTURE_MANIFEST="$REGRESSION/crates/tiler-live-fixture/Cargo.toml"
+sed -i '0,/^version = /s/^version = .*/version = "9.9.9"/' "$FIXTURE_MANIFEST" \
+  || fail "could not change fixture crate version"
+grep -Fxq -- 'version = "9.9.9"' "$FIXTURE_MANIFEST" \
+  || fail "fixture crate version was not changed"
+python3 - "$REGRESSION/Cargo.lock" "$VERSION" <<'PYEOF' \
+  || fail "could not change fixture lockfile version"
+import sys
+
+path, version = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+old = f'name = "tiler-live-fixture"\nversion = "{version}"'
+new = 'name = "tiler-live-fixture"\nversion = "9.9.9"'
+if old not in text:
+    sys.exit(1)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text.replace(old, new, 1))
+PYEOF
+git -C "$REGRESSION" -c user.email=release-test@local -c user.name=release-test \
+  add crates/tiler-live-fixture/Cargo.toml Cargo.lock >/dev/null 2>&1 \
+  || fail "could not stage fixture version drift"
+git -C "$REGRESSION" -c user.email=release-test@local -c user.name=release-test \
+  commit -qm "fixture version drift" >/dev/null 2>&1 \
+  || fail "could not commit fixture version drift"
+git -C "$REGRESSION" tag "$TAG" >/dev/null 2>&1 \
+  || fail "could not tag fixture version drift"
+REG_OUT="$WORK/reg-out"
+mkdir -p -- "$REG_OUT"
+if ! REG_LOG="$(bash "$REGRESSION/scripts/build-source-archive.sh" --tag "$TAG" --output-dir "$REG_OUT" 2>&1)"; then
+  fail "fixture-only version mismatch must be ignored: $REG_LOG"
+fi
+[[ -f "$REG_OUT/$TOP_DIR.tar.gz" ]] || fail "fixture-drift archive missing"
+
+PROBE_DIR="$REGRESSION/crates/tiler-archive-probe"
+mkdir -p -- "$PROBE_DIR/src"
+cat > "$PROBE_DIR/Cargo.toml" <<'EOF'
+[package]
+name = "tiler-archive-probe"
+version = "9.9.8"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.omnitiler]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[[bin]]
+name = "omnitiler-settings"
+path = "src/main.rs"
+EOF
+printf 'fn main() {}\n' > "$PROBE_DIR/src/main.rs"
+sed -i 's|"crates/tiler-log"|"crates/tiler-log", "crates/tiler-archive-probe"|' \
+  "$REGRESSION/Cargo.toml" || fail "could not add probe crate to workspace"
+grep -Fq -- '"crates/tiler-archive-probe"' "$REGRESSION/Cargo.toml" \
+  || fail "probe crate was not added to workspace"
+PROBE_SELECTION="$(node "$REGRESSION/scripts/workspace-crates.mjs" shipping "$REGRESSION")" \
+  || fail "shipping discovery failed with new settings binary"
+grep -Fxq -- "$PROBE_DIR/Cargo.toml"$'\t'"x86_64-unknown-linux-gnu" <<< "$PROBE_SELECTION" \
+  || fail "shipping discovery missed new settings binary"
+git -C "$REGRESSION" -c user.email=release-test@local -c user.name=release-test \
+  add Cargo.toml crates/tiler-archive-probe >/dev/null 2>&1 \
+  || fail "could not stage new shipping crate"
+git -C "$REGRESSION" -c user.email=release-test@local -c user.name=release-test \
+  commit -qm "new shipping crate" >/dev/null 2>&1 \
+  || fail "could not commit new shipping crate"
+git -C "$REGRESSION" tag -f "$TAG" >/dev/null 2>&1 \
+  || fail "could not retag new shipping crate"
+REG_MISMATCH_OUT="$WORK/reg-mismatch-out"
+mkdir -p -- "$REG_MISMATCH_OUT"
+if PROBE_OUT="$(bash "$REGRESSION/scripts/build-source-archive.sh" --tag "$TAG" --output-dir "$REG_MISMATCH_OUT" 2>&1)"; then
+  fail "new non-fixture workspace crate version mismatch was not rejected"
+elif [[ "$PROBE_OUT" != *"tagged workspace crate 'tiler-archive-probe' version '9.9.8' does not match tag $TAG"* ]]; then
+  fail "new non-fixture crate failed for the wrong reason: $PROBE_OUT"
+fi
+[[ ! -e "$REG_MISMATCH_OUT/$TOP_DIR.tar.gz" ]] || fail "failed new-crate run left an archive behind"
 
 # Webhook trigger contract: inert without credentials, strict otherwise, and
 # byte-exact delivery against a local capture server. No OBS contact.

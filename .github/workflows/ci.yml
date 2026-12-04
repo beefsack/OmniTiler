@@ -198,8 +198,6 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - name: G1-A static anti-cheat audit
-        run: node scripts/check-anti-cheat.mjs
       - uses: jdx/mise-action@v4
       - name: Refresh stable Rust
         run: |
@@ -217,6 +215,8 @@ jobs:
             mise exec -- $tool --version
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
+      - name: G1-A static anti-cheat audit
+        run: mise exec -- node scripts/check-anti-cheat.mjs
       - name: Windows live library seam check
         run: mise exec -- just live-lib-check
       - name: Windows live library mock
@@ -248,8 +248,6 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: G1-A static anti-cheat audit
-        run: node scripts/check-anti-cheat.mjs
       - uses: jdx/mise-action@v4
       - name: Refresh stable Rust
         run: mise exec -- rustup update stable --no-self-update
@@ -263,6 +261,8 @@ jobs:
           done
           mise exec -- cargo fmt --version
           mise exec -- cargo clippy --version
+      - name: G1-A static anti-cheat audit
+        run: mise exec -- node scripts/check-anti-cheat.mjs
       - name: Build live fixture
         run: mise exec -- cargo build --locked -p tiler-live-fixture
       - name: Test live fixture

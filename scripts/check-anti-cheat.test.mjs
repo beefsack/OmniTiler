@@ -1,7 +1,8 @@
 // scripts/check-anti-cheat.test.mjs: hermetic tests for the G1-A offline
 // anti-cheat guardrail. Run with exactly:
 //   node --test scripts/check-anti-cheat.test.mjs
-// Every fixture is a temporary directory; no live calls or repository state.
+// Every fixture is a temporary dependency-free Cargo workspace (plus static
+// C++/TS/JS roots); no live calls or repository state.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -13,12 +14,79 @@ import { audit } from "./check-anti-cheat.mjs";
 
 const SCRIPT = fileURLToPath(new URL("./check-anti-cheat.mjs", import.meta.url));
 
+// Synthetic crates are real workspace members: `cargo metadata` is the scan's
+// inventory. Unless a test supplies its own root manifest, every crates/<name>/
+// tree becomes a member with a generated manifest whose library target points
+// at one of the synthetic source files.
+function crateNames(files) {
+  const names = new Set();
+  for (const relative of Object.keys(files)) {
+    const match = /^crates\/([^/]+)\//.exec(relative);
+    if (match) names.add(match[1]);
+  }
+  return [...names].sort();
+}
+
+function firstSourcePath(files, name) {
+  const prefix = `crates/${name}/`;
+  const sources = Object.keys(files)
+    .filter((relative) => relative.startsWith(prefix) && relative.endsWith(".rs"))
+    .sort();
+  return sources.length > 0 ? sources[0].slice(prefix.length) : "src/lib.rs";
+}
+
+function generatedManifest(name, sourcePath) {
+  return [
+    "[package]",
+    `name = "${name}"`,
+    'version = "0.1.0"',
+    'edition = "2021"',
+    "",
+    "[lib]",
+    `path = "${sourcePath}"`,
+    "",
+  ].join("\n");
+}
+
+function crateManifest(name, { role, targets } = {}) {
+  const lines = ["[package]", `name = "${name}"`, 'version = "0.1.0"', 'edition = "2021"'];
+  if (role !== undefined || targets !== undefined) {
+    lines.push("", "[package.metadata.omnitiler]");
+    if (role !== undefined) lines.push(`role = "${role}"`);
+    if (targets !== undefined) {
+      lines.push(`targets = [${targets.map((target) => `"${target}"`).join(", ")}]`);
+    }
+  }
+  lines.push("", "[lib]", 'path = "src/a.rs"', "");
+  return lines.join("\n");
+}
+
 function makeFixture(files) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "omnitiler-anti-cheat-"));
   for (const [relative, content] of Object.entries(files)) {
     const full = path.join(root, relative);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, content);
+  }
+
+  const names = crateNames(files);
+  if (!Object.hasOwn(files, "Cargo.toml")) {
+    const members = names.map((name) => `"crates/${name}"`).join(", ");
+    fs.writeFileSync(
+      path.join(root, "Cargo.toml"),
+      `[workspace]\nmembers = [${members}]\nresolver = "2"\n`,
+    );
+  }
+  for (const name of names) {
+    const manifest = `crates/${name}/Cargo.toml`;
+    if (Object.hasOwn(files, manifest)) continue;
+    const sourcePath = firstSourcePath(files, name);
+    fs.mkdirSync(path.join(root, "crates", name), { recursive: true });
+    fs.writeFileSync(path.join(root, manifest), generatedManifest(name, sourcePath));
+    if (sourcePath === "src/lib.rs" && !Object.hasOwn(files, `crates/${name}/src/lib.rs`)) {
+      fs.mkdirSync(path.join(root, "crates", name, "src"), { recursive: true });
+      fs.writeFileSync(path.join(root, "crates", name, "src", "lib.rs"), "");
+    }
   }
   return root;
 }
@@ -122,29 +190,96 @@ test("windows, linux and gnome rule scopes stay on their declared roots", () => 
   assert.deepEqual(patterns(result), ["disable_unredirect_for_display"]);
 });
 
-test("future production roots are scanned automatically and absent roots are skipped", () => {
+test("workspace discovery scans product members and skips fixtures, release tools and non-members", () => {
+  // An absent/empty workspace has no roots to scan.
   let result = auditFixture({});
   assert.equal(result.violations.length, 0);
 
+  // An arbitrary product member is discovered from Cargo metadata even when
+  // it is not one of the historical hand-maintained names; targets only mark
+  // shipping roots and do not gate the scan.
+  result = auditFixture({
+    "crates/future-settings/Cargo.toml": crateManifest("future-settings", {
+      targets: ["x86_64-unknown-linux-gnu"],
+    }),
+    "crates/future-settings/src/a.rs":
+      'pub fn f() { ReadProcessMemory(); let _ = "/dev/uinput"; }\n',
+  });
+  assert.deepEqual(patterns(result), ["ReadProcessMemory"]);
+
+  // Rule-specific roots still gate their rules: tiler-broker is in
+  // LINUX_ROOTS, while the arbitrary member above gets general rules only.
   result = auditFixture({
     "crates/tiler-broker/src/a.rs": "pub fn f() { uinput(); }\n",
   });
   assert.deepEqual(patterns(result), ["uinput"]);
 
+  // Product libraries without shipping targets remain production code.
   result = auditFixture({
+    "crates/future-library/src/a.rs": "pub fn f() { ReadProcessMemory(); }\n",
+  });
+  assert.deepEqual(patterns(result), ["ReadProcessMemory"]);
+
+  // A fixture role excludes the crate even when its path matches a historical
+  // production root.
+  result = auditFixture({
+    "crates/tiler-settings/Cargo.toml": crateManifest("tiler-settings", { role: "fixture" }),
     "crates/tiler-settings/src/a.rs": "pub fn f() { ReadProcessMemory(); }\n",
   });
-  assert.deepEqual(patterns(result), ["ReadProcessMemory"]);
+  assert.equal(result.violations.length, 0);
 
+  // Source-release tools are not production code.
   result = auditFixture({
-    "crates/tiler-settings-ui/src/a.rs": "pub fn f() { ReadProcessMemory(); }\n",
-  });
-  assert.deepEqual(patterns(result), ["ReadProcessMemory"]);
-
-  result = auditFixture({
-    "crates/tiler-macos-harness/src/a.rs": "pub fn f() { CGEvent::post(tap, None); }\n",
+    "crates/tiler-kde-settings-exporter/Cargo.toml": crateManifest("tiler-kde-settings-exporter", {
+      role: "release-tool",
+    }),
+    "crates/tiler-kde-settings-exporter/src/a.rs": "pub fn f() { ReadProcessMemory(); }\n",
   });
   assert.equal(result.violations.length, 0);
+
+  // A member without a src directory is skipped rather than guessed.
+  result = auditFixture({
+    "crates/empty-product/Cargo.toml": [
+      "[package]",
+      'name = "empty-product"',
+      'version = "0.1.0"',
+      'edition = "2021"',
+      "",
+      "[lib]",
+      'path = "src/lib.rs"',
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 0);
+
+  // Directories below the workspace root that Cargo does not list as members
+  // are not guessed into the scan.
+  result = auditFixture({
+    "Cargo.toml": '[workspace]\nmembers = ["crates/shipped"]\nresolver = "2"\n',
+    "crates/shipped/src/a.rs": "pub fn f() { ReadProcessMemory(); }\n",
+    "crates/unlisted/src/a.rs": "pub fn f() { VirtualAllocEx(); }\n",
+    "crates/tiler-macos-harness/src/a.rs": "pub fn f() { CGEvent::post(tap, None); }\n",
+  });
+  assert.deepEqual(patterns(result), ["ReadProcessMemory"]);
+});
+
+test("workspace metadata failure fails closed instead of guessing roots", () => {
+  const root = makeFixture({
+    "Cargo.toml": '[workspace]\nmembers = ["crates/missing"]\nresolver = "2"\n',
+    "crates/present/src/a.rs": "pub fn f() { ReadProcessMemory(); }\n",
+  });
+  try {
+    const baselinePath = makeBaseline(root, []);
+    assert.throws(() => audit({ root, baselinePath }), /cargo metadata failed/);
+
+    const result = spawnSync(process.execPath, [SCRIPT, "--root", root, "--baseline", baselinePath], {
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /cargo metadata failed/);
+  } finally {
+    removeFixture(root);
+  }
 });
 
 test("SendInput is allowed only at the canonical import or inside send_key_pair in ffi/input.rs", () => {

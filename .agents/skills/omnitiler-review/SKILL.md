@@ -87,7 +87,7 @@ something looks subtle or surprising.
 - **Decision governance:** Principles, spec behavior, contract shape, and active decisions (`docs/decisions/*.md`) change only with explicit user approval. Check `Status:` amendment dates, stale contradictions across topic files and `docs/spec/functional-spec.md`, and tentative entries in `docs/decisions.md`.
 - **No leaked local/session data:** Reject local filesystem paths, hostnames, hardware/resource details, or session controls in committed files or commit messages.
 - **Backlog hygiene:** `docs/backlog.md` holds pending work only (one line per item, accurate host-environment tags).
-- **New workspace crates:** When a change adds a workspace crate, verify it is registered in `scripts/third-party-notices.sh`, `scripts/build-source-archive.sh`, and `scripts/check-anti-cheat.mjs` (until dynamic cargo metadata discovery replaces hand-maintained lists).
+- **New workspace crates:** Verify notice-enabled targets and non-product roles are declared in `[package.metadata.omnitiler]` per [third-party notices](../../../docs/decisions/development.md#third-party-notices).
 
 ## 3. Decision & Question Triage
 

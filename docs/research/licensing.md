@@ -541,14 +541,15 @@ packages are development-only and do not ship. No standing npm license gate
 runs, and the inventory is re-checked only when the lockfile's license
 families change.
 
-cargo-about generates the committed union `THIRD-PARTY-NOTICES` using
-`about.toml`, `about.hbs` and `scripts/third-party-notices.sh`:
+`scripts/third-party-notices.sh` generates the committed union
+`THIRD-PARTY-NOTICES` using cargo-about and `about.toml`:
 
 - `just third-party-notices`: fetch locked sources and manually regenerate.
 - `cargo fetch --locked`, then `just check-third-party-notices`: offline
   freshness lint; CI follows this sequence and never updates the tracked file.
-- Generation uses frozen local crate sources, both supported Linux targets,
-  and the shipping normal-dependency closure. MIT is preferred for OR-licensed
+- Generation uses frozen local crate sources and the shipping normal-dependency
+  closure for the targets declared in workspace metadata (currently both
+  supported Linux targets and Windows x86-64). MIT is preferred for OR-licensed
   crates so actual harvested copyright texts are retained; synthesized
   copyright-free fallback texts fail the check. Supplemental top-level
   `COPYRIGHT*`/`NOTICE*` files from in-scope crates are appended verbatim.

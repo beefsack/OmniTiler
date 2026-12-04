@@ -6,6 +6,9 @@ license = "MIT"
 description = "Development-only controllable live test windows (winit + softbuffer), driven over a private local JSON-lines protocol."
 default-run = "tiler-live-fixture"
 
+[package.metadata.omnitiler]
+role = "fixture"
+
 [[bin]]
 name = "tiler-live-fixture"
 path = "src/main.rs"

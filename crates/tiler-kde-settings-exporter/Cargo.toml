@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[package.metadata.omnitiler]
+role = "release-tool"
+
 [[bin]]
 name = "tiler-kde-settings-exporter"
 path = "src/main.rs"

@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[package.metadata.omnitiler]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
 [dependencies]
 tiler-broker = { path = "../tiler-broker" }
 tiler-log = { path = "../tiler-log" }
