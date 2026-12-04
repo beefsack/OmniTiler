@@ -1904,6 +1904,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiler-log"
+version = "0.1.0"
+
+[[package]]
 name = "tiler-macos"
 version = "0.1.0"
 dependencies = [
