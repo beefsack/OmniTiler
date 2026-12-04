@@ -15,7 +15,7 @@
 - KDE (User 2026-11-17): KWin desktop-type foreground counts as genuine native absence for that empty directional-focus subject only. Other foreign foregrounds (panels, other shell surfaces, apps, games or fullscreen windows) still refuse. Native foreground remains truthfully reported; no native clear-focus is issued.
 - Why: not recorded.
 - Assumes / revisit if: no-focus behavior is described in [workspace lifecycle](workspaces.md#workspace-lifecycle-focus-and-history).
-- Status: active, 2026-10-27
+- Status: active, 2026-10-27; amended 2026-12-04
 - Evidence: [directional focus without a window](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/directional-focus-without-window.md).
 
 ### Ordered core commands and latest-world application

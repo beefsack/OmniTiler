@@ -34,7 +34,7 @@
 - Evidence: [supported routes and host applicability](../porting/world-contract.md#per-host-applicability), [migration approval](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#phase-0c-approval-outcome-2026-11-02), [R14 baseline](../changes/windows-fullscreen-exit-baseline.md), [R21](engine.md#kde-effect-rust-migration-sequence-r21).
 
 ### Linux broker inline command batches
-- Decision: [Optional v4 inline batches](../porting/world-contract.md#linux-broker-inline-command-batches) let the trusted actuator send ordered keypresses with one capture and receive positional outcomes in the same reply. Parked FIFO commands run first. Bootstrap still incorporates intent, but every inline entry returns `not-run` and is discarded. The combined 128-entry limit refuses the whole capture as `queue-full`; invalid inline input refuses in-band and never rotates the generation. Neither refusal drains the FIFO.
+- Decision: [Optional v4 inline batches](../porting/world-contract.md#linux-broker-inline-command-batches) let the trusted actuator send ordered keypresses with one capture and receive positional outcomes in the same reply. Parked FIFO commands run first. A valid pre-ready capture still incorporates bootstrap intent; every inline entry returns `not-run` and is neither executed nor queued. The combined 128-entry limit refuses the whole capture as `queue-full`; invalid inline input refuses in-band and never rotates the generation. Neither refusal drains the FIFO.
 - Why: one round trip for actuator keypresses without sacrificing bootstrap evidence, exposing external requester outcomes, or risking partial batch execution on admission failure.
 - Status: active, User 2026-12-04 (D5.1); host adoption is separate.
 
@@ -59,7 +59,7 @@
 - R3 recovery: when an owned Above release or fullscreen suspension fails and native Above is still true, retry on recovery within the same three-retry lifetime budget as acquisition, while policy still wants Above off and safety gates allow it. A proven release refusal no longer blocks acquisition once native Above is observed false.
 - Why: matches the Tier 1 float-above-tiles layer and existing KDE project-float plus automatic-fixed-float behavior; capacity floats should behave consistently without arbitrary complexity.
 - Assumes / revisit if: native support or recovery cannot be proved; relative float order remains host-owned, not a new raise/lower policy.
-- Status: approved, 2026-11-02
+- Status: approved, 2026-11-02; amended 2026-12-04
 - Evidence: User 2026-11-02, including capacity follow-up; [stacking rules](../porting/world-contract.md#persistent-stacking), [COSMIC float layer](../spec/reference-outcomes/floating.md#r-flt-01-toggle-float-then-unfloat), [KDE stacking evidence](../spec/reference-outcomes/floating.md#r-flt-12-raise-and-lower-overlapping-floats).
 
 ### Facts versus classification

@@ -67,7 +67,7 @@
 
 ### Planner request binding and authorization
 - Decision: selected Rust KWin command resolves Planner name first. If absent, one bounded `StartServiceByName(..., 0)`, accepts only `PrimaryOwner`/`AlreadyOwner`, then resolves/pins unique owner before planner method. Activation/identity/owner/stale/loss/timeout failure refuses Rust route with no Legacy fallback; pending plan never rebinds after restarted owner. Planner verifies a caller's unique name with D-Bus `GetConnectionUnixUser`; malformed/failed/unknown/different UID rejects. Executable/PID/start-tick/boot, systemd MainPID/parentage and wrapper/cgroup identity do not participate. Current world/float-intent methods additionally require the current KWin unique owner; authorization failures are bounded in-band rejections. The [shared broker's session cache](engine.md#shared-linux-broker-tiler-broker) reuses successful checks only while authenticated owner-change monitoring is confirmed and invalidates them on the corresponding disconnect or ownership change.
-  `SetLogLevel` and `GetSanitizedWorldSummary` require the same-UID check but not compositor ownership.
+  User decision (2026-12-04): `SetLogLevel` and `GetSanitizedWorldSummary` require the same-UID check but not compositor ownership.
 - Why: not recorded.
 - Assumes / revisit if: public KWin scripting cannot attest initially resolved same-UID Planner binary.
 - Status: active, 2026-09-16; amended 2026-12-04

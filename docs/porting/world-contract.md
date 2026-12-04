@@ -2663,17 +2663,18 @@ let result = handle_report_checked(&mut engine, &followup_report, &batch);
 
 ## Linux planner diagnostics control
 
-On `com.omnitiler.Planner1` at `/com/omnitiler/Planner` (bus name
-`com.omnitiler.Planner`), diagnostics control uses the existing fail-closed
-same-UID check, without requiring the selected compositor owner. Authentication
-failure returns `com.omnitiler.Planner1.Unauthorized`.
+User decision (2026-12-04): on `com.omnitiler.Planner1` at
+`/com/omnitiler/Planner` (bus name `com.omnitiler.Planner`), diagnostics control
+uses the existing fail-closed same-UID check without requiring the selected
+compositor owner. Authentication failure returns
+`com.omnitiler.Planner1.Unauthorized`.
 
-- `SetLogLevel(s: level) → s`: accepts exactly `info` or `debug` and returns
+- `SetLogLevel(s: level) -> s`: accepts exactly `info` or `debug` and returns
   the applied level. An unknown level returns `org.freedesktop.DBus.Error.InvalidArgs`.
   The change is immediate and in memory only: the next service starts at `info`
   unless `--debug`, `OMNITILER_LOG=debug`, or the transitional `OMNITILER_TRACE=1`
   opts into `debug`. This changes broker logging, not compositor logging.
-- `GetSanitizedWorldSummary() → s`: returns a versioned JSON object for
+- `GetSanitizedWorldSummary() -> s`: returns a versioned JSON object for
   diagnostics export; it never changes the world. Before the first accepted
   snapshot, `outputs` and `windows` are empty. An unavailable snapshot returns
   a bounded `com.omnitiler.Planner1.Unavailable` error.
