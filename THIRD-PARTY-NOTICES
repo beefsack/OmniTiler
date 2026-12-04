@@ -860,16 +860,16 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 LICENSE: MIT License (SPDX: MIT)
 USED BY:
+- tracing 0.1.44 (declared: MIT)
+  Authors: Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs>
+  Repository: https://github.com/tokio-rs/tracing
+
 - tracing-attributes 0.1.31 (declared: MIT)
   Authors: Tokio Contributors <team@tokio.rs>, Eliza Weisman <eliza@buoyant.io>, David Barsky <dbarsky@amazon.com>
   Repository: https://github.com/tokio-rs/tracing
 
 - tracing-core 0.1.36 (declared: MIT)
   Authors: Tokio Contributors <team@tokio.rs>
-  Repository: https://github.com/tokio-rs/tracing
-
-- tracing 0.1.44 (declared: MIT)
-  Authors: Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs>
   Repository: https://github.com/tokio-rs/tracing
 
 FULL TEXT:
@@ -1205,11 +1205,11 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 LICENSE: MIT License (SPDX: MIT)
 USED BY:
-- time-core 0.1.9 (declared: MIT OR Apache-2.0)
+- time 0.3.55 (declared: MIT OR Apache-2.0)
   Authors: Jacob Pratt <open-source@jhpratt.dev>, Time contributors
   Repository: https://github.com/time-rs/time
 
-- time 0.3.55 (declared: MIT OR Apache-2.0)
+- time-core 0.1.9 (declared: MIT OR Apache-2.0)
   Authors: Jacob Pratt <open-source@jhpratt.dev>, Time contributors
   Repository: https://github.com/time-rs/time
 
@@ -1446,13 +1446,13 @@ USED BY:
   Authors: Zeeshan Ali Khan <zeenix@gmail.com>
   Repository: https://github.com/zeenix/endi
 
-- event-listener-strategy 0.5.4 (declared: Apache-2.0 OR MIT)
-  Authors: John Nunley <dev@notgull.net>
-  Repository: https://github.com/smol-rs/event-listener-strategy
-
 - event-listener 5.4.2 (declared: Apache-2.0 OR MIT)
   Authors: Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net>
   Repository: https://github.com/smol-rs/event-listener
+
+- event-listener-strategy 0.5.4 (declared: Apache-2.0 OR MIT)
+  Authors: John Nunley <dev@notgull.net>
+  Repository: https://github.com/smol-rs/event-listener-strategy
 
 - fastrand 2.5.0 (declared: Apache-2.0 OR MIT)
   Authors: Stjepan Glavina <stjepang@gmail.com>
@@ -1809,6 +1809,10 @@ authorization of the copyright holder.
 --------------------------------------------------------------------------------
 LICENSE: MIT License (SPDX: MIT)
 USED BY:
+- windows 0.61.3 (declared: MIT OR Apache-2.0)
+  Authors: Microsoft
+  Repository: https://github.com/microsoft/windows-rs
+
 - windows-collections 0.2.0 (declared: MIT OR Apache-2.0)
   Repository: https://github.com/microsoft/windows-rs
 
@@ -1847,10 +1851,6 @@ USED BY:
   Repository: https://github.com/microsoft/windows-rs
 
 - windows-threading 0.1.0 (declared: MIT OR Apache-2.0)
-  Authors: Microsoft
-  Repository: https://github.com/microsoft/windows-rs
-
-- windows 0.61.3 (declared: MIT OR Apache-2.0)
   Authors: Microsoft
   Repository: https://github.com/microsoft/windows-rs
 

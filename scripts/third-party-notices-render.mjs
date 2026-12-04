@@ -179,7 +179,15 @@ function mergeLicenses(files, expectedIds) {
       }
     }
   }
-  return merged.filter((entry) => entry.used_by.length > 0);
+  // Groups shared by several roots list their crates in one stable order.
+  const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const kept = merged.filter((entry) => entry.used_by.length > 0);
+  for (const entry of kept) {
+    entry.used_by.sort(
+      (a, b) => compare(a.crate.name, b.crate.name) || compare(a.crate.version, b.crate.version),
+    );
+  }
+  return kept;
 }
 
 function renderLicenses(licenses) {
@@ -245,4 +253,7 @@ try {
 if (!Array.isArray(expectedIdList)) fail("expected package ids must be a JSON array");
 const licenses = mergeLicenses(args.json, new Set(expectedIdList));
 if (licenses.length === 0) fail("no harvested license entries to render");
+const rendered = new Set(licenses.flatMap((license) => license.used_by.map((use) => use.crate.id)));
+const unrendered = expectedIdList.filter((id) => !rendered.has(id));
+if (unrendered.length > 0) fail(`expected crates without a rendered license: ${unrendered.join(", ")}`);
 fs.writeFileSync(args.out, headerFor(roots, targets) + renderLicenses(licenses));

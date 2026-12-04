@@ -197,7 +197,8 @@ test("workspace discovery scans product members and skips fixtures, release tool
 
   // An arbitrary product member is discovered from Cargo metadata even when
   // it is not one of the historical hand-maintained names; targets only mark
-  // shipping roots and do not gate the scan.
+  // shipping roots and do not gate the scan. Any non-Windows, non-macOS member
+  // is Linux code and also gets the Linux rules.
   result = auditFixture({
     "crates/future-settings/Cargo.toml": crateManifest("future-settings", {
       targets: ["x86_64-unknown-linux-gnu"],
@@ -205,10 +206,9 @@ test("workspace discovery scans product members and skips fixtures, release tool
     "crates/future-settings/src/a.rs":
       'pub fn f() { ReadProcessMemory(); let _ = "/dev/uinput"; }\n',
   });
-  assert.deepEqual(patterns(result), ["ReadProcessMemory"]);
+  assert.deepEqual(patterns(result).sort(), ["/dev/uinput", "ReadProcessMemory"]);
 
-  // Rule-specific roots still gate their rules: tiler-broker is in
-  // LINUX_ROOTS, while the arbitrary member above gets general rules only.
+  // Shared Linux product crates such as tiler-broker get the Linux rules.
   result = auditFixture({
     "crates/tiler-broker/src/a.rs": "pub fn f() { uinput(); }\n",
   });

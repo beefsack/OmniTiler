@@ -85,12 +85,9 @@ const STATIC_TREES = [
 
 const WINDOWS_ROOT = ["crates/tiler-windows/src"];
 const MACOS_ROOT = ["crates/tiler-macos/src"];
-const LINUX_ROOTS = [
-  "crates/omnitiler/src",
-  "crates/tiler-broker/src",
-  "kwin/",
-  "gnome/",
-];
+// Linux code is every scanned tree outside the Windows- and macOS-only roots,
+// so a new shared or Linux product crate is covered without a list update.
+const NON_LINUX_ROOTS = [...WINDOWS_ROOT, ...MACOS_ROOT];
 
 function id(text, extra = {}) {
   return { text, ...extra };
@@ -151,7 +148,7 @@ export const RULES = [
   {
     id: "linux-injection",
     summary: "Linux ptrace/process-memory and synthetic-input tools",
-    scope: { roots: LINUX_ROOTS },
+    scope: { allExcept: NON_LINUX_ROOTS },
     patterns: [
       "ptrace",
       "process_vm_readv",
@@ -1260,6 +1257,7 @@ function prepareFile(root, file, family) {
 
 function treeInScope(tree, scope) {
   if (scope.all) return true;
+  if (scope.allExcept) return !scope.allExcept.includes(tree.root);
   if (scope.languages) return scope.languages.includes(tree.family);
   if (scope.roots) {
     return scope.roots.some((prefix) =>

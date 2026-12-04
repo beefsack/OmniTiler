@@ -35,6 +35,7 @@ const ROLE_PRODUCT = "product";
 const ROLE_FIXTURE = "fixture";
 const ROLE_RELEASE_TOOL = "release-tool";
 const ROLES = new Set([ROLE_PRODUCT, ROLE_FIXTURE, ROLE_RELEASE_TOOL]);
+const KEYS = new Set(["role", "targets"]);
 
 function packageLabel(pkg) {
   return typeof pkg?.name === "string" ? `package '${pkg.name}'` : "workspace package";
@@ -55,6 +56,11 @@ export function classifyCrate(pkg) {
     if (typeof omnitiler !== "object" || Array.isArray(omnitiler)) {
       throw new Error(`${label}: [package.metadata.omnitiler] must be a table`);
     }
+    for (const key of Object.keys(omnitiler)) {
+      if (!KEYS.has(key)) {
+        throw new Error(`${label}: [package.metadata.omnitiler] unknown key '${key}' (expected role or targets)`);
+      }
+    }
     if (omnitiler.role !== undefined) {
       if (typeof omnitiler.role !== "string" || !ROLES.has(omnitiler.role)) {
         throw new Error(
@@ -64,6 +70,9 @@ export function classifyCrate(pkg) {
       role = omnitiler.role;
     }
     if (omnitiler.targets !== undefined) {
+      if (role !== ROLE_PRODUCT) {
+        throw new Error(`${label}: [package.metadata.omnitiler] targets are only valid for product crates`);
+      }
       if (!Array.isArray(omnitiler.targets)) {
         throw new Error(`${label}: [package.metadata.omnitiler] targets must be an array`);
       }
@@ -77,9 +86,6 @@ export function classifyCrate(pkg) {
       });
       if (new Set(targets).size !== targets.length) {
         throw new Error(`${label}: [package.metadata.omnitiler] targets contains duplicates`);
-      }
-      if (targets.length > 0 && role !== ROLE_PRODUCT) {
-        throw new Error(`${label}: [package.metadata.omnitiler] targets are only valid for product crates`);
       }
     }
   }
@@ -167,6 +173,6 @@ function main(argv) {
 }
 
 const invokedPath = process.argv[1];
-if (invokedPath && existsSync(invokedPath) && realpathSync(invokedPath) === fileURLToPath(import.meta.url)) {
+if (invokedPath && existsSync(invokedPath) && realpathSync(invokedPath) === realpathSync(fileURLToPath(import.meta.url))) {
   process.exitCode = main(process.argv.slice(2));
 }

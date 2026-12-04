@@ -92,11 +92,14 @@ cp -- "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" "$CLONE/" \
     "$CLONE/crates/tiler-live-fixture/Cargo.toml" \
   && cp -- "$REPO_ROOT/crates/tiler-kde-settings-exporter/Cargo.toml" \
     "$CLONE/crates/tiler-kde-settings-exporter/Cargo.toml" \
+  && cp -- "$REPO_ROOT/crates/tiler-windows/Cargo.toml" \
+    "$CLONE/crates/tiler-windows/Cargo.toml" \
   || { fail "could not copy settings crate inputs into clone"; exit 1; }
 git -C "$CLONE" -c user.email=release-test@local -c user.name=release-test \
   add scripts/build-source-archive.sh scripts/build-kpackage.sh scripts/workspace-crates.mjs \
     Cargo.toml Cargo.lock crates/omnitiler crates/tiler-settings \
     crates/tiler-live-fixture/Cargo.toml crates/tiler-kde-settings-exporter/Cargo.toml \
+    crates/tiler-windows/Cargo.toml \
     >/dev/null 2>&1 \
   || { fail "could not stage scripts in clone"; exit 1; }
 if ! git -C "$CLONE" diff --cached --quiet; then
@@ -193,6 +196,13 @@ grep -Fxq -- "$CLONE/crates/omnitiler/Cargo.toml"$'\t'"x86_64-unknown-linux-gnu,
 if grep -Fq -- "$CLONE/crates/tiler-core/Cargo.toml" "$SHIPPING_SELECTION"; then
   fail "shipping selection must exclude target-less shared libraries"
 fi
+grep -Fxq -- "$CLONE/crates/tiler-windows/Cargo.toml"$'\t'"x86_64-pc-windows-msvc" \
+  "$SHIPPING_SELECTION" || fail "shipping selection lacks tiler-windows Windows target"
+for crate in tiler-live-fixture tiler-kde-settings-exporter; do
+  if grep -Fq -- "$CLONE/crates/$crate/Cargo.toml" "$SHIPPING_SELECTION"; then
+    fail "shipping selection must exclude non-product crate $crate"
+  fi
+done
 
 git -C "$CLONE" tag "$TAG" >/dev/null 2>&1 || { fail "could not tag clone"; exit 1; }
 # Fail closed: a tag without the committed union notice must not archive.
