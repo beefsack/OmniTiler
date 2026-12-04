@@ -23,7 +23,7 @@
 //   known ordinary prime is baselined for D4.1 to eliminate or retry-gate.
 //
 // Production trees only (absent future roots are skipped):
-// - Rust: tiler-core, tiler-protocol, tiler-broker, tiler-settings,
+// - Rust: tiler-core, tiler-protocol, tiler-broker, tiler-log, tiler-settings,
 //   tiler-settings-ui, omnitiler, tiler-windows, tiler-macos.
 // - C++/TS/JS: kwin/native-effect, kwin/src, gnome/src.
 // Rust test-only files (`*_tests.rs`, `#[cfg(test)]` items, modules declared
@@ -60,6 +60,7 @@ const TREES = [
   { root: "crates/tiler-core/src", family: "rust" },
   { root: "crates/tiler-protocol/src", family: "rust" },
   { root: "crates/tiler-broker/src", family: "rust" },
+  { root: "crates/tiler-log/src", family: "rust" },
   { root: "crates/tiler-settings/src", family: "rust" },
   { root: "crates/tiler-settings-ui/src", family: "rust" },
   { root: "crates/omnitiler/src", family: "rust" },

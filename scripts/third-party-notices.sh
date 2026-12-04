@@ -41,7 +41,7 @@ ABOUT_TEMPLATE="$REPO_ROOT/about.hbs"
 
 SHIPPING_ROOTS="omnitiler"
 LINUX_TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
-WORKSPACE_MEMBERS="omnitiler tiler-core tiler-protocol tiler-broker tiler-windows tiler-macos"
+WORKSPACE_MEMBERS="omnitiler tiler-core tiler-protocol tiler-broker tiler-log tiler-windows tiler-macos"
 # cargo-about generate selects either one active package (--manifest-path) or
 # the whole workspace (--workspace); it has no --package selector, so the
 # workspace-wide mode would sweep in dev-only members (e.g. tiler-live-fixture)
