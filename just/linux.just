@@ -522,11 +522,11 @@ reload:
       devenv shell --impure -- cargo build -p omnitiler || { echo "error: cargo build failed (via devenv shell --impure); old planner $OLD_PID left running" >&2; exit 1; }
     fi
     [[ -x "$BIN" ]] || { echo "error: worktree Planner binary missing after build: $BIN" >&2; exit 1; }
-    # Temporary until DiagnosticSink: truncate the fixed stderr log only after
-    # the replacement binary exists and before the old Planner is stopped, so
-    # a bad log path fails closed with the old Planner still running. The
-    # Planner's structured broker.log keeps rotating by name.
-    planner_prepare_logs || { echo "error: reload: could not prepare planner log directory and owner-only stderr log (absolute XDG_STATE_HOME or HOME required); refusing" >&2; exit 1; }
+    # Temporary until DiagnosticSink: validate the fixed stderr path without
+    # touching the running Planner's bytes. A bad log path fails closed with
+    # the old Planner still running, and an aborted swap preserves its stderr.
+    # The Planner's structured broker.log keeps rotating by name.
+    planner_prepare_logs_keep_stderr || { echo "error: reload: could not validate planner log directory and owner-only stderr log (absolute XDG_STATE_HOME or HOME required); refusing" >&2; exit 1; }
     # Re-verify identity immediately before terminating (TOCTOU guard).
     # Cargo can atomically replace $BIN, leaving the old exe as "$BIN (deleted)".
     CURRENT_EXE="$(readlink "/proc/$OLD_PID/exe" 2>/dev/null || true)"
@@ -539,13 +539,16 @@ reload:
       echo "error: old planner pid $OLD_PID did not exit; refusing to start a second Planner" >&2
       exit 1
     fi
-    # The old stderr writer is gone: truncate once more so no pre-swap line can
-    # be mistaken for replacement output. The same paths were validated above.
-    planner_prepare_logs || { echo "error: reload: could not re-prepare planner log directory and owner-only stderr log; refusing" >&2; exit 1; }
+    # Re-validate after the bounded exit wait; the path may have been swapped
+    # while waiting. This checked append proves the node is still a regular,
+    # openable, owner-only file before the shell redirection below.
+    planner_prepare_logs_keep_stderr || { echo "error: reload: could not re-validate planner log directory and owner-only stderr log; refusing" >&2; exit 1; }
+    # Append the replacement's stderr: reload preserves the previous Planner's
+    # stderr even across a successful swap, while dev-on starts a new file.
     if [[ -n "$RELOAD_INTENT_ROOT" ]]; then
-      env XDG_RUNTIME_DIR="$RELOAD_INTENT_ROOT" DBUS_SESSION_BUS_ADDRESS="$RELOAD_DBUS_ADDR" setsid nohup "$BIN" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
+      env XDG_RUNTIME_DIR="$RELOAD_INTENT_ROOT" DBUS_SESSION_BUS_ADDRESS="$RELOAD_DBUS_ADDR" setsid nohup "$BIN" planner-service >/dev/null 2>>"$PLANNER_STDERR" </dev/null &
     else
-      setsid nohup "$BIN" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
+      setsid nohup "$BIN" planner-service >/dev/null 2>>"$PLANNER_STDERR" </dev/null &
     fi
     LAUNCH_PID=$!
     NEW_PID=""

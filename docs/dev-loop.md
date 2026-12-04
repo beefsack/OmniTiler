@@ -157,12 +157,12 @@ rejected outright (the live scope is not provable); changing scope requires
   `broker.log`, which may be absent until the Planner writes its first record
   (an existing non-regular or symlinked path is rejected) and which the
   Planner rotates independently (`tail -F` follows it by name across
-  rotation), and line 2 is the fixed core
-  `planner-stderr.log` (temporary until DiagnosticSink; truncated on each
-  Planner launch or replacement). It also tails the tray stderr
-  log prefixed `[tray]` when owned, and the KWin
-   journal plugin lines (`journalctl --user -f _PID=<kwin-pid>` from the
-    receipt `.pid`, filtered to `omnitiler:`) prefixed `[kwin]`.
+  rotation), and line 2 is the fixed core `planner-stderr.log` (temporary
+  until DiagnosticSink). A fresh `dev-on` starts a new stderr log; `reload`
+  appends to it, so an aborted replacement does not erase prior stderr.
+  It also tails the owned tray's stderr with the `[tray]` prefix and the KWin
+  journal plugin lines (`journalctl --user -f _PID=<kwin-pid>` from the
+  receipt `.pid`, filtered to `omnitiler:`) with the `[kwin]` prefix.
    The labeled stream is also captured at `$STATE_DIR/dev-log`'s path; the
    durable file persists after teardown.
    `Ctrl-C` stops the tails, stops only the verified owned tray pid
@@ -367,7 +367,7 @@ devenv shell --impure -- cargo build
 # Temporary until DiagnosticSink: core stderr (the resize-refusal grammar) goes
 # to a fixed owner-only file next to the Planner's independently rotating
 # broker.log. A relative XDG_STATE_HOME is ignored per the XDG base-directory
-# definition. Truncate this file before each launch.
+# definition. This standalone fresh launch starts a new stderr log.
 PLANNER_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 [[ "$PLANNER_STATE_HOME" == /* ]] || PLANNER_STATE_HOME="$HOME/.local/state"
 PLANNER_STDERR="$PLANNER_STATE_HOME/omnitiler/logs/planner-stderr.log"

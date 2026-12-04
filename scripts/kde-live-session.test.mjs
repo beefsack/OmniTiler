@@ -2,6 +2,11 @@
 // No live calls: all effects go through an in-memory fake io.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createLiveInput, createLiveFixture, createDevSession } from "./kde-live-session.mjs";
 
 const SOCK = "/fixture/input.sock";
@@ -665,7 +670,7 @@ test("dev off rejects a one-path planner pointer without copying it", async () =
   assert.deepEqual(F.execLog.map((c) => c.argv[1]).slice(-2), ["dev-off", "dev-status"]);
 });
 
-test("dev off rejects noncanonical planner pointer names without copying them", async () => {
+test("dev off rejects wrong planner pointer basenames without copying them", async () => {
   const dir = DEV_RT + "/state/omnitiler/logs";
   const brokerPath = dir + "/broker.log";
   const extraPath = dir + "/other.log";
@@ -741,3 +746,68 @@ test("dev verified off is idempotent", async () => {
   assert.equal(F.writeLog.length, writeN);
   assert.equal(F.mkdirLog.length, mkdirN);
 });
+
+function realDevIo() {
+  return {
+    exec: async (argv) => ({
+      status: 0,
+      stdout: argv[1] === "dev-status" ? "dev mode: DOWN\n" : "",
+      stderr: "",
+    }),
+    exists: async (p) => {
+      try { await access(p); return true; } catch (e) { return false; }
+    },
+    mkdir: async (p, mode) => { await mkdir(p, { mode }); },
+    writeFile: async (p, data, mode) => { await writeFile(p, data, { mode }); },
+    readFile: async (p) => readFile(p, "utf8"),
+    readdir: async (p) => readdir(p),
+  };
+}
+
+test("dev off collects raw helper state paths through filesystem resolution",
+  { skip: process.platform === "win32" }, async () => {
+    const tmp = await mkdtemp(path.join(tmpdir(), "omnitiler-dev-logs-"));
+    try {
+      await mkdir(path.join(tmp, "real", "nested"), { recursive: true });
+      await symlink(path.join(tmp, "real", "nested"), path.join(tmp, "link"));
+      // Raw spelling: the kernel resolves link then '..' to real/, while
+      // lexical normalization would name tmp/omnitiler/logs instead.
+      const rawStateHome = tmp + "/link/..";
+      const helper = path.join(path.dirname(fileURLToPath(import.meta.url)), "dev-planner-helpers.sh");
+      const out = execFileSync("bash", ["-c",
+        'source "$1"; planner_prepare_logs; printf "%s\\n%s\\n" "$PLANNER_BROKER_LOG" "$PLANNER_STDERR"',
+        "bash", helper], {
+        env: Object.assign({}, process.env, {
+          XDG_STATE_HOME: rawStateHome, HOME: path.join(tmp, "home"),
+        }),
+        encoding: "utf8",
+      });
+      const [brokerTarget, stderrTarget] = out.trim().split("\n");
+      assert.ok(brokerTarget && stderrTarget, "helper must print both log paths");
+      assert.ok(brokerTarget.startsWith(rawStateHome + "/"), brokerTarget);
+      assert.notEqual(path.posix.normalize(brokerTarget), brokerTarget,
+        "test requires a raw spelling that differs from lexical normalization");
+      const actualLogDir = path.join(tmp, "real", "omnitiler", "logs");
+      const lexicalBroker = path.posix.normalize(brokerTarget);
+      await mkdir(path.dirname(lexicalBroker), { recursive: true });
+      await writeFile(lexicalBroker, "lexically-normalized-wrong\n");
+      await writeFile(path.join(actualLogDir, "broker.log"), "kernel-broker\n");
+      await writeFile(path.join(actualLogDir, "planner-stderr.log"), "kernel-stderr\n");
+      const runtime = path.join(tmp, "runtime");
+      await mkdir(path.join(runtime, "omnitiler-dev"), { recursive: true });
+      await writeFile(path.join(runtime, "omnitiler-dev", "planner-log"),
+        brokerTarget + "\n" + stderrTarget + "\n");
+      const evidence = path.join(tmp, "evidence");
+      await mkdir(evidence);
+      const s = createDevSession({
+        io: realDevIo(), root: tmp, env: { XDG_RUNTIME_DIR: runtime }, evidenceDir: evidence,
+      });
+      await s.on("leg-a");
+      await s.off();
+      const dest = path.join(evidence, "runtime-logs-1");
+      assert.equal(await readFile(path.join(dest, "broker.log"), "utf8"), "kernel-broker\n");
+      assert.equal(await readFile(path.join(dest, "planner-stderr.log"), "utf8"), "kernel-stderr\n");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });

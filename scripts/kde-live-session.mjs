@@ -418,15 +418,18 @@ export function createDevSession(opts) {
       const ptr = runtimeDir + "/omnitiler-dev/planner-log";
       if (await io.exists(ptr)) {
         // Line 1 is the structured broker.log, line 2 the fixed core stderr
-        // log. Accept only those two canonical sibling names so a corrupted
-        // pointer cannot select an arbitrary file for the evidence bundle.
+        // log. The launcher records the state paths as spelled; the kernel
+        // resolves symlink components before any '..', so lexical
+        // normalization would name the wrong file. Accept the raw absolute
+        // spellings instead, keeping the fixed basenames and sibling check so
+        // a corrupted pointer can only select those two names from one
+        // directory.
         const targets = String(await io.readFile(ptr)).split("\n")
           .map((line) => line.trim()).filter(Boolean);
         if (targets.length !== 2) fail("planner log pointer must name exactly two paths");
         for (const target of targets) {
-          if (!pathPosix.isAbsolute(target) || target.includes("\0") ||
-            pathPosix.normalize(target) !== target) {
-            fail("planner log pointer paths must be canonical absolute paths");
+          if (!pathPosix.isAbsolute(target) || target.includes("\0")) {
+            fail("planner log pointer paths must be absolute paths");
           }
         }
         const [brokerTarget, stderrTarget] = targets;

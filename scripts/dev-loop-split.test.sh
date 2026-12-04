@@ -834,6 +834,60 @@ EXPECTED_LOG_DIR="$WORK/home/.local/state/omnitiler/logs"
 [[ -f "$EXPECTED_LOG_DIR/planner-stderr.log" && "$(stat -c %a -- "$EXPECTED_LOG_DIR/planner-stderr.log")" == "600" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on relative xdg fallback]" >&2; FAIL=$((FAIL + 1)); }
 [[ "$(sed -n '1p' "$WORK/runtime/omnitiler-dev/planner-log")" == "$EXPECTED_LOG_DIR/broker.log" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on relative xdg pointer]" >&2; FAIL=$((FAIL + 1)); }
 
+# reload: a partial swap keeps the previous Planner's stderr, and a successful
+# replacement appends to it instead of truncating; only dev-on starts fresh.
+reset_state
+set_controller false
+( trap '' TERM; while :; do sleep 0.2; done ) &
+RELOAD_ABORT_PID=$!
+make_planner_proc "$RELOAD_ABORT_PID" 778020
+set_planner_owned "$RELOAD_ABORT_PID"
+mkdir -p "$WORK/runtime/omnitiler-dev"
+printf '%s\n' "$RELOAD_ABORT_PID" > "$WORK/runtime/omnitiler-dev/planner-pid"
+printf '%s\n' "$OMNITILER_BIN" > "$WORK/runtime/omnitiler-dev/planner-exe"
+printf '778020\n' > "$WORK/runtime/omnitiler-dev/planner-start"
+STDERR_LOG="$WORK/xdg-state/omnitiler/logs/planner-stderr.log"
+printf 'previous-planner-stderr\n' > "$STDERR_LOG"
+chmod 600 "$STDERR_LOG"
+: > "$WORK/calls.log"
+run_just reload
+check_exit 1 "reload aborted exit"
+assert_contains "did not exit" "reload aborted old planner message"
+assert_calls_contain "cargo build" "reload aborted build"
+assert_calls_missing "setsid " "reload aborted no replacement launch"
+[[ "$(cat "$STDERR_LOG" 2>/dev/null)" == "previous-planner-stderr" ]] && PASS=$((PASS + 1)) || { echo "FAIL [reload aborted discarded previous stderr]" >&2; FAIL=$((FAIL + 1)); }
+kill -0 "$RELOAD_ABORT_PID" 2>/dev/null && PASS=$((PASS + 1)) || { echo "FAIL [reload aborted lost running planner]" >&2; FAIL=$((FAIL + 1)); }
+kill -KILL "$RELOAD_ABORT_PID" 2>/dev/null || true
+wait "$RELOAD_ABORT_PID" 2>/dev/null || true
+
+reset_state
+set_controller false
+sleep 300 &
+RELOAD_OLD_PID=$!
+make_planner_proc "$RELOAD_OLD_PID" 778021
+set_planner_owned "$RELOAD_OLD_PID"
+mkdir -p "$WORK/runtime/omnitiler-dev"
+printf '%s\n' "$RELOAD_OLD_PID" > "$WORK/runtime/omnitiler-dev/planner-pid"
+printf '%s\n' "$OMNITILER_BIN" > "$WORK/runtime/omnitiler-dev/planner-exe"
+printf '778021\n' > "$WORK/runtime/omnitiler-dev/planner-start"
+STDERR_LOG="$WORK/xdg-state/omnitiler/logs/planner-stderr.log"
+printf 'previous-planner-stderr\n' > "$STDERR_LOG"
+chmod 600 "$STDERR_LOG"
+sleep 300 &
+RELOAD_NEW_PID=$!
+make_planner_proc "$RELOAD_NEW_PID" 778022
+printf '%s\n' "$RELOAD_NEW_PID" > "$WORK/state/next-owner-pid"
+run_just reload
+check_exit 0 "reload preserves stderr exit"
+assert_calls_contain "setsid " "reload preserves stderr launch"
+[[ "$(cat "$STDERR_LOG" 2>/dev/null)" == "previous-planner-stderr" ]] && PASS=$((PASS + 1)) || { echo "FAIL [reload truncated previous stderr on success]" >&2; FAIL=$((FAIL + 1)); }
+[[ "$(stat -c %a -- "$STDERR_LOG")" == "600" ]] && PASS=$((PASS + 1)) || { echo "FAIL [reload preserved stderr mode]" >&2; FAIL=$((FAIL + 1)); }
+[[ "$(sed -n '2p' "$WORK/runtime/omnitiler-dev/planner-log")" == "$STDERR_LOG" ]] && PASS=$((PASS + 1)) || { echo "FAIL [reload stderr pointer]" >&2; FAIL=$((FAIL + 1)); }
+kill "$RELOAD_OLD_PID" 2>/dev/null || true
+kill "$RELOAD_NEW_PID" 2>/dev/null || true
+wait "$RELOAD_OLD_PID" 2>/dev/null || true
+wait "$RELOAD_NEW_PID" 2>/dev/null || true
+
 # dev-on: Planner up/controller down recovers without launching/killing.
 reset_state
 make_planner_proc 4243 222222

@@ -15,21 +15,43 @@ planner_log_dir() {
   fi
 }
 
-# Resolve the fixed log paths and recreate the owner-only core stderr file.
-# broker.log belongs to the Planner and is never touched here. Rejecting an
-# existing non-regular or symlinked stderr node prevents truncating a FIFO or
-# redirecting the Planner's stderr outside this directory. Sets
+# Resolve the fixed log paths and create the owner-only log directory. Sets
 # PLANNER_LOG_DIR, PLANNER_BROKER_LOG, and PLANNER_STDERR for the caller.
-planner_prepare_logs() {
+planner_log_paths() {
   local log_dir
   log_dir="$(planner_log_dir)" || return 1
   PLANNER_LOG_DIR="$log_dir"
   PLANNER_BROKER_LOG="$log_dir/broker.log"
   PLANNER_STDERR="$log_dir/planner-stderr.log"
   ( umask 077; mkdir -p -- "$log_dir" ) || return 2
+}
+
+# Reject an existing non-regular or symlinked stderr node so a later append or
+# truncate cannot write a FIFO or redirect the Planner's stderr outside this
+# directory.
+planner_check_stderr_node() {
   if [[ -e "$PLANNER_STDERR" || -L "$PLANNER_STDERR" ]]; then
-    [[ -f "$PLANNER_STDERR" && ! -L "$PLANNER_STDERR" ]] || return 3
+    [[ -f "$PLANNER_STDERR" && ! -L "$PLANNER_STDERR" ]] || return 1
   fi
+}
+
+# Resolve the fixed log paths and keep any existing core stderr file
+# byte-for-byte intact, proving the node is openable for append without
+# truncating it and creating it owner-only if absent. Reload uses this so a
+# replacement attempt, including an abort, preserves the previous Planner's
+# stderr. broker.log belongs to the Planner and is never touched here.
+planner_prepare_logs_keep_stderr() {
+  planner_log_paths || return $?
+  planner_check_stderr_node || return 3
+  ( umask 077; : >> "$PLANNER_STDERR" ) || return 4
+  chmod 600 -- "$PLANNER_STDERR" || return 5
+}
+
+# Resolve the fixed log paths and recreate the owner-only core stderr file.
+# A fresh dev-on starts a new stderr log; the fixed path stays the same.
+planner_prepare_logs() {
+  planner_log_paths || return $?
+  planner_check_stderr_node || return 3
   ( umask 077; : > "$PLANNER_STDERR" ) || return 4
   chmod 600 -- "$PLANNER_STDERR" || return 5
 }
