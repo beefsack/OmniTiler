@@ -131,10 +131,20 @@ impl WorldTransaction<'_> {
         // On the edge capture the new primary role is not yet proven
         // stable. Hold automatic workspace writes on that capture only;
         // compare the re-derived roles again on the next accepted capture.
+        // A real None->Some authority recovery after an accepted capture is
+        // such an edge; the very first accepted capture is bootstrap and
+        // must not delay its ordinary convergence.
+        let prior_capture = self.world.staged.presentation_v4.is_some();
         self.scratch.primary_only_role_changed = self.connection.primary_only_native_selector()
-            && Self::primary_output_in(&self.world.staged)
-                .zip(Self::primary_output_in(&staged))
-                .is_some_and(|(previous, primary)| previous != primary);
+            && prior_capture
+            && match (
+                Self::primary_only_authority_in(&self.world.staged),
+                Self::primary_only_authority_in(&staged),
+            ) {
+                (Some(previous), Some(next)) => previous != next,
+                (None, Some(_)) => true,
+                _ => false,
+            };
         self.world.staged = staged;
     }
 

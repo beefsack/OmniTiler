@@ -1176,9 +1176,13 @@ impl WorldTransaction<'_> {
     /// and passes through (the retain path below validates it); `None`
     /// resolves in core from the cursor-first switch target over the
     /// report cursor and retained focused facts, then the primary/first
-    /// fallback. `None` only when every source is unknown: callers refuse
-    /// without inventing focus. View authorization is checked separately
-    /// after resolution.
+    /// fallback. Under host-owned primary-only the mutable selector exists
+    /// on exactly one authority output: an implicit resolution on any other
+    /// live output redirects there before ring, history, or trailing
+    /// resolution. With no valid authority nothing resolves, so callers
+    /// refuse instead of falling through to a first-screen primary. `None`
+    /// only when every source is unknown or authority fails closed; view
+    /// authorization is checked separately after resolution.
     pub(crate) fn resolve_selection_output(
         &self,
         ctx: &crate::world_engine::RawRouting<'_>,
@@ -1187,12 +1191,23 @@ impl WorldTransaction<'_> {
         if let Some(output) = explicit {
             return Some(output.clone());
         }
-        crate::cursor_targeting::resolve_switch_output(
+        let resolved = crate::cursor_targeting::resolve_switch_output(
             self.connection.switch_target_setting(),
             self.fresh_cursor_output(ctx).as_ref(),
             self.focused_output(ctx).as_ref(),
             &self.primary_first_outputs(ctx),
-        )
+        );
+        if self.connection.primary_only_native_selector() {
+            // The capability has exactly one selector authority: an implicit
+            // resolution on any other live output maps to it without a
+            // second authority scan. No authority fails closed.
+            let authority = Self::primary_only_authority_in(&self.world.staged);
+            return match resolved {
+                Some(output) if Some(&output) != authority => authority.cloned(),
+                other => other,
+            };
+        }
+        resolved
     }
 
     /// Send ring for a window homed on `output`: the same ring as

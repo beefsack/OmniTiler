@@ -1130,7 +1130,7 @@ fn primary_unplug_then_return_keeps_dormant_ring_and_surviving_primary() {
 }
 
 #[test]
-fn numbered_selection_on_static_secondary_refuses_at_view_guard() {
+fn numbered_selection_refuses_explicit_static_target_and_redirects_implicit() {
     let (mut engine, generation) = primary_only_engine();
     let base = bound_report(&generation);
     let first = accepted(&mut engine, &base);
@@ -1160,9 +1160,8 @@ fn numbered_selection_on_static_secondary_refuses_at_view_guard() {
         "explicit refusal writes nothing"
     );
 
-    // An ordinary fresh cursor on static B resolves implicitly to B; the
-    // same view guard refuses before any ring resolution or write, and A is
-    // untouched.
+    // A fresh cursor on static B redirects an output-unspecified selection
+    // to A before resolving the index in A's ring.
     let mut implicit = command_report_at(
         &base,
         3,
@@ -1172,16 +1171,15 @@ fn numbered_selection_on_static_secondary_refuses_at_view_guard() {
         },
     );
     implicit.cursor = Some((2400, 500));
-    let reply = expect_rejected(
-        &mut engine,
-        &implicit,
-        3,
-        CommandRejectKind::ViewOutputUnknown,
-    );
-    assert_eq!(view_of(&reply, "out-a"), a_view);
+    let target = workspace_bound(&first, "out-a", "native-a1");
+    let reply = accepted(&mut engine, &implicit);
+    assert_eq!(view_of(&reply, "out-a").as_deref(), Some(target.as_str()));
     assert_eq!(view_of(&reply, "out-b"), b_view);
     assert_eq!(ring_snapshot(&reply, "out-b"), b_ring);
-    assert!(reply.transfers.is_empty());
+    assert_eq!(reply.transfers.len(), 1);
+    assert!(matches!(reply.transfers[0].kind, TransferKind::View));
+    assert_eq!(reply.transfers[0].target_output.0, "out-a");
+    assert_eq!(reply.transfers[0].target_workspace, target);
     assert!(creation_targets(&reply, "out-b").is_empty());
     // #primary-only-native-selector TBD (native/refusal UI acceptance):
     // only the typed view-guard refusal is pinned; UI feedback is not.
@@ -1536,8 +1534,8 @@ fn follow_to_unshown_former_primary_refuses_before_moving_member() {
         view_of(&selected, "out-a").as_deref(),
         Some(target.as_str())
     );
-    // The role edge still reports A's old native current. A follow send
-    // to the retained view would require a native switch on now-static A.
+    // The role edge reconciles A to its observed native current. A follow
+    // send to the abandoned, unshown target still refuses without moving.
     let mut edge = command_report_at(
         &base,
         3,
@@ -1551,7 +1549,7 @@ fn follow_to_unshown_former_primary_refuses_before_moving_member() {
     edge.primary_output = Some(OutputId("out-b".to_owned()));
     let reply = expect_rejected(&mut engine, &edge, 3, CommandRejectKind::ViewOutputUnknown);
     assert_eq!(window_home(&reply, "win-a"), window_home(&first, "win-a"));
-    assert_eq!(view_of(&reply, "out-a"), view_of(&selected, "out-a"));
+    assert_eq!(view_of(&reply, "out-a"), view_of(&first, "out-a"));
     assert!(reply.transfers.is_empty());
     assert!(reply.native_creations.is_empty());
 }

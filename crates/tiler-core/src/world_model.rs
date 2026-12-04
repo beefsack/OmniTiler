@@ -41,12 +41,34 @@ impl WorldTransaction<'_> {
         staged.screens.first().map(|screen| &screen.output)
     }
 
+    /// Selector-authority output for host-owned primary-only: the host
+    /// designation only when it names a valid staged screen. A sole valid
+    /// screen with no held screens is the compatibility fallback for hosts
+    /// that cannot designate one. Anything ambiguous (a missing, held, or
+    /// unknown designation across multiple live screens, or any held screen
+    /// beside the fallback) fails closed: no output owns selector authority.
+    pub(crate) fn primary_only_authority_in(staged: &StagedReport) -> Option<&OutputId> {
+        if let Some(designated) = staged.observation.primary_output.as_ref()
+            && staged
+                .screens
+                .iter()
+                .any(|screen| screen.output == *designated)
+        {
+            return Some(designated);
+        }
+        match staged.screens.as_slice() {
+            [only] if staged.held_screens.is_empty() => Some(&only.output),
+            _ => None,
+        }
+    }
+
     /// Only the current primary has mutable native workspace structure.
     /// A held or disconnected output is not the primary and must not
     /// acquire indirect authority through workspace displacement.
     pub(crate) fn primary_only_static_output(&self, output: &str) -> bool {
         self.connection.primary_only_native_selector()
-            && Self::primary_output_in(&self.world.staged).is_none_or(|primary| primary.0 != output)
+            && Self::primary_only_authority_in(&self.world.staged)
+                .is_none_or(|primary| primary.0 != output)
     }
 
     /// Live output order for one staged observation: ordinal-interleaved

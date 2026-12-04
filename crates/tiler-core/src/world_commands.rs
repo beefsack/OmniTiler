@@ -1937,6 +1937,10 @@ pub(crate) enum CommandApplied {
     },
 }
 
+#[cfg(test)]
+#[path = "primary_only_authority_tests.rs"]
+mod primary_only_authority_tests;
+
 fn reject_workspace_migration_failure(err: WorkspaceMigrationFailure) -> CommandApplied {
     match err {
         WorkspaceMigrationFailure::Layout(LayoutFailure::Semantics(kind)) => {
