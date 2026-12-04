@@ -151,7 +151,8 @@ Key properties:
    `OpenOptions::append(true)` to `<logs_dir>/panic.log` (bounded to 64 KiB)
    without touching the ring mutex -- guaranteeing zero deadlock if a thread
    panics while holding the ring lock and leaving crash evidence even if the
-   main log is busy.
+   main log is busy. The previous hook runs only with `debug_assertions`;
+   release builds emit only the sanitized panic record.
 6. **File rotation & hard 10 MiB cap per stream**:
    - Active file `<component>.log` rotates at **`5 MiB`** (`5 * 1024 * 1024`
      bytes): flush, close, atomic rename `<component>.log` ->
@@ -255,17 +256,18 @@ Schema rules:
 
 ### 3.1 Absolute Never-Log List (Enforced at Emission + CI Audit)
 
-The following data MUST NEVER enter any log line (at `INFO` **or** `DEBUG`),
-any panic record, or any Diagnostics Export artifact:
+The following data MUST NEVER enter structured log lines (at `INFO` **or**
+`DEBUG`), panic records, or Diagnostics Export artifacts. In release builds,
+the shared panic guard also suppresses the previous hook's stderr output.
 
 | Forbidden Category | Concrete Examples Never Logged | Enforcement Mechanism |
 | --- | --- | --- |
 | **Window titles & captions** | Browser tab titles, document names, chat names, `WM_NAME`, `AXTitle`, `GetWindowTextW` | Core/protocol/adapters never attach title fields to log structs; CI redaction audit asserts absence of `title`/`caption`. |
-| **URLs & user document paths** | `https://...`, `/Users/<name>/Documents/tax.pdf`, `C:\Users\<name>\...` | Never read by OmniTiler; path scrubber strips any incidental path in external compositor journals or error diagnostics. |
+| **URLs & user document paths** | `https://...`, `/Users/<name>/Documents/tax.pdf`, `C:\Users\<name>\...` | OmniTiler does not collect them for logging. The export scrubber replaces incidental URLs and whole home paths in external logs and diagnostics as specified in section 3.3. |
 | **Clipboard contents** | Copied text, images, pasteboard data | OmniTiler never reads the clipboard. |
 | **Ordinary / untyped keystrokes** | Typed letters, passwords, WASD gameplay keys, unmatched hotkeys | Input hooks log **only** the matched bound `ActionId` token (e.g., `action=focus-right`) or, during Settings chord recording, an explicit diagnostic token; ordinary keys produce zero log records. |
 | **Environment, auth & machine secrets** | Env vars, D-Bus bus IDs / unique auth cookies, Windows user SIDs, session IDs, API tokens, raw `HWND`s (normal logs) | `float_intent_store.rs:50-52` and `tiling_sys/trace.rs:244-255` rules generalized workspace-wide. |
-| **Panic payload messages** | `format!("unexpected: {user_val}")` strings inside `panic!()` | `PanicDiagGuard` inspects only `payload.is::<&str>()` / `is::<String>()` type, never reading the string bytes (`panic_diag.rs:30-38`). |
+| **Panic payload messages** | `format!("unexpected: {user_val}")` strings inside `panic!()` | `PanicDiagGuard` classifies the payload by type without reading its string bytes. The previous hook is suppressed in release; debug builds still chain it for developer stderr. |
 
 ### 3.2 Safe Logged Identifiers (Allowlist)
 
@@ -288,12 +290,31 @@ Every text, JSON, and journal file written into a diagnostics `.zip` passes
 through one deterministic safe-Rust scrubber (`tiler_log::scrub::Scrubber`)
 before compression:
 
-1. **Resolved user home directory**: replace exact `$HOME` / `%USERPROFILE%`
-   (forward-slash, backslash, and JSON-escaped `\\` variants; case-insensitive
-   on Windows/macOS) with `<HOME>`.
-2. **Pattern fallback for home paths**: replace `/home/<seg>`, `/Users/<seg>`,
-   `[A-Za-z]:\Users\<seg>`, `[A-Za-z]:/Users/<seg>`, and `[A-Za-z]:\\Users\\<seg>`
-   with `<HOME>`.
+Before the numbered rules, replace every `scheme://...` URL with `<URL>`,
+including `file://` URLs. A scheme starts with an ASCII letter, followed by
+zero or more ASCII letters, digits, `+`, `-`, or `.`. JSON-escaped forward
+slashes are also recognized.
+
+The scrubber uses text token boundaries, not filesystem or URL lookups.
+An unescaped double quote ends the token without being consumed, preserving
+JSON string boundaries. A match directly after an unescaped double quote,
+single quote, or backtick can include whitespace up to the matching unescaped
+quote, a line break, or end of input, but never crosses an unescaped double
+quote. Otherwise the token ends at the first whitespace or unescaped double
+quote. Brackets and other punctuation inside the token are redacted along
+with the URL or path.
+Recognized JSON escapes immediately before a match remain outside the
+replacement.
+
+1. **Resolved user home directory**: replace the entire path, including the
+   home directory itself and any descendant components, with `<HOME-PATH>`.
+   Match the resolved `$HOME` / `%USERPROFILE%`, including forward slashes,
+   backslashes, and JSON-escaped separators; match case-insensitively on
+   Windows/macOS.
+2. **Pattern fallback for home paths**: apply the same whole-path replacement
+   under `/home/<seg>`, `/Users/<seg>`, or `[A-Za-z]:\Users\<seg>` (also with
+   forward slashes or JSON-escaped separators). Other absolute paths, such as
+   `/usr/lib/...` and `/nix/store/...`, are not home paths.
 3. **Runtime UID directory**: replace `/run/user/<digits>` with `/run/user/<UID>`.
 4. **Hostname & username**: replace resolved local hostname (from `gethostname`
    / `COMPUTERNAME`, when length >= 3) in journal/syslog headers and
@@ -423,7 +444,7 @@ Tasks slot directly into the existing 5-wave roadmap in
 - Build call metadata at typed broker outcomes and retain it with replay bytes.
   The D-Bus layer uses it for logging and `WorldWake`, without decoding either
   wire body again. No change to existing world replies or wake signals.
-- Keep one rotating broker stream and one chained panic lane per planner
+- Keep one rotating broker stream and one sanitized panic lane per planner
   process. The temporary developer stderr file preserves the existing core
   resize-refusal proof until the separate core sink migration.
 - Expose volatile level control and a read-only, allowlisted world summary on
@@ -431,8 +452,8 @@ Tasks slot directly into the existing 5-wave roadmap in
   Compositor toggles, the settings UI, and the exporter remain separate.
 - Offline regressions cover exact reply and wake tuples, replay, same-UID
   authorization, hostile input redaction, live level changes, startup defaults,
-  rotation, and panic chaining. Live compositor and developer-session checks
-  are separate from these private-bus and injected-log-directory tests.
+  rotation, and debug-only panic chaining. Live compositor and developer-session
+  checks are separate from these private-bus and injected-log-directory tests.
 
 ---
 

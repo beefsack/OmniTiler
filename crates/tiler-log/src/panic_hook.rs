@@ -1,8 +1,10 @@
 //! Sanitized panic records shared by OmniTiler hosts.
 //!
 //! [`PanicDiagGuard`] opens `<log_dir>/panic.log` at installation and installs
-//! a hook that appends one structured row, then delegates to the previous
-//! hook:
+//! a hook that appends one structured row. Debug builds then delegate to the
+//! previous hook; release builds suppress it while the guard is installed, so
+//! the sanitized record is the only panic report. The previous hook is retained
+//! in every profile so a normal drop can restore it.
 //!
 //! ```text
 //! 2026-12-02T04:15:12.880Z | ERROR | panic | thread-panic | role=renderer file=active_border.rs line=214 col=9 payload=string
@@ -28,10 +30,12 @@
 //! guard is inert and the process hook is untouched. Panics before install or
 //! after setup failure are not recorded. Install and restore must be
 //! serialized by the caller; use one guard per process. A normal drop
-//! restores the previous hook. A drop while the thread is already panicking
-//! leaves this hook installed (Rust forbids replacing a hook while panicking).
-//! The previous hook is called at one obvious chaining site and may allocate,
-//! lock, or write to stderr; no claim is made about its behavior.
+//! restores the previous hook, in debug and release builds alike. A drop while
+//! the thread is already panicking leaves this hook installed (Rust forbids
+//! replacing a hook while panicking). Debug builds call the previous hook at
+//! one obvious chaining site; it may allocate, lock, or write to stderr, and no
+//! claim is made about its behavior. Release builds do not call it while the
+//! guard is installed.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -225,6 +229,10 @@ fn open_lane(log_dir: &Path) -> io::Result<PanicLane> {
 type PreservedHook = Arc<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 
 /// Scoped panic-hook guard. Install and restore must be caller-serialized.
+///
+/// While installed, the hook records a sanitized row and, in debug builds,
+/// chains the previous hook; release builds suppress it. A normal drop
+/// restores the previous hook in every profile.
 #[must_use = "the guard restores the previous panic hook when dropped"]
 pub struct PanicDiagGuard {
     previous: Option<PreservedHook>,
@@ -233,16 +241,21 @@ pub struct PanicDiagGuard {
 impl PanicDiagGuard {
     /// Open `<log_dir>/panic.log` and install the sanitized hook.
     ///
+    /// Debug builds chain the previous hook after recording; release builds
+    /// suppress it. The previous hook is retained for restoration either way.
     /// Fail-open: on setup failure no hook is replaced.
     pub fn install(log_dir: &Path) -> Self {
         let Ok(lane) = open_lane(log_dir) else {
             return Self { previous: None };
         };
         let previous: PreservedHook = Arc::from(std::panic::take_hook());
+        #[cfg(debug_assertions)]
         let delegate = Arc::clone(&previous);
         std::panic::set_hook(Box::new(move |info: &PanicHookInfo<'_>| {
             record_panic(&lane, info);
-            // Chain the previous hook, matching tiler-windows' panic_diag.rs.
+            // Debug builds keep the prior report (including host and test
+            // hooks); release builds leave only the sanitized record.
+            #[cfg(debug_assertions)]
             delegate(info);
         }));
         Self {
@@ -334,6 +347,7 @@ mod tests {
     const CHILD_ENV: &str = "TILER_LOG_PANIC_HOOK_CHILD";
     const CHILD_DIR_ENV: &str = "TILER_LOG_PANIC_HOOK_CHILD_DIR";
     const E2E_TEST_NAME: &str = "panic_hook::tests::panic_hook_end_to_end";
+    const PREVIOUS_HOOK_SENTINEL: &str = "previous-panic-hook-sentinel";
     const HEALTHY_SECRET: &str = "panic-payload-secret-must-not-log";
     const AFTER_RESTORE_SECRET: &str = "after-restore-payload-must-not-log";
     const UNWIND_SECRET: &str = "unwind-payload-secret-must-not-log";
@@ -356,6 +370,22 @@ mod tests {
             .append(true)
             .open(path)
             .expect("open test panic log")
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_previous_hook_ran(delegated: &AtomicBool, context: &str) {
+        assert!(
+            delegated.load(Ordering::SeqCst),
+            "debug builds must chain the previous hook {context}"
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn assert_previous_hook_suppressed(delegated: &AtomicBool, context: &str) {
+        assert!(
+            !delegated.load(Ordering::SeqCst),
+            "release builds must suppress the previous hook {context}"
+        );
     }
 
     #[test]
@@ -493,13 +523,28 @@ mod tests {
             std::fs::read_to_string(root.join("unwind").join(PANIC_LOG_FILE)).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&root);
 
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
             "isolated panic-hook child failed: {}\nstdout:\n{}\nstderr:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            stderr
         );
+        let chained = stderr.matches(PREVIOUS_HOOK_SENTINEL).count();
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            chained, 4,
+            "debug builds must chain all four panics through the previous hook:\n{stderr}"
+        );
+        #[cfg(not(debug_assertions))]
+        assert_eq!(
+            chained, 1,
+            "release builds must suppress the previous hook while a guard owns it; \
+             only the restored hook runs:\n{stderr}"
+        );
+        // Sanitized file capture is profile-independent; only stderr chaining
+        // differs between debug and release.
         let healthy_lines: Vec<&str> = healthy.lines().collect();
         assert_eq!(healthy_lines.len(), 1, "one row per panic: {healthy}");
         assert_structured_row(healthy_lines[0]);
@@ -532,17 +577,18 @@ mod tests {
         let seen = Arc::clone(&delegated);
         std::panic::set_hook(Box::new(move |_| {
             seen.store(true, Ordering::SeqCst);
+            eprintln!("{PREVIOUS_HOOK_SENTINEL}");
         }));
         set_current_thread_role(PanicRole::Renderer);
 
-        // Healthy scope: record, chain, then restore on normal drop.
+        // Healthy scope: record, optionally chain, then restore on normal drop.
         let guard = PanicDiagGuard::install(&root.join("healthy"));
         let caught = std::panic::catch_unwind(|| std::panic::panic_any(HEALTHY_SECRET));
         assert!(caught.is_err(), "probe panic must unwind");
-        assert!(
-            delegated.load(Ordering::SeqCst),
-            "previous hook must still run"
-        );
+        #[cfg(debug_assertions)]
+        assert_previous_hook_ran(&delegated, "inside a healthy scope");
+        #[cfg(not(debug_assertions))]
+        assert_previous_hook_suppressed(&delegated, "inside a healthy scope");
         drop(guard);
         delegated.store(false, Ordering::SeqCst);
         let caught = std::panic::catch_unwind(|| {
@@ -551,8 +597,9 @@ mod tests {
         assert!(caught.is_err(), "after-scope panic must unwind");
         assert!(
             delegated.load(Ordering::SeqCst),
-            "healthy drop must restore the previous hook"
+            "healthy drop must restore the previous hook in every profile"
         );
+        delegated.store(false, Ordering::SeqCst);
 
         // Guard dropped while unwinding leaves the lane installed.
         let caught = std::panic::catch_unwind(|| {
@@ -560,19 +607,19 @@ mod tests {
             std::panic::panic_any(UNWIND_SECRET);
         });
         assert!(caught.is_err(), "unwinding panic must unwind");
-        assert!(
-            delegated.load(Ordering::SeqCst),
-            "previous hook must run during unwinding"
-        );
+        #[cfg(debug_assertions)]
+        assert_previous_hook_ran(&delegated, "during unwinding");
+        #[cfg(not(debug_assertions))]
+        assert_previous_hook_suppressed(&delegated, "during unwinding");
         delegated.store(false, Ordering::SeqCst);
         let caught = std::panic::catch_unwind(|| {
             std::panic::panic_any(POST_UNWIND_SECRET);
         });
         assert!(caught.is_err(), "post-unwind panic must unwind");
-        assert!(
-            delegated.load(Ordering::SeqCst),
-            "the lane remains installed after a panicking drop"
-        );
+        #[cfg(debug_assertions)]
+        assert_previous_hook_ran(&delegated, "after a panicking drop");
+        #[cfg(not(debug_assertions))]
+        assert_previous_hook_suppressed(&delegated, "after a panicking drop");
 
         std::panic::set_hook(saved);
         set_current_thread_role(PanicRole::Other);

@@ -454,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn panic_hook_installs_in_child_and_chains_the_previous_hook() {
+    fn panic_hook_child_records_always_and_chains_only_in_debug() {
         let dir = TestDir::new();
         let executable = std::env::current_exe().expect("current test executable");
         let output = Command::new(executable)
@@ -473,11 +473,19 @@ mod tests {
             "the child probe must panic and fail its test"
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
+        #[cfg(debug_assertions)]
         assert!(
             stderr.contains("panic hook child probe payload"),
-            "the previous panic hook must still print to stderr: {stderr}"
+            "debug builds must chain the previous panic hook so the panic reaches stderr: {stderr}"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            !stderr.contains("panic hook child probe payload"),
+            "release builds must suppress the previous panic hook, leaving only the sanitized \
+             record: {stderr}"
         );
         let text = read(&dir.0, "panic.log");
+        assert_eq!(text.lines().count(), 1, "one sanitized panic row: {text}");
         assert!(text.contains(" | ERROR | panic | thread-panic |"), "{text}");
         assert!(text.contains("payload=str"), "{text}");
         assert!(
@@ -487,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "invoked as a child process by panic_hook_installs_in_child_and_chains_the_previous_hook"]
+    #[ignore = "invoked as a child process by panic_hook_child_records_always_and_chains_only_in_debug"]
     fn panic_hook_child_probe() {
         let Some(dir) = std::env::var_os(PANIC_CHILD_ENV) else {
             return;

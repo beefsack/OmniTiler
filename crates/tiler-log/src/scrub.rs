@@ -5,9 +5,9 @@
 //! resolved home, generic home-path fallback, runtime UID directories,
 //! hostname/username tokens, and Windows SIDs. The caller injects every
 //! machine-specific value; this module performs no environment discovery.
-//! Matching is textual (no JSON parsing), and every replacement token is
-//! plain ASCII, so only a match that starts on a complete escaped separator
-//! is accepted and JSON syntax is preserved.
+//! Matching is textual (no JSON parsing) and every replacement token is plain
+//! ASCII. Path matches start on complete raw or escaped separators (or after a
+//! recognized JSON escape), and token boundaries preserve closing JSON quotes.
 //!
 //! [`AppAliases`] is the separately opt-in app-name redactor for values the
 //! exporter has already identified as an app class, bundle id, executable
@@ -15,15 +15,17 @@
 //! The journal predicates at the bottom are membership checks only; time and
 //! line-count selection stay with the exporter.
 //!
-//! Home rules replace only the matched home prefix. They are not a general
-//! absolute-path or URL classifier.
+//! A `scheme://` URL pass runs before every path and identity rule. Home rules
+//! replace a complete home-rooted path, including its descendants, with
+//! `<HOME-PATH>`; they are not a general absolute-path classifier.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-const HOME_TOKEN: &str = "<HOME>";
+const HOME_TOKEN: &str = "<HOME-PATH>";
+const URL_TOKEN: &str = "<URL>";
 const HOST_TOKEN: &str = "<HOST>";
 const USER_HOST_TOKEN: &str = "<USER>@<HOST>";
 const SID_TOKEN: &str = "<SID>";
@@ -123,11 +125,12 @@ impl Scrubber {
 
     /// Applies the ordered redaction passes and returns the scrubbed text.
     ///
-    /// Exact home runs before the generic home fallback, identity tokens
-    /// before header hostnames, and SIDs last.
+    /// URLs run before every path and identity rule, exact home runs before
+    /// the generic home fallback, and SIDs last.
     #[must_use]
     pub fn scrub(&self, text: &str) -> String {
         let mut current: Cow<'_, str> = Cow::Borrowed(text);
+        current = next_stage(current, redact_urls);
         current = next_stage(current, |input| self.redact_resolved_home(input));
         current = next_stage(current, |input| self.redact_home_patterns(input));
         current = next_stage(current, |input| self.redact_runtime_uid(input));
@@ -142,7 +145,10 @@ impl Scrubber {
         let home = self.home.as_ref()?;
         replace_spans(
             text,
-            |input, start| home.end_at(input, start, self.path_case),
+            |input, start| {
+                let root_end = home.end_at(input, start, self.path_case)?;
+                Some(token_end_after(input, start, root_end))
+            },
             HOME_TOKEN,
         )
     }
@@ -150,7 +156,10 @@ impl Scrubber {
     fn redact_home_patterns(&self, text: &str) -> Option<String> {
         replace_spans(
             text,
-            |input, start| self.fallback_home_end(input, start),
+            |input, start| {
+                let root_end = self.fallback_home_end(input, start)?;
+                Some(token_end_after(input, start, root_end))
+            },
             HOME_TOKEN,
         )
     }
@@ -173,15 +182,21 @@ impl Scrubber {
             if at < last {
                 continue;
             }
-            let user_start = username_start(text, at, last);
-            if user_start == at {
-                continue;
+            let mut user_start = username_start(text, at, last);
+            let mut consume_introducer = false;
+            if user_start > last && is_escaped_position(text, user_start) {
+                // A JSON control escape may sit directly before the username.
+                // Its letter is a valid username character, so the backward
+                // scan includes it; skip it and preserve the escape bytes.
+                // `\u` keeps the previous consume-the-introducer behavior so a
+                // replacement cannot leave a half escape behind.
+                match text.as_bytes()[user_start] {
+                    b'b' | b'f' | b'n' | b'r' | b't' => user_start += 1,
+                    b'u' => consume_introducer = true,
+                    _ => {}
+                }
             }
-            // Preserve a standalone JSON control escape before `@`.
-            let escaped = user_start > last && is_escaped_position(text, user_start);
-            let initial = text.as_bytes()[user_start];
-            let escaped_control = escaped && matches!(initial, b'b' | b'f' | b'n' | b'r' | b't');
-            if escaped_control && user_start + 1 == at {
+            if user_start == at {
                 continue;
             }
             let host_start = at + 1;
@@ -216,9 +231,8 @@ impl Scrubber {
             }
 
             let output = output.get_or_insert_with(|| String::with_capacity(text.len()));
-            // Consume the introducing slash if replacing a JSON escape;
-            // otherwise retain ordinary separators such as DOMAIN\alice.
-            let start = user_start - usize::from(escaped_control || escaped && initial == b'u');
+            // Otherwise retain ordinary separators such as DOMAIN\alice.
+            let start = user_start - usize::from(consume_introducer);
             output.push_str(&text[last..start]);
             output.push_str(USER_HOST_TOKEN);
             last = host_end;
@@ -290,12 +304,12 @@ impl Scrubber {
 
     fn unix_fallback_home_end(&self, text: &str, start: usize) -> Option<usize> {
         let bytes = text.as_bytes();
-        if start > 0 && is_separator(bytes[start - 1]) {
+        if !path_token_start_boundary(text, start, true) {
             return None;
         }
         let keyword_start = match bytes.get(start..) {
             Some(rest) if rest.first() == Some(&b'/') => skip_separators(bytes, start),
-            Some([b'\\', b'/', ..]) => start + 2,
+            Some([b'\\', b'/', ..]) => skip_separators(bytes, start),
             _ => return None,
         };
         let keyword_end = ["home", "Users"].into_iter().find_map(|keyword| {
@@ -311,7 +325,7 @@ impl Scrubber {
         if !bytes.get(start)?.is_ascii_alphabetic() {
             return None;
         }
-        if start > 0 && is_path_continuation(text[..start].chars().next_back()?) {
+        if !path_token_start_boundary(text, start, false) {
             return None;
         }
         if bytes.get(start + 1) != Some(&b':') {
@@ -335,6 +349,129 @@ fn next_stage<'a>(input: Cow<'a, str>, stage: impl FnOnce(&str) -> Option<String
         Some(next) => Cow::Owned(next),
         None => input,
     }
+}
+
+/// Replaces every `scheme://...` URL with `<URL>`.
+///
+/// A scheme starts at an ASCII letter and consumes following ASCII letters,
+/// digits, `+`, `-`, and `.`; the two separators after `:` may each be a raw
+/// `/` or a JSON-escaped `\/`. Matching is textual and deliberately accepts
+/// mixed encodings.
+fn redact_urls(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut output: Option<String> = None;
+    let mut last = 0;
+    let mut pos = 0;
+    let mut after_escape = false;
+
+    while pos < text.len() {
+        if bytes[pos] == b'\\'
+            && let Some(escape_end) = json_escape_end(text, pos)
+        {
+            // Keep recognized escape bytes verbatim. A URL may start directly
+            // after an escape even though its first letter then follows the
+            // escape's own letter.
+            pos = escape_end;
+            after_escape = true;
+            continue;
+        }
+        let byte = bytes[pos];
+        // A letter preceded by another letter belongs to a run already
+        // considered at that run's start. Digits, `+`, `-`, and `.` cannot
+        // start a scheme, so a following letter is still a candidate. A
+        // recognized escape makes the following position a fresh start.
+        if byte.is_ascii_alphabetic()
+            && (after_escape || pos == 0 || !bytes[pos - 1].is_ascii_alphabetic())
+        {
+            let mut scheme_end = pos + 1;
+            while scheme_end < bytes.len() && is_uri_scheme_byte(bytes[scheme_end]) {
+                scheme_end += 1;
+            }
+            if bytes.get(scheme_end) == Some(&b':')
+                && let Some(body_start) = url_separator_pair_end(bytes, scheme_end + 1)
+            {
+                let end = token_end_after(text, pos, body_start);
+                let output = output.get_or_insert_with(|| String::with_capacity(text.len()));
+                output.push_str(&text[last..pos]);
+                output.push_str(URL_TOKEN);
+                last = end;
+                pos = end;
+                after_escape = false;
+                continue;
+            }
+            pos = scheme_end;
+            after_escape = false;
+            continue;
+        }
+        pos += text[pos..].chars().next().map_or(1, char::len_utf8);
+        after_escape = false;
+    }
+
+    output.map(|mut output| {
+        output.push_str(&text[last..]);
+        output
+    })
+}
+
+fn is_uri_scheme_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+}
+
+/// Consumes exactly two URL slashes starting at `pos`. Each slash is either
+/// raw (`/`) or a JSON escape (`\/`).
+fn url_separator_pair_end(bytes: &[u8], pos: usize) -> Option<usize> {
+    let after_first = escaped_or_raw_slash_end(bytes, pos)?;
+    escaped_or_raw_slash_end(bytes, after_first)
+}
+
+fn escaped_or_raw_slash_end(bytes: &[u8], pos: usize) -> Option<usize> {
+    match bytes.get(pos..) {
+        Some([b'/', ..]) => Some(pos + 1),
+        Some([b'\\', b'/', ..]) => Some(pos + 2),
+        _ => None,
+    }
+}
+
+/// Extends a match that starts at `start` and currently ends at `root_end` to
+/// the end of its enclosing token.
+///
+/// A token directly wrapped by `"`, `'`, or `` ` `` ends at the matching
+/// unescaped closing delimiter, so spaces are included; the scan never crosses
+/// a line or an unescaped double quote that is not its own delimiter. If no
+/// closing delimiter appears before such a boundary, the token ends there
+/// instead, so a path tail cannot leak past the wrapper. Every other token
+/// ends at the first whitespace or unescaped double quote.
+/// Backslashes are ordinary token characters here: a Windows `\tax.pdf`
+/// remnant is never decoded as a JSON tab escape, and only quote escaping uses
+/// backslash parity. Closing quote delimiters are preserved outside the
+/// replacement.
+fn token_end_after(text: &str, start: usize, root_end: usize) -> usize {
+    let close = enclosing_delimiter(text, start);
+    for (offset, character) in text[root_end..].char_indices() {
+        let pos = root_end + offset;
+        let line_end = matches!(character, '\r' | '\n');
+        let whitespace_end = close.is_none() && character.is_whitespace();
+        let quote_end =
+            (character == '"' || close == Some(character)) && !is_escaped_position(text, pos);
+        if line_end || whitespace_end || quote_end {
+            return pos;
+        }
+    }
+    text.len()
+}
+
+/// Returns the closing delimiter when the token starting at `start` is
+/// directly wrapped by a recognized opening quote.
+fn enclosing_delimiter(text: &str, start: usize) -> Option<char> {
+    let previous_index = text[..start].char_indices().next_back()?.0;
+    let previous = text[previous_index..].chars().next()?;
+    let close = match previous {
+        '"' => '"',
+        '\'' => '\'',
+        '`' => '`',
+        _ => return None,
+    };
+    (!is_escaped_position(text, previous_index)).then_some(close)
 }
 
 #[derive(Clone, Debug)]
@@ -364,17 +501,18 @@ impl HomePath {
         let bytes = text.as_bytes();
         let mut pos = start;
         if self.absolute {
-            // Start only at the beginning of a separator run. A match that
-            // begins midway through `\/` would delete the escaped character
-            // and leave the preceding backslash dangling in JSON text.
-            if start > 0 && is_separator(bytes[start - 1]) {
+            // Start only at the beginning of a separator run; a match midway
+            // through `\/` would leave a dangling escape. The same boundary as
+            // the fallback keeps a resolved `/home/<user>` from matching
+            // inside a system path such as `/usr/lib/home/<user>`.
+            if !path_token_start_boundary(text, start, true) {
                 return None;
             }
             pos = skip_separators(bytes, pos);
             if pos == start {
                 return None;
             }
-        } else if start > 0 && is_path_continuation(text[..start].chars().next_back()?) {
+        } else if !path_token_start_boundary(text, start, false) {
             return None;
         }
 
@@ -395,9 +533,10 @@ impl HomePath {
     }
 }
 
-/// A home path may be followed by a separator, a token delimiter, or sentence
+/// A home root may be followed by a separator, a token delimiter, or sentence
 /// punctuation. A terminal dot run is punctuation; `.txt` and `./file` are
-/// longer components, so `/custom/al` must not match inside them.
+/// longer components, so `/custom/al` must not match inside them. The
+/// whole-path pass then consumes any following punctuation or terminal dots.
 fn home_boundary_at(text: &str, pos: usize) -> bool {
     let Some(next) = text[pos..].chars().next() else {
         return true;
@@ -482,14 +621,96 @@ fn skip_separators(bytes: &[u8], mut pos: usize) -> usize {
 }
 
 fn is_path_continuation(character: char) -> bool {
+    is_component_binding_char(character) || !character.is_ascii()
+}
+
+/// True when `character` binds to an adjacent path component in ordinary text.
+///
+/// Unlike [`is_path_continuation`], non-ASCII punctuation does not bind, so a
+/// fullwidth colon in `路径：/home/bob` still starts a path.
+fn is_component_binding_char(character: char) -> bool {
     character.is_alphanumeric()
-        || !character.is_ascii()
         || matches!(
             character,
             '_' | '-' | '.' | '@' | '+' | '~' | '%' | '$' | '#'
         )
 }
 
+/// True at the start of a path token.
+///
+/// `absolute` rejects a start midway through a leading separator run. A
+/// recognized JSON escape ending immediately before the start is a boundary,
+/// so `\t/home/bob` and `\u0020/home/bob` redact the path while leaving the
+/// escape bytes outside the replacement.
+fn path_token_start_boundary(text: &str, start: usize, absolute: bool) -> bool {
+    let Some(previous) = text[..start].chars().next_back() else {
+        return true;
+    };
+    if json_escape_ending_at(text, start) {
+        return true;
+    }
+    if absolute && is_separator_char(previous) {
+        return false;
+    }
+    !is_component_binding_char(previous)
+}
+
+/// True when a complete recognized JSON escape sequence ends at `end`.
+fn json_escape_ending_at(text: &str, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    if end >= 2 {
+        let introducer = end - 2;
+        if bytes[introducer] == b'\\'
+            && !is_escaped_position(text, introducer)
+            && matches!(
+                bytes[end - 1],
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+            )
+        {
+            return true;
+        }
+    }
+    end >= 6
+        && bytes[end - 6] == b'\\'
+        && !is_escaped_position(text, end - 6)
+        && bytes[end - 5] == b'u'
+        && bytes[end - 4..end]
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// End of a recognized JSON escape starting at `start`, or `None` for an
+/// ordinary backslash such as a raw Windows separator.
+///
+/// Callers scanning left to right must treat escapes as pairs; this helper
+/// deliberately does not re-check the introducing backslash's parity so a long
+/// backslash run stays linear.
+fn json_escape_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'\\') {
+        return None;
+    }
+    match bytes.get(start + 1).copied()? {
+        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Some(start + 2),
+        b'u' => {
+            let end = start + 6;
+            (end <= bytes.len()
+                && bytes[start + 2..end]
+                    .iter()
+                    .all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(end)
+        }
+        _ => None,
+    }
+}
+
+fn is_separator_char(character: char) -> bool {
+    character == '/' || character == '\\'
+}
+
+/// Returns the end of the username segment after a generic `/home`, `/Users`,
+/// or `[A-Za-z]:\Users` root. [`token_end_after`] then extends the replacement
+/// over the remaining descendant path.
 fn fallback_segment_end(text: &str, start: usize) -> Option<usize> {
     let mut end = start;
     for (offset, character) in text[start..].char_indices() {
@@ -842,7 +1063,7 @@ mod tests {
                 None,
                 "/home/alice/Documents/tax.pdf"
             ),
-            "<HOME>/Documents/tax.pdf"
+            "<HOME-PATH>"
         );
         assert_eq!(
             run(
@@ -852,7 +1073,7 @@ mod tests {
                 None,
                 "\\home\\alice\\Documents"
             ),
-            "<HOME>\\Documents"
+            "<HOME-PATH>"
         );
         assert_eq!(
             run(
@@ -862,7 +1083,7 @@ mod tests {
                 None,
                 "/home\\alice/Documents"
             ),
-            "<HOME>/Documents"
+            "<HOME-PATH>"
         );
         assert_eq!(
             run(
@@ -872,7 +1093,7 @@ mod tests {
                 None,
                 "\\/home\\/alice\\/Documents"
             ),
-            "<HOME>\\/Documents"
+            "<HOME-PATH>"
         );
     }
 
@@ -885,10 +1106,29 @@ mod tests {
         assert_eq!(home_text("/custom/al_other"), "/custom/al_other");
         assert_eq!(home_text("/custom/al.txt"), "/custom/al.txt");
         assert_eq!(home_text("/custom/al./file"), "/custom/al./file");
-        assert_eq!(home_text("see /custom/al/file"), "see <HOME>/file");
-        assert_eq!(home_text("see /custom/al."), "see <HOME>.");
-        assert_eq!(home_text("see /custom/al, ok"), "see <HOME>, ok");
-        assert_eq!(home_text("/custom/al"), "<HOME>");
+        assert_eq!(home_text("see /custom/al/file"), "see <HOME-PATH>");
+        assert_eq!(home_text("see /custom/al."), "see <HOME-PATH>");
+        assert_eq!(home_text("see /custom/al, ok"), "see <HOME-PATH> ok");
+        assert_eq!(home_text("/custom/al"), "<HOME-PATH>");
+    }
+
+    #[test]
+    fn resolved_home_rejects_nested_component_matches() {
+        let home = Some("/home/bob");
+        let home_text = |text| run(home, PathCase::Sensitive, None, None, text);
+
+        assert_eq!(
+            home_text("/usr/lib/home/bob/file"),
+            "/usr/lib/home/bob/file"
+        );
+        assert_eq!(
+            home_text("/usr/lib, /home/bob/file"),
+            "/usr/lib, <HOME-PATH>"
+        );
+        assert_eq!(
+            home_text(r#"{"p":"\t\/home\/bob\/file"}"#),
+            r#"{"p":"\t<HOME-PATH>"}"#
+        );
     }
 
     #[test]
@@ -902,7 +1142,7 @@ mod tests {
                 None,
                 "C:\\Users\\Alice\\file"
             ),
-            "<HOME>\\file"
+            "<HOME-PATH>"
         );
         assert_eq!(
             run(
@@ -922,7 +1162,7 @@ mod tests {
                 None,
                 "c:/Users/alice\\file"
             ),
-            "<HOME>\\file"
+            "<HOME-PATH>"
         );
         assert_eq!(
             run(
@@ -932,30 +1172,30 @@ mod tests {
                 None,
                 "/users/élise/file",
             ),
-            "<HOME>/file"
+            "<HOME-PATH>"
         );
     }
 
     #[test]
     fn generic_home_patterns_cover_all_supported_shapes() {
-        assert_eq!(scrub("/home/bob/file"), "<HOME>/file");
-        assert_eq!(scrub("/Users/bob/file"), "<HOME>/file");
-        assert_eq!(scrub("C:\\Users\\bob\\AppData"), "<HOME>\\AppData");
-        assert_eq!(scrub("C:/Users/bob/AppData"), "<HOME>/AppData");
-        assert_eq!(scrub("C:\\\\Users\\\\bob\\\\AppData"), "<HOME>\\\\AppData");
-        assert_eq!(scrub("D:\\/Users\\/bob/AppData"), "<HOME>/AppData");
+        assert_eq!(scrub("/home/bob/file"), "<HOME-PATH>");
+        assert_eq!(scrub("/Users/bob/file"), "<HOME-PATH>");
+        assert_eq!(scrub("C:\\Users\\bob\\AppData"), "<HOME-PATH>");
+        assert_eq!(scrub("C:/Users/bob/AppData"), "<HOME-PATH>");
+        assert_eq!(scrub("C:\\\\Users\\\\bob\\\\AppData"), "<HOME-PATH>");
+        assert_eq!(scrub("D:\\/Users\\/bob/AppData"), "<HOME-PATH>");
         assert_eq!(scrub("/homepage/bob"), "/homepage/bob");
         assert_eq!(scrub("/home/"), "/home/");
         assert_eq!(scrub("ABC:\\Users\\bob"), "ABC:\\Users\\bob");
     }
 
     #[test]
-    fn generic_home_patterns_follow_case_mode_and_keep_punctuation() {
+    fn generic_home_patterns_follow_case_mode_and_consume_punctuation() {
         assert_eq!(scrub("/HOME/bob/file"), "/HOME/bob/file");
         assert_eq!(scrub("C:\\users\\bob\\file"), "C:\\users\\bob\\file");
         assert_eq!(
             run(None, PathCase::Insensitive, None, None, "/HOME/bob/file"),
-            "<HOME>/file"
+            "<HOME-PATH>"
         );
         assert_eq!(
             run(
@@ -965,11 +1205,241 @@ mod tests {
                 None,
                 "c:\\users\\bob\\file"
             ),
-            "<HOME>\\file"
+            "<HOME-PATH>"
         );
         assert_eq!(
             run(None, PathCase::Insensitive, None, None, "see /home/bob."),
-            "see <HOME>."
+            "see <HOME-PATH>"
+        );
+    }
+
+    #[test]
+    fn scheme_urls_are_replaced_before_path_and_identity_passes() {
+        assert_eq!(scrub("http://example.com"), "<URL>");
+        assert_eq!(
+            scrub("see https://example.com/path?q=1#frag now"),
+            "see <URL> now"
+        );
+        assert_eq!(scrub("file:///home/alice/Documents/tax.pdf"), "<URL>");
+        assert_eq!(scrub("fetch custom+v1.2://host/path?x=y#z"), "fetch <URL>");
+        assert_eq!(
+            run(
+                Some("/home/alice"),
+                PathCase::Sensitive,
+                None,
+                None,
+                "file:///home/alice/Documents/tax.pdf"
+            ),
+            "<URL>"
+        );
+        assert_eq!(
+            run(
+                Some("/home/alice"),
+                PathCase::Sensitive,
+                None,
+                None,
+                "https://example.com/home/alice"
+            ),
+            "<URL>"
+        );
+        assert_eq!(
+            run(
+                None,
+                PathCase::Sensitive,
+                Some("myhost"),
+                Some("alice"),
+                "https://alice@myhost/path"
+            ),
+            "<URL>"
+        );
+        assert_eq!(
+            scrub(r#"{"u":"https:\/\/example.com\/a?b=1#c"}"#),
+            r#"{"u":"<URL>"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"u":"file:\/\/\/home\/alice\/tax.pdf"}"#),
+            r#"{"u":"<URL>"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"u":"https:\//example.com","q":"ok"}"#),
+            r#"{"u":"<URL>","q":"ok"}"#
+        );
+        assert_eq!(scrub("file://"), "<URL>");
+        assert_eq!(scrub("http:/example.com"), "http:/example.com");
+    }
+
+    #[test]
+    fn home_paths_consume_descendants_and_preserve_syntax() {
+        let home = Some("/home/alice");
+        let run_home = |text| run(home, PathCase::Sensitive, None, None, text);
+
+        assert_eq!(
+            run_home("open /home/alice/Documents/tax.pdf now"),
+            "open <HOME-PATH> now"
+        );
+        assert_eq!(
+            run_home(r#""/home/alice/My Documents/tax.pdf""#),
+            r#""<HOME-PATH>""#
+        );
+        assert_eq!(
+            run_home("'/home/alice/My Documents/tax.pdf'"),
+            "'<HOME-PATH>'"
+        );
+        assert_eq!(run_home("`/home/alice/file`"), "`<HOME-PATH>`");
+        assert_eq!(run_home("path=(/home/alice/file)"), "path=(<HOME-PATH>");
+        assert_eq!(
+            run_home(r#"{"p":"\/home\/alice\/My Documents\/tax.pdf","q":"ok"}"#),
+            r#"{"p":"<HOME-PATH>","q":"ok"}"#
+        );
+        assert_eq!(
+            run_home(r#"{"p":"\/home\/alice\/file\"tail","q":"ok"}"#),
+            r#"{"p":"<HOME-PATH>","q":"ok"}"#
+        );
+        assert_eq!(run_home("see /home/alice/file, ok"), "see <HOME-PATH> ok");
+        assert_eq!(run_home("/home/alice/file(1)"), "<HOME-PATH>");
+    }
+
+    #[test]
+    fn escape_prefixed_home_and_url_tokens_are_redacted_without_breaking_json() {
+        assert_eq!(
+            scrub(r#"{"u":"\thttps://example.com/a"}"#),
+            r#"{"u":"\t<URL>"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"u":"\u0020https://example.com/a"}"#),
+            r#"{"u":"\u0020<URL>"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"p":"\t/home/bob/file"}"#),
+            r#"{"p":"\t<HOME-PATH>"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"p":"\t\/home\/bob\/file"}"#),
+            r#"{"p":"\t<HOME-PATH>"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"p":"\u0020/home/bob/file"}"#),
+            r#"{"p":"\u0020<HOME-PATH>"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"p":"\u0020\/home\/bob\/file"}"#),
+            r#"{"p":"\u0020<HOME-PATH>"}"#
+        );
+        assert_eq!(scrub("路径：/home/bob/file"), "路径：<HOME-PATH>");
+        assert_eq!(
+            scrub(r#"{"p":"\tC:\\Users\\bob\\file"}"#),
+            r#"{"p":"\t<HOME-PATH>"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"p":"\u0020C:\\Users\\bob\\file"}"#),
+            r#"{"p":"\u0020<HOME-PATH>"}"#
+        );
+    }
+
+    #[test]
+    fn wrapper_boundaries_do_not_swallow_json_syntax_or_later_tokens() {
+        let home = Some("/home/alice");
+        let run_home = |text| run(home, PathCase::Sensitive, None, None, text);
+
+        assert_eq!(
+            run_home(r#"{"p":"'/home/alice/file","a":"it's"}"#),
+            r#"{"p":"'<HOME-PATH>","a":"it's"}"#
+        );
+        assert_eq!(
+            run_home(r#"{"p":"'/home/alice/My Documents/file","a":"x"}"#),
+            r#"{"p":"'<HOME-PATH>","a":"x"}"#
+        );
+        assert_eq!(
+            run_home(r#"{"p":["[/home/alice/file"]}"#),
+            r#"{"p":["[<HOME-PATH>"]}"#
+        );
+        assert_eq!(
+            run_home(r#"{"p":"[/home/alice/a]/secret"}"#),
+            r#"{"p":"[<HOME-PATH>"}"#
+        );
+        assert_eq!(
+            scrub("see (https://example.com/a?x=1)y=secret) now"),
+            "see (<URL> now"
+        );
+        assert_eq!(
+            scrub(r#"{"u":"'https://example.com/a","a":"it's"}"#),
+            r#"{"u":"'<URL>","a":"it's"}"#
+        );
+        assert_eq!(
+            scrub(r#"{"u":"'https://example.com/a b","a":"x"}"#),
+            r#"{"u":"'<URL>","a":"x"}"#
+        );
+    }
+
+    #[test]
+    fn home_path_boundary_rule_is_textual() {
+        let home = Some("/home/alice");
+        let run_home = |text| run(home, PathCase::Sensitive, None, None, text);
+
+        assert_eq!(
+            run_home("before /home/alice/My Documents after"),
+            "before <HOME-PATH> Documents after"
+        );
+        assert_eq!(
+            run_home(r#""/home/alice/My Documents"after"#),
+            r#""<HOME-PATH>"after"#
+        );
+        assert_eq!(run_home("x='/home/alice/a b';"), "x='<HOME-PATH>';");
+        assert_eq!(run_home("/home/alice/a,b;c"), "<HOME-PATH>");
+    }
+
+    #[test]
+    fn home_fallback_ignores_nested_home_components_in_system_paths() {
+        assert_eq!(scrub("/usr/lib/libfoo.so"), "/usr/lib/libfoo.so");
+        assert_eq!(
+            scrub("/nix/store/abc123-pkg-1.0/bin/tool"),
+            "/nix/store/abc123-pkg-1.0/bin/tool"
+        );
+        assert_eq!(scrub("/usr/lib/home/bob/file"), "/usr/lib/home/bob/file");
+        assert_eq!(
+            scrub("/nix/store/hash-home-1.0/home/bob"),
+            "/nix/store/hash-home-1.0/home/bob"
+        );
+        assert_eq!(
+            scrub("/usr/share/Users/bob/file"),
+            "/usr/share/Users/bob/file"
+        );
+        assert_eq!(scrub("/usr/lib, /home/bob/file"), "/usr/lib, <HOME-PATH>");
+        assert_eq!(scrub("/usr/lib:/home/bob/file"), "/usr/lib:<HOME-PATH>");
+    }
+
+    #[test]
+    fn raw_windows_remnants_are_not_decoded_as_json_escapes() {
+        let windows = Some("C:\\Users\\Alice");
+        assert_eq!(
+            run(
+                windows,
+                PathCase::Sensitive,
+                None,
+                None,
+                "C:\\Users\\Alice\\tax.pdf"
+            ),
+            "<HOME-PATH>"
+        );
+        assert_eq!(
+            run(
+                windows,
+                PathCase::Sensitive,
+                None,
+                None,
+                r#"{"p":"C:\\Users\\Alice\\tax.pdf","q":"ok"}"#
+            ),
+            r#"{"p":"<HOME-PATH>","q":"ok"}"#
+        );
+        assert_eq!(
+            run(
+                windows,
+                PathCase::Sensitive,
+                None,
+                None,
+                r#"{"p":"C:\\Users\\Alice\tax.pdf","q":"ok"}"#
+            ),
+            r#"{"p":"<HOME-PATH>","q":"ok"}"#
         );
     }
 
@@ -1135,6 +1605,44 @@ mod tests {
     }
 
     #[test]
+    fn json_control_escape_before_username_only_is_preserved() {
+        for letter in ['b', 'f', 'n', 'r', 't'] {
+            let input = format!(r#"{{"p":"\{letter}alice@buildbox","q":"ok"}}"#);
+            let expected = format!(r#"{{"p":"\{letter}<USER>@<HOST>","q":"ok"}}"#);
+            assert_eq!(
+                run(
+                    None,
+                    PathCase::Sensitive,
+                    Some("myhost"),
+                    Some("alice"),
+                    &input
+                ),
+                expected,
+                "literal JSON escape \\{letter} must be retained"
+            );
+        }
+    }
+
+    #[test]
+    fn json_control_escape_before_username_and_host_is_preserved() {
+        for letter in ['b', 'f', 'n', 'r', 't'] {
+            let input = format!(r#"{{"p":"\{letter}alice@myhost","q":"ok"}}"#);
+            let expected = format!(r#"{{"p":"\{letter}<USER>@<HOST>","q":"ok"}}"#);
+            assert_eq!(
+                run(
+                    None,
+                    PathCase::Sensitive,
+                    Some("myhost"),
+                    Some("alice"),
+                    &input
+                ),
+                expected,
+                "literal JSON escape \\{letter} must be retained"
+            );
+        }
+    }
+
+    #[test]
     fn windows_sids_are_replaced_only_as_complete_tokens() {
         let sid = "S-1-5-21-1111111111-2222222222-3333333333-1001";
         assert_eq!(
@@ -1159,16 +1667,16 @@ mod tests {
                 None,
                 r#"{"p":"C:\\Users\\Alice\\Documents","q":"a \"quote\""}"#
             ),
-            r#"{"p":"<HOME>\\Documents","q":"a \"quote\""}"#
+            r#"{"p":"<HOME-PATH>","q":"a \"quote\""}"#
         );
 
         assert_eq!(
             scrub(r#"{"p":"\/home\/alice\/file"}"#),
-            r#"{"p":"<HOME>\/file"}"#
+            r#"{"p":"<HOME-PATH>"}"#
         );
         assert_eq!(
             scrub(r#"{"p":"\/home\/bob\"tail"}"#),
-            r#"{"p":"<HOME>\"tail"}"#
+            r#"{"p":"<HOME-PATH>"}"#
         );
         assert_eq!(
             run(
@@ -1178,7 +1686,7 @@ mod tests {
                 None,
                 r#"{"p":"\/home\/alice2"}"#
             ),
-            r#"{"p":"<HOME>"}"#
+            r#"{"p":"<HOME-PATH>"}"#
         );
         assert_eq!(
             run(
@@ -1188,7 +1696,7 @@ mod tests {
                 None,
                 r#"{"p":"\/custom\/al\"tail"}"#
             ),
-            r#"{"p":"<HOME>\"tail"}"#
+            r#"{"p":"<HOME-PATH>"}"#
         );
         assert_eq!(
             scrub(r#"{"p":"\/run/user/1000"}"#),
@@ -1212,7 +1720,7 @@ mod tests {
                 None,
                 r#"{"p":"C:\\Users\\Alice\\\"tail","q":"ok"}"#
             ),
-            r#"{"p":"<HOME>\\\"tail","q":"ok"}"#
+            r#"{"p":"<HOME-PATH>","q":"ok"}"#
         );
         assert_eq!(
             run(
@@ -1222,7 +1730,7 @@ mod tests {
                 None,
                 r#"{"p":"C:\\Users\\Alice\u0020tail","q":"ok"}"#
             ),
-            r#"{"p":"<HOME>\u0020tail","q":"ok"}"#
+            r#"{"p":"<HOME-PATH>","q":"ok"}"#
         );
     }
 
