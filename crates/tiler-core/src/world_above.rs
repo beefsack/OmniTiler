@@ -31,8 +31,11 @@
 //! scope with a `false` transition (other scopes unaffected; the overlay
 //! subject itself holds via the healthy gate, never a replan). Proven
 //! `false` (release or suspension) that floats again in a healthy
-//! unsuspended scope resumes with a fresh `true` transition. External
-//! `below == Some(true)` on any owned binding relinquishes into a
+//! unsuspended scope resumes with a fresh `true` transition. A failed
+//! release keeps ownership and retries on a healthy recovery edge inside
+//! the shared lifetime budget, then stops; a proven `false` refusal
+//! converges once native reads `false` and never blocks reacquisition.
+//! External `below == Some(true)` on any owned binding relinquishes into a
 //! latched binding in place (no write, no row) that blocks reacquisition
 //! until lifetime end or native preowned-above reset (which drops the
 //! latch and stays untouched); external `above == Some(false)` latches
@@ -182,8 +185,8 @@ impl WorldTransaction<'_> {
         for window in &float_now {
             let key = (window.clone(), StateProperty::Above);
             let recovery = if let Some(binding) = self.world.settlement.retained_states.get(&key) {
-                // Failed releases keep ownership; see reference-outcomes.md
-                // #failed-above-release-on-recovery for the undecided retry.
+                // Failed releases keep ownership and retry in the release
+                // lane below; acquisition only recovers a failed true try.
                 if !self.world.staged.recovery_epoch_advanced
                     || !binding.target.value
                     || !matches!(
@@ -253,7 +256,7 @@ impl WorldTransaction<'_> {
         }
         // Release/suspend/resume over producer-owned bindings only (manual
         // settlement-era inserts carry no above_meta and stay untouched).
-        let mut release: Vec<(WindowId, DomainKey)> = Vec::new();
+        let mut release: Vec<(WindowId, DomainKey, bool)> = Vec::new();
         let mut reacquire: Vec<(WindowId, DomainKey)> = Vec::new();
         let mut drop_unowned: Vec<(WindowId, StateProperty)> = Vec::new();
         for ((window, property), binding) in self.world.settlement.retained_states.iter() {
@@ -283,7 +286,7 @@ impl WorldTransaction<'_> {
                     if suspended.as_ref().is_some_and(|scope| scope == &home)
                         && self.above_publish_healthy(held_scopes, window, &home)
                     {
-                        release.push((window.clone(), home));
+                        release.push((window.clone(), home, false));
                     }
                     continue;
                 }
@@ -292,7 +295,7 @@ impl WorldTransaction<'_> {
                 if !self.above_publish_healthy(held_scopes, window, &home) {
                     continue;
                 }
-                release.push((window.clone(), home));
+                release.push((window.clone(), home, false));
             } else if floating && binding.disposition == AttemptOutcome::Applied {
                 // Proven false that floats again in a healthy unsuspended
                 // scope is a fresh transition (release- or suspension-false
@@ -313,6 +316,40 @@ impl WorldTransaction<'_> {
                     continue;
                 }
                 reacquire.push((window.clone(), home));
+            } else if (!floating || suspended.as_ref().is_some_and(|scope| scope == &home))
+                && binding.spent
+                && matches!(
+                    binding.disposition,
+                    AttemptOutcome::PossiblyExecuted | AttemptOutcome::RefusedProven
+                )
+                && self.world.staged.recovery_epoch_advanced
+                && !self
+                    .world
+                    .settlement
+                    .above_recovery_retries
+                    .get(window)
+                    .is_some_and(|used| *used >= MAX_LIFETIME_RECOVERY_RETRIES)
+            {
+                // R3 failed release: a healthy recovery edge re-mints the
+                // same false target inside the shared lifetime budget.
+                // Exhaustion keeps the failed binding and stops writing.
+                if !self.above_publish_healthy(held_scopes, window, &home) {
+                    continue;
+                }
+                // Mirror publication's direction-aware stack gate: a
+                // retry that could only publish held must not spend
+                // budget. `below` absent is readable only when the adapter
+                // declares it unavailable; a present true or unreadable
+                // value is never a healthy false release.
+                let Some(fact) = self.world.staged.facts.get(window) else {
+                    continue;
+                };
+                let below_ok = fact.below == Some(false)
+                    || (fact.below.is_none() && self.below_fact_unavailable());
+                if fact.above != Some(true) || !below_ok {
+                    continue;
+                }
+                release.push((window.clone(), home, true));
             }
         }
         for (window, home) in acquire.into_iter().chain(reacquire) {
@@ -336,7 +373,15 @@ impl WorldTransaction<'_> {
                 },
             );
         }
-        for (window, home) in release {
+        for (window, home, retry) in release {
+            if retry {
+                *self
+                    .world
+                    .settlement
+                    .above_recovery_retries
+                    .entry(window.clone())
+                    .or_default() += 1;
+            }
             self.world.settlement.retained_states.insert(
                 (window.clone(), StateProperty::Above),
                 crate::world_state::RetainedStateBinding {
@@ -1149,6 +1194,498 @@ mod tests {
             above_row(&reply, "win-a")
                 .is_none_or(|row| row.authority != ScopeAuthority::Controlled)
         );
+    }
+
+    /// Drive one keep-above owner through acquire proof, tile release, and
+    /// one proven release refusal. Returns the refused release target
+    /// revision and the next unused report/observation sequence.
+    fn refuse_owned_release(engine: &mut WorldEngine, window: &str) -> (u64, u64) {
+        let tiled = || {
+            let mut row = fact(window, "out-a", 0);
+            row.above = Some(true);
+            row
+        };
+        let first = accepted(
+            engine,
+            &report_full(
+                1,
+                1,
+                vec![screen("out-a", 0)],
+                vec![float_fact(window, "out-a", 100, 100)],
+                vec![],
+                window,
+                None,
+                None,
+            ),
+        );
+        prove_above(engine, 2, window, first.state_revision, false);
+        let release = accepted(
+            engine,
+            &report_full(
+                3,
+                3,
+                vec![screen("out-a", 0)],
+                vec![tiled()],
+                vec![],
+                window,
+                None,
+                None,
+            ),
+        );
+        assert!(
+            !above_row(&release, window)
+                .expect("release target minted")
+                .value
+        );
+        let mut refusal = report_full(
+            4,
+            4,
+            vec![screen("out-a", 0)],
+            vec![tiled()],
+            vec![],
+            window,
+            None,
+            None,
+        );
+        refusal.state_attempts = vec![StateAttempt {
+            window: WindowId(window.to_owned()),
+            property: StateProperty::Above,
+            target: false,
+            revision: release.state_revision,
+            disposition: FrameSetter::Refused,
+            pre: Some(true),
+            post: Some(true),
+            attempt_ms: 7,
+        }];
+        accepted(engine, &refusal);
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(WindowId(window.to_owned()), StateProperty::Above))
+            .expect("failed release keeps ownership");
+        assert!(binding.spent);
+        assert_eq!(binding.disposition, AttemptOutcome::RefusedProven);
+        (release.state_revision, 5)
+    }
+
+    #[test]
+    fn refused_release_retries_once_per_healthy_edge_and_three_per_lifetime() {
+        let mut engine = engine_above();
+        let window = WindowId("win-a".to_owned());
+        let (_, mut seq) = refuse_owned_release(&mut engine, "win-a");
+        let capture = |seq: u64, scale: f64| {
+            let mut screen = screen("out-a", 0);
+            screen.scale = scale;
+            let mut tiled = fact("win-a", "out-a", 0);
+            tiled.above = Some(true);
+            report_full(
+                seq,
+                seq,
+                vec![screen],
+                vec![tiled],
+                vec![],
+                "win-a",
+                None,
+                None,
+            )
+        };
+        let mut scale = 1.0;
+        let mut last_rev = 0;
+        for used in 0..=MAX_LIFETIME_RECOVERY_RETRIES {
+            seq += 1;
+            scale += 0.25;
+            let recovered = accepted(&mut engine, &capture(seq, scale));
+            let row = above_row(&recovered, "win-a").expect("failed release keeps a row");
+            assert!(!row.value);
+            assert_eq!(
+                row.authority == ScopeAuthority::Controlled,
+                used < MAX_LIFETIME_RECOVERY_RETRIES,
+                "failed release retry {used} within the lifetime budget"
+            );
+            if used == MAX_LIFETIME_RECOVERY_RETRIES {
+                break;
+            }
+            last_rev = recovered.state_revision;
+            seq += 1;
+            let mut refusal = capture(seq, scale);
+            refusal.state_attempts.push(StateAttempt {
+                window: window.clone(),
+                property: StateProperty::Above,
+                target: false,
+                revision: last_rev,
+                disposition: FrameSetter::Refused,
+                pre: Some(true),
+                post: Some(true),
+                attempt_ms: seq,
+            });
+            let refused = accepted(&mut engine, &refusal);
+            assert_ne!(
+                above_row(&refused, "win-a").unwrap().authority,
+                ScopeAuthority::Controlled
+            );
+            seq += 1;
+            let steady = accepted(&mut engine, &capture(seq, scale));
+            assert_ne!(
+                above_row(&steady, "win-a").unwrap().authority,
+                ScopeAuthority::Controlled
+            );
+        }
+        assert_eq!(
+            engine.world.settlement.above_recovery_retries.get(&window),
+            Some(&MAX_LIFETIME_RECOVERY_RETRIES),
+        );
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(window, StateProperty::Above))
+            .expect("exhausted failed release keeps ownership");
+        assert!(!binding.target.value);
+        assert_eq!(binding.target.revision, last_rev);
+        assert_eq!(binding.disposition, AttemptOutcome::RefusedProven);
+    }
+
+    #[test]
+    fn refused_suspension_release_retries_while_still_floating() {
+        let mut engine = engine_above();
+        let window = WindowId("win-a".to_owned());
+        // Alternate a second output between held and complete: each
+        // recovery capture is a readable recovery edge without changing
+        // out-a's topology or fences while the fullscreen owner holds.
+        let capture = |seq: u64, recovered: bool| {
+            let mut screens = vec![screen("out-a", 0)];
+            if recovered {
+                screens.push(screen("out-b", 800));
+            }
+            let mut owned = float_fact("win-a", "out-a", 100, 100);
+            owned.above = Some(true);
+            let mut full = fact("win-full", "out-a", 300);
+            full.fullscreen = Some(true);
+            let mut report = report_full(
+                seq,
+                seq,
+                screens,
+                vec![owned, full],
+                vec![],
+                "win-full",
+                None,
+                None,
+            );
+            if !recovered {
+                report.held_screens = vec![crate::world_report::HeldScreenRow {
+                    output: crate::directional::OutputId("out-b".to_owned()),
+                    ordinal: 1,
+                    diagnostic: crate::world_report::RowDiagnostic {
+                        scope: crate::world_report::AuthorityScope::Output(
+                            crate::directional::OutputId("out-b".to_owned()),
+                        ),
+                        row: crate::world_report::RowDiagnosticLane::Screen,
+                        id: Some("out-b".to_owned()),
+                        kind: crate::world_report::RowDiagnosticKind::Unreadable,
+                    },
+                }];
+            }
+            report
+        };
+        let first = accepted(
+            &mut engine,
+            &report_full(
+                1,
+                1,
+                vec![screen("out-a", 0)],
+                vec![float_fact("win-a", "out-a", 100, 100)],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        prove_above(&mut engine, 2, "win-a", first.state_revision, false);
+        // Focused fullscreen on the float's home suspends the owner with a
+        // false transition while the window stays floating.
+        let mut seq = 3;
+        let suspended = accepted(&mut engine, &capture(seq, false));
+        let row = above_row(&suspended, "win-a").expect("suspension release");
+        assert!(!row.value);
+        assert_eq!(row.authority, ScopeAuthority::Controlled);
+        seq += 1;
+        let mut refusal = capture(seq, false);
+        refusal.state_attempts.push(StateAttempt {
+            window: window.clone(),
+            property: StateProperty::Above,
+            target: false,
+            revision: suspended.state_revision,
+            disposition: FrameSetter::Refused,
+            pre: Some(true),
+            post: Some(true),
+            attempt_ms: seq,
+        });
+        let refused = accepted(&mut engine, &refusal);
+        assert_ne!(
+            above_row(&refused, "win-a").unwrap().authority,
+            ScopeAuthority::Controlled
+        );
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(window.clone(), StateProperty::Above))
+            .expect("failed suspension release keeps ownership");
+        assert!(!binding.target.value);
+        assert_eq!(binding.disposition, AttemptOutcome::RefusedProven);
+        // Still floating under the focused fullscreen: recovery edges retry
+        // the suspension release within the shared lifetime budget.
+        let mut last_rev = 0;
+        for used in 0..=MAX_LIFETIME_RECOVERY_RETRIES {
+            seq += 1;
+            let recovered = accepted(&mut engine, &capture(seq, true));
+            let row = above_row(&recovered, "win-a").expect("failed suspension keeps a row");
+            assert!(!row.value);
+            assert_eq!(
+                row.authority == ScopeAuthority::Controlled,
+                used < MAX_LIFETIME_RECOVERY_RETRIES,
+                "failed suspension retry {used} within the lifetime budget"
+            );
+            if used == MAX_LIFETIME_RECOVERY_RETRIES {
+                break;
+            }
+            last_rev = recovered.state_revision;
+            seq += 1;
+            let mut refusal = capture(seq, false);
+            refusal.state_attempts.push(StateAttempt {
+                window: window.clone(),
+                property: StateProperty::Above,
+                target: false,
+                revision: last_rev,
+                disposition: FrameSetter::Refused,
+                pre: Some(true),
+                post: Some(true),
+                attempt_ms: seq,
+            });
+            let refused = accepted(&mut engine, &refusal);
+            assert_ne!(
+                above_row(&refused, "win-a").unwrap().authority,
+                ScopeAuthority::Controlled
+            );
+            seq += 1;
+            let steady = accepted(&mut engine, &capture(seq, false));
+            assert_ne!(
+                above_row(&steady, "win-a").unwrap().authority,
+                ScopeAuthority::Controlled
+            );
+        }
+        assert_eq!(
+            engine.world.settlement.above_recovery_retries.get(&window),
+            Some(&MAX_LIFETIME_RECOVERY_RETRIES),
+        );
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(window, StateProperty::Above))
+            .expect("exhausted suspension keeps ownership");
+        assert!(!binding.target.value);
+        assert_eq!(binding.target.revision, last_rev);
+        assert_eq!(binding.disposition, AttemptOutcome::RefusedProven);
+    }
+
+    #[test]
+    fn refused_release_converges_when_native_above_reads_false() {
+        let mut engine = engine_above();
+        let (refused_rev, seq) = refuse_owned_release(&mut engine, "win-a");
+        let mut cleared = fact("win-a", "out-a", 0);
+        cleared.above = Some(false);
+        accepted(
+            &mut engine,
+            &report_full(
+                seq,
+                seq,
+                vec![screen("out-a", 0)],
+                vec![cleared],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
+            .expect("converged refusal retained");
+        assert_eq!(
+            binding.disposition,
+            AttemptOutcome::Applied,
+            "a proven refusal converges once the host reads the refused target"
+        );
+        assert_eq!(binding.target.revision, refused_rev);
+        assert!(binding.spent);
+        let mut floating = float_fact("win-a", "out-a", 100, 100);
+        floating.above = Some(false);
+        let reply = accepted(
+            &mut engine,
+            &report_full(
+                seq + 1,
+                seq + 1,
+                vec![screen("out-a", 0)],
+                vec![floating],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let row = above_row(&reply, "win-a").expect("reacquire after refusal convergence");
+        assert!(row.value);
+        assert_eq!(row.authority, ScopeAuthority::Controlled);
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
+            .expect("reacquired binding");
+        assert!(binding.target.value);
+        assert!(binding.target.revision > refused_rev);
+        assert_eq!(binding.disposition, AttemptOutcome::Unattempted);
+    }
+
+    #[test]
+    fn refused_release_convergence_preserves_external_below_latch() {
+        let mut engine = engine_above();
+        let (_, seq) = refuse_owned_release(&mut engine, "win-a");
+        let mut cleared_below = fact("win-a", "out-a", 0);
+        cleared_below.above = Some(false);
+        cleared_below.below = Some(true);
+        accepted(
+            &mut engine,
+            &report_full(
+                seq,
+                seq,
+                vec![screen("out-a", 0)],
+                vec![cleared_below],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
+            .expect("latched refusal retained");
+        assert_eq!(binding.disposition, AttemptOutcome::Applied);
+        assert!(binding.above_meta().is_some_and(|meta| meta.latched));
+        // A latched tombstone still blocks reacquisition even once the
+        // below band clears.
+        let mut floating = float_fact("win-a", "out-a", 100, 100);
+        floating.above = Some(false);
+        floating.below = Some(false);
+        let reply = accepted(
+            &mut engine,
+            &report_full(
+                seq + 1,
+                seq + 1,
+                vec![screen("out-a", 0)],
+                vec![floating],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        assert!(above_row(&reply, "win-a").is_none());
+        assert!(
+            engine
+                .world
+                .settlement
+                .retained_states
+                .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
+                .is_some_and(|binding| binding.above_meta().is_some_and(|meta| meta.latched))
+        );
+        // Native preowned-above still resets the latch and stays untouched.
+        let mut preowned = float_fact("win-a", "out-a", 100, 100);
+        preowned.above = Some(true);
+        let reply = accepted(
+            &mut engine,
+            &report_full(
+                seq + 2,
+                seq + 2,
+                vec![screen("out-a", 0)],
+                vec![preowned],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        assert!(above_row(&reply, "win-a").is_none());
+        assert!(
+            !engine
+                .world
+                .settlement
+                .retained_states
+                .contains_key(&(WindowId("win-a".to_owned()), StateProperty::Above))
+        );
+    }
+
+    #[test]
+    fn refused_release_convergence_skips_already_latched_binding() {
+        let mut engine = engine_above();
+        let (_, seq) = refuse_owned_release(&mut engine, "win-a");
+        let mut belowed = fact("win-a", "out-a", 0);
+        belowed.above = Some(true);
+        belowed.below = Some(true);
+        accepted(
+            &mut engine,
+            &report_full(
+                seq,
+                seq,
+                vec![screen("out-a", 0)],
+                vec![belowed],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
+            .expect("latched refusal retained");
+        assert_eq!(binding.disposition, AttemptOutcome::RefusedProven);
+        assert!(binding.above_meta().is_some_and(|meta| meta.latched));
+        // A later native false reading never rewrites an already-latched
+        // refusal, so the latch ordering and evidence stay untouched.
+        let mut cleared = fact("win-a", "out-a", 0);
+        cleared.above = Some(false);
+        cleared.below = Some(true);
+        accepted(
+            &mut engine,
+            &report_full(
+                seq + 1,
+                seq + 1,
+                vec![screen("out-a", 0)],
+                vec![cleared],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let binding = engine
+            .world
+            .settlement
+            .retained_states
+            .get(&(WindowId("win-a".to_owned()), StateProperty::Above))
+            .expect("already-latched refusal retained");
+        assert_eq!(binding.disposition, AttemptOutcome::RefusedProven);
+        assert!(binding.above_meta().is_some_and(|meta| meta.latched));
     }
 
     #[test]

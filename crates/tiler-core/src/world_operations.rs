@@ -965,10 +965,10 @@ impl WorldTransaction<'_> {
     /// allocation, most-recently-focused candidate first, else largest
     /// perpendicular overlap with the source usable-area span, else DFS
     /// child order). Otherwise a no-op; never selects a current-workspace
-    /// window. All four directions may cross. Read-only: the explicit
-    /// focus effect converges next report. Floating workspaces stop
-    /// navigation like the subject path; eligibility otherwise reuses the
-    /// existing selection, and held scopes refuse unchanged.
+    /// window. All four directions may cross. Record an eligible target
+    /// for subsequent commands; native focus converges through the effect.
+    /// Floating workspaces stop navigation like the subject path;
+    /// eligibility reuses the existing selection, and held scopes refuse.
     pub(crate) fn focus_directional_no_focus(
         &mut self,
         command_seq: u64,
@@ -1073,6 +1073,14 @@ impl WorldTransaction<'_> {
             return self.note_unfocused_retained(command_seq, "no-target");
         };
         self.note_command(command_seq);
+        // Same best-effort command-time memory as every other focus lane:
+        // the windowless origin has no subject, but this chosen cross-output
+        // target is the post-command focus. Recording it before the effect
+        // lets a later same-batch `CurrentFocus` press resolve from the
+        // target instead of refusing `focus-unknown` against the shared
+        // native capture, and restores the destination domain's remembered
+        // focus/MRU. A fail-closed skip leaves the accepted effect unchanged.
+        let _ = self.record_command_focus(&target_window, held_scopes);
         CommandApplied::Effect(OneShotEffect::explicit_focus(
             command_seq,
             target_window,

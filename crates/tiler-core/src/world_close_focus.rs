@@ -763,6 +763,24 @@ impl WorldTransaction<'_> {
             .then_some(FocusEvidenceVerdict::Superseded("selector-intent"))
     }
 
+    /// Whether a retained selection still owns this request's joint proof:
+    /// the same opaque id, target and issuing revision. Only that exact
+    /// binding may defer foreground equality; a pruned, settled, or
+    /// superseded binding leaves a plain focus request behind.
+    fn retained_selection_owns_focus(&self, pending: &PendingFocus) -> bool {
+        self.world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| {
+                binding.effect.as_ref().is_some_and(|effect| {
+                    effect.id == pending.id
+                        && effect.target == pending.target
+                        && effect.issued_revision == pending.issued_revision
+                })
+            })
+    }
+
     /// Settle only the older request. Newer intent wins before equality or
     /// correlated feedback: a final own arrival cannot erase earlier intent.
     /// Positive close correction is a separate decision made below this gate.
@@ -782,10 +800,15 @@ impl WorldTransaction<'_> {
                 Some(FocusEvidenceVerdict::Superseded(reason)) => ("no-call", *reason),
                 // A selection without exact call proof waits for the joint
                 // view/member/frame/foreground check after staging homing.
+                // Defer only while that exact retained selection still
+                // exists: once it is pruned or settled, the request is a
+                // plain focus request and foreground equality retires it
+                // instead of leaving an orphaned `afterShown` slot.
                 _ if (matches!(&adjudicated, Some(FocusEvidenceVerdict::Arrival))
                     || report.focused_global == pending.target.0)
                     && (pending.after_shown.is_none()
-                        || report_feedback_proves(&pending, report)) =>
+                        || report_feedback_proves(&pending, report)
+                        || !self.retained_selection_owns_focus(&pending)) =>
                 {
                     ("equality", "already-target")
                 }

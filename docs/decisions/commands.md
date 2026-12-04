@@ -11,7 +11,7 @@
 - Evidence: [KDE N6 outcome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#n6-core-intents-outcome-and-blocker-2026-10-26).
 
 ### Directional focus without a focused window
-- Decision: when directional focus has no focused window, encode the subject as an explicit empty `win` for both in-process and JSON callers. Missing, null or invalid ids, and empty ids on other commands, retain strict validation. The explicit current-focus object has the separate execution-time meaning in [KDE rapid input](#kde-rapid-input), never the empty marker's no-focus meaning.
+- Decision: encode explicit `NoFocus` as an empty `win` on directional focus for both in-process and JSON callers. Missing, null or invalid ids, and empty ids on other commands, retain strict validation. `CurrentFocus` resolves at execution time ([KDE rapid input](#kde-rapid-input)); only directional focus may resolve it to `NoFocus`, and only when a complete report proves an empty native foreground and no logical focus, same-batch focus issuance or pending focus request remains. When native foreground matches a pending target, only a retained selection for the same focus request can defer retirement for joint proof.
 - KDE (User 2026-11-17): KWin desktop-type foreground counts as genuine native absence for that empty directional-focus subject only. Other foreign foregrounds (panels, other shell surfaces, apps, games or fullscreen windows) still refuse. Native foreground remains truthfully reported; no native clear-focus is issued.
 - Why: not recorded.
 - Assumes / revisit if: no-focus behavior is described in [workspace lifecycle](workspaces.md#workspace-lifecycle-focus-and-history).

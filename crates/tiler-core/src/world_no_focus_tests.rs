@@ -1577,3 +1577,77 @@ fn no_focus_held_source_refuses_without_mutation() {
     }
     assert_eq!(engine.state_revision(), revision_before, "no mutation");
 }
+
+fn run_batched(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    queued: &[(u64, WorldCommand)],
+) -> (
+    crate::world_report::WorldReplyV4,
+    Vec<crate::world_report::BatchSettlement>,
+) {
+    match engine.handle_report(report, queued) {
+        (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
+        (other, _) => panic!("expected accepted batch, got {other:?}"),
+    }
+}
+
+#[test]
+fn same_batch_windowless_crossing_feeds_the_next_directional_press() {
+    // REQ-FOC-05 with ordered same-batch commands: the windowless press
+    // crosses to the adjacent output and chooses win-b1; the trailing press
+    // must act from that command-chosen target, not refuse focus-unknown
+    // because the shared native capture still carries the empty foreground.
+    // Every other focus lane records its target command-time, so the
+    // windowless crossing must do the same before its effect.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let screens = vec![
+        screen_sized("out-a", 0, 0, 800, 600),
+        screen_sized("out-b", 800, 0, 800, 600),
+        screen_sized("out-c", 1600, 0, 800, 600),
+    ];
+    let windows = || vec![fact("win-b1", "out-b", 810), fact("win-c1", "out-c", 1610)];
+    accepted(
+        &mut engine,
+        &proven_no_focus(report(
+            1,
+            screens.clone(),
+            windows(),
+            vec![],
+            "",
+            None,
+            None,
+            Some("out-a"),
+            None,
+        )),
+    );
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &proven_no_focus(report(
+            2,
+            screens,
+            windows(),
+            vec![],
+            "",
+            Some(1),
+            Some(current_focus_command("right")),
+            Some("out-a"),
+            None,
+        )),
+        &[(2, current_focus_command("right"))],
+    );
+    assert_eq!(settlements.len(), 2, "both presses settle: {settlements:?}");
+    assert!(
+        !matches!(settlements[1].result, Some(CommandResult::Rejected { .. })),
+        "the trailing press acts from the command-chosen target, not focus-unknown: {:?}",
+        settlements[1].result
+    );
+    let request = reply
+        .focus_request
+        .as_ref()
+        .expect("crossing focus request");
+    assert_eq!(
+        request.target.0, "win-c1",
+        "the second press crosses from win-b1 to win-c1"
+    );
+}

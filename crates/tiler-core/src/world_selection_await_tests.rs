@@ -2322,6 +2322,183 @@ fn follow_send_settles_membership_before_selection_terminal() {
 }
 
 #[test]
+fn unproven_focus_feedback_selection_terminal_leaves_no_orphan_request() {
+    // D1.2 regression: an accepted setter with the target as post but no
+    // proven foreground latches Unproven feedback; the switch terminal then
+    // drops the binding without proving focus. Foreground equality on the
+    // next report must retire the request because no retained selection owns
+    // joint proof anymore. Before the fix, `afterShown` deferred equality
+    // forever even though the selection binding was gone.
+    let (mut engine, _home, away) = select_setup();
+    let granted = select(&mut engine, 3, &away);
+    let effect = granted
+        .focus_request
+        .clone()
+        .expect("retained focus request");
+    assert!(effect.after_shown.is_some(), "selection awaits arrival");
+    let feedback = feedback_row(
+        &effect.id,
+        "w2",
+        effect.issued_revision,
+        false,
+        Some("w2"),
+        Vec::new(),
+    );
+    let rev = granted.state_revision;
+    let settled = accepted(
+        &mut engine,
+        &with_visibility(
+            report(
+                4,
+                vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+                vec![],
+                None,
+                None,
+                vec![feedback],
+                "",
+            ),
+            vec![
+                vis_confirmed("w1", false, rev, 4),
+                vis_confirmed("w2", true, rev, 4),
+            ],
+        ),
+    );
+    assert_eq!(
+        settled.switch_settled.len(),
+        1,
+        "unproven feedback terminates the switch: {settled:?}"
+    );
+    assert_eq!(settled.switch_settled[0].focus, SwitchFocus::Unproven);
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "terminal drops the binding"
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_some(),
+        "precondition: the unproven request is retained after the terminal"
+    );
+    let equality = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            vec![],
+            None,
+            None,
+            Vec::new(),
+            "w2",
+        ),
+    );
+    assert_eq!(
+        equality.focus_request, None,
+        "foreground equality retires the request once no retained selection owns joint proof"
+    );
+}
+
+#[test]
+fn closing_sibling_frozen_member_leaves_no_orphan_focus_request() {
+    // D1.2 regression: a selection binding freezes the focus target together
+    // with its sibling member. Closing that sibling drops the binding
+    // without proving anything, so the retained request must return to plain
+    // foreground-equality retirement instead of deferring on a projection
+    // that no binding owns anymore.
+    let (mut engine, home, away) = select_setup();
+    let mut follow_report = report(
+        3,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        vec![],
+        Some(3),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(home.clone()),
+            follow: true,
+        }),
+        vec![],
+        "w2",
+    );
+    follow_report.member_attempts = vec![MemberAttempt {
+        operation_id: "op-2".to_owned(),
+        window: WindowId("w2".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: away.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(home.clone()),
+        }),
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(away.clone()),
+        }),
+        attempt_ms: 7,
+    }];
+    let followed = accepted(&mut engine, &follow_report);
+    assert!(
+        followed
+            .focus_request
+            .as_ref()
+            .expect("retained focus request")
+            .after_shown
+            .is_some()
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&OutputId("out-a".to_owned()))
+        .expect("follow binds the common frozen selection");
+    assert!(
+        binding.members.iter().any(|member| member.window.0 == "w1"),
+        "sibling frozen in the arrival snapshot: {binding:?}"
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w2", "out-a", 100)],
+            vec!["w1"],
+            None,
+            None,
+            Vec::new(),
+            "w2",
+        ),
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "sibling close drops the binding"
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_some(),
+        "precondition: the binding still deferred equality during the close report: {closed:?}"
+    );
+    let equality = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![sfact("w2", "out-a", 100)],
+            vec![],
+            None,
+            None,
+            Vec::new(),
+            "w2",
+        ),
+    );
+    assert_eq!(
+        equality.focus_request, None,
+        "foreground equality retires the request once the frozen sibling binding is gone"
+    );
+}
+
+#[test]
 fn follow_to_different_workspace_prunes_stale_select_view_flight() {
     // Producer regression for latest-follow intent: a pending ordinary
     // select flight (View to `away`) is pruned when a same-output follow

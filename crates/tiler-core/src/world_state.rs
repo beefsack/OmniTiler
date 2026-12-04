@@ -318,9 +318,13 @@ impl WorldTransaction<'_> {
             && self.fullscreen_entry_pending(window)
     }
 
-    /// Policy hook for the shared engine: a terminal verdict (applied or
-    /// proven refusal) is stable and never recomputed from a later
-    /// observation. Continuations that need the retained row read it from
+    /// Policy hook for the shared engine: a terminal attempt verdict
+    /// (applied or proven refusal) is never reclassified from a later
+    /// attempt row. This fences attempt classification only, not
+    /// observed-state convergence: R1/R2, including a `RefusedProven`
+    /// Above release whose native value later reads false, may promote the
+    /// disposition without rewriting the retained attempt evidence.
+    /// Continuations that need the retained row read it from
     /// `retained_states` directly.
     pub(crate) fn state_binding_terminal(&self, key: &(WindowId, StateProperty)) -> bool {
         self.world
@@ -376,10 +380,13 @@ impl WorldTransaction<'_> {
     /// - R2: `RefusedProven` explicit rows retire once inert (sticky only
     ///   after its followup completed), and `PossiblyExecuted` rows whose
     ///   call preimage already equalled the target retire when the host
-    ///   later reads the other value (external supersession).
+    ///   later reads the other value (external supersession). A refused
+    ///   Above release instead converges to `Applied` once the host reads
+    ///   the refused false target, so the policy lane's normal
+    ///   latch-before-reacquire ordering still decides any resume.
     ///
     /// No native write is issued from either rule. Clear continuations and
-    /// the policy-owned Above refusal/latch lane are excluded.
+    /// latched Above rows are excluded.
     pub(crate) fn converge_state_bindings(&mut self) {
         let obs = self.world.staged.observation.observation_seq;
         let keys: Vec<(WindowId, StateProperty)> = self
@@ -390,7 +397,16 @@ impl WorldTransaction<'_> {
             .cloned()
             .collect();
         for key in keys {
-            let (window, property, value, disposition, pre, clear_lane, sticky_followup_done) = {
+            let (
+                window,
+                property,
+                value,
+                disposition,
+                pre,
+                clear_lane,
+                sticky_followup_done,
+                above_latched,
+            ) = {
                 let Some(binding) = self.world.settlement.retained_states.get(&key) else {
                     continue;
                 };
@@ -414,6 +430,7 @@ impl WorldTransaction<'_> {
                     StateBindingMeta::Sticky(meta) => meta.followup_done,
                     _ => true,
                 };
+                let above_latched = binding.above_meta().is_some_and(|meta| meta.latched);
                 (
                     binding.target.window.clone(),
                     binding.target.property,
@@ -422,6 +439,7 @@ impl WorldTransaction<'_> {
                     evidence.pre,
                     clear_lane,
                     sticky_followup_done,
+                    above_latched,
                 )
             };
             if clear_lane {
@@ -452,6 +470,11 @@ impl WorldTransaction<'_> {
                     }
                     StateProperty::Sticky if sticky_followup_done => {
                         self.world.settlement.retained_states.remove(&key);
+                    }
+                    StateProperty::Above if !above_latched && !value && !current => {
+                        if let Some(binding) = self.world.settlement.retained_states.get_mut(&key) {
+                            binding.disposition = AttemptOutcome::Applied;
+                        }
                     }
                     _ => {}
                 },
