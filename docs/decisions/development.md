@@ -54,7 +54,7 @@
 - The npm toolchains are development-only and are not distributed. Retire the standalone npm license scanner; [recheck the inventory](../research/licensing.md#3-npm-inventory) when a lockfile changes license families or `gnome/` adds its first lockfile (User 2026-12-03).
 - Why: reverses earlier tentative no-notice choice and ensures all four shipping 0.1 platforms include complete third-party attribution.
 - Assumes / revisit if: re-verify `cargo deny --locked` when adding new UI/broker crates (`iced`/`tiny-skia`).
-- Status: active, 2026-10-13; expanded to all 4 shipping targets 2026-12-02 (D7.1-D7.3).
+- Status: active, 2026-10-13; expanded to all 4 shipping targets 2026-12-02 (D7.1-D7.3); User 2026-12-05: `[package.metadata.omnitiler]` selection (including the `release-tool` anti-cheat exclusion), the held macOS root, and checksum-pinned `about.toml` clarifications of the Microsoft MIT text the `windows-*` crates ship.
 - Evidence: [licensing audit](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/licensing-audit-gate.md).
 
 ### Development environment tools
@@ -84,6 +84,9 @@
 
 ### Cross-platform logging and diagnostics
 - Decision (User 2026-12-02, DE.1-DE.2): unify non-blocking zero-wakeup `2 x 5 MiB` rotating logging in `std`-only `crates/tiler-log/` with a manual `Debug logging` toggle + active warning badge in `omnitiler-settings -> System` (no auto-revert timer; resets to `INFO` on daemon restart) and a local 1-click Diagnostics Export `.zip` (`omnitiler diagnostics` / Settings UI) that includes app basenames/IDs by default with an unchecked `[ ] Redact app names` (`--redact-apps`) toggle ([observability and diagnostics](../changes/observability-and-diagnostics.md)).
-- Status: active, User 2026-12-02 (DE.1-DE.2).
+- Panic and export scrubbing (User 2026-12-04, Q1-Q2): release builds suppress the chained previous panic hook while debug builds chain it; the export scrubber replaces scheme URLs with `<URL>` and whole home-rooted paths with `<HOME-PATH>`, keeping system paths and `/run/user/<UID>` ([never-log list and scrubber](../changes/observability-and-diagnostics.md#3-strict-privacy--redaction-rules)).
+- CLI destination (User 2026-12-05): `omnitiler diagnostics` writes the UTC-timestamped archive to the current directory by default; `--out` accepts an existing directory or an explicit archive path, refuses a missing path ending in a separator, and never overwrites.
+- KDE journal filter (User 2026-12-05): keep the KWin category allowlist narrow. `QT_CATEGORY=js` stays excluded until live KDE evidence proves OmniTiler provenance; widening also requires the KWin `_COMM`, the `omnitiler:` message prefix and strict field sanitization.
+- Status: active, User 2026-12-02 (DE.1-DE.2); amended 2026-12-04 and 2026-12-05.
 
 macOS product and port choices live in [macOS decisions](macos.md).

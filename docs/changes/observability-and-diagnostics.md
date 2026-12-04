@@ -331,7 +331,9 @@ replacement.
    - **KDE**: `QT_CATEGORY=omnitiler.activeborder` (and any `omnitiler.*`
      category) plus `QT_CATEGORY=kwin_scripting` lines whose message starts
      with `omnitiler:` or mentions `omnitiler-kwin`, capped at the last 15 min
-     / 2,000 lines, then passed through `Scrubber`.
+     / 2,000 lines, then passed through `Scrubber`. `QT_CATEGORY=js` (KWin
+     script `console.log`, shared by every KWin script and QML) stays excluded
+     until live KDE evidence proves OmniTiler provenance (User 2026-12-05).
    - **GNOME**: `org.gnome.Shell@wayland.service` lines matching `[omnitiler]`,
      capped at the last 15 min / 2,000 lines, then passed through `Scrubber`.
 
@@ -366,10 +368,10 @@ the exporter crate).
    - The all-platform contract is `omnitiler diagnostics [--out <path>] [--redact-apps] [--no-journal]`:
      works even if the GUI or tiling daemon has crashed or cannot start,
      printing the saved `.zip` path and included file summary to `stdout`.
-   - **Tentative (2026-12-05), pending user ratification:** the
-     CLI defaults to the current directory and uses the timestamped name
-     above (UTC). `--out` accepts an existing directory or an explicit
-     archive path. It refuses to overwrite an existing file.
+   - **Approved (User 2026-12-05):** the CLI defaults to the current
+     directory and uses the timestamped name above (UTC). `--out` accepts an
+     existing directory or an explicit archive path, and refuses a missing
+     path that ends in a separator. It refuses to overwrite an existing file.
 
 ### 4.2 Exact `.zip` Bundle Layout (Schema v1)
 

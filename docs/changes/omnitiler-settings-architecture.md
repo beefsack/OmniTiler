@@ -223,8 +223,8 @@ remain Wave 2. KDE and GNOME do not adopt JSON v2.
   `shortcuts` has `profile`, `conflict_mode`, `primary_modifier` and sparse
   `overrides` keyed by action token; an absent action inherits, `[]` disables,
   and a nonempty array supplies ordered canonical chords.
-- **Tentative (2026-12-05), pending user ratification:** split a
-  catalog field ID at dots to obtain its path below the root, keeping hyphens.
+- **Approved (User 2026-12-05):** split a catalog field ID at dots to obtain
+  its path below the root, keeping hyphens.
   The resulting sections and leaf keys are:
 
   | Section/path | Catalog leaf keys (and JSON keys) |

@@ -40,7 +40,8 @@
 - Why: fulfills `VISION.md#purpose` (real `COSMIC`, `Hyprland`, and `Sway` keymap profiles across all four platforms) and removes per-platform catalog duplication and hardcoded US symbol hacks.
 - Rejected: maintaining 3-4 divergent platform shortcut catalogs, keeping the dead `bspwm` KDE stub, or hardcoding US shifted symbols for `Shift+1..9`.
 - Assumes / revisit if: no broad shortcut deletion, unverified actions, startup mutation or unauthorized foreign-holder mutation; revisit layout-aware letter remapping post-0.1.
-- Status: active, 2026-10-15; `tiler-core::shortcuts` profiles and physical key-code digits approved 2026-12-02 (D6.3, D6.4, D8.4).
+- Bare keys (User 2026-12-05): 0.1 accepts only bare `F1`-`F24`, and only through explicit user rebinding. Any other bare key needs its own `KeyCode` token and a recorded decision.
+- Status: active, 2026-10-15; `tiler-core::shortcuts` profiles and physical key-code digits approved 2026-12-02 (D6.3, D6.4, D8.4); bare-key grammar 2026-12-05.
 - Evidence: [KDE conflict model](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-shortcut-conflicts.md).
 
 ### Windows gaming shortcut containment
