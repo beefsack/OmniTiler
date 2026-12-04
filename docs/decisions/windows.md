@@ -103,10 +103,10 @@
 - Evidence: [owner idle](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-owner-event-idle.md), [pager coverage](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-pager-event-coverage.md), [trace volume](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-trace-volume.md).
 
 ### Windows focus-follows-cursor motion source
-- Decision: Use one off-owner Raw Input witness for focus-follows-cursor and cursor-warp. Register only when either is enabled and fullscreen suspension is inactive. Treat injected Raw Input as pointer activity; the adapter's own `SetCursorPos` does not produce Raw Input.
-- Why: preserve cursor-driven focus without a global low-level mouse hook or per-record owner wakeups. Coalesce native hit tests with leading and trailing samples and no idle timer. Wake for root crossings or the first movement on an unfocused root after the hovered root or foreground changes; core retains all focus policy.
-- Rejected: retaining `WH_MOUSE_LL`, owner-thread Raw Input, and changing the shared v4 contract.
-- Assumes / revisit if: native cursor hits and pending motion deliver the expected crossings and same-window recoupling. Verify on a physical desktop.
+- Decision: Use one off-owner Raw Input witness for focus-follows-cursor and cursor-warp. Register only when either is enabled and fullscreen suspension is inactive; advance the witness generation on every re-registration so missed motion fails safe by cancelling stale warps. Treat injected Raw Input as pointer activity; the adapter's own `SetCursorPos` does not produce Raw Input.
+- Why: preserve cursor-driven focus without a global low-level mouse hook or per-record owner wakeups. Coalesce native hit tests with leading and trailing samples (~4 ms via wait timeout, no Win32 timer or idle timer). Wake for root crossings or the first movement on an unfocused root after the hovered root or foreground changes; core retains all focus policy. Keep border-jitter wakes uncapped until physical measurement shows jank.
+- Rejected: retaining `WH_MOUSE_LL`, owner-thread Raw Input, speculative border-jitter caps, and changing the shared v4 contract.
+- Assumes / revisit if: native cursor hits and pending motion deliver the expected crossings and same-window recoupling without perceptible border-jitter jank. Verify on a physical desktop.
 - Status: active, User 2026-12-04.
 
 ### Post-0.1 KDE threading exploration

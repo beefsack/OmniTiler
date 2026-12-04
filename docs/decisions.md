@@ -81,8 +81,8 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-03: User decision: retire the standalone npm license scanner ([notices](decisions/development.md#third-party-notices)); keep PowerShell seam/mock checks offline and macOS test filters Linux-only and exact ([CI](decisions/development.md#offline-ci-coverage-boundaries)); approve the [G1-A ratchet and DWM write guard](decisions/gaming.md#pre-01-gaming-verification-thresholds-and-tooling), [Debian email](decisions/development.md#debian-package-contact), [checksum-pinned `ryu` license clarification](../about.toml), and the existing [frame-convergence revisit condition](decisions/engine.md#core-derived-native-settlement).
 
 - 2026-12-04: [Primary-only workspace policy](decisions/workspaces.md#workspace-scope-vocabulary) (D5.2), including redirecting implicit switches from static outputs to the primary.
-- 2026-12-04: User decision: restrict Windows foreign process opens to query-limited access and reserve wait/terminate rights for [verified OmniTiler lifecycle targets](decisions/gaming.md#anti-cheat-mechanism-limits).
-- 2026-12-04: User decision: [Windows cursor motion](decisions/windows.md#windows-focus-follows-cursor-motion-source) uses a shared off-owner Raw Input witness and treats injected Raw Input as pointer activity.
+- 2026-12-04: User decision: restrict Windows foreign process opens to query-limited access and reserve wait/terminate rights for [verified OmniTiler lifecycle targets](decisions/gaming.md#anti-cheat-mechanism-limits); eliminate ordinary-focus `SendInput` priming with zero synthetic retry on `SetForegroundWindow` refusal, and accept G1-A lexical limits pre-0.1 alongside G1-B kernel audits ([gaming](decisions/gaming.md#pre-01-gaming-verification-thresholds-and-tooling)).
+- 2026-12-04: User decision: [Windows cursor motion](decisions/windows.md#windows-focus-follows-cursor-motion-source) uses a shared off-owner Raw Input witness, treats injected Raw Input as pointer activity, advances the generation on re-registration, and keeps border-jitter wakes uncapped until physical measurement shows a need.
 
 ## Tentative decisions
 
