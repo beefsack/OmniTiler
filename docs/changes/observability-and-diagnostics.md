@@ -447,6 +447,9 @@ Tasks slot directly into the existing 5-wave roadmap in
 - Keep one rotating broker stream and one sanitized panic lane per planner
   process. The temporary developer stderr file preserves the existing core
   resize-refusal proof until the separate core sink migration.
+- Planner panics record `role=owner` on the service thread and `role=worker`
+  on the receive thread. If publication fails, joining the receive thread
+  during startup cleanup does not log a separate `receive-ended` fault.
 - Expose volatile level control and a read-only, allowlisted world summary on
   the [same-UID planner control surface](../porting/world-contract.md#linux-planner-diagnostics-control).
   Compositor toggles, the settings UI, and the exporter remain separate.

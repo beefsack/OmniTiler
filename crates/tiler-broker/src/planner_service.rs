@@ -65,6 +65,7 @@
 
 use std::sync::Arc;
 
+use tiler_log::panic_hook::{PanicRole, set_current_thread_role};
 use tiler_log::{Event, Field, FieldKey, Level};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::fdo::NameOwnerChanged;
@@ -1962,6 +1963,7 @@ fn handle_name_owner_changed(
 /// opaque-intent and native-preimage stores are the sole persistence
 /// exceptions.
 pub fn run(selection: ServiceSelection) -> zbus::Result<()> {
+    set_current_thread_role(PanicRole::Owner);
     let session = BrokerSession::start(selection, None);
     session.log().session_started(selection);
     let endpoint = PlannerEndpoint::with_host(selection.host.host).with_log(session.log());
@@ -2097,6 +2099,7 @@ fn spawn_serving_observer(
     let thread = std::thread::Builder::new()
         .name("planner-serving-receive".to_owned())
         .spawn(move || {
+            set_current_thread_role(PanicRole::Worker);
             let result = run_serving_receive_loop(
                 &thread_connection,
                 messages,
@@ -2192,6 +2195,9 @@ fn run_serving_receive_loop(
             };
         }
         auth.mark_processed(position);
+    }
+    if auth.is_closed() {
+        return Ok(());
     }
     log.broker_fault(BrokerFault::ReceiveEnded);
     auth.close();
@@ -5741,6 +5747,65 @@ mod tests {
             "a failed startup must close the serving connection so no iterator or match leaks"
         );
         drop(existing);
+    }
+
+    /// Startup cleanup closes the terminal barrier first and then the serving
+    /// connection. When the drainer wakes on the stream's own end instead of a
+    /// queued transport error, that coordinated close must remain silent:
+    /// `receive-ended` is reserved for an ordered monitor that ended without an
+    /// owner-initiated shutdown.
+    #[test]
+    fn startup_closed_barrier_eof_does_not_log_receive_ended() {
+        let bus = PrivateBus::start();
+        let root = fresh_intent_root().expect("create an isolated broker log directory");
+        let session = BrokerSession::start_test(Level::Info, &root, false);
+        let log = session.log();
+        let endpoint = PlannerEndpoint::without_intent_store().with_log(log.clone());
+        let server = bus.session();
+        let our_unique = server
+            .unique_name()
+            .expect("serving connection has a unique name")
+            .to_string();
+        let (auth, messages) =
+            crate::serving_auth::arm(&server, kwin_service()).expect("arm serving stream");
+
+        // Mirror `ServingObserver::shutdown`'s order: close the terminal
+        // barrier, close the serving connection, then join. Exhausting the
+        // iterator first removes the transport race and hands the drainer the
+        // closed-barrier EOF edge directly; that path previously exited the
+        // loop without the `auth.is_closed()` check and logged `receive-ended`.
+        auth.close();
+        let closed = server.clone();
+        server.close().expect("close the serving connection");
+        let mut messages = messages;
+        messages.by_ref().for_each(drop);
+
+        let _ = super::run_serving_receive_loop(
+            &closed,
+            messages,
+            &endpoint.world,
+            &auth,
+            Some(&our_unique),
+            &log,
+        );
+
+        // `serve` records the failed publication after joining the drainer;
+        // emitting the same record proves this isolated writer is live, so the
+        // negative assertion below cannot pass vacuously.
+        log.broker_fault(BrokerFault::PublicationFailed);
+        session.finish();
+
+        let text = std::fs::read_to_string(root.join("broker.log"));
+        let _ = std::fs::remove_dir_all(root);
+        let text = text.expect("read the flushed broker log");
+        assert!(
+            text.contains(" | ERROR | broker | broker-fault | reason=publication-failed"),
+            "the isolated broker log must capture the startup failure: {text}"
+        );
+        assert!(
+            !text.contains("reason=receive-ended"),
+            "a coordinated startup shutdown must not log receive-ended: {text}"
+        );
     }
 
     #[test]
