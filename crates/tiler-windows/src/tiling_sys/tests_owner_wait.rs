@@ -975,6 +975,7 @@ fn empty_drain() -> EdgeDrain {
         kind_show: 0,
         kind_hide: 0,
         taskbar: 0,
+        pager_edge: false,
         foreground_detail: Vec::new(),
         foreground_omitted: 0,
     }

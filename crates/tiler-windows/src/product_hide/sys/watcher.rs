@@ -182,20 +182,28 @@ pub fn cmd_watch_owner(pid: u32, creation: &str) -> Result<String> {
     let dir =
         crate::native::ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
     let me = crate::native::current_identity().map_err(|e| err(format!("error: exe {e}")))?;
-    let (held_opt, captured): (Option<HeldProcess>, Option<ProcessIdentity>) =
-        match HeldProcess::open(pid) {
-            Ok(h) => match h.identity() {
-                Ok(live) if live.process_creation == creation => {
-                    let snapshot = live.clone();
-                    (Some(h), Some(snapshot))
+    // One query handle reads the full live identity and then pins the PID
+    // across the privileged open; never construct the expected identity from
+    // the caller's creation argument alone.
+    let (held_opt, captured) = match HeldProcess::open(pid) {
+        Ok(held) => match held.identity() {
+            Ok(live) if live.process_creation == creation => {
+                match crate::native::open_own_lifecycle(&held, creation, false) {
+                    Ok(own) => (Some(own), Some(live)),
+                    Err(IdentityError::Absent | IdentityError::CreationMismatch) => (None, None),
+                    Err(IdentityError::NotOwn(_)) => {
+                        return Err(err("refuse: owner identity mismatch"));
+                    }
+                    Err(e) => return Err(err(format!("error: owner bind {e}"))),
                 }
-                Ok(_) => (None, None),
-                Err(IdentityError::Absent) => (None, None),
-                Err(e) => return Err(err(format!("error: owner bind {e}"))),
-            },
+            }
+            Ok(_) => (None, None),
             Err(IdentityError::Absent) => (None, None),
             Err(e) => return Err(err(format!("error: owner bind {e}"))),
-        };
+        },
+        Err(IdentityError::Absent) => (None, None),
+        Err(e) => return Err(err(format!("error: owner bind {e}"))),
+    };
     std::fs::write(
         watcher_ready_path(&dir, creation),
         render_watcher_ready(creation, me.pid, &me.process_creation),
@@ -245,7 +253,15 @@ pub fn reclaim_dead_residue() -> Result<bool> {
     }
     let dead = match HeldProcess::open(record.owner.pid) {
         Ok(held) => match held.identity() {
-            Ok(live) => live != record.owner || !held.is_alive(),
+            Ok(live) => {
+                if live != record.owner {
+                    true
+                } else {
+                    !held
+                        .liveness()
+                        .map_err(|e| err(format!("error: owner bind {e}")))?
+                }
+            }
             Err(IdentityError::Absent) => true,
             Err(e) => return Err(err(format!("error: owner bind {e}"))),
         },

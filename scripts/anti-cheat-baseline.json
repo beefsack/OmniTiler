@@ -27,30 +27,6 @@
       "reason": "Live-proof harness synthetic post in production tree; D3.4 moves harness modules out of tiler-macos/src."
     },
     {
-      "rule": "windows-low-level-hook",
-      "file": "crates/tiler-windows/src/ffi/llhook.rs",
-      "pattern": "WH_MOUSE_LL",
-      "count": 1,
-      "backlog": "Wave 0 Windows P0: replace the production WH_MOUSE_LL hook with a protocol-compliant motion source",
-      "reason": "install_mouse_hook installs WH_MOUSE_LL through install_ll; the import is not an installation. Wave 0 removes this call."
-    },
-    {
-      "rule": "windows-open-process",
-      "file": "crates/tiler-windows/src/native.rs",
-      "pattern": "PROCESS_SYNCHRONIZE",
-      "count": 2,
-      "backlog": "Wave 0 Windows P0: restrict production OpenProcess access to PROCESS_QUERY_LIMITED_INFORMATION",
-      "reason": "Both HeldProcess callers request PROCESS_SYNCHRONIZE; separate or replace wait handling."
-    },
-    {
-      "rule": "windows-open-process",
-      "file": "crates/tiler-windows/src/native.rs",
-      "pattern": "PROCESS_TERMINATE",
-      "count": 1,
-      "backlog": "Wave 0 Windows P0: restrict production OpenProcess access to PROCESS_QUERY_LIMITED_INFORMATION",
-      "reason": "open_terminate requests PROCESS_TERMINATE; separate or replace terminate handling."
-    },
-    {
       "rule": "windows-private-com",
       "file": "crates/tiler-windows/src/ffi/cloak.rs",
       "pattern": "IApplicationView",
@@ -73,22 +49,6 @@
       "count": 2,
       "backlog": "D4.3",
       "reason": "Rust binding of the private SetCloak COM slot declared and invoked in ffi/cloak.rs."
-    },
-    {
-      "rule": "windows-synthetic-input",
-      "file": "crates/tiler-windows/src/ffi/input.rs",
-      "pattern": "send_key_pair",
-      "count": 1,
-      "backlog": "D4.1",
-      "reason": "prime_foreground_key delegates to send_key_pair, so the ordinary prime emits SendInput through the wrapper; D4.1 removes this call."
-    },
-    {
-      "rule": "windows-synthetic-input",
-      "file": "crates/tiler-windows/src/tiling_sys/world_native.rs",
-      "pattern": "prime_foreground_key",
-      "count": 1,
-      "backlog": "D4.1",
-      "reason": "Ordinary foreground prime invokes prime_foreground_key before the setter; D4.1 eliminates or strictly retry-gates it."
     },
     {
       "rule": "windows-synthetic-input",

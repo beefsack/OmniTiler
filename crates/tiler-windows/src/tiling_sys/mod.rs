@@ -110,8 +110,8 @@ use self::observe::{
 };
 pub use self::observe::{KnownIdentity, ObserveFailure};
 use self::output_sync::{
-    foreground_elevated, foreground_pager_elevated_detailed, sync_monitor_outputs,
-    workspace_maintenance,
+    PagerElevationCache, foreground_elevated, foreground_pager_elevated_detailed,
+    sync_monitor_outputs, workspace_maintenance,
 };
 #[cfg(test)]
 use self::output_sync::{foreground_elevated_detailed, foreground_pager_elevated};
@@ -450,13 +450,13 @@ struct TileLoop {
     /// busy-looping pumps.
     pager_retry_at: Option<Instant>,
     /// Last monitor-topology fingerprint for the secondary-taskbar gate.
-    /// The primary bar is re-read every pump; secondaries revalidate only
-    /// on the stale-anchor flag (validated taskbar-subtree edge, rediscovery
-    /// broadcast, or topology change), never while suspended. They only feed
-    /// refusal logging, never positions.
+    /// The primary bar is re-read only on its dirty edge; secondaries
+    /// revalidate only on the stale-anchor flag (validated taskbar-subtree
+    /// edge, rediscovery broadcast, or topology change), never while
+    /// suspended. They only feed refusal logging, never positions.
     pager_areas_fp: u64,
-    /// Cached primary taskbar facts from the last pump (fresh per wake) and
-    /// cached secondaries from the last event-driven revalidate.
+    /// Cached primary taskbar facts from the last dirty refresh and cached
+    /// secondaries from the last event-driven revalidate.
     pager_primary: Option<crate::pager::TaskbarFacts>,
     pager_secondaries: Vec<crate::pager::TaskbarFacts>,
     /// Taskbar-anchor invalidation: set by the hook-edge drain for
@@ -466,6 +466,26 @@ struct TileLoop {
     /// so empty, unproven, and proven-but-churned anchors all revalidate
     /// on genuine Explorer change instead of a polling loop.
     pager_taskbar_dirty: bool,
+    /// Pager native-fact dirty edge: primary AppBar facts (and the secondary
+    /// enumeration they gate) are read only on this pump. Set by native
+    /// disturbances without a taskbar edge (settings re-enable,
+    /// suspend/resume or topology transition, calibration stale-hide).
+    pager_native_dirty: bool,
+    /// Pager gate dirty edge: the next pump re-evaluates the suppression
+    /// inputs (disabled/fullscreen/elevation/unknown) over one cover read
+    /// plus the cached elevation probe. Set by foreground identity/geometry
+    /// edges, settings changes, and suspend/resume transitions.
+    pager_gate_dirty: bool,
+    /// Pager presentation dirty edge: the next pump rebuilds frames from
+    /// cached facts with no native read. Set by display-only inputs
+    /// (highlight/settings style, recovery re-render).
+    pager_present_dirty: bool,
+    /// Presentation revision actually handed to the renderer: a newer
+    /// applied reply revision repaints exactly once.
+    pager_presented_rev: Option<u64>,
+    /// Pinned foreground process handle for the pager elevation probe,
+    /// dropped on every skip leg and invalidated by liveness/PID change.
+    pager_elevation: PagerElevationCache,
     /// Cached Explorer pid behind the installed pid-scoped taskbar hooks
     /// (`None` while no scope is installed). Refreshed only on the
     /// rediscovery broadcast, never periodically; identity only, never
@@ -764,10 +784,11 @@ struct TileLoop {
     /// bookkeeping; all owner overlay calls route through it so nothing
     /// touches renderer windows from this thread.
     render_bridge: Option<RenderBridge>,
-    /// Event-driven cursor-motion tap for focus-follows-cursor: armed only
-    /// from live settings on active (non-game) ticks, physically off under
-    /// fullscreen suspension and on proof paths. Never reads the cursor
-    /// itself; motion only wakes the loop, sampling stays per-turn.
+    /// Raw Input side-thread ownership for focus-follows-cursor wakes and the
+    /// Q2 pointer witness: registered only from live settings on active
+    /// (non-game) ticks, physically removed under fullscreen suspension and
+    /// never started on proof paths. The side thread probes the cursor on
+    /// delivered motion; the owner samples per-turn as every other wake.
     cursor_wake: cursor_wake::CursorWake,
     /// Bounded per-carrier routine-frame aggregator for render diagnostics:
     /// routine successful repaints aggregate into ~1s per-carrier windows

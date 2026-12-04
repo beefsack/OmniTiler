@@ -1,411 +1,267 @@
 #![forbid(unsafe_code)]
-//! Event-driven cursor-motion wake for focus-follows-cursor.
+//! Focus-follows-cursor wake and pointer-activity ownership on the owner
+//! side.
 //!
-//! The owner wait drains thread messages (delivering hook callbacks) before
-//! and after every wait, so an owner-thread `WH_MOUSE_LL` motion tap wakes
-//! the loop on pointer motion with no timer and no poll. The tap is
-//! observation-only (never consumes, never synthesizes) and ignores
-//! injected-flagged motion; it is installed only while focus-follows-cursor
-//! is armed and no fullscreen game holds the session. Suspend entry parks
-//! it; a failed release retains the live handle and retries with backoff,
-//! reported through bounded diagnostics. Motion bursts collapse to one wake
-//! per turn.
+//! All native work lives on one dedicated Raw Input side thread
+//! ([`crate::ffi::RawPointerService`]): its own message-only window, its own
+//! `RIDEV_INPUTSINK` registration while `cursorWarp` or
+//! `focusFollowsCursor` is enabled and no fullscreen game holds the session,
+//! and an explicit `RIDEV_REMOVE` on every disable, suspend, and shutdown.
+//! This module only applies the desired mode, coalesces the single pending
+//! motion wake, formats bounded diagnostics, and owns graceful teardown; the
+//! owner never installs a low-level mouse hook and never pumps `WM_INPUT`.
 //!
-//! Cost: while installed, every system mouse message pays one extra
-//! hook-chain link on the owner thread, and every motion burst runs one
-//! full owner turn. Game input between game start and the next tick still
-//! traverses the installed tap (detection interval, unmeasured); parking
-//! is physical from suspend entry on. Install/uninstall failures are
-//! reported and retried with backoff, never spun on.
+//! Q2: the side thread publishes the pointer-activity generation
+//! independently of wakes. Warp-only operation therefore never wakes the
+//! owner, a successful (re)arm advances the generation so a pre-arm
+//! baseline cannot alias, and the witness reports `None` while inactive,
+//! suspended, stopped, failed, or released.
+//!
+//! Focus-follows-cursor: the owner notification event is a dedicated
+//! auto-reset handle appended to the outer wait, so a motion crossing wakes
+//! the loop into a full turn (settings, suspend check, core reconciliation)
+//! without reusing the input or render-ack wakes. At most one notification
+//! is pending until the owner takes it; every active turn takes it even
+//! when another edge already woke the turn, so later motion can still wake.
+//!
+//! Start and retry: the service starts only when a mode first wants it, at
+//! most once per backoff window after a failed start, and a failed
+//! registration or release is retried on a later eligible tick with the
+//! same backoff. A dead side thread is never respawned (tiling degrades
+//! without motion wakes and without the Q2 witness); proof paths never arm
+//! or start anything because they have no live settings.
 
 use std::time::{Duration, Instant};
 
-use super::TileLoop;
+/// Retry backoff for failed service starts, registrations, and releases:
+/// eligible ticks reconcile, but never faster than this.
+const RETRY: Duration = Duration::from_secs(5);
 
-/// Install/uninstall function pair behind the tap. Production uses the real
-/// low-level hook; tests inject scripted fns to exercise the full `Some`
-/// handle lifecycle (install success/refusal, unhook success/failure)
-/// without touching global hook state.
-pub(super) struct HookFns {
-    pub install: fn() -> Option<crate::ffi::MouseHook>,
-    pub uninstall: fn(&mut crate::ffi::MouseHook) -> bool,
-}
-
-fn real_hook_fns() -> HookFns {
-    HookFns {
-        install: crate::ffi::install_mouse_hook,
-        uninstall: crate::ffi::uninstall_mouse_hook,
-    }
-}
-
-/// Retry backoff for failed install/uninstall attempts: eligible ticks
-/// reconcile, but never faster than this (no per-move hammering).
-const WAKE_RETRY: Duration = Duration::from_secs(5);
-
-/// One bounded install/uninstall outcome for the owner trace.
+/// One bounded side-thread outcome for the owner trace.
 pub(super) struct WakeDiag {
     pub op: &'static str,
     pub ok: bool,
 }
 
-/// FFC cursor-motion tap lifecycle for one owner run.
+/// Raw Input service ownership and desired mode for one owner run.
 pub(super) struct CursorWake {
-    hook: Option<crate::ffi::MouseHook>,
-    fns: HookFns,
-    armed: bool,
+    service: Option<crate::ffi::RawPointerService>,
+    ffc: bool,
+    warp: bool,
     suspended: bool,
-    seen: u64,
     next_retry_at: Option<Instant>,
     last_ok: Option<bool>,
+    diag_seq: u64,
     pending: Option<WakeDiag>,
 }
 
 impl CursorWake {
-    /// New tap: physically off. The first active tick arms it from live
-    /// settings, after the suspend decision; startup under a game never
-    /// installs it.
+    /// New source: physically off, no thread. The first configure decides
+    /// the correct mode from live settings and the suspend decision.
     pub(super) fn new() -> Self {
         Self {
-            hook: None,
-            fns: real_hook_fns(),
-            armed: false,
-            suspended: false,
-            seen: crate::ffi::mouse_move_seq(),
+            service: None,
+            ffc: false,
+            warp: false,
+            suspended: true,
             next_retry_at: None,
             last_ok: None,
+            diag_seq: 0,
             pending: None,
         }
     }
 
-    /// Test seam: scripted install/uninstall without global hook state.
-    /// The lifecycle (stored `Some` handle, retained failed release,
-    /// backoff retry, drain) runs exactly as in production.
-    #[cfg(test)]
-    pub(super) fn with_fns(fns: HookFns) -> Self {
-        let mut wake = Self::new();
-        wake.fns = fns;
-        wake
+    /// Apply the desired mode edge. Starts the side thread on the first
+    /// enable (subject to the start backoff) and applies mode/IPC only when
+    /// a value changed, so steady ticks never bump the side-thread epoch.
+    pub(super) fn configure(&mut self, ffc: bool, warp: bool, suspended: bool, now: Instant) {
+        self.apply(ffc, warp, suspended, now, true);
     }
 
-    /// Whether the tap should be installed (armed and not suspended).
-    /// The tick consults this before consuming a wake.
-    pub(super) fn wants_hook(&self) -> bool {
-        self.armed && !self.suspended
+    /// Whether the source should be active (`cursorWarp` or
+    /// `focusFollowsCursor`, and not fullscreen-suspended).
+    fn wants(&self) -> bool {
+        !self.suspended && (self.ffc || self.warp)
     }
 
-    /// Whether the tap is currently installed.
-    #[cfg(test)]
-    pub(super) fn is_active(&self) -> bool {
-        self.hook.is_some()
-    }
-
-    /// Focus-follows-cursor setting edge: reconcile immediately on change.
-    /// No-op on steady state.
-    pub(super) fn set_armed(&mut self, armed: bool, now: Instant) {
-        if self.armed != armed {
-            self.armed = armed;
-            self.reconcile(now, true);
-        }
-    }
-
-    /// Fullscreen-game suspension edge: reconcile immediately on change so
-    /// a game never waits a tick for the park. A failed release retains
-    /// the live handle and retries on eligible ticks.
+    /// Fullscreen-game suspension edge: request removal of the registration
+    /// before suspend work; the side thread applies it asynchronously.
+    /// Re-register on resume only after the suspend decision cleared. A
+    /// failed release hides the witness and is retried on a later eligible
+    /// tick (including a suspended one).
     pub(super) fn set_suspended(&mut self, suspended: bool, now: Instant) {
-        if self.suspended != suspended {
-            self.suspended = suspended;
-            self.reconcile(now, true);
-        }
+        self.apply(self.ffc, self.warp, suspended, now, true);
     }
 
-    /// Eligible-tick reconcile: retry whatever the edges left undone (a
-    /// refused install, a retained failed-release handle), at most once
-    /// per backoff window. Call only on active ticks, after the suspend
-    /// decision.
+    /// Eligible-tick service: retry a failed start, registration, or release
+    /// at most once per backoff window. Call on every tick after the suspend
+    /// decision, including a suspended tick: a release that failed while a
+    /// game holds the session must still retry.
     pub(super) fn service(&mut self, now: Instant) {
-        self.reconcile(now, false);
+        if self.service.is_none() {
+            if self.wants() {
+                self.start(now, false);
+            }
+            return;
+        }
+        let Some(service) = self.service.as_ref() else {
+            return;
+        };
+        if service.dead() {
+            return;
+        }
+        let due = self.next_retry_at.is_none_or(|at| now >= at);
+        if !due {
+            return;
+        }
+        if self.wants() && !service.active() {
+            // Registration failed or was never applied: the side thread
+            // re-checks the pure decision on the kick.
+            service.kick();
+            self.next_retry_at = Some(now + RETRY);
+        } else if !self.wants() && service.needs_release() {
+            service.kick();
+            self.next_retry_at = Some(now + RETRY);
+        }
     }
 
-    /// Graceful teardown: park now (called at loop exit; [`Drop`] is the
-    /// backstop for every other exit path).
-    pub(super) fn shutdown(&mut self, now: Instant) {
-        self.armed = false;
-        self.reconcile(now, true);
+    /// Graceful teardown: stop and join the side thread, then surface its
+    /// final bounded outcome (a failed release included). [`Drop`] is the
+    /// backstop for every other exit path.
+    pub(super) fn shutdown(&mut self) {
+        self.ffc = false;
+        self.warp = false;
+        self.suspended = true;
+        if let Some(mut service) = self.service.take() {
+            service.stop();
+            self.absorb_diags(&service);
+        }
     }
 
-    /// Coalesced motion wake: true once when genuine motion arrived since
-    /// the last take, and only while the tap should be installed. The
-    /// caller runs a normal full turn (same sampling as every owner wake);
-    /// nothing here reads the cursor.
-    pub(super) fn take_wake(&mut self) -> bool {
-        if !self.wants_hook() {
-            return false;
-        }
-        let seq = crate::ffi::mouse_move_seq();
-        if seq != self.seen {
-            self.seen = seq;
-            true
-        } else {
-            false
-        }
+    /// Coalesced focus-follows-cursor wake: true once per pending motion
+    /// event. The caller runs a normal full turn (same sampling as every
+    /// owner wake); nothing here reads the cursor or the window tree.
+    pub(super) fn take_notify(&mut self) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|service| service.take_notify())
+    }
+
+    /// Owner notification event for the outer wait, once the side thread
+    /// exists. Never the input or render-ack wake.
+    pub(super) fn owner_event(&self) -> Option<std::os::windows::io::RawHandle> {
+        self.service.as_ref().map(|service| service.owner_raw())
     }
 
     /// Drain one bounded diagnostic, if any. Failures report at most once
-    /// per backoff window; success reports on first install and on
-    /// recovery; steady success stays quiet.
+    /// per backoff window; success reports on first start/registration and
+    /// on recovery; steady success stays quiet.
     pub(super) fn take_diag(&mut self) -> Option<WakeDiag> {
-        self.pending.take()
+        if let Some(diag) = self.pending.take() {
+            return Some(diag);
+        }
+        let service = self.service.as_ref()?;
+        let (seq, diag) = service.take_diag(self.diag_seq)?;
+        self.diag_seq = seq;
+        let report = !diag.ok || self.last_ok != Some(true);
+        self.last_ok = Some(diag.ok);
+        report.then_some(WakeDiag {
+            op: diag.op,
+            ok: diag.ok,
+        })
     }
 
-    fn reconcile(&mut self, now: Instant, immediate: bool) {
-        let due = immediate || self.next_retry_at.is_none_or(|at| now >= at);
-        if self.wants_hook() {
-            if self.hook.is_none()
-                && due
-                && let Some(hook) = self.try_install(now)
-            {
-                self.hook = Some(hook);
+    fn apply(&mut self, ffc: bool, warp: bool, suspended: bool, now: Instant, immediate: bool) {
+        let changed = self.ffc != ffc || self.warp != warp || self.suspended != suspended;
+        self.ffc = ffc;
+        self.warp = warp;
+        self.suspended = suspended;
+        if self.service.is_none() {
+            if self.wants() {
+                // An edge starts immediately; steady ticks respect the start
+                // backoff (a failed spawn must not be retried every tick).
+                self.start(now, immediate && changed);
             }
-        } else if self.hook.is_some() && due {
-            let mut hook = self.hook.take().expect("hook guarded above");
-            if (self.fns.uninstall)(&mut hook) {
-                self.next_retry_at = None;
-                self.note(true, "uninstall");
-            } else {
-                // Failed release retains the live handle (never drop a
-                // handle the OS still owns): retry on a later eligible
-                // tick, and drain parked motion meanwhile.
-                self.hook = Some(hook);
-                self.next_retry_at = Some(now + WAKE_RETRY);
-                self.note(false, "uninstall");
+            return;
+        }
+        if changed {
+            if let Some(service) = self.service.as_ref() {
+                service.set_mode(self.ffc, self.warp, self.suspended);
             }
-            self.seen = crate::ffi::mouse_move_seq();
+            self.next_retry_at = None;
         }
     }
 
-    /// One install attempt: `None` on refusal (backoff + report) or when
-    /// no attempt is due.
-    fn try_install(&mut self, now: Instant) -> Option<crate::ffi::MouseHook> {
-        match (self.fns.install)() {
-            Some(hook) => {
+    /// One start attempt: `None` mode state stays as configured, and a
+    /// refusal backs off and reports. Never respawns a dead service.
+    fn start(&mut self, now: Instant, immediate: bool) {
+        if !immediate && !self.next_retry_at.is_none_or(|at| now >= at) {
+            return;
+        }
+        match crate::ffi::RawPointerService::start() {
+            Some(service) => {
+                service.set_mode(self.ffc, self.warp, self.suspended);
+                self.service = Some(service);
                 self.next_retry_at = None;
-                self.note(true, "install");
-                // Motion from the uninstalled window is stale.
-                self.seen = crate::ffi::mouse_move_seq();
-                Some(hook)
             }
             None => {
-                self.next_retry_at = Some(now + WAKE_RETRY);
-                self.note(false, "install");
-                None
+                self.next_retry_at = Some(now + RETRY);
+                self.pending = Some(WakeDiag {
+                    op: "start",
+                    ok: false,
+                });
             }
         }
     }
 
-    fn note(&mut self, ok: bool, op: &'static str) {
-        // Bounded: first outcome, every failure episode, and recovery.
-        // Steady success stays quiet.
-        if self.last_ok != Some(ok) || !ok {
-            self.pending = Some(WakeDiag { op, ok });
+    fn absorb_diags(&mut self, service: &crate::ffi::RawPointerService) {
+        let Some((seq, diag)) = service.take_diag(self.diag_seq) else {
+            return;
+        };
+        self.diag_seq = seq;
+        let report = !diag.ok || self.last_ok != Some(true);
+        self.last_ok = Some(diag.ok);
+        if report {
+            self.pending = Some(WakeDiag {
+                op: diag.op,
+                ok: diag.ok,
+            });
         }
-        self.last_ok = Some(ok);
     }
 }
 
 impl Drop for CursorWake {
-    /// Final backstop for every owner exit path (normal, error, bounded
-    /// run): release the tap if still held. Best-effort by construction:
-    /// process exit releases the hook regardless, and teardown already
-    /// parks deterministically on the graceful path.
+    /// Backstop for every owner exit path: stop and join the side thread.
+    /// The OS releases the registration in any case, but the graceful path
+    /// does not rely on that.
     fn drop(&mut self) {
-        if let Some(mut hook) = self.hook.take() {
-            let _ = (self.fns.uninstall)(&mut hook);
+        if let Some(mut service) = self.service.take() {
+            service.stop();
         }
-    }
-}
-
-impl TileLoop {
-    /// Whether the cursor-motion tap is currently installed (tests).
-    #[cfg(test)]
-    pub(super) fn cursor_wake_active(&self) -> bool {
-        self.cursor_wake.is_active()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::rmax03_adapter_tests::test_state;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    const MOVE: u32 = 0x0200;
-
-    static UNINSTALLED: AtomicBool = AtomicBool::new(false);
-
-    fn some_hook() -> Option<crate::ffi::MouseHook> {
-        Some(crate::ffi::test_hook())
-    }
-
-    fn no_hook() -> Option<crate::ffi::MouseHook> {
-        None
-    }
-
-    fn ok_unhook(_: &mut crate::ffi::MouseHook) -> bool {
-        true
-    }
-
-    fn fail_unhook(_: &mut crate::ffi::MouseHook) -> bool {
-        false
-    }
-
-    fn record_unhook(_: &mut crate::ffi::MouseHook) -> bool {
-        UNINSTALLED.store(true, Ordering::SeqCst);
-        true
-    }
-
-    fn fns(
-        install: fn() -> Option<crate::ffi::MouseHook>,
-        uninstall: fn(&mut crate::ffi::MouseHook) -> bool,
-    ) -> super::HookFns {
-        super::HookFns { install, uninstall }
-    }
-
-    fn wake_with(
-        state: &mut super::super::TileLoop,
-        install: fn() -> Option<crate::ffi::MouseHook>,
-        uninstall: fn(&mut crate::ffi::MouseHook) -> bool,
-    ) {
-        state.cursor_wake = super::CursorWake::with_fns(fns(install, uninstall));
-    }
-
-    #[test]
-    fn wake_coalesces_one_burst_to_one_turn() {
-        let _guard = crate::ffi::MOUSE_TEST_LOCK.lock().expect("test lock");
-        let mut state = test_state();
-        wake_with(&mut state, some_hook, ok_unhook);
-        assert!(!state.cursor_wake.wants_hook());
-        // Unarmed: motion never wakes.
-        crate::ffi::drive_mouse_move(MOVE, 1, 1, 0);
-        assert!(!state.cursor_wake.take_wake());
-        // Armed: the stub installs for real lifecycle coverage, one wake
-        // per burst, bursts collapse.
-        let now = std::time::Instant::now();
-        state.cursor_wake.set_armed(true, now);
-        assert!(state.cursor_wake.wants_hook());
-        assert!(state.cursor_wake_active());
-        crate::ffi::drive_mouse_move(MOVE, 2, 2, 0);
-        crate::ffi::drive_mouse_move(MOVE, 3, 3, 0);
-        assert!(state.cursor_wake.take_wake());
-        assert!(!state.cursor_wake.take_wake());
-    }
-
-    #[test]
-    fn suspend_parks_the_tap_and_drains_game_motion() {
-        let _guard = crate::ffi::MOUSE_TEST_LOCK.lock().expect("test lock");
-        let mut state = test_state();
-        wake_with(&mut state, some_hook, ok_unhook);
-        let now = std::time::Instant::now();
-        state.cursor_wake.set_armed(true, now);
-        state.cursor_wake.set_suspended(true, now);
-        assert!(!state.cursor_wake.wants_hook());
-        assert!(!state.cursor_wake_active());
-        // Game motion while suspended never wakes, including the resume.
-        crate::ffi::drive_mouse_move(MOVE, 4, 4, 0);
-        assert!(!state.cursor_wake.take_wake());
-        state.cursor_wake.set_suspended(false, now);
-        assert!(state.cursor_wake.wants_hook());
-        assert!(!state.cursor_wake.take_wake());
-        // Fresh motion after resume wakes again.
-        crate::ffi::drive_mouse_move(MOVE, 5, 5, 0);
-        assert!(state.cursor_wake.take_wake());
-    }
-
-    #[test]
-    fn failed_unhook_retains_and_retries_with_backoff() {
-        let _guard = crate::ffi::MOUSE_TEST_LOCK.lock().expect("test lock");
-        let mut state = test_state();
-        wake_with(&mut state, some_hook, fail_unhook);
-        let now = std::time::Instant::now();
-        state.cursor_wake.set_armed(true, now);
-        assert!(state.cursor_wake_active());
-        // Failed release retains the live handle (never dropped) and
-        // reports boundedly.
-        state.cursor_wake.set_suspended(true, now);
-        assert!(!state.cursor_wake.wants_hook());
-        assert!(state.cursor_wake_active());
-        let diag = state.cursor_wake.take_diag().expect("failure reports");
-        assert_eq!((diag.op, diag.ok), ("uninstall", false));
-        // Eligible ticks retry, at most once per backoff window.
-        state.cursor_wake.service(now);
-        assert!(state.cursor_wake_active());
-        assert!(state.cursor_wake.take_diag().is_none());
-        state.cursor_wake.service(now + super::WAKE_RETRY);
-        assert!(state.cursor_wake_active());
-        let diag = state.cursor_wake.take_diag().expect("retry reports");
-        assert_eq!((diag.op, diag.ok), ("uninstall", false));
-        // Resume keeps the retained handle live without reinstall spam.
-        state.cursor_wake.set_suspended(false, now);
-        assert!(state.cursor_wake.wants_hook());
-        assert!(state.cursor_wake_active());
-        assert!(state.cursor_wake.take_diag().is_none());
-    }
-
-    #[test]
-    fn refused_install_retries_with_backoff() {
-        let _guard = crate::ffi::MOUSE_TEST_LOCK.lock().expect("test lock");
-        let mut state = test_state();
-        wake_with(&mut state, no_hook, ok_unhook);
-        let now = std::time::Instant::now();
-        state.cursor_wake.set_armed(true, now);
-        assert!(state.cursor_wake.wants_hook());
-        assert!(!state.cursor_wake_active());
-        let diag = state.cursor_wake.take_diag().expect("refusal reports");
-        assert_eq!((diag.op, diag.ok), ("install", false));
-        // No per-tick hammering: only the backoff window retries.
-        state.cursor_wake.service(now);
-        assert!(!state.cursor_wake_active());
-        assert!(state.cursor_wake.take_diag().is_none());
-        state.cursor_wake.service(now + super::WAKE_RETRY);
-        assert!(!state.cursor_wake_active());
-        let diag = state.cursor_wake.take_diag().expect("retry reports");
-        assert_eq!((diag.op, diag.ok), ("install", false));
-    }
-
-    #[test]
-    fn injected_flagged_motion_never_wakes() {
-        let _guard = crate::ffi::MOUSE_TEST_LOCK.lock().expect("test lock");
-        let mut state = test_state();
-        wake_with(&mut state, some_hook, ok_unhook);
-        let now = std::time::Instant::now();
-        state.cursor_wake.set_armed(true, now);
-        crate::ffi::drive_mouse_move(MOVE, 6, 6, 1);
-        assert!(!state.cursor_wake.take_wake());
-    }
-
-    #[test]
-    fn shutdown_parks_the_tap() {
-        let _guard = crate::ffi::MOUSE_TEST_LOCK.lock().expect("test lock");
-        let mut state = test_state();
-        wake_with(&mut state, some_hook, ok_unhook);
-        assert!(!state.cursor_wake_active());
-        let now = std::time::Instant::now();
-        state.cursor_wake.set_armed(true, now);
-        assert!(state.cursor_wake_active());
-        state.cursor_wake.shutdown(now);
-        assert!(!state.cursor_wake.wants_hook());
-        assert!(!state.cursor_wake_active());
-        crate::ffi::drive_mouse_move(MOVE, 7, 7, 0);
-        assert!(!state.cursor_wake.take_wake());
-    }
-
-    #[test]
-    fn drop_releases_the_tap() {
-        let _guard = crate::ffi::MOUSE_TEST_LOCK.lock().expect("test lock");
-        UNINSTALLED.store(false, Ordering::SeqCst);
-        let now = std::time::Instant::now();
-        {
-            let mut wake = super::CursorWake::with_fns(fns(some_hook, record_unhook));
-            wake.set_armed(true, now);
+impl CursorWake {
+    /// Test seam: an armed, unsuspended source with one pending
+    /// focus-follows-cursor notification.
+    pub(super) fn test_armed_with_pending_notify() -> Self {
+        Self {
+            service: Some(crate::ffi::RawPointerService::test_armed_with_pending_notify()),
+            ffc: true,
+            warp: false,
+            suspended: false,
+            next_retry_at: None,
+            last_ok: None,
+            diag_seq: 0,
+            pending: None,
         }
-        assert!(UNINSTALLED.load(Ordering::SeqCst));
+    }
+
+    /// Test seam: claim as the side thread would on its next motion probe.
+    pub(super) fn test_claim_notify(&self) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|service| service.test_claim_notify())
     }
 }

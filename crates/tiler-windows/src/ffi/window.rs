@@ -8,14 +8,14 @@ use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
-    GetParent, GetPropW, GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongW,
-    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, MINMAXINFO, PostMessageW, RemovePropW,
-    SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageTimeoutW, SetForegroundWindow, SetPropW, SetWindowLongW, SetWindowPlacement,
-    SetWindowPos, SetWindowTextW, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_CLOSE,
-    WM_GETMINMAXINFO, WM_NCHITTEST, WindowFromPoint,
+    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetDesktopWindow,
+    GetForegroundWindow, GetParent, GetPropW, GetShellWindow, GetSystemMetrics, GetWindow,
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MINMAXINFO, PostMessageW,
+    RemovePropW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetPropW, SetWindowLongW,
+    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT,
+    WM_CLOSE, WM_GETMINMAXINFO, WM_NCHITTEST, WindowFromPoint,
 };
 
 use super::hwnd_of;
@@ -234,6 +234,13 @@ pub fn window_at_point(x: i32, y: i32) -> u64 {
 /// Parent handle as a numeric id; `0` when top-level.
 pub fn parent_of(hwnd: u64) -> u64 {
     unsafe { GetParent(hwnd_of(hwnd)) as usize as u64 }
+}
+
+/// Root ancestor (`GA_ROOT`) of one window as a numeric id: the top-level
+/// window the cursor is actually over, independent of the visible child the
+/// hit-test named. `0` when the handle is not a window.
+pub fn root_of(hwnd: u64) -> u64 {
+    unsafe { GetAncestor(hwnd_of(hwnd), GA_ROOT) as usize as u64 }
 }
 
 pub fn shell_window() -> u64 {

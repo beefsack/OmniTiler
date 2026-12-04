@@ -147,7 +147,7 @@ test("future production roots are scanned automatically and absent roots are ski
   assert.equal(result.violations.length, 0);
 });
 
-test("SendInput is allowed only inside send_key_pair in ffi/input.rs", () => {
+test("SendInput is allowed only at the canonical import or inside send_key_pair in ffi/input.rs", () => {
   let result = auditFixture({
     "crates/tiler-windows/src/ffi/input.rs":
       `pub fn send_key_pair(vk: u16) -> u32 {\n    ${SEND_INPUT_CALL}\n}\n`,
@@ -170,7 +170,10 @@ test("SendInput is allowed only inside send_key_pair in ffi/input.rs", () => {
     "crates/tiler-windows/src/ffi/input.rs":
       "pub fn send_key_pair(vk: u16) { let _ = vk; }\nfn outer() { fn send_key_pair() { unsafe { SendInput(1, core::ptr::null(), 0) } } }\n",
   });
-  assert.deepEqual(patterns(result), ["SendInput"]);
+  // Two declarations named send_key_pair leave no unique enclosing function,
+  // so the nested native call and both declaration tokens are findings: the
+  // grant is only for the unique declaration.
+  assert.deepEqual(patterns(result), ["SendInput", "send_key_pair", "send_key_pair"]);
 
   result = auditFixture({
     "crates/tiler-windows/src/ffi/input.rs":
@@ -179,7 +182,7 @@ test("SendInput is allowed only inside send_key_pair in ffi/input.rs", () => {
   assert.deepEqual(patterns(result), ["send_key_pair"]);
 });
 
-test("ordinary prime and legacy winarrow calls are violations", () => {
+test("a foreground-prime reintroduction and legacy winarrow calls are violations", () => {
   let result = auditFixture({
     "crates/tiler-windows/src/tiling_sys/world_native.rs":
       "pub fn f() { let _ = crate::ffi::prime_foreground_key(0xE8); }\n",
@@ -246,6 +249,191 @@ test("ordinary prime and legacy winarrow calls are violations", () => {
       "pub fn send_mask_pair() { crate::ffi::send_key_pair(0xE8); }\n",
   });
   assert.deepEqual(patterns(result), ["send_key_pair"]);
+});
+
+test("synthetic wrappers require the ffi path, one argument, and the snapkey site", () => {
+  const snapkey = "crates/tiler-windows/src/snapkey/sys/mod.rs";
+  const focus = "crates/tiler-windows/src/tiling_sys/world_native.rs";
+  const maskFiles = {
+    "crates/tiler-windows/src/snapkey/chords.rs": "pub const VK_MASK: u32 = 0xE8;\n",
+    [snapkey]: "fn send_mask_pair() { crate::ffi::send_key_pair(super::VK_MASK as u16); }\n",
+  };
+
+  // Allowed: the checked-in ffi wrapper path at the snapkey release site.
+  assert.equal(auditFixture(maskFiles).violations.length, 0);
+
+  // Actual plausible leak: a same-named function reached through another
+  // module path inside the allowed wrapper used to inherit the allow; the
+  // crate ffi path is now required.
+  let result = auditFixture({
+    ...maskFiles,
+    [snapkey]: "fn send_mask_pair() { local::send_key_pair(0xE8); }\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  // Module path: only the crate ffi wrapper qualifies; a local or aliased
+  // module also named `ffi` is a different path and stays a violation.
+  result = auditFixture({
+    ...maskFiles,
+    [snapkey]: "fn send_mask_pair() { local::ffi::send_key_pair(0xE8); }\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  // Argument path: an extra argument is unproven even on the ffi path.
+  result = auditFixture({
+    ...maskFiles,
+    [snapkey]: "fn send_mask_pair() { crate::ffi::send_key_pair(0xE8, 1); }\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  // Focus paths cannot reach the native directly or through the wrapper.
+  result = auditFixture({
+    [focus]: `pub fn f() { ${SEND_INPUT_CALL} }\n`,
+  });
+  assert.deepEqual(patterns(result), ["SendInput"]);
+
+  result = auditFixture({
+    [focus]: "pub fn f() { crate::ffi::send_key_pair(0xE8); }\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  result = auditFixture({
+    "crates/tiler-windows/src/ffi/window.rs":
+      "pub fn f() { crate::ffi::send_key_pair(0xE8); }\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  // Test-only support stays outside the production scan.
+  result = auditFixture({
+    "crates/tiler-windows/src/ffi/input.rs":
+      `#[cfg(test)]\npub fn probe() { ${SEND_INPUT_CALL} }\n`,
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "crates/tiler-windows/src/tiling_sys/probe_tests.rs":
+      `pub fn probe() { ${SEND_INPUT_CALL} }\n`,
+  });
+  assert.equal(result.violations.length, 0);
+});
+
+test("forbidden native tokens are classified without call syntax", () => {
+  const focus = "crates/tiler-windows/src/tiling_sys/world_native.rs";
+
+  // Named import aliases are findings even though no call syntax exists.
+  let result = auditFixture({
+    [focus]: "use windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput as Inject;\n",
+  });
+  assert.deepEqual(patterns(result), ["SendInput"]);
+
+  result = auditFixture({
+    [focus]: "use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput as Inject};\n",
+  });
+  assert.deepEqual(patterns(result), ["SendInput"]);
+
+  // A function item used as a value is a finding, not a call.
+  result = auditFixture({
+    [focus]: "pub fn f() { let _ = SendInput; }\n",
+  });
+  assert.deepEqual(patterns(result), ["SendInput"]);
+
+  // send_key_pair imports, aliases, function items, and declarations are
+  // all findings outside the exact allowed declaration/re-export/call.
+  result = auditFixture({
+    [focus]: "use crate::ffi::send_key_pair;\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  result = auditFixture({
+    [focus]: "use crate::ffi::send_key_pair as pair;\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  result = auditFixture({
+    [focus]: "pub fn f() { let _ = send_key_pair; }\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  result = auditFixture({
+    [focus]: "fn send_key_pair(vk: u16) { let _ = vk; }\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+});
+
+test("only canonical grouped SendInput/send_key_pair forms are allowed", () => {
+  const ffiInput = "crates/tiler-windows/src/ffi/input.rs";
+  const ffiMod = "crates/tiler-windows/src/ffi/mod.rs";
+  const canonicalImport = [
+    "use windows_sys::Win32::UI::Input::KeyboardAndMouse::{",
+    "    GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,",
+    "};",
+  ].join("\n");
+  const canonicalPair = [
+    "pub fn send_key_pair(vk: u16) -> u32 {",
+    `    unsafe { ${SEND_INPUT_CALL} }`,
+    "}",
+  ].join("\n");
+  const canonicalReexport = [
+    "pub use input::{",
+    "    KeyPairSend, async_key_down, cursor_pos, pack_mouse_lparam, send_key_pair, set_cursor_pos,",
+    "    tick_count,",
+    "};",
+  ].join("\n");
+
+  // The shipped canonical grouped import, unique declaration, native calls,
+  // and canonical grouped re-export stay allowed.
+  let result = auditFixture({ [ffiInput]: `${canonicalImport}\n${canonicalPair}\n` });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({ [ffiMod]: canonicalReexport });
+  assert.equal(result.violations.length, 0);
+
+  // Aliased, ungrouped, or re-exported SendInput imports are unproven.
+  result = auditFixture({
+    [ffiInput]: "use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput as Inject};\n",
+  });
+  assert.deepEqual(patterns(result), ["SendInput"]);
+
+  result = auditFixture({
+    [ffiInput]: "use windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput;\n",
+  });
+  assert.deepEqual(patterns(result), ["SendInput"]);
+
+  result = auditFixture({
+    [ffiInput]: "pub use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput};\n",
+  });
+  assert.deepEqual(patterns(result), ["SendInput"]);
+
+  // Only calls inside the unique wrapper are native sends; a function item
+  // inside it is still a named reference and stays unproven.
+  result = auditFixture({
+    [ffiInput]: "pub fn send_key_pair() { let _ = SendInput; }\n",
+  });
+  assert.deepEqual(patterns(result), ["SendInput"]);
+
+  // Ungrouped, aliased, or non-pub send_key_pair re-exports are unproven.
+  result = auditFixture({
+    [ffiMod]: "pub use input::send_key_pair;\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  result = auditFixture({
+    [ffiMod]: "pub use input::{send_key_pair as pair};\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  result = auditFixture({
+    [ffiMod]: "use input::{send_key_pair};\n",
+  });
+  assert.deepEqual(patterns(result), ["send_key_pair"]);
+
+  // Test-only items stay outside the production scan, including import
+  // aliases with no call syntax.
+  result = auditFixture({
+    [ffiInput]:
+      "#[cfg(test)]\nuse windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput as Inject;\n",
+  });
+  assert.equal(result.violations.length, 0);
 });
 
 test("low-level hook installs allow only WH_KEYBOARD_LL through llhook", () => {
@@ -333,92 +521,143 @@ test("low-level hook installs allow only WH_KEYBOARD_LL through llhook", () => {
   assert.deepEqual(patterns(result), ["SetWindowsHookExA"]);
 });
 
-test("OpenProcess access is query-limited, with forwarding only at known functions", () => {
+test("OpenProcess is query-only outside exact own-lifecycle constant sets", () => {
   const process = "crates/tiler-windows/src/ffi/process.rs";
   const native = "crates/tiler-windows/src/native.rs";
-  const wrapper =
-    "pub fn open_process_with(pid: u32, access: u32) { unsafe { OpenProcess(access, 0, pid); } }\n";
-  const forwarding =
-    "fn open_with(pid: u32, access: u32) { ffi::open_process_with(pid, access); }\n";
+  const base = "windows_sys::Win32::System::Threading";
+  const query = `${base}::PROCESS_QUERY_LIMITED_INFORMATION`;
+  const synchronize = `${base}::PROCESS_SYNCHRONIZE`;
+  const terminate = `${base}::PROCESS_TERMINATE`;
+
+  for (const access of [query, "PROCESS_QUERY_LIMITED_INFORMATION"]) {
+    const result = auditFixture({
+      [process]: `pub fn open_process_query(pid: u32) { unsafe { OpenProcess(${access}, 0, pid); } }\n`,
+    });
+    assert.equal(result.violations.length, 0);
+  }
 
   let result = auditFixture({
-    [process]: wrapper,
-    [native]: forwarding,
+    [process]: [
+      "pub fn open_own_lifecycle(pid: u32, terminate: bool) {",
+      "    if terminate {",
+      "        unsafe {",
+      "            OpenProcess(",
+      `                ${query}`,
+      `                    | ${synchronize}`,
+      `                    | ${terminate},`,
+      "                0,",
+      "                pid,",
+      "            )",
+      "        }",
+      "    } else {",
+      "        unsafe {",
+      "            OpenProcess(",
+      `                ${query} | ${synchronize},`,
+      "                0,",
+      "                pid,",
+      "            )",
+      "        }",
+      "    }",
+      "}",
+      "",
+    ].join("\n"),
   });
   assert.equal(result.violations.length, 0);
 
   result = auditFixture({
-    [process]:
-      "pub fn other(pid: u32) { unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid); } }\n",
+    [native]:
+      `pub fn open_process_query(pid: u32) { unsafe { OpenProcess(${query}, 0, pid); } }\n`,
   });
-  assert.equal(result.violations.length, 0);
+  assert.deepEqual(patterns(result), ["OpenProcess"]);
 
   result = auditFixture({
     [process]:
-      "pub fn other(pid: u32) { unsafe { OpenProcess(windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid); } }\n",
+      `pub fn other(pid: u32) { unsafe { OpenProcess(${query} | ${synchronize}, 0, pid); } }\n`,
   });
-  assert.equal(result.violations.length, 0);
+  assert.deepEqual(patterns(result), ["OpenProcess", "PROCESS_SYNCHRONIZE"]);
+
+  result = auditFixture({
+    [native]:
+      `pub fn open_own_lifecycle(pid: u32) { unsafe { OpenProcess(${query} | ${synchronize} | ${terminate}, 0, pid); } }\n`,
+  });
+  assert.deepEqual(patterns(result), [
+    "OpenProcess",
+    "PROCESS_SYNCHRONIZE",
+    "PROCESS_TERMINATE",
+  ]);
 
   result = auditFixture({
     [process]:
-      "pub fn open_process_with(pid: u32, access: u32) { unsafe { OpenProcess(windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE, 0, pid); } }\n",
+      `pub fn open_own_lifecycle(pid: u32) { fn inner(pid: u32) { unsafe { OpenProcess(${query} | ${synchronize}, 0, pid); } } inner(pid); }\n`,
+  });
+  assert.deepEqual(patterns(result), ["OpenProcess", "PROCESS_SYNCHRONIZE"]);
+
+  result = auditFixture({
+    [process]:
+      `pub fn open_own_lifecycle(pid: u32) { fn open_own_lifecycle(pid: u32) { unsafe { OpenProcess(${query} | ${synchronize}, 0, pid); } } open_own_lifecycle(pid); }\n`,
+  });
+  assert.deepEqual(patterns(result), ["OpenProcess", "PROCESS_SYNCHRONIZE"]);
+
+  for (const name of ["open_own_lifecycle", "open_process_with", "open_with"]) {
+    result = auditFixture({
+      [process]: `pub fn ${name}(pid: u32, access: u32) { unsafe { OpenProcess(access, 0, pid); } }\n`,
+    });
+    assert.deepEqual(patterns(result), ["OpenProcess"]);
+  }
+
+  result = auditFixture({
+    [process]:
+      `pub fn open_own_lifecycle(pid: u32) { let access = ${query} | ${synchronize}; unsafe { OpenProcess(access, 0, pid); } }\n`,
+  });
+  assert.deepEqual(patterns(result), ["OpenProcess", "PROCESS_SYNCHRONIZE"]);
+
+  result = auditFixture({
+    [process]:
+      `pub fn open_own_lifecycle(pid: u32) { unsafe { OpenProcess(${query} | ${synchronize} | ${base}::PROCESS_QUERY_INFORMATION, 0, pid); } }\n`,
+  });
+  assert.deepEqual(patterns(result), ["OpenProcess", "PROCESS_SYNCHRONIZE"]);
+
+  for (const [access, expected] of [
+    [synchronize, ["OpenProcess", "PROCESS_SYNCHRONIZE"]],
+    [`${query} | ${terminate}`, ["OpenProcess", "PROCESS_TERMINATE"]],
+    [terminate, ["OpenProcess", "PROCESS_TERMINATE"]],
+  ]) {
+    result = auditFixture({
+      [process]: `pub fn open_own_lifecycle(pid: u32) { unsafe { OpenProcess(${access}, 0, pid); } }\n`,
+    });
+    assert.deepEqual(patterns(result), expected);
+  }
+
+  result = auditFixture({
+    [process]:
+      `pub fn open_process_query(pid: u32) { unsafe { OpenProcess(${query}, ${synchronize}, pid); } }\n`,
   });
   assert.deepEqual(patterns(result), ["PROCESS_SYNCHRONIZE"]);
 
   result = auditFixture({
-    [process]: "pub fn other(pid: u32, access: u32) { unsafe { OpenProcess(access, 0, pid); } }\n",
-  });
-  assert.deepEqual(patterns(result), ["OpenProcess"]);
-
-  result = auditFixture({
-    [process]: "pub fn open_process_with(pid: u32) { unsafe { OpenProcess(access, 0, pid); } }\n",
-  });
-  assert.deepEqual(patterns(result), ["OpenProcess"]);
-
-  result = auditFixture({
-    [process]:
-      "pub fn open_process_with(pid: u32, access: u32) { fn inner(access: u32) { unsafe { OpenProcess(access, 0, pid); } } inner(access); }\n",
-  });
-  assert.deepEqual(patterns(result), ["OpenProcess"]);
-
-  result = auditFixture({
-    [native]: "fn open_with(pid: u32) { ffi::open_process_with(pid, access); }\n",
-  });
-  assert.deepEqual(patterns(result), ["open_process_with"]);
-
-  result = auditFixture({
-    "crates/tiler-windows/src/ffi/window.rs":
-      "pub fn other(pid: u32) { unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid); } }\n",
-  });
-  assert.deepEqual(patterns(result), ["OpenProcess"]);
-
-  result = auditFixture({
-    [native]:
-      "pub fn direct(pid: u32) { ffi::open_process_with(pid, PROCESS_QUERY_LIMITED_INFORMATION); }\n",
-  });
-  assert.equal(result.violations.length, 0);
-
-  result = auditFixture({
-    [native]: "pub fn relay(pid: u32, access: u32) { ffi::open_process_with(pid, access); }\n",
-  });
-  assert.deepEqual(patterns(result), ["open_process_with"]);
-
-  result = auditFixture({
-    [native]:
-      "pub fn wide(pid: u32) { ffi::open_process_with(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE); }\n",
-  });
-  assert.deepEqual(patterns(result), ["PROCESS_SYNCHRONIZE"]);
-
-  result = auditFixture({
-    [native]:
-      "pub fn wide(pid: u32) { Self::open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE); }\n",
+    [process]: "use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;\n",
   });
   assert.deepEqual(patterns(result), ["PROCESS_TERMINATE"]);
 
   result = auditFixture({
-    [native]: "pub fn relay(pid: u32, access: u32) { Self::open_with(pid, access); }\n",
+    [process]: [
+      "use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;",
+      `pub fn open_own_lifecycle(pid: u32) { unsafe { OpenProcess(${query} | ${synchronize}, 0, pid); } }`,
+      "",
+    ].join("\n"),
   });
-  assert.deepEqual(patterns(result), ["open_with"]);
+  assert.deepEqual(patterns(result), ["PROCESS_SYNCHRONIZE"]);
+
+  result = auditFixture({
+    [native]: "const RIGHTS: u32 = PROCESS_SYNCHRONIZE;\n",
+  });
+  assert.deepEqual(patterns(result), ["PROCESS_SYNCHRONIZE"]);
+
+  result = auditFixture({
+    [process]:
+      '// PROCESS_SYNCHRONIZE outside a call is not source code.\npub fn f() { let _ = "PROCESS_TERMINATE"; }\n',
+  });
+  assert.equal(result.violations.length, 0);
 });
 
 test("macOS synthetic posts are allowed only in space_switch_edges and the SLPS literal in ffi", () => {

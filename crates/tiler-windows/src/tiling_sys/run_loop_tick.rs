@@ -23,6 +23,18 @@ fn suspend_mode(limited: bool) -> &'static str {
     if limited { "limited" } else { "full" }
 }
 
+/// Desired Raw Input modes `(focus_follows_cursor, cursor_warp)` from live
+/// settings. Proof paths carry no live settings and therefore never arm or
+/// start the source.
+pub(super) fn cursor_modes(state: &TileLoop) -> (bool, bool) {
+    state.settings_live.as_ref().map_or((false, false), |live| {
+        (
+            live.settings.core.focus_follows_cursor,
+            live.settings.core.cursor_warp,
+        )
+    })
+}
+
 /// Enter or continue a suspension, logging the entry and any mode
 /// transition while suspended (full <-> limited) so an ongoing mode
 /// change is visible without per-tick noise. Geometry outcomes keep
@@ -44,6 +56,9 @@ fn enter_suspend(
         super::observe::set_location_snapshot_suspended(true);
         state.suspended_limited = limited;
         state.snap_advance = None;
+        // The next pump consumes this in committed-suspension mode: hide the
+        // pager strips from the known verdict without cover/elevation reads.
+        state.pager_gate_dirty = true;
         // Monotonic suspend start for the resume elapsed timing below;
         // logging only, never a deadline or behavior change.
         state.suspend_started = Some(now);
@@ -334,6 +349,12 @@ pub(super) fn run_active_tick(
             // and the next world report carries the fresh screens/identities
             // for the core to reproject against. No adapter session mutation.
             sync_monitor_outputs(state, areas);
+            // Topology feeds the pager gate (`unknown-facts` from an empty
+            // output set) and every frame; one dirty set converges on the
+            // next pump without a blind periodic re-read.
+            state.pager_native_dirty = true;
+            state.pager_gate_dirty = true;
+            state.pager_present_dirty = true;
             log_json_at(
                 log_path,
                 serde_json::json!({
@@ -433,11 +454,14 @@ pub(super) fn run_active_tick(
     if !woke && gesture_sampling_open(state) {
         woke = true;
     }
-    // Focus-follows-cursor motion wake (event-driven, no poll): consume a
-    // pending tap wake with the flags the last suspend decision left.
-    // Arming happens after the suspend decision below, so a game holds
-    // the session before any install can run; an idle cursor never wakes.
-    if !woke && state.cursor_wake.take_wake() {
+    // Focus-follows-cursor motion wake (event-driven, no poll): consume the
+    // single pending notification from the Raw Input side thread with the
+    // flags the last suspend decision left. Take it on every active turn,
+    // even one another edge already woke: the side thread signals its
+    // auto-reset event only on the false -> true pending edge, so a skipped
+    // take would strand the bit and all later motion. A game holds the
+    // session before the source can register; an idle cursor never wakes.
+    if state.cursor_wake.take_notify() {
         woke = true;
     }
     // Trace-only owner-work gate: quiet event-less iterations drop the
@@ -469,18 +493,22 @@ pub(super) fn run_active_tick(
     // foreground, keeps the existing full suspension with no reconcile.
     let limited = is_limited_fullscreen(&suspend_read_cached) && suspend_fg != 0;
     if suspend_read_cached.veto.block {
-        enter_suspend(state, dir, me, store, snap_want, now, log_path, limited);
-        // A fullscreen game holds the session: park the cursor-motion tap
-        // on entry (no later tick may install it mid-game) and drain
-        // pending motion so the resume turn never wakes on stale movement.
-        // A failed release retains the handle and retries with backoff.
+        // A fullscreen game holds the session: request removal of the Raw
+        // Input registration before suspend work (no later tick may register
+        // mid-game; queued records are discarded by the side thread) so the
+        // resume turn never wakes on stale movement. The side thread applies
+        // the removal asynchronously; a failed release hides the witness and
+        // is retried by `service` on later eligible suspended turns with the
+        // same backoff.
         state.cursor_wake.set_suspended(true, now);
+        state.cursor_wake.service(now);
         if let Some(diag) = state.cursor_wake.take_diag() {
             log_json_at(
                 log_path,
-                serde_json::json!({"event":"cursor-tap","op":diag.op,"ok":diag.ok}),
+                serde_json::json!({"event":"raw-pointer","op":diag.op,"ok":diag.ok}),
             );
         }
+        enter_suspend(state, dir, me, store, snap_want, now, log_path, limited);
         drop_blocked_intents(
             state,
             me,
@@ -521,9 +549,18 @@ pub(super) fn run_active_tick(
         state.suspended = false;
         super::observe::set_location_snapshot_suspended(false);
         state.suspended_limited = false;
-        // Resume re-arms the cursor-motion tap when still wanted; motion
-        // that arrived while parked never wakes.
-        state.cursor_wake.set_suspended(false, now);
+        // Resume revalidates the pager once: taskbar facts may have moved
+        // while fullscreen hid it, and the gate (cover plus elevation) must
+        // re-prove before the strips show again.
+        state.pager_native_dirty = true;
+        state.pager_gate_dirty = true;
+        state.pager_present_dirty = true;
+        // Resume with the post-suspend state is applied by the mode block
+        // below, after live settings are re-read: a source disabled while a
+        // game held the session never briefly re-registers with stale
+        // pre-suspend modes. Motion that arrived while parked never wakes.
+        // (Suspend entry requests removal without waiting for the side
+        // thread.)
         // Monotonic suspended duration from the suspend start above, so a
         // later incident row can measure the reported delay from normal logs
         // alone. `None` (suspend predates this process snapshot) reads null.
@@ -552,24 +589,22 @@ pub(super) fn run_active_tick(
         snap_resume(dir, me, store);
         *snap_primed = true;
     }
-    // Focus-follows-cursor motion tap: armed only after the suspend
-    // decision above, so a game holds the session before any install can
-    // run (startup under a game never installs). The wake itself was
-    // consumed before the idle gate; here the tap reconciles installs and
-    // retries with backoff. Motion between game start and the next tick
-    // still traverses the installed tap (detection interval, unmeasured).
-    // Proof paths never arm it (no live settings).
+    // Raw Input source: configured only after the suspend decision above, so
+    // a game holds the session before any registration can run (startup
+    // under a game never registers). The wake itself was consumed before the
+    // idle gate; here the source applies the desired modes and retries a
+    // failed start/registration/release with backoff. Proof paths never arm
+    // it (no live settings).
     {
-        let ffc_on = state
-            .settings_live
-            .as_ref()
-            .is_some_and(|live| live.settings.core.focus_follows_cursor);
-        state.cursor_wake.set_armed(ffc_on, now);
+        let (ffc_on, warp_on) = cursor_modes(state);
+        state
+            .cursor_wake
+            .configure(ffc_on, warp_on, state.suspended, now);
         state.cursor_wake.service(now);
         if let Some(diag) = state.cursor_wake.take_diag() {
             log_json_at(
                 log_path,
-                serde_json::json!({"event":"cursor-tap","op":diag.op,"ok":diag.ok}),
+                serde_json::json!({"event":"raw-pointer","op":diag.op,"ok":diag.ok}),
             );
         }
     }

@@ -40,8 +40,19 @@ pub fn is_medium_rid(rid: u32) -> bool {
 
 #[must_use]
 pub fn exe_paths_equal(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.replace('/', "\\").to_ascii_lowercase();
-    norm(a) == norm(b)
+    fn normalize(s: &str) -> impl Iterator<Item = u8> + '_ {
+        // A `\\?\` extended-length prefix names the same file; strip it
+        // before separator/case normalization. ASCII case folding matches
+        // the rest of this crate's path comparisons.
+        s.strip_prefix(r"\\?\")
+            .unwrap_or(s)
+            .bytes()
+            .map(|byte| match byte {
+                b'/' => b'\\',
+                other => other.to_ascii_lowercase(),
+            })
+    }
+    normalize(a).eq(normalize(b))
 }
 
 pub fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
@@ -159,23 +170,16 @@ pub mod sys {
         Ok(me)
     }
 
-    fn open_held(pid: u32, terminate: bool, ctx: &str) -> Result<Option<HeldProcess>> {
-        match if terminate {
-            HeldProcess::open_terminate(pid)
-        } else {
-            HeldProcess::open(pid)
-        } {
+    fn open_held(pid: u32, ctx: &str) -> Result<Option<HeldProcess>> {
+        match HeldProcess::open(pid) {
             Ok(held) => Ok(Some(held)),
             Err(IdentityError::Absent) => Ok(None),
             Err(e) => Err(err(format!("error: {ctx} {e}"))),
         }
     }
 
-    fn held_live(
-        pid: u32,
-        terminate: bool,
-    ) -> Result<Option<(HeldProcess, crate::model::ProcessIdentity)>> {
-        let Some(held) = open_held(pid, terminate, "owner")? else {
+    fn held_live(pid: u32) -> Result<Option<(HeldProcess, crate::model::ProcessIdentity)>> {
+        let Some(held) = open_held(pid, "owner")? else {
             return Ok(None);
         };
         match held.identity() {
@@ -368,7 +372,7 @@ pub mod sys {
         pid: u32,
         expected: &crate::model::ProcessIdentity,
     ) -> Result<HeldProcess> {
-        let Some(held) = open_held(pid, false, "helper")? else {
+        let Some(held) = open_held(pid, "helper")? else {
             return Err(err(format!("refuse: helper pid={pid} absent")));
         };
         let live = match held.identity() {
@@ -1029,7 +1033,7 @@ pub mod sys {
         if !caller_owns(&medium_caller()?, &record)? {
             return not_ready();
         }
-        let Some((held, live)) = held_live(record.owner.pid, false)? else {
+        let Some((held, live)) = held_live(record.owner.pid)? else {
             return not_ready();
         };
         if live != record.owner || !held.is_alive() {
@@ -1142,7 +1146,13 @@ pub mod sys {
             Err(IdentityError::Absent) => return Ok(true),
             Err(e) => return Err(err(format!("error: owner {e}"))),
         };
-        Ok(live != *expected || !held.is_alive())
+        if live != *expected {
+            return Ok(true);
+        }
+        let alive = held
+            .liveness()
+            .map_err(|e| err(format!("error: owner {e}")))?;
+        Ok(!alive)
     }
 
     /// Dead-owner independent restore under an already-held lease: verified
@@ -1306,13 +1316,34 @@ pub mod sys {
         if !caller_owns(&medium_caller()?, &record)? {
             return Err(err("refuse: owner mismatch"));
         }
-        let held = match held_live(record.owner.pid, terminate)? {
-            Some((held, live)) if live == record.owner => held,
-            _ => return Ok(stop_json(terminate, true, true)),
+        // Full ledger identity readback on a held query handle. Do not write
+        // a marker, wait, or terminate on any mismatch.
+        let Some((held, live)) = held_live(record.owner.pid)? else {
+            return Ok(stop_json(terminate, true, true));
         };
+        if live != record.owner || !held.is_alive() {
+            return Ok(stop_json(terminate, true, true));
+        }
         target_verified(&held, record.owner.pid)?;
+        // The privileged open re-reads creation/exe/user/session/integrity
+        // itself; `held` stays alive so the PID cannot be recycled between
+        // the identity readback above and that open.
+        let own = match crate::native::open_own_lifecycle(
+            &held,
+            &record.owner.process_creation,
+            terminate,
+        ) {
+            Ok(own) => own,
+            Err(IdentityError::Absent | IdentityError::CreationMismatch) => {
+                return Ok(stop_json(terminate, true, true));
+            }
+            Err(IdentityError::NotOwn(_)) => {
+                return Err(err("refuse: owner identity mismatch"));
+            }
+            Err(e) => return Err(err(format!("error: owner {e}"))),
+        };
         if terminate {
-            held.terminate()
+            own.terminate()
                 .map_err(|e| err(format!("error: terminate {e}")))?;
         } else {
             // Atomic stop publish (same-directory temp plus rename-replace,
@@ -1333,7 +1364,7 @@ pub mod sys {
                 }
             }
         }
-        let exited = held.wait(STOP_WAIT_MS);
+        let exited = own.wait(STOP_WAIT_MS);
         if !exited {
             return Err(err("error: owner exit timeout"));
         }
@@ -1355,5 +1386,20 @@ pub mod sys {
         };
         serde_json::json!({key: exited, "owner_exited": exited, "recovery_required": recovery_required})
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exe_paths_equal;
+
+    #[test]
+    fn exe_paths_equal_normalizes_extended_prefix_separators_and_ascii_case() {
+        assert!(exe_paths_equal(
+            r"\\?\C:\Program Files\OmniTiler\omnitiler.exe",
+            "c:/program files/omnitiler/OMNITILER.EXE"
+        ));
+        assert!(exe_paths_equal(r"C:\a\b.exe", r"C:\a\b.exe"));
+        assert!(!exe_paths_equal(r"C:\a\b.exe", r"C:\a\c.exe"));
     }
 }

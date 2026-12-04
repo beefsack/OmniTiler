@@ -142,8 +142,18 @@ pub(super) fn pump_intake(
     // pulls them and nothing dispatches under the old config.
     // Invalid files keep last-good. A changed apply wakes the pump
     // so gap adoption reconciles promptly.
+    let pager_was_enabled = state.taskbar_pager;
     if poll_live_settings(state, dir, me, store, snap_want) {
         woke = true;
+        // Any pager-visible settings edit (highlight style included)
+        // repaints from cached facts; an enable/disable transition also
+        // refreshes native taskbar facts and re-runs the suppression gate
+        // (a disabled pager reads no AppBar/foreground).
+        state.pager_present_dirty = true;
+        if state.taskbar_pager != pager_was_enabled {
+            state.pager_native_dirty = true;
+            state.pager_gate_dirty = true;
+        }
     }
     // Cached gaming facts (normal owner only; proof owners carry no
     // monitor): a changed settings revision re-arms detection, otherwise an

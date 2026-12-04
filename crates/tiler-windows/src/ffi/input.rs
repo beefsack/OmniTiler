@@ -1,4 +1,4 @@
-//! Safe cursor, key-state, and input-prime reads.
+//! Safe cursor, key-state, and key-pair reads.
 //!
 //! `INPUT` unions and out-pointers stay inside these functions.
 
@@ -126,13 +126,4 @@ pub fn send_mouse_move_relative(dx: i32, dy: i32) -> u32 {
         },
     };
     unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) }
-}
-
-/// Foreground-rights prime: one `vk`-down plus `vk`-up through `SendInput`
-/// (the OS grants foreground rights to the last input provider), with the
-/// bounded single-release when only the down inserts. Returns how many
-/// inputs inserted. Runs on the owner loop thread, never in a callback,
-/// with no wait and no policy effect.
-pub fn prime_foreground_key(vk: u16) -> u8 {
-    send_key_pair(vk).inserted
 }

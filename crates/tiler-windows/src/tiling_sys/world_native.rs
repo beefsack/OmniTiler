@@ -145,13 +145,6 @@ pub(super) struct NativePrimitives {
     pub set_outer: fn(u64, Rect) -> bool,
     pub foreground: fn() -> u64,
     pub focus: fn(u64) -> bool,
-    /// Bounded last-input prime: one unassigned-key down/up pair through
-    /// the real input path, returning the accepted-event count (never
-    /// trusted as proof). Runs on the owner thread after every
-    /// safety/lifetime/scope/supersession veto and immediately before the
-    /// focus setter; vetoed effects never prime. No wait, retry, or input
-    /// attachment.
-    pub prime: fn(u16) -> u8,
     pub member_tag: fn(u64) -> Option<String>,
     pub hook_pending: fn() -> bool,
     /// Live cursor read in adapter units (`None` when unreadable).
@@ -241,7 +234,7 @@ fn exe_basename(exe_path: &str) -> Option<String> {
 
 /// Proven exact-desktop foreground for one selection-arrival focus call:
 /// the shell handle plus the shell process identity live-proven at the
-/// gate. The post-prime recheck requires a fresh proof equal to this one
+/// gate. The pre-actuation recheck requires a fresh proof equal to this one
 /// before the setter runs; any drift refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DesktopProof {
@@ -309,19 +302,6 @@ fn real_foreground() -> u64 {
 
 fn real_focus(hwnd: u64) -> bool {
     crate::ffi::set_foreground_window(hwnd)
-}
-
-/// Unassigned virtual key for the bounded last-input prime (the approved
-/// E8 menu-mask mechanism, `docs/decisions/reference-and-shortcuts.md#windows-key-input-and-snap`): down/up with
-/// no scancode masquerading. The product input filter already drops
-/// injected E8 before command dispatch, so the prime never mints input.
-const FOCUS_PRIME_VK: u16 = 0xE8;
-
-/// Real bounded last-input prime: one `vk` down/up pair through
-/// `SendInput` (the OS grants foreground rights to the last input
-/// provider). Bounded single-release included; never trusted as proof.
-fn real_prime(vk: u16) -> u8 {
-    crate::ffi::prime_foreground_key(vk)
 }
 
 fn real_member_tag(hwnd: u64) -> Option<String> {
@@ -470,7 +450,6 @@ impl Default for NativePrimitives {
             set_outer: real_set_outer,
             foreground: real_foreground,
             focus: real_focus,
-            prime: real_prime,
             member_tag: real_member_tag,
             hook_pending: real_hook_pending,
             read_cursor: real_read_cursor,
@@ -579,7 +558,7 @@ pub(super) struct LiveNative<'a> {
     /// Gate-time exact-desktop proof for the current
     /// [`Self::focus_window_traced`] call when the foreground-fullscreen
     /// veto passed through the selection-arrival exception. Reset at each
-    /// call entry; the post-prime recheck requires a fresh equal proof.
+    /// call entry; the pre-actuation recheck requires a fresh equal proof.
     desktop_proof: Option<DesktopProof>,
     pub intent_storage: &'a BTreeMap<WindowKey, IntentStorage>,
     pub scope: &'a [String],
@@ -891,7 +870,7 @@ impl<'a> LiveNative<'a> {
         if let Ok(w) = (self.prims.observe)(fg, self.me, self.fulls, &mut self.tokens) {
             // Exact-desktop selection-arrival exception: a readable
             // fullscreen foreground that proves to be the live verified
-            // desktop passes (proof stored for the post-prime recheck).
+            // desktop passes (proof stored for the pre-actuation recheck).
             // Anything unproven vetoes below exactly as before.
             if w.facts.captionless_fullscreen
                 && arrival
@@ -1109,7 +1088,7 @@ impl<'a> LiveNative<'a> {
         // Final bracket after the slow reads above: the shell handle, the
         // foreground, and the HWND-to-PID mapping must still agree. No
         // atomicity is claimed (the host may still race past this point;
-        // the post-prime recheck guards that), but no known-slow read sits
+        // the pre-actuation recheck guards that), but no known-slow read sits
         // past this check.
         if (self.prims.foreground)() != gate_fg
             || (self.prims.shell_window)() != gate_fg
@@ -1124,7 +1103,7 @@ impl<'a> LiveNative<'a> {
         })
     }
 
-    /// Fresh exact-desktop re-proof for the post-prime stability recheck:
+    /// Fresh exact-desktop re-proof for the pre-actuation stability recheck:
     /// same proof as [`Self::prove_exact_desktop`] against a fresh gate
     /// observation (never the stale gate read). `None` fails closed.
     fn reprove_exact_desktop(&mut self) -> Option<DesktopProof> {
@@ -1715,7 +1694,7 @@ impl<'a> LiveNative<'a> {
             fg_identity: Some(fg_identity),
             // True when this call passed the foreground-fullscreen veto
             // through the desktop exception but refused at this gate (a
-            // later gate or the post-prime stability recheck).
+            // later gate or the pre-actuation stability recheck).
             desktop_exception: self.desktop_proof.is_some(),
             ..FocusCallDiag::default()
         };
@@ -2432,7 +2411,6 @@ impl NativeOps for LiveNative<'_> {
                 FocusCallDiag {
                     primitive_called: false,
                     native_return: None,
-                    prime_inserted: None,
                     api: None,
                     call_mono_ms: None,
                     ret_mono_ms: None,
@@ -2503,26 +2481,22 @@ impl NativeOps for LiveNative<'_> {
             let diag = self.focus_refusal_diag("move-size-veto", None, &key, &w);
             return (Ok(false), diag);
         }
-        // Bounded last-input prime immediately before the single setter:
-        // one E8 down/up pair so the owner holds last-input rights when
-        // the setter runs. Refusals above never synthesize input; an
-        // exception-only recheck below can still refuse after priming and
-        // records its count. Stamps strictly bracket only the setter.
-        // No wait, retry, or queue coupling; injected E8 never
-        // dispatches a command (the product filter drops it first).
-        let prime_inserted = (self.prims.prime)(FOCUS_PRIME_VK);
+        // Ordinary focus makes exactly one setter attempt and synthesizes
+        // no input: there is no last-input prime, retry, or repair lane on
+        // this path. When the OS refuses the foreground grant the caller's
+        // exact readback reports it honestly and the request stays spent.
+        // The snapkey release mask is the only E8 `SendInput` owner and is
+        // never called here. Stamps strictly bracket only the setter.
+        //
         // Exception-only pre-actuation rechecks: the slow desktop proof
-        // and the prime above leave a window where a hook, a target drift,
-        // or a modal loop may have started. Every other path keeps its
-        // existing probes exactly (no recheck without a gate proof).
+        // above leaves a window where a hook, a target drift, or a modal
+        // loop may have started. Every other path keeps its existing
+        // probes exactly (no recheck without a gate proof).
         if self.desktop_proof.is_some() {
             // Racing external invalidation fails closed as ambiguous
-            // (at-most-once), exactly like the entry gate. The prime
-            // already ran, so its outcome rides the record even though the
-            // primitive never runs.
+            // (at-most-once), exactly like the entry gate.
             if (self.prims.hook_pending)() {
                 let (_, mut diag) = vetoed(Err(()));
-                diag.prime_inserted = Some(prime_inserted);
                 diag.desktop_exception = true;
                 return (Err(()), diag);
             }
@@ -2545,16 +2519,16 @@ impl NativeOps for LiveNative<'_> {
             };
             if !target_ok {
                 let (_, mut diag) = vetoed(Err(()));
-                diag.prime_inserted = Some(prime_inserted);
                 diag.desktop_exception = true;
                 return (Err(()), diag);
             }
             // A modal loop starting on the target or foreground thread
             // refuses under the existing move-size vocabulary.
             if self.move_size_vetoed(key.hwnd) {
-                let mut diag = self.focus_refusal_diag("move-size-veto", None, &key, &w);
-                diag.prime_inserted = Some(prime_inserted);
-                return (Ok(false), diag);
+                return (
+                    Ok(false),
+                    self.focus_refusal_diag("move-size-veto", None, &key, &w),
+                );
             }
             // Final desktop stability recheck runs after the GUI probe at
             // the native boundary (see below).
@@ -2586,10 +2560,10 @@ impl NativeOps for LiveNative<'_> {
                 .reprove_exact_desktop()
                 .is_some_and(|fresh| fresh == gate_proof);
             if !stable {
-                let mut diag =
-                    self.focus_refusal_diag("focus-write-veto", Some("arrival-recheck"), &key, &w);
-                diag.prime_inserted = Some(prime_inserted);
-                return (Ok(false), diag);
+                return (
+                    Ok(false),
+                    self.focus_refusal_diag("focus-write-veto", Some("arrival-recheck"), &key, &w),
+                );
             }
         }
         // Stamps strictly around the primitive, never the preflight above.
@@ -2610,7 +2584,6 @@ impl NativeOps for LiveNative<'_> {
                 FocusCallDiag {
                     primitive_called: true,
                     native_return: Some(ok),
-                    prime_inserted: Some(prime_inserted),
                     api: Some(FOCUS_SETTER_API),
                     call_mono_ms: Some(call_mono_ms),
                     ret_mono_ms: Some(ret_mono_ms),
@@ -2637,7 +2610,6 @@ impl NativeOps for LiveNative<'_> {
             FocusCallDiag {
                 primitive_called: true,
                 native_return: Some(ok),
-                prime_inserted: Some(prime_inserted),
                 api: Some(FOCUS_SETTER_API),
                 call_mono_ms: Some(call_mono_ms),
                 ret_mono_ms: Some(ret_mono_ms),
@@ -2813,9 +2785,10 @@ impl NativeOps for LiveNative<'_> {
         super::settings::WARP_SUPPORTED
     }
 
-    /// The loop-thread Raw Input witness registered against the tray HWND.
-    /// `None` while the witness is not installed (proof/tray-less runs and
-    /// registration failure); never a synthesized zero.
+    /// The live Raw Input witness from the dedicated side thread. `None`
+    /// while no successful registration backs the current arm (proof runs,
+    /// suspend, disable, release failure, or a dead thread); never a
+    /// synthesized zero.
     fn pointer_activity(&mut self) -> Option<u64> {
         crate::ffi::raw_input::pointer_activity()
     }

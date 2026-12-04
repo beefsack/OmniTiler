@@ -102,6 +102,13 @@
 - Status: active, 2026-10-19
 - Evidence: [owner idle](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-owner-event-idle.md), [pager coverage](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-pager-event-coverage.md), [trace volume](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-trace-volume.md).
 
+### Windows focus-follows-cursor motion source
+- Decision: Use one off-owner Raw Input witness for focus-follows-cursor and cursor-warp. Register only when either is enabled and fullscreen suspension is inactive. Treat injected Raw Input as pointer activity; the adapter's own `SetCursorPos` does not produce Raw Input.
+- Why: preserve cursor-driven focus without a global low-level mouse hook or per-record owner wakeups. Coalesce native hit tests with leading and trailing samples and no idle timer. Wake for root crossings or the first movement on an unfocused root after the hovered root or foreground changes; core retains all focus policy.
+- Rejected: retaining `WH_MOUSE_LL`, owner-thread Raw Input, and changing the shared v4 contract.
+- Assumes / revisit if: native cursor hits and pending motion deliver the expected crossings and same-window recoupling. Verify on a physical desktop.
+- Status: active, User 2026-12-04.
+
 ### Post-0.1 KDE threading exploration
 - Decision: Windows pumps materially improved performance; KDE currently has no significant jank and threading is not priority. Later explore moving dynamic drag resizing and drag/move/resize interaction into multithreaded Rust, C++/TypeScript thin shims; first research KWin effect/script threading constraints.
 - Why: Windows input/render-thread experience.

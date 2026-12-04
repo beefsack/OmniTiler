@@ -112,6 +112,11 @@ impl TileLoop {
         skipped: &mut Vec<(String, String)>,
         retained: &mut Vec<RetainedRow>,
     ) -> Option<Vec<ObservedWindow>> {
+        // Every observation pass drops cached process pins whose handles no
+        // longer prove liveness, so short-lived apps cannot keep query
+        // handles pinned across the session. Safe on fixtures too: the sweep
+        // only reads the observation cache, never windows.
+        super::observe::sweep_observed_processes();
         #[cfg(test)]
         if let Some((observed, retained_injected, enum_failed)) =
             INJECTED_OBSERVE.with(|slot| slot.borrow().clone())

@@ -162,14 +162,18 @@ thread_local! {
     /// `system_shell_path` read while nonempty, else `S_SYSTEM_SHELL`.
     /// Reset per test.
     static S_SYS_SEQ: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
-    /// HWND whose move/size probe flips to active once the prime runs
-    /// (mid-call modal analogue); `None` keeps the `S_MOVE_SIZE` map
-    /// exactly. Reset per test.
-    static S_MODAL_AFTER_PRIME: RefCell<Option<u64>> = const { RefCell::new(None) };
-    /// HWND whose observation fails once the prime runs (mid-call target
-    /// departure analogue); `None` keeps `s_observe` exactly. Reset per
+    /// Scripted hook-pending read sequence: popped per read while
+    /// nonempty (mid-call invalidation analogue), else `S_HOOK`. Reset per
     /// test.
-    static S_UNOBSERVE_AFTER_PRIME: RefCell<Option<u64>> = const { RefCell::new(None) };
+    static S_HOOK_SEQ: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    /// Scripted move/size read sequence: popped per read whose HWND
+    /// matches the front entry (mid-call modal analogue); other HWNDs read
+    /// `S_MOVE_SIZE`. Reset per test.
+    static S_MOVE_SIZE_SEQ: RefCell<Vec<(u64, Option<bool>)>> = const { RefCell::new(Vec::new()) };
+    /// Scripted observation-failure sequence: popped per observation whose
+    /// HWND matches the front entry (`true` = unreadable, fail closed);
+    /// other HWNDs read `S_OBSERVE`. Reset per test.
+    static S_OBSERVE_FAIL_SEQ: RefCell<Vec<(u64, bool)>> = const { RefCell::new(Vec::new()) };
     /// Scripted expected system shell executable path (`None` = unreadable,
     /// fail closed). Reset per test.
     static S_SYSTEM_SHELL: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -208,11 +212,6 @@ thread_local! {
     /// Scripted racing game HWND for the veto test: when set, the
     /// cross-DPI fake raises a fullscreen foreground mid-call.
     static S_GAME_FG: RefCell<Option<u64>> = const { RefCell::new(None) };
-    /// Scripted post-prime foreground HWND: when set, the foreground lane
-    /// reports the staged value until the prime runs, then this HWND
-    /// (mid-call race analogue: the prime moved the foreground). Reset per
-    /// test; `None` keeps the existing sequence behavior exactly.
-    static S_FG_AFTER_PRIME: RefCell<Option<u64>> = const { RefCell::new(None) };
     static S_ADMIT: RefCell<HashMap<u64, Result<WindowIdentity, AdmitOutcome>>> =
         RefCell::new(HashMap::new());
     static S_HIDE: RefCell<HashMap<u64, Result<WindowIdentity, String>>> =
@@ -230,15 +229,6 @@ thread_local! {
     static S_FAIL_WARP: RefCell<bool> = const { RefCell::new(false) };
     /// Accepted focus posts recorded, in order (async model: no FG flip).
     static S_FOCUS_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    /// Every scripted prime attempt, in VK order. The production prime
-    /// lane records here so tests prove prime-before-setter ordering.
-    static S_PRIME_CALLS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
-    /// Whether the scripted prime was serviced since reset. The
-    /// accept-iff-primed focus lane reads this, so acceptance proves the
-    /// prime ran first (a setter-first order would read unprimed).
-    static S_PRIMED: RefCell<bool> = const { RefCell::new(false) };
-    /// Accepted-event count the scripted prime reports (clean pair: 2).
-    static S_PRIME_INSERTED: RefCell<u8> = const { RefCell::new(2) };
 }
 
 fn reset_script() {
@@ -250,8 +240,9 @@ fn reset_script() {
     S_PID_SEQ.with(|m| m.borrow_mut().clear());
     S_IDENT_SEQ.with(|m| m.borrow_mut().clear());
     S_SYS_SEQ.with(|m| m.borrow_mut().clear());
-    S_MODAL_AFTER_PRIME.with(|m| *m.borrow_mut() = None);
-    S_UNOBSERVE_AFTER_PRIME.with(|m| *m.borrow_mut() = None);
+    S_HOOK_SEQ.with(|m| m.borrow_mut().clear());
+    S_MOVE_SIZE_SEQ.with(|m| m.borrow_mut().clear());
+    S_OBSERVE_FAIL_SEQ.with(|m| m.borrow_mut().clear());
     S_SYSTEM_SHELL.with(|m| *m.borrow_mut() = None);
     S_VISIBLE.with(|m| m.borrow_mut().clear());
     S_ICONIC.with(|m| m.borrow_mut().clear());
@@ -272,14 +263,10 @@ fn reset_script() {
     S_DPI.with(|m| m.borrow_mut().clear());
     S_MONITORS.with(|m| m.borrow_mut().clear());
     S_GAME_FG.with(|m| *m.borrow_mut() = None);
-    S_FG_AFTER_PRIME.with(|m| *m.borrow_mut() = None);
     S_CURSOR.with(|m| *m.borrow_mut() = None);
     S_WARP_CALLS.with(|m| m.borrow_mut().clear());
     S_FAIL_WARP.with(|m| *m.borrow_mut() = false);
     S_FOCUS_CALLS.with(|m| m.borrow_mut().clear());
-    S_PRIME_CALLS.with(|m| m.borrow_mut().clear());
-    S_PRIMED.with(|m| *m.borrow_mut() = false);
-    S_PRIME_INSERTED.with(|m| *m.borrow_mut() = 2);
 }
 
 fn script_claim(hwnd: u64, identity: &ProcessIdentity) -> WindowIdentity {
@@ -312,9 +299,15 @@ fn s_observe(
     _fulls: &[Rect],
     _tokens: &mut super::super::TokenMap,
 ) -> Result<super::super::ObservedWindow, super::ObserveError> {
-    // Mid-call target departure analogue: once the prime runs, this HWND
-    // reads unreadable.
-    if S_PRIMED.with(|m| *m.borrow()) && S_UNOBSERVE_AFTER_PRIME.with(|m| *m.borrow()) == Some(hwnd)
+    // Mid-call target departure analogue: the scripted failure sequence
+    // decides per observation, so a recheck read can fail after the gate.
+    if let Some(fail) = S_OBSERVE_FAIL_SEQ.with(|seq| {
+        let mut seq = seq.borrow_mut();
+        match seq.first() {
+            Some((front_hwnd, _)) if *front_hwnd == hwnd => Some(seq.remove(0).1),
+            _ => None,
+        }
+    }) && fail
     {
         return Err(super::ObserveError::Unknown);
     }
@@ -394,13 +387,8 @@ fn scripted() -> NativePrimitives {
                 let seen = *m.borrow();
                 *m.borrow_mut() = seen.saturating_add(1);
             });
-            // Post-prime race lane: once the prime ran, the foreground
-            // reports the raced HWND when one is staged.
-            if S_PRIMED.with(|m| *m.borrow())
-                && let Some(raced) = S_FG_AFTER_PRIME.with(|m| *m.borrow())
-            {
-                return raced;
-            }
+            // Scripted sequence: a test can move the foreground mid-call
+            // (gate-time sample versus the later recheck).
             S_FG_SEQ.with(|seq| {
                 let mut seq = seq.borrow_mut();
                 if seq.is_empty() {
@@ -421,13 +409,17 @@ fn scripted() -> NativePrimitives {
             }
             accepted
         },
-        prime: |vk| {
-            S_PRIME_CALLS.with(|m| m.borrow_mut().push(vk));
-            S_PRIMED.with(|m| *m.borrow_mut() = true);
-            S_PRIME_INSERTED.with(|m| *m.borrow())
-        },
         member_tag: |hwnd| S_TAG.with(|m| m.borrow().get(&hwnd).cloned()),
-        hook_pending: || S_HOOK.with(|m| *m.borrow()),
+        hook_pending: || {
+            S_HOOK_SEQ.with(|seq| {
+                let mut seq = seq.borrow_mut();
+                if seq.is_empty() {
+                    S_HOOK.with(|m| *m.borrow())
+                } else {
+                    seq.remove(0)
+                }
+            })
+        },
         read_cursor: || S_CURSOR.with(|m| *m.borrow()),
         warp_cursor: |x, y| {
             S_WARP_CALLS.with(|m| m.borrow_mut().push((x, y)));
@@ -499,12 +491,16 @@ fn scripted() -> NativePrimitives {
             })
         },
         move_size: |hwnd| {
-            // Mid-call modal analogue: once the prime runs, the staged
-            // HWND reports an active move/size loop.
-            if S_PRIMED.with(|m| *m.borrow())
-                && S_MODAL_AFTER_PRIME.with(|m| *m.borrow()) == Some(hwnd)
-            {
-                return Some(true);
+            // Scripted sequence: a test can start a modal loop on the
+            // recheck read after the gate's own probe passed.
+            if let Some(hit) = S_MOVE_SIZE_SEQ.with(|seq| {
+                let mut seq = seq.borrow_mut();
+                match seq.first() {
+                    Some((front_hwnd, _)) if *front_hwnd == hwnd => Some(seq.remove(0).1),
+                    _ => None,
+                }
+            }) {
+                return hit;
             }
             S_MOVE_SIZE.with(|m| m.borrow().get(&hwnd).copied().unwrap_or(Some(false)))
         },
@@ -1424,62 +1420,81 @@ fn focus_diag_native_return_survives_post_setter_fence() {
     S_MOVE_SIZE.with(|m| m.borrow_mut().remove(&key.hwnd));
 }
 
-/// Startup-shape regression: a background owner with existing targets and
-/// no prior input rights primes once (E8) immediately before the single
-/// setter. The scripted setter accepts iff the prime was serviced, so
-/// acceptance functionally proves prime-before-setter ordering (a
-/// setter-first order would read unprimed and refuse). Exactly one prime
-/// and one setter run; the trace carries the actual prime outcome with
-/// call/return stamps strictly around the setter. No attach or coupling
-/// exists anywhere on this path: `NativePrimitives` carries no attach
-/// lane, and the input filter already drops injected E8.
+/// D4.1: ordinary focus is one `SetForegroundWindow` attempt settled only
+/// by the fresh foreground read-back. `NativePrimitives` carries no input
+/// lane at all (the E8 last-input prime was deleted), so nothing
+/// synthesizes input before or after the setter, and a setter that does
+/// not land is never retried or repaired: the independent read stays
+/// false and the raw return rides the trace only. Stamps still bracket
+/// strictly the setter.
 #[test]
-fn focus_primes_once_before_setter_and_reports_it() {
+fn focus_is_single_attempt_settled_by_exact_foreground_readback() {
+    // Accepted and landed: the exact read proves arrival.
     let mut env = env_with(110_201);
     let ws = "ws1".to_owned();
     let out = env.state.output_token(DEV1);
     let old = win_key(110_201, 2201, "proc-201");
     let target = win_key(110_202, 2202, "proc-202");
-    let other = win_key(110_203, 2203, "proc-203");
     admit_member(&mut env, &old, &ws, "w1", false);
     admit_member(&mut env, &target, &ws, "w2", false);
-    admit_member(&mut env, &other, &ws, "w3", false);
     script_live(&old, "w1", rect(0, 0, 800, 600), plain_facts());
     script_live(&target, "w2", rect(0, 0, 800, 600), plain_facts());
-    script_live(&other, "w3", rect(0, 0, 800, 600), plain_facts());
     env.state.applied_views.insert(out, ws);
     S_FG.with(|m| *m.borrow_mut() = old.hwnd);
     let mut prims = scripted();
     prims.focus = |hwnd| {
         S_FOCUS_CALLS.with(|m| m.borrow_mut().push(hwnd));
-        // Native stand-in for the foreground lock: the setter only
-        // accepts once the prime made this owner the last input
-        // provider. No prior E8/menu-mask ran in this fixture.
-        S_PRIMED.with(|m| *m.borrow())
+        S_FG.with(|m| *m.borrow_mut() = hwnd);
+        true
     };
     let mut native = assemble(&mut env, prims);
     let (outcome, diag) = native.focus_window_traced("w2");
     assert_eq!(outcome, Ok(true));
-    assert_eq!(S_PRIME_CALLS.with(|m| m.borrow().clone()), vec![0xE8]);
     assert_eq!(
         S_FOCUS_CALLS.with(|m| m.borrow().clone()),
         vec![target.hwnd]
     );
+    assert!(native.is_foreground("w2"));
     assert!(diag.primitive_called);
-    assert_eq!(diag.prime_inserted, Some(2));
     assert_eq!(diag.native_return, Some(true));
     assert!(
         diag.call_mono_ms
             .is_some_and(|call| diag.ret_mono_ms.is_some_and(|ret| call <= ret))
     );
+
+    // Accepted but unlanded: the raw return stays reported, the exact
+    // read-back stays false, and exactly one attempt ran (no retry and no
+    // synthetic-input repair on the ordinary path).
+    let mut env = env_with(110_207);
+    let ws = "ws1".to_owned();
+    let out = env.state.output_token(DEV1);
+    let old = win_key(110_207, 2207, "proc-207");
+    let target = win_key(110_208, 2208, "proc-208");
+    admit_member(&mut env, &old, &ws, "w1", false);
+    admit_member(&mut env, &target, &ws, "w2", false);
+    script_live(&old, "w1", rect(0, 0, 800, 600), plain_facts());
+    script_live(&target, "w2", rect(0, 0, 800, 600), plain_facts());
+    env.state.applied_views.insert(out, ws);
+    S_FG.with(|m| *m.borrow_mut() = old.hwnd);
+    let mut prims = scripted();
+    prims.focus = |hwnd| {
+        S_FOCUS_CALLS.with(|m| m.borrow_mut().push(hwnd));
+        true
+    };
+    let mut native = assemble(&mut env, prims);
+    let (outcome, diag) = native.focus_window_traced("w2");
+    assert_eq!(outcome, Ok(true));
+    assert_eq!(S_FOCUS_CALLS.with(|m| m.borrow().len()), 1);
+    assert!(!native.is_foreground("w2"));
+    assert!(diag.primitive_called);
+    assert_eq!(diag.native_return, Some(true));
 }
 
-/// Safety vetos never prime: a move/size-gated target reports the
-/// pre-primitive veto with no primitive detail and no prime call, while a
-/// post-setter identity recycle still reports the actual prime outcome
-/// alongside the honest raw return.
+/// Safety vetos never reach the setter: a move/size-gated target reports
+/// the pre-primitive veto with no primitive detail, while a post-setter
+/// identity recycle still reports the honest raw return.
 #[test]
-fn focus_veto_runs_no_prime_and_keeps_trace_honest() {
+fn focus_veto_runs_no_setter_and_keeps_trace_honest() {
     let mut env = env_with(110_204);
     let ws = "ws1".to_owned();
     let out = env.state.output_token(DEV1);
@@ -1492,9 +1507,7 @@ fn focus_veto_runs_no_prime_and_keeps_trace_honest() {
     let (outcome, diag) = native.focus_window_traced("w1");
     assert_eq!(outcome, Ok(false));
     assert!(!diag.primitive_called);
-    assert_eq!(diag.prime_inserted, None);
     assert_eq!(diag.native_return, None);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
     S_MOVE_SIZE.with(|m| m.borrow_mut().remove(&key.hwnd));
 
@@ -1520,9 +1533,7 @@ fn focus_veto_runs_no_prime_and_keeps_trace_honest() {
     let (outcome, diag) = native.focus_window_traced("w2");
     assert_eq!(outcome, Err(()));
     assert!(diag.primitive_called);
-    assert_eq!(diag.prime_inserted, Some(2));
     assert_eq!(diag.native_return, Some(true));
-    assert_eq!(S_PRIME_CALLS.with(|m| m.borrow().clone()), vec![0xE8]);
     assert_eq!(S_FOCUS_CALLS.with(|m| m.borrow().len()), 1);
 }
 
@@ -3287,7 +3298,6 @@ fn focus_refusal_diag_reports_scope_gate() {
     assert_eq!(outcome, Ok(false));
     assert!(!diag.primitive_called);
     assert_eq!(diag.native_return, None);
-    assert_eq!(diag.prime_inserted, None);
     assert_eq!(diag.refusal_gate, Some("scope"));
     assert_eq!(diag.refusal_reason, None);
     assert_eq!(diag.target_visible, Some(true));
@@ -3295,7 +3305,6 @@ fn focus_refusal_diag_reports_scope_gate() {
     assert_eq!(diag.target_hidden, Some(false));
     assert_eq!(diag.fg_identity, Some("target"));
     assert_eq!(diag.gui_before, None);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
 }
 
@@ -3322,7 +3331,6 @@ fn focus_refusal_diag_reports_classify_reason() {
     assert_eq!(diag.target_hidden, Some(false));
     // No foreground anywhere: the null class, never a guess.
     assert_eq!(diag.fg_identity, Some("none"));
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
 }
 
@@ -3369,7 +3377,6 @@ fn focus_refusal_diag_reports_focus_write_veto() {
     assert_eq!(diag.fg_fullscreen, Some(true));
     assert_eq!(diag.fg_visible, Some(true));
     assert_eq!(diag.fg_exe.as_deref(), Some("app.exe"));
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
 }
 
@@ -3418,7 +3425,6 @@ fn focus_write_veto_diag_readable_fullscreen_shell() {
     assert_eq!(diag.fg_fullscreen, Some(true));
     assert_eq!(diag.fg_visible, Some(true));
     assert_eq!(diag.fg_exe.as_deref(), Some("explorer.exe"));
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
 }
 
@@ -3912,7 +3918,6 @@ fn focus_refusal_diag_reports_move_size_veto() {
     assert_eq!(diag.target_cloaked, Some(false));
     assert_eq!(diag.target_hidden, Some(true));
     assert_eq!(diag.fg_identity, Some("none"));
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
     S_MOVE_SIZE.with(|m| m.borrow_mut().remove(&key.hwnd));
 }
@@ -3938,7 +3943,6 @@ fn focus_refusal_diag_off_trace_reports_no_detail() {
     assert_eq!(diag.target_cloaked, None);
     assert_eq!(diag.target_hidden, None);
     assert_eq!(diag.fg_identity, None);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
     S_MOVE_SIZE.with(|m| m.borrow_mut().remove(&key.hwnd));
 }
@@ -3964,7 +3968,7 @@ fn focus_refusal_diag_success_reports_no_detail() {
     };
     let mut native = assemble(&mut env, prims);
     // Trace armed: the accepted setter still carries no refusal detail,
-    // with exactly one prime and one setter as before.
+    // with exactly one setter attempt and no synthetic input.
     native.set_diagnostics_trace(true);
     let (outcome, diag) = native.focus_window_traced("w2");
     assert_eq!(outcome, Ok(true));
@@ -3975,7 +3979,6 @@ fn focus_refusal_diag_success_reports_no_detail() {
     assert_eq!(diag.target_cloaked, None);
     assert_eq!(diag.target_hidden, None);
     assert_eq!(diag.fg_identity, None);
-    assert_eq!(S_PRIME_CALLS.with(|m| m.borrow().clone()), vec![0xE8]);
     assert_eq!(
         S_FOCUS_CALLS.with(|m| m.borrow().clone()),
         vec![target.hwnd]
@@ -4007,7 +4010,6 @@ fn focus_refusal_diag_reports_cloaked_target() {
     assert_eq!(diag.target_cloaked, Some(true));
     assert_eq!(diag.target_hidden, Some(false));
     assert_eq!(diag.fg_identity, Some("none"));
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
 }
 
@@ -4039,7 +4041,6 @@ fn focus_refusal_diag_reports_raced_invisible_target() {
     assert_eq!(diag.target_cloaked, Some(false));
     assert_eq!(diag.target_hidden, Some(false));
     assert_eq!(diag.fg_identity, Some("none"));
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
 }
 
@@ -4355,8 +4356,8 @@ fn arrival_call(env: &mut Env, provenance: bool, token: &str) -> (Result<bool, (
     native.focus_window_traced_selected(token, provenance)
 }
 
-/// The exception passes a fully proven desktop: setter runs once after one
-/// prime, and the record marks the exception.
+/// The exception passes a fully proven desktop: the setter runs once with
+/// no synthetic input, and the record marks the exception.
 #[test]
 fn selection_arrival_passes_proven_desktop_direct() {
     let mut env = env_with(120_010);
@@ -4374,7 +4375,6 @@ fn selection_arrival_passes_proven_desktop_direct() {
     assert!(diag.primitive_called);
     assert_eq!(diag.native_return, Some(true));
     assert!(diag.desktop_exception);
-    assert_eq!(S_PRIME_CALLS.with(|m| m.borrow().len()), 1);
 }
 
 /// A competing fullscreen game still vetoes with the grant armed: the
@@ -4412,7 +4412,6 @@ fn selection_arrival_still_vetoes_fullscreen_game() {
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert_eq!(diag.fg_veto_kind, Some("readable-fullscreen"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// An unknown fullscreen app with the shell handle equal to it still
@@ -4466,7 +4465,6 @@ fn selection_arrival_still_vetoes_unknown_fullscreen_app() {
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert_eq!(diag.fg_veto_kind, Some("readable-fullscreen"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// An unreadable shell-handle foreground vetoes: nothing proves the
@@ -4491,7 +4489,6 @@ fn selection_arrival_unreadable_shell_vetoes() {
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert_eq!(diag.fg_veto_kind, Some("unreadable"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A spoofed Progman-class window that is not the live shell handle
@@ -4546,7 +4543,6 @@ fn selection_arrival_spoof_progman_vetoes() {
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert_eq!(diag.fg_veto_kind, Some("readable-fullscreen"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A fullscreen WorkerW surface (same Explorer process, desktop geometry)
@@ -4600,7 +4596,6 @@ fn selection_arrival_workerw_surface_vetoes() {
     assert!(!diag.primitive_called);
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A recycled shell handle (same HWND number, new process creation)
@@ -4635,7 +4630,6 @@ fn selection_arrival_recycled_shell_identity_vetoes() {
     assert!(!diag.primitive_called);
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A non-system Explorer executable behind the shell handle vetoes: the
@@ -4674,7 +4668,6 @@ fn selection_arrival_wrong_shell_executable_vetoes() {
     assert!(!diag.primitive_called);
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A shell process under a different user/session vetoes.
@@ -4713,7 +4706,6 @@ fn selection_arrival_shell_user_session_mismatch_vetoes() {
     assert!(!diag.primitive_called);
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// An unavailable shell handle (`GetShellWindow` zero) vetoes: a null
@@ -4735,14 +4727,13 @@ fn selection_arrival_missing_shell_handle_vetoes() {
     assert!(!diag.primitive_called);
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A foreground race to a game between the gate proof and the setter
-/// refuses: the post-prime recheck requires a fresh equal proof. The prime
-/// already ran (ordering preserved), but the setter never does.
+/// refuses: the pre-actuation recheck requires a fresh equal proof, and
+/// the setter never runs.
 #[test]
-fn selection_arrival_foreground_race_to_game_refuses_after_prime() {
+fn selection_arrival_foreground_race_to_game_refuses_at_recheck() {
     let mut env = env_with(120_110);
     let ws = "ws1".to_owned();
     let out = env.state.output_token(DEV1);
@@ -4769,47 +4760,44 @@ fn selection_arrival_foreground_race_to_game_refuses_after_prime() {
     S_VISIBLE.with(|m| m.borrow_mut().insert(game.hwnd));
     let reply = fx_reply(&out, &ws, "fx-7", "w6");
     let provenance = select_provenance(&reply);
-    // Race driven by prime state, not read counts: the foreground names
-    // the desktop until the prime runs, then the game.
-    S_FG_AFTER_PRIME.with(|m| *m.borrow_mut() = Some(game.hwnd));
+    // Exact staging: the gate's own proof reads (fast path, final bracket,
+    // entry probe, recheck probe) still name the desktop; only the final
+    // re-proof sample names the game. An earlier race fails the gate proof
+    // (no exception marker), a later one would run the setter.
+    S_FG.with(|m| *m.borrow_mut() = game.hwnd);
+    S_FG_SEQ.with(|m| m.borrow_mut().extend([desktop.hwnd; 5]));
     let (outcome, diag) = arrival_call(&mut env, provenance, "w6");
     assert_eq!(outcome, Ok(false));
     assert!(!diag.primitive_called);
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     // The recheck refusal names its reason distinctly from a gate-time
-    // veto, and still records the prime that ran before the race.
+    // veto.
     assert_eq!(diag.refusal_reason, Some("arrival-recheck"));
-    assert_eq!(diag.prime_inserted, Some(2));
     // The gate did pass through the exception before the race, so the row
     // marks it even though the setter never ran.
     assert!(diag.desktop_exception);
-    assert_eq!(S_PRIME_CALLS.with(|m| m.borrow().len()), 1);
 }
 
-/// Shared assertions for an exception-path post-prime desktop/modal
-/// refusal: no setter, named gate plus reason, the actual prime outcome,
-/// and the gate-pass marker (never an actuation claim).
+/// Shared assertions for an exception-path pre-actuation desktop/modal
+/// refusal: no setter, named gate plus reason, and the gate-pass marker
+/// (never an actuation claim).
 fn assert_recheck_refusal(diag: &FocusCallDiag, gate: &'static str, reason: Option<&'static str>) {
     assert!(!diag.primitive_called);
     assert_eq!(diag.refusal_gate, Some(gate));
     assert_eq!(diag.refusal_reason, reason);
-    assert_eq!(diag.prime_inserted, Some(2));
     assert!(diag.desktop_exception);
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
-    assert_eq!(S_PRIME_CALLS.with(|m| m.borrow().len()), 1);
 }
 
-/// Shared assertions for an exception-path post-prime ambiguous hold
+/// Shared assertions for an exception-path pre-actuation ambiguous hold
 /// (hook or target drift): no setter, no refusal gate (at-most-once, like
-/// entry), but the prime outcome and gate-pass marker still ride.
+/// entry), but the gate-pass marker still rides.
 fn assert_recheck_ambiguous(outcome: &Result<bool, ()>, diag: &FocusCallDiag) {
     assert_eq!(outcome, &Err(()));
     assert!(!diag.primitive_called);
     assert_eq!(diag.refusal_gate, None);
-    assert_eq!(diag.prime_inserted, Some(2));
     assert!(diag.desktop_exception);
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
-    assert_eq!(S_PRIME_CALLS.with(|m| m.borrow().len()), 1);
 }
 
 /// A mismatched observed HWND never proves: the gate observation must name
@@ -4837,7 +4825,6 @@ fn selection_arrival_mismatched_observed_hwnd_vetoes() {
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert_eq!(diag.fg_veto_kind, Some("readable-fullscreen"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A shell handle that changes during the recheck refuses: the gate proof
@@ -5053,10 +5040,10 @@ fn selection_arrival_unreadable_recheck_refuses() {
     assert_recheck_refusal(&diag, "focus-write-veto", Some("arrival-recheck"));
 }
 
-/// A hook arriving after the prime holds ambiguous: at-most-once, like
-/// entry, with the prime outcome recorded.
+/// A hook arriving between the gate and the recheck holds ambiguous:
+/// at-most-once, like entry.
 #[test]
-fn selection_arrival_hook_after_prime_holds_ambiguous() {
+fn selection_arrival_hook_at_recheck_holds_ambiguous() {
     let mut env = env_with(120_182);
     let ws = "ws1".to_owned();
     let out = env.state.output_token(DEV1);
@@ -5066,18 +5053,16 @@ fn selection_arrival_hook_after_prime_holds_ambiguous() {
     script_healthy_desktop(&desktop);
     let reply = fx_reply(&out, &ws, "fx-7", "w6");
     let provenance = select_provenance(&reply);
-    let mut prims = scripted();
-    prims.hook_pending = || S_PRIMED.with(|m| *m.borrow());
-    let mut native = assemble(&mut env, prims);
-    native.set_diagnostics_trace(true);
-    let (outcome, diag) = native.focus_window_traced_selected("w6", provenance);
+    // Entry read clear, recheck read pending.
+    S_HOOK_SEQ.with(|m| m.borrow_mut().extend([false, true]));
+    let (outcome, diag) = arrival_call(&mut env, provenance, "w6");
     assert_recheck_ambiguous(&outcome, &diag);
 }
 
-/// A modal loop starting after the prime refuses under the existing
-/// move-size vocabulary, with the prime outcome recorded.
+/// A modal loop starting between the gate and the recheck refuses under
+/// the existing move-size vocabulary.
 #[test]
-fn selection_arrival_modal_after_prime_refuses() {
+fn selection_arrival_modal_at_recheck_refuses() {
     let mut env = env_with(120_185);
     let ws = "ws1".to_owned();
     let out = env.state.output_token(DEV1);
@@ -5085,7 +5070,11 @@ fn selection_arrival_modal_after_prime_refuses() {
     let desktop = win_key(120_187, 2587, "proc-587");
     script_arrival_target(&mut env, &target, "w6", &ws);
     script_healthy_desktop(&desktop);
-    S_MODAL_AFTER_PRIME.with(|m| *m.borrow_mut() = Some(target.hwnd));
+    // Entry probe clear, recheck probe active.
+    S_MOVE_SIZE_SEQ.with(|m| {
+        m.borrow_mut()
+            .extend([(target.hwnd, Some(false)), (target.hwnd, Some(true))])
+    });
     let reply = fx_reply(&out, &ws, "fx-7", "w6");
     let provenance = select_provenance(&reply);
     let (outcome, diag) = arrival_call(&mut env, provenance, "w6");
@@ -5093,10 +5082,10 @@ fn selection_arrival_modal_after_prime_refuses() {
     assert_recheck_refusal(&diag, "move-size-veto", None);
 }
 
-/// A target that departs after the prime holds ambiguous: at-most-once,
-/// like entry, with the prime outcome recorded.
+/// A target that departs between the gate and the recheck holds
+/// ambiguous: at-most-once, like entry.
 #[test]
-fn selection_arrival_target_departure_after_prime_holds_ambiguous() {
+fn selection_arrival_target_departure_at_recheck_holds_ambiguous() {
     let mut env = env_with(120_188);
     let ws = "ws1".to_owned();
     let out = env.state.output_token(DEV1);
@@ -5104,7 +5093,11 @@ fn selection_arrival_target_departure_after_prime_holds_ambiguous() {
     let desktop = win_key(120_190, 2590, "proc-590");
     script_arrival_target(&mut env, &target, "w6", &ws);
     script_healthy_desktop(&desktop);
-    S_UNOBSERVE_AFTER_PRIME.with(|m| *m.borrow_mut() = Some(target.hwnd));
+    // Gate observation succeeds; the fresh recheck observation fails.
+    S_OBSERVE_FAIL_SEQ.with(|m| {
+        m.borrow_mut()
+            .extend([(target.hwnd, false), (target.hwnd, true)])
+    });
     let reply = fx_reply(&out, &ws, "fx-7", "w6");
     let provenance = select_provenance(&reply);
     let (outcome, diag) = arrival_call(&mut env, provenance, "w6");
@@ -5162,7 +5155,6 @@ fn selection_arrival_fullscreen_explorer_window_vetoes() {
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert_eq!(diag.fg_veto_kind, Some("readable-fullscreen"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A fullscreen shell popup (Start surface) that is not the exact shell
@@ -5214,7 +5206,6 @@ fn selection_arrival_fullscreen_shell_popup_vetoes() {
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert_eq!(diag.fg_veto_kind, Some("readable-fullscreen"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// Without selection provenance the same desktop foreground vetoes:
@@ -5238,7 +5229,6 @@ fn unproven_arrival_still_vetoes_desktop() {
     assert_eq!(diag.refusal_gate, Some("focus-write-veto"));
     assert_eq!(diag.fg_veto_kind, Some("readable-fullscreen"));
     assert!(!diag.desktop_exception);
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// A non-fullscreen taskbar foreground needs no exception: the ordinary
@@ -5311,7 +5301,6 @@ fn observation_only_desktop_focus_loss_dispatches_nothing() {
         0,
     );
     assert!(stats.focus_dispatch.is_empty());
-    assert!(S_PRIME_CALLS.with(|m| m.borrow().is_empty()));
 }
 
 /// Desktop-exception authority is the five explicit workspace-selection

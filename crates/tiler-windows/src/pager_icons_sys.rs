@@ -310,6 +310,13 @@ impl PagerIconService {
         }
     }
 
+    /// Cheap non-draining probe for the owner pump: true when finished
+    /// lookups await the cache drain. Never waits and never consumes.
+    #[must_use]
+    pub fn has_results(&self) -> bool {
+        lock_shared(&self.shared).results_len() > 0
+    }
+
     /// Drain finished lookups (hits and misses) for the cache.
     #[must_use]
     pub fn drain(&self) -> Vec<IconResult> {

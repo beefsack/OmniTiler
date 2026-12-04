@@ -519,10 +519,10 @@ pub(super) trait NativeOps {
     fn warp_capable(&mut self) -> bool {
         false
     }
-    /// Loop-thread cumulative raw-input pointer generation (`None`
-    /// when the raw-input witness is not installed). Read-only;
-    /// [`apply_world_reply`] re-reads it immediately before a warp setter
-    /// to reject user motion since the request's baseline.
+    /// Live cumulative raw-input pointer generation (`None` while the
+    /// dedicated side thread has no successful registration for the current
+    /// arm). Read-only; [`apply_world_reply`] re-reads it immediately before a
+    /// warp setter to reject user motion since the request's baseline.
     fn pointer_activity(&mut self) -> Option<u64> {
         None
     }
@@ -937,9 +937,8 @@ impl NativeOps for FakeNative {
         // the primitive lane, `gui_before` sampled immediately before it
         // when traced. `move_size` is the pre-primitive veto lane (no
         // primitive, honest `Ok(false)`); `fail_focus` is a ran-but-refused
-        // primitive; `throw_focus` is a ran-and-threw primitive. The offline
-        // mirror runs no prime: `prime_inserted` stays `None` here; the
-        // production seam reports the actual outcome.
+        // primitive; `throw_focus` is a ran-and-threw primitive. The
+        // offline mirror reports no input-lane outcome.
         if self.move_size.contains(token) {
             self.note_write();
             return (
@@ -947,7 +946,6 @@ impl NativeOps for FakeNative {
                 FocusCallDiag {
                     primitive_called: false,
                     native_return: None,
-                    prime_inserted: None,
                     api: None,
                     call_mono_ms: None,
                     ret_mono_ms: None,
@@ -1025,7 +1023,6 @@ impl NativeOps for FakeNative {
             FocusCallDiag {
                 primitive_called: true,
                 native_return,
-                prime_inserted: None,
                 api: Some(FOCUS_SETTER_API),
                 call_mono_ms: Some(call_mono_ms),
                 ret_mono_ms: Some(ret_mono_ms),
@@ -1749,10 +1746,6 @@ pub(super) fn gui_trace_label(state: &GuiFocusState) -> String {
 pub(super) struct FocusCallDiag {
     pub(super) primitive_called: bool,
     pub(super) native_return: Option<bool>,
-    /// Actual bounded-prime outcome (`Some(inserted)`) whenever priming ran,
-    /// including an exact-desktop arrival refused by post-prime rechecks.
-    /// `None` when priming never ran or returned no count; never proof.
-    pub(super) prime_inserted: Option<u8>,
     pub(super) api: Option<&'static str>,
     pub(super) call_mono_ms: Option<u64>,
     pub(super) ret_mono_ms: Option<u64>,
@@ -1782,11 +1775,10 @@ pub(super) struct FocusCallDiag {
 /// setter that ran. `SetForegroundWindow` is the synchronous activating
 /// focus call (its boolean return never proves arrival; only the
 /// read-back does, and no `GetLastError` is read: the API defines no
-/// useful last error). `prime_inserted` is the actual E8 last-input prime
-/// outcome (`Some(inserted)` whenever priming ran, including post-prime
-/// arrival recheck refusals; `None` when priming never ran); it is never
-/// trusted as proof. The nonactivating view path hides/reveals through
-/// async `SetWindowPos` without pumping (hide `0x4097`, show `0x4057`, see
+/// useful last error). Ordinary focus synthesizes no input: the snapkey
+/// release mask is the only E8 `SendInput` owner, never this path. The
+/// nonactivating view path hides/reveals through async `SetWindowPos`
+/// without pumping (hide `0x4097`, show `0x4057`, see
 /// [`crate::product_hide::sys::NA_POS_HIDE_FLAGS`]/
 /// [`crate::product_hide::sys::NA_POS_SHOW_FLAGS`]). A focus activation can
 /// land later or never; a visibility post is nonactivating, not a focus
@@ -1857,10 +1849,6 @@ pub(super) struct FocusDispatchDiag {
     /// veto) or never returned a bool. Lets a user trace distinguish native
     /// acceptance from wrapper fences without re-reading gates.
     pub(super) native_return: Option<bool>,
-    /// Actual bounded-prime outcome (`Some(inserted)`) whenever priming ran,
-    /// including post-prime arrival recheck refusals without a setter.
-    /// `None` when priming never ran; never arrival proof.
-    pub(super) prime_inserted: Option<u8>,
     /// Full target native identity (HWND plus PID plus process creation)
     /// for the `member-admitted` join. `None` only when the target
     /// baseline was unknown.
@@ -4794,7 +4782,6 @@ fn apply_world_reply_inner(
                         gui_landing: None,
                         primitive_called: false,
                         native_return: None,
-                        prime_inserted: None,
                         hwnd: None,
                         pid: None,
                         creation: None,
@@ -5127,7 +5114,6 @@ fn apply_world_reply_inner(
                             gui_landing: None,
                             primitive_called: false,
                             native_return: None,
-                            prime_inserted: None,
                             hwnd: Some(base.key.hwnd),
                             pid: Some(base.key.pid),
                             creation: Some(base.key.creation.clone()),
@@ -5321,7 +5307,6 @@ fn apply_world_reply_inner(
                 gui_landing,
                 primitive_called: call_diag.primitive_called,
                 native_return: call_diag.native_return,
-                prime_inserted: call_diag.prime_inserted,
                 hwnd: Some(base.key.hwnd),
                 pid: Some(base.key.pid),
                 creation: Some(base.key.creation.clone()),

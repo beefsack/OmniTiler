@@ -36,6 +36,12 @@ pub(super) struct EdgeDrain {
     /// Taskbar-subtree hits that woke the loop this pass (pid-scoped
     /// Explorer traffic, validated against the taskbar subtree).
     pub taskbar: u64,
+    /// Pager-relevant foreground edge this pass: any delivered foreground
+    /// change, or a create/destroy/show/hide/location edge naming the last
+    /// observed foreground HWND. Pure flag, no native reads: the pager gate
+    /// and presentation re-evaluate on the same pump from their own cached
+    /// facts.
+    pub pager_edge: bool,
     /// Trace-only drained foreground edges with delivery/owner timestamps,
     /// in delivery order, parallel to [`EdgeDrain::foreground`]. Capped at
     /// [`super::observe::MAX_FOREGROUND_TRACE_EDGES`] with the excess in
@@ -393,6 +399,7 @@ pub(super) fn drain_hook_edges(
     let drain_mono_ms = super::trace::log_mono_ms();
     let mut foreground_detail: Vec<super::observe::ForegroundEdgeMeta> = Vec::new();
     let mut foreground_omitted: usize = 0;
+    let mut pager_edge: bool = false;
     for event in events {
         match event {
             HookEvent::Wake(edge) => {
@@ -406,6 +413,25 @@ pub(super) fn drain_hook_edges(
                     continue;
                 }
                 woke = true;
+                // Pager edge: any genuine foreground change, or a
+                // create/destroy/show/hide/location edge naming the last
+                // observed foreground. Pure flag (the gate re-reads its own
+                // cover, content rides the applied reply); no identity work
+                // or native read happens in the drain.
+                if edge.cause == super::observe::HookCause::Foreground
+                    || (state.last_foreground != 0
+                        && raw as u64 == state.last_foreground
+                        && matches!(
+                            edge.event,
+                            EVENT_OBJECT_LOCATIONCHANGE
+                                | EVENT_OBJECT_CREATE
+                                | EVENT_OBJECT_DESTROY
+                                | EVENT_OBJECT_SHOW
+                                | EVENT_OBJECT_HIDE
+                        ))
+                {
+                    pager_edge = true;
+                }
                 match edge.cause {
                     super::observe::HookCause::Foreground => {
                         kind_foreground = kind_foreground.saturating_add(1);
@@ -690,6 +716,7 @@ pub(super) fn drain_hook_edges(
         kind_show,
         kind_hide,
         taskbar: taskbar_hits,
+        pager_edge,
         foreground_detail,
         foreground_omitted,
     }

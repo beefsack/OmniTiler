@@ -1505,6 +1505,34 @@ fn keyup_only_turn_owes_observation_for_pending_foreground() {
 }
 
 #[test]
+fn co_woken_active_turn_consumes_pending_motion_notify() {
+    // Co-arrival regression: another edge already woke this turn, and the
+    // raw owner event for a pending focus-follows-cursor notification was
+    // consumed by the wait. The active tick must still take the notification
+    // on every turn; otherwise the side thread's pending bit stays set and
+    // refuses every later motion wake.
+    let mut state = test_state();
+    state.ensure_device("DEV1");
+    state.cursor_wake = super::cursor_wake::CursorWake::test_armed_with_pending_notify();
+    let mut settings = crate::settings::Settings::default();
+    settings.core.focus_follows_cursor = true;
+    state.settings_live = Some(crate::settings::LiveSettings::fresh(settings, None));
+    let (dir, store, areas, _) = route_dirs("cursor-notify-co-woken");
+    let me = route_me();
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), false);
+    // `drive_command_lane` passes `woke = true`, modeling the co-woken turn.
+    drive_command_lane(&mut state, &me, &dir, &store, &areas, Vec::new(), false);
+    assert!(
+        state.cursor_wake.test_claim_notify(),
+        "later motion must still be able to notify after a co-woken turn"
+    );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn keyup_only_turn_without_pending_foreground_stays_quiet() {
     // No drained edges, no owed pass: the same settled-only batch must
     // not spend a pointless observation.

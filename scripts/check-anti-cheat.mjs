@@ -11,16 +11,32 @@
 //
 // Narrow argument checks where a bare name is not enough:
 // - OpenProcess: only process.rs, and only PROCESS_QUERY_LIMITED_INFORMATION
-//   or the known `open_process_with`/`HeldProcess::open_with` forwarding
-//   parameters. Any other flag, mask, variable or new wrapper is unproven.
+//   or the exact constant OR sets (query + synchronize, optionally
+//   terminate) inside the unique innermost open_own_lifecycle. Any other
+//   flag, mask, variable or wrapper is unproven, and wide flag tokens
+//   (including imports and cached rights) are rejected everywhere else.
 // - SetWindowsHookExW/install_ll: llhook.rs only, WH_KEYBOARD_LL only, with
 //   the sole install_ll id forwarding; WH_MOUSE_LL is reported at the install
 //   call, not at its import.
-// - send_key_pair: only snapkey's send_mask_pair, and only with 0xE8 or the
-//   VK_MASK path whose checked-in declaration is 0xE8.
-// - prime_foreground_key: every call remains a violation. A retry-only prime
-//   cannot be distinguished lexically, so no blanket allow is invented; the
-//   known ordinary prime is baselined for D4.1 to eliminate or retry-gate.
+// - send_key_pair: every named token is classified, not only calls. Allowed:
+//   the unique `fn send_key_pair` declaration in ffi/input.rs, the exact unaliased
+//   canonical grouped `pub use input::{..., send_key_pair, ...}` re-export in
+//   ffi/mod.rs, and the exact snapkey call (`crate::ffi::send_key_pair`, one
+//   argument, inside `send_mask_pair`, with 0xE8 or the VK_MASK path whose
+//   checked-in declaration is 0xE8). Imports, aliases, function items, extra
+//   arguments, and other call sites are unproven and reported.
+// - SendInput: every named token is classified, not only calls. Allowed:
+//   the exact unaliased canonical grouped
+//   `windows_sys::Win32::UI::Input::KeyboardAndMouse` import in ffi/input.rs
+//   and the calls inside its unique `send_key_pair`. Imports, aliases,
+//   function items, and calls elsewhere are unproven and reported.
+//   This is a lexical guardrail: it does not resolve Rust names or macro
+//   expansion, so only the canonical spellings above are proven forms. A
+//   renamed/aliased binding is caught at its import or function-item token,
+//   not reconstructed.
+// - prime_foreground_key: the ordinary foreground prime was deleted (D4.1);
+//   every call remains a violation, so a reintroduction fails. A retry-only
+//   prime cannot be distinguished lexically, so no blanket allow exists.
 //
 // Production trees only (absent future roots are skipped):
 // - Rust: tiler-core, tiler-protocol, tiler-broker, tiler-log, tiler-settings,
@@ -201,18 +217,20 @@ export const RULES = [
     scope: { roots: WINDOWS_ROOT },
     check: "synthetic-input",
     patterns: [
-      id("SendInput", {
-        call: true,
-        allow: [{ file: "crates/tiler-windows/src/ffi/input.rs", function: "send_key_pair" }],
-      }),
+      // Token-classified, not calls-only: a named import alias or function
+      // item is unproven. The custom check allows only the canonical grouped
+      // import in ffi/input.rs and the native calls inside its unique
+      // `send_key_pair`.
+      { text: "SendInput", custom: true },
       "keybd_event",
       "mouse_event",
-      // D4.1: ordinary foreground priming must not synthesize input. A
-      // retry-only prime cannot be proven lexically, so every call is a
-      // violation until D4.1 eliminates or explicitly retry-gates it.
+      // D4.1 deleted the ordinary foreground prime: every call to its name
+      // remains a violation, and a retry-only variant cannot be proven
+      // lexically.
       id("prime_foreground_key", { call: true }),
-      // Custom check: only the snapkey `send_mask_pair` wrapper may call the
-      // SendInput wrapper, and only with the exact 0xE8 mask path.
+      // Custom check: every `send_key_pair` token is classified, not calls
+      // only. Allowed: the declaration, the canonical grouped re-export in
+      // ffi/mod.rs, and the exact snapkey `send_mask_pair` call.
       { text: "send_key_pair", custom: true },
     ].map((pattern) => (typeof pattern === "string" ? id(pattern) : pattern)),
   },
@@ -222,11 +240,10 @@ export const RULES = [
     scope: { roots: WINDOWS_ROOT },
     check: "open-process",
     patterns: [
-      // Custom check: direct OpenProcess only in process.rs; every real
-      // caller must request exactly PROCESS_QUERY_LIMITED_INFORMATION.
+      // Custom check: direct OpenProcess only in process.rs; only the query
+      // right, or the two exact own-lifecycle constant OR sets. Wide flag
+      // tokens are rejected everywhere outside those constant sets.
       { text: "OpenProcess", custom: true },
-      { text: "open_process_with", custom: true },
-      { text: "open_with", custom: true },
       { text: "PROCESS_SYNCHRONIZE", custom: true },
       { text: "PROCESS_TERMINATE", custom: true },
     ],
@@ -1343,21 +1360,62 @@ function hasSnapkeyE8Mask(file) {
   return declarations.length === 1 && /^(?:u16|u32|i32)\s*=\s*0x[eE]8\s*$/.test(declarations[0][1]);
 }
 
+// The production wrapper is the only `SendInput` owner; calls must name the
+// crate's ffi module path so a same-named local function or an aliased module
+// named `ffi` never inherits the allow.
+function isFfiWrapperCall(code, tokens, index) {
+  const ffiToken = tokens[index - 1];
+  if (!ffiToken || ffiToken.text !== "ffi") return false;
+  if (!/^::\s*$/.test(code.slice(ffiToken.end, tokens[index].start))) return false;
+  const prefix = tokens[index - 2];
+  return (
+    prefix !== undefined &&
+    prefix.text === "crate" &&
+    /^::\s*$/.test(code.slice(prefix.end, ffiToken.start))
+  );
+}
+
+function isFunctionNameToken(tokens, index) {
+  return tokens[index - 1]?.text === "fn";
+}
+
+// The only permitted grouped imports are fixed spellings in fixed files:
+// a plain `use windows_sys::…::{…};` in ffi/input.rs for SendInput and a
+// `pub use input::{…};` in ffi/mod.rs for send_key_pair. Match that statement,
+// then require the token to be the exact unaliased comma-delimited item inside
+// its brace range. Lexical only: no use-tree parsing or name resolution.
+function isCanonicalGroupedUseItem(code, rel, occurrence, name) {
+  let match;
+  if (rel === FFI_INPUT_FILE && name === "SendInput") {
+    match =
+      /^[ \t]*(pub(?:\([^)]*\))?\s+)?use windows_sys::Win32::UI::Input::KeyboardAndMouse::\{/m.exec(
+        code,
+      );
+    if (!match || match[1]) return false;
+  } else if (rel === FFI_MOD_FILE && name === "send_key_pair") {
+    match = /^[ \t]*pub use input::\{/m.exec(code);
+    if (!match) return false;
+  } else {
+    return false;
+  }
+  const open = match.index + match[0].length - 1;
+  const close = skipBalanced(code, open, "{", "}");
+  if (occurrence.start <= open || occurrence.end >= close) return false;
+  let offset = open + 1;
+  for (const part of splitTopLevel(code.slice(open + 1, close - 1), ",")) {
+    const end = offset + part.length;
+    if (occurrence.start >= offset && occurrence.end <= end) return part.trim() === name;
+    offset = end + 1;
+  }
+  return false;
+}
+
 // The snapkey wrapper may pass only the literal E8 mask or the VK_MASK path
 // whose checked-in declaration is 0xE8.
 function isSnapkeyMaskArgument(text, maskIsE8) {
   const compact = stripOuterParens(text).replace(/\s+/g, "");
   if (/^0[xX][eE]8(?:(?:as)?(?:u16|u32|i32))?$/.test(compact)) return true;
   return maskIsE8 && /^super::VK_MASK(?:as(?:u16|u32|i32))?$/.test(compact);
-}
-
-function wideAccessTokens(tokens, argument) {
-  return tokens.filter(
-    (token) =>
-      token.start >= argument.start &&
-      token.end <= argument.end &&
-      (token.text === "PROCESS_SYNCHRONIZE" || token.text === "PROCESS_TERMINATE"),
-  );
 }
 
 function tokenWithin(tokens, argument, text) {
@@ -1373,54 +1431,72 @@ function tokenWithin(tokens, argument, text) {
 
 const PROCESS_FILE = "crates/tiler-windows/src/ffi/process.rs";
 const LLHOOK_FILE = "crates/tiler-windows/src/ffi/llhook.rs";
-const NATIVE_FILE = "crates/tiler-windows/src/native.rs";
+const FFI_INPUT_FILE = "crates/tiler-windows/src/ffi/input.rs";
+const FFI_MOD_FILE = "crates/tiler-windows/src/ffi/mod.rs";
 const SNAPKEY_SYS_FILE = "crates/tiler-windows/src/snapkey/sys/mod.rs";
+
+const QUERY_LIMITED_FLAG = "PROCESS_QUERY_LIMITED_INFORMATION";
+const WIDE_ACCESS_FLAGS = ["PROCESS_SYNCHRONIZE", "PROCESS_TERMINATE"];
+
+// The only non-query OpenProcess argument: an exact OR set of the query
+// right plus the wide rights an own-process lifecycle needs. Set order does
+// not matter; duplicates and any additional operand do.
+function isOwnLifecycleAccess(text) {
+  const compact = stripOuterParens(text).replace(/\s+/g, "");
+  const parts = compact.split("|");
+  if (parts.length < 2 || parts.length > 3) return false;
+  const flags = new Set();
+  for (const part of parts) {
+    const flag = [QUERY_LIMITED_FLAG, ...WIDE_ACCESS_FLAGS].find((name) =>
+      isConstantExpression(part, name),
+    );
+    if (!flag || flags.has(flag)) return false;
+    flags.add(flag);
+  }
+  return flags.has(QUERY_LIMITED_FLAG) && flags.has("PROCESS_SYNCHRONIZE");
+}
 
 function openProcessViolations({ code, rel }) {
   const tokens = tokensOf(code);
   const functionSpans = findFunctionSpans(code, tokens);
   const found = [];
+  // Wide first-argument spans accepted by the unique open_own_lifecycle;
+  // every wide token outside them is a violation, including imports, cached
+  // rights, other arguments, and other functions or files.
+  const ownLifecycleAccesses = [];
   for (let i = 0; i < tokens.length; i += 1) {
-    const name = tokens[i].text;
-    if (name !== "OpenProcess" && name !== "open_process_with" && name !== "open_with") continue;
-    if (!isCallToken(code, tokens, i)) continue;
+    if (tokens[i].text !== "OpenProcess" || !isCallToken(code, tokens, i)) continue;
     const occurrence = { start: tokens[i].start, end: tokens[i].end };
-    // Declared allowlist: direct OpenProcess lives only in the process.rs
-    // wrapper, regardless of the requested access bits.
-    if (name === "OpenProcess" && rel !== PROCESS_FILE) {
+    // Declared allowlist: direct OpenProcess lives only in process.rs.
+    if (rel !== PROCESS_FILE) {
       found.push({ pattern: "OpenProcess", ...occurrence });
       continue;
     }
     const args = callArguments(code, tokens, i);
-    const argument = args && args[name === "OpenProcess" ? 0 : 1];
+    const argument = args && args[0];
     if (!argument) {
-      found.push({ pattern: name, ...occurrence });
+      found.push({ pattern: "OpenProcess", ...occurrence });
       continue;
     }
+    // The ordinary foreign-process open is hardcoded query-limited.
     if (isQueryLimitedAccess(argument.text)) continue;
-    const compact = stripOuterParens(argument.text).replace(/\s+/g, "");
-    // Known forwarding only: process.rs open_process_with -> OpenProcess, and
-    // native.rs HeldProcess::open_with -> open_process_with. Both must remain
-    // the sole function with that name and take the forwarded parameter, or
-    // the forwarding is unproven.
-    const openProcessWrapper =
-      name === "OpenProcess" && compact === "access"
-        ? uniqueFunctionEnclosing(functionSpans, "open_process_with", occurrence)
-        : null;
-    if (openProcessWrapper && functionHasParameter(code, openProcessWrapper, "access")) continue;
-    const openWithWrapper =
-      name === "open_process_with" && rel === NATIVE_FILE && compact === "access"
-        ? uniqueFunctionEnclosing(functionSpans, "open_with", occurrence)
-        : null;
-    if (openWithWrapper && functionHasParameter(code, openWithWrapper, "access")) continue;
-    const wide = wideAccessTokens(tokens, argument);
-    if (wide.length > 0) {
-      for (const token of wide) {
-        found.push({ pattern: token.text, start: token.start, end: token.end });
-      }
-    } else {
-      found.push({ pattern: name, ...occurrence });
+    // Privileged access is only the two exact constant sets, inside the
+    // unique innermost open_own_lifecycle. Nested or ambiguous names and
+    // forwarded/variable rights stay unproven.
+    const inOwnLifecycle =
+      uniqueFunctionEnclosing(functionSpans, "open_own_lifecycle", occurrence) !== null;
+    if (inOwnLifecycle && isOwnLifecycleAccess(argument.text)) {
+      ownLifecycleAccesses.push(argument);
+      continue;
     }
+    found.push({ pattern: "OpenProcess", ...occurrence });
+  }
+  for (const token of tokens) {
+    if (!WIDE_ACCESS_FLAGS.includes(token.text)) continue;
+    const approved = ownLifecycleAccesses.some(
+      (argument) => token.start >= argument.start && token.end <= argument.end,
+    );
+    if (!approved) found.push({ pattern: token.text, start: token.start, end: token.end });
   }
   return found;
 }
@@ -1476,22 +1552,40 @@ function hookViolations({ code, rel }) {
   return found;
 }
 
-function sendKeyPairViolations({ code, rel }, context) {
+function syntheticInputViolations({ code, rel }, context) {
   const tokens = tokensOf(code);
   const functionSpans = findFunctionSpans(code, tokens);
   const found = [];
   for (let i = 0; i < tokens.length; i += 1) {
-    const name = tokens[i].text;
-    if (name !== "send_key_pair" || !isCallToken(code, tokens, i)) continue;
-    const occurrence = { start: tokens[i].start, end: tokens[i].end };
-    const args = callArguments(code, tokens, i);
-    const argument = args && args[0];
-    const allowed =
-      rel === SNAPKEY_SYS_FILE &&
-      argument &&
-      isSnapkeyMaskArgument(argument.text, context.snapkeyMaskIsE8) &&
-      uniqueFunctionEnclosing(functionSpans, "send_mask_pair", occurrence);
-    if (!allowed) found.push({ pattern: "send_key_pair", ...occurrence });
+    const token = tokens[i];
+    const occurrence = { start: token.start, end: token.end };
+    if (token.text === "SendInput") {
+      const allowed =
+        isCanonicalGroupedUseItem(code, rel, occurrence, "SendInput") ||
+        (rel === FFI_INPUT_FILE &&
+          isCallToken(code, tokens, i) &&
+          uniqueFunctionEnclosing(functionSpans, "send_key_pair", occurrence) !== null);
+      if (!allowed) found.push({ pattern: "SendInput", ...occurrence });
+      continue;
+    }
+    if (token.text !== "send_key_pair") continue;
+    const declaration =
+      rel === FFI_INPUT_FILE &&
+      isFunctionNameToken(tokens, i) &&
+      uniqueFunctionEnclosing(functionSpans, "send_key_pair", occurrence) !== null;
+    const reexport = isCanonicalGroupedUseItem(code, rel, occurrence, "send_key_pair");
+    let approvedCall = false;
+    if (rel === SNAPKEY_SYS_FILE && isCallToken(code, tokens, i) && isFfiWrapperCall(code, tokens, i)) {
+      const args = callArguments(code, tokens, i);
+      approvedCall =
+        args !== null &&
+        args.length === 1 &&
+        isSnapkeyMaskArgument(args[0].text, context.snapkeyMaskIsE8) &&
+        uniqueFunctionEnclosing(functionSpans, "send_mask_pair", occurrence) !== null;
+    }
+    if (!(declaration || reexport || approvedCall)) {
+      found.push({ pattern: "send_key_pair", ...occurrence });
+    }
   }
   return found;
 }
@@ -1499,7 +1593,7 @@ function sendKeyPairViolations({ code, rel }, context) {
 const CUSTOM_CHECKS = {
   "open-process": openProcessViolations,
   hook: hookViolations,
-  "synthetic-input": sendKeyPairViolations,
+  "synthetic-input": syntheticInputViolations,
 };
 
 function allowEntryMatches(entry, rel, functionSpans, occurrence) {

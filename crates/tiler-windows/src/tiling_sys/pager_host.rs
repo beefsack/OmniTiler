@@ -123,6 +123,11 @@ struct PagerSuppressFacts {
 /// the same handle value; differing reads never imply a coherent identity,
 /// and the elevation side makes no desktop claim from its own read (the
 /// measured `cover_desktop` stands alone on the covering capture).
+///
+/// Gate order is load-bearing for cost as well as precedence: a disabled
+/// pager reads neither cover nor elevation, and a suspended (fullscreen)
+/// turn skips the elevation probe entirely, including on the entry turn.
+/// The disabled/suspended verdicts are reachable here without either read.
 fn pager_suppress_facts(
     state: &mut TileLoop,
     me: &ProcessIdentity,
@@ -130,8 +135,101 @@ fn pager_suppress_facts(
     enabled: bool,
     unknown: bool,
 ) -> PagerSuppressFacts {
+    if !enabled {
+        state.pager_elevation.clear();
+        return PagerSuppressFacts {
+            enabled,
+            suspended: false,
+            elevated: false,
+            unknown,
+            reason: pager_suppression(PagerGate {
+                enabled,
+                suspended: false,
+                elevated: false,
+                unknown,
+            }),
+            elev_detail: "skipped-disabled",
+            elev_open: "skipped",
+            elev_integrity_read: "skipped",
+            elev_integrity: "unknown",
+            cover: "not-read",
+            cover_desktop: false,
+            cover_visible: false,
+            cover_readable: false,
+            elev_class: "unknown".to_owned(),
+            elev_surface: "skipped",
+            cover_class: "unknown".to_owned(),
+            cover_surface: "skipped",
+            handles_match: false,
+        };
+    }
+    if state.suspended {
+        // Committed suspension (the tick's own covering read proved it): the
+        // gate verdict is already known, so the entry turn must hide without
+        // any cover or elevation read. This is the transition-turn path for
+        // a fullscreen foreground; present stays clear (nothing may show).
+        state.pager_elevation.clear();
+        return PagerSuppressFacts {
+            enabled,
+            suspended: true,
+            elevated: false,
+            unknown,
+            reason: pager_suppression(PagerGate {
+                enabled,
+                suspended: true,
+                elevated: false,
+                unknown,
+            }),
+            elev_detail: "skipped-suspended",
+            elev_open: "skipped",
+            elev_integrity_read: "skipped",
+            elev_integrity: "unknown",
+            cover: "not-read",
+            cover_desktop: false,
+            cover_visible: false,
+            cover_readable: false,
+            elev_class: "unknown".to_owned(),
+            elev_surface: "skipped",
+            cover_class: "unknown".to_owned(),
+            cover_surface: "skipped",
+            handles_match: false,
+        };
+    }
     let (suspended, cover_hw, cover_captured, cover_read) = pager_covering_detail(state, me, fulls);
-    let elev = foreground_pager_elevated_detailed(me);
+    if suspended {
+        // Fullscreen outranks elevation, so the same turn must not open the
+        // foreground process: skip the elevation probe and drop any pinned
+        // handle from an earlier foreground.
+        state.pager_elevation.clear();
+        let (cover_class, cover_surface) =
+            pager_fg_identity(cover_captured, cover_hw, cover_read.desktop);
+        return PagerSuppressFacts {
+            enabled,
+            suspended: true,
+            elevated: false,
+            unknown,
+            reason: pager_suppression(PagerGate {
+                enabled,
+                suspended: true,
+                elevated: false,
+                unknown,
+            }),
+            elev_detail: "skipped-suspended",
+            elev_open: "skipped",
+            elev_integrity_read: "skipped",
+            elev_integrity: "unknown",
+            cover: cover_read.veto.reason.as_str(),
+            cover_desktop: cover_read.desktop,
+            cover_visible: cover_read.visible,
+            cover_readable: cover_read.dwm_readable,
+            elev_class: "unknown".to_owned(),
+            elev_surface: "skipped",
+            cover_class,
+            cover_surface,
+            handles_match: false,
+        };
+    }
+    let elev = foreground_pager_elevated_detailed(me, &mut state.pager_elevation);
     let reason = pager_suppression(PagerGate {
         enabled,
         suspended,
@@ -615,6 +713,141 @@ pub(super) fn taskbar_reinstall_due(
     cached != current || installed < taskbar_hook_ranges().len()
 }
 
+/// Cached/cheap pulse inputs for one pager sync decision. `suspended` and
+/// `suppressed` are the committed loop states; `rev_changed` compares the
+/// applied pager presentation revision against the last one actually drawn.
+#[derive(Clone, Copy, Debug)]
+struct PagerSyncPulses {
+    enabled: bool,
+    suspended: bool,
+    suppressed: bool,
+    /// Suppression is a missing-fact state (`unknown-facts` / `stale-facts`)
+    /// whose only recovery is a fresh native read; safety verdicts never
+    /// set this.
+    fact_deficient: bool,
+    native_dirty: bool,
+    taskbar_dirty: bool,
+    topology_due: bool,
+    gate_dirty: bool,
+    present_dirty: bool,
+    rev_changed: bool,
+    click_pending: bool,
+    icons_pending: bool,
+    maintenance_due: bool,
+    overlay_retry_due: bool,
+    icon_retry_due: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PagerSyncDue {
+    native: bool,
+    gate: bool,
+    present: bool,
+}
+
+/// Pure pump-cost decision for the taskbar pager. Native AppBar/enumeration
+/// work runs only for a dirty native fact set, never while disabled,
+/// suspended, or suppressed. Gate facts (fullscreen cover plus elevation)
+/// re-evaluate only on their own dirty edge, never while disabled or
+/// suspended; a suppressed pager still honors a gate edge because that edge
+/// is how recovery is proven. Presentation runs for changed content,
+/// completed work, a due maintenance/retry pulse, or changed native facts;
+/// recovery from suppression forces it because the strips are hidden.
+fn pager_sync_due(pulses: PagerSyncPulses) -> PagerSyncDue {
+    if !pulses.enabled {
+        return PagerSyncDue {
+            native: false,
+            gate: pulses.gate_dirty,
+            present: false,
+        };
+    }
+    if pulses.suspended {
+        // Suspension outranks every other gate leg: no native reads and no
+        // presentation while parked. A gate edge still consumes in
+        // committed-suspension mode, which hides the strips from the known
+        // verdict without reading cover or elevation (the entry turn).
+        return PagerSyncDue {
+            native: false,
+            gate: pulses.gate_dirty,
+            present: false,
+        };
+    }
+    if pulses.suppressed {
+        // A missing-fact suppression is recoverable only by refreshing the
+        // native facts it lacks; safety verdicts (disabled/suspended/
+        // elevated) never reach this branch with `fact_deficient`. Every
+        // dirty edge is one bounded recovery attempt, then the flag clears.
+        let native = pulses.fact_deficient
+            && (pulses.native_dirty
+                || pulses.taskbar_dirty
+                || pulses.topology_due
+                || pulses.gate_dirty);
+        return PagerSyncDue {
+            native,
+            gate: pulses.gate_dirty,
+            present: false,
+        };
+    }
+    let native = pulses.native_dirty || pulses.taskbar_dirty || pulses.topology_due;
+    let present = pulses.present_dirty
+        || pulses.rev_changed
+        || pulses.click_pending
+        || pulses.icons_pending
+        || pulses.maintenance_due
+        || pulses.overlay_retry_due
+        || pulses.icon_retry_due;
+    PagerSyncDue {
+        native,
+        gate: pulses.gate_dirty,
+        present,
+    }
+}
+
+fn pager_sync_pulses(state: &TileLoop, areas: &[MonitorArea], now: Instant) -> PagerSyncPulses {
+    PagerSyncPulses {
+        enabled: state.taskbar_pager,
+        suspended: state.suspended,
+        suppressed: state.pager_suppress_last.is_some(),
+        fact_deficient: matches!(
+            state.pager_suppress_last.as_deref(),
+            Some("unknown-facts" | "stale-facts")
+        ),
+        native_dirty: state.pager_native_dirty,
+        taskbar_dirty: state.pager_taskbar_dirty,
+        topology_due: areas_fingerprint(areas) != state.pager_areas_fp,
+        gate_dirty: state.pager_gate_dirty,
+        present_dirty: state.pager_present_dirty,
+        rev_changed: state.world.last_reply().map(|reply| reply.presentation.rev)
+            != state.pager_presented_rev,
+        click_pending: pager_has_pending(state),
+        icons_pending: state
+            .pager_icon_service
+            .as_ref()
+            .is_some_and(crate::pager_icons_sys::PagerIconService::has_results),
+        maintenance_due: state
+            .pager_overlays
+            .as_ref()
+            .and_then(crate::pager_sys::PagerOverlays::maintenance_due_at)
+            .is_some_and(|at| now >= at),
+        overlay_retry_due: state.pager_overlays.is_none()
+            && state.pager_retry_at.is_some_and(|at| now >= at),
+        icon_retry_due: state.pager_icon_service.is_none()
+            && state.pager_icon_retry_at.is_some_and(|at| now >= at),
+    }
+}
+
+/// Staged-work predicate for the owner wait: pager work armed by a tick or
+/// drain after the last intake would otherwise strand behind an idle wait.
+/// Mirrors [`pager_sync_due`] exactly so suspended/suppressed/retry-wait
+/// states never spin a zero-timeout turn.
+pub(super) fn pager_sync_pending(state: &TileLoop, areas: &[MonitorArea], now: Instant) -> bool {
+    if state.pager_overlays.is_none() && state.pager_retry_at.is_some_and(|at| now < at) {
+        return false;
+    }
+    let due = pager_sync_due(pager_sync_pulses(state, areas, now));
+    due.native || due.gate || due.present
+}
+
 // Per-pump taskbar-pager sync for the tile loop: safety gate, fresh primary
 // taskbar facts, per-output frames from live plus saved rects, and overlay
 // present. `rediscovered` is the once-per-turn native rediscovery broadcast
@@ -622,6 +855,14 @@ pub(super) fn taskbar_reinstall_due(
 // click waits (the pump wakes for it; the tick dispatch drains it once).
 // Proof owners never page: the caller skips this entirely on proof paths,
 // and teardown drops the overlays.
+//
+// Cost contract: native pager work (the AppBar primary read and secondary
+// enumeration) happens only on the native dirty set, never on the quiet
+// pump path and never while disabled/suspended/suppressed. The gate
+// (fullscreen cover plus elevation) re-evaluates only on a gate edge, and
+// presentation only for changed content, completed work, due maintenance,
+// or changed facts. `pager_sync_due` owns that decision; this body consumes
+// exactly the pulses it reports.
 pub(super) fn sync_taskbar_pager(
     state: &mut TileLoop,
     me: &ProcessIdentity,
@@ -635,135 +876,181 @@ pub(super) fn sync_taskbar_pager(
     // this pump (stale-hide `hide_all` below is already a native effect).
     // Disabled tracing captures nothing and drains as a no-op.
     crate::ffi::pager_trace::set_enabled(state.trace);
-    // A calibration broadcast hides every strip at once (inside the window
-    // procedure); revalidate from fresh facts before showing again, so no
-    // stale pixels survive display/DPI changes.
-    if crate::pager_sys::take_stale_hide()
-        && let Some(overlays) = state.pager_overlays.as_mut()
-    {
-        overlays.hide_all();
-        state.pager_suppress_last = Some("stale-facts".to_owned());
-    }
-    // Fresh primary facts every pump (bar, tray edge, visibility, auto-hide
-    // switch, DPI: five reads, no enumeration): a tray expansion, auto-hide
-    // slide, or Explorer disappearance is visible on the very next pump.
-    // Child create/show/location traffic arrives through the existing global
-    // hooks and wakes that pump (see `window_edge_wakes`), so healthy
-    // primary churn re-reads on the changing pump itself; layouts never use
-    // older facts.
-    let primary = crate::pager_sys::read_primary_taskbar();
-    if primary != state.pager_primary {
-        let outcome = match (&state.pager_primary, &primary) {
-            (None, Some(_)) => "appeared",
-            (Some(_), None) => "gone",
-            _ => "changed",
-        };
-        state.pager_primary = primary;
-        state.pager_suppress_last = None;
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "pager-taskbar",
-                "outcome": outcome,
-                "proven": state.pager_primary.as_ref().is_some_and(|bar| bar.tray_left.is_some()),
-                "visible": state.pager_primary.as_ref().is_some_and(|bar| bar.visible),
-                "autohide": state.pager_primary.as_ref().is_some_and(|bar| bar.autohide),
-            }),
-        );
-    }
-    // Slow secondary enumeration (refusal logging only, never positions):
-    // a stale-anchor flag (validated taskbar-subtree edge from the drain,
-    // the rediscovery broadcast passed in by the caller, or a
-    // monitor-topology change) revalidates; the owner wait stays fully
-    // event-driven with no timer, and nothing enumerates while suspended
-    // (the flag is retained for resume). The drain sets the flag without
-    // inspecting the cached census, so empty, unproven, and proven-but-
-    // churned anchors all revalidate on genuine taskbar change; the flag
-    // clears only on revalidation, so a restart observed on an idle pump
-    // is never lost.
     if rediscovered {
+        // Retain the anchor invalidation across suspension/suppression: the
+        // broadcast proves Explorer/taskbar identity changed even when this
+        // pump does no native work, and resume/recovery consumes it.
         state.pager_taskbar_dirty = true;
     }
-    let areas_fp = areas_fingerprint(areas);
-    if secondary_revalidate_due(
-        state.pager_taskbar_dirty,
-        areas_fp,
-        state.pager_areas_fp,
-        state.suspended,
-    ) {
-        let secondaries = crate::pager_sys::discover_secondaries();
-        if secondaries.len() != state.pager_secondaries.len() {
+    // A calibration broadcast hides every strip at once (inside the window
+    // procedure); revalidate from fresh facts before showing again, so no
+    // stale pixels survive display/DPI changes. The hide is a rare native
+    // indication, so it forces the refresh that must follow it.
+    if crate::pager_sys::take_stale_hide() {
+        if let Some(overlays) = state.pager_overlays.as_mut() {
+            overlays.hide_all();
+        }
+        state.pager_suppress_last = Some("stale-facts".to_owned());
+        state.pager_native_dirty = true;
+        state.pager_gate_dirty = true;
+        state.pager_present_dirty = true;
+    }
+    let was_suppressed = state.pager_suppress_last.is_some();
+    let mut due = pager_sync_due(pager_sync_pulses(state, areas, now));
+    if !(due.native || due.gate || due.present) {
+        return pager_has_pending(state);
+    }
+    // Native facts, only on a dirty native edge: the primary bar read (bar,
+    // tray edge, visibility, auto-hide switch, DPI: five reads, no
+    // enumeration) is the sole AppBar access on this pump; the secondary
+    // enumeration stays behind its own stale-anchor gate. A fact change that
+    // affects the gate (`unknown-facts`) or the frames marks the matching
+    // later stages dirty on this same turn, so one pump converges.
+    let mut primary_changed = false;
+    if due.native {
+        let primary = crate::pager_sys::read_primary_taskbar();
+        primary_changed = primary != state.pager_primary;
+        if primary_changed {
+            let outcome = match (&state.pager_primary, &primary) {
+                (None, Some(_)) => "appeared",
+                (Some(_), None) => "gone",
+                _ => "changed",
+            };
+            state.pager_primary = primary;
+            // A primary transition is a fact reset: the next gate pass must
+            // re-log its outcome instead of inheriting the old suppression.
+            state.pager_suppress_last = None;
             log_json_at(
                 log_path,
                 serde_json::json!({
                     "event": "pager-taskbar",
-                    "outcome": "secondaries",
-                    "bars": secondaries.len(),
+                    "outcome": outcome,
+                    "proven": state.pager_primary.as_ref().is_some_and(|bar| bar.tray_left.is_some()),
+                    "visible": state.pager_primary.as_ref().is_some_and(|bar| bar.visible),
+                    "autohide": state.pager_primary.as_ref().is_some_and(|bar| bar.autohide),
                 }),
             );
         }
-        state.pager_secondaries = secondaries;
-        state.pager_areas_fp = areas_fp;
-        state.pager_taskbar_dirty = false;
-    }
-    let gate_unknown = areas.is_empty() || state.pager_primary.is_none();
-    let facts = pager_suppress_facts(state, me, fulls, state.taskbar_pager, gate_unknown);
-    if let Some(reason) = facts.reason {
-        // Suppression drops the staged click: a click rendered under an old
-        // gate must never replay on a later safe turn.
-        let dropped = drop_pager_clicks(state);
-        // Suppression also clears queued icon work and stops future
-        // requests: an already-started lookup may finish, but its retired
-        // generation prevents accepting the result after suppression.
-        if let Some(service) = state.pager_icon_service.as_ref() {
-            service.clear();
-        }
-        if let Some(overlays) = state.pager_overlays.as_mut() {
-            overlays.hide_all();
-        }
-        state.pager_served.clear();
-        if note_pager_suppress(&mut state.pager_suppress_last, Some(reason)) {
-            let mut line = serde_json::json!({"event": "pager-suppress", "outcome": reason});
-            if dropped > 0 {
-                line["dropped"] = serde_json::Value::from(dropped);
+        // Slow secondary enumeration (refusal logging only, never
+        // positions): the stale-anchor flag (validated taskbar-subtree edge
+        // from the drain, the rediscovery broadcast folded above, or a
+        // monitor-topology change) revalidates; the flag is retained across
+        // suspension and cleared only on revalidation, so a restart observed
+        // on a parked pump is never lost.
+        let areas_fp = areas_fingerprint(areas);
+        if secondary_revalidate_due(
+            state.pager_taskbar_dirty,
+            areas_fp,
+            state.pager_areas_fp,
+            state.suspended,
+        ) {
+            let secondaries = crate::pager_sys::discover_secondaries();
+            let secondaries_changed = secondaries != state.pager_secondaries;
+            if secondaries.len() != state.pager_secondaries.len() {
+                log_json_at(
+                    log_path,
+                    serde_json::json!({
+                        "event": "pager-taskbar",
+                        "outcome": "secondaries",
+                        "bars": secondaries.len(),
+                    }),
+                );
             }
+            state.pager_secondaries = secondaries;
+            state.pager_areas_fp = areas_fp;
+            state.pager_taskbar_dirty = false;
+            if secondaries_changed {
+                due.present = true;
+            }
+        }
+        state.pager_native_dirty = false;
+    }
+    if primary_changed {
+        due.gate = true;
+        due.present = true;
+    }
+    if due.gate {
+        state.pager_gate_dirty = false;
+        let gate_unknown = areas.is_empty() || state.pager_primary.is_none();
+        let facts = pager_suppress_facts(state, me, fulls, state.taskbar_pager, gate_unknown);
+        if let Some(reason) = facts.reason {
+            // Suppression drops the staged click: a click rendered under an
+            // old gate must never replay on a later safe turn.
+            let dropped = drop_pager_clicks(state);
+            // Suppression also clears queued icon work and stops future
+            // requests: an already-started lookup may finish, but its
+            // retired generation prevents accepting the result after
+            // suppression.
+            if let Some(service) = state.pager_icon_service.as_ref() {
+                service.clear();
+            }
+            if let Some(overlays) = state.pager_overlays.as_mut() {
+                overlays.hide_all();
+            }
+            state.pager_served.clear();
+            state.pager_present_dirty = false;
+            // Never keep a refused foreground's process pinned across a
+            // suppression stretch; recovery reopens once and re-proves.
+            state.pager_elevation.clear();
+            if note_pager_suppress(&mut state.pager_suppress_last, Some(reason)) {
+                let mut line = serde_json::json!({"event": "pager-suppress", "outcome": reason});
+                if dropped > 0 {
+                    line["dropped"] = serde_json::Value::from(dropped);
+                }
+                pager_suppress_diag(&mut line, &facts);
+                log_json_at(log_path, line);
+            }
+            emit_pager_gate(state, &facts, log_path);
+            // Drain the ordered native batch even while suppressed: an OS
+            // hide or a calibration hide during a workspace switch must not
+            // wait for the next safe turn. Join is drain-context correlation
+            // only.
+            if state.trace {
+                let (observation, revision, request) = state
+                    .world
+                    .last_reply()
+                    .map(|reply| {
+                        (
+                            reply.based_on_observation_seq,
+                            reply.state_revision,
+                            reply.request_id.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                crate::pager_sys::emit_pager_trace(
+                    log_path,
+                    true,
+                    state.tick,
+                    &request,
+                    observation,
+                    revision,
+                    "suppressed",
+                );
+            }
+            return false;
+        }
+        if note_pager_suppress(&mut state.pager_suppress_last, None) {
+            let mut line = serde_json::json!({"event": "pager-suppress", "outcome": "show"});
             pager_suppress_diag(&mut line, &facts);
             log_json_at(log_path, line);
         }
         emit_pager_gate(state, &facts, log_path);
-        // Drain the ordered native batch even while suppressed: an OS hide
-        // or a calibration hide during a workspace switch must not wait for
-        // the next safe turn. Join is drain-context correlation only.
-        if state.trace {
-            let (observation, revision, request) = state
-                .world
-                .last_reply()
-                .map(|reply| {
-                    (
-                        reply.based_on_observation_seq,
-                        reply.state_revision,
-                        reply.request_id.clone(),
-                    )
-                })
-                .unwrap_or_default();
-            crate::pager_sys::emit_pager_trace(
-                log_path,
-                true,
-                state.tick,
-                &request,
-                observation,
-                revision,
-                "suppressed",
-            );
+        if was_suppressed {
+            // Recovery unhid the strips; the same turn must show them.
+            due.present = true;
         }
-        return false;
     }
-    if note_pager_suppress(&mut state.pager_suppress_last, None) {
-        let mut line = serde_json::json!({"event": "pager-suppress", "outcome": "show"});
-        pager_suppress_diag(&mut line, &facts);
-        log_json_at(log_path, line);
+    if state.pager_suppress_last.is_some() {
+        // Still suppressed with no gate edge: presentation pulses cannot
+        // show anything, and native work stays deferred to the recovery
+        // edge (which re-dirties these facts for one convergent pump).
+        state.pager_present_dirty = false;
+        return pager_has_pending(state);
     }
-    emit_pager_gate(state, &facts, log_path);
+    if !due.present {
+        return pager_has_pending(state);
+    }
+    state.pager_present_dirty = false;
     if state.pager_overlays.is_none() {
         if state.pager_retry_at.is_some_and(|at| now < at) {
             // Retry-wait holds no new production triple, but any queued
@@ -980,6 +1267,10 @@ pub(super) fn sync_taskbar_pager(
     if let Some(overlays) = state.pager_overlays.as_mut() {
         let taskbar_visible = state.pager_primary.as_ref().map(|bar| bar.visible);
         overlays.sync(&pagers, now, state.trace, accent, taskbar_visible);
+        // The revision actually handed to the renderer for these cells: a
+        // fresh reply with the same content revision stays silent next pump,
+        // while any newer presentation revision repaints once.
+        state.pager_presented_rev = drawn_rev;
         // Bounded native batch joined to this exact production triple, so an
         // unchanged presentation with live native traffic still reports.
         // The context label names the drain site; joins are correlation
@@ -1323,8 +1614,8 @@ pub(super) fn dispatch_verified_select(
 mod pager_host_tests {
     use super::rmax03_adapter_tests::test_state;
     use super::{
-        MonitorArea, ObservedWindow, RetainedRow, clear_pending_seams, emit_pager_cells,
-        emit_pager_gate, foreground_elevated, foreground_elevated_detailed,
+        MonitorArea, ObservedWindow, PagerElevationCache, RetainedRow, clear_pending_seams,
+        emit_pager_cells, emit_pager_gate, foreground_elevated, foreground_elevated_detailed,
         foreground_pager_elevated, foreground_pager_elevated_detailed, inject_pending_elev_probe,
         inject_pending_elevated, inject_pending_fg_class, inject_pending_observe,
         inject_pending_suspend, inject_pending_zorder, note_pager_suppress,
@@ -4191,13 +4482,14 @@ mod pager_host_tests {
         for (foreground, pid, open_ok, integrity, elevated, detail, open, read, category) in table {
             clear_pending_seams();
             inject_pending_elev_probe(foreground, pid, open_ok, integrity);
-            let probe = foreground_pager_elevated_detailed(&me);
+            let mut cache = PagerElevationCache::default();
+            let probe = foreground_pager_elevated_detailed(&me, &mut cache);
             assert_eq!(
                 probe.elevated, elevated,
                 "pager bool for {detail} {category}"
             );
             assert_eq!(
-                foreground_pager_elevated(&me),
+                foreground_pager_elevated(&me, &mut cache),
                 elevated,
                 "pager wrapper bool for {detail}"
             );
@@ -4214,7 +4506,10 @@ mod pager_host_tests {
         clear_pending_seams();
         inject_pending_elev_probe(6101, 42, true, Some(Ok(5000)));
         assert!(foreground_elevated_detailed(&pager_me()).elevated);
-        assert!(!foreground_pager_elevated_detailed(&pager_me()).elevated);
+        assert!(
+            !foreground_pager_elevated_detailed(&pager_me(), &mut PagerElevationCache::default())
+                .elevated
+        );
         clear_pending_seams();
     }
 
@@ -4369,14 +4664,237 @@ mod pager_host_tests {
         inject_pending_suspend(Some(true));
         inject_pending_elevated(Some(true));
         let facts = pager_suppress_facts(&mut state, &me, &fulls, true, false);
-        // Fullscreen suspend outranks elevation in the preserved order.
+        // Fullscreen suspend outranks elevation in the preserved order, and
+        // the elevation probe is never reached on this turn.
         assert_eq!(facts.reason, Some("suspended-fullscreen"));
         assert!(facts.suspended);
-        assert_eq!(facts.elev_detail, "skipped-injected");
+        assert_eq!(facts.elev_detail, "skipped-suspended");
         assert_eq!(facts.elev_class, "unknown");
         assert_eq!(facts.elev_surface, "skipped");
         assert_eq!(facts.cover_surface, "skipped");
         assert!(!facts.handles_match);
+        clear_pending_seams();
+    }
+
+    fn quiet_pulses() -> super::PagerSyncPulses {
+        super::PagerSyncPulses {
+            enabled: true,
+            suspended: false,
+            suppressed: false,
+            fact_deficient: false,
+            native_dirty: false,
+            taskbar_dirty: false,
+            topology_due: false,
+            gate_dirty: false,
+            present_dirty: false,
+            rev_changed: false,
+            click_pending: false,
+            icons_pending: false,
+            maintenance_due: false,
+            overlay_retry_due: false,
+            icon_retry_due: false,
+        }
+    }
+
+    #[test]
+    fn sync_due_reads_native_and_gate_only_on_their_own_edges() {
+        use super::{PagerSyncDue, PagerSyncPulses, pager_sync_due};
+
+        assert_eq!(pager_sync_due(quiet_pulses()), PagerSyncDue::default());
+
+        // Native facts refresh alone never forces a relayout.
+        for dirty in [
+            PagerSyncPulses {
+                native_dirty: true,
+                ..quiet_pulses()
+            },
+            PagerSyncPulses {
+                taskbar_dirty: true,
+                ..quiet_pulses()
+            },
+            PagerSyncPulses {
+                topology_due: true,
+                ..quiet_pulses()
+            },
+        ] {
+            let due = pager_sync_due(dirty);
+            assert!(due.native, "dirty native edge must refresh: {dirty:?}");
+            assert!(!due.gate && !due.present, "facts alone must not repaint");
+        }
+        // A gate edge alone evaluates the gate but does not repaint.
+        let gate = pager_sync_due(PagerSyncPulses {
+            gate_dirty: true,
+            ..quiet_pulses()
+        });
+        assert!(gate.gate && !gate.native && !gate.present);
+        // Content/completion pulses repaint without any native read.
+        for present in [
+            PagerSyncPulses {
+                rev_changed: true,
+                ..quiet_pulses()
+            },
+            PagerSyncPulses {
+                present_dirty: true,
+                ..quiet_pulses()
+            },
+            PagerSyncPulses {
+                icons_pending: true,
+                ..quiet_pulses()
+            },
+            PagerSyncPulses {
+                maintenance_due: true,
+                ..quiet_pulses()
+            },
+        ] {
+            let due = pager_sync_due(present);
+            assert!(due.present && !due.native && !due.gate);
+        }
+        // Safety verdicts never read or paint. A suspend transition still
+        // consumes its gate edge to hide the strips from the known verdict.
+        let parked = pager_sync_due(PagerSyncPulses {
+            suspended: true,
+            native_dirty: true,
+            present_dirty: true,
+            ..quiet_pulses()
+        });
+        assert_eq!(parked, PagerSyncDue::default());
+        let parked_gate = pager_sync_due(PagerSyncPulses {
+            suspended: true,
+            gate_dirty: true,
+            ..quiet_pulses()
+        });
+        assert!(parked_gate.gate && !parked_gate.native && !parked_gate.present);
+        let disabled = pager_sync_due(PagerSyncPulses {
+            enabled: false,
+            native_dirty: true,
+            present_dirty: true,
+            gate_dirty: true,
+            ..quiet_pulses()
+        });
+        assert!(disabled.gate && !disabled.native && !disabled.present);
+        let elevated = pager_sync_due(PagerSyncPulses {
+            suppressed: true,
+            native_dirty: true,
+            present_dirty: true,
+            ..quiet_pulses()
+        });
+        assert_eq!(elevated, PagerSyncDue::default());
+    }
+
+    #[test]
+    fn unknown_facts_suppression_retries_native_recovery_without_spinning() {
+        use super::{PagerSyncPulses, pager_sync_due};
+
+        // Late Explorer: TaskbarCreated sets the taskbar dirty edge. While
+        // `unknown-facts` suppressed, that edge must still reach the native
+        // primary read (the only way the missing fact can be recovered).
+        let rediscovered = pager_sync_due(PagerSyncPulses {
+            suppressed: true,
+            fact_deficient: true,
+            taskbar_dirty: true,
+            ..quiet_pulses()
+        });
+        assert!(
+            rediscovered.native,
+            "a missing primary fact must be refreshable while unknown-facts"
+        );
+        assert!(
+            !rediscovered.present,
+            "nothing presents before the gate re-proves"
+        );
+        // A foreground/gate edge also proves the missing fact re-check worth
+        // one bounded read; unrelated presentation/icon pulses must not.
+        let gate_recovery = pager_sync_due(PagerSyncPulses {
+            suppressed: true,
+            fact_deficient: true,
+            gate_dirty: true,
+            ..quiet_pulses()
+        });
+        assert!(gate_recovery.native && gate_recovery.gate && !gate_recovery.present);
+        let unrelated = pager_sync_due(PagerSyncPulses {
+            suppressed: true,
+            fact_deficient: true,
+            present_dirty: true,
+            icons_pending: true,
+            maintenance_due: true,
+            overlay_retry_due: true,
+            icon_retry_due: true,
+            ..quiet_pulses()
+        });
+        assert!(!unrelated.native && !unrelated.gate && !unrelated.present);
+        // A safety suppression keeps native reads blocked even when dirty.
+        let safety = pager_sync_due(PagerSyncPulses {
+            suppressed: true,
+            fact_deficient: false,
+            taskbar_dirty: true,
+            ..quiet_pulses()
+        });
+        assert!(!safety.native && !safety.present);
+    }
+
+    #[test]
+    fn stale_revision_with_absent_overlays_waits_for_the_creation_retry() {
+        let mut state = test_state();
+        let now = std::time::Instant::now();
+        // No applied reply: a remembered revision is permanently stale, so
+        // only the retry gate can keep the owner out of a zero-timeout spin.
+        state.pager_suppress_last = None;
+        state.pager_overlays = None;
+        state.pager_native_dirty = false;
+        state.pager_taskbar_dirty = false;
+        state.pager_gate_dirty = false;
+        state.pager_present_dirty = false;
+        state.pager_areas_fp = super::areas_fingerprint(&[]);
+        state.pager_presented_rev = Some(7);
+        state.pager_retry_at = Some(now + std::time::Duration::from_secs(5));
+        assert!(
+            !super::pager_sync_pending(&state, &[], now),
+            "a scheduled creation retry must hold the wait, not stage a turn"
+        );
+        state.pager_retry_at = Some(now);
+        assert!(
+            super::pager_sync_pending(&state, &[], now),
+            "a due creation retry must stage the attempt"
+        );
+    }
+
+    #[test]
+    fn observation_pass_sweeps_exited_observed_processes() {
+        use super::observe::{
+            cached_observed_pids, clear_observed_process_cache, inject_observed_process,
+            inject_observed_window_pid, window_identity,
+        };
+        let (mut state, me, fulls) = suppress_diag_rig();
+        clear_observed_process_cache();
+        inject_observed_window_pid(0x77, 6161);
+        let pin = inject_observed_process(
+            6161,
+            crate::model::ProcessIdentity {
+                pid: 6161,
+                process_creation: "sweep-pass".to_owned(),
+                user_sid: me.user_sid.clone(),
+                session_id: me.session_id,
+                exe_path: "C:\\sweep.exe".to_owned(),
+            },
+            true,
+            Ok(0x2000),
+        );
+        assert!(window_identity(0x77usize as *mut core::ffi::c_void, 0x77, &me).is_some());
+        assert_eq!(cached_observed_pids(), vec![6161]);
+        pin.kill();
+        inject_pending_observe(Vec::new(), Vec::new(), false);
+        let mut skipped = Vec::new();
+        let mut retained = Vec::new();
+        assert!(
+            state
+                .observe(&me, &fulls, &mut skipped, &mut retained)
+                .is_some()
+        );
+        assert!(
+            cached_observed_pids().is_empty(),
+            "the observation pass must evict exited process pins"
+        );
+        clear_observed_process_cache();
         clear_pending_seams();
     }
 

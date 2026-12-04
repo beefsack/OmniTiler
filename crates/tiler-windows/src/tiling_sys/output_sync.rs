@@ -150,6 +150,7 @@ fn classify_pager_elevated(
     pid: u32,
     open_ok: bool,
     integrity: Option<std::result::Result<u32, ()>>,
+    opened: &'static str,
 ) -> ElevatedFacts {
     let facts = |elevated: bool,
                  detail: &'static str,
@@ -186,32 +187,65 @@ fn classify_pager_elevated(
         None => facts(
             true,
             "integrity-read-failed",
-            "opened",
+            opened,
             "read-failed",
             "unknown",
         ),
-        Some(Ok(rid)) if is_pager_elevated_rid(rid) => facts(
-            true,
-            "above-medium",
-            "opened",
-            "ok",
-            integrity_category(rid),
-        ),
+        Some(Ok(rid)) if is_pager_elevated_rid(rid) => {
+            facts(true, "above-medium", opened, "ok", integrity_category(rid))
+        }
         Some(Ok(rid)) => facts(
             false,
             "medium-or-below",
-            "opened",
+            opened,
             "ok",
             integrity_category(rid),
         ),
         Some(Err(())) => facts(
             true,
             "integrity-read-failed",
-            "opened",
+            opened,
             "read-failed",
             "unknown",
         ),
     }
+}
+
+/// Bound (one entry) owner cache for the pager elevation probe: the
+/// query-limited handle opened for the current foreground. The handle pins
+/// its process creation, so a reused PID can never inherit the cached open;
+/// every reuse re-checks strict liveness and re-reads integrity, so an
+/// integrity transition or unreadable read is never cached as authorized.
+/// The entry is dropped whenever the foreground identity changes, a skip
+/// leg is taken, or the handle no longer strictly proves liveness.
+#[derive(Default)]
+pub(super) struct PagerElevationCache {
+    entry: Option<PagerElevationEntry>,
+}
+
+struct PagerElevationEntry {
+    foreground: u64,
+    pid: u32,
+    held: HeldProcess,
+}
+
+impl PagerElevationCache {
+    /// Drop the pinned foreground handle (skip/suppression transitions).
+    pub(super) fn clear(&mut self) {
+        self.entry = None;
+    }
+}
+
+/// Pure reuse predicate: the cached open serves only the exact same
+/// foreground identity whose handle still strictly proves the process alive.
+fn elevation_entry_reusable(
+    entry_foreground: u64,
+    entry_pid: u32,
+    foreground: u64,
+    pid: u32,
+    live: std::result::Result<bool, crate::native::IdentityError>,
+) -> bool {
+    entry_foreground == foreground && entry_pid == pid && live.ok() == Some(true)
 }
 
 /// True when the foreground window's process is not medium integrity:
@@ -289,14 +323,22 @@ pub(super) fn foreground_elevated_detailed(me: &ProcessIdentity) -> ElevatedFact
 /// [`foreground_pager_elevated_detailed`] for the honest sub-outcomes.
 /// Tiling dispatch keeps [`foreground_elevated`] (medium-only) deliberately.
 #[cfg(test)]
-pub(super) fn foreground_pager_elevated(me: &ProcessIdentity) -> bool {
-    foreground_pager_elevated_detailed(me).elevated
+pub(super) fn foreground_pager_elevated(
+    me: &ProcessIdentity,
+    cache: &mut PagerElevationCache,
+) -> bool {
+    foreground_pager_elevated_detailed(me, cache).elevated
 }
 
 /// Pager elevation bool plus honest sub-outcomes over one native capture.
 /// Same skip/fail-closed legs as [`foreground_elevated_detailed`]; only the
-/// read-RID leg uses [`is_pager_elevated_rid`].
-pub(super) fn foreground_pager_elevated_detailed(me: &ProcessIdentity) -> ElevatedFacts {
+/// read-RID leg uses [`is_pager_elevated_rid`]. The caller-owned cache may
+/// reuse the pinned foreground handle across calls on the same foreground
+/// identity; every reuse re-checks liveness and re-reads integrity.
+pub(super) fn foreground_pager_elevated_detailed(
+    me: &ProcessIdentity,
+    cache: &mut PagerElevationCache,
+) -> ElevatedFacts {
     #[cfg(test)]
     if let Some(elevated) = INJECTED_ELEVATED_SEQ.with(|slot| slot.borrow_mut().pop_front()) {
         let _ = me;
@@ -331,26 +373,46 @@ pub(super) fn foreground_pager_elevated_detailed(me: &ProcessIdentity) -> Elevat
             script.pid,
             script.open_ok,
             script.integrity,
+            "opened",
         );
     }
     let foreground = crate::ffi::foreground_window();
     if foreground == 0 {
-        return classify_pager_elevated(me.pid, foreground, 0, false, None);
+        cache.clear();
+        return classify_pager_elevated(me.pid, foreground, 0, false, None, "opened");
     }
     let pid = crate::ffi::window_pid(foreground);
     if pid == 0 || pid == me.pid {
-        return classify_pager_elevated(me.pid, foreground, pid, false, None);
+        cache.clear();
+        return classify_pager_elevated(me.pid, foreground, pid, false, None, "opened");
     }
+    if let Some(entry) = cache.entry.as_ref() {
+        let live = entry.held.liveness();
+        if elevation_entry_reusable(entry.foreground, entry.pid, foreground, pid, live) {
+            let integrity = entry.held.integrity().map_err(|_| ());
+            return classify_pager_elevated(
+                me.pid,
+                foreground,
+                pid,
+                true,
+                Some(integrity),
+                "cached",
+            );
+        }
+    }
+    // A failed open or a changed foreground identity never keeps the old
+    // handle: the next probe opens fresh and fails closed until it can.
+    cache.clear();
     let Ok(held) = HeldProcess::open(pid) else {
-        return classify_pager_elevated(me.pid, foreground, pid, false, None);
+        return classify_pager_elevated(me.pid, foreground, pid, false, None, "opened");
     };
-    classify_pager_elevated(
-        me.pid,
+    let integrity = held.integrity().map_err(|_| ());
+    cache.entry = Some(PagerElevationEntry {
         foreground,
         pid,
-        true,
-        Some(held.integrity().map_err(|_| ())),
-    )
+        held,
+    });
+    classify_pager_elevated(me.pid, foreground, pid, true, Some(integrity), "opened")
 }
 
 /// Actual-foreground hidden member selects its workspace. Only a real

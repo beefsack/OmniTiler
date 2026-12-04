@@ -208,7 +208,7 @@ impl WorldOwner {
     }
 
     /// Stage the next report's witness fields from their live sources: the
-    /// loop-thread Raw Input generation (`None` when uninstalled) and the
+    /// live Raw Input generation (`None` while unregistered) and the
     /// generation-scoped exact warp spend. Called before every dispatch; a
     /// test may script both through [`Self::script_report_witness`] instead
     /// of touching the OS.

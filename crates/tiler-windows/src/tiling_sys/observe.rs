@@ -1130,27 +1130,145 @@ pub(super) fn class_of(hwnd: HWND) -> String {
     crate::ffi::class_name(hwnd as usize as u64)
 }
 
+/// Bound on cached observed process facts. One entry per live foreign
+/// process; dead entries are swept every observation pass, so a long session
+/// touching many short-lived apps stays bounded.
+const OBSERVED_PROCESS_CACHE_CAP: usize = 64;
+
+/// One held query-limited handle with the two reads that stay fresh per
+/// observation. The handle pins the process creation for its whole lifetime,
+/// so facts keyed by PID can never outlive their process and a recycled PID
+/// must open a new handle before it can be observed.
+type IdentityResult<T> = std::result::Result<T, crate::native::IdentityError>;
+
+trait ProcessPin {
+    fn integrity(&self) -> IdentityResult<u32>;
+    fn liveness(&self) -> IdentityResult<bool>;
+}
+
+impl ProcessPin for HeldProcess {
+    fn integrity(&self) -> IdentityResult<u32> {
+        HeldProcess::integrity(self)
+    }
+
+    fn liveness(&self) -> IdentityResult<bool> {
+        HeldProcess::liveness(self)
+    }
+}
+
+/// Facts that are immutable inside one pinned process lifetime: creation
+/// key, user SID, session id, and image path. Integrity stays a live token
+/// read, and the per-HWND lifetime tag is read from the window itself on
+/// every observation.
+struct CachedObservedProcess {
+    pid: u32,
+    identity: crate::model::ProcessIdentity,
+    pin: Box<dyn ProcessPin>,
+}
+
+thread_local! {
+    static OBSERVED_PROCESSES: std::cell::RefCell<Vec<CachedObservedProcess>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Read the live HWND owner PID (test seam first, then the production read).
+fn live_window_pid(hwnd_u64: u64) -> u32 {
+    #[cfg(test)]
+    if let Some(pid) = TEST_WINDOW_PIDS.with(|pids| pids.borrow().get(&hwnd_u64).copied()) {
+        return pid;
+    }
+    crate::ffi::window_pid(hwnd_u64)
+}
+
+/// Open one observed process pin. Test-only seam scripts the open outcome so
+/// cache reuse and invalidation are provable without native processes; the
+/// production path is the existing [`HeldProcess`] open plus identity read.
+fn open_observed_process(pid: u32) -> Option<(Box<dyn ProcessPin>, crate::model::ProcessIdentity)> {
+    #[cfg(test)]
+    {
+        TEST_PROCESS_OPENS.with(|count| count.set(count.get().saturating_add(1)));
+        if let Some(script) = TEST_PROCESS_SCRIPTS.with(|scripts| {
+            scripts
+                .borrow_mut()
+                .get_mut(&pid)
+                .and_then(std::collections::VecDeque::pop_front)
+        }) {
+            return Some((Box::new(script.pin), script.identity));
+        }
+    }
+    let held = HeldProcess::open(pid).ok()?;
+    let identity = held.identity().ok()?;
+    Some((Box::new(held), identity))
+}
+
+/// Resolve one process's observable facts, reusing the pinned handle only
+/// while it strictly proves the same live process. Integrity is re-read on
+/// every reuse; a denied or unreadable read is never cached as admitted and
+/// the next observation retries it.
+fn observed_process_facts(pid: u32) -> Option<(crate::model::ProcessIdentity, u32)> {
+    OBSERVED_PROCESSES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let mut reused = None;
+        if let Some(index) = cache.iter().position(|entry| entry.pid == pid) {
+            if cache[index].pin.liveness().ok() == Some(true) {
+                reused = Some(index);
+            } else {
+                // Exited or unreadable: the pinned object no longer proves
+                // this PID's current creation, so drop it before reopening.
+                cache.remove(index);
+            }
+        }
+        if let Some(index) = reused {
+            let integrity = cache[index].pin.integrity().ok()?;
+            return Some((cache[index].identity.clone(), integrity));
+        }
+        let (pin, identity) = open_observed_process(pid)?;
+        let integrity = pin.integrity().ok()?;
+        let entry = CachedObservedProcess {
+            pid,
+            identity: identity.clone(),
+            pin,
+        };
+        if cache.len() >= OBSERVED_PROCESS_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(entry);
+        Some((identity, integrity))
+    })
+}
+
+/// Drop every cached process whose held handle no longer proves it alive.
+/// Runs once at each observation pass so exited apps never keep their process
+/// object (and query handle) pinned across the rest of the session. Eviction
+/// is not a death inference: an unreadable liveness read drops the cache
+/// entry and the next observation reopens fail-closed.
+pub(super) fn sweep_observed_processes() {
+    OBSERVED_PROCESSES.with(|cache| {
+        cache
+            .borrow_mut()
+            .retain(|entry| entry.pin.liveness().ok() == Some(true));
+    });
+}
+
 pub(super) fn window_identity(
     hwnd: HWND,
     hwnd_u64: u64,
     me: &ProcessIdentity,
 ) -> Option<ObservedTarget> {
-    let pid = crate::ffi::window_pid(hwnd as usize as u64);
+    let pid = live_window_pid(hwnd as usize as u64);
     // The owner never tiles its own process. Its separate-process Settings
     // UI (same executable, settings class) is an ordinary slotless member
     // via the dialog gate below, not here.
     if pid == 0 || pid == me.pid {
         return None;
     }
-    let held = HeldProcess::open(pid).ok()?;
-    let ident = held.identity().ok()?;
+    let (ident, rid) = observed_process_facts(pid)?;
     if ident.pid != pid {
         return None;
     }
     if ident.user_sid != me.user_sid || ident.session_id != me.session_id {
         return None;
     }
-    let rid = held.integrity().ok()?;
     if !is_medium_rid(rid) {
         return None;
     }
@@ -1163,6 +1281,121 @@ pub(super) fn window_identity(
         session_id: ident.session_id,
         tag: owned_tag(hwnd),
     })
+}
+
+#[cfg(test)]
+struct TestOpenScript {
+    identity: crate::model::ProcessIdentity,
+    pin: TestProcessPin,
+}
+
+#[cfg(test)]
+struct TestProcessPin {
+    alive: std::rc::Rc<std::cell::Cell<bool>>,
+    integrity: std::rc::Rc<std::cell::Cell<Option<std::result::Result<u32, ()>>>>,
+}
+
+#[cfg(test)]
+impl ProcessPin for TestProcessPin {
+    fn integrity(&self) -> IdentityResult<u32> {
+        match self.integrity.get() {
+            Some(Ok(rid)) => Ok(rid),
+            Some(Err(())) | None => Err(crate::native::IdentityError::Absent),
+        }
+    }
+
+    fn liveness(&self) -> IdentityResult<bool> {
+        Ok(self.alive.get())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WINDOW_PIDS: std::cell::RefCell<std::collections::HashMap<u64, u32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TEST_PROCESS_SCRIPTS: std::cell::RefCell<
+        std::collections::HashMap<u32, std::collections::VecDeque<TestOpenScript>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static TEST_PROCESS_OPENS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Scripted observed process for one test: the returned control flips
+/// liveness and the integrity read on the exact `HeldProcess` stand-in the
+/// next open (or the cached reuse) reads.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct TestObservedProcess {
+    alive: std::rc::Rc<std::cell::Cell<bool>>,
+    integrity: std::rc::Rc<std::cell::Cell<Option<std::result::Result<u32, ()>>>>,
+}
+
+#[cfg(test)]
+impl TestObservedProcess {
+    pub(super) fn kill(&self) {
+        self.alive.set(false);
+    }
+
+    pub(super) fn set_integrity(&self, integrity: std::result::Result<u32, ()>) {
+        self.integrity.set(Some(integrity));
+    }
+}
+
+/// Script the next observed-process open for `pid`. Each call queues one
+/// handle outcome; an unscripted open falls through to the production path.
+#[cfg(test)]
+pub(super) fn inject_observed_process(
+    pid: u32,
+    identity: crate::model::ProcessIdentity,
+    alive: bool,
+    integrity: std::result::Result<u32, ()>,
+) -> TestObservedProcess {
+    let control = TestObservedProcess {
+        alive: std::rc::Rc::new(std::cell::Cell::new(alive)),
+        integrity: std::rc::Rc::new(std::cell::Cell::new(Some(integrity))),
+    };
+    TEST_PROCESS_SCRIPTS.with(|scripts| {
+        scripts
+            .borrow_mut()
+            .entry(pid)
+            .or_default()
+            .push_back(TestOpenScript {
+                identity,
+                pin: TestProcessPin {
+                    alive: std::rc::Rc::clone(&control.alive),
+                    integrity: std::rc::Rc::clone(&control.integrity),
+                },
+            });
+    });
+    control
+}
+
+/// Script the live HWND owner PID for observation tests.
+#[cfg(test)]
+pub(super) fn inject_observed_window_pid(hwnd: u64, pid: u32) {
+    TEST_WINDOW_PIDS.with(|pids| {
+        pids.borrow_mut().insert(hwnd, pid);
+    });
+}
+
+/// Number of observed-process open attempts in this test thread.
+#[cfg(test)]
+pub(super) fn observed_process_open_count() -> u32 {
+    TEST_PROCESS_OPENS.with(std::cell::Cell::get)
+}
+
+/// Drop all observation-cache fixtures and cached entries for this thread.
+#[cfg(test)]
+pub(super) fn clear_observed_process_cache() {
+    OBSERVED_PROCESSES.with(|cache| cache.borrow_mut().clear());
+    TEST_WINDOW_PIDS.with(|pids| pids.borrow_mut().clear());
+    TEST_PROCESS_SCRIPTS.with(|scripts| scripts.borrow_mut().clear());
+    TEST_PROCESS_OPENS.with(|count| count.set(0));
+}
+
+/// Cached PIDs in this test thread, for sweep assertions.
+#[cfg(test)]
+pub(super) fn cached_observed_pids() -> Vec<u32> {
+    OBSERVED_PROCESSES.with(|cache| cache.borrow().iter().map(|entry| entry.pid).collect())
 }
 
 /// Fresh foreground lifetime for renderer-posted frames: pid/creation plus
@@ -1895,5 +2128,116 @@ mod switch_tests {
         assert_eq!(take_switch_edges().len(), MAX_JOURNEY_QUEUE);
         assert_eq!(take_journey_dropped(), 5);
         clear_switch();
+    }
+}
+
+#[cfg(test)]
+mod observed_process_tests {
+    use super::*;
+
+    const MEDIUM: u32 = 0x2000;
+    const HIGH: u32 = 0x3000;
+
+    fn me() -> crate::model::ProcessIdentity {
+        crate::model::ProcessIdentity {
+            pid: 900,
+            process_creation: "creation-owner".to_owned(),
+            user_sid: "S-1-test".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\owner.exe".to_owned(),
+        }
+    }
+
+    fn app(pid: u32, creation: &str) -> crate::model::ProcessIdentity {
+        crate::model::ProcessIdentity {
+            pid,
+            process_creation: creation.to_owned(),
+            user_sid: "S-1-test".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\app.exe".to_owned(),
+        }
+    }
+
+    fn identity(hwnd: u64) -> Option<ObservedTarget> {
+        window_identity(hwnd as HWND, hwnd, &me())
+    }
+
+    #[test]
+    fn cache_reuses_one_pin_until_liveness_or_creation_says_otherwise() {
+        clear_observed_process_cache();
+        inject_observed_window_pid(0x10, 4242);
+        let first = inject_observed_process(4242, app(4242, "creation-a"), true, Ok(MEDIUM));
+        let observed = identity(0x10).expect("first observation");
+        assert_eq!(observed.process_creation, "creation-a");
+        let repeated = identity(0x10).expect("cached observation");
+        assert_eq!(repeated.process_creation, "creation-a");
+        assert_eq!(
+            observed_process_open_count(),
+            1,
+            "a live pinned process must not reopen on the next observation"
+        );
+
+        // The pinned object died: the cache drops it and the next open sees
+        // the recycled PID as a new creation, never the old facts.
+        first.kill();
+        let recycled = inject_observed_process(4242, app(4242, "creation-b"), true, Ok(MEDIUM));
+        let after = identity(0x10).expect("reopened legacy pid");
+        assert_eq!(after.process_creation, "creation-b");
+        assert_eq!(
+            observed_process_open_count(),
+            2,
+            "a dead pin must be reopened, never trusted"
+        );
+
+        // Integrity is a live read on every reuse: the same pin moving above
+        // medium refuses immediately without another open.
+        recycled.set_integrity(Ok(HIGH));
+        assert!(identity(0x10).is_none(), "elevated must refuse");
+        assert_eq!(
+            observed_process_open_count(),
+            2,
+            "integrity re-read must reuse the pinned handle"
+        );
+        clear_observed_process_cache();
+    }
+
+    #[test]
+    fn denied_integrity_is_never_cached_as_authorized() {
+        clear_observed_process_cache();
+        inject_observed_window_pid(0x20, 5150);
+        let _denied = inject_observed_process(5150, app(5150, "denied"), true, Err(()));
+        assert!(identity(0x20).is_none(), "denied read must fail closed");
+        assert_eq!(observed_process_open_count(), 1);
+        // The next observation retries the open instead of reusing a denied
+        // entry; only a fresh successful read admits the process.
+        let _ok = inject_observed_process(5150, app(5150, "denied"), true, Ok(MEDIUM));
+        assert!(identity(0x20).is_some());
+        assert_eq!(observed_process_open_count(), 2);
+        clear_observed_process_cache();
+    }
+
+    #[test]
+    fn sweep_evicts_exited_pins_before_they_accumulate() {
+        clear_observed_process_cache();
+        inject_observed_window_pid(0x30, 7001);
+        inject_observed_window_pid(0x31, 7002);
+        let exited = inject_observed_process(7001, app(7001, "old"), true, Ok(MEDIUM));
+        let _live = inject_observed_process(7002, app(7002, "live"), true, Ok(MEDIUM));
+        assert!(identity(0x30).is_some());
+        assert!(identity(0x31).is_some());
+        assert_eq!(cached_observed_pids(), vec![7001, 7002]);
+
+        exited.kill();
+        sweep_observed_processes();
+        assert_eq!(
+            cached_observed_pids(),
+            vec![7002],
+            "the exited process must not keep its query handle pinned"
+        );
+        // A later observation of that PID reopens and sees its new creation.
+        let _recycled = inject_observed_process(7001, app(7001, "new"), true, Ok(MEDIUM));
+        let after = identity(0x30).expect("reopened after sweep");
+        assert_eq!(after.process_creation, "new");
+        clear_observed_process_cache();
     }
 }

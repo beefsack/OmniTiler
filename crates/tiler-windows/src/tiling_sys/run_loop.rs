@@ -247,6 +247,11 @@ pub(super) fn run_tile_loop(
         pager_areas_fp: 0,
         pager_primary: None,
         pager_secondaries: Vec::new(),
+        pager_native_dirty: true,
+        pager_gate_dirty: true,
+        pager_present_dirty: true,
+        pager_presented_rev: None,
+        pager_elevation: PagerElevationCache::default(),
         pager_icon_cache: crate::pager_icons::PagerIconCache::new(),
         pager_icon_service: None,
         pager_icon_retry_at: None,
@@ -848,6 +853,29 @@ pub(super) fn run_tile_loop(
         // un-maximize) while overlays stay hidden.
         let (initial_suspend, initial_fg) = suspend_limited(&mut state, me, &fulls);
         let initial_limited = is_limited_fullscreen(&initial_suspend) && initial_fg != 0;
+        // Raw Input source starts in the already-decided suspend mode,
+        // after the initial fullscreen guard but before the initial
+        // reconcile can report pointer activity: a run that starts under a
+        // game never registers, and a run that starts active starts the
+        // side thread before the first wait. Registration is applied
+        // asynchronously on that thread, so the witness can be `None` until
+        // it completes; no later duplicate configure is needed. Proof paths
+        // carry no live settings and never start it.
+        {
+            let (ffc_on, warp_on) = super::run_loop_tick::cursor_modes(&state);
+            state.cursor_wake.configure(
+                ffc_on,
+                warp_on,
+                initial_suspend.veto.block,
+                Instant::now(),
+            );
+            if let Some(diag) = state.cursor_wake.take_diag() {
+                log_json_at(
+                    &log_path,
+                    serde_json::json!({"event":"raw-pointer","op":diag.op,"ok":diag.ok}),
+                );
+            }
+        }
         if initial_suspend.veto.block {
             state.suspended = true;
             super::observe::set_location_snapshot_suspended(true);
@@ -926,7 +954,15 @@ pub(super) fn run_tile_loop(
                 );
             }
             let pre_messages = drain_owner_messages();
-            let staged = pre_messages || hook_edges_pending() || tray_staged_pending(&state, &tray);
+            let staged = pre_messages
+                || hook_edges_pending()
+                || tray_staged_pending(&state, &tray)
+                // Dirty pager work armed by the previous tick (resume,
+                // topology, settings) or by an applied reply revision must
+                // not strand behind an infinite idle wait. The predicate
+                // mirrors the sync gate, so parked/retry states stay idle.
+                || (!proof
+                    && super::pager_host::pager_sync_pending(&state, &areas, Instant::now()));
             // Event-driven wait: infinite at healthy idle; otherwise the
             // minimum over the armed deadlines (retries, restore, gaming,
             // monitor fallback, bounded run, open-gesture sampling,
@@ -996,7 +1032,7 @@ pub(super) fn run_tile_loop(
                 }
                 sel.requested_ms
             };
-            let mut extras = [std::ptr::null_mut(); 4];
+            let mut extras = [std::ptr::null_mut(); 5];
             let mut extra_count: usize = 0;
             if let Some(watch) = ledger_watch.as_ref() {
                 extras[extra_count] = watch.raw();
@@ -1018,6 +1054,15 @@ pub(super) fn run_tile_loop(
                 && let Some(wake) = gaming_wake.as_ref()
             {
                 extras[extra_count] = wake.as_handle().as_raw_handle();
+                extra_count += 1;
+            }
+            // Dedicated focus-follows-cursor notification: one pending wake
+            // at a time, appended as an extra so a signaled handle is a
+            // full-turn `notify` and never replaces input/render wakes.
+            if extra_count < extras.len()
+                && let Some(wake) = state.cursor_wake.owner_event()
+            {
+                extras[extra_count] = wake;
                 extra_count += 1;
             }
             // Trace-only wait-duration sample for early-vs-genuine timeout
@@ -1140,6 +1185,14 @@ pub(super) fn run_tile_loop(
             // (foreground, visibility, taskbar, movesize): only such work
             // owes the post-command observation below.
             let hook_drain_woke = drain.woke;
+            // A foreground identity/geometry edge dirties the pager gate
+            // (fullscreen/elevation may have changed) and the presentation
+            // (focus/geometry attribution). The same pump's intake consumes
+            // both from cached facts; no read happens here.
+            if !proof && drain.pager_edge {
+                state.pager_gate_dirty = true;
+                state.pager_present_dirty = true;
+            }
             let mut woke = drain.woke;
             // Trace-only batch breakdown for the owner-work sample; default
             // runs skip the counting.
@@ -1464,14 +1517,15 @@ pub(super) fn run_tile_loop(
         }
         log_json_at(&log_path, release);
     }
-    // Cursor-motion tap teardown: physically off at graceful stop (process
-    // exit releases it in any case). `Drop` on the state is the backstop
-    // for every other exit path. Never armed on proof paths.
-    state.cursor_wake.shutdown(Instant::now());
+    // Raw Input side-thread teardown: removes the registration, joins the
+    // thread, and reports the final bounded outcome (a failed release
+    // included). `Drop` on the state is the backstop for every other exit
+    // path. Never started on proof paths.
+    state.cursor_wake.shutdown();
     if let Some(diag) = state.cursor_wake.take_diag() {
         log_json_at(
             &log_path,
-            serde_json::json!({"event":"cursor-tap","op":diag.op,"ok":diag.ok}),
+            serde_json::json!({"event":"raw-pointer","op":diag.op,"ok":diag.ok}),
         );
     }
     // Owner tray teardown: graceful stop removes the icon (`NIM_DELETE`

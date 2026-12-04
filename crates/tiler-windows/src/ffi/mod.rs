@@ -21,16 +21,18 @@
 //!   callback contexts owned here.
 //! - [`hooks`]: WinEvent hook install/uninstall plus the single `extern`
 //!   trampoline forwarding to a safe caller-supplied sink.
-//! - [`llhook`]: low-level hook ownership: hook trampolines copy OS
+//! - [`llhook`]: low-level keyboard hook ownership: hook trampolines copy OS
 //!   payloads into safe event structs, then invoke the installing thread's
-//!   policy callback (consume or pass).
+//!   policy callback (consume or pass). No mouse hook exists.
 //! - [`sysparam`]: session-only system-parameter reads/writes.
 //! - [`pump`]: thread message drain, the alertable outer wait, and the
 //!   timer-driven message-loop step.
 //! - [`input`]: cursor position, async key state, tick count, key-pair
-//!   sends, foreground-rights prime.
-//! - [`raw_input`]: mouse Raw Input pointer-activity witness (device or
-//!   injected; the adapter own SetCursorPos excluded) (Q2), with the `WM_INPUT` consume path.
+//!   sends.
+//! - [`raw_input`]: one dedicated Raw Input side thread: the Q2 pointer
+//!   activity witness (device or injected; the adapter's own SetCursorPos
+//!   excluded) and focus-follows-cursor motion wakes with live hit-test
+//!   sampling. Owns its message-only window and registration.
 //! - [`dpi`]: DPI awareness and system metrics.
 //! - [`process`]: process/token/query primitives backing `native.rs`.
 //! - [`shell`]: shell launch verbs.
@@ -95,17 +97,16 @@ pub use hooks::{
 };
 pub use icons::{AppIcon, IconPixels, class_icon, exe_icon, message_icon, render_icon};
 pub use input::{
-    KeyPairSend, async_key_down, cursor_pos, pack_mouse_lparam, prime_foreground_key,
-    send_key_pair, set_cursor_pos, tick_count,
-};
-pub use llhook::{
-    HookVerdict, KeyEvent, MouseHook, SnapKeyHook, WinArrowHook, clear_snapkey_sink,
-    clear_winarrow_sink, install_mouse_hook, install_snapkey_hook, install_winarrow_hook,
-    mouse_move_seq, set_snapkey_sink, set_winarrow_sink, uninstall_mouse_hook,
-    uninstall_snapkey_hook, uninstall_winarrow_hook,
+    KeyPairSend, async_key_down, cursor_pos, pack_mouse_lparam, send_key_pair, set_cursor_pos,
+    tick_count,
 };
 #[cfg(test)]
-pub use llhook::{MOUSE_TEST_LOCK, drive_mouse_move, drive_snapkey, test_hook};
+pub use llhook::drive_snapkey;
+pub use llhook::{
+    HookVerdict, KeyEvent, SnapKeyHook, WinArrowHook, clear_snapkey_sink, clear_winarrow_sink,
+    install_snapkey_hook, install_winarrow_hook, set_snapkey_sink, set_winarrow_sink,
+    uninstall_snapkey_hook, uninstall_winarrow_hook,
+};
 pub use overlay::{
     OverlayClass, create_overlay_window, destroy_overlay, hide_overlay, overlay_alive, place_above,
     place_below, present_layered, present_preview,
@@ -120,13 +121,14 @@ pub use pager::{
     take_stale_hide as take_pager_stale_hide,
 };
 pub use process::{
-    ProcError, ProcessHandle, WaitOutcome, creation_key_of, current_image_path, current_process_id,
-    image_path_of, integrity_rid_current, integrity_rid_of, local_app_data_dir, open_process_with,
-    session_of_pid, terminate_process, user_sid_of, wait_for_object, windows_directory,
+    OwnOpenError, OwnProcessHandle, ProcError, ProcessHandle, creation_key_of, current_image_path,
+    current_process_id, image_path_of, integrity_rid_current, integrity_rid_of, local_app_data_dir,
+    open_own_lifecycle, open_process_query, process_liveness, session_of_pid, user_sid_of,
+    windows_directory,
 };
 pub use pump::{MsgWaitOutcome, TimerMessage, drain_messages, msg_wait, msg_wait_raw};
 pub use pump::{kill_thread_timer, prime_thread_queue, set_thread_timer, wait_timer_message};
-pub use raw_input::pointer_activity;
+pub use raw_input::{RawPointerDiag, RawPointerService, pointer_activity};
 pub use settings_dialog::{DiscardEnd, PreviewEnd, ask_discard, ask_preview, show_info};
 pub use shell::open_url;
 pub use sync::{create_auto_reset_event, event_signaled, signal_event};
@@ -144,7 +146,7 @@ pub use window::{
     current_thread_id, desktop_window, dpi_for_window, extended_frame_bounds, foreground_window,
     get_prop, gui_thread_focus, hit_test_at, is_iconic, is_visible, is_window, is_zoomed,
     move_size_active, owner_of, parent_of, post_close, query_minmax, reapply_frame, remove_prop,
-    seed_minmax_info, set_foreground_window, set_prop, set_topmost, set_window_placement,
+    root_of, seed_minmax_info, set_foreground_window, set_prop, set_topmost, set_window_placement,
     set_window_pos, set_window_pos_after, set_window_pos_detailed, set_window_style,
     set_window_text, shell_window, show_window, show_window_async, show_window_prev_visible,
     take_prop, try_class_name, window_at_point, window_exstyle, window_exstyle_checked, window_pid,

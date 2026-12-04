@@ -1,9 +1,9 @@
 //! Process, token, and known-folder primitives backing `native.rs`.
 //!
-//! Handles are RAII-owned here (`ProcessHandle`, `TokenHandle`); token
-//! buffers, SID strings, and wide-string scratch never leave this file.
-//! Errors mirror the previous mapping vocabulary so `native.rs` keeps its
-//! exact public errors.
+//! Handles are RAII-owned here (`ProcessHandle`, `OwnProcessHandle`,
+//! `TokenHandle`); token buffers, SID strings, and wide-string scratch never
+//! leave this file. Errors mirror the previous mapping vocabulary so
+//! `native.rs` keeps its exact public errors.
 
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -17,8 +17,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
-    PROCESS_NAME_WIN32, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    OpenProcessToken, PROCESS_NAME_WIN32, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_Windows, SHGetKnownFolderPath,
@@ -34,10 +35,23 @@ pub enum ProcError {
     Code(u32),
 }
 
+impl std::fmt::Display for ProcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("absent"),
+            Self::AccessDenied => f.write_str("access-denied"),
+            Self::Code(code) => write!(f, "win32-{code}"),
+        }
+    }
+}
+
 /// Owned process handle; closing is automatic and the raw value never
 /// leaves this module.
 pub struct ProcessHandle {
     raw: HANDLE,
+    /// PID captured at open time; privileged opens reuse it so they can
+    /// never verify one process and then open another.
+    pid: u32,
 }
 
 impl Drop for ProcessHandle {
@@ -77,37 +91,26 @@ fn map_open_error(code: u32) -> ProcError {
     }
 }
 
-pub fn open_process_with(pid: u32, access: u32) -> Result<ProcessHandle, ProcError> {
-    let raw = unsafe { OpenProcess(access, 0, pid) };
+/// The only foreign-process open: query-limited access is hardcoded here,
+/// so no caller can forward additional access bits.
+pub fn open_process_query(pid: u32) -> Result<ProcessHandle, ProcError> {
+    let raw = unsafe {
+        OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
     if raw.is_null() {
         return Err(map_open_error(last_error()));
     }
-    Ok(ProcessHandle { raw })
+    Ok(ProcessHandle { raw, pid })
 }
 
-/// Outcome of a zero-timeout or bounded liveness wait.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WaitOutcome {
-    Signaled,
-    Pending,
-    Failed(u32),
-}
-
-pub fn wait_for_object(handle: &ProcessHandle, timeout_ms: u32) -> WaitOutcome {
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
-    let wait = unsafe { WaitForSingleObject(handle.raw, timeout_ms) };
-    if wait == WAIT_OBJECT_0 {
-        WaitOutcome::Signaled
-    } else if wait == WAIT_FAILED {
-        WaitOutcome::Failed(last_error())
-    } else {
-        WaitOutcome::Pending
-    }
-}
-
-pub fn terminate_process(handle: &ProcessHandle) -> Result<(), ProcError> {
-    let ok = unsafe { TerminateProcess(handle.raw, 1) };
+fn process_liveness_raw(raw: HANDLE) -> Result<bool, ProcError> {
+    const STILL_ACTIVE: u32 = 259;
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(raw, &mut exit_code) };
     if ok == 0 {
         let code = last_error();
         if code == 5 {
@@ -115,7 +118,181 @@ pub fn terminate_process(handle: &ProcessHandle) -> Result<(), ProcError> {
         }
         return Err(ProcError::Code(code));
     }
-    Ok(())
+    Ok(exit_code == STILL_ACTIVE)
+}
+
+/// `GetExitCodeProcess` liveness read; query-limited process access is
+/// sufficient.
+///
+/// Windows returns `STILL_ACTIVE` (259) both for a running process and for a
+/// process that exited with status 259, so the two are indistinguishable.
+/// Foreign-window write guards pair this with live HWND/PID verification
+/// (Windows destroys a process's windows on exit); own-process lifecycles
+/// target this binary, which never exits with 259.
+pub fn process_liveness(handle: &ProcessHandle) -> Result<bool, ProcError> {
+    process_liveness_raw(handle.raw)
+}
+
+/// Why an own-process lifecycle handle was not opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnOpenError {
+    /// The process is absent or already exited.
+    Absent,
+    /// A live process owns this PID, but its creation key is different (PID
+    /// reuse after the expected owner exited).
+    CreationMismatch,
+    /// Verifiably live, but not this product's process (`self`, executable,
+    /// user, session, or integrity).
+    NotOwn(&'static str),
+    AccessDenied,
+    Win32(u32),
+}
+
+impl From<ProcError> for OwnOpenError {
+    fn from(err: ProcError) -> Self {
+        match err {
+            ProcError::Absent => Self::Absent,
+            ProcError::AccessDenied => Self::AccessDenied,
+            ProcError::Code(code) => Self::Win32(code),
+        }
+    }
+}
+
+/// Privileged own-process lifecycle handle (synchronize access, plus
+/// terminate access when requested). Only [`open_own_lifecycle`] constructs
+/// this type, and the raw value never leaves this module.
+pub struct OwnProcessHandle {
+    raw: HANDLE,
+}
+
+impl Drop for OwnProcessHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                CloseHandle(self.raw);
+            }
+        }
+    }
+}
+
+fn wait_signaled(raw: HANDLE, timeout_ms: u32) -> bool {
+    const WAIT_OBJECT_0: u32 = 0;
+    unsafe { WaitForSingleObject(raw, timeout_ms) == WAIT_OBJECT_0 }
+}
+
+impl OwnProcessHandle {
+    /// Event-driven exit wait; `true` only when the process signaled.
+    pub fn wait(&self, timeout_ms: u32) -> bool {
+        wait_signaled(self.raw, timeout_ms)
+    }
+
+    pub fn terminate(&self) -> Result<(), ProcError> {
+        let ok = unsafe { TerminateProcess(self.raw, 1) };
+        if ok == 0 {
+            let code = last_error();
+            if code == 5 {
+                return Err(ProcError::AccessDenied);
+            }
+            return Err(ProcError::Code(code));
+        }
+        Ok(())
+    }
+}
+
+/// Read one identity fact from the held query handle. A read failure on an
+/// already-exited target is absence, never a foreign-identity barrier.
+fn own_query<T>(
+    query: &ProcessHandle,
+    read: impl FnOnce() -> Result<T, ProcError>,
+) -> Result<T, OwnOpenError> {
+    match read() {
+        Ok(value) => Ok(value),
+        Err(err) => match process_liveness_raw(query.raw) {
+            Ok(false) => Err(OwnOpenError::Absent),
+            _ => Err(err.into()),
+        },
+    }
+}
+
+/// Open a privileged lifecycle handle to this product's own process, using
+/// the caller's existing query-limited handle as the pin.
+///
+/// The expected `creation` key binds the exact owner lifetime. The query
+/// handle stays open across the privileged open and the creation-key recheck,
+/// so Windows cannot recycle the PID into a foreign process during that
+/// window. Every identity check reads back from that held handle (never from
+/// caller assertions): same executable, user SID, session, and medium
+/// integrity, and never this process itself. An exited target is
+/// [`OwnOpenError::Absent`], distinct from a live PID reuse
+/// ([`OwnOpenError::CreationMismatch`]).
+pub fn open_own_lifecycle(
+    query: &ProcessHandle,
+    creation: &str,
+    terminate: bool,
+) -> Result<OwnProcessHandle, OwnOpenError> {
+    if query.pid == current_process_id() {
+        return Err(OwnOpenError::NotOwn("self"));
+    }
+    if !process_liveness_raw(query.raw)? {
+        return Err(OwnOpenError::Absent);
+    }
+    if own_query(query, || creation_key_of(query))? != creation {
+        return Err(OwnOpenError::CreationMismatch);
+    }
+    let exe = own_query(query, || image_path_of(query))?;
+    if !crate::lifecycle::exe_paths_equal(&exe, &current_image_path()?) {
+        return Err(OwnOpenError::NotOwn("executable"));
+    }
+    if own_query(query, || user_sid_of(query))? != user_sid_current()? {
+        return Err(OwnOpenError::NotOwn("user"));
+    }
+    if own_query(query, || session_of_pid(query.pid))? != session_of_pid(current_process_id())? {
+        return Err(OwnOpenError::NotOwn("session"));
+    }
+    let rid = own_query(query, || integrity_rid_of(query))?;
+    if !crate::lifecycle::is_medium_rid(rid) {
+        return Err(OwnOpenError::NotOwn("integrity"));
+    }
+    if !process_liveness_raw(query.raw)? {
+        return Err(OwnOpenError::Absent);
+    }
+    // Privileged access is two fixed constant expressions; nothing forwards
+    // an access mask. The caller's query handle stays alive across both
+    // opens and the recheck below.
+    let raw = if terminate {
+        unsafe {
+            OpenProcess(
+                windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION
+                    | windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE
+                    | windows_sys::Win32::System::Threading::PROCESS_TERMINATE,
+                0,
+                query.pid,
+            )
+        }
+    } else {
+        unsafe {
+            OpenProcess(
+                windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION
+                    | windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                0,
+                query.pid,
+            )
+        }
+    };
+    if raw.is_null() {
+        return Err(map_open_error(last_error()).into());
+    }
+    let own = OwnProcessHandle { raw };
+    // Defense in depth: the privileged handle must still be the same process
+    // lifetime (GetProcessTimes needs the query right included above). An
+    // exit observed here is absence, not a foreign-identity barrier.
+    if creation_key_raw(own.raw)? != creation {
+        return Err(OwnOpenError::CreationMismatch);
+    }
+    if !process_liveness_raw(own.raw)? {
+        return Err(OwnOpenError::Absent);
+    }
+    Ok(own)
 }
 
 pub fn current_process_id() -> u32 {
@@ -189,14 +366,25 @@ fn sid_to_string(sid: *mut std::ffi::c_void) -> Result<String, ProcError> {
     Ok(sid)
 }
 
-pub fn user_sid_of(handle: &ProcessHandle) -> Result<String, ProcError> {
-    let token = open_process_token_raw(handle.raw)?;
-    let buf = token_bytes(&token, TokenUser)?;
+fn user_sid_of_token(token: &TokenHandle) -> Result<String, ProcError> {
+    let buf = token_bytes(token, TokenUser)?;
     if buf.len() < std::mem::size_of::<TOKEN_USER>() {
         return Err(ProcError::Code(24));
     }
     let user = unsafe { buf.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
     sid_to_string(user.User.Sid)
+}
+
+pub fn user_sid_of(handle: &ProcessHandle) -> Result<String, ProcError> {
+    let token = open_process_token_raw(handle.raw)?;
+    user_sid_of_token(&token)
+}
+
+/// Current-process user SID via the current-process token (no `OpenProcess`
+/// on self), mirroring [`integrity_rid_current`].
+pub fn user_sid_current() -> Result<String, ProcError> {
+    let token = open_current_process_token().map_err(ProcError::Code)?;
+    user_sid_of_token(&token)
 }
 
 pub fn integrity_rid_of(handle: &ProcessHandle) -> Result<u32, ProcError> {
@@ -243,14 +431,14 @@ fn open_current_process_token() -> Result<TokenHandle, u32> {
     Ok(TokenHandle { raw: token })
 }
 
-pub fn creation_key_of(handle: &ProcessHandle) -> Result<String, ProcError> {
+fn creation_key_raw(raw: HANDLE) -> Result<String, ProcError> {
     let mut creation = std::mem::MaybeUninit::zeroed();
     let mut exit = std::mem::MaybeUninit::zeroed();
     let mut kernel = std::mem::MaybeUninit::zeroed();
     let mut user = std::mem::MaybeUninit::zeroed();
     let ok = unsafe {
         GetProcessTimes(
-            handle.raw,
+            raw,
             creation.as_mut_ptr(),
             exit.as_mut_ptr(),
             kernel.as_mut_ptr(),
@@ -263,6 +451,10 @@ pub fn creation_key_of(handle: &ProcessHandle) -> Result<String, ProcError> {
     let creation = unsafe { creation.assume_init() };
     let combined = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
     Ok(format!("{combined:016x}"))
+}
+
+pub fn creation_key_of(handle: &ProcessHandle) -> Result<String, ProcError> {
+    creation_key_raw(handle.raw)
 }
 
 pub fn image_path_of(handle: &ProcessHandle) -> Result<String, ProcError> {
