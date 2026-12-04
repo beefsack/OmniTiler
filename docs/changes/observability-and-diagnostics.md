@@ -341,9 +341,9 @@ replacement.
 
 Strictly local (zero network calls, zero automatic upload, zero telemetry).
 Backed by one shared safe-Rust implementation in
-`crates/tiler-settings/src/diagnostics.rs` (using pure-Rust `zip` with
-`default-features = false, features = ["deflate"]` / `miniz_oxide` -- MIT
-license, `#![forbid(unsafe_code)]`, verified via `cargo deny --locked`).
+`crates/tiler-settings/src/diagnostics.rs` (MIT `zip` with default features
+off, Deflate through `flate2`/`miniz_oxide`, and `#![forbid(unsafe_code)]` in
+the exporter crate).
 
 ### 4.1 Two Identical Entry Points
 
@@ -363,9 +363,13 @@ license, `#![forbid(unsafe_code)]`, verified via `cargo deny --locked`).
          location (defaulting to Downloads/Desktop) and replaces the action bar
          with `"Saved (<size> KiB)"` + `[Reveal in File Manager]` + `[Copy Path]`.
 2. **CLI (`omnitiler diagnostics`)**:
-   - Available on all 4 OSes (`omnitiler diagnostics [--out <file.zip>] [--redact-apps] [--no-journal]`):
+   - The all-platform contract is `omnitiler diagnostics [--out <path>] [--redact-apps] [--no-journal]`:
      works even if the GUI or tiling daemon has crashed or cannot start,
      printing the saved `.zip` path and included file summary to `stdout`.
+   - **Tentative (2026-12-05), pending user ratification:** the
+     CLI defaults to the current directory and uses the timestamped name
+     above (UTC). `--out` accepts an existing directory or an explicit
+     archive path. It refuses to overwrite an existing file.
 
 ### 4.2 Exact `.zip` Bundle Layout (Schema v1)
 
@@ -398,7 +402,8 @@ Field specifications:
   - `compositor`: e.g., `KWin 6.6.x (Wayland)` / `GNOME Shell 48.x (Wayland)` / `DWM` / `WindowServer`
   - `displays`: array of `{ output_id, logical_w, logical_h, scale_pct, refresh_hz, primary }` (no monitor serial numbers or EDID strings)
   - `daemon_reachable`: `bool`, `active_log_level`: `info` | `debug`, `redact_apps`: `bool`
-  - `files`: array of `{ path, bytes, sha256 }`
+  - `files`: array of `{ path, bytes, sha256 }` for the other entries, measured
+    after scrubbing. The manifest does not list itself.
 - **`health-snapshot.json`**:
   - Direct serialization of `SettingsHostBackend::health_items()` +
     `DaemonHealthSnapshot` (same data rendered in `Settings -> System`,
@@ -417,6 +422,21 @@ Field specifications:
   crashed, export still succeeds with `daemon_reachable: false`, omits
   `world-state-summary.json`, and captures on-disk `daemon.log`, `panic.log`,
   `settings-effective.json`, offline health items, and Linux compositor journal.
+
+**Wave 1 delivery boundary.** The shared library writes the archive. The
+existing Linux command collects approved log tails and can query the local
+planner's allowlisted world summary without starting it. `--no-journal`
+skips the journal query; otherwise only approved KDE/GNOME rows with
+safe structured fields are included. Unknown or unstructured content is
+omitted. Windows/macOS command packaging and native collectors, and the GUI
+entry point, remain host/UI adoption work.
+
+Health and effective settings are omitted until read interfaces exist. The
+command does not read legacy settings, rebuild a world from logs or use a
+write call to infer the live log level. Unavailable optional metadata is
+omitted (e.g. active log level or an uninjected source revision); absent
+display data is reported as `[]`. A reachable planner can still have no
+exportable world summary.
 
 ---
 

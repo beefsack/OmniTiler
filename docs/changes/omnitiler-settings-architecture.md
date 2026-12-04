@@ -212,6 +212,53 @@ Every control falls into one of two unambiguous persistence lanes:
 | **Windows** | `%LOCALAPPDATA%\omnitiler\settings.json` unified JSON v2 (atomic `.tmp` + replace, `revision` monotonic increment, automatic v1 migration, corrupt-file `.corrupt.<ts>.bak` recovery) | Existing `FindFirstChangeNotificationW` directory watch (`run_loop.rs:768`) + `SettingsReload` nudge over control pipe | Owner-restricted named pipe `\\.\pipe\omnitiler-control-<sid>` (user-SID DACL, JSON-lines) | `WH_KEYBOARD_LL` is non-destructive (0 registry shortcut writes); session-only `SPI_SETWINARRANGING` preimage for Mouse Snap; `HKCU\...\Run` autostart toggle; read-only positive-only Xbox/Game Bar status; Inno `[UninstallRun]` calls `omnitiler restore --all` | Tray `Settings` / conflict row spawns `omnitiler-settings.exe` (deletes ~4,000 LOC raw Win32 `settings_ui/` + `ffi/settings_*.rs`) |
 | **macOS** | `~/Library/Application Support/OmniTiler/settings.json` unified JSON v2 (same schema as Windows; auto-migrates legacy `DevSettings` with `.v1.bak` backup) | `SettingsReload` over control Unix socket wakes daemon immediately (replaces startup-only load) | Owner-only (`0600`) Unix socket `~/Library/Caches/com.omnitiler.macos/control.sock` (`LOCAL_PEERCRED` same-UID check, JSON-lines) | `CGEventTap` is non-destructive (0 plist writes); SkyLight Desktop-N SPI backed by `DesktopPreimageFile` v1 (`desktop_shortcuts.rs`); `SMAppService.mainApp` autostart toggle; read-only TCC / Spaces / `mru-spaces` / Stage Manager probes | Menu-bar indicator `Settings...` (`Cmd+,`) spawns `OmniTiler.app/Contents/MacOS/omnitiler-settings` |
 
+#### JSON v2 library scope (Wave 1)
+
+`tiler-settings` is headless. The linked host integrations, daemon wake-up,
+legacy v1/`DevSettings` migrations, first-run UI and in-process host changes
+remain Wave 2. KDE and GNOME do not adopt JSON v2.
+
+- Settled envelope: top-level integer `version: 2` and monotonic unsigned
+  `revision`, plus the [`shortcuts` section](shortcuts-catalog-and-profiles.md#16-serialization-schema-json-v2-gsettings-kconfig).
+  `shortcuts` has `profile`, `conflict_mode`, `primary_modifier` and sparse
+  `overrides` keyed by action token; an absent action inherits, `[]` disables,
+  and a nonempty array supplies ordered canonical chords.
+- **Tentative (2026-12-05), pending user ratification:** split a
+  catalog field ID at dots to obtain its path below the root, keeping hyphens.
+  The resulting sections and leaf keys are:
+
+  | Section/path | Catalog leaf keys (and JSON keys) |
+  | --- | --- |
+  | `gaps` | `inner`, `outer` |
+  | `move` | `same-axis` |
+  | `admission` | `born-maximized`, `fixed-size` |
+  | `migration` | `refill` |
+  | `border` | `enabled`, `width`, `gap`, `radius`, `color`, `use-theme` |
+  | `underlay` | `enabled`, `color`, `extension` |
+  | `drag-preview` | `enabled`, `color` |
+  | `pager.highlight` | `color`, `use-theme` |
+  | `workspace` | `default-tiled`, `mode` |
+  | `output` | `switch-target`, `fresh-placement`, `focus-follows-cursor`, `cursor-warp` |
+
+  Catalog IDs, types and defaults remain owned by `tiler_core::settings_catalog`.
+  Per-app rules, the update-check toggle, and host-only settings are approved
+  capabilities, but their JSON v2 paths and encodings are not approved. No
+  placeholder sections are persisted. Define them with their first real
+  backend consumers; keep OS mutation preimages separate from portable settings.
+- Draft saves use a same-directory temporary file and atomic replacement under
+  the host's single-writer contract. Missing documents start at revision 0;
+  each successful ordinary save increments the persisted revision. Field
+  refusals keep valid siblings and use defaults for missing or refused leaves; an
+  ordinary save of a repaired draft writes a clean document.
+- Live-diff compares effective fields using the catalog's `Timing` and
+  reports stored shortcut changes separately. Neither claims that a running
+  daemon has adopted the change.
+- A corrupt document returns a distinct load error with the path and reason,
+  so callers can run with safe defaults. Merely loading does not overwrite
+  the file. Explicit reset backs up the corrupt original as
+  `settings.json.corrupt.<ts>.bak` before publishing defaults. Unsupported
+  versions are not corruption and are not reset.
+
 ### 2.3 Control IPC Wire Messages (Broker D-Bus & Local Socket/Pipe)
 
 All four platforms expose the same 4 logical control operations between
@@ -333,6 +380,11 @@ pub trait SettingsHostBackend: Send + Sync {
     fn update_check_supported(&self) -> bool; // true on Windows/macOS, false on Linux
 }
 ```
+
+Wave 1 exposes this trait and its typed descriptors in
+[`tiler_settings::host_backend`](../../crates/tiler-settings/src/host_backend.rs).
+The shortcut preview/apply and capture-pause traits are interfaces only;
+adding implementations and the update-check operation is host/UI work.
 
 Example placements via `platform_sections(page)`:
 - `Workspaces`: KDE `PerOutputVirtualDesktops` mismatch callout + `[Open Virtual

@@ -5,9 +5,9 @@
 # Default (CI routine): fully offline. A disposable clone of this repository
 # under mktemp carries a scratch vX.Y.Z tag; npm/cargo are PATH stubs, so
 # there is no network and no full build. Nothing is created, tagged, or
-# modified in the user's repository: the clone carries HEAD plus worktree
-# copies of the two scripts under test, committed and tagged only in the
-# clone, which the EXIT trap removes wholesale.
+# modified in the user's repository: the clone carries HEAD plus the
+# worktree release scripts and settings crate inputs, with scratch commits
+# and tags only in the clone, which the EXIT trap removes wholesale.
 #
 # Real-toolchain integration (network npm ci, cargo vendor, offline
 # self-check build, prebuilt kpackage) is opt-in and runs separately:
@@ -80,8 +80,15 @@ git -C "$CLONE" rm -q --ignore-unmatch -- THIRD-PARTY-NOTICES >/dev/null 2>&1 \
   || { fail "could not drop union notice in clone"; exit 1; }
 cp -- "$ARCHIVE_SCRIPT_SRC" "$KPACKAGE_SCRIPT_SRC" "$CLONE/scripts/" \
   || { fail "could not copy scripts under test into clone"; exit 1; }
+# Keep the release crate/version fixture usable before the workspace addition
+# is committed, while testing the same manifest and source as the worktree.
+cp -- "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" "$CLONE/" \
+  && cp -R -- "$REPO_ROOT/crates/omnitiler/." "$CLONE/crates/omnitiler/" \
+  && cp -R -- "$REPO_ROOT/crates/tiler-settings/." "$CLONE/crates/tiler-settings/" \
+  || { fail "could not copy settings crate inputs into clone"; exit 1; }
 git -C "$CLONE" -c user.email=release-test@local -c user.name=release-test \
-  add scripts/build-source-archive.sh scripts/build-kpackage.sh >/dev/null 2>&1 \
+  add scripts/build-source-archive.sh scripts/build-kpackage.sh Cargo.toml Cargo.lock \
+    crates/omnitiler crates/tiler-settings >/dev/null 2>&1 \
   || { fail "could not stage scripts in clone"; exit 1; }
 if ! git -C "$CLONE" diff --cached --quiet; then
   git -C "$CLONE" -c user.email=release-test@local -c user.name=release-test \
@@ -202,6 +209,8 @@ if [[ -f "$ENTRIES" ]]; then
     "$TOP_DIR/Cargo.toml" "$TOP_DIR/kwin/native-effect/CMakeLists.txt" \
     "$TOP_DIR/crates/tiler-broker/Cargo.toml" \
     "$TOP_DIR/crates/tiler-broker/src/lib.rs" \
+    "$TOP_DIR/crates/tiler-settings/Cargo.toml" \
+    "$TOP_DIR/crates/tiler-settings/src/lib.rs" \
     "$TOP_DIR/crates/tiler-kde-settings-exporter/Cargo.toml" \
     "$TOP_DIR/crates/tiler-kde-settings-exporter/src/main.rs" \
     "$TOP_DIR/kwin/native-effect/generated/kde_settings_descriptors.h" \

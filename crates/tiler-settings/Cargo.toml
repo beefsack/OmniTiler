@@ -1,0 +1,21 @@
+[package]
+name = "tiler-settings"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+tiler-core = { path = "../tiler-core" }
+tiler-log = { path = "../tiler-log" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+getrandom = { version = "0.4", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+time = { version = "0.3", features = ["formatting"] }
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
+# Select the pure-Rust miniz_oxide backend for zip's flate2 dependency.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[lints]
+workspace = true

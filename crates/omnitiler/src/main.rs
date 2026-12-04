@@ -14,6 +14,7 @@ fn main() {
                 omnitiler::tray_endpoint::run().map_err(|error| error.to_string())
             }
             "tray" => Err("tray takes no arguments".to_owned()),
+            "diagnostics" => omnitiler::diagnostics::run(rest),
             command => Err(format!("unknown command: {command}")),
         },
     };
