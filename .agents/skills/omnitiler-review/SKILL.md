@@ -84,7 +84,7 @@ something looks subtle or surprising.
 
 ### F. Repository Records & Governance (`AGENTS.md`, `docs/principles.md#project-records`)
 - **No `docs/changes/archive/`:** Completed `docs/changes/` files are deleted, never archived; Git is the only archive. Cited deleted evidence keeps a one-line summary plus a GitHub permalink pinned to the last commit containing the file.
-- **Decision governance:** Principles, spec behavior, contract shape, and active decisions (`docs/decisions/*.md`) change only with explicit user approval. Check `Status:` amendment dates, stale contradictions across topic files and `docs/spec/functional-spec.md`, and tentative entries in `docs/decisions.md`.
+- **Decision governance:** Principles, spec behavior, contract shape, and active decisions (`docs/decisions/*.md`) change only with explicit user approval; inspect contract and decision diffs line-by-line even when a summary calls them "status-only". Check `Status:` amendment dates, stale contradictions across topic files and `docs/spec/functional-spec.md`, and tentative entries in `docs/decisions.md`.
 - **No leaked local/session data:** Reject local filesystem paths, hostnames, hardware/resource details, or session controls in committed files or commit messages.
 - **Backlog hygiene:** `docs/backlog.md` holds pending work only (one line per item, accurate host-environment tags).
 - **New workspace crates:** Verify notice-enabled targets and non-product roles are declared in `[package.metadata.omnitiler]` per [third-party notices](../../../docs/decisions/development.md#third-party-notices).
@@ -106,10 +106,16 @@ Format the review cleanly for direct handoff:
 5. **Per-Commit Verdict Table:** Commit hash, scope, and `PASS` / `PASS WITH NOTES` / `ISSUE`.
 6. **Decision Recommendations (if applicable):** Table mapping each open question or tentative decision to a recommendation and reason, pending user confirmation.
 
-## 5. Skill Maintenance
+## 5. Skill & Guidance Maintenance
 
 At the end of a review, if you hit a recurring failure mode, blind spot, or
-rubric gap worth capturing, propose a concise, durable update to
-`.agents/skills/omnitiler-review/SKILL.md` for user approval (keep reviews
-read-only by default). Keep the skill lean: record reusable review guidance
-only, never one-off commit history, local paths, or generic learnings lists.
+rubric gap worth capturing, propose a concise, durable update for user approval
+(keep reviews read-only by default). Place each rule once and link from
+elsewhere (`docs/principles.md#project-records`):
+- Review-only verification tactics or audit blind spots belong in
+  `.agents/skills/omnitiler-review/SKILL.md`.
+- Rules that both implementers and reviewers must follow belong in
+  point-of-use documentation, code comments, `AGENTS.md`, or
+  `docs/principles.md` (with `SKILL.md` linking instead of duplicating).
+- Keep the skill lean: record reusable guidance only, never one-off commit
+  history, local paths, or generic learnings lists.

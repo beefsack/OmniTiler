@@ -158,8 +158,10 @@ Durable project trade-off rules, approved by the user.
     draw what core describes; they never decide policy.
   - Core is platform independent and wire-format independent: host differences
     reach core only as platform-neutral capabilities, flags or options, never
-    as platform checks or platform-specific state, and core exchanges typed
-    values while encoding, field names and byte limits belong to transport.
+    as platform checks (compile-time or runtime host-OS enums), hardcoded
+    per-OS tables, OS-specific strings, or platform-specific state, and core
+    exchanges typed values while encoding, field names and byte limits belong
+    to transport.
   - Explicit user commands always reach core regardless of window state
     (fullscreen, game, floating, focus). Input capture may decline a chord only
     for mechanical reasons unrelated to window state (no binding, missing

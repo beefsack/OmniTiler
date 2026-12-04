@@ -2,6 +2,11 @@
 //! Portable tiling model over adapter-normalized integer geometry units.
 //! Adapters convert host coordinates into these units and keep frame insets
 //! outside the core; a core rectangle never encodes host-specific frame insets.
+//!
+//! `tiler-core` is strictly platform-neutral (`docs/principles.md#layering`):
+//! zero OS-specific strings, runtime host-OS enums, hardcoded per-OS tables,
+//! or build-target platform checks. Host differences enter only as
+//! platform-neutral capabilities, flags, or options.
 
 pub mod active_group;
 pub(crate) mod admission;

@@ -61,6 +61,11 @@
 
 ## Repository Records
 
+- Principles, spec behavior, contract shape, and active decisions
+  (`docs/decisions/*.md`) change only with explicit user approval, per
+  [Project Records](docs/principles.md#project-records); do not alter
+  normative obligations or amend active decisions under a status-only or
+  implementation edit without approval.
 - Never record session controls in repository files or commit messages: commit/push permissions, autonomous or supervised modes, agent/model roles and routing, concurrency and approval gates, user availability, or machine-specific resource limits. Record only the work, its evidence, and product decisions. Exception: the standing live-testing posture in [docs/live-kwin-testing.md](docs/live-kwin-testing.md#testing-posture-user-2026-11-15).
 - Put reusable findings in point-of-use documentation or relevant code
   comments; do not create generic learnings files.
