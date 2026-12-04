@@ -24,6 +24,20 @@ function Expect-Throw([scriptblock]$Body, [string]$Needle, [string]$Tag) {
   throw "fault $Tag accepted corrupt evidence"
 }
 
+# Offline foreground seam: the runner reads its only live foreground identity
+# through Get-StressForeground. Shadow it before any checkpoint/focus runs, so
+# no mock path ever queries the live desktop; its synthetic process identity is
+# answered for process reads by the Get-Process shadow further down.
+$script:MockFgReads = 0
+$script:MockFgHwnd = [uint64]0x51570001
+$script:MockFgPid = 424242
+$script:MockFgStart = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+$script:MockFgCreation = ("{0:x16}" -f $script:MockFgStart.ToUniversalTime().ToFileTimeUtc())
+function Get-StressForeground {
+  $script:MockFgReads++
+  return @{ Hwnd = [uint64]$script:MockFgHwnd; ProcessId = [int]$script:MockFgPid }
+}
+
 $aliasOrd = @{ home = 1; away = 2 }
 $mk = { param($op, $extra) $a = @{ op = $op } + $extra; (Get-StressCliArgs $a $aliasOrd) -join " " }
 if ((& $mk "select-workspace" @{ workspace = "away" }) -ne "workspace --select 2") { Fail-Mock "alias map" }
@@ -1330,6 +1344,9 @@ function Get-Process {
     $er = New-Object System.Management.Automation.ErrorRecord((New-Object Exception "No process"), "NoProcessFound", [System.Management.Automation.ErrorCategory]::ObjectNotFound, $Id)
     $PSCmdlet.ThrowTerminatingError($er)
   }
+  if ([int]$Id -eq [int]$script:MockFgPid) {
+    return @{ Id = [int]$Id; Path = "synthetic\tiler-live-fixture.exe"; StartTime = $script:MockFgStart }
+  }
   if ([int]$Id -eq [int]$script:MockSelfPid) {
     return @{ Id = [int]$Id; Path = "$script:MockSelfPath"; StartTime = $script:MockSelfStart }
   }
@@ -2048,8 +2065,8 @@ Remove-Item -LiteralPath $stopLed -Recurse -Force -ErrorAction SilentlyContinue
 # strict synthetic checkpoint, newer pending/corrupt rows refuse before any
 # effect, native lag retries while identity mismatch refuses at once, and
 # wrong tokens never repair. Publication stays untouched (no command-queued
-# steps). win-a rides the real foreground window so the synthetic
-# checkpoint's foreground proof holds without synthetic input.
+# steps). win-a rides the shadowed foreground seam (deterministic synthetic
+# HWND/PID), so the synthetic checkpoint's foreground proof stays offline.
 $script:BsCalls = [System.Collections.ArrayList]@()
 $script:BsLog = ""
 $script:BsPostTick = 20
@@ -2095,12 +2112,8 @@ function New-BsPager([int]$Rev, [int]$Ax, [int]$Bx, [string]$FocusTok) {
     outputs_total = 1; outputs_omitted = 0
   }
 }
-$script:BsFgHwnd = [uint64]([StressNative]::GetForegroundWindow().ToInt64())
-$bsFgPidOut = 0u
-$null = [StressNative]::GetWindowThreadProcessId([StressNative]::GetForegroundWindow(), [ref]$bsFgPidOut)
-$bsFgProc = Microsoft.PowerShell.Management\Get-Process -Id ([int]$bsFgPidOut) -ErrorAction Stop
-$bsFgCreation = ("{0:x16}" -f $bsFgProc.StartTime.ToUniversalTime().ToFileTimeUtc())
-$script:BsFix = @{ pid = [int]$bsFgPidOut; creation = "$bsFgCreation" }
+$script:BsFgHwnd = [uint64]$script:MockFgHwnd
+$script:BsFix = @{ pid = [int]$script:MockFgPid; creation = "$($script:MockFgCreation)" }
 $script:BsHwndOf = @{ 'win-a' = $script:BsFgHwnd; 'win-b' = $script:BsHwndB }
 function Invoke-StressFocus([string]$FixtureExe, [string]$Socket, [string]$Nonce, [string]$Id, $HwndOf, $FixtureState, [int]$TimeoutSec) {
   $null = $script:BsCalls.Add(@{ api = "focus"; id = "$Id" })
@@ -2162,6 +2175,7 @@ Rec-Mock "bootstrap-orchestrator-quiet-exact" @{ ok = $true }
 $script:BsLog = Join-Path $bsRoot "swap.log"
 @(((New-BsApply 7 7 0 400) | ConvertTo-Json -Depth 8 -Compress)) | Set-Content -LiteralPath $script:BsLog -Encoding utf8
 $script:BsCalls.Clear(); $script:BsNativeCalls = 0; $script:BsNativeLag = 0
+$script:MockFgReads = 0
 $script:BsNativeA = @(0, 0, 400, 560); $script:BsNativeB = @(400, 0, 800, 560)
 $bsTopo = New-BsTopo; $bsMark = 1
 $cqBefore = & $cqCount
@@ -2174,6 +2188,7 @@ if ([int]$bsTopo.LastTick -ne 21 -or [int]$bsTopo.Revision -ne 8) { Fail-Mock "s
 if ([int]$bsMark -le 1) { Fail-Mock "swap apply cursor not advanced" }
 if (@($bsTopo.Pending).Count -ne 0) { Fail-Mock "swap queue not drained" }
 if ((& $cqCount) -ne $cqBefore) { Fail-Mock "swap queued case commands" }
+if ([int]$script:MockFgReads -le 0) { Fail-Mock "swap checkpoint bypassed the foreground seam" }
 Rec-Mock "bootstrap-orchestrator-swap" @{ mover = "win-a"; direction = "right" }
 # Newer clean proof supersedes a stale pin: repin, no actuation.
 $script:BsLog = Join-Path $bsRoot "repin.log"

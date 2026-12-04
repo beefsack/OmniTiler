@@ -876,6 +876,16 @@ public static class StressNative {
   Add-Type -TypeDefinition $csharp | Out-Null
 }
 
+function Get-StressForeground {
+  # Single seam for the live foreground identity: the window and its owning
+  # process from one snapshot. Offline callers shadow this function with
+  # deterministic synthetic values, so no mock path queries the live desktop.
+  $fg = [StressNative]::GetForegroundWindow()
+  $procId = 0u
+  $null = [StressNative]::GetWindowThreadProcessId($fg, [ref]$procId)
+  return @{ Hwnd = [uint64]$fg.ToInt64(); ProcessId = [int]$procId }
+}
+
 function Get-StressTitles {
   $found = [System.Collections.ArrayList]@()
   $cb = [StressNative+EnumWindowsProc]{
@@ -1626,11 +1636,9 @@ function Invoke-StressFocus([string]$FixtureExe, [string]$Socket, [string]$Nonce
     if ($snap.Count -eq 1 -and $null -ne $snap[0].snapshot -and $null -ne $snap[0].snapshot.observed) {
       $focused = ($snap[0].snapshot.observed.focused -eq $true)
     }
-    $fg = [StressNative]::GetForegroundWindow()
-    $pidOut = 0u
-    $null = [StressNative]::GetWindowThreadProcessId($fg, [ref]$pidOut)
-    if ($focused -and [uint64]$fg.ToInt64() -eq [uint64]$want -and [int]$pidOut -eq [int]$FixtureState.pid) {
-      $null = Test-StressFixtureProcess ([int]$pidOut) $FixtureState "focus-$Id"
+    $fg = Get-StressForeground
+    if ($focused -and [uint64]$fg.Hwnd -eq [uint64]$want -and [int]$fg.ProcessId -eq [int]$FixtureState.pid) {
+      $null = Test-StressFixtureProcess ([int]$fg.ProcessId) $FixtureState "focus-$Id"
       return
     }
     Start-Sleep -Milliseconds 300
@@ -2232,14 +2240,12 @@ function Invoke-StressCheckpoint($Action, $Case, $AuthoredWork, $Topo, $TokOf, $
           }
         }
       }
-      $fg = [StressNative]::GetForegroundWindow()
-      $fgHwnd = [uint64]$fg.ToInt64()
-      $fp = 0u
-      $null = [StressNative]::GetWindowThreadProcessId($fg, [ref]$fp)
+      $fg = Get-StressForeground
+      $fgHwnd = [uint64]$fg.Hwnd
       if ($null -ne $expected.Foreground) {
         if ($fgHwnd -ne [uint64]$managed[$expected.Foreground]) { Fail-Ws "checkpoint $($Action.name): foreground mismatch" }
-        if ([int]$fp -ne [int]$FixtureState.pid) { Fail-Ws "checkpoint $($Action.name): foreground pid mismatch" }
-        $null = Test-StressFixtureProcess ([int]$fp) $FixtureState "checkpoint-$($Action.name)"
+        if ([int]$fg.ProcessId -ne [int]$FixtureState.pid) { Fail-Ws "checkpoint $($Action.name): foreground pid mismatch" }
+        $null = Test-StressFixtureProcess ([int]$fg.ProcessId) $FixtureState "checkpoint-$($Action.name)"
       }
       $candRev = [int]$ev.revision
       $pr = $Topo.PagerRetained
