@@ -24,6 +24,7 @@ pub(crate) mod seed;
 pub mod session;
 pub mod settings_catalog;
 pub mod settings_state;
+pub mod shortcuts;
 pub mod size_hints;
 pub mod visual;
 pub(crate) mod window_classify;

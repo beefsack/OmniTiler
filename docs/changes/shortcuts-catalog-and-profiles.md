@@ -519,9 +519,9 @@ All chords use canonical `Primary` (`P`), `Shift` (`S`), `Alt` (`A`), `Ctrl`
 | 20 | `ToggleFullscreen` (`toggle-fullscreen`) | `P+F11` `[U: ron:90]` | **`P+F`** `[E: common Hyprland, avoids P+F11]` | **`P+F`** `[U: i3:101, sway:155]` |
 | 21 | `ToggleOrientation` (`toggle-orientation`) | `P+O` `[U: ron:83]` | **`P+J`** `[U: lua:265 togglesplit]` | **`P+E`** `[U: i3:106, sway:152]` |
 | 22 | `ToggleWorkspaceTiling` (`toggle-workspace-tiling`) | `P+Y` `[U: ron:85]` | `P+Y` `[E]` | `P+Y` `[E]` |
-| 23-31 | `WorkspaceSelect1..9` (`workspace-select-1..9`) | `P+1..9` `[U: ron:28-36]` | `P+1..9` `[U: lua:275-277]` | `P+1..9` `[U: i3:141-149, sway:116-124]` |
+| 23-31 | `WorkspaceSelect1..9` (`workspace-select-1..9`) | `P+1..9` `[U: ron:28-36]` | `P+1..9` `[U: lua:277]` | `P+1..9` `[U: i3:141-149, sway:116-124]` |
 | 32 | `WorkspaceSelectTrailing` (`workspace-select-0`) | `P+0` `[U: ron:37 LastWorkspace]` | `P+0` `[U/N: lua:276 ws 10]` | `P+0` `[U/N: i3:150, sway:125 ws 10]` |
-| 33-41 | `WorkspaceSend1..9` (`workspace-send-1..9`) | `P+S+1..9` `[U: ron:38-46]` | `P+S+1..9` `[U: lua:275-278]` | `P+S+1..9` `[U: i3:153-161, sway:127-135]` |
+| 33-41 | `WorkspaceSend1..9` (`workspace-send-1..9`) | `P+S+1..9` `[U: ron:38-46]` | `P+S+1..9` `[U: lua:278]` | `P+S+1..9` `[U: i3:153-161, sway:127-135]` |
 | 42 | `WorkspaceSendTrailing` (`workspace-send-0`) | `P+S+0` `[U: ron:47 MoveToLastWorkspace]` | `P+S+0` `[U/N: lua:278 ws 10]` | `P+S+0` `[U/N: i3:162, sway:136 ws 10]` |
 | 43 | `WorkspacePrevious` (`workspace-previous`) | `P+C+Tab` `[E]` | `P+C+Tab` `[E]` | `P+C+Tab` `[E]` |
 | 44 | `WorkspaceSelectPrev` (`workspace-select-prev`) | `P+C+H`, `P+C+K`, `P+C+Left`, `P+C+Up` `[U: ron:49,51,53,55]` | `P+C+Left`, `P+C+Up` `[E]` | `P+C+H`, `P+C+K`, `P+C+Left`, `P+C+Up` `[E]` |
@@ -532,8 +532,8 @@ All chords use canonical `Primary` (`P`), `Shift` (`S`), `Alt` (`A`), `Ctrl`
 | 49 | `SendOutputDown` (`send-output-down`) | `P+C+A+J`, `P+C+A+Down` `[E]` | `P+C+A+Down` `[E]` | `P+C+A+J`, `P+C+A+Down` `[E]` |
 | 50 | `SendOutputUp` (`send-output-up`) | `P+C+A+K`, `P+C+A+Up` `[E]` | `P+C+A+Up` `[E]` | `P+C+A+K`, `P+C+A+Up` `[E]` |
 | 51 | `SendOutputRight` (`send-output-right`) | `P+C+A+L`, `P+C+A+Right` `[E]` | `P+C+A+Right` `[E]` | `P+C+A+L`, `P+C+A+Right` `[E]` |
-| 52 | `LaunchBrowser` (`launch-browser`) | `P+B` `[U: ron:100]` *(host-gated)* | `P+B` `[E]` *(host-gated)* | `P+B` `[E: sway:146 uses B for splith]` *(host-gated)* |
-| 53 | `LaunchTerminal` (`launch-terminal`) | `P+T` `[U: ron:103]` *(host-gated)* | **`P+Q`** `[U: lua:257, DefaultConfig.hpp:17]` *(host-gated)* | **`P+Return`** `[U: i3:56, sway:68]` *(host-gated)* |
+| 52 | `LaunchBrowser` (`launch-browser`) | `P+B` `[U: ron:100]` *(host-gated)* | `P+B` `[E]` *(host-gated)* | `P+B` `[E: sway:145 uses B for splith]` *(host-gated)* |
+| 53 | `LaunchTerminal` (`launch-terminal`) | `P+T` `[U: ron:103]` *(host-gated)* | **`P+Q`** `[U: lua:257, DefaultConfig.hpp:17]` *(host-gated)* | **`P+Return`** `[U: i3:57, sway:68]` *(host-gated)* |
 
 #### Advanced Actions Table (20 Actions, Unbound `[]` in All Profiles)
 
