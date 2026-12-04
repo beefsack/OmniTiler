@@ -840,7 +840,6 @@ def isolate(text):
   )
   text = text.replace('bash "$REPO_ROOT/scripts/start-test.sh"', 'bash "$START_TEST_BIN"')
   text = text.replace('bash "$REPO_ROOT/scripts/dogfood-install.sh"', 'bash "$DOGFOOD_BIN"')
-  text = text.replace('/tmp/omnitiler-planner-dev.XXXXXX.log', '$RUNTIME_DIR/omnitiler-planner-dev.XXXXXX.log')
   text = text.replace(
     'for _ in $(seq 1 50); do [[ -d "$PROC_ROOT/$RECORDED_PID" ]] || break; sleep 0.2; done',
     'for _ in $(seq 1 50); do kill -0 "$RECORDED_PID" 2>/dev/null || break; sleep 0.2; done',
@@ -1055,10 +1054,11 @@ EOF
   chmod +x "$jwork/fake-start.sh" "$jwork/fake-dogfood.sh"
 
   jreset() {
-    rm -rf "$jwork/state" "$jwork/proc" "$jwork/runtime"
-    mkdir -p "$jwork/state" "$jwork/proc" "$jwork/runtime" "$jwork/fake-kwin/contents/code"
+    rm -rf "$jwork/state" "$jwork/proc" "$jwork/runtime" "$jwork/xdg-state"
+    mkdir -p "$jwork/state" "$jwork/proc" "$jwork/runtime" "$jwork/xdg-state/omnitiler/logs" "$jwork/fake-kwin/contents/code"
     : > "$jwork/calls.log"
     : > "$OUTPUT"
+    : > "$jwork/xdg-state/omnitiler/logs/broker.log"
     printf 'false\n' > "$jwork/state/loaded"
     printf 'true\n' > "$jwork/state/border-supported"
     printf 'false\n' > "$jwork/state/border-loaded"
@@ -1081,6 +1081,7 @@ EOF
     export CARGO_BIN="$jwork/fake-store/hash-cargo/bin/cargo"
     export CMAKE_BIN="$jwork/fake-store/hash-cmake/bin/cmake"
     export XDG_RUNTIME_DIR="$jwork/runtime"
+    export XDG_STATE_HOME="$jwork/xdg-state"
     export XDG_CURRENT_DESKTOP=KDE
     export DEV_LOOP_START_TEST="$jwork/fake-start.sh"
     export DEV_LOOP_DOGFOOD="$jwork/fake-dogfood.sh"

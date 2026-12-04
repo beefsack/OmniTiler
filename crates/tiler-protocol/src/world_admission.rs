@@ -599,6 +599,7 @@ mod tests {
             clock: 1,
             gesture_assoc: None,
             gesture_settled_assoc: None,
+            inline_results: None,
         };
         let bound_err =
             write_bound_reply_v4(&bad, None, &bind).expect_err("bound writer still validates");

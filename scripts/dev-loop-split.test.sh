@@ -451,7 +451,6 @@ def isolate(text):
   )
   text = text.replace('bash "$REPO_ROOT/scripts/start-test.sh"', 'bash "$START_TEST_BIN"')
   text = text.replace('bash "$REPO_ROOT/scripts/dogfood-install.sh"', 'bash "$DOGFOOD_BIN"')
-  text = text.replace('/tmp/omnitiler-planner-dev.XXXXXX.log', '$RUNTIME_DIR/omnitiler-planner-dev.XXXXXX.log')
   text = text.replace(
     'for _ in $(seq 1 50); do [[ -d "$PROC_ROOT/$RECORDED_PID" ]] || break; sleep 0.2; done',
     'for _ in $(seq 1 50); do kill -0 "$RECORDED_PID" 2>/dev/null || break; sleep 0.2; done',
@@ -483,10 +482,11 @@ PYEOF
 }
 
 reset_state() {
-  rm -rf "$WORK/state" "$WORK/proc" "$WORK/runtime" "$WORK/fakebin" "$WORK/fake-kwin" "$WORK/fake-native-source" "$WORK/fake-native-build" "$WORK/fake-native-stage" "$WORK/fake-target" "$WORK/fake-kwin-cmake"
-  mkdir -p "$WORK/state" "$WORK/proc" "$WORK/runtime" "$WORK/fake-kwin/contents/code" "$WORK/fake-native-source" "$WORK/fake-native-build" "$WORK/fake-target" "$WORK/fake-kwin-cmake"
+  rm -rf "$WORK/state" "$WORK/proc" "$WORK/runtime" "$WORK/xdg-state" "$WORK/home" "$WORK/fakebin" "$WORK/fake-kwin" "$WORK/fake-native-source" "$WORK/fake-native-build" "$WORK/fake-native-stage" "$WORK/fake-target" "$WORK/fake-kwin-cmake"
+  mkdir -p "$WORK/state" "$WORK/proc" "$WORK/runtime" "$WORK/xdg-state/omnitiler/logs" "$WORK/fake-kwin/contents/code" "$WORK/fake-native-source" "$WORK/fake-native-build" "$WORK/fake-target" "$WORK/fake-kwin-cmake"
   : > "$WORK/calls.log"
   : > "$OUTPUT"
+  : > "$WORK/xdg-state/omnitiler/logs/broker.log"
   printf 'false\n' > "$WORK/state/loaded"
   printf 'true\n' > "$WORK/state/effect-border-supported"
   printf 'false\n' > "$WORK/state/effect-border-loaded"
@@ -513,6 +513,7 @@ reset_state() {
   export CARGO_BIN="$WORK/fake-store/hash-cargo/bin/cargo"
   export CMAKE_BIN="$WORK/fake-store/hash-cmake/bin/cmake"
   export XDG_RUNTIME_DIR="$WORK/runtime"
+  export XDG_STATE_HOME="$WORK/xdg-state"
   export XDG_CURRENT_DESKTOP=KDE
   export DEV_LOOP_START_TEST="$WORK/fake-start-test.sh"
   export DEV_LOOP_DOGFOOD="$WORK/fake-dogfood.sh"
@@ -769,9 +770,13 @@ assert_calls_missing "start-test start" "dev-on both up no start"
 assert_calls_missing "setsid" "dev-on both up no launch"
 assert_calls_missing "dogfood" "dev-on both up no dogfood"
 
-# dev-on: both down follows normal bring-up.
+# dev-on: both down follows normal bring-up and creates private log state.
 reset_state
 set_controller false
+rm -rf "$WORK/xdg-state/omnitiler"
+LOG_DIR="$WORK/xdg-state/omnitiler/logs"
+BROKER_LOG="$LOG_DIR/broker.log"
+STDERR_LOG="$LOG_DIR/planner-stderr.log"
 run_just dev-on
 check_exit 0 "dev-on both down exit"
 assert_contains "planner pid" "dev-on both down msg"
@@ -781,6 +786,53 @@ assert_calls_contain "start-test start" "dev-on both down start"
 assert_calls_contain "cargo-plasma-kcmshell6=/" "dev-on both down absolute baked launcher"
 [[ -f "$WORK/runtime/omnitiler-dev/planner-pid" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on both down state]" >&2; FAIL=$((FAIL + 1)); }
 [[ -f "$WORK/runtime/omnitiler-dev/controller-receipt-path" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on both down receipt ptr]" >&2; FAIL=$((FAIL + 1)); }
+[[ "$(stat -c %a -- "$LOG_DIR")" == "700" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on log dir mode]" >&2; FAIL=$((FAIL + 1)); }
+[[ -f "$STDERR_LOG" && ! -L "$STDERR_LOG" && "$(stat -c %a -- "$STDERR_LOG")" == "600" && ! -s "$STDERR_LOG" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on stderr log private and empty]" >&2; FAIL=$((FAIL + 1)); }
+EXPECTED_LOG_PTR="$BROKER_LOG"$'\n'"$STDERR_LOG"
+[[ "$(cat "$WORK/runtime/omnitiler-dev/planner-log")" == "$EXPECTED_LOG_PTR" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on planner log pointer]" >&2; FAIL=$((FAIL + 1)); }
+assert_contains "planner broker log: $BROKER_LOG" "dev-on broker log path"
+assert_contains "planner stderr log: $STDERR_LOG" "dev-on stderr log path"
+assert_calls_missing "omnitiler-planner-dev" "dev-on no mktemp planner log"
+
+# dev-on: existing broker.log is Planner-owned and is never truncated by dev.
+reset_state
+set_controller false
+printf 'planner-owned\n' > "$WORK/xdg-state/omnitiler/logs/broker.log"
+run_just dev-on
+check_exit 0 "dev-on preserves broker exit"
+[[ "$(cat "$WORK/xdg-state/omnitiler/logs/broker.log")" == "planner-owned" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on truncated broker log]" >&2; FAIL=$((FAIL + 1)); }
+
+# dev-on: existing FIFO or symlink at the fixed stderr path fails closed.
+reset_state
+set_controller false
+STDERR_NODE="$WORK/xdg-state/omnitiler/logs/planner-stderr.log"
+rm -f "$STDERR_NODE"
+mkfifo "$STDERR_NODE"
+run_just dev-on
+check_exit 1 "dev-on stderr fifo exit"
+assert_contains "could not prepare planner log directory and owner-only stderr log" "dev-on stderr fifo msg"
+assert_calls_missing "setsid" "dev-on stderr fifo no launch"
+assert_calls_missing "dogfood" "dev-on stderr fifo no mutation"
+[[ -p "$STDERR_NODE" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on preserved stderr fifo]" >&2; FAIL=$((FAIL + 1)); }
+
+reset_state
+set_controller false
+STDERR_NODE="$WORK/xdg-state/omnitiler/logs/planner-stderr.log"
+printf 'outside\n' > "$WORK/outside-stderr"
+ln -sfn -- "$WORK/outside-stderr" "$STDERR_NODE"
+run_just dev-on
+check_exit 1 "dev-on stderr symlink exit"
+[[ "$(cat "$WORK/outside-stderr")" == "outside" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on followed stderr symlink]" >&2; FAIL=$((FAIL + 1)); }
+
+# dev-on: a relative XDG_STATE_HOME is ignored in favor of HOME.
+reset_state
+set_controller false
+mkdir -p "$WORK/home"
+HOME="$WORK/home" XDG_STATE_HOME="relative/state" run_just dev-on
+check_exit 0 "dev-on relative xdg exit"
+EXPECTED_LOG_DIR="$WORK/home/.local/state/omnitiler/logs"
+[[ -f "$EXPECTED_LOG_DIR/planner-stderr.log" && "$(stat -c %a -- "$EXPECTED_LOG_DIR/planner-stderr.log")" == "600" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on relative xdg fallback]" >&2; FAIL=$((FAIL + 1)); }
+[[ "$(sed -n '1p' "$WORK/runtime/omnitiler-dev/planner-log")" == "$EXPECTED_LOG_DIR/broker.log" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev-on relative xdg pointer]" >&2; FAIL=$((FAIL + 1)); }
 
 # dev-on: Planner up/controller down recovers without launching/killing.
 reset_state
@@ -1353,6 +1405,9 @@ rm -f "$WORK/state/block-dogfood-disable" "$WORK/state/block-start"
 # dev: DOWN bring-up tails labeled logs then tears down via dev-off.
 reset_state
 set_controller false
+BROKER_LOG="$WORK/xdg-state/omnitiler/logs/broker.log"
+STDERR_LOG="$WORK/xdg-state/omnitiler/logs/planner-stderr.log"
+rm -f "$BROKER_LOG"
 sleep 300 &
 DEV_CYCLE_PID=$!
 make_planner_proc "$DEV_CYCLE_PID" 777000
@@ -1363,6 +1418,10 @@ kill "$DEV_CYCLE_PID" 2>/dev/null || true
 wait "$DEV_CYCLE_PID" 2>/dev/null || true
 EXIT="$DEV_CYCLE_EXIT"
 check_exit 0 "dev down cycle exit"
+assert_contains "planner broker log: $BROKER_LOG" "dev down absent broker path reported"
+assert_calls_contain "tail -q -n +1 -F $BROKER_LOG $STDERR_LOG" "dev down tails absent broker by name"
+[[ ! -e "$BROKER_LOG" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev down invented broker log]" >&2; FAIL=$((FAIL + 1)); }
+[[ -f "$STDERR_LOG" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev down missing stderr log]" >&2; FAIL=$((FAIL + 1)); }
 assert_contains "[planner]" "dev down planner label"
 assert_contains "[kwin]" "dev down kwin label"
 assert_contains "[tray]" "dev down tray label"
@@ -1403,6 +1462,27 @@ if [[ -n "${DEV_LOG_PATH:-}" && -f "$DEV_LOG_PATH" ]]; then PASS=$((PASS + 1)); 
 if [[ -n "${DEV_LOG_PATH:-}" ]] && grep -Fq "[planner]" "$DEV_LOG_PATH" && grep -Fq "[kwin]" "$DEV_LOG_PATH" && grep -Fq "[tray]" "$DEV_LOG_PATH"; then PASS=$((PASS + 1)); else echo "FAIL [dev down durable log labeled content]" >&2; FAIL=$((FAIL + 1)); fi
 if [[ "$(grep -c -F "combined log:" "$OUTPUT" || true)" -ge 2 ]]; then PASS=$((PASS + 1)); else echo "FAIL [dev down combined log teardown reprint]" >&2; FAIL=$((FAIL + 1)); fi
 if [[ ! -e "$WORK/runtime/omnitiler-dev/dev-log" && ! -e "$WORK/runtime/omnitiler-dev/dev-stream" && ! -e "$WORK/runtime/omnitiler-dev/dev-planner-stream" && ! -e "$WORK/runtime/omnitiler-dev/dev-kwin-stream" && ! -e "$WORK/runtime/omnitiler-dev/dev-tray-stream" && ! -e "$WORK/runtime/omnitiler-dev/tray-pid" && ! -e "$WORK/runtime/omnitiler-dev/tray-log" ]]; then PASS=$((PASS + 1)); else echo "FAIL [dev down stream state removed]" >&2; FAIL=$((FAIL + 1)); fi
+
+# dev: a symlinked broker.log is rejected before any tail starts.
+reset_state
+set_controller false
+BROKER_LOG="$WORK/xdg-state/omnitiler/logs/broker.log"
+printf 'outside\n' > "$WORK/outside-broker"
+rm -f "$BROKER_LOG"
+ln -sfn -- "$WORK/outside-broker" "$BROKER_LOG"
+sleep 300 &
+BROKER_SYMLINK_PID=$!
+make_planner_proc "$BROKER_SYMLINK_PID" 777050
+printf '%s\n' "$BROKER_SYMLINK_PID" > "$WORK/state/owner-pid"
+run_just dev
+BROKER_SYMLINK_EXIT="$EXIT"
+kill "$BROKER_SYMLINK_PID" 2>/dev/null || true
+wait "$BROKER_SYMLINK_PID" 2>/dev/null || true
+EXIT="$BROKER_SYMLINK_EXIT"
+check_exit 1 "dev broker symlink exit"
+assert_contains "planner broker log is not a regular non-symlink file" "dev broker symlink msg"
+assert_calls_missing "tail " "dev broker symlink no tail"
+[[ "$(cat "$WORK/outside-broker")" == "outside" ]] && PASS=$((PASS + 1)) || { echo "FAIL [dev followed broker symlink]" >&2; FAIL=$((FAIL + 1)); }
 
 # dev: scoped DOWN bring-up threads repeated scope flags as one allowlist
 # to the controller start, then tears down via dev-off.
@@ -2317,6 +2397,10 @@ unset DBUS_SESSION_BUS_ADDRESS 2>/dev/null || true
 run_just reload
 check_exit 0 "intent-root reload exit"
 assert_calls_contain "setsid-runtime XDG_RUNTIME_DIR=$ISO_GOOD DBUS_SESSION_BUS_ADDRESS=$ORIG_DBUS_ADDR" "intent-root reload preserves isolated env"
+RELOADED_LOG_DIR="$WORK/xdg-state/omnitiler/logs"
+[[ "$(sed -n '1p' "$WORK/runtime/omnitiler-dev/planner-log")" == "$RELOADED_LOG_DIR/broker.log" ]] && PASS=$((PASS + 1)) || { echo "FAIL [reload broker pointer]" >&2; FAIL=$((FAIL + 1)); }
+[[ "$(sed -n '2p' "$WORK/runtime/omnitiler-dev/planner-log")" == "$RELOADED_LOG_DIR/planner-stderr.log" ]] && PASS=$((PASS + 1)) || { echo "FAIL [reload stderr pointer]" >&2; FAIL=$((FAIL + 1)); }
+[[ -f "$RELOADED_LOG_DIR/planner-stderr.log" && "$(stat -c %a -- "$RELOADED_LOG_DIR/planner-stderr.log")" == "600" ]] && PASS=$((PASS + 1)) || { echo "FAIL [reload stderr private]" >&2; FAIL=$((FAIL + 1)); }
 if [[ "$(cat "$WORK/runtime/omnitiler-dev/planner-pid" 2>/dev/null)" == "$ISO_NEW_PID" ]]; then PASS=$((PASS + 1)); else echo "FAIL [intent-root reload did not record ISO_NEW_PID]" >&2; FAIL=$((FAIL + 1)); fi
 kill "$ISO_OLD_PID" 2>/dev/null || true
 wait "$ISO_OLD_PID" 2>/dev/null || true

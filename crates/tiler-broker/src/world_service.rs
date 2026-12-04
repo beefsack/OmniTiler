@@ -46,10 +46,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use tiler_log::{Event, Field, FieldKey, Level};
+
 use tiler_protocol::world_protocol::{WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BYTES};
 
+use crate::broker_log::BrokerLog;
 use crate::host::Host;
-use crate::world_broker::{BrokerError, WorldBroker};
+use crate::world_broker::{BrokerCall, BrokerError, WorldBroker};
 
 /// World capture/actuator route: one broker capture envelope in, one bound
 /// response out.
@@ -133,6 +136,20 @@ impl WorldBackend {
     fn generation(&self) -> &str {
         self.broker.generation()
     }
+
+    fn replace_poisoned(&mut self, host: Host) {
+        let log = self.broker.log().clone();
+        *self = Self::fresh(host);
+        log.log(
+            Level::Warn,
+            Event::BrokerFault,
+            &[
+                Field::text(FieldKey::Reason, "poisoned-lock"),
+                Field::text(FieldKey::Action, "replaced-with-fresh"),
+            ],
+        );
+        self.broker.set_log(log);
+    }
 }
 
 #[derive(Debug)]
@@ -201,6 +218,10 @@ impl WorldService {
         }
     }
 
+    pub(crate) fn set_log(&self, log: BrokerLog) {
+        self.lock_backend_recovering_poison().broker.set_log(log);
+    }
+
     /// Selected trusted compositor host.
     #[must_use]
     pub fn host(&self) -> Host {
@@ -245,10 +266,18 @@ impl WorldService {
     /// Only a successful handshake resets; settings keep their revision
     /// rules. The adapter sends a full capture before any ready reply.
     pub fn discover(&self, request: &str) -> std::result::Result<String, WorldServiceError> {
+        self.discover_call(request).map(|call| call.body)
+    }
+
+    /// Discovery route with typed broker metadata.
+    pub fn discover_call(
+        &self,
+        request: &str,
+    ) -> std::result::Result<BrokerCall, WorldServiceError> {
         if request.len() > WORLD_SERVICE_MAX_REQUEST {
             return Err(WorldServiceError::Oversized);
         }
-        self.run_broker(|broker| broker.discover_connection(request))
+        self.run_broker_call(|broker| broker.discover_connection_call(request))
     }
 
     /// Unbound in-band rejection body for connection setup (`DiscoverWorld`)
@@ -283,10 +312,18 @@ impl WorldService {
         &self,
         envelope: &str,
     ) -> std::result::Result<String, WorldServiceError> {
+        self.evaluate_capture_call(envelope).map(|call| call.body)
+    }
+
+    /// Evaluate one broker capture envelope with typed broker metadata.
+    pub fn evaluate_capture_call(
+        &self,
+        envelope: &str,
+    ) -> std::result::Result<BrokerCall, WorldServiceError> {
         if envelope.len() > WORLD_SERVICE_MAX_REQUEST {
             return Err(WorldServiceError::Oversized);
         }
-        self.run_broker(|broker| broker.dispatch_capture(envelope))
+        self.run_broker_call(|broker| broker.dispatch_capture_call(envelope))
     }
 
     #[cfg(test)]
@@ -371,11 +408,11 @@ impl WorldService {
     /// File one external command iff the caller's in-flight registration
     /// belongs to this service and was not invalidated by exact-sender loss
     /// during authorization. Returns `Ok(None)` when invalidated.
-    pub(crate) fn commit_in_flight_queue(
+    pub(crate) fn commit_in_flight_queue_call(
         &self,
         mut guard: InFlightQueueGuard,
         request: &str,
-    ) -> std::result::Result<Option<String>, WorldServiceError> {
+    ) -> std::result::Result<Option<BrokerCall>, WorldServiceError> {
         let state = guard
             .state
             .take()
@@ -399,9 +436,11 @@ impl WorldService {
             self.backend.clear_poison_if_needed();
             return Ok(None);
         }
-        let outcome = backend.broker.queue_command(&guard.entry.sender, request);
+        let outcome = backend
+            .broker
+            .queue_command_call(&guard.entry.sender, request);
         self.backend.clear_poison_if_needed();
-        Self::coerce(outcome, &mut backend).map(Some)
+        Self::coerce_call(outcome, &mut backend).map(Some)
     }
 
     /// File one external command: it parks for the next fresh capture,
@@ -414,10 +453,20 @@ impl WorldService {
         sender: &str,
         request: &str,
     ) -> std::result::Result<String, WorldServiceError> {
+        self.queue_command_call(sender, request)
+            .map(|call| call.body)
+    }
+
+    /// File one external command with typed broker metadata.
+    pub fn queue_command_call(
+        &self,
+        sender: &str,
+        request: &str,
+    ) -> std::result::Result<BrokerCall, WorldServiceError> {
         if request.len() > WORLD_SERVICE_MAX_REQUEST {
             return Err(WorldServiceError::Oversized);
         }
-        self.run_broker(|broker| broker.queue_command(sender, request))
+        self.run_broker_call(|broker| broker.queue_command_call(sender, request))
     }
 
     /// Collect one settled terminal result. The `sender` binds the
@@ -427,10 +476,19 @@ impl WorldService {
         sender: &str,
         request: &str,
     ) -> std::result::Result<String, WorldServiceError> {
+        self.take_result_call(sender, request).map(|call| call.body)
+    }
+
+    /// Collect one settled terminal result with typed broker metadata.
+    pub fn take_result_call(
+        &self,
+        sender: &str,
+        request: &str,
+    ) -> std::result::Result<BrokerCall, WorldServiceError> {
         if request.len() > WORLD_SERVICE_MAX_REQUEST {
             return Err(WorldServiceError::Oversized);
         }
-        self.run_broker(|broker| broker.take_result(sender, request))
+        self.run_broker_call(|broker| broker.take_result_call(sender, request))
     }
 
     /// Read the cached accepted presentation (no one-shot lanes).
@@ -438,10 +496,39 @@ impl WorldService {
         &self,
         request: &str,
     ) -> std::result::Result<String, WorldServiceError> {
+        self.read_presentation_call(request).map(|call| call.body)
+    }
+
+    /// Read the cached accepted presentation with typed broker metadata.
+    pub fn read_presentation_call(
+        &self,
+        request: &str,
+    ) -> std::result::Result<BrokerCall, WorldServiceError> {
         if request.len() > WORLD_SERVICE_MAX_REQUEST {
             return Err(WorldServiceError::Oversized);
         }
-        self.run_broker(|broker| broker.read_presentation(request))
+        self.run_broker_call(|broker| broker.read_presentation_call(request))
+    }
+
+    /// Read the read-only sanitized world summary. The broker builds maps,
+    /// counts, aliases, and JSON only on this control read. Before any
+    /// accepted ready world the empty success shape is returned; a poisoned
+    /// backend maps to [`WorldServiceError::Unavailable`] without clearing
+    /// the poison or replacing state.
+    pub fn sanitized_world_summary(&self) -> std::result::Result<String, WorldServiceError> {
+        match self.backend.lock() {
+            Ok(mut backend) => {
+                let json = backend.broker.sanitized_world_summary();
+                if json.len() > WORLD_SERVICE_MAX_REPLY {
+                    return Err(WorldServiceError::ReplyOversize);
+                }
+                self.backend.clear_poison_if_needed();
+                Ok(json)
+            }
+            Err(_) => Err(WorldServiceError::Unavailable(
+                "world summary unavailable".to_owned(),
+            )),
+        }
     }
 
     /// Park one `WaitWorldWake` call: immediate wake when the broker epoch
@@ -463,6 +550,19 @@ impl WorldService {
         self.wait_with_lease(lifetime, generation, nonce, cursor, WAIT_LEASE_MS)
     }
 
+    /// Park one `WaitWorldWake` call with typed broker metadata on every
+    /// completion path (immediate wake, parked wake, lease, supersession,
+    /// or in-band rejection).
+    pub fn wait_for_wake_call(
+        &self,
+        lifetime: String,
+        generation: String,
+        nonce: String,
+        cursor: u64,
+    ) -> WorldWaitCall {
+        self.wait_with_lease_call(lifetime, generation, nonce, cursor, WAIT_LEASE_MS)
+    }
+
     /// Lease-parameterized wait constructor. The production lease is
     /// [`WAIT_LEASE_MS`]; tests drive shorter leases through this seam
     /// without a public option.
@@ -475,6 +575,20 @@ impl WorldService {
         lease_ms: u64,
     ) -> WorldWait {
         WorldWait {
+            inner: self.wait_with_lease_call(lifetime, generation, nonce, cursor, lease_ms),
+        }
+    }
+
+    /// Typed-metadata lease-parameterized wait constructor.
+    fn wait_with_lease_call(
+        &self,
+        lifetime: String,
+        generation: String,
+        nonce: String,
+        cursor: u64,
+        lease_ms: u64,
+    ) -> WorldWaitCall {
+        WorldWaitCall {
             service: self.clone(),
             lifetime,
             generation,
@@ -496,47 +610,52 @@ impl WorldService {
             Err(poison) => {
                 let mut backend = poison.into_inner();
                 let displaced = backend.broker.take_parked_waiter();
-                *backend = WorldBackend::fresh(self.host);
+                backend.replace_poisoned(self.host);
                 if let Some(waiter) = displaced {
                     backend.broker.complete_displaced(waiter);
                 }
-                eprintln!("omnitiler:world-fault kind=poisoned-lock detail=replaced-with-fresh");
                 backend
             }
         }
     }
 
-    fn run_broker(
+    fn run_broker_call(
         &self,
-        op: impl FnOnce(&mut WorldBroker) -> std::result::Result<String, BrokerError>,
-    ) -> std::result::Result<String, WorldServiceError> {
+        op: impl FnOnce(&mut WorldBroker) -> std::result::Result<BrokerCall, BrokerError>,
+    ) -> std::result::Result<BrokerCall, WorldServiceError> {
         let mut backend = self.lock_backend_recovering_poison();
         let outcome = op(&mut backend.broker);
         self.backend.clear_poison_if_needed();
-        Self::coerce(outcome, &mut backend)
+        Self::coerce_call(outcome, &mut backend)
     }
 
-    /// Map a broker outcome onto the service surface. Counter exhaustion
-    /// rotates the backend under a fresh generation and fails closed: the
-    /// caller re-discovers and re-issues (retrying under the rotated
-    /// namespace would mismatch the bound generation).
-    fn coerce(
-        outcome: std::result::Result<String, BrokerError>,
+    /// Map one typed broker outcome onto the service surface. The body byte
+    /// gate applies exactly once; counter exhaustion rotates the backend
+    /// under a fresh generation and fails closed: the caller re-discovers and
+    /// re-issues (retrying under the rotated namespace would mismatch the
+    /// bound generation).
+    fn coerce_call(
+        outcome: std::result::Result<BrokerCall, BrokerError>,
         backend: &mut WorldBackend,
-    ) -> std::result::Result<String, WorldServiceError> {
+    ) -> std::result::Result<BrokerCall, WorldServiceError> {
         match outcome {
-            Ok(reply) => {
-                if reply.len() > WORLD_SERVICE_MAX_REPLY {
+            Ok(call) => {
+                if call.body.len() > WORLD_SERVICE_MAX_REPLY {
                     return Err(WorldServiceError::ReplyOversize);
                 }
-                Ok(reply)
+                Ok(call)
             }
             Err(BrokerError::Oversized) => Err(WorldServiceError::ReplyOversize),
             Err(BrokerError::InvalidReply(rule)) => Err(WorldServiceError::InvalidReply(rule)),
             Err(BrokerError::Rotate) => {
                 backend.broker.rotate();
-                eprintln!(
-                    "omnitiler:world-fault kind=sequence-exhausted detail=rotated-generation"
+                backend.broker.log().log(
+                    Level::Warn,
+                    Event::BrokerFault,
+                    &[
+                        Field::text(FieldKey::Reason, "sequence-exhausted"),
+                        Field::text(FieldKey::Action, "rotated-generation"),
+                    ],
                 );
                 Err(WorldServiceError::Unavailable(
                     "sequencing exhausted".to_owned(),
@@ -552,11 +671,26 @@ impl Default for WorldService {
     }
 }
 
-/// One parked `WaitWorldWake` call. Registration (immediate wake, park, or
-/// rejection) happens under a single short backend critical section on the
-/// first poll; completion, supersession, and lease expiry each re-lock
-/// briefly. The backend lock is never held across an await.
+/// Body-only projection of [`WorldWaitCall`].
 pub struct WorldWait {
+    inner: WorldWaitCall,
+}
+
+impl Future for WorldWait {
+    type Output = String;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<String> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll(cx).map(|call| call.body)
+    }
+}
+
+/// One parked `WaitWorldWake` call with typed broker metadata. Registration
+/// (immediate wake, park, or rejection) happens under a single short backend
+/// critical section on the first poll; completion, supersession, and lease
+/// expiry each re-lock briefly. The backend lock is never held across an
+/// await.
+pub struct WorldWaitCall {
     service: WorldService,
     lifetime: String,
     generation: String,
@@ -566,7 +700,7 @@ pub struct WorldWait {
     timer: Option<Pin<Box<async_io::Timer>>>,
 }
 
-impl Drop for WorldWait {
+impl Drop for WorldWaitCall {
     fn drop(&mut self) {
         // Best-effort owned-nonce cleanup: try-lock only, never block in
         // Drop. Only this nonce's waiter slot and its uncollected ready are
@@ -579,26 +713,26 @@ impl Drop for WorldWait {
     }
 }
 
-impl Future for WorldWait {
-    type Output = String;
+impl Future for WorldWaitCall {
+    type Output = BrokerCall;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<String> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<BrokerCall> {
         let this = &mut *self;
         if this.timer.is_none() {
             // Single registration critical section: immediate wake, park
             // with this waker, or in-band rejection.
             match this.service.backend.lock() {
                 Ok(mut backend) => {
-                    match backend.broker.wait_immediate(
+                    match backend.broker.wait_immediate_call(
                         &this.lifetime,
                         &this.generation,
                         this.cursor,
                     ) {
-                        Ok(Some(wake)) => {
+                        Some(reply) => {
                             this.service.backend.clear_poison_if_needed();
-                            return Poll::Ready(wake);
+                            return Poll::Ready(reply);
                         }
-                        Ok(None) => {
+                        None => {
                             backend.broker.wait_park(
                                 &this.nonce,
                                 this.cursor,
@@ -609,21 +743,14 @@ impl Future for WorldWait {
                                 std::time::Duration::from_millis(this.lease_ms),
                             )));
                         }
-                        Err(rejection) => {
-                            this.service.backend.clear_poison_if_needed();
-                            return Poll::Ready(rejection);
-                        }
                     }
                 }
                 Err(poison) => {
                     let mut backend = poison.into_inner();
-                    *backend = WorldBackend::fresh(this.service.host);
+                    backend.replace_poisoned(this.service.host);
                     let reply = backend
                         .broker
-                        .error_body("generation-mismatch", "generation mismatch");
-                    eprintln!(
-                        "omnitiler:world-fault kind=poisoned-lock detail=replaced-with-fresh"
-                    );
+                        .wait_rejection_call("generation-mismatch", "generation mismatch");
                     this.service.backend.clear_poison_if_needed();
                     return Poll::Ready(reply);
                 }
@@ -635,19 +762,19 @@ impl Future for WorldWait {
         // broker clock stays the authority for attempt stamps.
         match this.service.backend.lock() {
             Ok(mut backend) => {
-                if let Some(wake) = backend.broker.take_wait_ready(&this.nonce) {
+                if let Some(wake) = backend.broker.take_wait_ready_call(&this.nonce) {
                     this.service.backend.clear_poison_if_needed();
                     return Poll::Ready(wake);
                 }
                 if this.generation != backend.broker.generation() {
                     let reply = backend
                         .broker
-                        .error_body("generation-mismatch", "generation mismatch");
+                        .wait_rejection_call("generation-mismatch", "generation mismatch");
                     this.service.backend.clear_poison_if_needed();
                     return Poll::Ready(reply);
                 }
                 if backend.broker.waiter_nonce() != Some(this.nonce.as_str()) {
-                    let reply = backend.broker.wait_superseded_body();
+                    let reply = backend.broker.wait_superseded_call();
                     this.service.backend.clear_poison_if_needed();
                     return Poll::Ready(reply);
                 }
@@ -658,7 +785,7 @@ impl Future for WorldWait {
                             .broker
                             .expire_wait(&this.nonce)
                             .unwrap_or(this.cursor);
-                        let reply = backend.broker.wait_lease_body(cursor);
+                        let reply = backend.broker.wait_lease_call(cursor);
                         this.service.backend.clear_poison_if_needed();
                         Poll::Ready(reply)
                     }
@@ -670,224 +797,15 @@ impl Future for WorldWait {
             }
             Err(poison) => {
                 let mut backend = poison.into_inner();
-                *backend = WorldBackend::fresh(this.service.host);
+                backend.replace_poisoned(this.service.host);
                 let reply = backend
                     .broker
-                    .error_body("generation-mismatch", "generation mismatch");
-                eprintln!("omnitiler:world-fault kind=poisoned-lock detail=replaced-with-fresh");
+                    .wait_rejection_call("generation-mismatch", "generation mismatch");
                 this.service.backend.clear_poison_if_needed();
                 Poll::Ready(reply)
             }
         }
     }
-}
-
-fn world_token(raw: Option<&str>, missing: &str) -> String {
-    match raw {
-        Some(text)
-            if !text.is_empty()
-                && text.len() <= 64
-                && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') =>
-        {
-            text.to_owned()
-        }
-        Some(_) => "unknown".to_owned(),
-        None => missing.to_owned(),
-    }
-}
-
-/// Sanitize one correlation/client token for world summaries: alphanumeric
-/// plus dash/underscore/dot, capped at 64 chars. Compound `client:cmd`
-/// correlations sanitize the same way (colon maps to unknown, so callers
-/// pass the two halves joined by `-`).
-fn world_id_token(raw: Option<&str>, missing: &str) -> String {
-    match raw {
-        Some(text)
-            if !text.is_empty()
-                && text.len() <= 64
-                && text
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.') =>
-        {
-            text.to_owned()
-        }
-        Some(_) => "unknown".to_owned(),
-        None => missing.to_owned(),
-    }
-}
-
-/// Sanitize one decimal counter for world summaries: digits only, capped
-/// at 20 chars.
-fn world_counter_token(raw: Option<&str>) -> String {
-    match raw {
-        Some(text)
-            if !text.is_empty() && text.len() <= 20 && text.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            text.to_owned()
-        }
-        _ => "-".to_owned(),
-    }
-}
-
-/// Request correlation plus route for one authorized world call: capture
-/// envelopes contribute the source, queue/take the client and per-client
-/// command id, read/discovery the correlation. Pure over the request
-/// string; never echoes payload bytes.
-fn ingress_identity(request: &str) -> (String, String, String) {
-    let parsed: serde_json::Value = serde_json::from_str(request).unwrap_or_default();
-    let object = parsed.as_object();
-    if object.and_then(|o| o.get("report")).is_some() {
-        let source = world_id_token(
-            object
-                .and_then(|o| o.get("source"))
-                .and_then(serde_json::Value::as_str),
-            "-",
-        );
-        let watermark = world_counter_token(
-            object
-                .and_then(|o| o.get("nativeInvalid"))
-                .and_then(serde_json::Value::as_str),
-        );
-        return (source, "capture".to_owned(), watermark);
-    }
-    if object.and_then(|o| o.get("command")).is_some() {
-        let client = object
-            .and_then(|o| o.get("client"))
-            .and_then(serde_json::Value::as_str);
-        let cmd = object
-            .and_then(|o| o.get("clientCmd"))
-            .and_then(serde_json::Value::as_str);
-        let correlation = match (client, cmd) {
-            (Some(client), Some(cmd)) => format!("{client}-{cmd}"),
-            _ => "-".to_owned(),
-        };
-        return (
-            world_id_token(Some(&correlation), "-"),
-            "queue".to_owned(),
-            "-".to_owned(),
-        );
-    }
-    if object.and_then(|o| o.get("clientCmd")).is_some() {
-        let client = object
-            .and_then(|o| o.get("client"))
-            .and_then(serde_json::Value::as_str);
-        let cmd = object
-            .and_then(|o| o.get("clientCmd"))
-            .and_then(serde_json::Value::as_str);
-        let correlation = match (client, cmd) {
-            (Some(client), Some(cmd)) => format!("{client}-{cmd}"),
-            _ => "-".to_owned(),
-        };
-        return (
-            world_id_token(Some(&correlation), "-"),
-            "take".to_owned(),
-            "-".to_owned(),
-        );
-    }
-    if object.and_then(|o| o.get("nonce")).is_some() {
-        let correlation = world_id_token(
-            object
-                .and_then(|o| o.get("nonce"))
-                .and_then(serde_json::Value::as_str),
-            "-",
-        );
-        return (correlation, "wait".to_owned(), "-".to_owned());
-    }
-    let correlation = world_id_token(
-        object
-            .and_then(|o| o.get("req"))
-            .and_then(serde_json::Value::as_str),
-        "-",
-    );
-    let op = if object.and_then(|o| o.get("adapter")).is_some() {
-        "discover"
-    } else if object.is_some() {
-        "read"
-    } else {
-        "unknown"
-    };
-    (correlation, op.to_owned(), "-".to_owned())
-}
-
-/// Bounded ingress summary for one authorized world call. Pure over the
-/// request string; never echoes payload beyond the correlation, route, and
-/// source watermark.
-#[must_use]
-pub fn world_ingress_summary(request: &str) -> String {
-    let (correlation, op, watermark) = ingress_identity(request);
-    format!(
-        "omnitiler:world-summary direction=ingress req={correlation} cmd={op} nwinv={watermark}"
-    )
-}
-
-/// Bounded egress summary for one authorized world outcome. Pure over the
-/// request/reply strings; never echoes payload beyond correlation, outcome,
-/// kind, the fixed check-vocabulary message, and revision.
-#[must_use]
-pub fn world_egress_summary(request: &str, reply: &str) -> String {
-    let (correlation, _, _) = ingress_identity(request);
-    let reply_value: serde_json::Value = serde_json::from_str(reply).unwrap_or_default();
-    let object = reply_value.as_object();
-    let outcome = match object
-        .and_then(|o| o.get("outcome"))
-        .and_then(serde_json::Value::as_str)
-    {
-        Some("rejected") => "rejected".to_owned(),
-        Some(outcome) => world_token(Some(outcome), "unknown"),
-        None => {
-            let consumed = object
-                .and_then(|o| o.get("consumed"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if consumed {
-                "consumed".to_owned()
-            } else {
-                "accepted".to_owned()
-            }
-        }
-    };
-    let kind = match outcome.as_str() {
-        "rejected" | "failed" => world_token(
-            object
-                .and_then(|o| o.get("kind"))
-                .and_then(serde_json::Value::as_str),
-            "-",
-        ),
-        _ => "-".to_owned(),
-    };
-    let revision = match outcome.as_str() {
-        "queued" | "ready" | "failed" | "duplicate" => world_counter_token(
-            object
-                .and_then(|o| o.get("globalCmd"))
-                .and_then(serde_json::Value::as_str),
-        ),
-        "wake" | "lease" => world_counter_token(
-            object
-                .and_then(|o| o.get("cursor"))
-                .and_then(serde_json::Value::as_str),
-        ),
-        "pending" => "-".to_owned(),
-        _ => world_counter_token(
-            object
-                .and_then(|o| o.get("rev"))
-                .and_then(serde_json::Value::as_str),
-        ),
-    };
-    // Fixed check-vocabulary message on rejections and terminal command
-    // failures (dash tokens pass through; sentence messages and absent
-    // fields sanitize to unknown/-). Non-rejections carry no message.
-    let msg = match outcome.as_str() {
-        "rejected" | "failed" => world_token(
-            object
-                .and_then(|o| o.get("message"))
-                .and_then(serde_json::Value::as_str),
-            "-",
-        ),
-        _ => "-".to_owned(),
-    };
-    format!(
-        "omnitiler:world-summary direction=egress req={correlation} outcome={outcome} kind={kind} rev={revision} msg={msg}"
-    )
 }
 
 /// Helper for poison-flag hygiene on the std mutex: no-op when healthy,
@@ -991,8 +909,18 @@ mod tests {
                 \"source\":\"src-1\",\"sourceSeq\":\"1\",\"nativeInvalid\":\"1\",\
                 \"report\":{facts}}}"
             );
-            let reply = service.evaluate_capture(&envelope).expect("in-band");
-            let parsed: serde_json::Value = serde_json::from_str(&reply).expect("valid JSON");
+            let call = service.evaluate_capture_call(&envelope).expect("in-band");
+            assert_eq!(
+                call.summary.route,
+                crate::world_broker::BrokerRoute::Capture
+            );
+            assert_eq!(
+                call.summary.reason,
+                Some(crate::world_broker::BrokerReason::UnknownField)
+            );
+            assert_eq!(call.summary.watermark, Some(1));
+            assert!(call.summary.signal.is_none());
+            let parsed: serde_json::Value = serde_json::from_str(&call.body).expect("valid JSON");
             assert_eq!(parsed["outcome"], "rejected");
             assert_eq!(parsed["kind"], "unknown-field", "{facts}");
             assert_eq!(parsed["source"], "src-1");
@@ -1031,6 +959,16 @@ mod tests {
         }));
         assert!(poisoned.is_err());
         assert!(service.backend.is_poisoned());
+        assert_eq!(
+            service.sanitized_world_summary(),
+            Err(WorldServiceError::Unavailable(
+                "world summary unavailable".to_owned()
+            ))
+        );
+        assert!(
+            service.backend.is_poisoned(),
+            "a summary read never repairs state"
+        );
         // Discovery serves from the replacement: a fresh generation with
         // ready=false and no surviving state.
         let body = service
@@ -1042,83 +980,6 @@ mod tests {
         assert_eq!(parsed["ready"], false);
         assert_eq!(service.generation(), fresh);
         assert!(!service.backend.is_poisoned());
-    }
-
-    #[test]
-    fn egress_summary_names_rejection_reason_without_content() {
-        // Fixed check-vocabulary messages surface as the msg token so one
-        // daemon line diagnoses the rejection; anything else sanitizes and
-        // no request/reply content ever echoes.
-        let request = "{\"source\":\"src-7\",\"nativeInvalid\":\"2\",\"report\":{}}";
-        let fixed = "{\"outcome\":\"rejected\",\"kind\":\"snapshot-invalid\",\
-            \"message\":\"duplicate-window\",\"gen\":\"gen-1\"}";
-        let line = world_egress_summary(request, fixed);
-        assert_eq!(
-            line,
-            "omnitiler:world-summary direction=egress req=src-7 \
-             outcome=rejected kind=snapshot-invalid rev=- msg=duplicate-window"
-        );
-        // Sentence messages and hostile correlation sanitize.
-        let hostile_request = "{\"source\":\"bad src!\",\"nativeInvalid\":\"2\",\"report\":{}}";
-        let hostile_reply = "{\"outcome\":\"rejected\",\"kind\":\"snapshot-invalid\",\
-            \"message\":\"observation of win-secret-1 failed\",\"gen\":\"gen-1\"}";
-        let line = world_egress_summary(hostile_request, hostile_reply);
-        assert_eq!(
-            line,
-            "omnitiler:world-summary direction=egress req=unknown \
-             outcome=rejected kind=snapshot-invalid rev=- msg=unknown"
-        );
-        assert!(
-            !line.contains("secret"),
-            "no content echoes into the summary"
-        );
-        // Accepted captures and queued commands carry their sequences.
-        let accepted = "{\"consumed\":false,\"rev\":\"3\"}";
-        let line = world_egress_summary(request, accepted);
-        assert_eq!(
-            line,
-            "omnitiler:world-summary direction=egress req=src-7 \
-             outcome=accepted kind=- rev=3 msg=-"
-        );
-        let queued_request = "{\"v\":4,\"gen\":\"gen-1\",\"client\":\"panel-1\",\"clientCmd\":\"4\",\
-             \"command\":{\"op\":\"focus\"}}";
-        let queued = "{\"v\":4,\"outcome\":\"queued\",\"gen\":\"gen-1\",\"client\":\"panel-1\",\
-            \"clientCmd\":\"4\",\"globalCmd\":\"9\"}";
-        let line = world_egress_summary(queued_request, queued);
-        assert_eq!(
-            line,
-            "omnitiler:world-summary direction=egress req=panel-1-4 \
-             outcome=queued kind=- rev=9 msg=-"
-        );
-        // Terminal command failures carry their kind and global sequence.
-        let failed = "{\"v\":4,\"outcome\":\"failed\",\"gen\":\"gen-1\",\"globalCmd\":\"9\",\
-            \"kind\":\"selection-unknown\",\"message\":\"selection target is not a known workspace\"}";
-        let line = world_egress_summary(queued_request, failed);
-        assert_eq!(
-            line,
-            "omnitiler:world-summary direction=egress req=panel-1-4 \
-             outcome=failed kind=selection-unknown rev=9 msg=unknown"
-        );
-    }
-
-    #[test]
-    fn ingress_summary_names_route_and_watermark() {
-        let capture = "{\"v\":4,\"source\":\"src-9\",\"nativeInvalid\":\"12\",\"report\":{}}";
-        assert_eq!(
-            world_ingress_summary(capture),
-            "omnitiler:world-summary direction=ingress req=src-9 cmd=capture nwinv=12"
-        );
-        let read = "{\"v\":4,\"req\":\"read-3\"}";
-        assert_eq!(
-            world_ingress_summary(read),
-            "omnitiler:world-summary direction=ingress req=read-3 cmd=read nwinv=-"
-        );
-        let wait =
-            "{\"v\":4,\"gen\":\"w-1\",\"adapter\":\"a-1\",\"nonce\":\"wait-7\",\"cursor\":\"3\"}";
-        assert_eq!(
-            world_ingress_summary(wait),
-            "omnitiler:world-summary direction=ingress req=wait-7 cmd=wait nwinv=-"
-        );
     }
 
     fn discovered_generation(service: &WorldService) -> (String, String) {
@@ -1259,30 +1120,6 @@ mod tests {
             serde_json::from_str(&replaced.join().expect("replaced resolves")).expect("valid JSON");
         assert_eq!(replaced_value["outcome"], "superseded");
         assert_eq!(replaced_value["gen"], serde_json::Value::String(generation));
-    }
-
-    #[test]
-    fn wait_summaries_name_wake_and_lease_without_content() {
-        let request =
-            "{\"v\":4,\"gen\":\"w-1\",\"adapter\":\"a-1\",\"nonce\":\"wait-7\",\"cursor\":\"3\"}";
-        let wake = "{\"v\":4,\"outcome\":\"wake\",\"gen\":\"w-1\",\"cursor\":\"4\"}";
-        assert_eq!(
-            world_egress_summary(request, wake),
-            "omnitiler:world-summary direction=egress req=wait-7 \
-             outcome=wake kind=- rev=4 msg=-"
-        );
-        let lease = "{\"v\":4,\"outcome\":\"lease\",\"gen\":\"w-1\",\"cursor\":\"3\"}";
-        assert_eq!(
-            world_egress_summary(request, lease),
-            "omnitiler:world-summary direction=egress req=wait-7 \
-             outcome=lease kind=- rev=3 msg=-"
-        );
-        let superseded = "{\"v\":4,\"outcome\":\"superseded\",\"gen\":\"w-1\"}";
-        assert_eq!(
-            world_egress_summary(request, superseded),
-            "omnitiler:world-summary direction=egress req=wait-7 \
-             outcome=superseded kind=- rev=- msg=-"
-        );
     }
 
     fn park_wait(
@@ -2120,7 +1957,7 @@ mod tests {
         };
         let gen_before = backend.broker.generation().to_owned();
         assert_eq!(
-            WorldService::coerce(
+            WorldService::coerce_call(
                 Err(BrokerError::InvalidReply("visibility-show-fallback")),
                 &mut backend
             ),
@@ -2132,11 +1969,11 @@ mod tests {
             "InvalidReply must not rotate generation"
         );
         assert_eq!(
-            WorldService::coerce(Err(BrokerError::Oversized), &mut backend),
+            WorldService::coerce_call(Err(BrokerError::Oversized), &mut backend),
             Err(WorldServiceError::ReplyOversize)
         );
         assert_eq!(
-            WorldService::coerce(Err(BrokerError::Rotate), &mut backend),
+            WorldService::coerce_call(Err(BrokerError::Rotate), &mut backend),
             Err(WorldServiceError::Unavailable(
                 "sequencing exhausted".to_owned()
             ))

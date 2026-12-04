@@ -6,10 +6,9 @@ fn main() {
         [_] => omnitiler::tray_endpoint::run().map_err(|error| error.to_string()),
         [_, command, rest @ ..] => match command.as_str() {
             "planner-service" => match tiler_broker::host::resolve_service_args(rest) {
-                Ok(selection) => {
-                    tiler_broker::planner_service::run(selection).map_err(|error| error.to_string())
-                }
-                Err(error) => Err(error),
+                Ok(selection) => tiler_broker::planner_service::run(selection)
+                    .map_err(|_| "planner service failed".to_owned()),
+                Err(_) => Err("planner service failed".to_owned()),
             },
             "tray" if rest.is_empty() => {
                 omnitiler::tray_endpoint::run().map_err(|error| error.to_string())

@@ -45,6 +45,25 @@ pub struct BrokerGestureAssoc<'a> {
     pub core_id: u64,
 }
 
+/// One positional capture-local command outcome appended to a bound reply.
+///
+/// `Ready` carries the typed correlated command result (`None` means the
+/// snapshot alone is the outcome), canonically encoded by the writer so
+/// callers cannot inject wire bytes. `Failed` carries the core rejection kind
+/// as both kind and message. `NotRun` is a valid bootstrap or unexecuted
+/// entry.
+#[derive(Clone, Copy)]
+pub enum BrokerInlineResult<'a> {
+    Ready {
+        result: Option<&'a tiler_core::world_report::CommandResult>,
+    },
+    Failed {
+        kind: &'a str,
+        message: &'a str,
+    },
+    NotRun,
+}
+
 /// Borrowed broker envelope binding fields appended to an accepted v4 reply.
 #[derive(Clone, Copy)]
 pub struct BrokerReplyBind<'a> {
@@ -53,6 +72,9 @@ pub struct BrokerReplyBind<'a> {
     pub clock: u64,
     pub gesture_assoc: Option<BrokerGestureAssoc<'a>>,
     pub gesture_settled_assoc: Option<BrokerGestureAssoc<'a>>,
+    /// Capture-local positional outcomes. Absent or empty leaves the reply
+    /// byte-identical to the pre-inline contract.
+    pub inline_results: Option<&'a [BrokerInlineResult<'a>]>,
 }
 
 fn check_reply_cap(len: usize, max: usize) -> Result<()> {
@@ -746,6 +768,48 @@ fn write_projection_presentation_v4<S: ReplySink>(
     })
 }
 
+fn write_inline_result<S: ReplySink>(result: BrokerInlineResult<'_>, sink: &mut S) -> Result<()> {
+    sink.write_object(|obj| match result {
+        BrokerInlineResult::Ready { result } => {
+            obj.field_str("outcome", "ready")?;
+            obj.field("result", |s| {
+                if let Some(result) = result {
+                    let mut encoded = String::new();
+                    crate::world_command_result::encode_command_result_ref(
+                        &mut encoded,
+                        Some(result),
+                    );
+                    s.push_str(&encoded);
+                } else {
+                    s.push_str("null");
+                }
+                Ok(())
+            })
+        }
+        BrokerInlineResult::Failed { kind, message } => {
+            obj.field_str("kind", kind)?;
+            obj.field_str("message", message)?;
+            obj.field_str("outcome", "failed")
+        }
+        BrokerInlineResult::NotRun => obj.field_str("outcome", "not-run"),
+    })
+}
+
+fn write_inline_results<S: ReplySink>(
+    results: &[BrokerInlineResult<'_>],
+    sink: &mut S,
+) -> Result<()> {
+    sink.push_char('[');
+    for (index, result) in results.iter().enumerate() {
+        if index > 0 {
+            sink.push_char(',');
+        }
+        write_inline_result(*result, sink)?;
+    }
+    sink.push_char(']');
+    Ok(())
+}
+
 fn write_gesture_assoc<S: ReplySink>(
     assoc: Option<BrokerGestureAssoc<'_>>,
     sink: &mut S,
@@ -865,6 +929,9 @@ fn write_reply_v4_to_sink<S: ReplySink, const VALIDATE: bool>(
             obj.field("gestureSettledAssoc", |s| {
                 write_gesture_assoc(bind.gesture_settled_assoc, s)
             })?;
+            if let Some(results) = bind.inline_results.filter(|results| !results.is_empty()) {
+                obj.field("inlineResults", |s| write_inline_results(results, s))?;
+            }
         }
         Ok(())
     })?;

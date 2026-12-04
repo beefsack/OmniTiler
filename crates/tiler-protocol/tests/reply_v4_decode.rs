@@ -18,7 +18,7 @@ use tiler_protocol::world_protocol::{
     DecodedReplyV4, decode_reply_v4, decode_reply_v4_for_host, decode_report_v4, encode_reply_v4,
 };
 use tiler_protocol::world_reply_write::{
-    BrokerGestureAssoc, BrokerReplyBind, count_reply_v4, write_bound_reply_v4,
+    BrokerGestureAssoc, BrokerInlineResult, BrokerReplyBind, count_reply_v4, write_bound_reply_v4,
     write_projection_reply_v4, write_reply_v4,
 };
 
@@ -1153,6 +1153,78 @@ fn v4_reply_writer_construction_independence() {
     assert_eq!(encoded, edited, "text edits survive the round trip");
 }
 
+#[test]
+fn bound_inline_results_are_positional_closed_and_absent_bytes_identical() {
+    use tiler_core::directional::WindowId;
+    use tiler_core::world_report::CommandResult;
+
+    fn inline_bind<'a>(
+        inline_results: Option<&'a [BrokerInlineResult<'a>]>,
+    ) -> BrokerReplyBind<'a> {
+        BrokerReplyBind {
+            source: "src-1-t",
+            native_invalid: 0,
+            clock: 1,
+            gesture_assoc: None,
+            gesture_settled_assoc: None,
+            inline_results,
+        }
+    }
+
+    let base = writer_base();
+    let absent =
+        write_bound_reply_v4(&base.reply, None, &inline_bind(None)).expect("absent inline");
+    let empty_slice: [BrokerInlineResult<'_>; 0] = [];
+    let empty = write_bound_reply_v4(&base.reply, None, &inline_bind(Some(&empty_slice)))
+        .expect("empty inline");
+    assert_eq!(absent, empty, "absent and empty must be byte-identical");
+    let absent_value: serde_json::Value = serde_json::from_str(&absent).unwrap();
+    assert!(absent_value.get("inlineResults").is_none());
+
+    let maximize = CommandResult::Maximize {
+        window: WindowId("win-a".to_owned()),
+        maximized: true,
+        clear_fullscreen: false,
+        was_maximized: false,
+    };
+    let outcomes = [
+        BrokerInlineResult::Ready {
+            result: Some(&maximize),
+        },
+        BrokerInlineResult::Ready { result: None },
+        BrokerInlineResult::Failed {
+            kind: "focus-unknown",
+            message: "focus-unknown",
+        },
+        BrokerInlineResult::NotRun,
+    ];
+    let encoded = write_bound_reply_v4(&base.reply, None, &inline_bind(Some(&outcomes)))
+        .expect("inline results");
+    let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(
+        value["inlineResults"],
+        serde_json::json!([
+            {
+                "outcome": "ready",
+                "result": {
+                    "op": "maximize",
+                    "win": "win-a",
+                    "maximized": true,
+                    "clearFullscreen": false,
+                    "wasMaximized": false
+                }
+            },
+            {"outcome": "ready", "result": null},
+            {"outcome": "failed", "kind": "focus-unknown", "message": "focus-unknown"},
+            {"outcome": "not-run"}
+        ])
+    );
+    assert!(
+        value.get("result").is_none(),
+        "inline outcomes never become the top-level result"
+    );
+}
+
 fn writer_base() -> DecodedReplyV4 {
     decode_reply_v4(&fixture_text("messages/reply-observe.json")).expect("observe decodes")
 }
@@ -2055,6 +2127,7 @@ fn v4_bound_and_projection_match_stage5_fixtures_and_serde_oracle_byte_for_byte(
         clock: genesis_saved["clock"].as_str().unwrap().parse().unwrap(),
         gesture_assoc: None,
         gesture_settled_assoc: None,
+        inline_results: None,
     };
     assert!(
         genesis_decoded.roster_plan.is_some(),
@@ -2100,6 +2173,7 @@ fn v4_bound_and_projection_match_stage5_fixtures_and_serde_oracle_byte_for_byte(
                 .unwrap(),
         }),
         gesture_settled_assoc: None,
+        inline_results: None,
     };
     let actual_preview_bound = write_bound_reply_v4(
         &preview_decoded.reply,
@@ -2192,6 +2266,7 @@ fn v4_bound_and_projection_match_stage5_fixtures_and_serde_oracle_byte_for_byte(
             serial: "6",
             core_id: 2,
         }),
+        inline_results: None,
     };
     let actual_rich_bound =
         write_bound_reply_v4(&rich.reply, None, &rich_bind).expect("rich bound");
@@ -2231,6 +2306,7 @@ fn v4_bound_and_projection_strip_automatic_clear_state_target_only() {
         clock: 123,
         gesture_assoc: None,
         gesture_settled_assoc: None,
+        inline_results: None,
     };
     let bound = write_bound_reply_v4(&decoded.reply, None, &bind).expect("bound reply");
     assert_eq!(bound, legacy_bound_oracle(&decoded, None, &bind));
@@ -2371,6 +2447,7 @@ fn pw_out_03_effects_member_retired() {
         clock: 2,
         gesture_assoc: None,
         gesture_settled_assoc: None,
+        inline_results: None,
     };
     let bound_wire =
         tiler_protocol::world_reply_write::write_bound_reply_v4(&base.reply, None, &bind)

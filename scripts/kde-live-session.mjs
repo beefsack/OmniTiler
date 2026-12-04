@@ -1,6 +1,7 @@
 // scripts/kde-live-session.mjs: fixture, input and dev lifecycles for PX legs.
 // Offline by default: importing this module performs no live calls.
 import { readdir as fsReaddir } from "node:fs/promises";
+import { posix as pathPosix } from "node:path";
 import { createLiveIo, repoRoot, ydotooldCmd, ydotoolKeyCmd, T } from "./kde-scenarios.mjs";
 
 export class LiveSessionError extends Error {}
@@ -416,9 +417,29 @@ export function createDevSession(opts) {
       emit("dev-off-copy", { dir: dest, count: logs.length });
       const ptr = runtimeDir + "/omnitiler-dev/planner-log";
       if (await io.exists(ptr)) {
-        const target = String(await io.readFile(ptr)).trim().split("\n")[0];
-        if (target && (await io.exists(target))) {
-          await io.writeFile(dest + "/planner.log", await io.readFile(target), 0o600);
+        // Line 1 is the structured broker.log, line 2 the fixed core stderr
+        // log. Accept only those two canonical sibling names so a corrupted
+        // pointer cannot select an arbitrary file for the evidence bundle.
+        const targets = String(await io.readFile(ptr)).split("\n")
+          .map((line) => line.trim()).filter(Boolean);
+        if (targets.length !== 2) fail("planner log pointer must name exactly two paths");
+        for (const target of targets) {
+          if (!pathPosix.isAbsolute(target) || target.includes("\0") ||
+            pathPosix.normalize(target) !== target) {
+            fail("planner log pointer paths must be canonical absolute paths");
+          }
+        }
+        const [brokerTarget, stderrTarget] = targets;
+        if (pathPosix.dirname(brokerTarget) !== pathPosix.dirname(stderrTarget)) {
+          fail("planner log pointer paths must be siblings");
+        }
+        if (pathPosix.basename(brokerTarget) !== "broker.log" ||
+          pathPosix.basename(stderrTarget) !== "planner-stderr.log") {
+          fail("planner log pointer must name broker.log then planner-stderr.log");
+        }
+        for (const [target, name] of [[brokerTarget, "broker.log"], [stderrTarget, "planner-stderr.log"]]) {
+          if (!(await io.exists(target))) continue;
+          await io.writeFile(dest + "/" + name, await io.readFile(target), 0o600);
         }
       }
     } catch (e) { errs.push(e); }

@@ -152,8 +152,14 @@ rejected outright (the live scope is not provable); changing scope requires
   cmdline, `/proc/<pid>/stat` start identity) is recorded at
   `$STATE_DIR/tray-pid`, `tray-exe`, `tray-start`, and `tray-log` and tailed
   with the `[tray]` prefix; anything else is never killed. It then arms
-  `just dev-off` for `INT`/`TERM`/`EXIT`, then tails the live Planner
-  log from `$STATE_DIR/planner-log` prefixed `[planner]`, the tray stderr
+  `just dev-off` for `INT`/`TERM`/`EXIT`, then tails both Planner logs named
+  by `$STATE_DIR/planner-log` prefixed `[planner]`: line 1 is the structured
+  `broker.log`, which may be absent until the Planner writes its first record
+  (an existing non-regular or symlinked path is rejected) and which the
+  Planner rotates independently (`tail -F` follows it by name across
+  rotation), and line 2 is the fixed core
+  `planner-stderr.log` (temporary until DiagnosticSink; truncated on each
+  Planner launch or replacement). It also tails the tray stderr
   log prefixed `[tray]` when owned, and the KWin
    journal plugin lines (`journalctl --user -f _PID=<kwin-pid>` from the
     receipt `.pid`, filtered to `omnitiler:`) prefixed `[kwin]`.
@@ -322,9 +328,14 @@ Current world-route diagnostics:
   followed by an observation-only report.
 - `omnitiler:world:rejected kind=<token> msg=<fixed-check> recovery=on-next-event`:
   a bounded validation reason, never a window payload.
-- Planner `omnitiler:world-summary direction=ingress|egress ...`: bounded
-  request/outcome correlation without raw payloads; egress `msg=<fixed-check>`
-  distinguishes validation failures without exposing content.
+- Structured `broker.log` records: `world-call` carries `op` (closed route),
+  `outcome`, broker-minted `gen`, and `rev`/`obs`/`cmdseq` where applicable,
+  with optional `reason`; a terminal command failure is the `command-refused`
+  event with the same fields. `persistence-outcome` carries
+  `subject`/`op`/`outcome`, optional `reason`, and one `count`. These records
+  omit caller-supplied correlation fields, raw payloads, paths, and geometry.
+  Core resize-refusal detail remains on the fixed stderr file described under
+  [Manual Fallback](#manual-fallback) until DiagnosticSink.
 
 The removed legacy domain path's operation-specific `DescribePlan` journal
 forms are intentionally not documented below; archived records that cite them
@@ -353,8 +364,19 @@ busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
 # Then repeat GetNameOwner and require it to fail before proceeding.
 
 devenv shell --impure -- cargo build
-PLANNER_OUT="$(mktemp /tmp/omnitiler-planner-dev.XXXXXX.log)"
-setsid nohup "$PWD/target/debug/omnitiler" planner-service >"$PLANNER_OUT" 2>&1 </dev/null &
+# Temporary until DiagnosticSink: core stderr (the resize-refusal grammar) goes
+# to a fixed owner-only file next to the Planner's independently rotating
+# broker.log. A relative XDG_STATE_HOME is ignored per the XDG base-directory
+# definition. Truncate this file before each launch.
+PLANNER_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+[[ "$PLANNER_STATE_HOME" == /* ]] || PLANNER_STATE_HOME="$HOME/.local/state"
+PLANNER_STDERR="$PLANNER_STATE_HOME/omnitiler/logs/planner-stderr.log"
+( umask 077; mkdir -p -- "${PLANNER_STDERR%/*}" )
+[[ ! -L "$PLANNER_STDERR" ]] || { echo "error: planner stderr log is symlinked" >&2; exit 1; }
+[[ ! -e "$PLANNER_STDERR" || -f "$PLANNER_STDERR" ]] || { echo "error: planner stderr log is not a regular file" >&2; exit 1; }
+( umask 077; : > "$PLANNER_STDERR" )
+chmod 600 -- "$PLANNER_STDERR"
+setsid nohup "$PWD/target/debug/omnitiler" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
 # $! is a launch hint only, never authoritative (setsid may fork). Derive the
 # owner PID from D-Bus and verify it before trusting it.
 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s com.omnitiler.Planner
@@ -376,7 +398,8 @@ devenv shell --impure -- bash scripts/start-test.sh start
    PID and parent. Do not mask units: the D-Bus descriptor `Exec=` fallback can
    still activate the installed Planner.
 4. Build and start only `target/debug/omnitiler planner-service` from
-   this worktree. Record its output; derive the Planner PID from the D-Bus
+   this worktree. Record its core stderr in the fixed file above; derive the
+   Planner PID from the D-Bus
    owner (`GetNameOwner` plus `GetConnectionUnixProcessID`), never from `$!`,
    and require `/proc/<pid>/exe` to be that worktree path or its exact
    kernel-generated ` (deleted)` form (never `/nix/store` after normalization),
@@ -482,8 +505,9 @@ the owner/tray records below. The removed legacy domain path's
 `omnitiler:plan:*` operation tokens are intentionally undocumented here;
 per-operation detail on the current path uses the same `omnitiler:world:`
 prefix (see `kwin/src/world-entry.ts`, `kwin/src/world-apply.ts`,
-`kwin/src/world-native.ts`, `kwin/src/world-drag.ts` and the Planner
-`omnitiler:world-summary` / `omnitiler:intent-summary` emitters).
+`kwin/src/world-native.ts`, and `kwin/src/world-drag.ts`). Planner process
+output is not a journal shape: it is the structured `broker.log` vocabulary
+above (`world-call`, `command-refused`, and `persistence-outcome`).
 
 Filter by the recorded KWin PID only: `journalctl --user --no-pager _PID=<kwin-pid>`
 (never `journalctl --system`). All emitted production diagnostics carry the
@@ -554,7 +578,7 @@ KDE (`__OMNITILER_TRACE__="1"`, `kwin/src/world-entry.ts`):
 - `omnitiler:world:trace ev=fixture-closed-sent gen=<gen> src=<source> seq=<capture-seq> closed=<UUIDs|->`
   - Only for scope exactly `OmniTilerTestWindow`. After successful report encoding, intersects the serialized `report.closed` with up to 256 previously observed in-scope IDs; unknown and evicted IDs are omitted. IDs are pipe-separated, and `-` means the intersection is empty. Provenance clears on generation reset. This line is not an acknowledgement.
 - `omnitiler:world:trace ev=close-ack <corr> sent=<N> retired=<N>` records the frozen tracked-close token at accepted incorporation, independently of native apply. Join `req` to the capture's `src`; `sent` counts token IDs, not only the fixture trace intersection.
-  - For an external checked requester, join the existing planner `world-summary` ingress (`cmd=take req=<client>-<clientCmd>`) and terminal egress (`outcome=<outcome> kind=<kind> rev=<globalCmd>`). Join `globalCmd` to the consuming capture's command sequence where present. A retained Take can return the same result without re-executing the command.
+  - A retained Take can return the same result without re-executing the command. Structured broker records carry no caller request id or caller-supplied correlation, so they cannot join an external requester to that Take.
 - `ev=creation-readback <corr> op=<id|-> ws=<logical|-> native=<id> basis=same-turn` records the unique new ID from a synchronous post-create roster read, not a return value or additional binding input. Floor padding has `op=- ws=-`.
 - `ev=fixture-focus-feedback-sent gen=<gen> src=<source> seq=<capture-seq> id=<focus> op=<parent|-> target=<fixture> issuingRev=<rev> setter=<disposition> reason=<reason|-> pre=<fixture|-> post=<fixture|-> proven=<0|1> attemptMs=<stamp>` is the encoded focus feedback row with only known fixture foreground IDs. The optional parent ID is joined to the checked focus request, not supplied by feedback.
 - `ev=fixture-arrival-sent` uses the same capture and focus correlation and adds `win=<fixture> obs=<watermark> before=<sample> home=<native-out/native-id|-> frame=<x,y,w,h|-> after=<sample>`. A sample is `obs/lifetimeMatched/visible/suppressionOwned/minimized/hostHidden` with nullable flags rendered `-`. These are raw reads, not authority or a readiness verdict.
@@ -727,26 +751,26 @@ World-route automatic fixed-float diagnostics:
 Intentional-float/fixed-window tile-override owner restart (ordinary output; one startup read and settled
 membership writes, not per-frame snapshots):
 
-- `[planner] omnitiler:intent-summary direction=egress op=<read|write> correlation=<correlation|-> outcome=<outcome> stored=<N|-> returned=<N|-> tile_stored=<N|-> tile_returned=<N|-> reason=<fixed-token|->`
+- Broker `persistence-outcome`: `op=<read|write> subject=<intent|preimage> outcome=<outcome> [reason=<fixed-token>] [count=<N>]`. `count` is the stored count for writes and the returned count for reads.
 
-`stored` on the write terminal is a separate storage acknowledgement,
+`count` on the write terminal is a separate storage acknowledgement,
 not an atomic native/store commit. Read hydration occurs
 before planning; membership only leaves recovered float frames untouched.
-`tile_stored`/`tile_returned` count explicit fixed-window tile overrides;
-they authorize normal tile placement, never saved positions or float writes.
+Explicit fixed-window tile overrides authorize normal tile placement, never
+saved positions or float writes.
 Missing state is empty. Degraded reasons include `unreadable`, `corrupt`,
 `namespace-mismatch` and `namespace-unavailable`; transport terminals include
 `timeout`, `transport`, `malformed` and `oversize`. Reads settle empty on those
 failures; failed writes retain local intent and the next settled membership
 update sends the full set. There is no hold/retry scheduler. The brief startup
 bootstrap defers command requests until the read settles or its deadline,
-without queuing/replaying user commands. Summaries contain no native IDs,
-application content, bus owners, geometry, paths or raw payloads. See the
+without queuing/replaying user commands. Persistence records contain no native
+IDs, application content, bus owners, geometry, paths or raw payloads. See the
 [Q3 record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-intentional-float-restart.md).
 
-Native-preimage reads use a separate slot and `op=preimage-read` summaries.
-Unlike the opaque intent diagnostic above, a bus-id or KWin-owner mismatch
-returns `outcome=ok stored=0 returned=0`, yielding a usable empty seed; the first
+Native-preimage reads use a separate slot and `subject=preimage op=read` records.
+Unlike the intent record above, a bus-id or KWin-owner mismatch returns
+`outcome=ok count=0`, yielding a usable empty seed; the first
 persist atomically replaces the stale file without importing its old UUIDs.
 Corrupt/unreadable native-preimage files still return degraded and block native
 state writes. `namespace-mismatch` remains an opaque-intent degraded reason,

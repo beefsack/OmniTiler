@@ -15,9 +15,11 @@
 //! - Capture/actuator: the single live selected trusted sender. `DescribeWorld` takes one
 //!   broker capture envelope per call and returns one bound response. Native
 //!   work rides the actuator response only; a queued external command drains
-//!   into the next fresh capture, never into a stale or replayed one. The
-//!   actuator reply never carries the terminal command result, even when the
-//!   actuator happens to be the issuer: results are requester-only.
+//!   into the next fresh capture, never into a stale or replayed one.
+//!   External queue results stay requester-only on the take lane. The
+//!   optional capture-local `inlineCommands` lane settles positionally in
+//!   `inlineResults` on the capture reply itself and creates no queue entry,
+//!   wake, requester result, or take-lane state.
 //! - Query/presentation/command: any same-UID client. `QueueWorldCommand`
 //!   files one command, `TakeCommandResult` collects its terminal outcome
 //!   (re-readable while the bounded memory holds it, so a lost reply never
@@ -45,7 +47,8 @@
 //!   handshake whose generation equals the construction seed, so no old
 //!   capture can ever apply again.
 //! capture:  {"v":4,"adapter":A,"gen":G,"source":S,"sourceSeq":Q,
-//!            "nativeInvalid":"N","report":{...}}
+//!            "nativeInvalid":"N","report":{...},
+//!            "inlineCommands":[C,...]}
 //!   `report` holds unversioned capture facts. The broker constructs the
 //!   standalone v4 observation (see `tiler_protocol::world_protocol::decode_report_v4`
 //!   for its required/optional keys, including `rendererInput` and `focusChanges`).
@@ -66,15 +69,28 @@
 //!   (never drains, never re-sequences); the same source with different
 //!   bytes refuses as reused; any unremembered source at or below the
 //!   per-lifetime floor refuses as stale, so evicted and older captures
-//!   never re-dispatch forgotten facts into a newer queue.
+//!   never re-dispatch forgotten facts into a newer queue. `inlineCommands`
+//!   is optional: absent or `[]` leaves the reply bytes unchanged. Each
+//!   entry is an existing v4 command object (never a queue envelope or
+//!   producer counter), decoded strictly and checked with the same v4
+//!   vocabulary/subject rules as a queued command before dispatch; that
+//!   per-entry validation precedes capacity, so a mixed invalid+oversize
+//!   lane names the structural fault. Only then does the parked FIFO plus
+//!   inline array cap at 128 entries; exceeding it refuses the whole capture
+//!   as `queue-full`. Any malformed or inadmissible entry refuses in-band
+//!   without advancing the source floor, allocating command sequences,
+//!   rotating, or draining the FIFO.
 //! response: the core reply object extended with "source", "nativeInvalid"
 //!   and "clock" (the broker dispatch-clock reading in milliseconds, the
-//!   epoch raw attempt timestamps must fit), with the terminal "result"
-//!   always nulled for the actuator lane; or the bounded in-band error
-//!   {"v":4,"outcome":"rejected","kind","message","gen"} extended with
+//!   epoch raw attempt timestamps must fit). A nonempty capture-local batch
+//!   adds positional "inlineResults" objects (`ready` with a typed result or
+//!   null, `failed` with core kind and message, or `not-run`); there is no
+//!   top-level "result" for them. Whole-capture refusals stay the bounded
+//!   in-band error {"v":4,"outcome":"rejected","kind","message","gen"} extended with
 //!   "source", "nativeInvalid" and "clock". Unknown envelopes bind source
 //!   "" and watermark "0", which never match a real source. Every response
-//!   stays within the reply cap, including the bound envelope expansion.
+//!   stays within the reply cap, including the bound envelope and inline
+//!   expansion, before the transition can commit.
 //! queue:    {"v":4,"gen":G,"client":C,"clientCmd":"N","command":{...}}
 //!   `gen` must equal the serving generation (stale generations refuse as
 //!   generation-mismatch before any high-water or queue state is touched, so
@@ -111,14 +127,18 @@
 //! Dispatch rules. A syntactically invalid capture (envelope or commandless
 //! report) rejects without touching the engine or the queue, so a bad
 //! capture never retires a good queued command. A syntactically valid
-//! capture snapshots the whole parked FIFO and drains it inside ONE
+//! capture snapshots the whole parked FIFO, appends the capture-local inline
+//! array in input order, and drains the combined batch inside ONE
 //! capture/run/publication: native observations incorporate once, every
-//! queued command executes in order over post-previous-command state, and
-//! each command settles individually (`ready` with its encoded result, or
-//! `failed` with the core kind/message). An all-capture refusal adopts
-//! nothing and settles nothing, so the whole batch reparks for the next
-//! capture; pre-ready bootstraps and defensive duplicate/consumed verdicts
-//! repark the same way. Rejected outcomes bind for their source exactly
+//! command executes in order over post-previous-command state, and each
+//! external command settles individually (`ready` with its encoded result,
+//! or `failed` with the core kind/message) while inline entries settle
+//! positionally in `inlineResults` (a semantic refusal affects only its own
+//! entry). An all-capture refusal adopts nothing and settles nothing, so the
+//! external batch reparks for the next capture while inline work is never
+//! retained; pre-ready bootstraps repark the external batch and return
+//! `not-run` for every inline entry, and defensive duplicate/consumed
+//! verdicts repark the same way. Rejected outcomes bind for their source exactly
 //! like any other outcome but never touches the presentation cache (last
 //! accepted projection only), so a failed drain can never wedge or poison
 //! the cached full reply. Raw attempt timestamps (`attemptMs` in
@@ -167,7 +187,9 @@
 //! strict core decode); both strip before decode, and absent keys pass
 //! through.
 //!
-//! Bounds: 128 queued commands (`queue-full` past that), 1024 settled plus
+//! Bounds: 128 external queued commands (`queue-full` past that), with any
+//! one capture's parked-plus-inline batch also capped at 128 entries
+//! (`queue-full` refuses the whole capture); 1024 settled plus
 //! 1024 retired terminal results with oldest-first eviction (duplicates of
 //! evicted entries report `duplicate` with no result and never re-execute),
 //! 1024 command clients per sender (`queue-full` past that rather than
@@ -207,14 +229,30 @@
 //! interpolates, or manufactures attempt evidence: unknown stays unknown,
 //! and no synthetic stamp ever proves native completion or arrival.
 
+mod diagnostics;
+mod summary;
+
+pub use diagnostics::{WORLD_SUMMARY_SCHEMA_VERSION, empty_world_summary};
+pub use summary::{
+    BrokerCall, BrokerCallSummary, BrokerOutcome, BrokerReason, BrokerRoute, BrokerSignal,
+    BrokerSignalKind,
+};
+
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
+use diagnostics::{DiagnosticsInput, DiagnosticsSnapshot};
+
 use serde_json::Map;
+use tiler_log::{Event, Field, FieldKey, Level};
+
+use crate::broker_log::BrokerLog;
 
 use crate::host::Host;
 use crate::host::kde::GestureLane;
 
+use tiler_core::world_report_v4_checks::valid_command_v4;
 use tiler_protocol::world_protocol::{
     WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BYTES, WorldEngine, WorldOutcome,
     decode_command_value_v4, decode_report_v4_map_with_context, encode_error, is_valid_adapter_id,
@@ -225,8 +263,9 @@ use tiler_protocol::world_protocol::{decode_report_v4_map, decode_request};
 #[cfg(test)]
 use tiler_protocol::world_reply_write::write_cached_projection_v4;
 use tiler_protocol::world_reply_write::{
-    BrokerGestureAssoc, BrokerReplyBind, CachedProjectionV4, write_bound_reply_v4,
-    write_bound_reply_v4_prevalidated, write_cached_projection_v4_prevalidated,
+    BrokerGestureAssoc, BrokerInlineResult, BrokerReplyBind, CachedProjectionV4,
+    write_bound_reply_v4, write_bound_reply_v4_prevalidated,
+    write_cached_projection_v4_prevalidated,
 };
 
 /// Broker wire contract version (equals the core/world protocol version).
@@ -259,98 +298,6 @@ pub enum BrokerError {
     Oversized,
     InvalidReply(&'static str),
     Rotate,
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static TEST_BROKER_TRACE_SINK: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Cached process-level `OMNITILER_TRACE=1` gate for broker trace-only
-/// diagnostics (zero formatting/allocation/output when disabled).
-pub(crate) fn broker_trace_enabled() -> bool {
-    #[cfg(test)]
-    if TEST_BROKER_TRACE_SINK.with(|sink| sink.borrow().is_some()) {
-        return true;
-    }
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("OMNITILER_TRACE").is_some_and(|v| v == "1"))
-}
-
-/// Best-effort trace-only broker diagnostic write (or isolated thread-local
-/// capture in unit tests).
-fn emit_broker_trace(line: String) {
-    #[cfg(test)]
-    {
-        let captured = TEST_BROKER_TRACE_SINK.with(|sink| {
-            let mut borrow = sink.borrow_mut();
-            if let Some(lines) = borrow.as_mut() {
-                lines.push(line.clone());
-                true
-            } else {
-                false
-            }
-        });
-        if captured {
-            return;
-        }
-    }
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
-#[cfg(test)]
-pub(crate) fn with_broker_trace_capture<F: FnOnce()>(f: F) -> Vec<String> {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_BROKER_TRACE_SINK.with(|sink| {
-                *sink.borrow_mut() = None;
-            });
-        }
-    }
-    TEST_BROKER_TRACE_SINK.with(|sink| {
-        *sink.borrow_mut() = Some(Vec::new());
-    });
-    let _reset = Reset;
-    f();
-    TEST_BROKER_TRACE_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default())
-}
-
-struct BrokerPreviewTraceMeta {
-    gen_id: String,
-    req_id: String,
-    rev: u64,
-    obs: u64,
-    preview_id: Option<u64>,
-    domain_out: Option<String>,
-    suspended_output: Option<String>,
-}
-
-impl BrokerPreviewTraceMeta {
-    fn from_reply(reply: &tiler_core::world_report::WorldReplyV4) -> Option<Self> {
-        if !broker_trace_enabled() {
-            return None;
-        }
-        Some(Self {
-            gen_id: crate::float_intent_store::sanitize_correlation(&reply.core_generation)
-                .to_owned(),
-            req_id: crate::float_intent_store::sanitize_correlation(&reply.request_id).to_owned(),
-            rev: reply.state_revision,
-            obs: reply.based_on_observation_seq,
-            preview_id: reply.drag_preview.as_ref().map(|preview| preview.id),
-            domain_out: reply
-                .drag_preview
-                .as_ref()
-                .map(|preview| preview.domain.output.0.clone()),
-            suspended_output: reply
-                .presentation
-                .suspended_output
-                .as_ref()
-                .map(|output| output.0.clone()),
-        })
-    }
 }
 
 /// Cap for remembered per-source bound capture outcomes (accepted replies
@@ -413,6 +360,25 @@ impl Settlement {
     }
 }
 
+/// One remembered per-source capture outcome: the exact envelope bytes, the
+/// exact bound reply bytes (accepted or rejected), and the typed call
+/// metadata built at the original decision point. Replay returns the same
+/// bytes and the retained metadata, never a re-derivation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RememberedResponse {
+    request: Vec<u8>,
+    reply: String,
+    summary: BrokerCallSummary,
+}
+
+/// Exact accepted metadata retained alongside the cached projection body so
+/// read calls never reparse the wire JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BrokerPresentationMeta {
+    state_revision: u64,
+    observation_seq: u64,
+}
+
 /// Outcome of one fresh capture dispatch: either an unbound core reply for
 /// the caller to strip, project, bind, and remember, or an already-shaped
 /// core rejection for the caller to bind and remember without touching the
@@ -423,13 +389,36 @@ struct PreparedCapture {
     preview_assoc_is_some: bool,
     has_preview_geometry: bool,
     suspended: bool,
-    trace_meta: Option<BrokerPreviewTraceMeta>,
+    preview_id: Option<u64>,
+}
+
+/// Checked contiguous internal command sequence range staged for one
+/// capture-local inline batch. The broker prechecks the range before
+/// dispatch and commits it only when a ready transition is adopted, so
+/// refusals and bootstraps leave the sequence namespace untouched.
+#[derive(Clone, Copy)]
+struct InlineSeqRange {
+    first: u64,
+    count: u64,
+}
+
+impl InlineSeqRange {
+    #[cfg(test)]
+    const EMPTY: Self = Self { first: 0, count: 0 };
+
+    fn end(self) -> u64 {
+        self.first + self.count
+    }
 }
 
 /// Sole world broker. Not Clone: exactly one lives behind the service lock.
 #[derive(Debug)]
 pub struct WorldBroker {
     engine: WorldEngine,
+    log: BrokerLog,
+    /// One broker-owned generation handle per lifetime. Every call summary
+    /// clones this handle instead of allocating a fresh string.
+    generation_token: Arc<str>,
     clock_base: Instant,
     next_observation_seq: u64,
     next_request_seq: u64,
@@ -448,6 +437,17 @@ pub struct WorldBroker {
     /// Cached renderer read body: window rows without write tokens, paint
     /// descriptors, and the trimmed preview. Never the full reply.
     presentation: Option<CachedProjectionV4>,
+    /// Exact revision/observation metadata for `presentation`, installed and
+    /// cleared in lockstep so the read route never reparses the cached body.
+    presentation_meta: Option<BrokerPresentationMeta>,
+    /// Compact accepted-world retention consumed by the read-only
+    /// diagnostics summary. Empty before readiness; replaced only by an
+    /// accepted ready capture and cleared by reset/rotation. No maps, sorts,
+    /// aliases, or JSON exist until the control read asks.
+    diagnostics_input: Option<DiagnosticsInput>,
+    /// Control-read cache for the exact JSON built from `diagnostics_input`.
+    /// Invalidated whenever the input is replaced or cleared.
+    diagnostics_json: Option<String>,
     /// Causal coverage of the cached projection: the native-invalidation
     /// witness (source instance plus counter) the accepted capture
     /// covered, or `None` when the capture carried no proof (missing
@@ -480,7 +480,7 @@ pub struct WorldBroker {
     /// oldest-first eviction. Byte-identical redelivery of a remembered
     /// source replays exactly; the same source with different bytes refuses
     /// as reused.
-    responses: HashMap<String, (Vec<u8>, String)>,
+    responses: HashMap<String, RememberedResponse>,
     response_order: VecDeque<String>,
     response_bytes: usize,
     /// Broker-owned wake event epoch (the server wake cursor): advances on
@@ -496,7 +496,7 @@ pub struct WorldBroker {
     /// Delivered-but-uncollected wake reply keyed by waiter nonce. The
     /// parked task collects exactly its own nonce; a lease expiry never
     /// creates one, so a lost wake reply re-uses the old cursor.
-    wait_ready: Option<(String, String)>,
+    wait_ready: Option<(String, BrokerCall)>,
     #[cfg(test)]
     max_reply_bytes_override: Option<usize>,
 }
@@ -572,8 +572,11 @@ impl WorldBroker {
     fn fresh(host: Host) -> Self {
         let generation = crate::world_service::mint_core_generation();
         let engine = WorldEngine::new(&generation).expect("minted generation is valid");
+        let generation_token: Arc<str> = Arc::from(generation.as_str());
         Self {
             engine,
+            log: BrokerLog::default(),
+            generation_token,
             clock_base: Instant::now(),
             next_observation_seq: 1,
             next_request_seq: 1,
@@ -585,6 +588,9 @@ impl WorldBroker {
             retired: HashMap::new(),
             retired_order: VecDeque::new(),
             presentation: None,
+            presentation_meta: None,
+            diagnostics_input: None,
+            diagnostics_json: None,
             presentation_covered: None,
             capture_lifetime: None,
             source_floor: 0,
@@ -602,6 +608,14 @@ impl WorldBroker {
             #[cfg(test)]
             max_reply_bytes_override: None,
         }
+    }
+
+    pub(crate) fn set_log(&mut self, log: BrokerLog) {
+        self.log = log;
+    }
+
+    pub(crate) fn log(&self) -> &BrokerLog {
+        &self.log
     }
 
     #[cfg(test)]
@@ -686,7 +700,9 @@ impl WorldBroker {
     pub fn rotate(&mut self) {
         let host = self.host;
         let displaced = self.take_parked_waiter();
+        let log = self.log.clone();
         *self = Self::fresh(host);
+        self.log = log;
         if let Some(waiter) = displaced {
             self.complete_displaced(waiter);
         }
@@ -718,7 +734,19 @@ impl WorldBroker {
     /// lifetime rebinds. Settings keep their revision rules and never reset.
     /// The engine binds at handshake; the broker forwards the producer
     /// identity as supplied with no application-identity policy.
+    /// Body-only projection of [`Self::discover_connection_call`].
     pub fn discover_connection(&mut self, input: &str) -> Result<String, BrokerError> {
+        self.discover_connection_call(input).map(|call| call.body)
+    }
+
+    /// Discovery route with typed metadata. Only a successful handshake
+    /// resets; every handshake reaches core and starts fresh, so all broker
+    /// sequencing, replay, queue, result, and presentation state drops with
+    /// the old lifetime and the producer lifetime rebinds. Settings keep
+    /// their revision rules and never reset. The engine binds at handshake;
+    /// the broker forwards the producer identity as supplied with no
+    /// application-identity policy.
+    pub fn discover_connection_call(&mut self, input: &str) -> Result<BrokerCall, BrokerError> {
         if input.len() > WORLD_MAX_REQUEST_BYTES {
             return Err(BrokerError::Oversized);
         }
@@ -733,7 +761,13 @@ impl WorldBroker {
                 if e.0 == "oversized" {
                     return Err(BrokerError::Oversized);
                 }
-                return Ok(self.setup_error_body("malformed", "request is malformed"));
+                let body = self.setup_error_body("malformed", "request is malformed");
+                let summary = BrokerCallSummary::rejected(
+                    BrokerRoute::Discover,
+                    self.generation_token.clone(),
+                    BrokerReason::Malformed,
+                );
+                return Ok(BrokerCall::new(body, summary));
             }
         };
         if reply.len() > max_reply_bytes {
@@ -742,8 +776,20 @@ impl WorldBroker {
         if let Ok(handshake) = tiler_protocol::connection_protocol::decode_handshake_reply(&reply) {
             if let Some(kind) = handshake.kind {
                 let k = kind.as_str();
-                return Ok(self.setup_error_body(k, k));
+                let body = self.setup_error_body(k, k);
+                let summary = BrokerCallSummary::rejected(
+                    BrokerRoute::Discover,
+                    self.generation_token.clone(),
+                    BrokerReason::from_kind(k),
+                );
+                return Ok(BrokerCall::new(body, summary));
             }
+            let generation: Arc<str> = Arc::from(
+                handshake
+                    .generation
+                    .clone()
+                    .unwrap_or_else(|| self.generation().to_owned()),
+            );
             // Every successful handshake resets, including the first
             // one whose generation equals the construction seed.
             let displaced = self.take_parked_waiter();
@@ -755,6 +801,9 @@ impl WorldBroker {
             self.retired.clear();
             self.retired_order.clear();
             self.presentation = None;
+            self.presentation_meta = None;
+            self.diagnostics_input = None;
+            self.diagnostics_json = None;
             self.presentation_covered = None;
             self.source_floor = 0;
             self.watermarks.clear();
@@ -768,12 +817,31 @@ impl WorldBroker {
             self.next_request_seq = 1;
             self.next_command_seq = 1;
             self.clock_base = clock_base;
+            self.generation_token = Arc::clone(&generation);
             if let Some(waiter) = displaced {
                 self.complete_displaced(waiter);
             }
             self.capture_lifetime = Some(handshake.adapter);
+            let summary =
+                BrokerCallSummary::new(BrokerRoute::Discover, BrokerOutcome::Handshake, generation);
+            return Ok(BrokerCall::new(reply, summary));
         }
-        Ok(reply)
+        if tiler_protocol::connection_protocol::decode_settings_reply(&reply).is_ok() {
+            let summary = BrokerCallSummary::new(
+                BrokerRoute::Discover,
+                BrokerOutcome::Settings,
+                self.generation_token.clone(),
+            );
+            return Ok(BrokerCall::new(reply, summary));
+        }
+        // The only other successful connection-router reply is the bounded
+        // settings generation-mismatch error body.
+        let summary = BrokerCallSummary::rejected(
+            BrokerRoute::Discover,
+            self.generation_token.clone(),
+            BrokerReason::GenerationMismatch,
+        );
+        Ok(BrokerCall::new(reply, summary))
     }
 
     /// Unbound in-band rejection for connection setup (`DiscoverWorld`)
@@ -797,49 +865,89 @@ impl WorldBroker {
         )
     }
 
+    /// Bounded route rejection with typed metadata for non-capture lanes.
+    fn route_error_call(&self, route: BrokerRoute, kind: &str, message: &str) -> BrokerCall {
+        BrokerCall::new(
+            self.error_body(kind, message),
+            BrokerCallSummary::rejected(
+                route,
+                self.generation_token.clone(),
+                BrokerReason::from_kind(kind),
+            ),
+        )
+    }
+
     /// Bounded in-band rejection for a parsed capture: binds the source,
-    /// watermark, and clock.
-    fn bound_error(&self, kind: &str, message: &str, parsed: &ParsedCapture, clock: u64) -> String {
-        bind_response(
+    /// watermark, and clock, and carries the closed rejection reason.
+    fn bound_error(
+        &self,
+        kind: &str,
+        message: &str,
+        parsed: &ParsedCapture,
+        clock: u64,
+    ) -> BrokerCall {
+        let body = bind_response(
             &encode_error(kind, message, self.generation()),
             &parsed.source,
             parsed.native_invalid,
             clock,
+        );
+        let summary = BrokerCallSummary::rejected(
+            BrokerRoute::Capture,
+            self.generation_token.clone(),
+            BrokerReason::from_kind(kind),
         )
+        .with_watermark(parsed.native_invalid);
+        BrokerCall::new(body, summary)
     }
 
-    /// Evaluate one capture envelope end to end: bound the bytes, parse the
-    /// strict v4 envelope, replay byte-identical redeliveries of remembered
-    /// sources without touching the engine (never draining from an old
-    /// capture), otherwise bind generation/lifetime/watermark/source
-    /// sequence, stamp the broker-owned sequencing namespace, validate
-    /// commandless before draining, snapshot the whole parked FIFO batch,
-    /// and dispatch. In-band rejections bind for their source and are remembered
-    /// exactly like accepted replies, but never touch the presentation cache
-    /// (last accepted projection only) and never retire queued commands they
-    /// did not dispatch.
+    /// Body-only projection of [`Self::dispatch_capture_call`].
     pub fn dispatch_capture(&mut self, envelope: &str) -> Result<String, BrokerError> {
+        self.dispatch_capture_call(envelope).map(|call| call.body)
+    }
+
+    /// Evaluate one capture envelope end to end with typed metadata. Bound
+    /// the bytes, parse the strict v4 envelope, replay byte-identical
+    /// redeliveries of remembered sources without touching the engine (never
+    /// draining from an old capture), otherwise bind
+    /// generation/lifetime/watermark/source sequence, stamp the broker-owned
+    /// sequencing namespace, validate commandless before draining, snapshot
+    /// the whole parked FIFO batch, and dispatch. In-band rejections bind for
+    /// their source and are remembered exactly like accepted replies, but
+    /// never touch the presentation cache (last accepted projection only)
+    /// and never retire queued commands they did not dispatch.
+    pub fn dispatch_capture_call(&mut self, envelope: &str) -> Result<BrokerCall, BrokerError> {
         if envelope.len() > WORLD_MAX_REQUEST_BYTES {
             return Err(BrokerError::Oversized);
         }
         let parsed = match parse_capture_envelope(envelope) {
             Ok(parsed) => parsed,
             Err(failure) => {
-                return Ok(bind_response(
+                let body = bind_response(
                     &encode_error(failure.kind, failure.message, self.generation()),
                     &failure.source,
                     failure.native_invalid,
                     self.monotonic_ms(),
-                ));
+                );
+                let summary = BrokerCallSummary::rejected(
+                    BrokerRoute::Capture,
+                    self.generation_token.clone(),
+                    BrokerReason::from_kind(failure.kind),
+                )
+                .with_watermark(failure.native_invalid);
+                return Ok(BrokerCall::new(body, summary));
             }
         };
         // Byte-identical redelivery of a remembered source replays exactly:
         // no new sequences, no revision bump, and never a drain from an old
         // capture. A remembered source with different bytes refuses as
         // reused instead of aliasing a new observation.
-        if let Some((prior, response)) = self.responses.get(&parsed.source) {
-            if prior == envelope.as_bytes() {
-                return Ok(response.clone());
+        if let Some(remembered) = self.responses.get(&parsed.source) {
+            if remembered.request == envelope.as_bytes() {
+                return Ok(BrokerCall::new(
+                    remembered.reply.clone(),
+                    remembered.summary.clone().replayed(),
+                ));
             }
             return Ok(self.bound_error(
                 "source-reused",
@@ -888,6 +996,19 @@ impl WorldBroker {
                 clock_now,
             ));
         }
+        // Capture-local inline batch: validate every entry before any
+        // dispatch side effect. This gate runs after the unchanged
+        // replay/generation/lifetime/watermark/source binding gates but
+        // before the source floor, command sequencing, or the external FIFO
+        // drains, so invalid or over-capacity inline input refuses in-band
+        // with no inline side effects and no internal-drain rotation.
+        let inline_commands =
+            match decode_inline_commands(parsed.inline_commands.as_ref(), self.pending.len()) {
+                Ok(commands) => commands,
+                Err((kind, message)) => {
+                    return Ok(self.bound_error(kind, message, &parsed, clock_now));
+                }
+            };
         // v4 capture: the inner report already carries projected v4 facts
         // (the strict v4 codec owns the shape, including `rendererInput`).
         // The retired v3 raw KWin classification (`predicate`/`hostOwned`
@@ -907,6 +1028,7 @@ impl WorldBroker {
             source_seq,
             native_invalid,
             inner,
+            inline_commands: _,
         } = parsed;
         let mut raw_inner = inner;
         // Broker-owned gesture normalization: the raw native lane folds to
@@ -931,6 +1053,7 @@ impl WorldBroker {
                     source_seq,
                     native_invalid,
                     inner: Map::new(),
+                    inline_commands: None,
                 };
                 return self.remember_rejection(&refused, envelope, kind, message, clock_now);
             }
@@ -952,6 +1075,7 @@ impl WorldBroker {
                     source_seq,
                     native_invalid,
                     inner: Map::new(),
+                    inline_commands: None,
                 };
                 return self.remember_rejection(&refused, envelope, kind, message, clock_now);
             }
@@ -963,6 +1087,7 @@ impl WorldBroker {
             source_seq,
             native_invalid,
             inner: raw_inner,
+            inline_commands: None,
         };
         self.source_floor = parsed.source_seq;
         let observation_seq = self.take_observation_seq()?;
@@ -1007,6 +1132,19 @@ impl WorldBroker {
         // source-reuse remain anchored to the original envelope bytes above,
         // and each fresh source carries a fresh broker reqSeq.
         gate_decoded_attempts_by_clock(&mut plain_decoded.report, clock);
+        // Stage a checked internal command sequence range for the
+        // capture-local inline entries after every external FIFO sequence, so
+        // the single ordered batch stays strictly ascending: parked FIFO
+        // first, then the inline array in input order. The range is only
+        // prechecked here; it commits after a ready transition is adopted,
+        // so refusals and bootstraps never spend the command namespace.
+        let inline_range = InlineSeqRange {
+            first: self.next_command_seq,
+            count: u64::try_from(inline_commands.len()).map_err(|_| BrokerError::Rotate)?,
+        };
+        if inline_range.first.checked_add(inline_range.count).is_none() {
+            return Err(BrokerError::Rotate);
+        }
         // Parked FIFO batch: snapshot the whole queue for this fresh
         // capture. Commands arriving during this dispatch stay parked for
         // the next capture. Every entry is already a typed WorldCommand
@@ -1014,9 +1152,14 @@ impl WorldBroker {
         // capture/run/publication through the batched core lane, which
         // settles each command individually with a single final world.
         let drained: VecDeque<QueuedCommand> = std::mem::take(&mut self.pending);
+        let inline_batch = inline_commands
+            .into_iter()
+            .enumerate()
+            .map(|(offset, command)| (inline_range.first + offset as u64, command));
         let batch: Vec<(u64, tiler_core::world_report::WorldCommand)> = drained
             .iter()
             .map(|queued| (queued.global_seq, queued.command.clone()))
+            .chain(inline_batch)
             .collect();
         let wake_epoch = self.wake_epoch;
         let max_reply_bytes = self.final_reply_max_bytes();
@@ -1055,6 +1198,7 @@ impl WorldBroker {
         .with_wake_precheck(&wake_precheck);
         let settled = &self.settled;
         let retired = &self.retired;
+        let log = &self.log;
         let transition = match gate.dispatch_with_prepare(
             &mut self.engine,
             &plain_decoded.report,
@@ -1071,9 +1215,13 @@ impl WorldBroker {
                             && !settled.contains_key(&key)
                             && !retired.contains_key(&key)
                         {
-                            eprintln!(
-                                "omnitiler:world-fault missing-prior-result seq={} client={}",
-                                disp.seq, queued.client
+                            log.log(
+                                Level::Error,
+                                Event::BrokerFault,
+                                &[
+                                    Field::text(FieldKey::Reason, "missing-prior-result"),
+                                    Field::display(FieldKey::Cmdseq, &disp.seq),
+                                ],
                             );
                             return Err(BrokerError::Rotate);
                         }
@@ -1103,6 +1251,7 @@ impl WorldBroker {
                     clock,
                     &mut staged_gesture_lane,
                     gesture_assoc.as_ref(),
+                    inline_range,
                 )?);
                 Ok(())
             },
@@ -1123,6 +1272,7 @@ impl WorldBroker {
                 return Err(err);
             }
         };
+        let observed_windows = std::mem::take(&mut plain_decoded.report.windows);
         self.finish_capture_outcome_prepared(
             &parsed,
             envelope,
@@ -1130,10 +1280,12 @@ impl WorldBroker {
             covered,
             staged_gesture_lane,
             drained,
+            inline_range,
             transition.incorporation,
             transition.outcome,
             transition.dispositions,
             prepared,
+            Some(observed_windows),
         )
     }
 
@@ -1185,11 +1337,14 @@ impl WorldBroker {
             covered,
             staged_gesture_lane,
             drained,
+            InlineSeqRange::EMPTY,
             incorporation,
             outcome,
             dispositions,
             prepared,
+            None,
         )
+        .map(|call| call.body)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1201,21 +1356,62 @@ impl WorldBroker {
         covered: Option<CoverWitness>,
         staged_gesture_lane: crate::host::kde::GestureLane,
         drained: VecDeque<QueuedCommand>,
+        inline_range: InlineSeqRange,
         incorporation: tiler_core::world_report::ReportIncorporation,
         outcome: WorldOutcome,
         dispositions: Vec<tiler_core::world_report::BatchDisposition>,
         prepared: Option<PreparedCapture>,
-    ) -> Result<String, BrokerError> {
-        let prepared = match outcome {
+        observed_windows: Option<Vec<tiler_core::world_report::WindowFact>>,
+    ) -> Result<BrokerCall, BrokerError> {
+        let (prepared, summary) = match outcome {
             WorldOutcome::Accepted(reply) | WorldOutcome::CommandConsumed(reply) => {
+                let summary = BrokerCallSummary::new(
+                    BrokerRoute::Capture,
+                    capture_outcome(&reply),
+                    self.generation_token.clone(),
+                )
+                .with_watermark(parsed.native_invalid)
+                .with_observation(reply.state_revision, reply.based_on_observation_seq)
+                .with_signal(BrokerSignalKind::PresentationUpdated, reply.state_revision);
                 if reply.ready {
+                    // Ready adoption commits the prechecked inline sequence
+                    // range; refusals and bootstraps never spend it.
+                    if inline_range.count > 0 {
+                        self.next_command_seq = inline_range.end();
+                    }
+                    use tiler_core::world_report::{CommandDisposition, CommandResult};
+                    for item in &dispositions {
+                        if let CommandDisposition::Refused(kind)
+                        | CommandDisposition::Executed(Some(CommandResult::Rejected {
+                            kind,
+                        })) = &item.disposition
+                        {
+                            self.log.log(
+                                Level::Info,
+                                Event::CommandRefused,
+                                &[
+                                    Field::text(FieldKey::Gen, self.generation()),
+                                    Field::display(FieldKey::Cmdseq, &item.seq),
+                                    Field::text(FieldKey::Reason, kind.as_str()),
+                                ],
+                            );
+                        }
+                    }
                     self.settle_batch_infallible(&drained, &dispositions);
+                    if let Some(observed) = observed_windows {
+                        self.diagnostics_input = Some(DiagnosticsInput::new(reply, observed));
+                        self.diagnostics_json = None;
+                    }
                 } else {
                     // Pre-ready bootstrap can install pending intent without
                     // advancing replay, and never executes the drained batch.
                     self.repark_batch(drained);
                 }
-                prepared.expect("prepare callback runs before Accepted/CommandConsumed adoption")
+                (
+                    prepared
+                        .expect("prepare callback runs before Accepted/CommandConsumed adoption"),
+                    summary,
+                )
             }
             WorldOutcome::Duplicate(reply) => {
                 // Defensive core duplicate returns cached publication with no
@@ -1229,6 +1425,7 @@ impl WorldBroker {
                     clock,
                     gesture_assoc: None,
                     gesture_settled_assoc: None,
+                    inline_results: None,
                 };
                 // Defensive core replay is for the latest adopted candidate;
                 // its retained roster plan is still the one published with it.
@@ -1238,7 +1435,16 @@ impl WorldBroker {
                 if bound.len() > self.final_reply_max_bytes() {
                     return Err(BrokerError::Oversized);
                 }
-                return Ok(bound);
+                let summary = BrokerCallSummary::new(
+                    BrokerRoute::Capture,
+                    BrokerOutcome::Replayed,
+                    self.generation_token.clone(),
+                )
+                .with_watermark(parsed.native_invalid)
+                .with_observation(reply.state_revision, reply.based_on_observation_seq)
+                .with_signal(BrokerSignalKind::PresentationUpdated, reply.state_revision)
+                .replayed();
+                return Ok(BrokerCall::new(bound, summary));
             }
             WorldOutcome::Rejected { kind, message } => {
                 if incorporation != tiler_core::world_report::ReportIncorporation::NotAdmitted
@@ -1246,7 +1452,11 @@ impl WorldBroker {
                     && kind == "snapshot-invalid"
                     && (message == "command-invalid" || message == "command-order-invalid")
                 {
-                    eprintln!("omnitiler:world-fault internal-drain kind={kind} message={message}");
+                    self.log.log(
+                        Level::Error,
+                        Event::BrokerFault,
+                        &[Field::text(FieldKey::Reason, "internal-drain")],
+                    );
                     return Err(BrokerError::Rotate);
                 }
                 self.repark_batch(drained);
@@ -1256,10 +1466,10 @@ impl WorldBroker {
         // Staged gesture map, projection, coverage, watermark, and source
         // replay install only after final preparation and settlement succeed.
         self.gesture_lane = staged_gesture_lane;
-        if let Some(meta) = prepared.trace_meta {
+        if Level::Debug.is_enabled(self.log.level()) {
             let decision = if prepared.suspended {
                 "suspended"
-            } else if meta.preview_id.is_none() {
+            } else if prepared.preview_id.is_none() {
                 "absent"
             } else if !prepared.has_preview_geometry {
                 "malformed"
@@ -1268,52 +1478,42 @@ impl WorldBroker {
             } else {
                 "projected-unproven"
             };
-            let core_preview = if meta.preview_id.is_some() {
-                "present"
-            } else {
-                "none"
-            };
-            let id_str = meta
-                .preview_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "-".to_owned());
-            let domain_out = meta
-                .domain_out
-                .as_deref()
-                .map(crate::float_intent_store::sanitize_correlation)
-                .unwrap_or("-");
-            let suspended_out = meta
-                .suspended_output
-                .as_deref()
-                .map(crate::float_intent_store::sanitize_correlation)
-                .unwrap_or("-");
-            let assoc_state = if !prepared.has_preview_geometry {
-                "-"
-            } else if prepared.preview_assoc_is_some {
-                "proven"
-            } else {
-                "none"
-            };
-            emit_broker_trace(format!(
-                "omnitiler:broker:trace ev=drag-preview-projection gen={} req={} rev={} obs={} corePreview={} id={} domainOut={} suspendedOutput={} assoc={} decision={}",
-                meta.gen_id,
-                meta.req_id,
-                meta.rev,
-                meta.obs,
-                core_preview,
-                id_str,
-                domain_out,
-                suspended_out,
-                assoc_state,
-                decision,
-            ));
+            let mut fields = [
+                Field::text(FieldKey::Gen, self.generation()),
+                Field::text(FieldKey::Outcome, decision),
+                Field::text(FieldKey::Rev, ""),
+                Field::text(FieldKey::Obs, ""),
+                Field::text(FieldKey::Internal, ""),
+            ];
+            let mut len = 2;
+            for (key, value) in [
+                (FieldKey::Rev, &summary.state_revision),
+                (FieldKey::Obs, &summary.observation_seq),
+                (FieldKey::Internal, &prepared.preview_id),
+            ] {
+                if let Some(value) = value {
+                    fields[len] = Field::display(key, value);
+                    len += 1;
+                }
+            }
+            self.log
+                .log(Level::Debug, Event::DragPreviewProjection, &fields[..len]);
         }
-        self.presentation = Some(prepared.projection);
+        let PreparedCapture {
+            bound, projection, ..
+        } = prepared;
+        self.presentation = Some(projection);
+        self.presentation_meta = summary.state_revision.zip(summary.observation_seq).map(
+            |(state_revision, observation_seq)| BrokerPresentationMeta {
+                state_revision,
+                observation_seq,
+            },
+        );
         self.presentation_covered = covered;
         self.watermarks
             .insert(parsed.adapter.clone(), parsed.native_invalid);
-        self.remember_response(&parsed.source, envelope.as_bytes(), &prepared.bound);
-        Ok(prepared.bound)
+        self.remember_response(&parsed.source, envelope.as_bytes(), &bound, &summary);
+        Ok(BrokerCall::new(bound, summary))
     }
 
     /// Bind one in-band rejection for its source, remember it for exact
@@ -1327,13 +1527,18 @@ impl WorldBroker {
         kind: &str,
         message: &str,
         clock: u64,
-    ) -> Result<String, BrokerError> {
-        let bound = self.bound_error(kind, message, parsed, clock);
-        if bound.len() > WORLD_MAX_REPLY_BYTES {
+    ) -> Result<BrokerCall, BrokerError> {
+        let call = self.bound_error(kind, message, parsed, clock);
+        if call.body.len() > WORLD_MAX_REPLY_BYTES {
             return Err(BrokerError::Oversized);
         }
-        self.remember_response(&parsed.source, envelope.as_bytes(), &bound);
-        Ok(bound)
+        self.remember_response(
+            &parsed.source,
+            envelope.as_bytes(),
+            &call.body,
+            &call.summary,
+        );
+        Ok(call)
     }
 
     /// Stamp the broker-owned namespace onto one commandless inner
@@ -1498,32 +1703,58 @@ impl WorldBroker {
         }
     }
 
-    /// File one external command. Duplicates at or below the per-sender
-    /// per-client high-water never re-execute; new commands take the next
-    /// global sequence and park for the next fresh capture, which drains
-    /// the whole FIFO in one batch. The `sender` is the authenticated
-    /// D-Bus unique name: the client namespace binds it, so one sender can
-    /// never move another's high-water. The request's generation binds
-    /// before any high-water or queue state is touched: a stale generation
-    /// refuses as generation-mismatch, so a delayed call from a superseded
-    /// lifetime can never file an old intent into the new world.
+    /// Body-only projection of [`Self::queue_command_call`].
     pub fn queue_command(&mut self, sender: &str, request: &str) -> Result<String, BrokerError> {
+        self.queue_command_call(sender, request)
+            .map(|call| call.body)
+    }
+
+    /// File one external command with typed metadata. Duplicates at or below
+    /// the per-sender per-client high-water never re-execute; new commands
+    /// take the next global sequence and park for the next fresh capture,
+    /// which drains the whole FIFO in one batch. The `sender` is the
+    /// authenticated D-Bus unique name: the client namespace binds it, so one
+    /// sender can never move another's high-water. The request's generation
+    /// binds before any high-water or queue state is touched: a stale
+    /// generation refuses as generation-mismatch, so a delayed call from a
+    /// superseded lifetime can never file an old intent into the new world.
+    pub fn queue_command_call(
+        &mut self,
+        sender: &str,
+        request: &str,
+    ) -> Result<BrokerCall, BrokerError> {
         if request.len() > WORLD_MAX_REQUEST_BYTES {
             return Err(BrokerError::Oversized);
         }
         let sender = match valid_sender(sender) {
             Some(sender) => sender,
-            None => return Ok(self.error_body("unauthorized", "unauthorized")),
+            None => {
+                return Ok(self.route_error_call(
+                    BrokerRoute::Queue,
+                    "unauthorized",
+                    "unauthorized",
+                ));
+            }
         };
         let (generation, client, client_cmd, command_value) = match parse_queue_request(request) {
             Ok(parsed) => parsed,
-            Err((kind, message)) => return Ok(self.error_body(kind, message)),
+            Err((kind, message)) => {
+                return Ok(self.route_error_call(BrokerRoute::Queue, kind, message));
+            }
         };
         if generation != self.generation() {
-            return Ok(self.error_body("generation-mismatch", "generation mismatch"));
+            return Ok(self.route_error_call(
+                BrokerRoute::Queue,
+                "generation-mismatch",
+                "generation mismatch",
+            ));
         }
         let Ok(command) = decode_command_value_v4(&command_value) else {
-            return Ok(self.error_body("snapshot-invalid", "command-invalid"));
+            return Ok(self.route_error_call(
+                BrokerRoute::Queue,
+                "snapshot-invalid",
+                "command-invalid",
+            ));
         };
         let namespace = (sender.clone(), client.clone());
         let mark = self.highwater.get(&namespace).copied().unwrap_or(0);
@@ -1536,19 +1767,30 @@ impl WorldBroker {
                 .map(|q| q.global_seq)
                 .or_else(|| self.settled.get(&key).map(Settlement::global_seq))
                 .or_else(|| self.retired.get(&key).map(Settlement::global_seq));
-            return Ok(queue_reply(
+            let body = queue_reply(
                 "duplicate",
                 self.generation(),
                 &client,
                 &client_cmd.to_string(),
                 global,
-            ));
+            );
+            let mut summary = BrokerCallSummary::new(
+                BrokerRoute::Queue,
+                BrokerOutcome::Duplicate,
+                self.generation_token.clone(),
+            );
+            summary.command_seq = global;
+            return Ok(BrokerCall::new(body, summary));
         }
         if self.pending.len() >= MAX_PENDING_COMMANDS
             || (self.highwater.len() >= MAX_COMMAND_CLIENTS
                 && !self.highwater.contains_key(&namespace))
         {
-            return Ok(self.error_body("queue-full", "command queue is full"));
+            return Ok(self.route_error_call(
+                BrokerRoute::Queue,
+                "queue-full",
+                "command queue is full",
+            ));
         }
         let global_seq = self.take_command_seq()?;
         let client_cmd_text = client_cmd.to_string();
@@ -1568,89 +1810,197 @@ impl WorldBroker {
         // parked waiter: the actuator's follow-up capture drains it.
         self.take_wake_epoch()?;
         self.complete_waiter_if_work();
-        Ok(queue_reply(
+        let body = queue_reply(
             "queued",
             self.generation(),
             &client,
             &client_cmd_text,
             Some(global_seq),
-        ))
+        );
+        let summary = BrokerCallSummary::new(
+            BrokerRoute::Queue,
+            BrokerOutcome::Queued,
+            self.generation_token.clone(),
+        )
+        .with_command_seq(global_seq)
+        .with_signal(BrokerSignalKind::CommandQueued, global_seq);
+        Ok(BrokerCall::new(body, summary))
     }
 
-    /// Collect one settled terminal result. Pending commands report
-    /// `pending`; settled commands report `ready` (with the core result) or
-    /// `failed` (with the explicit rejection kind/message), re-served
-    /// verbatim while the bounded memory holds them so a lost take reply
-    /// never loses the outcome and replays never touch effects; forgotten
-    /// keys report `duplicate` (never re-execute); unknown keys reject. The
-    /// `sender` binds the namespace: cross-sender collection rejects as
-    /// unknown. The request's generation binds before any settlement or
-    /// high-water access: a stale generation refuses as
-    /// generation-mismatch, so a delayed take from a superseded lifetime
-    /// can never collect (or clear) another world's outcome.
+    /// Body-only projection of [`Self::take_result_call`].
     pub fn take_result(&mut self, sender: &str, request: &str) -> Result<String, BrokerError> {
+        self.take_result_call(sender, request).map(|call| call.body)
+    }
+
+    /// Collect one settled terminal result with typed metadata. Pending
+    /// commands report `pending`; settled commands report `ready` (with the
+    /// core result) or `failed` (with the explicit rejection kind/message),
+    /// re-served verbatim while the bounded memory holds them so a lost take
+    /// reply never loses the outcome and replays never touch effects;
+    /// forgotten keys report `duplicate` (never re-execute); unknown keys
+    /// reject. The `sender` binds the namespace: cross-sender collection
+    /// rejects as unknown. The request's generation binds before any
+    /// settlement or high-water access: a stale generation refuses as
+    /// generation-mismatch, so a delayed take from a superseded lifetime can
+    /// never collect (or clear) another world's outcome.
+    pub fn take_result_call(
+        &mut self,
+        sender: &str,
+        request: &str,
+    ) -> Result<BrokerCall, BrokerError> {
         if request.len() > WORLD_MAX_REQUEST_BYTES {
             return Err(BrokerError::Oversized);
         }
         let sender = match valid_sender(sender) {
             Some(sender) => sender,
-            None => return Ok(self.error_body("unauthorized", "unauthorized")),
+            None => {
+                return Ok(self.route_error_call(
+                    BrokerRoute::Take,
+                    "unauthorized",
+                    "unauthorized",
+                ));
+            }
         };
         let (generation, client, client_cmd) = match parse_take_request(request) {
             Ok(parsed) => parsed,
-            Err((kind, message)) => return Ok(self.error_body(kind, message)),
+            Err((kind, message)) => {
+                return Ok(self.route_error_call(BrokerRoute::Take, kind, message));
+            }
         };
         if generation != self.generation() {
-            return Ok(self.error_body("generation-mismatch", "generation mismatch"));
+            return Ok(self.route_error_call(
+                BrokerRoute::Take,
+                "generation-mismatch",
+                "generation mismatch",
+            ));
         }
         let key = (sender.clone(), client.clone(), client_cmd.to_string());
-        if self.pending.iter().any(|q| q.key() == key) {
-            return Ok(take_pending_reply(self.generation()));
+        if let Some(queued) = self.pending.iter().find(|queued| queued.key() == key) {
+            let summary = BrokerCallSummary::new(
+                BrokerRoute::Take,
+                BrokerOutcome::Pending,
+                self.generation_token.clone(),
+            )
+            .with_command_seq(queued.global_seq);
+            return Ok(BrokerCall::new(
+                take_pending_reply(self.generation()),
+                summary,
+            ));
         }
         if let Some(settled) = self.settled.remove(&key) {
             self.settled_order.retain(|k| k != &key);
+            let summary = self.settlement_summary(&settled);
             let reply = take_settlement_reply(self.generation(), &settled);
             self.retire_settlement(key, settled);
-            return Ok(reply);
+            return Ok(BrokerCall::new(reply, summary));
         }
         if let Some(retired) = self.retired.get(&key) {
-            return Ok(take_settlement_reply(self.generation(), retired));
+            let summary = self.settlement_summary(retired);
+            return Ok(BrokerCall::new(
+                take_settlement_reply(self.generation(), retired),
+                summary,
+            ));
         }
         let mark = self.highwater.get(&(sender, client)).copied().unwrap_or(0);
         if client_cmd <= mark {
-            Ok(take_duplicate_reply(self.generation()))
+            let summary = BrokerCallSummary::new(
+                BrokerRoute::Take,
+                BrokerOutcome::Duplicate,
+                self.generation_token.clone(),
+            );
+            Ok(BrokerCall::new(
+                take_duplicate_reply(self.generation()),
+                summary,
+            ))
         } else {
-            Ok(self.error_body("unknown-command", "unknown command"))
+            Ok(self.route_error_call(BrokerRoute::Take, "unknown-command", "unknown command"))
         }
     }
 
-    /// Read the cached accepted renderer projection: window rows without
-    /// write tokens and the foreground, border, and underlay descriptors.
-    /// Never carries the full state arrays, one-shot lanes, or pager. The
-    /// preview carries drop geometry (`rect`, mover-home `sourceOut`/`sourceWs`,
-    /// insertion-neighbor `win`, producing-gesture `producerInstance`/
-    /// `producerSerial` or nulls when unproven; null when the cached reply
-    /// carried none). Every served projection also binds the causal
-    /// coverage the cached capture covered (`coveredInstance`/
-    /// `coveredInvalid`, nulls when unproven). Missing proof yields no
-    /// drawable coverage, never guessed truth.
+    /// Typed metadata for one collected terminal settlement.
+    fn settlement_summary(&self, settlement: &Settlement) -> BrokerCallSummary {
+        let (outcome, reason) = match settlement {
+            Settlement::Ready { .. } => (BrokerOutcome::Ready, None),
+            Settlement::Failed { kind, .. } => {
+                (BrokerOutcome::Failed, Some(BrokerReason::from_kind(kind)))
+            }
+        };
+        let mut summary =
+            BrokerCallSummary::new(BrokerRoute::Take, outcome, self.generation_token.clone())
+                .with_command_seq(settlement.global_seq());
+        summary.reason = reason;
+        summary
+    }
+
+    /// Body-only projection of [`Self::read_presentation_call`].
     pub fn read_presentation(&self, request: &str) -> Result<String, BrokerError> {
+        self.read_presentation_call(request).map(|call| call.body)
+    }
+
+    /// Read the cached accepted renderer projection with typed metadata:
+    /// window rows without write tokens and the foreground, border, and
+    /// underlay descriptors. Never carries the full state arrays, one-shot
+    /// lanes, or pager. The preview carries drop geometry (`rect`,
+    /// mover-home `sourceOut`/`sourceWs`, insertion-neighbor `win`,
+    /// producing-gesture `producerInstance`/`producerSerial` or nulls when
+    /// unproven; null when the cached reply carried none). Every served
+    /// projection also binds the causal coverage the cached capture covered
+    /// (`coveredInstance`/`coveredInvalid`, nulls when unproven). Missing
+    /// proof yields no drawable coverage, never guessed truth.
+    pub fn read_presentation_call(&self, request: &str) -> Result<BrokerCall, BrokerError> {
         if request.len() > WORLD_MAX_REQUEST_BYTES {
             return Err(BrokerError::Oversized);
         }
         let req = match parse_read_request(request) {
             Ok(req) => req,
-            Err((kind, message)) => return Ok(self.error_body(kind, message)),
+            Err((kind, message)) => {
+                return Ok(self.route_error_call(BrokerRoute::Read, kind, message));
+            }
         };
         let Some(cached) = &self.presentation else {
-            return Ok(self.error_body("not-ready", "no accepted capture"));
+            return Ok(self.route_error_call(
+                BrokerRoute::Read,
+                "not-ready",
+                "no accepted capture",
+            ));
         };
-        Ok(project_read(
+        let body = project_read(
             cached,
             self.generation(),
             &req,
             self.presentation_covered.as_ref(),
-        ))
+        );
+        let mut summary = BrokerCallSummary::new(
+            BrokerRoute::Read,
+            BrokerOutcome::Presentation,
+            self.generation_token.clone(),
+        );
+        if let Some(meta) = &self.presentation_meta {
+            summary = summary.with_observation(meta.state_revision, meta.observation_seq);
+        }
+        Ok(BrokerCall::new(body, summary))
+    }
+
+    /// Read the read-only sanitized world summary. All map construction,
+    /// workspace sorting/counting, alias generation, and JSON conversion
+    /// happen here on demand; capture acceptance only retains the compact
+    /// typed input. The first control read caches the exact JSON, and a
+    /// repeated read serves it without rebuilding. No input means no
+    /// accepted ready world yet: the empty success shape is returned.
+    pub fn sanitized_world_summary(&mut self) -> String {
+        if let Some(cached) = &self.diagnostics_json {
+            return cached.clone();
+        }
+        let Some(input) = &self.diagnostics_input else {
+            return empty_world_summary();
+        };
+        let host_owned = self
+            .engine
+            .capabilities()
+            .is_some_and(|capabilities| capabilities.host_owned);
+        let json = DiagnosticsSnapshot::from_input(input, host_owned).to_json();
+        self.diagnostics_json = Some(json.clone());
+        json
     }
 
     fn take_observation_seq(&mut self) -> Result<u64, BrokerError> {
@@ -1697,10 +2047,14 @@ impl WorldBroker {
             self.waiter = Some(waiter);
             return;
         }
-        let reply = format!(
-            "{{\"v\":4,\"outcome\":\"wake\",\"gen\":\"{}\",\"cursor\":\"{}\"}}",
-            self.generation(),
-            self.wake_epoch
+        let reply = BrokerCall::new(
+            self.wait_wake_body(),
+            BrokerCallSummary::new(
+                BrokerRoute::Wait,
+                BrokerOutcome::Wake,
+                self.generation_token.clone(),
+            )
+            .with_cursor(self.wake_epoch),
         );
         self.wait_ready = Some((waiter.nonce.clone(), reply));
         if let Some(waker) = waiter.waker {
@@ -1718,16 +2072,40 @@ impl WorldBroker {
         generation: &str,
         cursor: u64,
     ) -> Result<Option<String>, String> {
+        self.wait_immediate_call(lifetime, generation, cursor)
+            .map_or(Ok(None), |call| {
+                if call.summary.outcome == BrokerOutcome::Rejected {
+                    Err(call.body)
+                } else {
+                    Ok(Some(call.body))
+                }
+            })
+    }
+
+    /// Typed registration evaluation: `None` parks; an immediate wake or
+    /// in-band rejection carries the exact wait metadata.
+    pub fn wait_immediate_call(
+        &mut self,
+        lifetime: &str,
+        generation: &str,
+        cursor: u64,
+    ) -> Option<BrokerCall> {
         if generation != self.generation() {
-            return Err(self.error_body("generation-mismatch", "generation mismatch"));
+            return Some(self.wait_rejection_call("generation-mismatch", "generation mismatch"));
         }
         if self.capture_lifetime.as_deref() != Some(lifetime) {
-            return Err(self.error_body("unknown-adapter", "unknown adapter"));
+            return Some(self.wait_rejection_call("unknown-adapter", "unknown adapter"));
         }
         if self.wake_epoch > cursor && !self.pending.is_empty() {
-            return Ok(Some(self.wait_wake_body()));
+            let summary = BrokerCallSummary::new(
+                BrokerRoute::Wait,
+                BrokerOutcome::Wake,
+                self.generation_token.clone(),
+            )
+            .with_cursor(self.wake_epoch);
+            return Some(BrokerCall::new(self.wait_wake_body(), summary));
         }
-        Ok(None)
+        None
     }
 
     /// Park one waiter, superseding any parked one: the previous waker
@@ -1766,7 +2144,7 @@ impl WorldBroker {
     /// generation-mismatch reply under its nonce and wake it immediately.
     /// A stale generation answers mismatch, never superseded.
     pub(crate) fn complete_displaced(&mut self, waiter: BrokerWaiter) {
-        let reply = self.error_body("generation-mismatch", "generation mismatch");
+        let reply = self.wait_rejection_call("generation-mismatch", "generation mismatch");
         self.wait_ready = Some((waiter.nonce.clone(), reply));
         if let Some(waker) = waiter.waker {
             waker.wake();
@@ -1775,12 +2153,49 @@ impl WorldBroker {
 
     /// Collect the delivered wake reply for exactly this waiter nonce.
     pub fn take_wait_ready(&mut self, nonce: &str) -> Option<String> {
+        self.take_wait_ready_call(nonce).map(|call| call.body)
+    }
+
+    /// Typed collection of the delivered wake reply for exactly this nonce.
+    pub fn take_wait_ready_call(&mut self, nonce: &str) -> Option<BrokerCall> {
         match &self.wait_ready {
             Some((ready_nonce, _)) if ready_nonce == nonce => {
                 self.wait_ready.take().map(|(_, reply)| reply)
             }
             _ => None,
         }
+    }
+
+    /// Typed wait rejection for a stale generation or unknown lifetime.
+    pub fn wait_rejection_call(&self, kind: &str, message: &str) -> BrokerCall {
+        self.route_error_call(BrokerRoute::Wait, kind, message)
+    }
+
+    /// Typed superseded result for a waiter replaced by a newer registration.
+    #[must_use]
+    pub fn wait_superseded_call(&self) -> BrokerCall {
+        BrokerCall::new(
+            self.wait_superseded_body(),
+            BrokerCallSummary::new(
+                BrokerRoute::Wait,
+                BrokerOutcome::Superseded,
+                self.generation_token.clone(),
+            ),
+        )
+    }
+
+    /// Typed idle-lease result with the unchanged cursor.
+    #[must_use]
+    pub fn wait_lease_call(&self, cursor: u64) -> BrokerCall {
+        BrokerCall::new(
+            self.wait_lease_body(cursor),
+            BrokerCallSummary::new(
+                BrokerRoute::Wait,
+                BrokerOutcome::Lease,
+                self.generation_token.clone(),
+            )
+            .with_cursor(cursor),
+        )
     }
 
     /// Current parked waiter nonce, if any.
@@ -1907,17 +2322,24 @@ impl WorldBroker {
     /// as stale through the sequence floor, never re-dispatching forgotten
     /// facts. A pair exceeding `MAX_REMEMBERED_RESPONSE_BYTES` is never
     /// copied or retained.
-    fn remember_response(&mut self, source: &str, bytes: &[u8], bound: &str) {
-        let Some(pair_bytes) = bytes.len().checked_add(bound.len()) else {
+    fn remember_response(
+        &mut self,
+        source: &str,
+        bytes: &[u8],
+        reply: &str,
+        summary: &BrokerCallSummary,
+    ) {
+        let Some(pair_bytes) = bytes.len().checked_add(reply.len()) else {
             return;
         };
         if pair_bytes > MAX_REMEMBERED_RESPONSE_BYTES {
             return;
         }
-        if let Some((prior_req, prior_rep)) = self.responses.remove(source) {
-            let prior_bytes = prior_req
+        if let Some(prior) = self.responses.remove(source) {
+            let prior_bytes = prior
+                .request
                 .len()
-                .checked_add(prior_rep.len())
+                .checked_add(prior.reply.len())
                 .expect("retained pair_bytes fits usize");
             self.response_bytes = self
                 .response_bytes
@@ -1935,13 +2357,14 @@ impl WorldBroker {
                 .response_order
                 .pop_front()
                 .expect("response_order non-empty while responses exceeds cap");
-            let (evicted_req, evicted_rep) = self
+            let evicted = self
                 .responses
                 .remove(&oldest)
                 .expect("response_order key present in responses");
-            let evicted_bytes = evicted_req
+            let evicted_bytes = evicted
+                .request
                 .len()
-                .checked_add(evicted_rep.len())
+                .checked_add(evicted.reply.len())
                 .expect("retained pair_bytes fits usize");
             self.response_bytes = self
                 .response_bytes
@@ -1949,8 +2372,14 @@ impl WorldBroker {
                 .expect("response_bytes covers retained entry");
         }
         self.response_order.push_back(source.to_owned());
-        self.responses
-            .insert(source.to_owned(), (bytes.to_vec(), bound.to_owned()));
+        self.responses.insert(
+            source.to_owned(),
+            RememberedResponse {
+                request: bytes.to_vec(),
+                reply: reply.to_owned(),
+                summary: summary.clone(),
+            },
+        );
         self.response_bytes = self
             .response_bytes
             .checked_add(pair_bytes)
@@ -1998,6 +2427,10 @@ struct ParsedCapture {
     source_seq: u64,
     native_invalid: u64,
     inner: serde_json::Map<String, serde_json::Value>,
+    /// Raw optional capture-local command array. Shape and command validity
+    /// are checked after capture binding/replay gates so invalid input can
+    /// refuse in-band without advancing the source floor or draining.
+    inline_commands: Option<serde_json::Value>,
 }
 
 /// Generation id alphabet (lowercase/digit/dash, bounded): mirrors the core
@@ -2035,8 +2468,53 @@ fn compact_json_exceeds_limit(map: &Map<String, serde_json::Value>, limit: usize
     serde_json::to_writer(&mut sink, map).is_err()
 }
 
+/// Strictly validate one optional capture-local inline batch before any
+/// dispatch side effect. Absent and empty arrays are no-ops. A non-array
+/// shape refuses malformed. Every entry must decode through the v4 codec and
+/// pass the same v4 vocabulary/subject rules as a queued command
+/// (`snapshot-invalid`/`command-invalid`), and that per-entry refusal takes
+/// precedence over the combined capacity check so mixed invalid+oversize
+/// input still names the structural fault. Only then does the combined
+/// parked-plus-inline batch cap at [`MAX_PENDING_COMMANDS`] (`queue-full`);
+/// typed entries are not retained when the count is already excessive. Pure
+/// over the raw value: never advances the source floor, allocates a command
+/// sequence, or touches the queue.
+fn decode_inline_commands(
+    raw: Option<&serde_json::Value>,
+    parked: usize,
+) -> Result<Vec<tiler_core::world_report::WorldCommand>, (&'static str, &'static str)> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(("malformed", "request is malformed"));
+    };
+    let over_capacity = parked.saturating_add(items.len()) > MAX_PENDING_COMMANDS;
+    let mut commands = if over_capacity {
+        Vec::new()
+    } else {
+        Vec::with_capacity(items.len())
+    };
+    for item in items {
+        let Ok(command) = decode_command_value_v4(item) else {
+            return Err(("snapshot-invalid", "command-invalid"));
+        };
+        if !valid_command_v4(&command) {
+            return Err(("snapshot-invalid", "command-invalid"));
+        }
+        if !over_capacity {
+            commands.push(command);
+        }
+    }
+    if over_capacity {
+        return Err(("queue-full", "command queue is full"));
+    }
+    Ok(commands)
+}
+
 /// Strict v4 capture envelope parse: exact keys
-/// (`v,adapter,gen,source,sourceSeq,nativeInvalid,report`), v4 outer version,
+/// (`v,adapter,gen,source,sourceSeq,nativeInvalid,report`, plus optional
+/// `inlineCommands`), v4 outer version,
 /// opaque lifetime, generation alphabet, opaque source correlation, canonical
 /// per-lifetime source sequence, canonical watermark, object report carrying
 /// capture facts only (no nested `v` and no broker-owned stamp key).
@@ -2049,7 +2527,8 @@ fn parse_capture_envelope(envelope: &str) -> Result<ParsedCapture, CaptureFailur
     let serde_json::Value::Object(mut map) = value else {
         return Err(failure("malformed", "request is malformed"));
     };
-    if map.len() != 7
+    let has_inline = map.contains_key("inlineCommands");
+    if map.len() != 7 + usize::from(has_inline)
         || !map.contains_key("v")
         || !map.contains_key("adapter")
         || !map.contains_key("gen")
@@ -2066,6 +2545,7 @@ fn parse_capture_envelope(envelope: &str) -> Result<ParsedCapture, CaptureFailur
                 && k != "sourceSeq"
                 && k != "nativeInvalid"
                 && k != "report"
+                && k != "inlineCommands"
         }) {
             return Err(failure(
                 "unknown-field",
@@ -2119,6 +2599,7 @@ fn parse_capture_envelope(envelope: &str) -> Result<ParsedCapture, CaptureFailur
             "request contains an unknown field",
         ));
     }
+    let inline_commands = map.remove("inlineCommands");
     Ok(ParsedCapture {
         adapter,
         generation,
@@ -2126,6 +2607,7 @@ fn parse_capture_envelope(envelope: &str) -> Result<ParsedCapture, CaptureFailur
         source_seq,
         native_invalid: watermark,
         inner,
+        inline_commands,
     })
 }
 
@@ -2323,6 +2805,63 @@ fn to_broker_assoc(assoc: &crate::host::kde::GestureAssoc) -> BrokerGestureAssoc
     }
 }
 
+/// Map each staged inline sequence to its closed positional outcome from the
+/// core batch dispositions. A semantic refusal affects only its own entry;
+/// missing and `NotRun` entries are `not-run`. `Executed(Rejected)` fails with
+/// the core kind as both kind and message, matching the external take lane;
+/// every other executed result readies with its typed result (or null).
+/// Empty inline ranges cost nothing, and a contiguous range fills an indexed
+/// positional slot table instead of hashing every disposition.
+fn inline_results_for<'a>(
+    inline_range: InlineSeqRange,
+    dispositions: &'a [tiler_core::world_report::BatchDisposition],
+) -> Vec<BrokerInlineResult<'a>> {
+    use tiler_core::world_report::{CommandDisposition, CommandResult};
+    if inline_range.count == 0 {
+        return Vec::new();
+    }
+    let mut results = vec![BrokerInlineResult::NotRun; inline_range.count as usize];
+    for item in dispositions {
+        let Some(offset) = item.seq.checked_sub(inline_range.first) else {
+            continue;
+        };
+        let Ok(index) = usize::try_from(offset) else {
+            continue;
+        };
+        let Some(result) = results.get_mut(index) else {
+            continue;
+        };
+        *result = match &item.disposition {
+            CommandDisposition::Executed(Some(CommandResult::Rejected { kind }))
+            | CommandDisposition::Refused(kind) => {
+                let kind = kind.as_str();
+                BrokerInlineResult::Failed {
+                    kind,
+                    message: kind,
+                }
+            }
+            CommandDisposition::Executed(result) => BrokerInlineResult::Ready {
+                result: result.as_ref(),
+            },
+            CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun => {
+                BrokerInlineResult::NotRun
+            }
+        };
+    }
+    results
+}
+
+/// Closed outcome token for one accepted capture reply.
+fn capture_outcome(reply: &tiler_core::world_report::WorldReplyV4) -> BrokerOutcome {
+    if !reply.ready {
+        BrokerOutcome::Bootstrap
+    } else if reply.command_consumed {
+        BrokerOutcome::Consumed
+    } else {
+        BrokerOutcome::Accepted
+    }
+}
+
 /// Checked canonical encode of one v4 engine reply for the broker lane.
 /// Never serves a partial reply if encoding or the byte gate fails.
 #[allow(clippy::too_many_arguments)]
@@ -2334,10 +2873,10 @@ fn prepare_capture_reply(
     clock: u64,
     staged_gesture_lane: &mut crate::host::kde::GestureLane,
     gesture_assoc: Option<&crate::host::kde::GestureAssoc>,
+    inline_range: InlineSeqRange,
 ) -> Result<PreparedCapture, BrokerError> {
     let validated = candidate.reply;
     let reply = validated.reply();
-    let trace_meta = BrokerPreviewTraceMeta::from_reply(reply);
     let preview_id = reply.drag_preview.as_ref().map(|preview| preview.id);
     if reconcile_pins {
         staged_gesture_lane.reconcile_pins(
@@ -2349,12 +2888,14 @@ fn prepare_capture_reply(
     let settled_assoc = staged_gesture_lane
         .terminal_assoc_for(reply.gesture_settled.map(|settled| settled.id))
         .cloned();
+    let inline_results = inline_results_for(inline_range, candidate.dispositions);
     let bind = BrokerReplyBind {
         source: &parsed.source,
         native_invalid: parsed.native_invalid,
         clock,
         gesture_assoc: gesture_assoc.map(to_broker_assoc),
         gesture_settled_assoc: settled_assoc.as_ref().map(to_broker_assoc),
+        inline_results: (!inline_results.is_empty()).then_some(inline_results.as_slice()),
     };
     let bound = write_bound_reply_v4_prevalidated(validated, candidate.shared_roster_plan, &bind)
         .map_err(map_protocol_reply_error)?;
@@ -2383,7 +2924,7 @@ fn prepare_capture_reply(
         preview_assoc_is_some: preview_assoc.is_some(),
         has_preview_geometry,
         suspended,
-        trace_meta,
+        preview_id,
     })
 }
 
@@ -2399,7 +2940,6 @@ fn prepare_capture_reply_checked(
     staged_gesture_lane: &mut crate::host::kde::GestureLane,
     gesture_assoc: Option<&crate::host::kde::GestureAssoc>,
 ) -> Result<PreparedCapture, BrokerError> {
-    let trace_meta = BrokerPreviewTraceMeta::from_reply(reply);
     let preview_id = reply.drag_preview.as_ref().map(|preview| preview.id);
     if reconcile_pins {
         staged_gesture_lane.reconcile_pins(
@@ -2417,6 +2957,7 @@ fn prepare_capture_reply_checked(
         clock,
         gesture_assoc: gesture_assoc.map(to_broker_assoc),
         gesture_settled_assoc: settled_assoc.as_ref().map(to_broker_assoc),
+        inline_results: None,
     };
     let bound = write_bound_reply_v4(reply, None, &bind).map_err(map_protocol_reply_error)?;
     if bound.len() > max_reply_bytes {
@@ -2444,7 +2985,7 @@ fn prepare_capture_reply_checked(
         preview_assoc_is_some: preview_assoc.is_some(),
         has_preview_geometry,
         suspended,
-        trace_meta,
+        preview_id,
     })
 }
 
@@ -3936,6 +4477,251 @@ mod tests {
         )
     }
 
+    fn with_inline_commands(base: String, inline_json: &str) -> String {
+        let end = base.rfind('}').expect("outer capture object close");
+        let mut out = base;
+        out.insert_str(end, &format!(",\"inlineCommands\":{inline_json}"));
+        out
+    }
+
+    fn focus_command(win: &str) -> tiler_core::world_report::WorldCommand {
+        decode_command_value_v4(&serde_json::json!({"op":"focus","win":win}))
+            .expect("focus command decodes")
+    }
+
+    #[test]
+    fn inline_commands_settle_positionally_without_queue_or_requester_state() {
+        let (mut broker, adapter, generation) = bound_test_broker();
+        broker
+            .dispatch_capture(&bound_capture_env(adapter, &generation, 1, "[]"))
+            .expect("seed capture");
+        assert!(broker.engine.is_ready(), "seed must reach readiness");
+
+        let env = with_inline_commands(
+            bound_capture_env(adapter, &generation, 2, "[]"),
+            r#"[{"op":"focus","win":"win-b"},{"op":"focus","win":"missing-window"},{"op":"focus","win":"win-a"}]"#,
+        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&broker.dispatch_capture(&env).expect("inline capture"))
+                .expect("inline reply JSON");
+        assert_ne!(reply["outcome"], "rejected", "{reply}");
+        let results = reply["inlineResults"]
+            .as_array()
+            .expect("nonempty inline array yields positional results");
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["outcome"], "ready");
+        assert!(results[0]["result"].is_null());
+        assert_eq!(results[1]["outcome"], "failed");
+        assert_eq!(results[1]["kind"], "focus-unknown");
+        assert_eq!(results[2]["outcome"], "ready");
+        assert!(reply.get("result").is_none(), "{reply}");
+        for item in results {
+            assert!(item.get("v").is_none());
+            assert!(item.get("gen").is_none());
+            assert!(item.get("globalCmd").is_none());
+        }
+        assert!(broker.pending.is_empty(), "inline work never parks");
+        assert!(broker.settled.is_empty(), "inline work has no take result");
+        assert!(broker.retired.is_empty());
+        assert_eq!(
+            broker.next_command_seq, 4,
+            "ready adoption commits the range"
+        );
+
+        // Exact remembered source replay retains the encoded outcomes without
+        // executing again.
+        let revision = broker.engine.state_revision();
+        let next_seq = broker.next_command_seq;
+        let replay = broker.dispatch_capture_call(&env).expect("exact replay");
+        let cached = &broker.responses["src-2-t"];
+        assert_eq!(replay.body, cached.reply);
+        assert_eq!(replay.summary, cached.summary.clone().replayed());
+        assert_eq!(
+            replay.summary.signal.expect("capture wake").revision,
+            revision
+        );
+        assert_eq!(broker.engine.state_revision(), revision);
+        assert_eq!(broker.next_command_seq, next_seq);
+    }
+
+    #[test]
+    fn invalid_inline_input_refuses_in_band_without_floor_sequence_or_drain_side_effects() {
+        let (mut broker, adapter, generation) = bound_test_broker();
+        broker
+            .dispatch_capture(&bound_capture_env(adapter, &generation, 1, "[]"))
+            .expect("seed capture");
+        let queued = format!(
+            "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\",\
+              \"command\":{{\"op\":\"focus\",\"win\":\"win-b\"}}}}"
+        );
+        broker.queue_command(":1.42", &queued).expect("queue");
+        assert_eq!(broker.pending.len(), 1);
+        let floor = broker.source_floor;
+        let next_seq = broker.next_command_seq;
+        let revision = broker.engine.state_revision();
+
+        let env = with_inline_commands(
+            bound_capture_env(adapter, &generation, 2, "[]"),
+            r#"[{"op":"no-such-op"}]"#,
+        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&broker.dispatch_capture(&env).expect("in-band refusal"))
+                .expect("refusal JSON");
+        assert_eq!(reply["outcome"], "rejected");
+        assert_eq!(reply["kind"], "snapshot-invalid");
+        assert_eq!(reply["message"], "command-invalid");
+        assert_eq!(broker.pending.len(), 1, "whole refusal must not drain");
+        assert_eq!(broker.source_floor, floor, "refusal must not advance floor");
+        assert_eq!(broker.next_command_seq, next_seq);
+        assert_eq!(broker.engine.state_revision(), revision);
+        assert!(
+            !broker.responses.contains_key("src-2-t"),
+            "invalid inline refusal is not remembered"
+        );
+
+        // The same source can be retried with a valid inline batch and then
+        // drains the parked FIFO normally.
+        let retry = with_inline_commands(
+            bound_capture_env(adapter, &generation, 2, "[]"),
+            r#"[{"op":"focus","win":"win-a"}]"#,
+        );
+        let retry_reply: serde_json::Value =
+            serde_json::from_str(&broker.dispatch_capture(&retry).expect("retry capture"))
+                .expect("retry JSON");
+        assert_ne!(retry_reply["outcome"], "rejected", "{retry_reply}");
+        assert_eq!(retry_reply["inlineResults"][0]["outcome"], "ready");
+        assert!(broker.pending.is_empty());
+        assert_eq!(broker.settled.len(), 1, "external command still settles");
+    }
+
+    #[test]
+    fn inline_commands_observe_the_combined_parked_batch_cap() {
+        let (mut broker, adapter, generation) = bound_test_broker();
+        for index in 0..MAX_PENDING_COMMANDS {
+            broker.push_inadmissible_for_test(
+                ":1.42",
+                "c1",
+                &index.to_string(),
+                focus_command("win-a"),
+            );
+        }
+        assert_eq!(broker.pending.len(), MAX_PENDING_COMMANDS);
+        let floor = broker.source_floor;
+        let next_seq = broker.next_command_seq;
+        let env = with_inline_commands(
+            bound_capture_env(adapter, &generation, 1, "[]"),
+            r#"[{"op":"focus","win":"win-a"}]"#,
+        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&broker.dispatch_capture(&env).expect("queue-full refusal"))
+                .expect("refusal JSON");
+        assert_eq!(reply["outcome"], "rejected");
+        assert_eq!(reply["kind"], "queue-full");
+        assert_eq!(broker.pending.len(), MAX_PENDING_COMMANDS);
+        assert_eq!(broker.source_floor, floor);
+        assert_eq!(broker.next_command_seq, next_seq);
+    }
+
+    #[test]
+    fn inline_entry_validation_precedes_combined_capacity_refusal() {
+        let (mut broker, adapter, generation) = bound_test_broker();
+        for index in 0..MAX_PENDING_COMMANDS {
+            broker.push_inadmissible_for_test(
+                ":1.42",
+                "c1",
+                &index.to_string(),
+                focus_command("win-a"),
+            );
+        }
+        let floor = broker.source_floor;
+        let next_seq = broker.next_command_seq;
+        // Far past the combined cap, yet the trailing undecodable entry must
+        // still name the structural fault instead of the capacity refusal.
+        let mut inline = String::from("[");
+        for index in 0..MAX_PENDING_COMMANDS {
+            if index > 0 {
+                inline.push(',');
+            }
+            inline.push_str(r#"{"op":"focus","win":"win-a"}"#);
+        }
+        inline.push_str(r#",{"op":"no-such-op"}]"#);
+        let env = with_inline_commands(bound_capture_env(adapter, &generation, 1, "[]"), &inline);
+        let reply: serde_json::Value =
+            serde_json::from_str(&broker.dispatch_capture(&env).expect("in-band refusal"))
+                .expect("refusal JSON");
+        assert_eq!(reply["outcome"], "rejected");
+        assert_eq!(reply["kind"], "snapshot-invalid");
+        assert_eq!(reply["message"], "command-invalid");
+        assert_eq!(broker.pending.len(), MAX_PENDING_COMMANDS);
+        assert_eq!(broker.source_floor, floor);
+        assert_eq!(broker.next_command_seq, next_seq);
+    }
+
+    #[test]
+    fn bootstrap_inline_commands_all_report_not_run_and_never_park() {
+        let (mut broker, adapter, generation) = bound_test_broker();
+        let bootstrap = bound_capture_env(adapter, &generation, 1, "[]").replacen(
+            "\"complete\":true",
+            "\"complete\":false",
+            2,
+        );
+        let next_seq = broker.next_command_seq;
+        let env = with_inline_commands(
+            bootstrap,
+            r#"[{"op":"focus","win":"win-a"},{"op":"toggle-maximize","win":"win-b"}]"#,
+        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&broker.dispatch_capture(&env).expect("bootstrap capture"))
+                .expect("bootstrap JSON");
+        assert_ne!(reply["outcome"], "rejected", "{reply}");
+        assert_eq!(reply["ready"], false);
+        let results = reply["inlineResults"].as_array().expect("inline results");
+        assert_eq!(results.len(), 2);
+        for item in results {
+            assert_eq!(item["outcome"], "not-run");
+        }
+        assert!(!broker.engine.is_ready());
+        assert!(broker.pending.is_empty());
+        assert!(broker.settled.is_empty());
+        assert_eq!(
+            broker.next_command_seq, next_seq,
+            "bootstrap not-run entries never spend the command namespace"
+        );
+    }
+
+    #[test]
+    fn inline_result_expansion_counts_toward_the_pre_adoption_reply_bound() {
+        let (mut broker, adapter, generation) = bound_test_broker();
+        broker
+            .dispatch_capture(&bound_capture_env(adapter, &generation, 1, "[]"))
+            .expect("seed capture");
+        // Capture the same-state no-inline reply first so the bound sits one
+        // byte above a fitting reply; the positional outcomes alone push it
+        // past the cap before adoption.
+        let baseline: serde_json::Value = serde_json::from_str(
+            &broker
+                .dispatch_capture(&bound_capture_env(adapter, &generation, 2, "[]"))
+                .expect("baseline capture"),
+        )
+        .expect("baseline JSON");
+        let revision = broker.engine.state_revision();
+        let next_seq = broker.next_command_seq;
+        broker.set_max_reply_bytes_for_test(baseline.to_string().len() + 1);
+
+        let env = with_inline_commands(
+            bound_capture_env(adapter, &generation, 3, "[]"),
+            r#"[{"op":"focus","win":"win-a"}]"#,
+        );
+        let err = broker
+            .dispatch_capture(&env)
+            .expect_err("inline expansion must exceed the pre-adoption bound");
+        assert!(matches!(err, BrokerError::Oversized));
+        assert_eq!(broker.engine.state_revision(), revision);
+        assert_eq!(broker.next_command_seq, next_seq);
+        assert!(broker.pending.is_empty());
+        assert!(!broker.responses.contains_key("src-3-t"));
+    }
+
     #[test]
     fn gnome_host_never_enters_the_kde_gesture_lane() {
         let gesture = serde_json::json!({
@@ -4436,6 +5222,7 @@ mod tests {
             source_seq: 4,
             native_invalid: 4,
             inner: serde_json::Map::new(),
+            inline_commands: None,
         };
         let staged_map = broker.gesture_lane.clone();
         let reply_str = broker
@@ -4493,8 +5280,12 @@ mod tests {
     }
 
     #[test]
-    fn drag_preview_projection_trace_emits_correlated_decisions() {
+    fn drag_preview_projection_logs_correlated_decisions() {
         let mut broker = WorldBroker::new();
+        let root = std::env::temp_dir().join(broker.generation());
+        std::fs::create_dir(&root).expect("private preview log directory");
+        let session = crate::broker_log::BrokerSession::start_test(Level::Debug, &root, false);
+        broker.set_log(session.log());
         let adapter = "adapter-trace";
         let hs = format!(
             "{{\"type\":\"handshake\",\"v\":4,\"adapter\":\"{adapter}\",\"req\":\"hs-trace\",\
@@ -4546,15 +5337,8 @@ mod tests {
             \"intentRecords\":[],\"propertyAttempts\":[],\"focusFeedback\":[],\"focusChanges\":null,\"rendererInput\":null,\
             \"gestureIngress\":null,\"nativeGesture\":null,\"cursorWindow\":null,\"nativeInvalidWitness\":null}}}}"
         );
-        let absent = with_broker_trace_capture(|| {
-            let _ = broker.dispatch_capture(&seed_env).expect("seed");
-        });
-        assert_eq!(
-            absent,
-            vec![format!(
-                "omnitiler:broker:trace ev=drag-preview-projection gen={generation} req=src-1 rev=1 obs=1 corePreview=none id=- domainOut=- suspendedOutput=- assoc=- decision=absent"
-            )]
-        );
+        let _ = broker.dispatch_capture(&seed_env).expect("seed");
+        broker.log().set_level(Level::Info);
 
         // 2. Open + update gesture over win-b with nativeGesture -> decision=projected-proven.
         let start_env = format!(
@@ -4601,15 +5385,8 @@ mod tests {
             \"startCursor\":[10,10],\"cursor\":[600,300],\"modalMove\":1,\"changed\":1,\
             \"superseded\":0,\"available\":1}},\"cursorWindow\":null,\"nativeInvalidWitness\":null}}}}"
         );
-        let proven = with_broker_trace_capture(|| {
-            let _ = broker.dispatch_capture(&update_env).expect("update");
-        });
-        assert_eq!(
-            proven,
-            vec![format!(
-                "omnitiler:broker:trace ev=drag-preview-projection gen={generation} req=src-3 rev=3 obs=3 corePreview=present id=2 domainOut=DP-1 suspendedOutput=- assoc=proven decision=projected-proven"
-            )]
-        );
+        broker.log().set_level(Level::Debug);
+        let _ = broker.dispatch_capture(&update_env).expect("update");
 
         // 3. Present dragPreview without active_assoc -> decision=projected-unproven.
         let mut unproven_inner: serde_json::Map<String, serde_json::Value> =
@@ -4660,29 +5437,22 @@ mod tests {
             source_seq: 4,
             native_invalid: 4,
             inner: serde_json::Map::new(),
+            inline_commands: None,
         };
         let empty_map = crate::host::kde::GestureLane::default();
-        let unproven = with_broker_trace_capture(|| {
-            let _ = broker
-                .finish_capture_outcome(
-                    &parsed_unproven,
-                    "{\"synthetic\":true}",
-                    4,
-                    None,
-                    empty_map,
-                    None,
-                    VecDeque::new(),
-                    WorldOutcome::Accepted(base_reply.clone()),
-                    Vec::new(),
-                )
-                .expect("unproven");
-        });
-        assert_eq!(
-            unproven,
-            vec![format!(
-                "omnitiler:broker:trace ev=drag-preview-projection gen={generation} req=req-unproven rev=4 obs=4 corePreview=present id=2 domainOut=DP-1 suspendedOutput=- assoc=none decision=projected-unproven"
-            )]
-        );
+        let _ = broker
+            .finish_capture_outcome(
+                &parsed_unproven,
+                "{\"synthetic\":true}",
+                4,
+                None,
+                empty_map,
+                None,
+                VecDeque::new(),
+                WorldOutcome::Accepted(base_reply.clone()),
+                Vec::new(),
+            )
+            .expect("unproven");
 
         // 4. Present dragPreview with matching suspendedOutput -> decision=suspended.
         let mut suspended_reply = base_reply;
@@ -4700,28 +5470,38 @@ mod tests {
             source_seq: 5,
             native_invalid: 5,
             inner: serde_json::Map::new(),
+            inline_commands: None,
         };
         let empty_map_2 = crate::host::kde::GestureLane::default();
-        let suspended = with_broker_trace_capture(|| {
-            let _ = broker
-                .finish_capture_outcome(
-                    &parsed_suspended,
-                    "{\"synthetic\":true}",
-                    5,
-                    None,
-                    empty_map_2,
-                    None,
-                    VecDeque::new(),
-                    WorldOutcome::Accepted(suspended_reply),
-                    Vec::new(),
-                )
-                .expect("suspended");
-        });
+        let _ = broker
+            .finish_capture_outcome(
+                &parsed_suspended,
+                "{\"synthetic\":true}",
+                5,
+                None,
+                empty_map_2,
+                None,
+                VecDeque::new(),
+                WorldOutcome::Accepted(suspended_reply),
+                Vec::new(),
+            )
+            .expect("suspended");
+        session.finish();
+        let text = std::fs::read_to_string(root.join("broker.log")).expect("preview log");
+        std::fs::remove_dir_all(root).expect("remove private preview log");
+        let rows: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.split_once(" | DEBUG | broker | drag-preview-projection | "))
+            .map(|(_, message)| message)
+            .collect();
         assert_eq!(
-            suspended,
-            vec![format!(
-                "omnitiler:broker:trace ev=drag-preview-projection gen={generation} req=req-suspended rev=5 obs=5 corePreview=present id=2 domainOut=DP-1 suspendedOutput=DP-1 assoc=- decision=suspended"
-            )]
+            rows,
+            [
+                format!("gen={generation} outcome=absent rev=1 obs=1"),
+                format!("gen={generation} outcome=projected-proven rev=3 obs=3 internal=2"),
+                format!("gen={generation} outcome=projected-unproven rev=4 obs=4 internal=2"),
+                format!("gen={generation} outcome=suspended rev=5 obs=5 internal=2"),
+            ]
         );
     }
 
@@ -5028,7 +5808,7 @@ mod tests {
         );
 
         let mut cached_value: serde_json::Value =
-            serde_json::from_str(&broker.responses.get("src-1").expect("cached").1)
+            serde_json::from_str(&broker.responses.get("src-1").expect("cached").reply)
                 .expect("cached reply json");
         if let Some(obj) = cached_value.as_object_mut() {
             for key in [
@@ -5054,6 +5834,7 @@ mod tests {
             source_seq: 2,
             native_invalid: 99,
             inner: serde_json::Map::new(),
+            inline_commands: None,
         };
         let reply = broker
             .finish_capture_outcome(
@@ -5167,6 +5948,7 @@ mod tests {
             source_seq: 2,
             native_invalid: 2,
             inner: serde_json::Map::new(),
+            inline_commands: None,
         };
 
         // 1. Standalone bound writer: small invalid warp -> InvalidReply("unknown-value"), never Oversized.
@@ -5186,6 +5968,7 @@ mod tests {
             clock: 2,
             gesture_assoc: None,
             gesture_settled_assoc: None,
+            inline_results: None,
         };
         let err = map_protocol_reply_error(
             tiler_protocol::world_reply_write::write_bound_reply_v4(&bad_rect, None, &bind)
@@ -5223,6 +6006,7 @@ mod tests {
             source_seq: parsed.source_seq,
             native_invalid: parsed.native_invalid,
             inner: serde_json::Map::new(),
+            inline_commands: None,
         };
         let mut map = broker.gesture_lane.clone();
         let err = prepare_capture_reply_checked(
@@ -5660,7 +6444,7 @@ mod tests {
         let exact_sum: usize = broker
             .responses
             .values()
-            .map(|(req, rep)| req.len() + rep.len())
+            .map(|response| response.request.len() + response.reply.len())
             .sum();
         assert_eq!(broker.response_bytes, exact_sum);
 
@@ -5702,7 +6486,16 @@ mod tests {
         let count_before = broker.responses.len();
         let bytes_before = broker.response_bytes;
         let oversized_bound = "x".repeat(MAX_REMEMBERED_RESPONSE_BYTES + 1);
-        broker.remember_response("non-retainable", b"req", &oversized_bound);
+        broker.remember_response(
+            "non-retainable",
+            b"req",
+            &oversized_bound,
+            &BrokerCallSummary::new(
+                BrokerRoute::Capture,
+                BrokerOutcome::Accepted,
+                broker.generation_token.clone(),
+            ),
+        );
         assert!(!broker.responses.contains_key("non-retainable"));
         assert_eq!(broker.responses.len(), count_before);
         assert_eq!(broker.response_bytes, bytes_before);

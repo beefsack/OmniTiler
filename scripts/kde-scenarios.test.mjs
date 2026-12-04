@@ -674,8 +674,9 @@ function makeFake(opts) {
         return { status: 0, stdout: lines.join("\n") + (lines.length ? "\n" : ""), stderr: "" };
       }
     }
-    // Planner log boundary (read-only): readlink resolves the merged log,
-    // stat sizes it, tail reads new bytes. Faults model unreadable logs.
+    // Planner log boundary (read-only): readlink resolves the fixed core
+    // stderr log, stat sizes it, tail reads new bytes. Faults model
+    // unreadable logs.
     if (argv[0] === "readlink") {
       const rf = (F.fail && F.fail.resizeFault) || null;
       if (rf === "logReadlinkFail") { return { status: 1, stdout: "", stderr: "no such file" }; }
@@ -1073,7 +1074,7 @@ function makeFake(opts) {
   };
   // boundary (readlink/stat/tail), refusal lines, and the 12px boundary
   // move. Faults via F.fail.resizeFault target one oracle each.
-  F.plannerLogPath = "/tmp/omnitiler-planner-dev.a1B2c3D4.log";
+  F.plannerLogPath = "/home/tester/.local/state/omnitiler/logs/planner-stderr.log";
   F.plannerLog = "";
   F.resized12 = false;
   F.resizeStarted = false;
@@ -2000,7 +2001,7 @@ test("RR-PASS: grow/refuse/close/refuse journey passes with exact events and che
   // The log path and whole refusal lines are never recorded; no leakage.
   const blob = J(res) +
     [...f.files.values()].map((x) => String(x.data)).join("\n");
-  assert.ok(!blob.includes("omnitiler-planner-dev."), "planner log path recorded");
+  assert.ok(!blob.includes("/omnitiler/logs/planner-stderr.log"), "planner log path recorded");
   assert.ok(!blob.includes("omnitiler:resize-refused"), "refusal line recorded");
   assert.ok(!blob.includes(FIX_NONCE), "fixture nonce leaked");
   assert.ok(!/helper-[0-9a-f]{32}/.test(J(res)), "helper nonce leaked into evidence");

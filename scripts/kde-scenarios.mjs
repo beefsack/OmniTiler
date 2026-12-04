@@ -1064,16 +1064,16 @@ export async function runScenario(o) {
   };
 
   // Planner log path (read-only, through the existing exec boundary, never a
-  // new io primitive). The Planner starts with stdout+stderr merged into one
-  // regular file; resolve it once via the /proc fd of the receipted planner
-  // pid. The resolved path must be absolute and match the production shape,
-  // else fail closed. Only `planner-log-resolved: true` is recorded, never
-  // the path itself.
-  const PLANNER_LOG_RE = /^\/tmp\/omnitiler-planner-dev\.[A-Za-z0-9]+\.log$/;
+  // new io primitive). The Planner starts with fd 2 bound to the fixed core
+  // stderr log next to the structured broker.log; resolve it once via the
+  // receipted planner pid's /proc fd. The resolved path must be absolute and
+  // match the production shape, else fail closed. Only
+  // `planner-log-resolved: true` is recorded, never the path itself.
+  const PLANNER_LOG_RE = /^(?:\/[^/\n]+)*\/omnitiler\/logs\/planner-stderr\.log$/;
   const resolvePlannerLogPath = async () => {
     const r = await mustExec(["readlink", "/proc/" + S.planner.pid + "/fd/2"], "planner log resolve");
     const p = String(r.stdout).split("\n").map((l) => l.trim()).filter(Boolean).pop() || "";
-    if (!PLANNER_LOG_RE.test(p)) { fail("planner log unresolvable (need an absolute /tmp/omnitiler-planner-dev.*.log path)"); }
+    if (!PLANNER_LOG_RE.test(p)) { fail("planner log unresolvable (need an absolute .../omnitiler/logs/planner-stderr.log path)"); }
     // No secret, but transcripts stay generic: later stat/tail argv carrying
     // the path are recorded redacted, and receipts keep only the boolean.
     S.secrets.push(p);

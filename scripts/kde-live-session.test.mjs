@@ -486,8 +486,8 @@ function makeDevFake(opts = {}) {
     execLog: [], writeLog: [], mkdirLog: [], records: [],
     runtimeNames: opts.runtimeNames ?? [],
     runtimeContents: opts.runtimeContents ?? {},
-    plannerPointer: opts.plannerPointer ?? null, // string path or null => no pointer file
-    plannerContents: opts.plannerContents ?? "planner-line\n",
+    plannerPointer: opts.plannerPointer ?? null, // array of target paths or null => no pointer file
+    plannerContents: opts.plannerContents ?? {}, // target path -> content
     failDevOn: opts.failDevOn ?? false,
     failDevOff: opts.failDevOff ?? false,
     devStatus: opts.devStatus ?? "dev mode: DOWN",
@@ -503,7 +503,7 @@ function makeDevFake(opts = {}) {
       return { status: 0, stdout: "", stderr: "" };
     },
     exists: async (p) => files.has(p) || dirs.has(p) ||
-      (p === DEV_PLAN_PTR ? F.plannerPointer !== null : p === F.plannerPointer),
+      (p === DEV_PLAN_PTR ? F.plannerPointer !== null : (F.plannerPointer || []).includes(p)),
     mkdir: async (d, mode) => { dirs.set(d, mode); F.mkdirLog.push({ d, mode }); },
     writeFile: async (p, data, mode) => {
       F.writeLog.push({ p, mode });
@@ -513,10 +513,10 @@ function makeDevFake(opts = {}) {
     readFile: async (p) => {
       if (p === DEV_PLAN_PTR) {
         if (F.plannerPointer === null) throw new Error("ENOENT pointer");
-        return F.plannerPointer + "\n";
+        return F.plannerPointer.join("\n") + "\n";
       }
       if (files.has(p)) return files.get(p).data;
-      if (p === F.plannerPointer) return F.plannerContents;
+      if (Object.hasOwn(F.plannerContents, p)) return F.plannerContents[p];
       if (p.startsWith(DEV_RT + "/") && Object.hasOwn(F.runtimeContents, p.slice(DEV_RT.length + 1))) {
         return F.runtimeContents[p.slice(DEV_RT.length + 1)];
       }
@@ -609,15 +609,15 @@ test("dev off copies exact-regex logs and planner pointer contents before dev-of
     "omnitiler-dev.keep": "KEEP",
     "other.log": "OTHER",
   };
+  const brokerPath = DEV_RT + "/state/omnitiler/logs/broker.log";
+  const stderrPath = DEV_RT + "/state/omnitiler/logs/planner-stderr.log";
   const { F, io, files, dirs } = makeDevFake({
     runtimeNames: names, runtimeContents: contents,
-    plannerPointer: DEV_RT + "/omnitiler-planner-dev.p.log",
-    plannerContents: "planner-line\n",
+    plannerPointer: [brokerPath, stderrPath],
+    plannerContents: { [brokerPath]: "broker-line\n", [stderrPath]: "planner-line\n" },
   });
-  // plant planner pointer target as a runtime file readable by path
   const s = makeDevSession(F, io);
   await s.on("leg-a");
-  files.set(DEV_RT + "/omnitiler-planner-dev.p.log", { data: "planner-line\n", mode: 0o644 });
   F.execLog.length = 0;
   await s.off();
   const dest = "/ev/runtime-logs-1";
@@ -626,12 +626,60 @@ test("dev off copies exact-regex logs and planner pointer contents before dev-of
   assert.equal(files.get(dest + "/omnitiler-dev.XYZ-123.log")?.data, "XYZ");
   assert.equal(files.has(dest + "/omnitiler-dev.keep"), false);
   assert.equal(files.has(dest + "/other.log"), false);
-  assert.equal(files.get(dest + "/planner.log")?.data, "planner-line\n");
+  assert.equal(files.get(dest + "/broker.log")?.data, "broker-line\n");
+  assert.equal(files.get(dest + "/planner-stderr.log")?.data, "planner-line\n");
   const copy = F.records.find(([e]) => e === "dev-off-copy");
   assert.deepEqual(copy?.[1], { dir: dest, count: 2 });
   // Order: copy receipts/writes precede the dev-off exec.
   assert.deepEqual(F.execLog.map((c) => c.argv[1]), ["dev-off", "dev-status"]);
   assert.ok(F.records.some(([e]) => e === "dev-off"));
+});
+
+test("dev off rejects split-sibling planner pointer without copying either log", async () => {
+  const brokerPath = DEV_RT + "/log-a/broker.log";
+  const stderrPath = DEV_RT + "/log-b/planner-stderr.log";
+  const { F, io, files } = makeDevFake({
+    plannerPointer: [brokerPath, stderrPath],
+    plannerContents: { [brokerPath]: "broker-line\n", [stderrPath]: "planner-line\n" },
+  });
+  const s = makeDevSession(F, io);
+  await s.on("leg-a");
+  await assertRejects(s.off(), /siblings/);
+  const dest = "/ev/runtime-logs-1";
+  assert.equal(files.has(dest + "/broker.log"), false);
+  assert.equal(files.has(dest + "/planner-stderr.log"), false);
+  assert.deepEqual(F.execLog.map((c) => c.argv[1]).slice(-2), ["dev-off", "dev-status"]);
+});
+
+test("dev off rejects a one-path planner pointer without copying it", async () => {
+  const brokerPath = DEV_RT + "/state/omnitiler/logs/broker.log";
+  const { F, io, files } = makeDevFake({
+    plannerPointer: [brokerPath],
+    plannerContents: { [brokerPath]: "broker-line\n" },
+  });
+  const s = makeDevSession(F, io);
+  await s.on("leg-a");
+  await assertRejects(s.off(), /exactly two paths/);
+  const dest = "/ev/runtime-logs-1";
+  assert.equal(files.has(dest + "/broker.log"), false);
+  assert.deepEqual(F.execLog.map((c) => c.argv[1]).slice(-2), ["dev-off", "dev-status"]);
+});
+
+test("dev off rejects noncanonical planner pointer names without copying them", async () => {
+  const dir = DEV_RT + "/state/omnitiler/logs";
+  const brokerPath = dir + "/broker.log";
+  const extraPath = dir + "/other.log";
+  const { F, io, files } = makeDevFake({
+    plannerPointer: [brokerPath, extraPath],
+    plannerContents: { [brokerPath]: "broker-line\n", [extraPath]: "secret\n" },
+  });
+  const s = makeDevSession(F, io);
+  await s.on("leg-a");
+  await assertRejects(s.off(), /broker\.log then planner-stderr\.log/);
+  const dest = "/ev/runtime-logs-1";
+  assert.equal(files.has(dest + "/broker.log"), false);
+  assert.equal(files.has(dest + "/other.log"), false);
+  assert.deepEqual(F.execLog.map((c) => c.argv[1]).slice(-2), ["dev-off", "dev-status"]);
 });
 
 test("dev off with empty logs still creates copy dir and count 0 receipt", async () => {

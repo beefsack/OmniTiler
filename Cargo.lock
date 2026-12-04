@@ -1864,6 +1864,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tiler-core",
+ "tiler-log",
  "tiler-protocol",
  "zbus",
 ]

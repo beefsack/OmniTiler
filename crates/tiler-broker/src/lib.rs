@@ -2,18 +2,20 @@
 //! Host-neutral Linux world broker and planner D-Bus service.
 //!
 //! The trusted compositor owner name is selected once at service startup
-//! ([`host`]) and is never accepted from a caller. World and intent calls use
-//! the fail-closed same-UID check in [`planner_service`] via
-//! `GetConnectionUnixUser`; compositor-only methods additionally require the
-//! current selected-compositor owner. KDE gesture normalization is confined
-//! to `host::kde` and is entered only when that host is selected.
+//! ([`host`]) and is never accepted from a caller. The planner authorizes
+//! same-UID callers through the session bus and restricts compositor-only
+//! methods to the current selected owner. An ordered `NameOwnerChanged`
+//! observer on the serving connection invalidates cached credentials.
+//! KDE gesture normalization runs only when the KDE host is selected.
 pub mod host;
 pub mod planner_service;
 pub mod world_broker;
 pub mod world_service;
 
+pub(crate) mod broker_log;
 pub(crate) mod float_intent_store;
 pub(crate) mod native_preimage_store;
+pub(crate) mod serving_auth;
 
 #[cfg(test)]
 mod test_private_bus;

@@ -6,6 +6,7 @@ license = "MIT"
 
 [dependencies]
 tiler-core = { path = "../tiler-core" }
+tiler-log = { path = "../tiler-log" }
 tiler-protocol = { path = "../tiler-protocol" }
 async-io = "2"
 async-lock = "3"

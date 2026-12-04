@@ -704,31 +704,6 @@ pub(crate) fn read_degraded_reply(correlation: &str, reason: &str) -> String {
     .to_string()
 }
 
-/// Bounded terminal summary over counts and fixed labels only: no ids,
-/// owners, bus ids, paths, data, payloads, or error strings.
-pub(crate) fn intent_egress_summary(
-    op: &str,
-    correlation: &str,
-    outcome: &str,
-    stored: Option<usize>,
-    returned: Option<usize>,
-    reason: Option<&str>,
-) -> String {
-    format!(
-        "omnitiler:intent-summary direction=egress op={op} correlation={} outcome={outcome} stored={} returned={} reason={}",
-        sanitize_correlation(correlation),
-        stored.map_or_else(|| "-".to_owned(), |count| count.to_string()),
-        returned.map_or_else(|| "-".to_owned(), |count| count.to_string()),
-        reason.unwrap_or("-"),
-    )
-}
-
-/// Best-effort diagnostic writer: the write result is discarded so logging
-/// never changes intent behavior.
-pub(crate) fn emit_intent_diag(line: &str) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,27 +1285,6 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no temp files remain: {leftovers:?}");
         drop_root(&root);
-    }
-
-    #[test]
-    fn summaries_carry_counts_never_ids() {
-        let line = intent_egress_summary("read", "evil-id\n:1.999", "ok", Some(2), Some(1), None);
-        assert!(line.contains("correlation=-"), "{line}");
-        assert!(line.contains("stored=2"), "{line}");
-        assert!(line.contains("returned=1"), "{line}");
-        assert!(!line.contains("evil"), "{line}");
-        assert!(!line.contains(":1.999"), "{line}");
-        let line = intent_egress_summary(
-            "write",
-            "corr-1",
-            "degraded",
-            Some(0),
-            Some(0),
-            Some("corrupt"),
-        );
-        assert!(line.contains("correlation=corr-1"), "{line}");
-        assert!(line.contains("reason=corrupt"), "{line}");
-        assert!(!line.contains('\n'), "{line}");
     }
 
     #[test]

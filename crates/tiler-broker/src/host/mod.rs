@@ -28,7 +28,7 @@ impl Host {
         }
     }
 
-    /// Stable lowercase token used by the startup line.
+    /// Stable lowercase token used by the structured startup record.
     #[must_use]
     pub const fn token(self) -> &'static str {
         match self {
@@ -61,7 +61,8 @@ impl HostReason {
     }
 }
 
-/// Resolved host plus the reason, used for the one startup stderr line.
+/// Resolved host plus the reason. Carried into the structured startup record;
+/// the reason deliberately omits the environment value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostSelection {
     pub host: Host,
@@ -73,16 +74,15 @@ impl HostSelection {
     pub const fn new(host: Host, reason: HostReason) -> Self {
         Self { host, reason }
     }
+}
 
-    /// One bounded startup line. Deliberately omits the environment value.
-    #[must_use]
-    pub fn startup_line(self) -> String {
-        format!(
-            "omnitiler:planner-host host={} reason={}",
-            self.host.token(),
-            self.reason.token()
-        )
-    }
+/// Parsed `planner-service` invocation: the selected host plus the developer
+/// DEBUG opt-in. Environment log policy is resolved by the broker logging
+/// session, not here, so argument parsing stays pure and testable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceSelection {
+    pub host: HostSelection,
+    pub debug: bool,
 }
 
 /// Resolve the automatic host from `XDG_CURRENT_DESKTOP`. KDE or Plasma wins
@@ -108,28 +108,48 @@ pub fn resolve_auto(xdg_current_desktop: Option<&str>) -> HostSelection {
     }
 }
 
-/// Parse `planner-service` arguments. The only accepted forms are no
-/// arguments (auto) and exactly `--host auto|kde|gnome`. Any other form or
-/// value refuses; there is no silent fallback.
+/// Parse `planner-service` arguments. The accepted forms are any order of one
+/// optional `--host auto|kde|gnome` and one optional `--debug`, including
+/// neither. Repeated flags, missing values, and any other argument refuse;
+/// there is no silent fallback.
 pub fn parse_service_args(
     args: &[String],
     xdg_current_desktop: Option<&str>,
-) -> Result<HostSelection, String> {
-    match args {
-        [] => Ok(resolve_auto(xdg_current_desktop)),
-        [flag, value] if flag == "--host" => match value.as_str() {
-            "auto" => Ok(resolve_auto(xdg_current_desktop)),
-            "kde" => Ok(HostSelection::new(Host::Kde, HostReason::Explicit)),
-            "gnome" => Ok(HostSelection::new(Host::Gnome, HostReason::Explicit)),
-            other => Err(format!("invalid --host value: {other}")),
-        },
-        [flag] if flag == "--host" => Err("--host requires a value".to_owned()),
-        _ => Err("planner-service accepts only --host <auto|kde|gnome>".to_owned()),
+) -> Result<ServiceSelection, String> {
+    let mut host_value: Option<&str> = None;
+    let mut debug = false;
+    let mut arguments = args.iter();
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--debug" if !debug => debug = true,
+            "--debug" => return Err("--debug may appear only once".to_owned()),
+            "--host" => {
+                if host_value.is_some() {
+                    return Err("--host may appear only once".to_owned());
+                }
+                let Some(value) = arguments.next() else {
+                    return Err("--host requires a value".to_owned());
+                };
+                host_value = Some(value.as_str());
+            }
+            _ => {
+                return Err(
+                    "planner-service accepts only --host <auto|kde|gnome> and --debug".to_owned(),
+                );
+            }
+        }
     }
+    let host = match host_value {
+        None | Some("auto") => resolve_auto(xdg_current_desktop),
+        Some("kde") => HostSelection::new(Host::Kde, HostReason::Explicit),
+        Some("gnome") => HostSelection::new(Host::Gnome, HostReason::Explicit),
+        Some(other) => return Err(format!("invalid --host value: {other}")),
+    };
+    Ok(ServiceSelection { host, debug })
 }
 
 /// Read `XDG_CURRENT_DESKTOP` and parse the service arguments.
-pub fn resolve_service_args(args: &[String]) -> Result<HostSelection, String> {
+pub fn resolve_service_args(args: &[String]) -> Result<ServiceSelection, String> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
     parse_service_args(args, desktop.as_deref())
 }
@@ -146,39 +166,50 @@ mod tests {
     fn explicit_kde_is_selected_without_detection() {
         let selection = parse_service_args(&args(&["--host", "kde"]), Some("GNOME"))
             .expect("explicit kde is valid");
-        assert_eq!(selection.host, Host::Kde);
-        assert_eq!(selection.reason, HostReason::Explicit);
-        assert_eq!(
-            selection.startup_line(),
-            "omnitiler:planner-host host=kde reason=explicit"
-        );
+        assert_eq!(selection.host.host, Host::Kde);
+        assert_eq!(selection.host.reason, HostReason::Explicit);
+        assert!(!selection.debug);
     }
 
     #[test]
     fn explicit_gnome_is_selected_without_detection() {
         let selection = parse_service_args(&args(&["--host", "gnome"]), Some("KDE"))
             .expect("explicit gnome is valid");
-        assert_eq!(selection.host, Host::Gnome);
-        assert_eq!(selection.reason, HostReason::Explicit);
-        assert_eq!(
-            selection.startup_line(),
-            "omnitiler:planner-host host=gnome reason=explicit"
-        );
+        assert_eq!(selection.host.host, Host::Gnome);
+        assert_eq!(selection.host.reason, HostReason::Explicit);
+        assert!(!selection.debug);
     }
 
     #[test]
     fn auto_resolves_the_trusted_bus_name() {
         let selection =
             parse_service_args(&[], Some("KDE")).expect("omitted --host defaults to auto");
-        assert_eq!(selection.host, Host::Kde);
-        assert_eq!(selection.reason, HostReason::Auto);
-        assert_eq!(selection.host.trusted_owner_name(), "org.kde.KWin");
+        assert_eq!(selection.host.host, Host::Kde);
+        assert_eq!(selection.host.reason, HostReason::Auto);
+        assert_eq!(selection.host.host.trusted_owner_name(), "org.kde.KWin");
 
         let selection = parse_service_args(&args(&["--host", "auto"]), Some("GNOME"))
             .expect("explicit auto is valid");
-        assert_eq!(selection.host, Host::Gnome);
-        assert_eq!(selection.reason, HostReason::Auto);
-        assert_eq!(selection.host.trusted_owner_name(), "org.gnome.Shell");
+        assert_eq!(selection.host.host, Host::Gnome);
+        assert_eq!(selection.host.reason, HostReason::Auto);
+        assert_eq!(selection.host.host.trusted_owner_name(), "org.gnome.Shell");
+    }
+
+    #[test]
+    fn debug_flag_combines_with_every_host_form() {
+        for values in [
+            &["--debug"][..],
+            &["--debug", "--host", "kde"][..],
+            &["--host", "gnome", "--debug"][..],
+        ] {
+            let selection =
+                parse_service_args(&args(values), Some("KDE")).expect("debug form is valid");
+            assert!(selection.debug, "{values:?}");
+        }
+        let selection =
+            parse_service_args(&args(&["--host", "auto"]), Some("GNOME")).expect("auto is valid");
+        assert!(!selection.debug);
+        assert_eq!(selection.host.host, Host::Gnome);
     }
 
     #[test]
@@ -228,20 +259,6 @@ mod tests {
     }
 
     #[test]
-    fn startup_line_never_echoes_the_desktop_value() {
-        let selection = resolve_auto(Some("ubuntu:GNOME"));
-        let line = selection.startup_line();
-        assert!(!line.contains("ubuntu"), "{line}");
-        assert!(line.contains("host=gnome"), "{line}");
-        assert!(line.contains("reason=auto"), "{line}");
-
-        let fallback = resolve_auto(Some("some-unrecognized-desktop"));
-        let line = fallback.startup_line();
-        assert!(!line.contains("some-unrecognized-desktop"), "{line}");
-        assert!(line.contains("reason=auto-fallback"), "{line}");
-    }
-
-    #[test]
     fn invalid_host_values_and_forms_refuse() {
         assert!(parse_service_args(&args(&["--host", "bogus"]), Some("KDE")).is_err());
         assert!(parse_service_args(&args(&["--host", "KDE"]), Some("KDE")).is_err());
@@ -249,5 +266,10 @@ mod tests {
         assert!(parse_service_args(&args(&["--host=auto"]), Some("KDE")).is_err());
         assert!(parse_service_args(&args(&["--host", "auto", "extra"]), Some("KDE")).is_err());
         assert!(parse_service_args(&args(&["extra"]), Some("KDE")).is_err());
+        assert!(parse_service_args(&args(&["--debug", "--debug"]), Some("KDE")).is_err());
+        assert!(
+            parse_service_args(&args(&["--host", "kde", "--host", "gnome"]), Some("KDE")).is_err()
+        );
+        assert!(parse_service_args(&args(&["--debug", "extra"]), Some("KDE")).is_err());
     }
 }

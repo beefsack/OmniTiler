@@ -9,6 +9,11 @@
 #   $XDG_RUNTIME_DIR/omnitiler-dev/planner-pid
 #   $XDG_RUNTIME_DIR/omnitiler-dev/planner-exe
 #   $XDG_RUNTIME_DIR/omnitiler-dev/controller-receipt-path
+#   $XDG_RUNTIME_DIR/omnitiler-dev/planner-log: line 1 is the structured
+#     ${XDG_STATE_HOME:-$HOME/.local/state}/omnitiler/logs/broker.log path
+#     (the Planner rotates it independently), line 2 is the fixed
+#     .../planner-stderr.log path (core stderr). A relative XDG_STATE_HOME is
+#     ignored per the XDG base-directory definition.
 # The controller receipt itself is a per-run file under $XDG_RUNTIME_DIR
 # (omnitiler-controller.XXXXXX/ownership), derived dynamically via
 # mktemp and threaded to start-test.sh through CONTROLLER_OWNERSHIP_FILE.
@@ -342,7 +347,10 @@ dev-on *args:
       echo "receipt: $RECOVERY_RECEIPT"
       exit 0
     fi
-    # Both down: follow the existing normal bring-up below.
+    # Both down: follow the existing normal bring-up below. Prepare the fixed
+    # owner-only stderr log before any host mutation or build so a bad log
+    # path fails closed without disturbing installed state.
+    planner_prepare_logs || { echo "error: could not prepare planner log directory and owner-only stderr log (absolute XDG_STATE_HOME or HOME required); refusing" >&2; exit 1; }
     # 1. Disable the packaged KWin script (host tools, no devenv wrapper).
     bash "$REPO_ROOT/scripts/dogfood-install.sh" disable
     ROLLBACK_ARMED=1
@@ -386,11 +394,10 @@ dev-on *args:
     # 6. Launch exactly the worktree Planner, detached. $! is a hint only and
     # never authoritative: setsid may fork when it is a process-group leader,
     # so identity is derived from the D-Bus owner instead.
-    PLANNER_LOG="$(mktemp /tmp/omnitiler-planner-dev.XXXXXX.log)" || { echo "error: could not create planner log" >&2; exit 1; }
     if [[ -n "$INTENT_ROOT" ]]; then
-      env XDG_RUNTIME_DIR="$INTENT_ROOT" DBUS_SESSION_BUS_ADDRESS="$PLANNER_DBUS_ADDR" setsid nohup "$BIN" planner-service >"$PLANNER_LOG" 2>&1 </dev/null &
+      env XDG_RUNTIME_DIR="$INTENT_ROOT" DBUS_SESSION_BUS_ADDRESS="$PLANNER_DBUS_ADDR" setsid nohup "$BIN" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
     else
-      setsid nohup "$BIN" planner-service >"$PLANNER_LOG" 2>&1 </dev/null &
+      setsid nohup "$BIN" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
     fi
     LAUNCH_PID=$!
     VERIFIED_PID=""
@@ -413,7 +420,7 @@ dev-on *args:
       sleep 0.2
     done
     if [[ "$PROVED" -ne 1 ]]; then
-      echo "error: $PLANNER_BUS was not owned by a verified worktree Planner within the bounded window (launch hint ${LAUNCH_PID:-unknown}); see $PLANNER_LOG" >&2
+      echo "error: $PLANNER_BUS was not owned by a verified worktree Planner within the bounded window (launch hint ${LAUNCH_PID:-unknown}); see $PLANNER_STDERR" >&2
       exit 1
     fi
     busctl --user --no-pager status "$PLANNER_BUS" || { echo "error: busctl status for $PLANNER_BUS failed" >&2; exit 1; }
@@ -423,7 +430,7 @@ dev-on *args:
     # cleared so a contaminated OMNITILER_SCOPE_CLASS can neither
     # broaden explicit flags nor scope the unscoped default.
     OMNITILER_SCOPE_CLASS= OMNITILER_DEV_SETTINGS_LITERAL= CONTROLLER_OWNERSHIP_FILE="$RECEIPT" bash "$REPO_ROOT/scripts/start-test.sh" start "${SCOPE_START_ARGS[@]}" || {
-      echo "error: start-test.sh start failed (verified planner ${VERIFIED_PID:-unknown} will be terminated by rollback); see $PLANNER_LOG" >&2
+      echo "error: start-test.sh start failed (verified planner ${VERIFIED_PID:-unknown} will be terminated by rollback); see $PLANNER_STDERR" >&2
       exit 1
     }
     LOADED_OK=1
@@ -438,7 +445,7 @@ dev-on *args:
     printf '%s\n' "$VERIFIED_EXE" > "$STATE_DIR/planner-exe" || { echo "error: could not record planner exe" >&2; exit 1; }
     printf '%s\n' "$VERIFIED_START" > "$START_FILE" || { echo "error: could not record planner start identity" >&2; exit 1; }
     printf '%s\n' "$RECEIPT" > "$STATE_DIR/controller-receipt-path" || { echo "error: could not record controller receipt path" >&2; exit 1; }
-    printf '%s\n' "$PLANNER_LOG" > "$STATE_DIR/planner-log" || { echo "error: could not record planner log path" >&2; exit 1; }
+    printf '%s\n%s\n' "$PLANNER_BROKER_LOG" "$PLANNER_STDERR" > "$STATE_DIR/planner-log" || { echo "error: could not record planner log paths" >&2; exit 1; }
     if [[ -n "$INTENT_ROOT" ]]; then
       printf '%s\n' "$INTENT_ROOT" > "$INTENT_ROOT_FILE" || { echo "error: could not record planner intent root" >&2; exit 1; }
       printf '%s\n' "$PLANNER_DBUS_ADDR" > "$DBUS_ADDR_FILE" || { echo "error: could not record planner dbus address" >&2; exit 1; }
@@ -448,7 +455,8 @@ dev-on *args:
     ROLLBACK_ARMED=0
     trap - EXIT
     echo "dev-on: planner pid $VERIFIED_PID, script id $SCRIPT_ID"
-    echo "planner log: $PLANNER_LOG"
+    echo "planner broker log: $PLANNER_BROKER_LOG"
+    echo "planner stderr log: $PLANNER_STDERR"
     echo "receipt: $RECEIPT"
 
 # Rebuild and safely swap only the recorded worktree Planner. Never touches the KWin script.
@@ -514,6 +522,11 @@ reload:
       devenv shell --impure -- cargo build -p omnitiler || { echo "error: cargo build failed (via devenv shell --impure); old planner $OLD_PID left running" >&2; exit 1; }
     fi
     [[ -x "$BIN" ]] || { echo "error: worktree Planner binary missing after build: $BIN" >&2; exit 1; }
+    # Temporary until DiagnosticSink: truncate the fixed stderr log only after
+    # the replacement binary exists and before the old Planner is stopped, so
+    # a bad log path fails closed with the old Planner still running. The
+    # Planner's structured broker.log keeps rotating by name.
+    planner_prepare_logs || { echo "error: reload: could not prepare planner log directory and owner-only stderr log (absolute XDG_STATE_HOME or HOME required); refusing" >&2; exit 1; }
     # Re-verify identity immediately before terminating (TOCTOU guard).
     # Cargo can atomically replace $BIN, leaving the old exe as "$BIN (deleted)".
     CURRENT_EXE="$(readlink "/proc/$OLD_PID/exe" 2>/dev/null || true)"
@@ -526,11 +539,13 @@ reload:
       echo "error: old planner pid $OLD_PID did not exit; refusing to start a second Planner" >&2
       exit 1
     fi
-    PLANNER_LOG="$(mktemp /tmp/omnitiler-planner-dev.XXXXXX.log)" || { echo "error: could not create planner log" >&2; exit 1; }
+    # The old stderr writer is gone: truncate once more so no pre-swap line can
+    # be mistaken for replacement output. The same paths were validated above.
+    planner_prepare_logs || { echo "error: reload: could not re-prepare planner log directory and owner-only stderr log; refusing" >&2; exit 1; }
     if [[ -n "$RELOAD_INTENT_ROOT" ]]; then
-      env XDG_RUNTIME_DIR="$RELOAD_INTENT_ROOT" DBUS_SESSION_BUS_ADDRESS="$RELOAD_DBUS_ADDR" setsid nohup "$BIN" planner-service >"$PLANNER_LOG" 2>&1 </dev/null &
+      env XDG_RUNTIME_DIR="$RELOAD_INTENT_ROOT" DBUS_SESSION_BUS_ADDRESS="$RELOAD_DBUS_ADDR" setsid nohup "$BIN" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
     else
-      setsid nohup "$BIN" planner-service >"$PLANNER_LOG" 2>&1 </dev/null &
+      setsid nohup "$BIN" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
     fi
     LAUNCH_PID=$!
     NEW_PID=""
@@ -553,7 +568,7 @@ reload:
       sleep 0.2
     done
     if [[ "$PROVED" -ne 1 ]]; then
-      echo "error: replacement Planner did not own $PLANNER_BUS within the bounded window (launch hint ${LAUNCH_PID:-unknown}); see $PLANNER_LOG; not touching any unverified PID" >&2
+      echo "error: replacement Planner did not own $PLANNER_BUS within the bounded window (launch hint ${LAUNCH_PID:-unknown}); see $PLANNER_STDERR; not touching any unverified PID" >&2
       exit 1
     fi
     kill_verified_replacement() {
@@ -575,7 +590,7 @@ reload:
     printf '%s\n' "$NEW_PID" > "$PID_FILE" || reload_fail "could not record replacement planner pid"
     printf '%s\n' "$NEW_EXE" > "$EXE_FILE" || reload_fail "could not record replacement planner exe"
     printf '%s\n' "$NEW_START" > "$START_FILE" || reload_fail "could not record replacement planner start identity"
-    printf '%s\n' "$PLANNER_LOG" > "$STATE_DIR/planner-log" || reload_fail "could not record replacement planner log path"
+    printf '%s\n%s\n' "$PLANNER_BROKER_LOG" "$PLANNER_STDERR" > "$STATE_DIR/planner-log" || reload_fail "could not record replacement planner log paths"
     echo "reload: old pid $OLD_PID replaced by $NEW_PID (launch hint was ${LAUNCH_PID:-unknown})"
 
 # Unload the exact controller script, stop only the recorded Planner, re-enable packaged script.
@@ -1271,7 +1286,8 @@ dev-kde *args:
     FOLLOW_PID=""
     TEE_PID=""
     KWIN_PID=""
-    PLANNER_LOG=""
+    PLANNER_BROKER_LOG=""
+    PLANNER_STDERR=""
     DEV_LOG=""
     DEV_FIFO="$STATE_DIR/dev-stream"
     PLANNER_RAW="$STATE_DIR/dev-planner-raw"
@@ -1555,9 +1571,19 @@ dev-kde *args:
     KWIN_STREAM="$STATE_DIR/dev-kwin-stream"
     TRAY_RAW="$STATE_DIR/dev-tray-raw"
     TRAY_STREAM="$STATE_DIR/dev-tray-stream"
-    [[ -f "$STATE_DIR/planner-log" ]] || { echo "error: just dev: missing planner log pointer ($STATE_DIR/planner-log)" >&2; exit 1; }
-    PLANNER_LOG="$(cat "$STATE_DIR/planner-log")"
-    [[ -n "$PLANNER_LOG" && -f "$PLANNER_LOG" && ! -L "$PLANNER_LOG" ]] || { echo "error: just dev: planner log missing or symlinked: ${PLANNER_LOG:-unknown}" >&2; exit 1; }
+    [[ -f "$STATE_DIR/planner-log" && ! -L "$STATE_DIR/planner-log" ]] || { echo "error: just dev: missing planner log pointer ($STATE_DIR/planner-log)" >&2; exit 1; }
+    mapfile -t PLANNER_LOG_PATHS < "$STATE_DIR/planner-log"
+    [[ "${#PLANNER_LOG_PATHS[@]}" -eq 2 ]] || { echo "error: just dev: planner log pointer must name exactly two paths (broker then stderr)" >&2; exit 1; }
+    PLANNER_BROKER_LOG="${PLANNER_LOG_PATHS[0]}"
+    PLANNER_STDERR="${PLANNER_LOG_PATHS[1]}"
+    [[ -n "$PLANNER_BROKER_LOG" && "$PLANNER_BROKER_LOG" == /* ]] || { echo "error: just dev: planner broker log path is empty or relative: ${PLANNER_BROKER_LOG:-unknown}" >&2; exit 1; }
+    # One stat avoids racing the Planner writer: absent is fine (tail -F waits
+    # by name), but an existing symlink or non-regular node is not a log.
+    BROKER_FILE_MODE="$(stat -c '%f' -- "$PLANNER_BROKER_LOG" 2>/dev/null || true)"
+    if [[ -n "$BROKER_FILE_MODE" ]]; then
+      [[ "$BROKER_FILE_MODE" =~ ^[0-9a-fA-F]+$ ]] && (( (16#$BROKER_FILE_MODE & 0170000) == 0100000 )) || { echo "error: just dev: planner broker log is not a regular non-symlink file: $PLANNER_BROKER_LOG" >&2; exit 1; }
+    fi
+    [[ -n "$PLANNER_STDERR" && "$PLANNER_STDERR" == /* && -f "$PLANNER_STDERR" && ! -L "$PLANNER_STDERR" ]] || { echo "error: just dev: planner stderr log missing, relative, symlinked, or non-regular: ${PLANNER_STDERR:-unknown}" >&2; exit 1; }
     [[ -f "$STATE_DIR/controller-receipt-path" ]] || { echo "error: just dev: missing controller receipt pointer" >&2; exit 1; }
     RECEIPT="$(cat "$STATE_DIR/controller-receipt-path")"
     [[ -n "$RECEIPT" && -f "$RECEIPT" && ! -L "$RECEIPT" ]] || { echo "error: just dev: controller receipt missing or symlinked: ${RECEIPT:-unknown}" >&2; exit 1; }
@@ -1567,11 +1593,12 @@ dev-kde *args:
     command -v journalctl >/dev/null 2>&1 || { echo "error: just dev: required tool 'journalctl' not found" >&2; exit 1; }
     command -v tee >/dev/null 2>&1 || { echo "error: just dev: required tool 'tee' not found" >&2; exit 1; }
     if [[ "${TRAY_OWNED:-0}" -eq 1 ]]; then
-      echo "just dev: up; tailing planner log, tray log, and KWin journal (Ctrl-C tears down via dev-off)"
+      echo "just dev: up; tailing planner logs, tray log, and KWin journal (Ctrl-C tears down via dev-off)"
     else
-      echo "just dev: up without worktree tray; tailing planner log and KWin journal (Ctrl-C tears down via dev-off)"
+      echo "just dev: up without worktree tray; tailing planner logs and KWin journal (Ctrl-C tears down via dev-off)"
     fi
-    echo "planner log: $PLANNER_LOG"
+    echo "planner broker log: $PLANNER_BROKER_LOG"
+    echo "planner stderr log: $PLANNER_STDERR"
     echo "kwin pid: $KWIN_PID"
     DEV_LOG="$(mktemp "$RUNTIME_DIR/omnitiler-dev.XXXXXX.log")" || { echo "error: just dev: could not create combined log" >&2; exit 1; }
     printf '%s\n' "$DEV_LOG" > "$STATE_DIR/dev-log" || { echo "error: just dev: could not record combined log path" >&2; exit 1; }
@@ -1585,7 +1612,7 @@ dev-kde *args:
     echo "combined log: $DEV_LOG"
     tee -a "$DEV_LOG" <"$DEV_FIFO" &
     TEE_PID=$!
-    tail -n +1 -F "$PLANNER_LOG" 2>/dev/null >"$PLANNER_RAW" &
+    tail -q -n +1 -F "$PLANNER_BROKER_LOG" "$PLANNER_STDERR" 2>/dev/null >"$PLANNER_RAW" &
     TAIL_PID=$!
     sed -u 's/^/[planner] /' <"$PLANNER_RAW" >>"$PLANNER_STREAM" &
     TAIL_SED_PID=$!

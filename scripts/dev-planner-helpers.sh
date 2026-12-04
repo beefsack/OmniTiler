@@ -2,6 +2,38 @@
 # Callers define RUNTIME_DIR (for validate_intent_root) and BIN (for worktree
 # executable checks).
 
+# Absolute state log directory for the serving Planner. A relative
+# XDG_STATE_HOME is ignored per the XDG base-directory definition.
+planner_log_dir() {
+  local state_home="${XDG_STATE_HOME:-}"
+  if [[ -n "$state_home" && "$state_home" == /* ]]; then
+    printf '%s\n' "${state_home%/}/omnitiler/logs"
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s\n' "$HOME/.local/state/omnitiler/logs"
+  else
+    return 1
+  fi
+}
+
+# Resolve the fixed log paths and recreate the owner-only core stderr file.
+# broker.log belongs to the Planner and is never touched here. Rejecting an
+# existing non-regular or symlinked stderr node prevents truncating a FIFO or
+# redirecting the Planner's stderr outside this directory. Sets
+# PLANNER_LOG_DIR, PLANNER_BROKER_LOG, and PLANNER_STDERR for the caller.
+planner_prepare_logs() {
+  local log_dir
+  log_dir="$(planner_log_dir)" || return 1
+  PLANNER_LOG_DIR="$log_dir"
+  PLANNER_BROKER_LOG="$log_dir/broker.log"
+  PLANNER_STDERR="$log_dir/planner-stderr.log"
+  ( umask 077; mkdir -p -- "$log_dir" ) || return 2
+  if [[ -e "$PLANNER_STDERR" || -L "$PLANNER_STDERR" ]]; then
+    [[ -f "$PLANNER_STDERR" && ! -L "$PLANNER_STDERR" ]] || return 3
+  fi
+  ( umask 077; : > "$PLANNER_STDERR" ) || return 4
+  chmod 600 -- "$PLANNER_STDERR" || return 5
+}
+
 validate_intent_root() {
   local raw="${1:-}" cur="" part uid dir_uid dir_mode
   local -a parts=()

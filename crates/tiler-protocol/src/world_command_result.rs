@@ -11,6 +11,12 @@ use crate::world_protocol::push_json_string;
 /// `null` when absent, else the per-op object with frozen canonical key
 /// order.
 pub fn encode_command_result(out: &mut String, result: &Option<CommandResult>) {
+    encode_command_result_ref(out, result.as_ref());
+}
+
+/// Exact canonical encoding for a borrowed correlated command result:
+/// `null` when absent, else the same frozen per-op object.
+pub fn encode_command_result_ref(out: &mut String, result: Option<&CommandResult>) {
     use CommandResult as Result;
     let Some(result) = result else {
         out.push_str("null");
