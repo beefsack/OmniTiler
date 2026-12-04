@@ -64,6 +64,11 @@
 - Never record session controls in repository files or commit messages: commit/push permissions, autonomous or supervised modes, agent/model roles and routing, concurrency and approval gates, user availability, or machine-specific resource limits. Record only the work, its evidence, and product decisions. Exception: the standing live-testing posture in [docs/live-kwin-testing.md](docs/live-kwin-testing.md#testing-posture-user-2026-11-15).
 - Put reusable findings in point-of-use documentation or relevant code
   comments; do not create generic learnings files.
+- Delete finished or superseded documents instead of archiving them, even when
+  a skill or workflow says to archive (no `archive/` directories); Git is the
+  only archive. Links to a decision or piece of work that no longer exists at
+  `HEAD` use a GitHub permalink pinned to the relevant commit, per
+  [Project Records](docs/principles.md#project-records).
 
 ## Dependency Management
 
