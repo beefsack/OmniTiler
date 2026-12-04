@@ -33,6 +33,11 @@
 - Status: active for supported routes; KDE native rebuild and later port adoption remain open.
 - Evidence: [supported routes and host applicability](../porting/world-contract.md#per-host-applicability), [migration approval](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#phase-0c-approval-outcome-2026-11-02), [R14 baseline](../changes/windows-fullscreen-exit-baseline.md), [R21](engine.md#kde-effect-rust-migration-sequence-r21).
 
+### Linux broker inline command batches
+- Decision: [Optional v4 inline batches](../porting/world-contract.md#linux-broker-inline-command-batches) let the trusted actuator send ordered keypresses with one capture and receive positional outcomes in the same reply. Parked FIFO commands run first. Bootstrap still incorporates intent, but every inline entry returns `not-run` and is discarded. The combined 128-entry limit refuses the whole capture as `queue-full`; invalid inline input refuses in-band and never rotates the generation. Neither refusal drains the FIFO.
+- Why: one round trip for actuator keypresses without sacrificing bootstrap evidence, exposing external requester outcomes, or risking partial batch execution on admission failure.
+- Status: active, User 2026-12-04 (D5.1); host adoption is separate.
+
 ### Detached fullscreen return
 - Decision: a standalone explicit selection may switch to the exact detached physical surface of a grounded fullscreen lifetime with a retained home on that output. The home stays logical; born fullscreen windows acquire no invented home. A redundant exact selection has no native or focus work. A swap-plan view never gets this override.
 - Detached selection is focusless. Correlate each output independently by `(op,out)`; settle only with fresh exact physical current and membership, or an accepted exact post and an adapter-bracketed read of the frozen member. No retries or automatic member writes. Historical proof does not seed implicit focus; fresh coherent physical and trustworthy foreground reads can release that guard. Explicit R14 remains separate.
@@ -51,6 +56,7 @@
 
 ### Persistent-above float policy
 - Decision: W1 option c (union): every float is eligible for persistent above, including qualified automatic, explicit float/sticky and capacity-fallback floats. Workspace-floating-mode floats use the same rule, even with no tiles present. One core-owned acquisition/release/fullscreen-suspension/external-clear latch covers every origin; sticky transitions keep the same ownership. Require above capability and durable preimages. Pre-existing below gets no stacking writes, pre-existing above stays untouched, and fullscreen-game safety wins.
+- R3 recovery: when an owned Above release or fullscreen suspension fails and native Above is still true, retry on recovery within the same three-retry lifetime budget as acquisition, while policy still wants Above off and safety gates allow it. A proven release refusal no longer blocks acquisition once native Above is observed false.
 - Why: matches the Tier 1 float-above-tiles layer and existing KDE project-float plus automatic-fixed-float behavior; capacity floats should behave consistently without arbitrary complexity.
 - Assumes / revisit if: native support or recovery cannot be proved; relative float order remains host-owned, not a new raise/lower policy.
 - Status: approved, 2026-11-02
@@ -86,7 +92,7 @@
 - The bound capture envelope alone carries `v`. Its `report` member is capture facts, not a standalone report: it carries neither a nested version nor broker-owned stamps. The broker constructs and stamps the standalone v4 report after validating the outer discriminant. Raw standalone reports retain `v`; there is no compatibility parser for old bound captures.
 - Why: one connection identity and one connection-family route avoid redundant fencing and temporary translation paths.
 - Rejected: broker incarnation, broker-synthesised handshake, separate offline seam, dedicated settings method and capture-attached settings.
-- Assumes / revisit if: KDE supports processId with fixed own token `kwin-internal`, maps native window PID exactly −1 to that token and positive client PIDs to decimal Id text. Native zero is handled separately from unreadable PID under [D5.3](gnome.md#gnome-process-id-and-flatpak-handling). Internal windows inherit KWin's −1 sentinel, so resolving the compositor's OS PID would match none, while declaring processId unavailable would lose own-process exclusion. The broker only forwards identity. Native candidate filtering must remain separate from own-process exclusion; other internal surfaces and native unreadable/zero-PID outcomes retain their recorded test obligations.
+- Assumes / revisit if: KDE supports processId with fixed own token `kwin-internal`, maps native window PID exactly `-1` to that token and positive client PIDs to decimal Id text. Native zero is handled separately from unreadable PID under [the D5.3 wire rule](#own-process-ui-and-ordinary-settings). Internal windows inherit KWin's `-1` sentinel, so resolving the compositor's OS PID would match none, while declaring processId unavailable would lose own-process exclusion. The broker only forwards identity. Native candidate filtering must remain separate from own-process exclusion; other internal surfaces and native unreadable/zero-PID outcomes retain their recorded test obligations.
 - Status: approved, 2026-11-06
 - Evidence: [connection discriminator](../spec/reference-outcomes.md#v4-broker-connection-discriminator), [KDE port obligations](../porting/kde-port-notes.md#v4-connection-and-recovery).
 
@@ -100,10 +106,11 @@
 
 ### Own-process UI and ordinary Settings
 - Decision: Settings is an ordinary window on every platform, using normal resizable/fixed-size/dialog classification. Only the tiler's own native process UI is identity-excluded; another process with the same executable or bundle is not. Compare nullable window processId with fixed handshake applicationIdentity.processId, under unavailableFacts semantics; no platform selector or Settings-class predicate. Generic-dialog and generic-XAML rules stay unchanged.
+- D5.3 wire rule: On hosts with `processId` support, window `processId` uses `pid-absent` for a PID known to be absent or incomparable (for example, Wayland/Flatpak native zero), without holding on PID. An unreadable PID remains `null`. `pid-absent` is invalid in `applicationIdentity.processId`. GNOME declares `FactName::ProcessId` in `unavailableFacts` and does not report a PID.
 - Why: Settings is a complex window users may resize; Tier 1 WMs classify ordinary application windows, not special built-in Settings surfaces.
-- Rejected: the Windows Settings-class exemption of 2026-10-16 (ordinary-member and sends outcomes remain); M1's bundle-or-executable self exclusion, amended with W4 to own-process identity only.
-- Assumes / revisit if: Windows Settings becomes resizable and macOS Settings becomes distinguishable from own-process UI through a separate process or neutral marker; both are separate product follow-ups, not phase 1. Absent/sandboxed PIDs (User 2026-12-02, D5.3): `tiler-core` distinguishes an absent/sandboxed PID (such as Wayland/Flatpak `pid == 0`) from an unreadable PID so Linux Flatpak clients are never wrongly held; GNOME additionally declares `FactName::ProcessId` in `unavailableFacts`.
-- Status: approved, 2026-11-02; absent/sandboxed PID distinction approved 2026-12-02 (D5.3).
+- Rejected: the Windows Settings-class exemption of 2026-10-16 (ordinary-member and sends outcomes remain); M1's bundle-or-executable self exclusion, amended with W4 to own-process identity only. A separate absent-PID boolean would widen the contract; encoding native zero as the ordinary decimal Id `"0"` would hide the distinction from core.
+- Assumes / revisit if: Windows Settings becomes resizable and macOS Settings becomes distinguishable from own-process UI through a separate process or neutral marker; both are separate product follow-ups, not phase 1.
+- Status: approved, 2026-11-02; absent/sandboxed PID distinction approved 2026-12-02 and window-only `pid-absent` token approved 2026-12-04 (D5.3).
 - Evidence: User 2026-11-02; [process contract](../porting/world-contract.md#process-identity-and-own-process-exclusion), [fixed-size Tier 1 behavior](../spec/reference-outcomes/special-windows.md#r-spc-08-gain-or-lose-fixed-hints-after-admission), [resolved discriminator](../spec/reference-outcomes.md#raw-self-identity-applicability).
 
 ### Transient side effects

@@ -418,6 +418,22 @@ Tasks slot directly into the existing 5-wave roadmap in
 | **Wave 2** | Track 2D (macOS) | Migrate `tiler-macos` from `StderrSink` to `tiler-log` (`~/Library/Logs/OmniTiler/daemon.log`, `2 x 5 MiB`); retire hot-path `eprintln!` calls (`native_tile_backend.rs`, `runtime.rs`, `native_input.rs`, `drag_session.rs`, `runtime_log.rs:447`, `diag_cause.rs`) onto the non-blocking sink (preserving fixture write-audit grammar for `tiler-macos-harness`); wire `SetLogLevel` + `GetSanitizedWorldSummary` over `control.sock`. |
 | **Wave 3** | GNOME M1-M4 | Prefix all GNOME Shell extension logs with `[omnitiler]`, gate debug logs on GSettings `debug-logging` (default `false`, 0 steady-state/fullscreen output), and wire filtered `journalctl --user -u org.gnome.Shell@wayland.service` reader into `linux_gnome.rs`. |
 
+### Shared Broker delivery
+
+- Build call metadata at typed broker outcomes and retain it with replay bytes.
+  The D-Bus layer uses it for logging and `WorldWake`, without decoding either
+  wire body again. No change to existing world replies or wake signals.
+- Keep one rotating broker stream and one chained panic lane per planner
+  process. The temporary developer stderr file preserves the existing core
+  resize-refusal proof until the separate core sink migration.
+- Expose volatile level control and a read-only, allowlisted world summary on
+  the [same-UID planner control surface](../porting/world-contract.md#linux-planner-diagnostics-control).
+  Compositor toggles, the settings UI, and the exporter remain separate.
+- Offline regressions cover exact reply and wake tuples, replay, same-UID
+  authorization, hostile input redaction, live level changes, startup defaults,
+  rotation, and panic chaining. Live compositor and developer-session checks
+  are separate from these private-bus and injected-log-directory tests.
+
 ---
 
 ## 6. Approved Decisions (`2026-12-02`)

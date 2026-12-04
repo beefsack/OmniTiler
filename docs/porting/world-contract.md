@@ -60,10 +60,12 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   also keeps version 4 with no alias or dual shape: `WorldReplyV4` carries the
   required nullable retained identity-bound `dragPreview` (`DragPreviewV4`)
   lane and removes `result` (and `CommandResult::DragPreview` is removed from
-  `CommandResult`). Per-command outcomes ride only the issuing
+  `CommandResult`). Per-command outcomes originate in the issuing
   `TransitionResult.dispositions` (`Vec<BatchDisposition>`, covering the
-  normalized inline entry and queued commands in order) and the
-  broker's requester-only `TakeCommandResult` lane (`MAX_SETTLED_RESULTS = 1024`).
+  normalized inline entry and queued commands in order). The broker delivers
+  queued outcomes via requester-only `TakeCommandResult`
+  (`MAX_SETTLED_RESULTS = 1024`) and [inline batch outcomes](#linux-broker-inline-command-batches)
+  in the originating capture reply.
   Offline conformance is not native acceptance.
 
 ## Ownership and G4 exceptions
@@ -284,6 +286,11 @@ identical bare ID in a Desktop position remains a Desktop ID.
 - `nativeSelectorScope:primary-only` means native workspace switching acts on
   the primary output; each secondary output keeps one static workspace
   ([D5.2](../decisions/workspaces.md#workspace-scope-vocabulary)).
+  Only a designated, valid live screen has primary selector authority. If
+  the designation is absent, held, or not a valid live screen, fail closed:
+  no output may switch the native view or run the automatic workspace
+  lifecycle. A lone valid screen with no held screens is the exception: it
+  remains primary even without a valid designation.
 - A change to native selector coupling requires a new handshake before further
   world writes ([D5.2](../decisions/contract.md#host-capabilities-and-settings)).
 - `above:false` forbids persistent project stacking targets; `warp:false`
@@ -348,7 +355,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   receives `unsupported-mode`; core uses effective shared behavior without
   replacing the raw setting. With host-owned `primary-only`, a requested
   `shared` or `global-unique` mode similarly receives `unsupported-mode` and
-  uses effective `per-output-local` ([tentative D5.2 decision](../decisions.md#tentative-decisions)).
+  uses effective `per-output-local` ([D5.2](../decisions/workspaces.md#workspace-scope-vocabulary)).
   `cursorWarp:true` with `warp:false` receives
   `unsupported-capability`; retain the setting but authorize no warp. These
   diagnostics do not refuse startup or valid siblings. Existing validation and
@@ -1008,7 +1015,9 @@ that step's ordered proof and requiring the exact planned ID for removal.
 
 ## Commands and results
 
-- At most one user command per report. Payloads carry only user choice or
+- The standalone JSON report carries at most one user command; the
+  [Linux broker capture](#linux-broker-inline-command-batches) has a separate
+  optional batch lane. Payloads carry only user choice or
   input-carried identity/coordinates; core resolves policy at execution. The
   experimental same-user scripting surface uses these same verbs on every
   platform, not a second engine route. [Payloads](../decisions/contract.md#command-payloads),
@@ -1100,12 +1109,49 @@ that step's ordered proof and requiring the exact planned ID for removal.
 - The capture returns one final full actuator publication for the batch, while
   `handle_report_with_gate_and_prepare` returns `TransitionResult` (incorporation,
   deliverable `WorldReplyV4`, and sequence-keyed `Vec<BatchDisposition>`), and
-  the broker retains per-command results on the requester-only
+  the broker retains queued command results on the requester-only
   `TakeCommandResult` lane (`MAX_SETTLED_RESULTS = 1024`). Native
   application keeps only the newest pending publication and follows the
   [normative apply rule](#normative-apply-rule).
   Superseding native work never discards incoming `closed` or attempt evidence.
   [Rapid-input decision](../decisions/commands.md#kde-rapid-input).
+
+### Linux broker inline command batches
+
+`DescribeWorld` accepts optional `inlineCommands` alongside `report` in
+the outer v4 capture envelope:
+
+```jsonc
+{"v":4,"adapter":"actuator-1","gen":"gen-seq-1","source":"src-2","sourceSeq":"2","nativeInvalid":"2","report":{...},"inlineCommands":[{"op":"focus","win":"win-b"},{"op":"toggle-maximize","win":{"currentFocus":true}}]}
+```
+
+- Only the authenticated same-UID owner of the selected compositor name
+  can call `DescribeWorld`. The array carries existing [v4 command objects](#worldcommand-payloads),
+  not queue envelopes or producer command counters. Null and non-arrays
+  refuse. Omitting the field or sending `[]` preserves the existing reply
+  shape and encoding; there is no version bump. KWin continues to use the
+  external queue lane.
+- The broker validates every entry before dispatch. If the parked FIFO and
+  inline array together exceed 128 entries, the whole capture refuses as
+  `queue-full`. Invalid inline input refuses in-band without rotating the
+  generation. Neither case runs or parks any inline command, advances the
+  capture sequence floor, nor drains the external FIFO.
+- A fresh ready capture incorporates native facts once, then executes the
+  parked FIFO followed by inline commands in array order, publishing one
+  final desired world. A semantic refusal of one command does not stop
+  siblings. Inline work has no external queue entry, wake, or take result.
+- A nonempty inline array adds `inlineResults` to the bound capture reply,
+  with one closed object per input position: `{"outcome":"ready","result":R}`
+  (`R` is a command result or null), `{"outcome":"failed","kind":K,"message":M}`,
+  or `{"outcome":"not-run"}`. A valid pre-ready bootstrap incorporates its
+  bootstrap intent and returns `not-run` for every entry without retaining
+  any of them. There is no top-level `result`. The actual reply, including
+  inline outcomes, must fit 4 MiB before the transition can commit.
+- A whole-capture refusal does not execute or retain inline work or drain the
+  parked FIFO. Exact remembered source replay returns the same bound bytes,
+  including `inlineResults`, without executing again. Reused sources with
+  different bytes, stale sources, and generation or adapter mismatches refuse
+  under the existing capture binding rules.
 
 ### WorldCommand payloads
 
@@ -2614,6 +2660,39 @@ let result = handle_report_checked(&mut engine, &followup_report, &batch);
 //    clientCmd "2" -> {"outcome":"ready","result":{"op":"maximize","win":"win-b","maximized":true,"clearFullscreen":false,"wasMaximized":false},...}
 //    clientCmd "3" -> {"outcome":"failed","kind":"focus-unknown",...}
 ```
+
+## Linux planner diagnostics control
+
+On `com.omnitiler.Planner1` at `/com/omnitiler/Planner` (bus name
+`com.omnitiler.Planner`), diagnostics control uses the existing fail-closed
+same-UID check, without requiring the selected compositor owner. Authentication
+failure returns `com.omnitiler.Planner1.Unauthorized`.
+
+- `SetLogLevel(s: level) → s`: accepts exactly `info` or `debug` and returns
+  the applied level. An unknown level returns `org.freedesktop.DBus.Error.InvalidArgs`.
+  The change is immediate and in memory only: the next service starts at `info`
+  unless `--debug`, `OMNITILER_LOG=debug`, or the transitional `OMNITILER_TRACE=1`
+  opts into `debug`. This changes broker logging, not compositor logging.
+- `GetSanitizedWorldSummary() → s`: returns a versioned JSON object for
+  diagnostics export; it never changes the world. Before the first accepted
+  snapshot, `outputs` and `windows` are empty. An unavailable snapshot returns
+  a bounded `com.omnitiler.Planner1.Unavailable` error.
+
+Summary v1 has `schema_version: 1`, `outputs`, and `windows`. Identifiers are
+opaque and local to the snapshot; they do not grant authority.
+
+| Row | Fields |
+| --- | --- |
+| Output | `opaque_id` (`out-N`), `workspace_count`, `workspace_mode` (`host-owned` or `virtualised`), nullable zero-based `active_workspace_index`, `workspaces` |
+| Workspace | Zero-based `index` and `tiled`, `floating`, `fullscreen`, `sticky`, and `held` counts |
+| Window | `opaque_id` (`w-N`), nullable opaque `output` and zero-based `workspace_index`, nullable `app_class_or_hash`, `state`, nullable `rect` (`[x, y, width, height]`), nullable closed `hold_or_refusal_reason` |
+
+Window `state` has `tiled` and `floating` booleans and nullable `minimized`,
+`maximized`, `fullscreen`, and `sticky` booleans (`null` means unknown).
+`app_class_or_hash` contains only a validated observed class or app ID; it is
+`null` otherwise. Hashing is left to the exporter. Titles, URLs, paths, bus
+IDs, unique names, native handles, and raw request/reply payloads are never
+included.
 
 ## Conformance
 
