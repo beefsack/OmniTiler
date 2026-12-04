@@ -361,9 +361,9 @@ describe("kde command ingress stall", () => {
             // FIFO poison: hold the next filed head, mutate its command at
             // the transport seam to the retired token, prove those same bytes
             // fail the strict decoder, then relay the genuine failure under
-            // the documented production queue mapping
-            // (world_broker.rs queue_command: !command_shape_valid ->
-            // snapshot-invalid/command-invalid).
+            // the documented production mapping in `world_broker/command.rs`:
+            // `queue_command_call` rejects a failed `decode_command_value_v4`
+            // as snapshot-invalid/command-invalid.
             holdQueue = true;
             h.requestWorkspaceMove(1, false);
             runTimers();

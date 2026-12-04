@@ -11,8 +11,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { childNames } from "../kwin/tests/baseline-check/baseline.mjs";
 
-// Production identities (just/linux.just, planner_service.rs,
-// world_broker.rs, KWin v6.7.4 src/dbusinterface.cpp:179).
+// Production identities: just/linux.just; tiler-broker's
+// planner_service/{interface,serving}.rs and world_broker::BROKER_VERSION;
+// KWin v6.7.4 src/dbusinterface.cpp:179.
 export const SCOPE_CLASS = "OmniTilerTestWindow";
 export const PLUGIN_ID = "omnitiler-kwin";
 export const PLANNER_BUS = "com.omnitiler.Planner";

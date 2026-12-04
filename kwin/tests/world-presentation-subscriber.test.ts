@@ -291,7 +291,7 @@ describe("world presentation subscriber", () => {
     });
 
     it("treats the genuine v4 not-ready rejection as pre-ready, not malformed", () => {
-        // Genuine broker bytes (world_broker.rs `bind_response`): the core
+        // Genuine broker bytes (`world_broker/wire.rs`, `bind_response`): the core
         // 5-key error plus source/clock bindings and a null gestureAssoc.
         const notReady = JSON.stringify({
             v: 4, outcome: "rejected", kind: "not-ready", message: "no accepted capture",

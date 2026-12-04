@@ -138,7 +138,7 @@ Mechanical API checks use `git show <pin>:<path>` and `git grep <pattern>
 - Separate presentation/query/command authorization from the exclusive
   report/actuator authority. A reconnect gets the current accepted
   presentation.
-- Planner endpoints (`crates/tiler-broker/src/planner_service.rs`,
+- Planner endpoints (`crates/tiler-broker/src/planner_service/interface.rs`,
   `crates/tiler-broker/src/world_service.rs`) now implement the paired strict v2
   broker below. The stale alignment option and v1 discovery route are removed;
   there is no compatibility shim.

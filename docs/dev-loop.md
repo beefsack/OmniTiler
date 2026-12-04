@@ -543,7 +543,7 @@ Core (`OMNITILER_TRACE=1`, `crates/tiler-core/src/world_engine.rs`, `crates/tile
 - `omnitiler:core:trace ev=settlement-operation <corr> key=<win>:<kind> owner=<win> kind=<clear|float> op=<op> outcome=<outcome> cause=<cause|-> state=<new|retained> pending=<op|->`
 - `omnitiler:core:trace ev=settlement-switch <corr> key=<out> owner=<out> kind=switch op=<op> outcome=<outcome> focus=<focus> fallback=<true|false> state=<new|retained> pending=<op|-> failed=<ids> [failedOmitted=<N>]`
 - `omnitiler:core:trace ev=drag-preview <corr> ready=<true|false> dup=<true|false> preview=<present|none> id=<id|-> domainOut=<out|-> suspendedOut=<out|-> reason=<reason>`
-- Broker (`OMNITILER_TRACE=1`, `crates/tiler-broker/src/world_broker.rs`):
+- Broker (`OMNITILER_TRACE=1`, `crates/tiler-broker/src/world_broker/capture.rs`):
   - `omnitiler:broker:trace ev=drag-preview-projection <corr> corePreview=<present|none> id=<id|-> domainOut=<out|-> suspendedOutput=<out|-> assoc=<proven|none|-> decision=<absent|suspended|malformed|projected-proven|projected-unproven>`
 - Semantics and bounds:
   - Q2 drops (`*-settled-dropped`) are buffered only when trace is enabled and emitted/cleared after all outbound gates at actual publication (`world_admit_v4.rs`). Rejected candidates emit neither Q2 drops nor publication summaries; duplicate redelivery (`dup=true`) emits no Q2 removal.

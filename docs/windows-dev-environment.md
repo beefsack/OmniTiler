@@ -613,7 +613,7 @@ Windows execution result.
 - O3 (**O**): [Store shell resolution #41426](https://github.com/anomalyco/opencode/issues/41426), [rg extraction #24489](https://github.com/anomalyco/opencode/issues/24489), [git plugin cache path #22280](https://github.com/anomalyco/opencode/issues/22280), [Git/PATH #21826](https://github.com/anomalyco/opencode/issues/21826).
 - O4: [Windows child-process .cmd limitation](https://nodejs.org/api/child_process.html#spawning-bat-and-cmd-files-on-windows).
 - **R:** `Cargo.toml`, `crates/*/Cargo.toml`, FFI Rust sources,
-  `crates/tiler-broker/src/planner_service.rs`, `devenv.nix`, `devenv.yaml`,
+  `crates/tiler-broker/src/planner_service/`, `devenv.nix`, `devenv.yaml`,
   `.github/workflows/ci.yml`, `justfile`, `kwin/package.json`,
   `kwin/tests/{trace,source-rev,artifact-smoke,refresh-quiet-trace}.test.ts`;
   `git ls-files --eol`; verify target/sysroot inventory on the host.

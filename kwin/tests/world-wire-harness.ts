@@ -44,8 +44,8 @@
 // classifier verdicts). The broker-owned capture-only lanes
 // (`nativeGesture`, `cursorWindow`, `nativeInvalidWitness`) are stripped
 // before the strict core decode exactly like the production broker
-// (`world_broker.rs`); absent keys pass through. Every other inner key
-// rides verbatim: this file carries no classifier copy and never
+// (`world_broker/capture.rs`, `host/kde.rs`); absent keys pass through.
+// Every other inner key rides verbatim: this file carries no classifier copy and never
 // normalizes or reconstructs producer facts. Carrying any broker-owned
 // sequencing key inside the inner report throws (production refuses it as
 // `unknown-field`).

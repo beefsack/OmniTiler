@@ -1,6 +1,6 @@
 // World v4 report/reply/envelope JSON shapes (strict v4, no v1/v2/v3 route).
 // Keys mirror tiler-protocol/src/world_protocol.rs exactly; the broker
-// (crates/tiler-broker/src/world_broker.rs) owns sequencing, so the inner
+// (`crates/tiler-broker/src/world_broker/capture.rs`) owns sequencing, so the inner
 // report below carries NO broker-owned keys (owner, adapter, gen, obs,
 // reqSeq, req, cmdSeq, command, monotonicMs): carrying any of them refuses
 // as unknown-field server-side. Commands below are the SOLE workspace
@@ -1176,7 +1176,7 @@ export function parseWorldReply(
     }
     const outcome = r["outcome"];
     if (outcome === "rejected") {
-        // Genuine v4 broker rejection (world_broker.rs `bind_response`):
+        // Genuine v4 broker rejection (`world_broker/wire.rs`, `bind_response`):
         // the core 5-key error plus the bound source watermark, clock,
         // and the broker-owned `gestureAssoc` / `gestureSettledAssoc`
         // (always null on rejections, never a fabricated binding). Missing
@@ -2979,7 +2979,7 @@ export function isWorldWaitReply(
     return outcome === "wake" || outcome === "lease" || outcome === "superseded";
 }
 
-// Strict envelope builders: the exact broker wire (world_broker.rs). The
+// Strict envelope builders mirror `world_broker/{discovery,wire}.rs`. The
 // inner report carries no broker-owned keys; the envelope binds the
 // discovery-bound adapter, the serving generation, the fresh per-capture
 // source correlation plus its per-lifetime monotonic capture sequence
@@ -3009,7 +3009,7 @@ export function buildTakeRequest(client: string, gen: string, clientCmd: string)
     return `{"v":${WORLD_CONTRACT_VERSION},"gen":${JSON.stringify(gen)},"client":${JSON.stringify(client)},"clientCmd":${JSON.stringify(clientCmd)}}`;
 }
 
-// Strict wait envelope (world_broker.rs parse_wait_request): the
+// Strict wait envelope (`world_broker/wire.rs`, `parse_wait_request`): the
 // discovery-bound producer lifetime, the serving generation, the waiter
 // correlation fencing stale completions, and the last delivered wake
 // cursor (canonical decimal u64, "0" before the first wake).
