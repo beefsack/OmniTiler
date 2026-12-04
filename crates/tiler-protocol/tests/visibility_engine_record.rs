@@ -16,7 +16,7 @@
 //! `test-fixtures/world-wire/v4-active/scenarios/`.
 //! Opt-in recording replaces only adapter reply messages with fresh engine
 //! products; it never derives producer inputs from old reply bytes:
-//! `UPDATE_VISIBILITY_V4_FIXTURES=1 cargo test -q -p tiler-core -p tiler-protocol -p omnitiler -- --skip workspace_unsafe_posture`.
+//! `UPDATE_VISIBILITY_V4_FIXTURES=1 cargo test -q -p tiler-protocol --test visibility_engine_record`.
 //! Normal mode verifies the committed messages against the same producers.
 //!
 //! Offline only: no adapters, no live work.

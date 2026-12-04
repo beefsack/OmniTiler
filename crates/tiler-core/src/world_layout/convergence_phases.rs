@@ -430,14 +430,11 @@ pub(super) fn admit_observed_window_leg(
             .exceptions
             .insert(id.clone(), floating_exception(geometry));
         capacity_floats.insert(id.clone());
-        let fixed_now = is_fixed_size_with(entry.hints, config.fixed_size_predicate);
-        if !fixed_tile_override.contains(id) {
-            if entry.fixed_suppress && fixed_now {
-                automatic_fixed.remove(id);
-                fixed_tile_override.insert(id.clone());
-            } else {
-                fixed_tile_override.remove(id);
-            }
+        // Suppression can come from a hydrated override without current
+        // fixed hints. Keep that tile intent even when capacity forces a float.
+        if entry.fixed_suppress && !fixed_tile_override.contains(id) {
+            automatic_fixed.remove(id);
+            fixed_tile_override.insert(id.clone());
         }
         Ok(None)
     }

@@ -58,10 +58,11 @@
 
 ### Shared Linux broker (`tiler-broker`)
 - Decision: extract host-neutral safe-Rust `crates/tiler-broker/` (`#![forbid(unsafe_code)]`) from `crates/omnitiler/`, keeping `omnitiler` as the unified Linux binary (`omnitiler planner-service --host auto|kde|gnome`). Parameterize the trusted compositor bus name (`org.kde.KWin` vs `org.gnome.Shell`), cache immutable session `bus_id` and compositor/same-UID auth via `NameOwnerChanged` (zero steady-state `dbus-daemon` auth RTTs), return lightweight summary metadata to eliminate hot-path JSON re-parsing, and support optional `inlineCommands` on `DescribeWorld` plus same-owner session resume across GNOME screen-lock `disable()`/`enable()`.
+- The broker owns the planner and world service and the intent and preimage stores. The unified binary retains the KDE tray; KDE gesture normalization stays in the broker's KDE host module. Omitting `--host` is equivalent to `--host auto`: match colon-separated `XDG_CURRENT_DESKTOP` tokens ASCII-case-insensitively, preferring `KDE` or `Plasma` over `GNOME`; with no match, select KDE and emit a startup diagnostic. Explicit `--host kde` and `--host gnome` select their respective compositor bus names; choosing GNOME does not provide GNOME integration. Unknown values and other argument forms are usage errors. Compositor-only routes require ownership of the selected name.
 - Why: shares one Linux D-Bus broker cleanly across KDE and GNOME while eliminating KDE's steady-state D-Bus auth RTT overhead.
-- Rejected: keeping `crates/omnitiler/` KDE-coupled or writing a second Linux broker daemon for GNOME.
-- Assumes / revisit if: both KDE and GNOME communicate over the user session D-Bus; revisit only if a future Linux desktop requires a non-D-Bus transport.
-- Status: active, User 2026-12-02 (D5.1).
+- Rejected: keeping `crates/omnitiler/` KDE-coupled, writing a second broker for GNOME, probing bus names (races compositor registration), or requiring `--host` (breaks existing KDE launch units).
+- Assumes / revisit if: KDE and GNOME use the user session D-Bus. Revisit transport if a future desktop requires a non-D-Bus transport; revisit `--host=<val>` and the `"not-kwin-owner"` wire reason in Wave 3 GNOME.
+- Status: active, User 2026-12-02; host selection approved 2026-12-04 (D5.1).
 
 ### KWin-to-Rust migration routes
 - Decision: Post-0.1 Push code down in stages: extend out-of-process Planner first (route A), beginning with bounded admission (born-maximized preparation, then D06 output selection), then move decisions before lifecycles; move Settings KCM catalog/conflict logic to Rust (route F), reconciled with KDE catalog migration; measure interaction before native replacement; route C native KWin plugin only for measured latency need. Effect-linked Rust (route B) was initially optional acceleration; the 2026-10-31 native-effect reopening and R21 are scoped to that effect work and do not supersede these route A/F/C steps.

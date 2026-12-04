@@ -901,3 +901,41 @@ fn victims_break_sequence_ties_by_identity_descending() {
     assert!(layout.is_capacity_float(&k, &WindowId("b".to_owned())));
     assert!(layout.is_tiled_window(&k, &WindowId("a".to_owned())));
 }
+
+#[test]
+fn capacity_float_records_durable_fixed_tile_override_without_hints() {
+    // Durable recorded override survives capacity float without hints: a
+    // hint gap must not reclassify the tile win as an automatic float.
+    let k = key();
+    let mut layout = WorldLayout::new();
+    layout.set_fixed_size_admission(true);
+    let mut domain = DomainLayout::new(
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        },
+        0,
+        0,
+    );
+    domain.tree = Some(leaf_node("a"));
+    domain
+        .leaves
+        .insert(WindowId("w1".to_owned()), NodeId("a".to_owned()));
+    layout.domains.insert(k.clone(), domain);
+    let w1 = WindowId("w1".to_owned());
+    let w2 = WindowId("w2".to_owned());
+    let mut newcomer = observed_window("w2", false);
+    newcomer.fixed_suppress = true;
+    let observed = vec![observed_window("w1", false), newcomer];
+    layout
+        .converge_domain(&k, &observed, Some(&w1), &BTreeSet::new())
+        .expect("1x1 exhaustion converges");
+    assert!(layout.is_capacity_float(&k, &w2), "1x1 leaves no tile slot");
+    assert!(layout.is_exception(&k, &w2));
+    assert!(
+        layout.has_fixed_tile_override(&k, &w2),
+        "durable override survives capacity float and hint loss"
+    );
+}

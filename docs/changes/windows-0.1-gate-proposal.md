@@ -285,14 +285,8 @@
   - Release gates owned by their own items: 0.1 packaging (mainstream install
     path), External NixOS/Home Manager validation, Ubuntu 26.04/26.10
     acceptance and Licensing (all below); OBS handoff scripting is part of packaging.
-  - Workspace tiling toggle Meta+Y (KDE) delivered offline 2026-10-11
-    ([record](changes/archive/kde-workspace-tiling-shortcut.md)); Win+Y (Windows
-    item 21) delivered offline 2026-10-13
-    ([record](changes/archive/windows-workspace-tiling-shortcut.md)).
+  - Workspace tiling toggle Meta+Y (KDE) delivered offline 2026-10-11;
+    Win+Y (Windows item 21) delivered offline 2026-10-13.
     Native/physical and preset acceptance remains in Pending live checks.
-  KDE current approach retained; no new
-  non-native-research items. Lessons persist linked
-  ([candidate lessons](research/non-native-tiler-host-interaction.md#candidate-lessons-for-this-project),
-  [cross-cutting findings](research/non-native-tiler-host-interaction.md#cross-cutting-findings),
-  [evidence](changes/archive/non-native-tiler-host-interaction.md)).
+  KDE current approach retained; no new non-native-research items.
 ````

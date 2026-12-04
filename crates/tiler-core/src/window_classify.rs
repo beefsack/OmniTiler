@@ -433,6 +433,8 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     // readability: the native overlay owns the frame, so fabricated
     // hints authorize no write. Float/sticky intent dominates the
     // override and fullscreen is excluded; every other candidate holds.
+    // The sticky guard is defensive: both consumers already make sticky
+    // dominate it.
     let native_max_override = input.maximize_supported
         && input.tile_override
         && !input.explicit_float

@@ -46,7 +46,7 @@
 ### Fixed-size admission state transitions
 - Decision: Hint changes are admission-only; retain self-resize reaction to avoid gaps/overlaps. Explicit tile/sticky-off-to-tile wins for same live client; new client classifies anew. Born-maximized fixed uses floating base under native maximize; born-fullscreen first exit freshly classifies, fixed floats without writes; fixed-floating restores float. Workspace enable examines every candidate including floating-workspace arrivals; fixed remains untouched float, others tile; explicit tile override wins. Fixed user tile overrides persist across owner restart with recompute fallback.
 - Why: not recorded.
-- Assumes / revisit if: preserve D2 convergence correction: known automatic float remains floating through fixed-hint loss unless observed suppression, retained fixed tile override or explicit ToggleFloat gives tile win. User-approved durable tile base under native maximize is active shared policy but implementation pending.
+- Assumes / revisit if: preserve D2 convergence correction: known automatic float remains floating through fixed-hint loss unless observed suppression, retained fixed tile override or explicit ToggleFloat gives tile win. A hydrated override keeps its [tiled base under native maximize](#fixed-size-d7-durable-maximize-base).
 - Status: active, 2026-10-25
 - Evidence: [fixed-size exit/enable](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-size-exit-and-enable.md), [override restart](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-window-tile-override-restart.md).
 
@@ -65,7 +65,7 @@
 - Evidence: [fixed-size transitions](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-size-exit-and-enable.md), [restart override](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/fixed-window-tile-override-restart.md).
 
 ### Fixed-size D7 durable maximize base
-- Decision: Preserve durable tiled base beneath native maximize under either `core.born_maximized` value, including hint loss. This is shared policy affecting all targets, including KDE; Windows interim remains untouched until shared delivery.
+- Decision: Hydrated fixed tile overrides preserve the tiled base beneath native maximize under either `core.born_maximized` value, including through hint loss and unmaximize. Shared core applies this wherever native maximize is supported; automatic fixed admission remains slotless.
 - Why: not recorded.
 - Assumes / revisit if: Tier 1 research found no exact durable-override/restart/maximize counterpart; neither shared precedence nor setting-led clearing is reference consensus. R-SPC-13 native discriminator stays TBD.
 - Status: active, 2026-10-17; D8.3 implemented offline in shared core. Native R-SPC-13 outcome remains TBD.

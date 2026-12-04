@@ -296,6 +296,13 @@ function isIdentityText(value: unknown): value is string {
     );
 }
 
+// Own processId grammar (mirrors valid_own_process_identity_text in
+// crates/tiler-core/src/connection.rs): the opaque Id namespace minus the
+// window-only absent token. Own identity can never be known-absent.
+function isOwnProcessId(value: unknown): value is string {
+    return isOpaqueId(value) && value !== ABSENT_PROCESS_ID_TOKEN;
+}
+
 function checkUnavailableFacts(facts: unknown): facts is ReadonlyArray<string> {
     if (!Array.isArray(facts)) {
         return false;
@@ -335,7 +342,7 @@ function checkIdentityConsistency(
         return false;
     }
     if (identity.processId !== null && identity.processId !== undefined) {
-        if (!isOpaqueId(identity.processId)) {
+        if (!isOwnProcessId(identity.processId)) {
             return false;
         }
         if (has("processId")) {
@@ -365,7 +372,7 @@ export function buildHandshakeRequest(
     if (
         (identity.appId !== null && !isIdentityText(identity.appId)) ||
         (identity.executable !== null && !isIdentityText(identity.executable)) ||
-        (identity.processId !== null && !isOpaqueId(identity.processId))
+        (identity.processId !== null && !isOwnProcessId(identity.processId))
     ) {
         return null;
     }

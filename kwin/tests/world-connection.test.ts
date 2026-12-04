@@ -155,6 +155,34 @@ describe("v4 connection codecs (handshake + settings)", () => {
         );
     });
 
+    it("own processId refuses the window-only absent token without narrowing other IDs", () => {
+        const caps = defaultKwinCapabilities();
+        // Mirrors valid_own_process_identity_text in
+        // crates/tiler-core/src/connection.rs: own identity can never be
+        // known-absent, so the window-only absent token fails the handshake
+        // grammar before any send.
+        assert.equal(
+            buildHandshakeRequest("adapter-a", "req-1", {
+                appId: null, executable: null, processId: ABSENT_PROCESS_ID_TOKEN,
+            }, caps),
+            null,
+        );
+        // Every other opaque Id spelling stays a legal own processId.
+        for (const processId of [OWN_PROCESS_ID_TOKEN, "pid-own-1", "42"]) {
+            const text = buildHandshakeRequest("adapter-a", "req-1", {
+                appId: null, executable: null, processId,
+            }, caps);
+            assert.ok(text !== null, `${processId} stays a legal own processId`);
+            const body = JSON.parse(text as string) as Record<string, unknown>;
+            assert.deepEqual(body["applicationIdentity"], {
+                appId: null, executable: null, processId,
+            });
+        }
+        // The window lane is unchanged: native zero still maps to the
+        // window-only absent token.
+        assert.equal(mapNativePid(0), ABSENT_PROCESS_ID_TOKEN);
+    });
+
     it("mirrors the closed selector vocabulary while producer declarations stay unchanged", () => {
         const caps = defaultKwinCapabilities();
         for (const scope of ["per-output", "all-outputs", "primary-only"] as const) {

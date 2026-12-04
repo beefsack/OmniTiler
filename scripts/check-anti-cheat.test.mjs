@@ -609,6 +609,79 @@ test("TS/JS template substitutions are scanned and regex literals do not hide co
   assert.deepEqual(patterns(result), ["xdotool"]);
 });
 
+test("TS/JS interpolated template prefixes keep command and env literal rules", () => {
+  let result = auditFixture({
+    "kwin/src/a.ts": "const cmd = `xdotool key ${key}`;\n",
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const tool = `xdotool${suffix} key`;\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const env = `LD_PRELOAD=${lib}`;\n",
+  });
+  assert.deepEqual(patterns(result), ["LD_PRELOAD"]);
+});
+
+test("statement regexes after a block-closing brace stay lexical", () => {
+  let result = auditFixture({
+    "gnome/src/a.js": "if (ready) {} /[\"']disable_unredirect_for_display/.test(value);\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "gnome/src/a.js": "function f() {} /[\"']disable_unredirect_for_display/.test(value);\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "gnome/src/a.js": "class A {} /[\"']disable_unredirect_for_display/.test(value);\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "gnome/src/a.js":
+      "const f = function () { {} /[\"']disable_unredirect_for_display/.test(value) };\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "gnome/src/a.js":
+      "const f = () => { {} /[\"']disable_unredirect_for_display/.test(value) };\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "gnome/src/a.js":
+      "const o = { m() { {} /[\"']disable_unredirect_for_display/.test(value) } };\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "gnome/src/a.js":
+      "class A { m() { {} /[\"']disable_unredirect_for_display/.test(value) } }\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const ratio = {a: 1} / xdotool / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "const ratio = function () {} / xdotool / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": "export default {a: 1} / xdotool / 2;\n",
+  });
+  assert.deepEqual(patterns(result), ["xdotool"]);
+});
+
 test("exact runtime path, env and dynamic-lookup literals are still caught", () => {
   let result = auditFixture({
     "kwin/src/a.ts": 'const p = "/dev/uinput";\n',

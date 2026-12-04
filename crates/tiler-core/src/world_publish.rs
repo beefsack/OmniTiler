@@ -1096,6 +1096,11 @@ impl WorldTransaction<'_> {
                 // a constraint-clamp hold with the desire intact so the
                 // adapter skips the write and retries only on genuine
                 // change, never an auto-authorized retry outside policy.
+                // Same point-of-use invariant as the tiled lane: a reached
+                // `Controlled` scope implies a complete screen with a
+                // positive work area, so `composed_active` always gates the
+                // owned target; the `or(float_base)` shape is fail-closed
+                // only and never retargets across a held gap.
                 let overlay_frame = work_area.or(float_base);
                 let overlay_observed = staged.facts.get(&window).and_then(|fact| fact.rect);
                 let mut overlay_suppressed = false;

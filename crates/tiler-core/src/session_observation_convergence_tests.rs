@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Complete-observation convergence rows.
 //!
-//! Design: docs/changes/archive/observation-convergence.md (2026-09-25).
+//! [Convergence rule](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/observation-convergence.md):
 //! [`WorldLayout`] converges retained membership/floating state to the complete
 //! observation before running the ordinary operation, preserving revision
 //! semantics, survivor topology, and typed rejections.

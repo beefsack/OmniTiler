@@ -7,7 +7,7 @@
 //! These are schema witnesses, not claims of engine-produced behavior.
 //!
 //! Normal runs compare committed bytes with the same producers. Re-record only
-//! with `UPDATE_ACTIVE_REPLY_V4_FIXTURES=1 cargo test -q -p tiler-core -p tiler-protocol -p omnitiler -- --skip workspace_unsafe_posture`.
+//! with `UPDATE_ACTIVE_REPLY_V4_FIXTURES=1 cargo test -q -p tiler-protocol --test active_reply_v4_record`.
 //! Only local WorldReply message paths in the active manifest can be written.
 
 #[path = "active_reply_v4_record/invalid_cases.rs"]

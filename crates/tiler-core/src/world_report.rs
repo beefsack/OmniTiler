@@ -1,8 +1,8 @@
 //! Portable world report/reply contract (D1-D5).
 //!
-//! Serde-free typed envelope for the full-state boundary in
-//! `docs/changes/archive/core-full-state-replies.md`. No transport, JSON, platform,
-//! or process imports. Reuses the existing typed carriers
+//! Serde-free typed envelope: each accepted report returns a
+//! [full desired snapshot](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-full-state-replies.md).
+//! No transport, JSON, platform, or process imports. Reuses the existing typed carriers
 //! ([`crate::directional`] ids, [`crate::geometry::Rect`]) rather than lossy
 //! clones, so the transition in [`crate::world_engine`] and the protocol
 //! codec share one shape.

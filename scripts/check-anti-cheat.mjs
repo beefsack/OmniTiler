@@ -323,16 +323,25 @@ function stripCString(value) {
 // A literal is an exact value, an absolute path basename, a command's first
 // word (only for executable patterns), or an env assignment name. This keeps
 // command strings and NUL-terminated C/byte strings visible without matching
-// near-words inside prose.
-function literalTokenMatches(value, pattern) {
+// near-words inside prose. A partial literal (an interpolated-template prefix)
+// never proves an exact value, and its command word counts only when a
+// separator inside the prefix fixes that word; otherwise the substitution can
+// still extend it.
+function literalTokenMatches(value, pattern, partial = false) {
   const text = stripCString(decodeEscapes(value));
-  if (text === pattern.text) return true;
+  if (!partial && text === pattern.text) return true;
   if (pattern.text.includes("/")) return false;
 
   const command = text.trimStart().split(/\s+/, 1)[0];
   if (!command) return false;
   const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(command);
   if (assignment && assignment[1] === pattern.text) return true;
+  if (partial) {
+    const fixed = /^\s*(\S+)\s/.exec(text)?.[1];
+    if (!fixed) return false;
+    if (fixed.startsWith("/") && path.posix.basename(fixed) === pattern.text) return true;
+    return pattern.command === true && fixed === pattern.text;
+  }
   if (command.startsWith("/") && path.posix.basename(command) === pattern.text) return true;
   return pattern.command === true && command === pattern.text;
 }
@@ -459,7 +468,13 @@ function isJsIdentifierPart(c) {
 
 function jsTokenAllowsRegex(previous) {
   if (!previous) return true;
-  if (previous.kind === "value" || previous.kind === "number") return false;
+  if (
+    previous.kind === "value" ||
+    previous.kind === "number" ||
+    previous.kind === "paren"
+  ) {
+    return false;
+  }
   if (previous.kind === "word") return JS_REGEX_PRECEDING_WORDS.has(previous.text);
   return true;
 }
@@ -510,6 +525,14 @@ function maskJsTemplate(text, start, literals) {
       return { end: i + 1, masked: pieces.join("") };
     }
     if (c === "$" && text[i + 1] === "{") {
+      if (!hasSubstitution) {
+        // The static prefix is not the whole runtime string, but a completed
+        // command or env-assignment word in it is still decisive.
+        const prefix = text.slice(start + 1, i);
+        if (prefix.length > 0) {
+          literals.push({ start, end: i, value: prefix, partial: true });
+        }
+      }
       hasSubstitution = true;
       pieces.push(blankSpan(text, chunkStart, i));
       pieces.push(text.slice(i, i + 2));
@@ -534,6 +557,16 @@ function lexJsCode(text, start, stopAtClosingBrace, literals) {
   let braces = 0;
   let previous = null;
   const parenContexts = [];
+  const braceContexts = [];
+  // Top-level code starts in statement position; a template substitution
+  // starts in expression position.
+  let atStatementStart = !stopAtClosingBrace;
+  let pendingFunctionDeclaration = null;
+  let pendingClass = null;
+  // `export default` can be followed by an object expression or by a
+  // function/class declaration; only the latter makes the following body a
+  // statement block.
+  let defaultExport = false;
 
   const blankTo = (end) => {
     pieces.push(text.slice(last, i));
@@ -565,6 +598,8 @@ function lexJsCode(text, start, stopAtClosingBrace, literals) {
       blankTo(value.end);
       literals.push({ start, end: value.end, value: value.value });
       previous = { kind: "value" };
+      atStatementStart = false;
+      defaultExport = false;
       continue;
     }
 
@@ -575,6 +610,8 @@ function lexJsCode(text, start, stopAtClosingBrace, literals) {
       last = value.end;
       i = value.end;
       previous = { kind: "value" };
+      atStatementStart = false;
+      defaultExport = false;
       continue;
     }
 
@@ -587,6 +624,8 @@ function lexJsCode(text, start, stopAtClosingBrace, literals) {
       if (regex) {
         blankTo(regex.end);
         previous = { kind: "value" };
+        atStatementStart = false;
+        defaultExport = false;
         continue;
       }
     }
@@ -610,7 +649,39 @@ function lexJsCode(text, start, stopAtClosingBrace, literals) {
     if (isJsIdentifierStart(c)) {
       let j = i + 1;
       while (j < text.length && isJsIdentifierPart(text[j])) j += 1;
-      previous = { kind: "word", text: text.slice(i, j) };
+      const word = text.slice(i, j);
+      if (word === "function") {
+        // Remember only declaration position so the body after `)` closes as a
+        // statement block; an expression body already keeps division context.
+        pendingFunctionDeclaration = atStatementStart || defaultExport ? true : null;
+        atStatementStart = false;
+        defaultExport = false;
+      } else if (word === "class") {
+        pendingClass =
+          atStatementStart || defaultExport ? { parenDepth: parenContexts.length } : null;
+        atStatementStart = false;
+        defaultExport = false;
+      } else if (
+        word === "catch" ||
+        word === "else" ||
+        word === "do" ||
+        word === "try" ||
+        word === "finally"
+      ) {
+        atStatementStart = true;
+        defaultExport = false;
+      } else if (word === "export") {
+        // A named export keeps the declaration context so a following
+        // function/class body still opens as a statement block.
+        defaultExport = false;
+      } else if (word === "default") {
+        defaultExport = atStatementStart;
+        atStatementStart = false;
+      } else if (word !== "async") {
+        atStatementStart = false;
+        defaultExport = false;
+      }
+      previous = { kind: "word", text: word };
       i = j;
       continue;
     }
@@ -619,20 +690,37 @@ function lexJsCode(text, start, stopAtClosingBrace, literals) {
       let j = i + 1;
       while (j < text.length && /[0-9A-Za-z_.]/.test(text[j])) j += 1;
       previous = { kind: "number" };
+      atStatementStart = false;
+      defaultExport = false;
       i = j;
       continue;
     }
 
     if ((c === "+" && next === "+") || (c === "-" && next === "-")) {
       previous = { kind: "value" };
+      atStatementStart = false;
+      defaultExport = false;
+      i += 2;
+      continue;
+    }
+
+    if (c === "=" && next === ">") {
+      atStatementStart = true;
+      defaultExport = false;
+      previous = { kind: "punct", text: "=>" };
       i += 2;
       continue;
     }
 
     if (c === "(") {
-      parenContexts.push(
-        previous !== null && previous.kind === "word" && JS_CONTROL_HEADER_WORDS.has(previous.text),
-      );
+      parenContexts.push({
+        control:
+          previous !== null && previous.kind === "word" && JS_CONTROL_HEADER_WORDS.has(previous.text),
+        functionDeclaration: pendingFunctionDeclaration,
+      });
+      pendingFunctionDeclaration = null;
+      atStatementStart = false;
+      defaultExport = false;
       previous = { kind: "punct", text: c };
       i += 1;
       continue;
@@ -640,18 +728,81 @@ function lexJsCode(text, start, stopAtClosingBrace, literals) {
 
     if (c === ")") {
       // A regex can start a statement after `if (...)`, `while (...)`, etc.
-      const controlHeader = parenContexts.pop() === true;
-      previous = controlHeader ? { kind: "control" } : { kind: "value" };
+      // A plain `)` can instead precede a function/method body, whose contents
+      // are statements even though the body itself is a value.
+      const context = parenContexts.pop();
+      const controlHeader = context !== undefined && context.control === true;
+      atStatementStart = controlHeader;
+      defaultExport = false;
+      previous = controlHeader
+        ? { kind: "control" }
+        : { kind: "paren", declaration: context?.functionDeclaration === true };
       i += 1;
       continue;
     }
 
-    if (c === "]" || c === "}") {
+    if (c === "]") {
       previous = { kind: "value" };
+      atStatementStart = false;
+      defaultExport = false;
       i += 1;
       continue;
     }
 
+    if (c === "}") {
+      // The brace context decides both what follows the close and whether the
+      // body just scanned was statement context.
+      const context = braceContexts.pop();
+      const closeAsStatement = context?.closeAsStatement === true;
+      previous = closeAsStatement ? { kind: "control" } : { kind: "value" };
+      atStatementStart = closeAsStatement;
+      defaultExport = false;
+      // A reserved word used as an export or property name must not leak a
+      // pending declaration into later unrelated code.
+      pendingFunctionDeclaration = null;
+      if (pendingClass !== null && parenContexts.length <= pendingClass.parenDepth) {
+        pendingClass = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (c === "{") {
+      defaultExport = false;
+      let context;
+      if (pendingClass !== null && parenContexts.length === pendingClass.parenDepth) {
+        // A class declaration body is a statement close but declaration-like
+        // contents; an expression class body already falls through as an object.
+        context = { insideStatement: true, closeAsStatement: true };
+        pendingClass = null;
+      } else if (previous !== null && previous.kind === "paren") {
+        // Function/method bodies are statements inside and a value after close;
+        // only a function declaration body closes as a statement.
+        context = {
+          insideStatement: true,
+          closeAsStatement: previous.declaration === true,
+        };
+      } else if (previous !== null && previous.kind === "punct" && previous.text === "=>") {
+        // Arrow bodies are statement context inside but remain a value after.
+        context = { insideStatement: true, closeAsStatement: false };
+      } else if (atStatementStart) {
+        context = { insideStatement: true, closeAsStatement: true };
+      } else {
+        context = { insideStatement: false, closeAsStatement: false };
+      }
+      braceContexts.push(context);
+      atStatementStart = context.insideStatement;
+      previous = { kind: "punct", text: c };
+      i += 1;
+      continue;
+    }
+
+    atStatementStart = c === ";";
+    defaultExport = false;
+    if (c === "=" || c === ";") {
+      pendingFunctionDeclaration = null;
+      pendingClass = null;
+    }
     previous = { kind: "punct", text: c };
     i += 1;
   }
@@ -1393,7 +1544,7 @@ function findOccurrences(prepared, pattern, rulePatterns = [pattern]) {
       const candidates = rulePatterns.filter((candidate) => candidate.literal && !candidate.custom);
       for (const literal of literals) {
         const matches = candidates.filter((candidate) =>
-          literalTokenMatches(literal.value, candidate),
+          literalTokenMatches(literal.value, candidate, literal.partial === true),
         );
         if (matches.length === 0) continue;
         const longest = Math.max(...matches.map((candidate) => candidate.text.length));

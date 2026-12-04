@@ -10,9 +10,9 @@
 //! for observation and command dispatch; native actuation remains outside
 //! the sequencer. No JSON transport, polling, or timers.
 //!
-//! Sequencing rules (shared
-//! [ordering/bootstrap/ack](../../../../docs/changes/archive/core-full-state-replies.md)
-//! contract, in-process shape):
+//! [Full-state sequencing](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-full-state-replies.md)
+//! binds identity at bootstrap and keeps observations dirty until acknowledged.
+//!
 //! - Bootstrap binds explicit adapter/core identities through authenticated
 //!   construction; a delayed arbitrary reply can neither bind nor reset the
 //!   generation. Readiness is the first applied acknowledgement.

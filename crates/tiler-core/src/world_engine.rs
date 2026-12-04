@@ -12,9 +12,9 @@
 //! Native workspace domains are an explicit capability-named opt-in
 //! observation and never authorize mapping, membership, or commands.
 //!
-//! Ordering (see `docs/changes/archive/core-full-state-replies.md`): one globally
-//! monotonic `state_revision` per accepted report (even a no-op); an
-//! identical latest duplicate returns the cached reply with no new revision;
+//! [Full-state ordering](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-full-state-replies.md):
+//! one globally monotonic `state_revision` per accepted report (even a no-op);
+//! an identical latest duplicate returns the cached reply with no new revision;
 //! a reused `request_seq` with different input is invalid; older requests get
 //! a bounded superseded error. Command sequences are tracked separately from
 //! request sequences: a fresh report carrying a consumed command updates

@@ -337,14 +337,7 @@ describe("move conformance corpus (S1-S3: 40 transitions)", () => {
             "",
         ];
 
-        // The committed trace consumed by docs/cosmic-move-conformance.md
-        // lives at docs/changes/archive/2026-08-20-cosmic-evidence-mining/
-        // research/move-conformance-trace.md as a frozen artifact from
-        // when it was authored - this test intentionally does not rewrite
-        // it on every run (a test run must never silently mutate archived,
-        // committed documentation). Re-running this test only re-proves the
-        // trace is still reproducible; a local, gitignored copy is written
-        // under dist/ for inspection.
+        // Write only a gitignored inspection copy, never the reference trace.
         const outDir = join(process.cwd(), "dist");
         mkdirSync(outDir, { recursive: true });
         writeFileSync(join(outDir, "move-conformance-trace.md"), lines.join("\n"), "utf8");
