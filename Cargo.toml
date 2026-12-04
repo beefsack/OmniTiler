@@ -1,4 +1,5 @@
 [workspace]
+# Shipping crate additions/removals must also update the script crate lists per AGENTS.md.
 members = ["crates/tiler-core", "crates/tiler-protocol", "crates/tiler-broker", "crates/omnitiler", "crates/tiler-windows", "crates/tiler-macos", "crates/tiler-kde-settings-exporter", "crates/tiler-live-fixture", "crates/tiler-log"]
 resolver = "2"
 

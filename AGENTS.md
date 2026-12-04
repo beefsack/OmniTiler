@@ -96,3 +96,9 @@
   Linux ignores `mise.toml` and stays on the `devenv.nix` route.
 - Rust crate dependencies belong in `Cargo.toml`. `devenv.nix` and the
   Windows list are for system-level and toolchain dependencies only.
+- When adding or removing a shipping workspace crate in `Cargo.toml`, update
+  the hand-maintained crate lists in `scripts/third-party-notices.sh`,
+  `scripts/build-source-archive.sh`, and `scripts/check-anti-cheat.mjs`
+  (dev/fixture-only crates stay excluded), and run
+  `just check-third-party-notices`, `bash scripts/build-source-archive.test.sh`,
+  and `node scripts/check-anti-cheat.mjs` before pushing.
