@@ -1,0 +1,114 @@
+---
+name: omnitiler-review
+description: >-
+  Project-specific read-only implementation and governance review for OmniTiler.
+  Use when reviewing commits, in-flight changes, remediations, or tentative
+  decisions against OmniTiler's Vision, Principles, v4 world contract, gaming
+  safety guarantees, jank-free playbook, and repository record rules.
+---
+
+# OmniTiler Implementation Review
+
+Read-only review procedure for OmniTiler commits, in-flight working-tree changes,
+and implementer decision requests.
+
+## 1. Grounding & Scope Intake
+
+1. Read the project's authoritative documents before judging changes:
+   - `VISION.md`
+   - `docs/principles.md`
+   - `AGENTS.md`
+   - `docs/backlog.md`
+   - `docs/decisions.md` (and topic files under `docs/decisions/` touched by the work)
+   - `docs/porting/world-contract.md` and `docs/spec/functional-spec.md` / `docs/spec/reference-outcomes.md` when reviewing contract or behavioral changes
+2. Establish the exact review range:
+   - Run `git status -sb` and `git log --oneline <baseline>..HEAD`.
+   - Separate commits belonging to the host/track under review from parallel commits landed by other platform tracks.
+   - Note any uncommitted WIP files separately and evaluate them explicitly as in-flight rather than landed.
+3. Group commits into coherent passes (for example: prior-finding remediation -> core/contract -> platform adapter -> docs/CI -> WIP).
+4. Inspect actual diffs and surrounding implementation code (`git show`, file reads) rather than relying on commit messages or summary notes.
+5. Verify host compositor or reference WM claims locally against sibling reference clones (for example `../kwin`) using `git show <pin>:<path>` or `git grep <pattern> <pin>`.
+
+## 2. Review Rubric
+
+`VISION.md` and `docs/principles.md` are project-critical: check every change
+for alignment with them (weighing trade-offs with `docs/principles.md#priorities`,
+keeping the `absolute` parts of Gaming Compatibility non-negotiable).
+
+Treat the six lenses below as a high-signal guide rather than a rigid checklist.
+Proportion review depth to risk, skip checks that do not apply to a commit, and
+follow leads into surrounding code, tests, or sibling reference sources whenever
+something looks subtle or surprising.
+
+### A. One Core & Layering (`VISION.md`, `docs/principles.md#layering`)
+- `tiler-core` contains zero OS-specific strings, platform checks, or wire-format details; host differences enter only as platform-neutral capabilities, flags, or options.
+- Adapters stay thin: capture input, report host facts truthfully, converge to the latest published world state, and render core-described presentation geometry.
+- Explicit user commands always reach core regardless of window state (fullscreen, game, floating, focus); adapters never drop chords on local policy vetoes.
+- Latest-state convergence governs drift correction; superseded publications are dropped rather than replayed.
+
+### B. Core State-Machine Invariants & Resilience (`docs/principles.md#ordering-and-races`, `#resilience`)
+- **Guaranteed retirement:** Every retained/pending object (`PendingFocus`, `TransferKind::View`, `RetainedSelection`, `RetainedFloat`, `RetainedNativeCreation`, `StateBinding`) must retire or reconcile on every failure, unproven-feedback, sibling-close, disconnect, and role-change path. Never hide a stale transfer only at publication while leaving retained state stuck.
+- **Fail closed on missing/held authority:** Do not guess mutable targets (such as falling back to `screens.first()`) when required authority facts (such as `primary` under `PrimaryOnly`) are absent or held.
+- **Narrowest-scope isolation:** Bad or conflicting rows hold/refuse only the affected row, window, command, or domain - never reject a whole report for one bad row.
+- **Bounded state & anti-oscillation:** Verify bounds and cleanup on maps, predecessor lists, and retry budgets; verify transient observation gaps (unreadable hints, missing work area) do not silently reset burst/clamp guards or wedge future recovery; never replay refused explicit user intent on recovery edges.
+- **No timing guesses:** Reject settle sleeps or timing-based causality; require host events or causal readback proofs.
+
+### C. Gaming Compatibility (`absolute`) & 10-Point Jank-Free Playbook (`docs/principles.md#gaming-compatibility`, `#efficiency`)
+- **Fullscreen protection:** Exclusive and borderless fullscreen windows receive zero unasked tiling, resizing, refocusing, borders, underlays, or panels; explicit user chords still reach core.
+- **Direct scanout (`unredirect`):** Verify compositor overlays cannot abort fullscreen direct scanout (for example, KWin scene-item effects override both `isActive()` and `blocksDirectScanout()` to `false`; GNOME uses `.hide()` / `visible = false`, never `opacity = 0`).
+- **Anti-cheat safety:** Check changes against `docs/decisions/gaming.md#anti-cheat-mechanism-limits` and `scripts/check-anti-cheat.mjs` (zero unauthorized `OpenProcess`, `SendInput`, memory reads, or input injection; verify scanner lexical coverage stays tight).
+- **10-Point Jank-Free Playbook:**
+  1. Never block UI, compositor, or hook threads.
+  2. 0 ms user input and terminal drag preemption.
+  3. Core FIFO press-order batching; drop superseded publications.
+  4. 0 ms capture on proven async arrival.
+  5. Issue independent host writes concurrently/asynchronously; no serial telemetry blocking apply.
+  6. Live-anchored visual overlays.
+  7. Zero per-tick pointer/frame hook waste (`<= 2/s` idle wakeups).
+  8. No redundant full captures or `O(W^2)` scans.
+  9. Cache immutable IPC/session auth with fail-closed invalidation on disconnect/owner-change; avoid hot-path JSON re-parse.
+  10. Every bootstrap handshake and long-held wait self-heals on every failure branch.
+
+### D. Rust First, Memory Safety & Simplicity (`docs/principles.md#simplicity`, `#rust-and-memory-safety`, `#file-size`)
+- Safe Rust crates preserve `#![forbid(unsafe_code)]`; any unavoidable `unsafe` stays minimal and isolated behind safe APIs.
+- Required C++ uses RAII (no owning raw `new` pointers) and runs under ASan/UBSan in CI.
+- Replaced code, shims, and compatibility paths are deleted in the same change (or tracked in `docs/backlog.md`).
+- No unjustified timeouts, expiry windows, or retry caps without a stated reason at definition.
+- Note production files exceeding ~1,500 LOC or test files exceeding ~3,000 LOC when a split improves readability.
+
+### E. Test Honesty & Verification (`docs/principles.md#testing`)
+- Fixtures match real producer wire shapes (sentinel values, native types, object disappearance).
+- Whenever a commit modifies existing test assertions, confirm the change reflects intended spec/contract semantics rather than hiding a regression.
+- Verify offline vs live evidence honesty: live-untested items must not be marked fully closed without keeping deferred live verification tracked in `docs/backlog.md` or port notes.
+- Run fast read-only checks when the working tree is not contending with active builds (for example `git ls-files docs/changes/archive`, `node scripts/check-anti-cheat.mjs`, `node --test scripts/*.test.mjs`, or targeted read-only linters/tests).
+
+### F. Repository Records & Governance (`AGENTS.md`, `docs/principles.md#project-records`)
+- **No `docs/changes/archive/`:** Completed `docs/changes/` files are deleted, never archived; Git is the only archive. Cited deleted evidence keeps a one-line summary plus a GitHub permalink pinned to the last commit containing the file.
+- **Decision governance:** Principles, spec behavior, contract shape, and active decisions (`docs/decisions/*.md`) change only with explicit user approval. Check `Status:` amendment dates, stale contradictions across topic files and `docs/spec/functional-spec.md`, and tentative entries in `docs/decisions.md`.
+- **No leaked local/session data:** Reject local filesystem paths, hostnames, hardware/resource details, or session controls in committed files or commit messages.
+- **Backlog hygiene:** `docs/backlog.md` holds pending work only (one line per item, accurate host-environment tags).
+
+## 3. Decision & Question Triage
+
+When an implementer submits tentative decisions, wire changes, or open questions:
+1. Evaluate each item against `docs/principles.md#priorities`, `VISION.md`, and the actual code diff.
+2. Surface each decision with a concise engineering recommendation and rationale so the user can settle it directly.
+3. Never ratify product policy, contract changes, or active-decision edits on the user's behalf.
+
+## 4. Review Output Structure
+
+Format the review cleanly for direct handoff:
+1. **Line 1 Verdict:** `APPROVE`, `APPROVE WITH NOTES`, or `REQUEST CHANGES` with a one-sentence summary of counts.
+2. **Prior-Finding Closure:** Confirm each previously reported blocking issue and record violation is closed (or flag regressions).
+3. **Blocking Findings:** Group into committed code bugs, in-flight WIP issues, and repo-record/governance violations. Include clickable `file://` links with line numbers, root cause, and concrete fix direction.
+4. **Non-Blocking Notes:** Concise items with file links and line numbers.
+5. **Per-Commit Verdict Table:** Commit hash, scope, and `PASS` / `PASS WITH NOTES` / `ISSUE`.
+6. **Decision Recommendations (if applicable):** Table mapping each open question or tentative decision to a recommendation and reason, pending user confirmation.
+
+## 5. Skill Maintenance
+
+At the end of a review, if you hit a recurring failure mode, blind spot, or
+rubric gap worth capturing, propose a concise, durable update to
+`.agents/skills/omnitiler-review/SKILL.md` for user approval (keep reviews
+read-only by default). Keep the skill lean: record reusable review guidance
+only, never one-off commit history, local paths, or generic learnings lists.
