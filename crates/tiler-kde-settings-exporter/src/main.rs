@@ -16,7 +16,7 @@ mod kde_adapter;
 use std::path::{Path, PathBuf};
 
 use emit::{ARTIFACTS, contents_match};
-use kde_adapter::{KDE_EXPOSED_FIELDS, KDE_SCHEMA_ONLY_FIELD, KDE_UNSUPPORTED_FIELDS};
+use kde_adapter::{KDE_EXPOSED_FIELDS, KDE_SCHEMA_ONLY_FIELDS, KDE_UNSUPPORTED_FIELDS};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -47,10 +47,10 @@ fn run(root: &Path, check: bool) -> Vec<String> {
 fn main() {
     let check = std::env::args().any(|arg| arg == "--check");
     println!(
-        "kde coverage: {} exposed, {} unsupported, 1 schema-only ({})",
+        "kde coverage: {} exposed, {} unsupported, {} schema-only",
         KDE_EXPOSED_FIELDS.len(),
         KDE_UNSUPPORTED_FIELDS.len(),
-        KDE_SCHEMA_ONLY_FIELD
+        KDE_SCHEMA_ONLY_FIELDS.len()
     );
     let stale = run(&repo_root(), check);
     for (relative, _) in ARTIFACTS {

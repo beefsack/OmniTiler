@@ -14,7 +14,10 @@
 //! 2 Shortcuts, 3 Desktop Integration. `None` tab means window chrome
 //! (tab strip, global badge, status, buttons): always visible.
 
-use tiler_core::settings_catalog::{ALL_SECTIONS, ALL_TABS, FieldType, find_section};
+use tiler_core::settings_catalog::{
+    ALL_SECTIONS, ALL_TABS, FIELD_PAGER_HIGHLIGHT_COLOR, FIELD_PAGER_HIGHLIGHT_USE_THEME,
+    FieldType, SECTION_PAGER_HIGHLIGHT, find_section,
+};
 
 use crate::settings::{NATIVE_PANELS, WINDOWS_SECTIONS, windows_field_def};
 
@@ -117,6 +120,11 @@ pub const fn next_tab(current: usize, forward: bool) -> usize {
 /// Windows adapter sections. `None` for unknown sections (never rendered).
 #[must_use]
 pub fn section_tab_index(section: &str) -> Option<usize> {
+    // The catalog keeps the pager fields on Appearance; Windows keeps them
+    // on the existing Desktop Integration > Taskbar pager surface.
+    if section == SECTION_PAGER_HIGHLIGHT {
+        return Some(TAB_DESKTOP);
+    }
     let tab = ALL_SECTIONS
         .iter()
         .find(|known| known.id == section)
@@ -194,8 +202,8 @@ pub const fn control_field(id: u32) -> Option<&'static str> {
         ID_ALLOW_WIN_L => Some("keyboard.allow-win-l"),
         ID_MOUSE_SNAP => Some("mouse.snap-prevention"),
         ID_TASKBAR_PAGER => Some("desktop.taskbar-pager"),
-        ID_PAGER_HIGHLIGHT_THEME => Some("desktop.pager-highlight-use-theme"),
-        ID_PAGER_HIGHLIGHT_COLOR => Some("desktop.pager-highlight-color"),
+        ID_PAGER_HIGHLIGHT_THEME => Some(FIELD_PAGER_HIGHLIGHT_USE_THEME),
+        ID_PAGER_HIGHLIGHT_COLOR => Some(FIELD_PAGER_HIGHLIGHT_COLOR),
         _ => None,
     }
 }
@@ -548,7 +556,7 @@ const LABEL_FIELDS: &[&str] = &[
     "mouse.snap-prevention",
     "desktop.taskbar-pager",
     "",
-    "desktop.pager-highlight-color",
+    FIELD_PAGER_HIGHLIGHT_COLOR,
 ];
 
 /// Win32 class for one label index: the two long workspace notes scroll

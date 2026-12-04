@@ -10,15 +10,17 @@
 //! no native operations (no Fix/Force/Revert, no shortcut apply); it only
 //! describes mappings for the development-only exporter.
 //!
-//! Coverage: 19 of the 21 portable fields have KCM controls. One portable
-//! field is explicitly unsupported on KDE (no KConfig key, no widget): the
-//! output-targeting field `output.cursor-warp`, which the KDE runtime does
-//! not expose today (cursor warp unsupported; no warp capability). One
-//! portable field, `workspace.default-tiled`, is schema-only on KDE
-//! (persisted in `main.xml`, consumed by the tray/script; intentionally no
-//! KCM control). Two entries are KDE-native-only and stay out of the
-//! catalog: the `DragPreviewColor` kcfg entry and the hidden
-//! `shortcutProfile` schema entry. Shared catalog metadata is unchanged.
+//! Coverage: 19 of the 25 portable fields have generated control
+//! descriptors. Four portable fields are explicitly unsupported on KDE (no
+//! KConfig key, no widget): `output.cursor-warp` (no warp capability
+//! today), plus the drag-enable switch and both pager-highlight fields,
+//! which the KDE runtime does not expose. Two portable fields are
+//! schema-only: `workspace.default-tiled` (persisted in `main.xml`,
+//! consumed by the tray/script; intentionally no KCM control) and
+//! `drag-preview.color` (the existing native `DragPreviewColor` kcfg entry
+//! and widget are retained outside the generated descriptor table). The
+//! hidden `shortcutProfile` schema entry remains KDE-native-only. Shared
+//! catalog metadata is unchanged.
 
 use tiler_core::settings_catalog::{self, EnumOption, FieldDef};
 
@@ -364,23 +366,38 @@ pub const KDE_EXPOSED_FIELDS: &[KdeField] = &[
 // ---------------------------------------------------------------------------
 
 /// Portable fields with no KDE control (no KConfig key, no widget).
-/// Adapter-only exclusion list. The one remaining output-targeting entry
-/// stays catalog-portable but has no KCM control or schema key on KDE today
-/// (cursor warp stays unsupported).
-pub const KDE_UNSUPPORTED_FIELDS: &[&str] = &[settings_catalog::FIELD_CURSOR_WARP];
+/// Adapter-only exclusion list. Cursor warp, the drag-enable switch, and the
+/// pager-highlight pair stay catalog-portable but have no KCM control or
+/// schema key on KDE today.
+pub const KDE_UNSUPPORTED_FIELDS: &[&str] = &[
+    settings_catalog::FIELD_CURSOR_WARP,
+    settings_catalog::FIELD_DRAG_PREVIEW_ENABLED,
+    settings_catalog::FIELD_PAGER_HIGHLIGHT_COLOR,
+    settings_catalog::FIELD_PAGER_HIGHLIGHT_USE_THEME,
+];
 
 /// Portable field kept in the script schema without a KCM control
 /// (tray persist + script read for newly discovered workspaces).
 pub const KDE_SCHEMA_ONLY_FIELD: &str = settings_catalog::FIELD_WORKSPACE_DEFAULT_TILED;
+
+/// Portable fields persisted in a checked-in KDE schema without an
+/// exporter-emitted portable descriptor. `workspace.default-tiled` has no
+/// KCM control; `drag-preview.color` keeps its existing native
+/// `DragPreviewColor` kcfg entry and widget (see [`NATIVE_ONLY_KCFG_KEY`]).
+pub const KDE_SCHEMA_ONLY_FIELDS: &[&str] = &[
+    KDE_SCHEMA_ONLY_FIELD,
+    settings_catalog::FIELD_DRAG_PREVIEW_COLOR,
+];
 /// Its storage key in the script schema.
 pub const KDE_SCHEMA_ONLY_KEY: &str = "defaultTiled";
 /// Its schema label (no KCM widget shows this text).
 pub const KDE_SCHEMA_ONLY_LABEL: &str = "Tiled behavior for newly discovered workspaces";
 
-/// KDE-only kcfg entry retained verbatim (never in the catalog).
+/// KDE-only kcfg entry retained verbatim; catalog field
+/// `drag-preview.color` owns its default.
 pub const NATIVE_ONLY_KCFG_KEY: &str = "DragPreviewColor";
-/// KDE-only kcfg default retained verbatim.
-pub const NATIVE_ONLY_KCFG_DEFAULT: &str = "#402a82da";
+/// KDE-only kcfg default: the shared portable drag-preview default.
+pub const NATIVE_ONLY_KCFG_DEFAULT: &str = settings_catalog::DEFAULT_CATALOG_DRAG_PREVIEW_COLOR;
 /// KDE-only kcfg label retained verbatim.
 pub const NATIVE_ONLY_KCFG_LABEL: &str = "Drop-target preview color";
 
@@ -631,7 +648,7 @@ mod tests {
             );
         }
         assert_eq!(KDE_EXPOSED_FIELDS.len(), 19);
-        assert_eq!(KDE_UNSUPPORTED_FIELDS.len(), 1);
+        assert_eq!(KDE_UNSUPPORTED_FIELDS.len(), 4);
         for unsupported in KDE_UNSUPPORTED_FIELDS {
             assert!(
                 settings_catalog::find_field(unsupported).is_some(),
@@ -643,9 +660,15 @@ mod tests {
             );
             seen.insert(*unsupported);
         }
-        assert!(settings_catalog::find_field(KDE_SCHEMA_ONLY_FIELD).is_some());
-        assert!(!seen.contains(KDE_SCHEMA_ONLY_FIELD));
-        seen.insert(KDE_SCHEMA_ONLY_FIELD);
+        assert_eq!(KDE_SCHEMA_ONLY_FIELDS.len(), 2);
+        for schema_only in KDE_SCHEMA_ONLY_FIELDS {
+            assert!(
+                settings_catalog::find_field(schema_only).is_some(),
+                "unknown {schema_only}"
+            );
+            assert!(!seen.contains(*schema_only), "exposed {schema_only}");
+            seen.insert(*schema_only);
+        }
         assert_eq!(seen.len(), ALL_FIELDS.len());
         for field in ALL_FIELDS {
             assert!(seen.contains(field.id), "unmapped {}", field.id);
@@ -653,8 +676,16 @@ mod tests {
         assert!(
             KDE_EXPOSED_FIELDS
                 .iter()
-                .all(|field| field.field_id != KDE_SCHEMA_ONLY_FIELD),
-            "schema-only field must not gain a KCM control"
+                .all(|field| !KDE_SCHEMA_ONLY_FIELDS.contains(&field.field_id)),
+            "schema-only fields must not gain a KCM control"
+        );
+        // The native-only preview kcfg default is catalog-owned even though
+        // no generated descriptor row is emitted for it.
+        let preview = settings_catalog::find_field(settings_catalog::FIELD_DRAG_PREVIEW_COLOR)
+            .expect("drag color");
+        assert_eq!(
+            crate::emit::rendered_default(preview),
+            NATIVE_ONLY_KCFG_DEFAULT
         );
     }
 

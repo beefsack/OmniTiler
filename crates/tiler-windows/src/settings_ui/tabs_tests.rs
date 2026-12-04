@@ -136,9 +136,8 @@ fn native_slots_consumed_once_each() {
 fn control_text_comes_from_the_catalog() {
     for field in ALL_FIELDS.iter().chain(WINDOWS_ONLY_FIELDS.iter()) {
         // Portable fields without a Windows mapping stay off the dialog;
-        // the unsupported partition is currently empty since the runtime
-        // adoption maps both admission settings. Stage 4b actuates both
-        // cursor coupling settings, so no field is deferred either.
+        // drag preview stays always-on with the fixed catalog fill. Stage 4b
+        // actuates both cursor coupling settings, so no field is deferred.
         if WINDOWS_UNSUPPORTED_FIELDS.contains(&field.id) {
             continue;
         }

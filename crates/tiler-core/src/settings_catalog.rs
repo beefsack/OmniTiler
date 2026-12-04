@@ -76,6 +76,10 @@ pub const SECTION_OUTPUT_TARGETING: &str = "tiling.output-targeting";
 pub const SECTION_BORDER: &str = "appearance.border";
 /// Underlay section.
 pub const SECTION_UNDERLAY: &str = "appearance.underlay";
+/// Drag-preview section.
+pub const SECTION_DRAG_PREVIEW: &str = "appearance.drag-preview";
+/// Pager-highlight section.
+pub const SECTION_PAGER_HIGHLIGHT: &str = "appearance.pager-highlight";
 
 /// One section inside a tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +130,16 @@ pub const ALL_SECTIONS: &[SectionDef] = &[
         id: SECTION_UNDERLAY,
         tab: TAB_APPEARANCE,
         label: "Group underlay",
+    },
+    SectionDef {
+        id: SECTION_DRAG_PREVIEW,
+        tab: TAB_APPEARANCE,
+        label: "Drag preview",
+    },
+    SectionDef {
+        id: SECTION_PAGER_HIGHLIGHT,
+        tab: TAB_APPEARANCE,
+        label: "Pager highlight",
     },
 ];
 
@@ -243,6 +257,10 @@ pub const FIELD_BORDER_USE_THEME: &str = "border.use-theme";
 pub const FIELD_UNDERLAY_ENABLED: &str = "underlay.enabled";
 pub const FIELD_UNDERLAY_COLOR: &str = "underlay.color";
 pub const FIELD_UNDERLAY_EXTENSION: &str = "underlay.extension";
+pub const FIELD_DRAG_PREVIEW_ENABLED: &str = "drag-preview.enabled";
+pub const FIELD_DRAG_PREVIEW_COLOR: &str = "drag-preview.color";
+pub const FIELD_PAGER_HIGHLIGHT_COLOR: &str = "pager.highlight.color";
+pub const FIELD_PAGER_HIGHLIGHT_USE_THEME: &str = "pager.highlight.use-theme";
 pub const FIELD_WORKSPACE_DEFAULT_TILED: &str = "workspace.default-tiled";
 pub const FIELD_WORKSPACE_MODE: &str = "workspace.mode";
 pub const FIELD_SWITCH_TARGET: &str = "output.switch-target";
@@ -302,6 +320,65 @@ pub const MIN_CATALOG_UNDERLAY_EXTENSION: f64 = -1.0;
 /// Underlay extension bound -1..=32: retains the existing accepted settings
 /// range (-1 is the follow-border sentinel) and bounds overlay geometry.
 pub const MAX_CATALOG_UNDERLAY_EXTENSION: f64 = 32.0;
+/// Default drag-preview flag: retains the existing accepted default.
+pub const DEFAULT_CATALOG_DRAG_PREVIEW_ENABLED: bool = true;
+/// Default drag-preview fill: retains the existing accepted `#aarrggbb`
+/// default (alpha `0x40` over the accent blue, KDE parity).
+pub const DEFAULT_CATALOG_DRAG_PREVIEW_COLOR: &str = "#402a82da";
+/// Default pager highlight color: retains the existing accepted default.
+pub const DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR: &str = "#2a82da";
+/// Default pager theme flag: retains the existing accepted default.
+pub const DEFAULT_CATALOG_PAGER_HIGHLIGHT_USE_THEME: bool = true;
+/// Decoded default drag-preview fill in `(alpha, red, green, blue)` order,
+/// derived from [`DEFAULT_CATALOG_DRAG_PREVIEW_COLOR`] at compile time.
+pub const DEFAULT_CATALOG_DRAG_PREVIEW_COLOR_ARGB: (u8, u8, u8, u8) =
+    decode_channels(DEFAULT_CATALOG_DRAG_PREVIEW_COLOR);
+/// Decoded default pager highlight color in `(red, green, blue)` order,
+/// derived from [`DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR`] at compile time.
+pub const DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR_RGB: (u8, u8, u8) = {
+    let (_, red, green, blue) = decode_channels(DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR);
+    (red, green, blue)
+};
+
+/// Compile-time channel split for the shared catalog defaults. `#aarrggbb`
+/// yields all four channels; `#rrggbb` yields opaque alpha plus RGB.
+const fn decode_channels(hex: &str) -> (u8, u8, u8, u8) {
+    let bytes = hex.as_bytes();
+    match bytes.len() {
+        7 => {
+            assert!(bytes[0] == b'#', "catalog color must be #rrggbb");
+            (
+                0xff,
+                hex_pair(bytes, 1),
+                hex_pair(bytes, 3),
+                hex_pair(bytes, 5),
+            )
+        }
+        9 => {
+            assert!(bytes[0] == b'#', "catalog color must be #aarrggbb");
+            (
+                hex_pair(bytes, 1),
+                hex_pair(bytes, 3),
+                hex_pair(bytes, 5),
+                hex_pair(bytes, 7),
+            )
+        }
+        _ => panic!("catalog color must be #rrggbb or #aarrggbb"),
+    }
+}
+
+const fn hex_pair(bytes: &[u8], index: usize) -> u8 {
+    (hex_nibble(bytes[index]) << 4) | hex_nibble(bytes[index + 1])
+}
+
+const fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => panic!("catalog color must be hex"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Enum option tables (exact tokens; functional labels; tooltip-only refs)
@@ -409,7 +486,7 @@ pub const WORKSPACE_MODE_OPTIONS: [EnumOption; 3] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Portable field table (23 fields)
+// Portable field table (25 fields)
 // ---------------------------------------------------------------------------
 
 /// All portable fields in stable order.
@@ -750,6 +827,70 @@ pub const ALL_FIELDS: &[FieldDef] = &[
         timing_help: "Applies live without restart.",
         bounds_reason: "Retains the existing accepted settings range (-1..32); -1 is the follow-border sentinel and values bound overlay geometry.",
     },
+    FieldDef {
+        id: FIELD_DRAG_PREVIEW_ENABLED,
+        section: SECTION_DRAG_PREVIEW,
+        label: "Drag preview enabled",
+        help: "Fill the dragged window's target slot while a tile drag is in progress.",
+        field_type: FieldType::Bool,
+        default: SettingValue::Bool(DEFAULT_CATALOG_DRAG_PREVIEW_ENABLED),
+        min_int: None,
+        max_int: None,
+        min_float: None,
+        max_float: None,
+        options: &[],
+        timing: Timing::Restart,
+        timing_help: "Saved immediately; the running owner keeps its startup value until restart. macOS exposes this switch today.",
+        bounds_reason: "Boolean field; no numeric bound.",
+    },
+    FieldDef {
+        id: FIELD_DRAG_PREVIEW_COLOR,
+        section: SECTION_DRAG_PREVIEW,
+        label: "Drag preview color",
+        help: "Filled insertion-slot color as #aarrggbb including alpha.",
+        field_type: FieldType::ColorArgb,
+        default: SettingValue::Text(DEFAULT_CATALOG_DRAG_PREVIEW_COLOR),
+        min_int: None,
+        max_int: None,
+        min_float: None,
+        max_float: None,
+        options: &[],
+        timing: Timing::Live,
+        timing_help: "Applies live without restart in KDE; macOS resolves the drag preview at startup and keeps that value until restart.",
+        bounds_reason: "Fixed #aarrggbb grammar; malformed colors refuse instead of guessing.",
+    },
+    FieldDef {
+        id: FIELD_PAGER_HIGHLIGHT_COLOR,
+        section: SECTION_PAGER_HIGHLIGHT,
+        label: "Pager active window highlight color",
+        help: "Configured color as #rrggbb; wins when theming is off or the system accent is unavailable.",
+        field_type: FieldType::ColorRgb,
+        default: SettingValue::Text(DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR),
+        min_int: None,
+        max_int: None,
+        min_float: None,
+        max_float: None,
+        options: &[],
+        timing: Timing::Live,
+        timing_help: "Applies live on Windows; macOS reads pager preferences only at startup.",
+        bounds_reason: "Fixed #rrggbb grammar; malformed colors refuse instead of guessing.",
+    },
+    FieldDef {
+        id: FIELD_PAGER_HIGHLIGHT_USE_THEME,
+        section: SECTION_PAGER_HIGHLIGHT,
+        label: "Use system accent for pager highlight",
+        help: "Follow the live system accent with the configured color as fallback.",
+        field_type: FieldType::Bool,
+        default: SettingValue::Bool(DEFAULT_CATALOG_PAGER_HIGHLIGHT_USE_THEME),
+        min_int: None,
+        max_int: None,
+        min_float: None,
+        max_float: None,
+        options: &[],
+        timing: Timing::Live,
+        timing_help: "Applies live on Windows; macOS reads pager preferences only at startup.",
+        bounds_reason: "Boolean field; no numeric bound.",
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -947,7 +1088,7 @@ mod tests {
             assert!(!field.timing_help.is_empty(), "{}", field.id);
             assert!(!field.bounds_reason.is_empty(), "{}", field.id);
         }
-        assert_eq!(ALL_FIELDS.len(), 21);
+        assert_eq!(ALL_FIELDS.len(), 25);
     }
 
     #[test]
@@ -1000,6 +1141,40 @@ mod tests {
         assert_eq!(
             validate_field_value(argb, &SettingValue::Text("#808080")),
             Validity::Invalid("needs #aarrggbb")
+        );
+    }
+
+    #[test]
+    fn decoded_appearance_defaults_match_catalog_channels() {
+        assert_eq!(
+            DEFAULT_CATALOG_DRAG_PREVIEW_COLOR_ARGB,
+            (0x40, 0x2a, 0x82, 0xda)
+        );
+        assert_eq!(
+            DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR_RGB,
+            (0x2a, 0x82, 0xda)
+        );
+    }
+
+    #[test]
+    fn appearance_color_grammars_refuse_the_other_alpha_form() {
+        let drag = find_field(FIELD_DRAG_PREVIEW_COLOR).expect("drag color");
+        assert_eq!(
+            validate_text(drag, DEFAULT_CATALOG_DRAG_PREVIEW_COLOR),
+            Validity::Valid
+        );
+        assert_eq!(
+            validate_text(drag, "#2a82da"),
+            Validity::Invalid("needs #aarrggbb")
+        );
+        let pager = find_field(FIELD_PAGER_HIGHLIGHT_COLOR).expect("pager color");
+        assert_eq!(
+            validate_text(pager, DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR),
+            Validity::Valid
+        );
+        assert_eq!(
+            validate_text(pager, "#402a82da"),
+            Validity::Invalid("needs #rrggbb")
         );
     }
 

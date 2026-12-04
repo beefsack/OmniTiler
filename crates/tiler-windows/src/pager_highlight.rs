@@ -12,17 +12,19 @@
 //! ring cannot diverge through a shared input, they only coincide when both
 //! settings resolve the same way.
 
-use crate::active_border::{
-    DEFAULT_COLOR_RGB as BORDER_DEFAULT_RGB, SystemAccent, accent_available,
-};
+use tiler_core::settings_catalog;
 
-/// Fallback highlight colour (`#2a82da`, border parity), used when the
-/// system accent is unavailable or theming is off.
-pub const DEFAULT_COLOR_HEX: &str = "#2a82da";
-pub const DEFAULT_COLOR_RGB: (u8, u8, u8) = BORDER_DEFAULT_RGB;
+use crate::active_border::{SystemAccent, accent_available};
+
+/// Fallback highlight colour (`#2a82da`), used when the system accent is
+/// unavailable or theming is off. Single source: the shared portable
+/// pager-highlight descriptor, never the same-coloured border default.
+pub const DEFAULT_COLOR_HEX: &str = settings_catalog::DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR;
+pub const DEFAULT_COLOR_RGB: (u8, u8, u8) =
+    settings_catalog::DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR_RGB;
 /// Highlight follows the live system accent by default; the configured
 /// colour is the fallback.
-pub const DEFAULT_USE_THEME: bool = true;
+pub const DEFAULT_USE_THEME: bool = settings_catalog::DEFAULT_CATALOG_PAGER_HIGHLIGHT_USE_THEME;
 
 /// Configured pager highlight style: explicit `#rrggbb` plus the
 /// system-accent switch. No geometry, no enable flag; the pager owns

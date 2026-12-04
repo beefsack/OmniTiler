@@ -23,17 +23,20 @@
 //! it. The pager active workspace cell keeps the system accent with no theme
 //! switch (see [`crate::pager`]).
 
+use tiler_core::settings_catalog;
 use tiler_core::visual::active_border_use_theme;
 
-use crate::active_border::{DEFAULT_COLOR_RGB as BORDER_DEFAULT_RGB, SystemAccent};
+use crate::active_border::SystemAccent;
 
-/// Fallback highlight colour (`#2a82da`, border parity), used when the
-/// system accent is unavailable or theming is off.
-pub const DEFAULT_COLOR_HEX: &str = "#2a82da";
-pub const DEFAULT_COLOR_RGB: (u8, u8, u8) = BORDER_DEFAULT_RGB;
+/// Fallback highlight colour (`#2a82da`), used when the system accent is
+/// unavailable or theming is off. Single source: the shared portable
+/// pager-highlight descriptor, never the same-coloured border default.
+pub const DEFAULT_COLOR_HEX: &str = settings_catalog::DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR;
+pub const DEFAULT_COLOR_RGB: (u8, u8, u8) =
+    settings_catalog::DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR_RGB;
 /// Highlight follows the live system accent by default; the configured
 /// colour is the fallback.
-pub const DEFAULT_USE_THEME: bool = true;
+pub const DEFAULT_USE_THEME: bool = settings_catalog::DEFAULT_CATALOG_PAGER_HIGHLIGHT_USE_THEME;
 
 /// Configured pager highlight style: explicit `#rrggbb` plus the
 /// system-accent switch. No geometry, no enable flag; the pager owns

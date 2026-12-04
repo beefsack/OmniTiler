@@ -43,9 +43,11 @@ pub const MAX_UNDERLAY_EXTENSION: f64 = catalog::MAX_CATALOG_UNDERLAY_EXTENSION;
 
 /// Pager active-window highlight defaults: independent of the ring, same
 /// mechanism (system accent by default with the configured `#2a82da`
-/// fallback). Windows-only host styling; no core presentation change.
-pub const DEFAULT_PAGER_HIGHLIGHT_COLOR_HEX: &str = "#2a82da";
-pub const DEFAULT_PAGER_HIGHLIGHT_USE_THEME: bool = true;
+/// fallback). Windows host styling over the portable pager descriptors;
+/// no core presentation change. Single source: the shared portable catalog.
+pub const DEFAULT_PAGER_HIGHLIGHT_COLOR_HEX: &str = catalog::DEFAULT_CATALOG_PAGER_HIGHLIGHT_COLOR;
+pub const DEFAULT_PAGER_HIGHLIGHT_USE_THEME: bool =
+    catalog::DEFAULT_CATALOG_PAGER_HIGHLIGHT_USE_THEME;
 
 fn default_revision() -> u64 {
     1

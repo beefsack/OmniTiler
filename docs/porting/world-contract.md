@@ -385,9 +385,11 @@ identical bare ID in a Desktop position remains a Desktop ID.
 - Table keys preserve existing short wire names; catalog ids appear in the
   timing column (`sameAxis` and `borderRadius` are newly conveyed settings).
   Values/defaults/ranges are from [settings_catalog.rs](../../crates/tiler-core/src/settings_catalog.rs).
-  Native colors/theme/artwork are not computational wire settings. Style values
-  remain fractional numbers, not integerized ingress echoes. Per-output gaps
-  are computed from these logical values, no longer supplied on screen rows.
+  This table covers computational wire settings only; the catalog also
+  describes appearance preferences (such as drag-preview and pager highlight
+  colors) that adapters do not send on this wire. Style values remain
+  fractional numbers, not integerized ingress echoes. Per-output gaps are
+  computed from these logical values, no longer supplied on screen rows.
 - User 2026-11-12 removed `anchorFallback` from Settings: ordinary anchor first,
   then fixed largest-splittable fallback under [D2](../decisions/layout-and-admission.md#best-effort-admission-fallback).
   A supplied removed key receives `unknown-field`; its value is not adopted and

@@ -50,7 +50,9 @@ pub const PREVIEW_CLASS: &str = "OmniTilerDropPreview";
 
 /// Default drop-preview fill (KDE parity): `#2A82DA` at alpha 64, i.e. ARGB
 /// `#402A82DA`. Stored as `(alpha, r, g, b)` like the underlay carrier.
-pub const PREVIEW_DEFAULT_ARGB: (u8, u8, u8, u8) = (0x40, 0x2A, 0x82, 0xDA);
+/// Single source: the shared decoded catalog constant.
+pub const PREVIEW_DEFAULT_ARGB: (u8, u8, u8, u8) =
+    tiler_core::settings_catalog::DEFAULT_CATALOG_DRAG_PREVIEW_COLOR_ARGB;
 
 /// Default preview fill split into the `paint_fill_argb` argument shape
 /// (`(rgb, alpha)`).

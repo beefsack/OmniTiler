@@ -10,7 +10,8 @@
 //! `v`, `revision`, and `bindings` stay native and are never mapped here.
 
 use tiler_core::settings_catalog::{
-    FieldDef, PanelSlot, SectionDef, SettingValue, Timing, Validity, find_field,
+    FIELD_PAGER_HIGHLIGHT_COLOR, FIELD_PAGER_HIGHLIGHT_USE_THEME, FieldDef, PanelSlot, SectionDef,
+    SettingValue, Timing, Validity, find_field,
 };
 use tiler_core::settings_catalog::{TAB_DESKTOP_INTEGRATION, TAB_SHORTCUTS};
 
@@ -74,11 +75,6 @@ pub const WINDOWS_FIELD_TAKEOVER: &str = "keyboard.takeover";
 pub const WINDOWS_FIELD_ALLOW_WIN_L: &str = "keyboard.allow-win-l";
 pub const WINDOWS_FIELD_SNAP_PREVENTION: &str = "mouse.snap-prevention";
 pub const WINDOWS_FIELD_TASKBAR_PAGER: &str = "desktop.taskbar-pager";
-/// Pager focused-miniature highlight colour (independent of the ring).
-pub const WINDOWS_FIELD_PAGER_HIGHLIGHT_COLOR: &str = "desktop.pager-highlight-color";
-/// Pager highlight system-accent switch (default on, like the ring theme).
-pub const WINDOWS_FIELD_PAGER_HIGHLIGHT_USE_THEME: &str = "desktop.pager-highlight-use-theme";
-
 /// Windows-only field descriptors (bool scalars reusing the generic catalog
 /// types; no platform policy in core).
 pub const WINDOWS_ONLY_FIELDS: &[FieldDef] = &[
@@ -146,38 +142,6 @@ pub const WINDOWS_ONLY_FIELDS: &[FieldDef] = &[
         timing_help: "Live edits hot-apply on the next owner pump.",
         bounds_reason: "Boolean field; no numeric bound.",
     },
-    FieldDef {
-        id: WINDOWS_FIELD_PAGER_HIGHLIGHT_COLOR,
-        section: SECTION_DESKTOP_PAGER,
-        label: "Pager active window highlight color",
-        help: "Configured color as #rrggbb; wins when theming is off or the system accent is unavailable.",
-        field_type: tiler_core::settings_catalog::FieldType::ColorRgb,
-        default: SettingValue::Text(super::DEFAULT_PAGER_HIGHLIGHT_COLOR_HEX),
-        min_int: None,
-        max_int: None,
-        min_float: None,
-        max_float: None,
-        options: &[],
-        timing: Timing::Live,
-        timing_help: "Live edits hot-apply on the next owner pump.",
-        bounds_reason: "Fixed #rrggbb grammar; malformed colors refuse instead of guessing.",
-    },
-    FieldDef {
-        id: WINDOWS_FIELD_PAGER_HIGHLIGHT_USE_THEME,
-        section: SECTION_DESKTOP_PAGER,
-        label: "Use system accent for pager highlight",
-        help: "Follow the live system accent with the configured color as fallback.",
-        field_type: tiler_core::settings_catalog::FieldType::Bool,
-        default: SettingValue::Bool(super::DEFAULT_PAGER_HIGHLIGHT_USE_THEME),
-        min_int: None,
-        max_int: None,
-        min_float: None,
-        max_float: None,
-        options: &[],
-        timing: Timing::Live,
-        timing_help: "Live edits hot-apply on the next owner pump.",
-        bounds_reason: "Boolean field; no numeric bound.",
-    },
 ];
 
 /// One scalar storage mapping: stable field ID to its unchanged schema-v1
@@ -188,10 +152,13 @@ pub struct FieldStorageMap {
     pub storage_key: &'static str,
 }
 
-/// Portable fields with no Windows mapping: none. The table stays as the
-/// explicit empty partition point so a future unmapped portable field
-/// cannot silently drift.
-pub const WINDOWS_UNSUPPORTED_FIELDS: &[&str] = &[];
+/// Portable fields with no Windows control or storage mapping. Drag preview
+/// stays always-on with the fixed catalog fill on Windows, so both drag
+/// descriptors stay explicit exclusions rather than unmapped drift.
+pub const WINDOWS_UNSUPPORTED_FIELDS: &[&str] = &[
+    tiler_core::settings_catalog::FIELD_DRAG_PREVIEW_ENABLED,
+    tiler_core::settings_catalog::FIELD_DRAG_PREVIEW_COLOR,
+];
 
 /// Portable fields persisted, validated, reported, and actuated with a
 /// dialog control: none deferred. Focus-follows-cursor and cursor-warp
@@ -199,8 +166,8 @@ pub const WINDOWS_UNSUPPORTED_FIELDS: &[&str] = &[];
 /// mapping above covers files, staging, and validation for all fields.
 pub const STAGE4_DEFERRED_FIELDS: &[&str] = &[];
 
-/// Every scalar Windows-exposed field mapped exactly once (21 portable plus
-/// 6 Windows-only). Storage keys are the existing schema-v1 nested
+/// Every scalar Windows-exposed field mapped exactly once (23 portable plus
+/// 4 Windows-only). Storage keys are the existing schema-v1 nested
 /// snake_case keys; this table renames nothing.
 pub const WINDOWS_FIELD_MAPPINGS: &[FieldStorageMap] = &[
     FieldStorageMap {
@@ -304,11 +271,11 @@ pub const WINDOWS_FIELD_MAPPINGS: &[FieldStorageMap] = &[
         storage_key: "core.taskbar_pager",
     },
     FieldStorageMap {
-        field: WINDOWS_FIELD_PAGER_HIGHLIGHT_COLOR,
+        field: FIELD_PAGER_HIGHLIGHT_COLOR,
         storage_key: "core.pager_highlight.color",
     },
     FieldStorageMap {
-        field: WINDOWS_FIELD_PAGER_HIGHLIGHT_USE_THEME,
+        field: FIELD_PAGER_HIGHLIGHT_USE_THEME,
         storage_key: "core.pager_highlight.use_theme",
     },
 ];
@@ -414,10 +381,10 @@ pub fn windows_field_value(settings: &Settings, field: &str) -> Option<WindowsVa
         "keyboard.allow-win-l" => Some(WindowsValue::Bool(settings.core.keyboard.allow_win_l)),
         "mouse.snap-prevention" => Some(WindowsValue::Bool(settings.core.mouse.snap_prevention)),
         "desktop.taskbar-pager" => Some(WindowsValue::Bool(settings.core.taskbar_pager)),
-        "desktop.pager-highlight-color" => Some(WindowsValue::Text(
+        FIELD_PAGER_HIGHLIGHT_COLOR => Some(WindowsValue::Text(
             settings.core.pager_highlight.color.clone(),
         )),
-        "desktop.pager-highlight-use-theme" => {
+        FIELD_PAGER_HIGHLIGHT_USE_THEME => {
             Some(WindowsValue::Bool(settings.core.pager_highlight.use_theme))
         }
         _ => None,
@@ -479,10 +446,10 @@ fn apply_typed(settings: &mut Settings, field: &str, value: &WindowsValue) -> Re
             settings.core.mouse.snap_prevention = *got;
         }
         ("desktop.taskbar-pager", WindowsValue::Bool(got)) => settings.core.taskbar_pager = *got,
-        ("desktop.pager-highlight-color", WindowsValue::Text(got)) => {
+        (FIELD_PAGER_HIGHLIGHT_COLOR, WindowsValue::Text(got)) => {
             settings.core.pager_highlight.color = got.clone();
         }
-        ("desktop.pager-highlight-use-theme", WindowsValue::Bool(got)) => {
+        (FIELD_PAGER_HIGHLIGHT_USE_THEME, WindowsValue::Bool(got)) => {
             settings.core.pager_highlight.use_theme = *got;
         }
         ("move.same-axis", WindowsValue::Text(got)) => settings.core.same_axis_move = got.clone(),
@@ -593,8 +560,8 @@ mod tests {
             "keyboard.allow-win-l" => WindowsValue::Bool(true),
             "mouse.snap-prevention" => WindowsValue::Bool(false),
             "desktop.taskbar-pager" => WindowsValue::Bool(false),
-            "desktop.pager-highlight-color" => WindowsValue::Text("#ffffff".to_owned()),
-            "desktop.pager-highlight-use-theme" => WindowsValue::Bool(false),
+            FIELD_PAGER_HIGHLIGHT_COLOR => WindowsValue::Text("#ffffff".to_owned()),
+            FIELD_PAGER_HIGHLIGHT_USE_THEME => WindowsValue::Bool(false),
             _ => panic!("no non-default for {field}"),
         }
     }
@@ -631,10 +598,16 @@ mod tests {
 
     #[test]
     fn unsupported_fields_partition_the_catalog() {
-        // Best-effort admission settings are mapped since the runtime
-        // adoption: no portable field stays unmapped. Mapped plus
-        // unsupported still partition every portable field.
-        assert_eq!(WINDOWS_UNSUPPORTED_FIELDS, &[] as &[&str]);
+        // Drag preview is fixed always-on styling on Windows; every other
+        // portable field is mapped. Mapped plus unsupported still partition
+        // every portable field.
+        assert_eq!(
+            WINDOWS_UNSUPPORTED_FIELDS,
+            &[
+                tiler_core::settings_catalog::FIELD_DRAG_PREVIEW_ENABLED,
+                tiler_core::settings_catalog::FIELD_DRAG_PREVIEW_COLOR,
+            ]
+        );
         let mapped: BTreeSet<&str> = WINDOWS_FIELD_MAPPINGS
             .iter()
             .map(|entry| entry.field)
@@ -779,7 +752,7 @@ mod tests {
         assert!(
             stage_windows_field_value(
                 &mut settings,
-                "desktop.pager-highlight-color",
+                FIELD_PAGER_HIGHLIGHT_COLOR,
                 &WindowsValue::Text("#ffff".to_owned())
             )
             .is_err()
@@ -874,7 +847,7 @@ mod tests {
                 field.id
             );
         }
-        assert_eq!(WINDOWS_ONLY_FIELDS.len(), 6);
+        assert_eq!(WINDOWS_ONLY_FIELDS.len(), 4);
     }
 
     #[test]

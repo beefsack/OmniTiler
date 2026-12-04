@@ -25,13 +25,20 @@ use tiler_core::visual::VisualRect;
 
 use crate::config::ProbeModifier;
 
-/// Default drag-preview fill (`#402a82da` in `#aarrggbb`: alpha `0x40`,
-/// RGB `0x2a,0x82,0xda`; KDE parity).
-pub const DEFAULT_DRAG_FILL_HEX: &str = "#402a82da";
-/// Same default as raw channels in RGBA order (alpha last).
-pub const DEFAULT_DRAG_FILL_RGBA: (u8, u8, u8, u8) = (0x2a, 0x82, 0xda, 0x40);
+/// Default drag-preview fill: the shared portable catalog literal
+/// (`#402a82da` in `#aarrggbb`: alpha `0x40`, RGB `0x2a,0x82,0xda`).
+pub const DEFAULT_DRAG_FILL_HEX: &str =
+    tiler_core::settings_catalog::DEFAULT_CATALOG_DRAG_PREVIEW_COLOR;
+/// Same default as raw channels in RGBA order (alpha last), reordered from
+/// the shared decoded catalog constant.
+pub const DEFAULT_DRAG_FILL_RGBA: (u8, u8, u8, u8) = {
+    let (alpha, red, green, blue) =
+        tiler_core::settings_catalog::DEFAULT_CATALOG_DRAG_PREVIEW_COLOR_ARGB;
+    (red, green, blue, alpha)
+};
 /// Drag preview master switch default (on).
-pub const DEFAULT_DRAG_ENABLED: bool = true;
+pub const DEFAULT_DRAG_ENABLED: bool =
+    tiler_core::settings_catalog::DEFAULT_CATALOG_DRAG_PREVIEW_ENABLED;
 
 /// Parse exactly `#aarrggbb` for the drag-preview fill (shared
 /// `ColorArgb` grammar, same as the group underlay). Returns RGBA-ordered
