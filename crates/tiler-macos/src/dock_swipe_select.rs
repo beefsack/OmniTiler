@@ -11,9 +11,10 @@
 //! `kCGSessionEventTap`, no `Changed`, no sleeps, no interstep waits,
 //! async `SPACE_CHANGED` settlement). Same-display only: no warps or
 //! clicks. The augmented macOS 27 swipe is a separate, evidence-gated
-//! route for existing-Space keyboard selection. Grouped indicator clicks
-//! and bound single-display Desktop clicks without a classic payload use
-//! pinned Mission Control when separate Spaces is proven.
+//! route shared by keyboard selection, post-append selection, and send
+//! follow/return. Grouped indicator clicks and bound single-display Desktop
+//! clicks without a classic payload use pinned Mission Control when
+//! separate Spaces is proven.
 //!
 //! Threading: every fresh proof, post, and settlement runs OFF the engine
 //! and AppKit threads on one serialized selection owner (see
@@ -119,6 +120,24 @@ pub trait SwipePoster: Send {
     /// display's current Space; scripted test posters record/allow it.
     /// Refusal posts nothing; releases never call it.
     fn fence(&mut self, display_id: &str) -> Result<(), String>;
+
+    /// One-shot augmented macOS 27 exact-SID dispatch: fresh preimage and
+    /// row proof, one plan post, then exact arrival settlement. Production
+    /// ([`LiveSwipePoster`]) runs the pinned encoder; tests script the whole
+    /// leg without FFI. `Err(Refused)` is zero-post; `Err(Accepted)` is a
+    /// posted but unproven arrival. The default refuses honestly so no
+    /// scripted poster silently rides the live route.
+    fn post_targeted_27(
+        &mut self,
+        _job: &TargetedSwipeJob<'_>,
+        _topo: &mut dyn SwipeTopology,
+        _latch: &SpaceSelectLatch,
+        _cancel: &AtomicBool,
+    ) -> Result<(), DispatchError> {
+        Err(DispatchError::refused(
+            "augmented Dock swipe unavailable on this poster; no actuation",
+        ))
+    }
 
     fn live_targeted_route(&self) -> bool {
         false
@@ -404,6 +423,149 @@ impl SwipePoster for LiveSwipePoster {
         // first gesture post: exactly focused nonfullscreen window/app plus
         // that display's ordinary current Space. A refusal posts nothing.
         crate::space_synthetic_gate::require_swipe_target(0, Some(display_id))
+    }
+
+    fn post_targeted_27(
+        &mut self,
+        job: &TargetedSwipeJob<'_>,
+        topo: &mut dyn SwipeTopology,
+        latch: &SpaceSelectLatch,
+        cancel: &AtomicBool,
+    ) -> Result<(), DispatchError> {
+        #[cfg(target_os = "macos")]
+        {
+            use crate::mc_lifecycle::live::{fresh_snapshot, mc_closed_verified};
+            use crate::mc_probe::validate_goto_effect;
+
+            let before = job.before;
+            let target = job.target;
+            let legs = job.legs;
+            let op = job.op.unwrap_or("none");
+            let refuse = DispatchError::refused;
+            let count = legs.published_displays.len();
+            let index = legs.display_index;
+            let uuid = legs.pinned_uuid.as_str();
+            let cgid = legs.pinned_cgid;
+            let pre = fresh_snapshot().map_err(|err| refuse(err.to_string()))?;
+            let pinned = pre
+                .displays
+                .get(index)
+                .filter(|row| row.identifier.as_deref() == Some(uuid));
+            if pre.displays.len() != count
+                || !targeted_swipe_display_count_allowed(count)
+                || (count == 2 && legs.published_separate != Some(true))
+                || crate::ffi::cg_display_uuid(cgid).as_deref() != Some(uuid)
+                || !pinned.is_some_and(|row| row.current == Some(before.current))
+                || pre
+                    .displays
+                    .iter()
+                    .any(|row| row.current.is_none() || row.identifier.is_none())
+                || (count == 2 && pre.displays[0].identifier == pre.displays[1].identifier)
+            {
+                return Err(refuse(
+                    "Dock swipe has no fresh exact target display".to_owned(),
+                ));
+            }
+            let row = topo.fresh_full_row().map_err(refuse)?;
+            if row.display_id != before.display
+                || row.display_id != uuid
+                || row.full_order != pre.displays[index].spaces
+                || row.user_spaces != before.spaces
+                || row.current != before.current
+                || !row.user_spaces.contains(&target)
+            {
+                return Err(refuse(
+                    "Dock swipe target row changed before dispatch".to_owned(),
+                ));
+            }
+            // Exact fresh no-op: the target is already this display's
+            // current Space on the just-reproved row. Post nothing and do not
+            // open or read Mission Control.
+            if row.current == target {
+                return Ok(());
+            }
+            let (sign, steps) = swipe_plan(&row.full_order, row.current, target).map_err(refuse)?;
+            let plan = crate::space_switch_candidate_27::prepare_gesture_27(sign, steps)
+                .map_err(refuse)?;
+            let bounds = objc2_core_graphics::CGDisplayBounds(cgid);
+            if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+                return Err(refuse(
+                    "Dock swipe target has no positive display bounds".to_owned(),
+                ));
+            }
+            plan.locate(objc2_core_foundation::CGPoint::new(
+                bounds.origin.x + bounds.size.width / 2.0,
+                bounds.origin.y + bounds.size.height / 2.0,
+            ));
+            let cancelled = || cancel.load(Ordering::SeqCst) || latch.cancelled();
+            let mut observed = latch.generation();
+            let posted = plan
+                .post_after(|| {
+                    if cancelled() {
+                        return Err("Dock swipe cancelled before dispatch".to_owned());
+                    }
+                    if crate::ffi::cg_display_uuid(cgid).as_deref() != Some(uuid)
+                        || objc2_core_graphics::CGDisplayBounds(cgid) != bounds
+                        || !mc_closed_verified().map_err(|err| err.to_string())?
+                    {
+                        return Err(
+                            "Dock swipe target or Mission Control changed before dispatch"
+                                .to_owned(),
+                        );
+                    }
+                    let fresh = fresh_snapshot().map_err(|err| err.to_string())?;
+                    validate_goto_effect(&pre, &fresh, index, before.current)
+                        .map_err(|err| err.to_string())?;
+                    crate::space_synthetic_gate::require_swipe_target(index, Some(uuid))?;
+                    if cancelled() {
+                        return Err("Dock swipe cancelled before dispatch".to_owned());
+                    }
+                    Ok(())
+                })
+                .map_err(refuse)?;
+            eprintln!(
+                "tiler-macos select route=dock-swipe-27 phase=posted op={op} source={} target={} events={posted}",
+                row.current, target
+            );
+            let deadline = Instant::now() + legs.settle_deadline;
+            loop {
+                if cancelled() {
+                    return Err(DispatchError::accepted(
+                        "Dock swipe cancelled after posting; no replay",
+                    ));
+                }
+                if let Ok(after) = fresh_snapshot() {
+                    let current = after.displays.get(index).and_then(|row| row.current);
+                    if let Some(current) = current {
+                        validate_goto_effect(&pre, &after, index, current)
+                            .map_err(|err| DispatchError::accepted(err.to_string()))?;
+                        if current == target && !cancelled() {
+                            let elapsed = job.t_base.elapsed().as_millis();
+                            eprintln!(
+                                "tiler-macos select route=dock-swipe-27 phase=settled op={op} target={target} elapsed_ms={elapsed}"
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(DispatchError::accepted(
+                        "Dock swipe arrival unproven; no replay",
+                    ));
+                }
+                if let LatchWait::Advanced(next) = latch.wait(observed, remaining) {
+                    observed = next;
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (job, topo, latch, cancel);
+            Err(DispatchError::refused(
+                "augmented Dock swipe is macOS-only; no actuation",
+            ))
+        }
     }
 
     fn live_targeted_route(&self) -> bool {
@@ -1077,10 +1239,20 @@ pub fn execute_dock_swipe_select(
 /// signed E1; `docs/backlog.md` records the two-display pass), and the E1
 /// probe itself refuses any other count, so there is no 3+-display staging
 /// path. Pinned Mission Control carries any count and has no such cap.
-#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) const fn targeted_swipe_display_count_allowed(display_count: usize) -> bool {
     matches!(display_count, 1 | 2)
+}
+
+/// Whether the augmented macOS 27 exact-SID route may run for one select:
+/// the existing observed-family fence (exactly major 27; never an inferred
+/// 28+ family) plus the signed E1 one/two-display cap. Callers additionally
+/// decide claim route eligibility; this predicate only carries the shared
+/// version and target evidence gates.
+#[must_use]
+pub(crate) fn targeted_desktop_route_allowed(os_major: Option<u32>, display_count: usize) -> bool {
+    crate::space_switch_candidate_27::candidate_27_allowed(os_major).is_ok()
+        && targeted_swipe_display_count_allowed(display_count)
 }
 
 /// Route a bound single-display existing-Desktop select through pinned
@@ -1124,6 +1296,18 @@ pub struct PinnedLegs {
     pub settle_deadline: Duration,
 }
 
+/// One augmented macOS 27 exact-SID Desktop select: the claim-shaped row
+/// fence plus the pinned display legs, the product log identity, and the
+/// settlement bound. Passed by reference through the poster's one-shot
+/// macOS 27 hook; no payload or proof is rebuilt outside that hook.
+pub struct TargetedSwipeJob<'a> {
+    pub before: &'a SelectionSnapshot,
+    pub target: u64,
+    pub legs: &'a PinnedLegs,
+    pub op: Option<&'a str>,
+    pub t_base: Instant,
+}
+
 /// Owner-side select backend: fresh SLS proof plus pinned display join
 /// plus pinned MC create plus Dock-swipe select — all on the owner thread,
 /// zero AppKit touch. Generic over the topology/poster seams so tests
@@ -1154,7 +1338,9 @@ pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     /// major so the scripted seams exercise the payload itself rather than
     /// this host's refusal gate (which has its own test).
     os_major: Option<u32>,
-    // The augmented route has live keyboard acceptance only.
+    // Claim-shaped augmented keyboard acceptance (numbered/relative/
+    // previous). Post-append and effect-tail callers route by the shared
+    // version/target evidence instead.
     targeted_keyboard_select: bool,
     // Claim-shaped pinned keyboard eligibility: numbered/relative/previous,
     // or a reply-bound trailing index-0 reuse. Drives the pinned admission
@@ -1317,126 +1503,34 @@ impl OwnerSelectBackend<LiveSwipeTopology, LiveSwipePoster> {
 }
 
 impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
-    #[cfg(target_os = "macos")]
     fn select_targeted_27(
         &mut self,
         before: &SelectionSnapshot,
         sid: u64,
     ) -> Result<(), DispatchError> {
-        use crate::mc_lifecycle::live::{fresh_snapshot, mc_closed_verified};
-        use crate::mc_probe::validate_goto_effect;
-
-        let refuse = DispatchError::refused;
-        let count = self.legs.published_displays.len();
-        let target = self.legs.display_index;
-        let uuid = self.legs.pinned_uuid.as_str();
-        let cgid = self.legs.pinned_cgid;
-        let pre = fresh_snapshot().map_err(|err| refuse(err.to_string()))?;
-        let pinned = pre
-            .displays
-            .get(target)
-            .filter(|row| row.identifier.as_deref() == Some(uuid));
-        if pre.displays.len() != count
-            || !targeted_swipe_display_count_allowed(count)
-            || (count == 2 && self.legs.published_separate != Some(true))
-            || crate::ffi::cg_display_uuid(cgid).as_deref() != Some(uuid)
-            || !pinned.is_some_and(|row| row.current == Some(before.current))
-            || pre
-                .displays
-                .iter()
-                .any(|row| row.current.is_none() || row.identifier.is_none())
-            || (count == 2 && pre.displays[0].identifier == pre.displays[1].identifier)
+        let job = TargetedSwipeJob {
+            before,
+            target: sid,
+            legs: &self.legs,
+            op: self.op.as_deref(),
+            t_base: self.t_base,
+        };
+        match self
+            .poster
+            .post_targeted_27(&job, &mut self.topo, &self.latch, &self.cancel)
         {
-            return Err(refuse(
-                "Dock swipe has no fresh exact target display".to_owned(),
-            ));
-        }
-        let row = self.topo.fresh_full_row().map_err(refuse)?;
-        if row.display_id != before.display
-            || row.display_id != uuid
-            || row.full_order != pre.displays[target].spaces
-            || row.user_spaces != before.spaces
-            || row.current != before.current
-            || !row.user_spaces.contains(&sid)
-        {
-            return Err(refuse(
-                "Dock swipe target row changed before dispatch".to_owned(),
-            ));
-        }
-        let (sign, steps) = swipe_plan(&row.full_order, row.current, sid).map_err(refuse)?;
-        let plan =
-            crate::space_switch_candidate_27::prepare_gesture_27(sign, steps).map_err(refuse)?;
-        let bounds = objc2_core_graphics::CGDisplayBounds(cgid);
-        if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
-            return Err(refuse(
-                "Dock swipe target has no positive display bounds".to_owned(),
-            ));
-        }
-        plan.locate(objc2_core_foundation::CGPoint::new(
-            bounds.origin.x + bounds.size.width / 2.0,
-            bounds.origin.y + bounds.size.height / 2.0,
-        ));
-        let cancelled = || self.cancel.load(Ordering::SeqCst) || self.latch.cancelled();
-        let mut observed = self.latch.generation();
-        let posted = plan
-            .post_after(|| {
-                if cancelled() {
-                    return Err("Dock swipe cancelled before dispatch".to_owned());
-                }
-                if crate::ffi::cg_display_uuid(cgid).as_deref() != Some(uuid)
-                    || objc2_core_graphics::CGDisplayBounds(cgid) != bounds
-                    || !mc_closed_verified().map_err(|err| err.to_string())?
-                {
-                    return Err(
-                        "Dock swipe target or Mission Control changed before dispatch".to_owned(),
-                    );
-                }
-                let fresh = fresh_snapshot().map_err(|err| err.to_string())?;
-                validate_goto_effect(&pre, &fresh, target, before.current)
-                    .map_err(|err| err.to_string())?;
-                crate::space_synthetic_gate::require_swipe_target(target, Some(uuid))?;
-                if cancelled() {
-                    return Err("Dock swipe cancelled before dispatch".to_owned());
-                }
+            Ok(()) => {
+                self.unproven_swipe_27 = false;
                 Ok(())
-            })
-            .map_err(refuse)?;
-        self.unproven_swipe_27 = true;
-        let op = self.op.as_deref().unwrap_or("none");
-        eprintln!(
-            "tiler-macos select route=dock-swipe-27 phase=posted op={op} source={} target={sid} events={posted}",
-            row.current
-        );
-        let deadline = Instant::now() + self.legs.settle_deadline;
-        loop {
-            if cancelled() {
-                return Err(DispatchError::accepted(
-                    "Dock swipe cancelled after posting; no replay",
-                ));
             }
-            if let Ok(after) = fresh_snapshot() {
-                let current = after.displays.get(target).and_then(|row| row.current);
-                if let Some(current) = current {
-                    validate_goto_effect(&pre, &after, target, current)
-                        .map_err(|err| DispatchError::accepted(err.to_string()))?;
-                    if current == sid && !cancelled() {
-                        self.unproven_swipe_27 = false;
-                        let elapsed = self.t_base.elapsed().as_millis();
-                        eprintln!(
-                            "tiler-macos select route=dock-swipe-27 phase=settled op={op} target={sid} elapsed_ms={elapsed}"
-                        );
-                        return Ok(());
-                    }
+            Err(error) => {
+                // Accepted/Threw means a dispatch may have posted (or its
+                // postimage is unknown): hold the row pending without
+                // replaying. Refused is proven zero-post.
+                if error.setter != tiler_core::world_report::FrameSetter::Refused {
+                    self.unproven_swipe_27 = true;
                 }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(DispatchError::accepted(
-                    "Dock swipe arrival unproven; no replay",
-                ));
-            }
-            if let LatchWait::Advanced(next) = self.latch.wait(observed, remaining) {
-                observed = next;
+                Err(error)
             }
         }
     }
@@ -1696,6 +1790,44 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
     }
 }
 
+/// Common owner-side zero-post fallback for a proven macOS 27 targeted
+/// refusal: run the exact pinned MC AX select through a one-shot owner
+/// backend over the caller's live seams. Used by the managed-send
+/// select-back after the forward touch; the claim path calls
+/// [`OwnerSelectBackend::select_pinned_mc`] on its own backend.
+pub(crate) fn pinned_mc_select_fallback(
+    legs: PinnedLegs,
+    latch: SpaceSelectLatch,
+    fixture_gate: Option<crate::fixture_gate::FixtureSpaceGate>,
+    before: &SelectionSnapshot,
+    sid: u64,
+) -> Result<(), DispatchError> {
+    // The select owner's pinned MC leg budget.
+    const PINNED_MC_SELECT_BUDGET_SECS: u64 = 30;
+    let topo = LiveSwipeTopology::pinned(
+        legs.display_index,
+        legs.pinned_cgid,
+        &legs.pinned_uuid,
+        &legs.published_displays,
+        legs.published_separate,
+    );
+    let mut backend = OwnerSelectBackend::pinned_with(OwnerBackendArgs {
+        legs,
+        latch: Arc::new(latch),
+        cancel: Arc::new(AtomicBool::new(false)),
+        budget_secs: PINNED_MC_SELECT_BUDGET_SECS,
+        gate_reads: Box::new(LiveGateReads),
+        creator: Box::new(LiveMcCreateEffect),
+        exit_gate: Box::new(LiveMcExitGate::new()),
+        topo,
+        poster: LiveSwipePoster,
+        op: None,
+        t_base: Instant::now(),
+        fixture_gate,
+    });
+    backend.select_pinned_mc(before, SelectPhysical::Desktop(sid))
+}
+
 impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T, P> {
     fn snapshot(&mut self) -> Result<SelectionSnapshot, String> {
         if self.unproven_swipe_27 {
@@ -1910,30 +2042,34 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         // the already-captured append proof (ownership stays adoptable)
         // while dispatching nothing. Normal existing selects never armed
         // the watch and pay no wait here.
-        if self.exit_armed {
+        let post_append = self.exit_armed;
+        if post_append {
             self.exit_armed = false;
             self.exit_gate.await_exit(&self.cancel)?;
-        } else {
-            // Targeted macOS 27 Dock swipe: existing-Space numbered/relative/
-            // previous only, one or two displays (signed E1), exactly major
-            // 27. A refused, zero-post attempt may fall back to pinned
-            // Mission Control; an accepted/thrown one never replays.
-            #[cfg(target_os = "macos")]
-            if self.targeted_keyboard_select
-                && self.poster.live_targeted_route()
-                && crate::space_switch_candidate_27::candidate_27_allowed(self.os_major).is_ok()
-                && targeted_swipe_display_count_allowed(self.legs.published_displays.len())
-            {
-                match self.select_targeted_27(before, sid) {
-                    Err(err) if err.setter == tiler_core::world_report::FrameSetter::Refused => {
-                        if !matches!(crate::mc_lifecycle::live::mc_closed_verified(), Ok(true)) {
-                            return Err(err);
-                        }
-                        eprintln!("tiler-macos select route=mc-pinned reason={}", err.reason);
-                        return self.select_pinned_mc(before, SelectPhysical::Desktop(sid));
+        }
+        // Augmented macOS 27 exact-SID Dock swipe. Claim-shaped keyboard
+        // selects keep their existing live-route gate; a post-append select
+        // rides the same selector on the shared version/target evidence (the
+        // classic payload refuses 27 after the append). A refused, zero-post
+        // keyboard attempt may fall back to pinned Mission Control; an
+        // accepted/thrown attempt and any post-append attempt never replay or
+        // fall back.
+        if targeted_desktop_route_allowed(self.os_major, self.legs.published_displays.len())
+            && (post_append || (self.targeted_keyboard_select && self.poster.live_targeted_route()))
+        {
+            match self.select_targeted_27(before, sid) {
+                Err(err)
+                    if !post_append
+                        && self.targeted_keyboard_select
+                        && err.setter == tiler_core::world_report::FrameSetter::Refused =>
+                {
+                    if !matches!(crate::mc_lifecycle::live::mc_closed_verified(), Ok(true)) {
+                        return Err(err);
                     }
-                    result => return result,
+                    eprintln!("tiler-macos select route=mc-pinned reason={}", err.reason);
+                    return self.select_pinned_mc(before, SelectPhysical::Desktop(sid));
                 }
+                result => return result,
             }
         }
         if self.legs.published_displays.len() > 1 {

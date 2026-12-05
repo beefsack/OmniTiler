@@ -13,7 +13,7 @@
 //! What this module holds over [`crate::workspace_send_effect`]:
 //!
 //! - [`ManagedSendBackend`]: the injectable seam the dedicated effect owner
-//!   runs. Fresh reads (gates, row, holder, per-edge proof
+//!   runs. Fresh reads (gates, row, drag-only holder, per-edge proof
 //!   evidence) plus the release-first drag posts plus the bounded
 //!   post-release readback. Fakes script every leg; the live backend
 //!   ([`crate::workspace_send_native`]) serves fresh engine facts, native
@@ -26,9 +26,11 @@
 //!   naming the exact target with SLPS/direct-AX/NSWorkspace agreement,
 //!   fresh CG ownership/geometry, the backend-selected fresh grab point,
 //!   and both positional AX and WindowServer hits at that exact point.
-//!   Each permit binds the exact grab point plus the exact resolved holder
-//!   chord for one edge and is consumed by value at the post boundary —
-//!   no `Copy`/`Clone` reuse, no free point/chord arguments after proof.
+//!   Each permit binds the exact grab point plus a route-typed chord
+//!   payload: the drag route's exact resolved holder chord, or `()` on the
+//!   bridged route (which posts no chord). Consumed by value at the post
+//!   boundary — no `Copy`/`Clone` reuse, no free point/chord arguments
+//!   after proof.
 //!   Down-edges (`begin_leg`, grab move/down/dragged, chord-down) require
 //!   this permit; release edges (mouse-up/key-up) bypass it and always
 //!   attempt. [`crate::synth::OwnedPostTarget`] is fixture
@@ -41,10 +43,12 @@
 //!   of a stop request. Cancellation ([`SendEffectHandoff::cancel_requested`])
 //!   stops further down-edges but never skips a held-input release.
 //! - [`execute_managed_send`]: one pinned-target effect on the calling
-//!   (effect-owner) thread: gates, single-display rule, per-edge proof, fresh
-//!   holder resolve, then bridged-first with drag fallback (one direct native
+//!   (effect-owner) thread: gates, single-display rule, per-edge proof,
+//!   route selection, then bridged-first with drag fallback (one direct native
 //!   bridged move plus the Dock-swipe exact-SID selection when the bridged
-//!   seam is fully available, otherwise one [`run_drag_leg`](crate::space_drag_transfer::run_drag_leg)
+//!   seam is fully available — no Desktop-N holder read or chord; otherwise
+//!   one fresh drag holder resolve plus one
+//!   [`run_drag_leg`](crate::space_drag_transfer::run_drag_leg)
 //!   with bounded post-release settle polling), exact membership-plus-current
 //!   readback. Pre-actuation refusals (gates, display, proof, holder, setup,
 //!   grab, chord-down, cancel-before-chord) report
@@ -125,7 +129,8 @@ pub trait ManagedSendBackend: Send {
         let _ = target;
         None
     }
-    /// Fresh Desktop-N holder read (never a settings write here).
+    /// Drag-route-only fresh Desktop-N holder read (never a settings write
+    /// here). The bridged route moves the exact SID and never consults it.
     fn read_holder(&mut self, symbolic_id: u32) -> Result<ShortcutEntry, String>;
     /// Fresh proof evidence for one pinned target (single fresh read set,
     /// never a poll, never cached across edges by the caller — the adapter
@@ -207,12 +212,13 @@ pub trait ManagedSendBackend: Send {
     /// `bridged`.
     fn use_bridged_route(&mut self) {}
     /// Exactly one direct native bridged move to `goal`, consuming one
-    /// single-use proof permit. The backend re-fences the topology anchor
+    /// single-use proof permit. The permit is route-typed `()` because this
+    /// route posts no key/chord. The backend re-fences the topology anchor
     /// immediately at dispatch and refuses stale ordinals before any OS
     /// touch (pre-dispatch failure). `Ok` means dispatched (possibly
     /// executed); the caller settles membership afterwards. Never a drag
     /// fallback or replay after this call. Default refuses honestly.
-    fn bridged_move(&mut self, permit: ManagedPostPermit, goal: u64) -> Result<(), String> {
+    fn bridged_move(&mut self, permit: ManagedPostPermit<()>, goal: u64) -> Result<(), String> {
         let _ = (permit, goal);
         Err("bridged route unavailable on this backend; refusing without fallback".to_owned())
     }
@@ -289,7 +295,9 @@ pub trait ManagedSendBackend: Send {
 ///
 /// Constructible only by [`authorize_managed_edge`], which runs the full
 /// [`prove_managed_send`] verdict over fresh evidence and binds the
-/// backend-selected fresh grab point plus the exact resolved holder chord.
+/// backend-selected fresh grab point plus a route-typed chord payload: the
+/// drag route binds its exact resolved holder chord, while the bridged
+/// route binds `()` (it posts no chord).
 /// Consumed by value at the post boundary: no `Copy`/`Clone`, so one proof
 /// authorizes exactly one edge and can never be replayed. Release edges
 /// never take a permit — they always attempt. Private fields force
@@ -297,15 +305,14 @@ pub trait ManagedSendBackend: Send {
 /// moved domain, disagreeing hit-test, or missing grab point can never
 /// forge a permit.
 #[derive(Debug, PartialEq)]
-pub struct ManagedPostPermit {
+pub struct ManagedPostPermit<C = (u32, u64)> {
     pid: u32,
     wid: u32,
     point: (f64, f64),
-    keycode: u32,
-    flags: u64,
+    chord: C,
 }
 
-impl ManagedPostPermit {
+impl<C> ManagedPostPermit<C> {
     #[must_use]
     pub const fn pid(&self) -> u32 {
         self.pid
@@ -318,26 +325,33 @@ impl ManagedPostPermit {
     pub const fn point(&self) -> (f64, f64) {
         self.point
     }
+}
+
+impl ManagedPostPermit<(u32, u64)> {
+    /// Drag-route chord binding. A bridged permit is a distinct
+    /// `ManagedPostPermit<()>` and cannot reach the chord-post seam.
     #[must_use]
     pub const fn keycode(&self) -> u32 {
-        self.keycode
+        self.chord.0
     }
     #[must_use]
     pub const fn flags(&self) -> u64 {
-        self.flags
+        self.chord.1
     }
 }
 
 /// Prove one actuation edge: the full fresh-proof verdict must name the
 /// pinned target at the backend-selected grab point, and the resulting
-/// permit binds that exact point plus the caller-supplied exact resolved
-/// holder chord for exactly one edge. Release edges never call this.
-/// Sequential proof is not atomic: call before every down-edge.
-pub fn authorize_managed_edge(
+/// permit binds that exact point plus the caller-supplied route-typed chord
+/// payload for exactly one edge. The drag route passes its exact resolved
+/// holder chord; the bridged route passes `()` and never posts a chord.
+/// Release edges never call this. Sequential proof is not atomic: call
+/// before every down-edge.
+pub fn authorize_managed_edge<C>(
     target: &ManagedSendTarget,
     fresh: &SendFreshEvidence,
-    chord: (u32, u64),
-) -> Result<ManagedPostPermit, SendProofRefusal> {
+    chord: C,
+) -> Result<ManagedPostPermit<C>, SendProofRefusal> {
     prove_managed_send(target, fresh)?;
     let point = match fresh.grab_point {
         Some((x, y)) if x.is_finite() && y.is_finite() => (x, y),
@@ -347,8 +361,7 @@ pub fn authorize_managed_edge(
         pid: target.pid(),
         wid: target.wid(),
         point,
-        keycode: chord.0,
-        flags: chord.1,
+        chord,
     })
 }
 
@@ -795,13 +808,13 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
             );
         }
     }
-    // No standalone admission proof here: the per-edge adapter below
-    // re-proves the pinned target before every down-edge (including
-    // leg-setup), so a stale lifetime, moved source, focus swap, or
-    // disagreeing hit refuses with zero posts. Holder resolution between
-    // is read-only and posts nothing. The pinned revision is fenced only
-    // by that per-edge `live_revision` proof — no duplicate row-revision
-    // accessor.
+    // No standalone admission proof here: the bridged route re-proves the
+    // pinned target once before dispatch, and the drag adapter re-proves it
+    // before every down-edge (including leg-setup), so a stale lifetime,
+    // moved source, focus swap, or disagreeing hit refuses with zero posts.
+    // The drag route's holder resolution is read-only and posts nothing.
+    // The pinned revision is fenced only by that per-edge `live_revision`
+    // proof — no duplicate row-revision accessor.
     let fresh_row = match backend.snapshot() {
         Ok(row) => row,
         Err(detail) => {
@@ -824,8 +837,9 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
         );
     }
     // SID-pinned ordinal: the position of the pinned SID in the fresh row
-    // names the Desktop-N holder. A missing SID refuses (never guess); a
-    // past-nine position refuses (unmappable, never guessed).
+    // names the drag route's Desktop-N holder chord. A missing SID refuses
+    // (never guess); a past-nine position refuses (unmappable, never
+    // guessed).
     let Some(position) = fresh_row
         .spaces
         .iter()
@@ -851,6 +865,20 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
             );
         }
     };
+    let goal = target.target_sid();
+    // Route selector, chosen once per operation before any post: when the
+    // backend reports full bridged availability, the fast bridged follow
+    // runs. It moves the exact SID directly and posts no Desktop-N chord,
+    // so the Desktop-N holder below is a drag-only prerequisite and is
+    // never read on this route. Availability is never re-consulted after
+    // dispatch (no fallback, no replay after an attempted or uncertain
+    // native move).
+    if backend.bridged_available() {
+        return execute_bridged_follow(target, backend, handoff, goal, start_counts);
+    }
+    // Drag-only chord resolution: the drag mechanism posts the resolved
+    // Desktop-N holder chord, so a disabled/unreadable/customized holder
+    // refuses here before any post.
     let symbolic = match crate::desktop_shortcuts::desktop_symbolic_id(desktop) {
         Some(id) => id,
         None => {
@@ -890,22 +918,6 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
             );
         }
     };
-    let goal = target.target_sid();
-    // Fast-route selector, chosen once per operation before any post:
-    // when the backend reports full bridged availability, the fast
-    // bridged follow runs; otherwise the existing drag runs unchanged.
-    // Availability is never re-consulted after dispatch (no fallback, no
-    // replay after an attempted or uncertain native move).
-    if backend.bridged_available() {
-        return execute_bridged_follow(
-            target,
-            backend,
-            handoff,
-            goal,
-            (keycode, flags),
-            start_counts,
-        );
-    }
     let mut adapter = ProvingWithChords::with_chord(backend, target, handoff, (keycode, flags));
     let mut notes = Vec::new();
     crate::stage_timing::set_send_kind("send-drag");
@@ -986,8 +998,9 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
 }
 
 /// Fast bridged follow: the managed proof (identity/focus/hit/revision/
-/// current fences, including the backend-selected grab point and holder
-/// chord) runs once up front, then exactly ONE async native bridged move
+/// current fences, including the backend-selected grab point; no holder
+/// chord, because this route posts no chord) runs once up front, then
+/// exactly ONE async native bridged move
 /// dispatches under a fresh anchor, then exactly one destination front pin
 /// to the already-proven subject, then the existing Dock-swipe exact-SID
 /// selector starts immediately - no serial post-dispatch membership gate
@@ -1019,7 +1032,6 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
     backend: &mut B,
     handoff: &SendEffectHandoff,
     goal: u64,
-    chord: (u32, u64),
     start_counts: PostCounts,
 ) -> SendEffect {
     crate::stage_timing::set_send_kind("send-bridged");
@@ -1036,7 +1048,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
     backend.use_bridged_route();
     let fresh = backend.fresh_evidence(target);
     let root = backend.blind_root();
-    let permit = match authorize_managed_edge(target, &fresh, chord) {
+    let permit = match authorize_managed_edge(target, &fresh, ()) {
         Ok(permit) => permit,
         Err(refusal) => {
             return refuse_proven(

@@ -6,12 +6,21 @@
 //! topology, reread, and reconcile phases correlate across threads.
 //! No live touch: every line is pure over explicit inputs.
 
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use crate::dock_swipe_select::{FullRow, PairsPosted, PinnedLegs, SwipePoster, SwipeTopology};
+use crate::ffi::SpaceSelectWake;
 use crate::space_drag_transfer::DragStep;
+use crate::workspace_select::{DispatchError, SelectGates};
 use crate::workspace_send_native::{
-    SEND_ROUTE_BRIDGED, SEND_ROUTE_DRAG, format_native_key_line, format_native_leg_begin_line,
-    format_native_mouse_line, format_native_phase_line, format_native_readback_line,
-    native_step_name, send_now_ms,
+    SEND_ROUTE_BRIDGED, SEND_ROUTE_DRAG, execute_send_select_tail, format_native_key_line,
+    format_native_leg_begin_line, format_native_mouse_line, format_native_phase_line,
+    format_native_readback_line, native_step_name, send_now_ms,
 };
+use tiler_core::world_report::FrameSetter;
 
 fn frame() -> crate::ffi::AxFrame {
     crate::ffi::AxFrame {
@@ -222,4 +231,135 @@ fn producer_path_emits_every_phase_with_both_clocks_and_no_new_unsafe() {
         source.contains("forbid(unsafe_code)") && !source.contains("unsafe "),
         "no new unsafe on the managed path"
     );
+}
+
+/// One exact send-tail row, then no further reads: the targeted branch
+/// fences the row and dispatches the scripted hook without a settle.
+struct SendTailTopo {
+    rows: VecDeque<Result<FullRow, String>>,
+}
+
+impl SwipeTopology for SendTailTopo {
+    fn display_count(&mut self) -> Result<usize, String> {
+        Ok(1)
+    }
+
+    fn fresh_full_row(&mut self) -> Result<FullRow, String> {
+        self.rows.pop_front().expect("scripted send tail row")
+    }
+
+    fn revision(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+struct SendTailPoster {
+    reply: Option<Result<(), DispatchError>>,
+    targeted_calls: Vec<(u64, u64)>,
+    classic_posts: usize,
+}
+
+impl SwipePoster for SendTailPoster {
+    fn post_pairs(&mut self, _sign: f64, _pairs: usize) -> PairsPosted {
+        self.classic_posts += 1;
+        PairsPosted {
+            began_posted: 0,
+            ended_posted: 0,
+            pending_sign: None,
+            error: None,
+        }
+    }
+
+    fn release(&mut self, _sign: f64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn fence(&mut self, _display_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn post_targeted_27(
+        &mut self,
+        job: &crate::dock_swipe_select::TargetedSwipeJob<'_>,
+        _topo: &mut dyn SwipeTopology,
+        _latch: &crate::ffi::SpaceSelectLatch,
+        _cancel: &AtomicBool,
+    ) -> Result<(), DispatchError> {
+        self.targeted_calls.push((job.before.current, job.target));
+        self.reply.take().expect("scripted targeted reply")
+    }
+
+    fn live_targeted_route(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn send_tail_27_routes_targeted_and_never_falls_back_after_accepted() {
+    // On 27 the exact source row and destination reach the targeted hook
+    // once. An accepted (posted) error returns directly, never the classic
+    // payload or the zero-post MC fallback.
+    const UUID: &str = "550E8400-E29B-41D4-A716-446655440000";
+    let mut topo = SendTailTopo {
+        rows: VecDeque::from([Ok(FullRow {
+            detached: None,
+            display_id: UUID.to_owned(),
+            full_order: vec![11, 12],
+            user_spaces: vec![11, 12],
+            current: 11,
+        })]),
+    };
+    let mut poster = SendTailPoster {
+        reply: Some(Err(DispatchError::accepted(
+            "posted send targeted select unproven",
+        ))),
+        targeted_calls: Vec::new(),
+        classic_posts: 0,
+    };
+    let legs = PinnedLegs {
+        display_index: 0,
+        pinned_cgid: 7,
+        pinned_uuid: UUID.to_owned(),
+        published_displays: vec![crate::topology::DisplayGeometry {
+            cg_id: 7,
+            uuid: Some(UUID.to_owned()),
+            cg_bounds: None,
+            visible: None,
+            scale: 2.0,
+        }],
+        published_separate: Some(true),
+        settle_deadline: Duration::from_millis(100),
+    };
+    let gates = SelectGates {
+        session_unlocked: true,
+        secure_active: false,
+        lock_screen: false,
+    };
+    let latch = SpaceSelectWake::new().subscribe();
+    let cancel = AtomicBool::new(false);
+    let fallback_calls = Cell::new(0);
+    let error = execute_send_select_tail(
+        12,
+        Some(27),
+        &legs,
+        &gates,
+        &mut topo,
+        &mut poster,
+        &latch,
+        &cancel,
+        |_before| {
+            fallback_calls.set(fallback_calls.get() + 1);
+            Ok(())
+        },
+    )
+    .expect_err("a posted targeted attempt holds without fallback");
+    assert_eq!(error.setter, FrameSetter::Accepted);
+    assert_eq!(error.reason, "posted send targeted select unproven");
+    assert_eq!(
+        poster.targeted_calls,
+        vec![(11, 12)],
+        "exactly one shared targeted dispatch for the send destination"
+    );
+    assert_eq!(poster.classic_posts, 0, "no classic payload on 27");
+    assert_eq!(fallback_calls.get(), 0, "no MC fallback after a post");
 }

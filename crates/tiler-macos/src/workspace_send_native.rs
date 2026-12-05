@@ -31,7 +31,7 @@ use crate::space_drag_transfer::{
     DragStep, PostCounts, candidate_grab_points, hit_test_input_grab,
 };
 use crate::synth::HidMouseKind;
-use crate::workspace_select::SelectionSnapshot;
+use crate::workspace_select::{DispatchError, SelectionSnapshot};
 use crate::workspace_send::SendGates;
 use crate::workspace_send_effect::{
     BlindRoot, ManagedSendTarget, OwnerRefusalObservation, SendFreshEvidence, TrailingPrepPins,
@@ -285,6 +285,78 @@ fn destination_front_psn(
         .map_err(|e| format!("destination front refused: PSN unmapped ({e})"))
 }
 
+/// Exact-SID select-back tail for the live send consumer: choose the
+/// augmented macOS 27 targeted hook or the pre-27 classic Dock payload by
+/// the shared version/target fence, then allow only a zero-post refusal to
+/// take the caller's pinned MC fallback. Accepted/thrown returns directly
+/// (no replay, no fallback); the already-current branch inside the hook
+/// posts nothing and never opens Mission Control.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_send_select_tail<F>(
+    sid: u64,
+    os_major: Option<u32>,
+    legs: &crate::dock_swipe_select::PinnedLegs,
+    gates: &crate::workspace_select::SelectGates,
+    topo: &mut dyn crate::dock_swipe_select::SwipeTopology,
+    poster: &mut dyn crate::dock_swipe_select::SwipePoster,
+    latch: &crate::ffi::SpaceSelectLatch,
+    cancel: &std::sync::atomic::AtomicBool,
+    mc_fallback: F,
+) -> Result<(), DispatchError>
+where
+    F: FnOnce(&SelectionSnapshot) -> Result<(), DispatchError>,
+{
+    if crate::dock_swipe_select::targeted_desktop_route_allowed(
+        os_major,
+        legs.published_displays.len(),
+    ) {
+        let row = topo.fresh_full_row().map_err(DispatchError::refused)?;
+        let before = SelectionSnapshot {
+            display: row.display_id,
+            spaces: row.user_spaces,
+            current: row.current,
+            detached: row.detached,
+        };
+        let job = crate::dock_swipe_select::TargetedSwipeJob {
+            before: &before,
+            target: sid,
+            legs,
+            op: None,
+            t_base: std::time::Instant::now(),
+        };
+        match poster.post_targeted_27(&job, topo, latch, cancel) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.setter == tiler_core::world_report::FrameSetter::Refused => {
+                if !matches!(crate::mc_lifecycle::live::mc_closed_verified(), Ok(true)) {
+                    return Err(error);
+                }
+                eprintln!(
+                    "tiler-macos send-select route=mc-pinned reason={}",
+                    error.reason
+                );
+                return mc_fallback(&before);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let req = crate::dock_swipe_select::SwipeRequest {
+        target: sid,
+        os_major,
+        before: None,
+        op: None,
+        t_base: std::time::Instant::now(),
+        deadline: legs.settle_deadline,
+    };
+    let seams = crate::dock_swipe_select::SwipeSeams {
+        topo,
+        poster,
+        latch,
+        cancel,
+        gates,
+    };
+    crate::dock_swipe_select::execute_dock_swipe_select(req, seams).map(|_| ())
+}
+
 impl SendNativeReaders for OsSendReaders {
     fn read_gates(&mut self) -> SendGates {
         SendGates {
@@ -536,54 +608,46 @@ impl SendNativeReaders for OsSendReaders {
             .map_err(|code| format!("destination front dispatch refused: CGError {code}"))
     }
     fn select_space(&mut self, sid: u64) -> Result<(), String> {
-        // Fixture gate: stay-return sources actuate only for the owned set
-        // or the recorded initial starting current, before any OS touch.
+        // Fixture gate: send select-back sources actuate only for the owned
+        // set or the recorded initial starting current, before any OS touch.
         if let Some(gate) = self.fixture_gate.as_ref()
             && !gate.allows_or_starting(sid)
         {
             return Err(format!(
-                "fixture gate: return select of Space {sid} outside the owned set refused without actuation"
+                "fixture gate: select of Space {sid} outside the owned set refused without actuation"
             ));
         }
-        // Released ordinary return select on the effect owner: the
-        // pinned-yabai high-velocity session-tap Dock swipe with
-        // event-driven exact-current readback (same route as every product
-        // select — never the MC press). Owner-fresh gates fence dispatch
-        // (never hardcoded passes); the SLS-to-CG join rides the
-        // main-thread-published plain-data display legs verified against
-        // every fresh SLS snapshot — never an AppKit read, so this thread
-        // neither touches nor blocks the main thread. The guard wake
-        // settles the return through a per-call latch. Never a focus guess
-        // or AX raise: the gesture addresses the session stream, never an
-        // app window. No replay after an uncertain gesture; the stay
-        // settles honestly on the returned verdict.
+        // Follow/return uses the same exact-SID Dock selector as keyboard
+        // selection, with pinned MC only on a zero-post targeted refusal.
+        // Join fresh native rows against main-published display identity
+        // without AppKit on this owner. No speculative raise or replay.
         use crate::dock_swipe_select::{
             GateReads, LiveSwipePoster, LiveSwipeTopology, SELECT_ARRIVAL_DEADLINE_MS,
         };
         if sid == 0 {
-            return Err("stay return refused: source SID unpinned (zero)".to_owned());
+            return Err("send select refused: SID unpinned (zero)".to_owned());
         }
         let mut gate_reads = crate::dock_swipe_select::LiveGateReads;
         let gates = gate_reads.read_gates();
         if !gates.session_unlocked {
-            return Err("stay return refused: session not unlocked pre-dispatch".to_owned());
+            return Err("send select refused: session not unlocked pre-dispatch".to_owned());
         }
         if gates.secure_active {
-            return Err("stay return refused: Secure Input active pre-dispatch".to_owned());
+            return Err("send select refused: Secure Input active pre-dispatch".to_owned());
         }
         if gates.lock_screen {
-            return Err("stay return refused: lock screen pre-dispatch".to_owned());
+            return Err("send select refused: lock screen pre-dispatch".to_owned());
         }
         // Effect-thread display join: the published plain-data legs must
         // name exactly one display (the product single-display rule), and
         // its managed UUID plus CG ID pin the selector below.
         let published = self.handle.published_display_inputs().ok_or_else(|| {
-            "stay return refused: display snapshot unpublished (no main-thread publish yet)"
+            "send select refused: display snapshot unpublished (no main-thread publish yet)"
                 .to_owned()
         })?;
         if published.displays.len() != 1 {
             return Err(format!(
-                "stay return refused: single-display rule ({} published displays)",
+                "send select refused: single-display rule ({} published displays)",
                 published.displays.len()
             ));
         }
@@ -591,12 +655,12 @@ impl SendNativeReaders for OsSendReaders {
         let pinned_uuid = pinned
             .uuid
             .clone()
-            .ok_or_else(|| "stay return refused: pinned display has no managed UUID".to_owned())?;
+            .ok_or_else(|| "send select refused: pinned display has no managed UUID".to_owned())?;
         if pinned.cg_id == 0 {
-            return Err("stay return refused: pinned display has no CG display ID".to_owned());
+            return Err("send select refused: pinned display has no CG display ID".to_owned());
         }
         let wake = self.handle.select_wake().ok_or_else(|| {
-            "stay return refused: select wake unpublished (no main-thread guard publish yet)"
+            "send select refused: select wake unpublished (no main-thread guard publish yet)"
                 .to_owned()
         })?;
         let latch = wake.subscribe();
@@ -608,29 +672,40 @@ impl SendNativeReaders for OsSendReaders {
             published.separate,
         );
         let mut poster = LiveSwipePoster;
-        // The surrounding stay executor honors stop between the forward
-        // leg and this return; the return itself is bounded by the
-        // arrival deadline, so a fresh never-cancelled flag is honest
-        // here (no wider cancel seam reaches this backend leg).
+        // The enclosing effect checks stop before entering this tail.
+        // Dispatch/settlement use the Dock arrival deadline or, on a
+        // zero-post fallback, the existing pinned MC owner budget.
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let req = crate::dock_swipe_select::SwipeRequest {
-            target: sid,
-            os_major: crate::ffi::macos_major(),
-            before: None,
-            op: None,
-            t_base: std::time::Instant::now(),
-            deadline: std::time::Duration::from_millis(SELECT_ARRIVAL_DEADLINE_MS),
+        let os_major = crate::ffi::macos_major();
+        let legs = crate::dock_swipe_select::PinnedLegs {
+            display_index: 0,
+            pinned_cgid: pinned.cg_id,
+            pinned_uuid,
+            published_displays: published.displays,
+            published_separate: published.separate,
+            settle_deadline: std::time::Duration::from_millis(SELECT_ARRIVAL_DEADLINE_MS),
         };
-        let seams = crate::dock_swipe_select::SwipeSeams {
-            topo: &mut topo,
-            poster: &mut poster,
-            latch: &latch,
-            cancel: &cancel,
-            gates: &gates,
-        };
-        crate::dock_swipe_select::execute_dock_swipe_select(req, seams)
-            .map(|_| ())
-            .map_err(|e| format!("stay return refused: select-back ({e})"))
+        let refused = |error: DispatchError| format!("send select refused: select-back ({error})");
+        execute_send_select_tail(
+            sid,
+            os_major,
+            &legs,
+            &gates,
+            &mut topo,
+            &mut poster,
+            &latch,
+            &cancel,
+            |before| {
+                crate::dock_swipe_select::pinned_mc_select_fallback(
+                    legs.clone(),
+                    latch.clone(),
+                    self.fixture_gate.clone(),
+                    before,
+                    sid,
+                )
+            },
+        )
+        .map_err(refused)
     }
 }
 
@@ -1523,7 +1598,7 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
     fn use_bridged_route(&mut self) {
         self.route = SEND_ROUTE_BRIDGED;
     }
-    fn bridged_move(&mut self, permit: ManagedPostPermit, goal: u64) -> Result<(), String> {
+    fn bridged_move(&mut self, permit: ManagedPostPermit<()>, goal: u64) -> Result<(), String> {
         // Fast-route dispatch: exactly one direct native move under a fresh
         // anchor. The single-use permit is consumed (dropped) - one proof
         // never authorizes two dispatches. No mouse/key posts on this route.
@@ -1559,13 +1634,11 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
         self.dispatched
     }
     fn select_destination(&mut self, sid: u64) -> Result<(), String> {
-        // yabai follow shape: exactly one destination front pin to the
-        // already-proven subject, then the existing one Dock-swipe select
-        // (never the MC press, never an AX raise). The anchor re-fences
-        // ordinal/revision before the front touch; every failure here lands
-        // after the dispatched move, so the caller holds PossiblyExecuted
-        // (never a proven refusal, never a replay). Fixture gate: only
-        // owned destinations actuate.
+        // Pin the proven subject once, then select the exact destination.
+        // Re-fence the ordinal/revision before the front touch. Failure
+        // here follows the dispatched move: hold PossiblyExecuted, never
+        // replay the move or speculate with an AX raise. Only fixture-owned
+        // destinations actuate while gated.
         self.emit_phase("select");
         self.gate_destination(sid).map_err(|e| {
             format!("bridged destination select refused: {e}; dispatch already executed; no replay")

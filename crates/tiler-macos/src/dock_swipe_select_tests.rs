@@ -95,6 +95,78 @@ impl SwipePoster for FakePoster {
     }
 }
 
+/// Poster fixture that can script either the classic pair dispatch or the
+/// one-shot macOS 27 hook. Records which consumer route ran, so routing and
+/// no-replay tests need no live proof harness.
+struct ScriptedPoster {
+    replies: VecDeque<Result<(), DispatchError>>,
+    reports: VecDeque<PairsPosted>,
+    targeted_calls: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    posted: Vec<(f64, usize)>,
+    released: Vec<f64>,
+}
+
+impl ScriptedPoster {
+    fn targeted(reply: Result<(), DispatchError>) -> Self {
+        Self {
+            replies: VecDeque::from([reply]),
+            reports: VecDeque::new(),
+            targeted_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            posted: Vec::new(),
+            released: Vec::new(),
+        }
+    }
+
+    fn classic(pairs: usize) -> Self {
+        Self {
+            replies: VecDeque::new(),
+            reports: VecDeque::from([PairsPosted {
+                began_posted: pairs,
+                ended_posted: pairs,
+                pending_sign: None,
+                error: None,
+            }]),
+            targeted_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            posted: Vec::new(),
+            released: Vec::new(),
+        }
+    }
+}
+
+impl SwipePoster for ScriptedPoster {
+    fn post_pairs(&mut self, sign: f64, pairs: usize) -> PairsPosted {
+        self.posted.push((sign, pairs));
+        self.reports.pop_front().expect("scripted post report")
+    }
+
+    fn release(&mut self, sign: f64) -> Result<(), String> {
+        self.released.push(sign);
+        Ok(())
+    }
+
+    fn fence(&mut self, _display_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn post_targeted_27(
+        &mut self,
+        job: &crate::dock_swipe_select::TargetedSwipeJob<'_>,
+        _topo: &mut dyn SwipeTopology,
+        _latch: &SpaceSelectLatch,
+        _cancel: &AtomicBool,
+    ) -> Result<(), DispatchError> {
+        self.targeted_calls
+            .lock()
+            .expect("targeted call log")
+            .push((job.before.current, job.target));
+        self.replies.pop_front().expect("scripted targeted reply")
+    }
+
+    fn live_targeted_route(&self) -> bool {
+        true
+    }
+}
+
 struct FakeGates {
     gates: VecDeque<SelectGates>,
 }
@@ -1590,18 +1662,14 @@ fn trailing_topo() -> FakeTopo {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn trailing_backend(
+fn trailing_backend<P: SwipePoster>(
     topo: FakeTopo,
-    poster: FakePoster,
+    poster: P,
     gates: Vec<SelectGates>,
     creator_results: Vec<Result<(), String>>,
     arm_results: Vec<Result<(), String>>,
     await_results: Vec<Result<(), String>>,
-) -> (
-    OwnerSelectBackend<FakeTopo, FakePoster>,
-    EventLog,
-    Arc<AtomicBool>,
-) {
+) -> (OwnerSelectBackend<FakeTopo, P>, EventLog, Arc<AtomicBool>) {
     let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let wake = SpaceSelectWake::new();
     let latch = Arc::new(wake.subscribe());
@@ -1610,8 +1678,14 @@ fn trailing_backend(
         display_index: 0,
         pinned_cgid: 7,
         pinned_uuid: FIX_UUID.to_owned(),
-        published_displays: vec![],
-        published_separate: None,
+        published_displays: vec![crate::topology::DisplayGeometry {
+            cg_id: 7,
+            uuid: Some(FIX_UUID.to_owned()),
+            cg_bounds: None,
+            visible: None,
+            scale: 2.0,
+        }],
+        published_separate: Some(true),
         settle_deadline: Duration::from_millis(100),
     };
     let mut gate = FakeExitGate::new(std::rc::Rc::clone(&log));
@@ -1706,6 +1780,187 @@ fn post_create_select_posts_once_exit_observed() {
         "exactly the planned pair posts after the exit"
     );
     assert_eq!(*log.borrow(), vec!["arm", "append", "await"]);
+}
+
+#[test]
+fn post_create_select_27_uses_targeted_hook_not_classic() {
+    // The same post-append consumer routes to the shared macOS 27 hook on
+    // 27 (the old classic payload refuses there), with no classic post.
+    let (mut backend, log, _cancel) = trailing_backend(
+        trailing_topo(),
+        ScriptedPoster::targeted(Ok(())),
+        vec![open_gates()],
+        vec![Ok(())],
+        vec![Ok(())],
+        vec![Ok(())],
+    );
+    backend.test_force_os_major(27);
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("scripted append succeeds");
+    backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect("the targeted hook settles the select");
+    assert_eq!(
+        *backend.test_poster().targeted_calls.lock().unwrap(),
+        vec![(72, 73)],
+        "exactly one shared macOS 27 hook call"
+    );
+    assert!(
+        backend.test_poster().posted.is_empty(),
+        "the classic payload does not run on 27"
+    );
+    assert_eq!(*log.borrow(), vec!["arm", "append", "await"]);
+}
+
+#[test]
+fn post_create_select_27_accepted_holds_pending_without_classic() {
+    // Accepted-after-post is the typed unproven signal: the owner holds the
+    // row for the core's append adoption, never replays, and never runs the
+    // classic payload.
+    let (mut backend, _log, _cancel) = trailing_backend(
+        trailing_topo(),
+        ScriptedPoster::targeted(Err(DispatchError::accepted(
+            "Dock swipe arrival unproven; no replay",
+        ))),
+        vec![open_gates()],
+        vec![Ok(())],
+        vec![Ok(())],
+        vec![Ok(())],
+    );
+    backend.test_force_os_major(27);
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("scripted append succeeds");
+    let error = backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect_err("an unproven targeted arrival holds");
+    assert_eq!(error.setter, FrameSetter::Accepted);
+    assert_eq!(
+        *backend.test_poster().targeted_calls.lock().unwrap(),
+        vec![(72, 73)]
+    );
+    assert!(
+        backend.test_poster().posted.is_empty(),
+        "no classic fallback after a posted target"
+    );
+    let held = backend
+        .snapshot()
+        .expect_err("the accepted hook keeps the row unproven");
+    assert!(
+        held.contains("posted Dock swipe lacks exact all-display confirmation"),
+        "typed accepted error drives the held state: {held}"
+    );
+}
+
+#[test]
+fn keyboard_targeted_27_accepted_never_falls_back_to_mc() {
+    // The keyboard route has an approved zero-post MC fallback; an accepted
+    // (posted) error must not take it and must keep the unproven hold.
+    let (mut backend, _log, _cancel) = trailing_backend(
+        FakeTopo {
+            counts: vec![].into(),
+            rows: vec![].into(),
+            revisions: vec![].into(),
+            notify_on_read: vec![],
+            reads: 0,
+        },
+        ScriptedPoster::targeted(Err(DispatchError::accepted(
+            "posted targeted keyboard select unproven",
+        ))),
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
+    backend.test_force_os_major(27);
+    backend.bind_claim_routes(&drain_plan(
+        crate::runtime_types::InputSemanticAction::WorkspaceSelect { index: 1 },
+        "op-keyboard-targeted",
+        "space-12",
+        11,
+    ));
+    let error = backend
+        .select(&before_row(&[11, 12], 11), 12)
+        .expect_err("the posted keyboard attempt holds");
+    assert_eq!(error.setter, FrameSetter::Accepted);
+    assert_eq!(error.reason, "posted targeted keyboard select unproven");
+    assert_eq!(
+        *backend.test_poster().targeted_calls.lock().unwrap(),
+        vec![(11, 12)],
+        "the fallback never dispatches after a post"
+    );
+    assert!(
+        backend.snapshot().is_err(),
+        "the accepted error retains the unproven hold"
+    );
+}
+
+#[test]
+fn targeted_27_select_waits_for_exit_before_hook() {
+    // Post-append ordering: an unobserved Dock exit refuses before the
+    // targeted hook can dispatch, even on 27.
+    let (mut backend, log, _cancel) = trailing_backend(
+        trailing_topo(),
+        ScriptedPoster::targeted(Ok(())),
+        vec![open_gates()],
+        vec![Ok(())],
+        vec![Ok(())],
+        vec![Err(EXIT_TIMEOUT.to_owned())],
+    );
+    backend.test_force_os_major(27);
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("scripted append succeeds");
+    let error = backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect_err("unobserved exit refuses before the hook");
+    assert!(error.reason.contains("no gesture dispatched"), "{error}");
+    assert!(
+        backend
+            .test_poster()
+            .targeted_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "the targeted hook never runs before the exit"
+    );
+    assert_eq!(*log.borrow(), vec!["arm", "append", "await"]);
+}
+
+#[test]
+fn pre_27_post_create_select_stays_classic_with_targeted_capable_poster() {
+    // Version fence: the post-append consumer keeps the classic payload
+    // before 27 even when the poster supports the augmented hook.
+    let (mut backend, _log, _cancel) = trailing_backend(
+        trailing_topo(),
+        ScriptedPoster::classic(1),
+        vec![open_gates(), open_gates()],
+        vec![Ok(())],
+        vec![Ok(())],
+        vec![Ok(())],
+    );
+    backend.test_force_os_major(26);
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("scripted append succeeds");
+    backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect("classic select settles");
+    assert_eq!(
+        backend.test_poster().posted,
+        vec![(1.0, 1)],
+        "pre-27 keeps the proven classic pair payload"
+    );
+    assert!(
+        backend
+            .test_poster()
+            .targeted_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "the macOS 27 hook is fenced off before 27"
+    );
 }
 
 #[test]

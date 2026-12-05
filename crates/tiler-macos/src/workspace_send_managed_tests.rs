@@ -270,7 +270,7 @@ impl FakeManaged {
         }
     }
 
-    fn check_permit(&self, permit: &ManagedPostPermit) {
+    fn check_permit<C>(&self, permit: &ManagedPostPermit<C>) {
         assert_eq!((permit.pid(), permit.wid()), (4242, 7));
         assert_eq!(
             Some(permit.point()),
@@ -563,7 +563,7 @@ impl ManagedSendBackend for FakeManaged {
     fn bridged_dispatched(&self) -> bool {
         self.bridged_touched || !self.bridged_calls.is_empty()
     }
-    fn bridged_move(&mut self, permit: ManagedPostPermit, goal: u64) -> Result<(), String> {
+    fn bridged_move(&mut self, permit: ManagedPostPermit<()>, goal: u64) -> Result<(), String> {
         // Consumed single-use permit plus fresh-anchor gate: the bound
         // point must equal the backend-selected grab, and the goal must
         // still sit in the fresh row (drift refuses pre-dispatch, before
@@ -827,12 +827,6 @@ fn managed_permit_is_single_use_bound_authority() {
             "retired free-arg/discard ceremony must stay gone ({forbidden})"
         );
     }
-    assert!(
-        source.contains("pub struct ManagedPostPermit")
-            && source.contains("point: (f64, f64)")
-            && source.contains("keycode: u32"),
-        "permit binds the exact point and chord"
-    );
     assert!(
         source.contains("post_key_down(&mut self, permit: ManagedPostPermit)")
             && source.contains("release_mouse(&mut self)")
@@ -3446,6 +3440,45 @@ fn bridged_fast_applies_without_mouse_or_key_posts() {
     assert!(backend.mouse_points.is_empty());
     assert!(backend.key_posts.is_empty());
     assert!(backend.key_chords.is_empty());
+}
+
+#[test]
+fn bridged_disabled_or_unreadable_desktop_holder_still_applies() {
+    // The bridged route moves the exact SID directly and never posts the
+    // Desktop-N chord, so the holder must only refuse the drag mechanism
+    // that consumes it. A disabled or unreadable holder on the target
+    // ordinal must not refuse the bridged follow.
+    for disable in [true, false] {
+        let target = target();
+        let lane = SendEffectHandoff::new();
+        let mut backend = fast_backend();
+        let symbolic = desktop_symbolic_id(2).unwrap();
+        if disable {
+            backend.holders.insert(
+                symbolic,
+                ShortcutEntry {
+                    enabled: false,
+                    keycode: desktop_digit_keycode(2).unwrap(),
+                    modifiers: CG_CTRL,
+                },
+            );
+        } else {
+            backend.fail_holder_reads.push(symbolic);
+        }
+        let (outcome, leg, setter) = execute(&target, &mut backend, &lane);
+        assert_eq!(
+            outcome,
+            SendEffectOutcome::Applied,
+            "bridged must not refuse a disabled/unreadable Desktop-N holder (disable={disable})"
+        );
+        assert_eq!(setter, FrameSetter::Accepted);
+        let leg = leg.expect("bridged applied carries exact readback");
+        assert_eq!((leg.membership.as_slice(), leg.current), (&[3][..], 3));
+        assert_eq!(backend.bridged_calls, vec![3]);
+        assert_eq!(backend.destination_calls, vec![3]);
+        assert_eq!(backend.counts.total(), 0, "bridged posts no mouse/key");
+        assert!(backend.key_chords.is_empty(), "bridged posts no chord");
+    }
 }
 
 #[test]
