@@ -2,9 +2,10 @@
 name: omnitiler-review-request
 description: >-
   Prepare a self-contained implementation and decision review packet for an
-  external OmniTiler reviewer. Use when wrapping up commits, remediations, or
-  in-flight changes that need an independent review under the omnitiler-review
-  skill.
+  external OmniTiler reviewer, and judge when to pause for review. Use after
+  foundational, large, complex, risky, or policy-touching changes, coherent
+  multi-commit milestones, prior-review remediations, or when open/tentative
+  decisions accumulate or block upcoming work.
 ---
 
 # OmniTiler Review Request
@@ -13,7 +14,29 @@ Prepare a concise, self-contained handoff packet so an independent reviewer
 (with no prior conversation history) can audit the work and all decisions in
 one pass using [omnitiler-review](../omnitiler-review/SKILL.md).
 
-## 1. Delivery Rule
+## 1. When to Stop and Request a Review
+
+Use engineering judgement to pause for an external review before stacking more
+work when any of the following apply:
+- **Foundational / load-bearing work:** changes to `tiler-core`, the v4
+  contract or wire shape, shared broker/protocol logic, or invariants that
+  downstream work depends on.
+- **High complexity or risk:** large diffs, subtle concurrency/ordering races,
+  `unsafe` or FFI changes, or anything touching gaming/anti-cheat safety.
+- **Coherent milestone:** a group of smaller commits that together complete a
+  wave lane, bug cluster, or meaningful vertical slice.
+- **Subjective or policy-touching trade-offs:** competing design options,
+  `VISION.md` / `docs/principles.md` trade-offs, or non-obvious implicit
+  choices embedded in code.
+- **Decision accumulation or blockers:** multiple tentative/implicit choices
+  have accumulated, or open user decisions would steer or unblock upcoming
+  work.
+- **Prior-review closure:** blocking findings and agreed notes from an earlier
+  review are resolved and ready for re-check.
+- **Avoid churn:** do not stop for tiny, mechanical, low-risk commits unless
+  they complete a milestone or close a prior review.
+
+## 2. Delivery Rule
 
 - External reviews are typically run by a separate reviewer outside the
   implementing session.
@@ -21,7 +44,7 @@ one pass using [omnitiler-review](../omnitiler-review/SKILL.md).
   explicitly provided a command, tool, or instructions for sending it to a
   reviewer directly.
 
-## 2. Pre-Report Verification
+## 3. Pre-Report Verification
 
 Before writing the packet, ground every claim in the live repository state:
 1. Run `git status -sb` and `git log --oneline <baseline>..HEAD` to establish
@@ -39,7 +62,7 @@ Before writing the packet, ground every claim in the live repository state:
    - No undocumented `.skip`, `.only`, or `.todo`, and no unapproved contract,
      spec, or active-decision edits.
 
-## 3. Review Packet Structure
+## 4. Review Packet Structure
 
 Keep the report structured (tables and bullets), ASCII-only, and anchored to
 exact `path:line` references so the reviewer can jump straight to the code:
@@ -93,7 +116,7 @@ exact `path:line` references so the reviewer can jump straight to the code:
    - 1-3 specific areas where subtle races, layering boundaries, contract edge
      cases, or uncertainty deserve the deepest reviewer scrutiny.
 
-## 4. Honesty Rules
+## 5. Honesty Rules
 
 - Never hide failed or skipped tests, weaken assertions silently, or present
   offline tests as live host proof.
