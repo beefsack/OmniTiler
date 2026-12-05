@@ -586,9 +586,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         started: boolean;
         // One inline-free drain was already spent proving no admission on a
         // full broker queue; a second refusal drops this segment instead of
-        // ping-ponging. proofOwed is separate: every fresh send after the
-        // drain must reprove the cut until the seal's work is settled.
-        // Exact byte retransmission is not a fresh send.
+        // ping-ponging. proofOwed is separate: every fresh send after a
+        // capacity drain or an ordinary catchup that advanced the broker
+        // watermark floor must reprove the cut until the seal's work is
+        // settled. Exact byte retransmission is not a fresh send.
         fullDrained: boolean;
         proofOwed: boolean;
     };
@@ -7001,8 +7002,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             ? { instance: raw.instance, serial: raw.serial, win: raw.win } : null;
     };
 
-    // A capacity drain can retain its unfiled tail only after a new
-    // complete observation proves this exact subject/selector roster.
+    // A held sealed cut may be resent only after a new complete observation
+    // proves this exact subject/selector roster: a capacity-drain continuation
+    // and an ordinary catchup that advanced the broker floor share that rule.
     const sealSubject = (observation: WorldObservation): string | null => {
         if (observation.localInvalidWatermark === null || !observation.complete || !observation.foregroundKnown ||
             observation.topology.some((view) => !view.complete)) return null;
@@ -7015,7 +7017,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         ]);
     };
 
-    const proveCapacityTail = (seal: Seal): boolean => {
+    // Prove the press-time subject/selector cut still matches a fresh
+    // complete observation before a fresh send at the current fence. Any
+    // capacity drain or ordinary catchup that advanced the broker's native
+    // watermark floor voids the frozen cut's original binding.
+    const proveSealContinuity = (seal: Seal): boolean => {
         if (seal.subject === null || !subjectSignalsCovered || seal.prefix.interrupted || subjectGuard !== seal.guard ||
             state.focusChanges.mark() !== seal.prefix.through) return false;
         const originalGen = state.boundGen;
@@ -7145,8 +7151,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (drain !== null) drain.phase = "owed";
             return false;
         }
-        // A capacity proof licenses a new broker binding, not a new
-        // press report. The broker has already seen the drain's watermark.
+        // A continuity proof licenses a new broker binding, not a new
+        // press report. The broker has already seen the drain or catchup
+        // watermark that voided the frozen cut.
         const watermark = seal === null || seal.proofOwed ? state.currentInvalid : seal.watermark;
         let inline = batch.length > 0 ? JSON.stringify(batch.map((entry) => entry.command)) : null;
         let envelope = buildCaptureEnvelope(
@@ -7187,12 +7194,19 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const closedToken = seal === null
             ? closeTracker.freezeToken(boundGen, source, observation?.closed ?? [])
             : { ...seal.closed, source };
+        // beginCapture clears the observation-only marker. Remember the
+        // ordinary catchup on its flight so a ready acceptance can correlate
+        // the broker watermark floor it advances; capacity drains and inline
+        // sends are never ordinary catchups.
+        const ordinaryCatchup = seal === null && batch.length === 0 && drain === null &&
+            state.observationOnlyCatchup;
         const flight = state.beginCapture(source, batch[0]?.clientCmd ?? null, closedToken, focusChangesCut,
             watermark, frozen.delivered, seal?.guard ?? null);
         if (flight === null) {
             if (drain !== null) drain.phase = "owed";
             return false;
         }
+        if (ordinaryCatchup) flight.ordinaryCatchup = true;
         // A rebinding does not make historical native facts safe to apply.
         if (seal !== null && (seal.torn || watermark !== seal.watermark)) flight.torn = true;
         if (seal !== null) seal.started = true;
@@ -7506,7 +7520,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (entry.seal !== undefined && !seals.includes(entry.seal)) seals.push(entry.seal);
         }
         for (const seal of seals) {
-            if (!proveCapacityTail(seal)) {
+            if (!proveSealContinuity(seal)) {
                 if (seal === drain.seal) {
                     // The refused press cut itself can no longer be proven:
                     // irrecoverable un-admitted sealed work, generation reset.
@@ -8104,6 +8118,18 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             }
                             if (seal.trace !== null) seal.trace.closed = seal.closed.closed;
                         }
+                        if (flight.ordinaryCatchup === true) {
+                            // This applied commandless catchup advanced the
+                            // broker's per-adapter native watermark floor to
+                            // the watermark it carried. A held press frozen
+                            // below that floor would be refused as stale on
+                            // its fresh send, so arm the same continuity proof
+                            // a capacity-drain resume arms. Pre-ready replies
+                            // never reach this applied path.
+                            for (const seal of parkedSeals) {
+                                if (compareU64(flight.watermark, seal.watermark) > 0) seal.proofOwed = true;
+                            }
+                        }
                         scheduleDrain();
                     }
                     // Ack-only settlement discharge before the freshness
@@ -8348,10 +8374,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 // Exact replay re-sends identical admitted-check bytes and
                 // must not reprove. A definitive retry also reuses the
                 // frozen cut for ordinary bound busy/not-run; only a seal
-                // carrying active capacity proof debt is reproved here.
+                // carrying active continuity proof debt is reproved here.
                 if (!saved.exact && replayBatch !== undefined && replayBatch.drain === null &&
                     replayBatch.seal !== null && replayBatch.seal.proofOwed) {
-                    if (!proveCapacityTail(replayBatch.seal)) {
+                    if (!proveSealContinuity(replayBatch.seal)) {
                         captureReplay = null;
                         flightBatches.delete(saved.flight.source);
                         failInlineBatch(replayBatch, "replay-proof-unproven");
@@ -8365,6 +8391,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 if (replay !== null) {
                     replay.gesture = original.gesture;
                     if (original.torn === true) replay.torn = true;
+                    // A parked ordinary catchup keeps its correlation across
+                    // the exact byte replay: its acceptance can still advance
+                    // the broker floor above a held seal's frozen watermark.
+                    if (original.ordinaryCatchup === true) replay.ordinaryCatchup = true;
                     transmitCapture(saved.envelope, replay, saved.headOp,
                         saved.exact ? null : replayBatch?.seal?.trace ?? null, saved.exact);
                 }
@@ -8419,7 +8449,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 // The first proof only opens the retry window; any signal
                 // between it and this send voids the cut. Reproving here
                 // (never on exact byte retransmission) is mandatory.
-                if (!proveCapacityTail(seal)) {
+                if (!proveSealContinuity(seal)) {
                     if (seal.fullDrained) {
                         log(`omnitiler:world:inline-retry-unproven seal=${seal.foreground} recovery=seal-reset`);
                         resetIrrecoverableSeal();

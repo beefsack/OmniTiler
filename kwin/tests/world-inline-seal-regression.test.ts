@@ -577,6 +577,178 @@ describe("inline sealed shortcut delivery through the real broker", () => {
         }
     });
 
+    it("reproves a sealed press held behind an ordinary pre-ready observation catchup before its fresh send", async () => {
+        // Ordinary observation-only catchup, not a capacity drain: the
+        // native surface is genuinely pre-ready when the first ordinary
+        // observation dispatches, the real broker answers its bootstrap,
+        // and a pressed shortcut is already held behind that flight. A
+        // native frame change during the flight advances the local
+        // watermark; the recovery catchup is then accepted ready and
+        // advances the broker's watermark floor. The held press must be
+        // reproved against that fresh watermark before its own send.
+        const h = await makeHarness(D, [D, T]);
+        try {
+            const opened = await beginDiscoveryHandshake(h);
+            // Pre-ready native fact: the active output reports no usable
+            // geometry for the first observation. Only this screen fact is
+            // unusable; every window/topology fact stays genuine.
+            const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+            const screen = screens[0];
+            assert.ok(screen !== undefined, "the fake surface names its active screen");
+            const usableGeometry = screen["geometry"];
+            screen["geometry"] = { x: 0, y: 0, width: 0, height: 0 };
+            await acceptDiscoverySettings(h, opened.settingsIndex, opened.gen);
+
+            const observation = await awaitDescribeFrom(h, opened.settingsIndex + 1);
+            const observationCapture = describeEnvelopeAt(h, observation);
+            assert.equal(observationCapture["gen"], opened.gen);
+            assert.equal(inlineCommands(observationCapture), null,
+                "the ordinary initial observation flight is commandless");
+            const observationScreens = (observationCapture["report"] as Body)["screens"] as Body[];
+            assert.equal(observationScreens[0]?.["complete"], false,
+                "the producer report carries a genuinely unusable screen fact");
+            const observationWatermark = String(observationCapture["nativeInvalid"]);
+
+            // Restore usable native geometry before the press: the held
+            // press freezes its own complete cut from live native facts
+            // while the pre-ready observation flight is still in flight.
+            screen["geometry"] = usableGeometry;
+            const fromPress = h.calls.length;
+            press(h);
+            assert.equal(queueCalls(h).length, 0, "an inline press must not file QueueWorldCommand");
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:command op=toggle-float")).length, 1,
+                "the press was accepted into one sealed cut, not refused");
+            assert.deepEqual(h.calls.slice(fromPress).filter((call) => call.method === "DescribeWorld"), [],
+                "the sealed press waits behind the pre-ready observation flight");
+
+            // A native frame change during that flight advances the local
+            // watermark after the seal froze its press-time watermark. The
+            // frame signal is subject-neutral (no guard bump, no focus
+            // change), so only the watermark moves.
+            const t = winById(h, T);
+            t.frameGeometry = { ...t.frameGeometry, x: t.frameGeometry.x + 17 };
+            fireWindowSignal(h, T, "frameGeometryChanged");
+
+            // The real broker accepts the pre-ready observation as a
+            // bootstrap: no revision, no positional rows, no readiness.
+            const { reply: bootstrap } = await deliverRequestedCapture(h, observation);
+            assert.equal(bootstrap["gen"], opened.gen);
+            assert.equal(bootstrap["source"], observationCapture["source"]);
+            assert.equal(bootstrap["ready"], false, `the real broker answered a bootstrap: ${JSON.stringify(bootstrap)}`);
+            assert.equal(bootstrap["rev"], "0", "a pre-ready bootstrap advances no revision");
+            assert.equal(bootstrap["inlineResults"], undefined, "a commandless bootstrap carries no rows");
+
+            // The catchup is dispatched commandless at the advanced
+            // watermark. Its report is usable now, so the real broker
+            // accepts readiness and the reply advances the publication.
+            const catchup = await awaitDescribeFrom(h, observation + 1);
+            const catchupCapture = describeEnvelopeAt(h, catchup);
+            assert.equal(catchupCapture["gen"], opened.gen, "the catchup stays in the serving generation");
+            assert.equal(inlineCommands(catchupCapture), null,
+                "observation-only catchup withholds every held inline entry");
+            const catchupScreens = (catchupCapture["report"] as Body)["screens"] as Body[];
+            assert.equal(catchupScreens[0]?.["complete"], true,
+                "readiness recovered before the catchup observation");
+            const catchupWatermark = String(catchupCapture["nativeInvalid"]);
+            assert.ok(BigInt(catchupWatermark) > BigInt(observationWatermark),
+                "the catchup dials the native watermark advanced during the bootstrap flight");
+            assert.notEqual(catchupCapture["source"], observationCapture["source"]);
+            const { reply: catchupReply } = await deliverRequestedCapture(h, catchup);
+            assert.equal(catchupReply["ready"], true,
+                `the real broker accepted the readiness catchup: ${JSON.stringify(catchupReply)}`);
+            assert.equal(catchupReply["gen"], opened.gen);
+            assert.equal(catchupReply["source"], catchupCapture["source"]);
+            assert.equal(catchupReply["inlineResults"], undefined, "commandless catchup carries no positional rows");
+            assert.ok(BigInt(String(catchupReply["rev"])) > BigInt(String(bootstrap["rev"])),
+                "the real acceptance advances the publication revision");
+            assert.ok(BigInt(String(catchupReply["obs"])) > BigInt(String(bootstrap["obs"])),
+                "the real acceptance advances the observation watermark");
+
+            // The held seal is sent after that acceptance. The real broker
+            // judges its watermark against the floor the catchup advanced.
+            const held = await awaitDescribeFrom(h, catchup + 1);
+            const heldCapture = describeEnvelopeAt(h, held);
+            assert.equal(heldCapture["gen"], opened.gen, "held recovery never rotates the generation");
+            const heldCommands = inlineCommands(heldCapture);
+            assert.ok(heldCommands !== null && heldCommands.length === 1,
+                "the held press rides its own fresh send exactly once");
+            assert.equal(heldCommands[0]?.["op"], "toggle-float");
+            assert.equal(heldCommands[0]?.["rect"], null);
+            assert.deepEqual(heldCommands[0]?.["win"], { currentFocus: true });
+
+            const writesBeforeHeldReply = h.geometryWrites.length;
+            await h.flushAt(held);
+            const heldReply = replyAt(h, held);
+            assert.notEqual(heldReply["outcome"], "rejected",
+                `the held seal must not be refused: ${JSON.stringify(heldReply)}\n${h.logs.slice(-16).join("\n")}`);
+            assert.equal(heldReply["ready"], true, `held seal accepted: ${JSON.stringify(heldReply)}`);
+            assert.equal(heldReply["gen"], opened.gen);
+            assert.equal(floating(heldReply, D), true, `held toggle result: ${JSON.stringify(heldReply)}`);
+            assertInlineReady(heldReply, [["toggle-float", D]]);
+            assert.equal(h.geometryWrites.length, writesBeforeHeldReply,
+                "the rebound press-time snapshot does not authorize native frame writes");
+
+            // Reproof before the fresh send: the sent binding names the
+            // watermark the catchup acceptance advanced, and the proof
+            // trace precedes this capture's own dispatch.
+            const heldWatermark = String(heldCapture["nativeInvalid"]);
+            assert.equal(heldWatermark, catchupWatermark,
+                "the held seal is reproved to the fresh broker watermark the catchup advanced");
+            assert.ok(BigInt(heldWatermark) > BigInt(observationWatermark),
+                "the stale press-time watermark is never reused after the catchup");
+            const provenAt = h.logs.findIndex((line) => line.includes("omnitiler:world:inline-retry-proven seal="));
+            assert.ok(provenAt >= 0, `the held seal is reproved before its fresh send\n${h.logs.slice(-16).join("\n")}`);
+            const heldDispatchAt = h.logs.findIndex((line) =>
+                line.includes("omnitiler:world:dispatch") && line.includes(String(heldCapture["source"])));
+            assert.ok(heldDispatchAt >= 0 && provenAt < heldDispatchAt,
+                "the reproof precedes the held capture's own dispatch");
+            const frozenReport = heldCapture["report"] as Body;
+            assert.equal(frozenReport["complete"], true, "the retained press cut was usable when frozen");
+
+            // The fresh observation converges on the toggle's state without
+            // replaying the command or applying the historical snapshot.
+            const fresh = await awaitDescribeFrom(h, held + 1);
+            assert.equal(inlineCommands(describeEnvelopeAt(h, fresh)), null);
+            await h.flushAt(fresh);
+            const freshReply = replyAt(h, fresh);
+            assert.equal(freshReply["ready"], true);
+            assert.equal(freshReply["gen"], opened.gen);
+            assert.equal(freshReply["inlineResults"], undefined);
+            assert.equal(floating(freshReply, D), true, "the float persists in the next publication");
+            await h.settle();
+
+            // Exactly once: one command position and real outcome, no
+            // queue/take lane, and no resend through convergence.
+            assert.deepEqual(inlineCommandRecords(h, "toggle-float").map(({ index, position }) => [index, position]),
+                [[held, 0]], "the sealed toggle crossed the wire once at position 0");
+            assert.equal(inlineCommandRecords(h).length, 1, "no other inline command ever crossed the wire");
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:command op=toggle-float")).length, 1,
+                "the adapter accepted one local press");
+            assert.equal(takeCalls(h).length, 0, "the recovery stays inline-only");
+            assert.equal(queueCalls(h).length, 0, "the adapter never filed a queue command");
+
+            // Same generation, and no hidden refusal, retry, or reset on
+            // the held recovery path.
+            assert.deepEqual(h.calls.slice(opened.settingsIndex + 1).flatMap((call, offset) =>
+                call.method === "DiscoverWorld" && parse(call.payload)["type"] === "handshake"
+                    ? [opened.settingsIndex + 1 + offset] : []), [],
+            "the ordinary catchup and seal recovery never rotate the generation");
+            for (const marker of [
+                "omnitiler:world:command-refused", "omnitiler:world:command-busy",
+                "omnitiler:world:inline-dropped", "omnitiler:world:inline-batch-failed",
+                "omnitiler:world:inline-queue-full", "omnitiler:world:inline-drain-applied",
+                "omnitiler:world:inline-retry-unproven", "omnitiler:world:inline-exact-replay",
+                "omnitiler:world:inline-definitive-retry", "omnitiler:world:seal-irrecoverable",
+                "omnitiler:world:rejected kind=", "omnitiler:world:generation-mismatch",
+            ]) {
+                assert.equal(h.logs.some((line) => line.includes(marker)), false,
+                    `no hidden ${marker}: ${h.logs.filter((line) => line.includes(marker)).slice(-4).join("\n")}`);
+            }
+        } finally {
+            await h.stop();
+        }
+    });
+
     it("drains a full FIFO inline-free and drops the refused and later cuts when the drain is superseded", async () => {
         const h = await makeHarness(D, [D, T, EXTERNAL_WIN]);
         try {
