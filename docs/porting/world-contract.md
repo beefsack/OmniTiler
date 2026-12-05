@@ -2424,6 +2424,27 @@ v2 presentation relay are unchanged.
   drain and changed bytes for a remembered source refuse as `source-reused`.
   Eviction does not lower the sequence floor: a previously dispatched
   sequence that has fallen out of retention refuses as `stale-source`.
+- The broker checks a capture in this order: strict envelope parse; exact
+  replay of a remembered source (changed bytes refuse as `source-reused`);
+  `generation-mismatch`; `unknown-adapter` for anything but the bound
+  capture lifetime; the per-adapter native watermark floor (`nativeInvalid`
+  below it refuses as `stale-watermark`); the source-sequence floor
+  (`stale-source`); then inline validation (`queue-full`, invalid entries).
+  In-band refusals are remembered and replay like accepted replies.
+- The watermark floor rises to `nativeInvalid` on every accepted capture,
+  including `ready:false` bootstraps and replies whose snapshot the adapter
+  then discards as stale. A cut frozen at an older watermark cannot be sent
+  under a fresh source at that watermark: the adapter reproves its subject
+  against current native state first. KWin marks every held seal below a
+  bound acceptance for reproof (`markParkedSealsAbove`).
+- For a fresh source, any bound refusal proves the capture was not admitted.
+  For a resend of an earlier attempt's exact bytes, only a refusal from the
+  inline-validation step proves the earlier attempt was not admitted: an
+  admitted attempt would have replayed while remembered, or refused at a
+  floor once evicted. `stale-watermark`, `stale-source`, transport errors
+  and refusals outside capture binding (`busy`, `unavailable`, auth) leave
+  it ambiguous. This split decides between dropping a cut alone and
+  generation reset ([KDE rapid input](../decisions/commands.md#kde-rapid-input)).
 
 ## Presentation and renderer input
 

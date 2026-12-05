@@ -537,7 +537,8 @@ frame-presentation measurement.
   legs include `kwin/tests/world-wire.test.ts`,
   `kwin/tests/world-apply-*.test.ts`,
   `kwin/tests/world-observe-caps.test.ts` and
-  `kwin/tests/world-entry*.test.ts`.
+  `kwin/tests/world-entry*.test.ts`. Run the full suite alone: concurrent
+  cargo builds can push evaluator-heavy cases past their timeouts.
 - `just dev-on [--scope-class NAME]` / `just dev-off`
   (`just/linux.just`) stage and remove the dev-mode script; they are
   live session commands under the live-testing guide, not offline
