@@ -77,6 +77,17 @@ struct FakeBackend {
 
 impl AxBackend for FakeBackend {
     fn apply_frame(&mut self, cmd: &tiler_macos::runtime::FrameCommand) -> AxCompletion {
+        // Retain the rectangle the setter just wrote: the worker's paired
+        // readback must observe post-write truth, never the stale pre-write
+        // facts that authorized the write.
+        if let Some(snapshot) = self.inner.scoped.lock().expect("mutex").get_mut(&cmd.pid)
+            && let Some(window) = snapshot.windows.iter_mut().find(|w| w.wid == cmd.wid)
+        {
+            window.x = cmd.x;
+            window.y = cmd.y;
+            window.w = cmd.w;
+            window.h = cmd.h;
+        }
         let _ = self.inner.applied_tx.send((
             cmd.pid,
             cmd.cmd_id,
@@ -328,14 +339,27 @@ fn agreeing(pid: u32, wid: u32) -> FocusEvidence {
     }
 }
 
-/// Drive arrivals through the same worker sequence as startup and readback.
-/// Injecting a second sequence can make a fresh worker cut look stale.
-fn arrive_focused(fixture: &Fixture, generation: u64, windows: Vec<ObservedWindow>, focused: u32) {
-    let watermark = fixture
+fn log_mark(fixture: &Fixture) -> u64 {
+    fixture
         .handle
         .log_snapshot()
         .last()
-        .map_or(0, |entry| entry.seq);
+        .map_or(0, |entry| entry.seq)
+}
+
+/// Drive a focus-only arrival through the same worker sequence as startup
+/// and readback. The fake reports the rectangles it last retained after
+/// frame writes, never a pre-write snapshot: only owner focus moves here.
+fn arrive_focused(fixture: &Fixture, generation: u64, focused: u32) {
+    let windows = fixture
+        .inner
+        .scoped
+        .lock()
+        .expect("mutex")
+        .get(&APP_A)
+        .map(|snapshot| snapshot.windows.clone())
+        .unwrap_or_default();
+    let watermark = log_mark(fixture);
     install(fixture, APP_A, scripted(windows, Some(focused)));
     fixture.inner.scoped_changed.store(true, Ordering::Release);
     assert!(
@@ -351,6 +375,89 @@ fn arrive_focused(fixture: &Fixture, generation: u64, windows: Vec<ObservedWindo
             .is_some(),
         "worker observation of focus arrival on window {focused} never applied"
     );
+}
+
+/// Fence every frame write dispatched at or after `after_seq` through the
+/// engine-applied owner observation that proves the write landed.
+///
+/// The worker publishes a real frame completion immediately before its
+/// paired fresh owner read, and the engine applies that read only after
+/// the completion; an applied observation past the last dispatch is the
+/// settlement proof for the batch. A reconcile reply that still emits
+/// frames names successor writes (identical rows are redundant-skipped
+/// against the truthful retained rects), so the fence repeats until the
+/// last reply emitted none. `wait_app_settled_for_test` closes the worker
+/// turns between those stages so a later readback can never land between
+/// the next chord's report construction and emission. Event-driven only:
+/// no sleep, timer, or quiet-polling.
+fn fence_owner_writes(fixture: &Fixture, generation: u64, after_seq: u64) -> u64 {
+    let mut cursor = after_seq;
+    loop {
+        assert!(
+            fixture
+                .handle
+                .wait_app_settled_for_test(APP_A, generation, WAIT),
+            "app worker never settled before the next focus chord"
+        );
+        let log = fixture.handle.log_snapshot();
+        let Some(dispatched) = log
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.seq > cursor
+                    && entry.pid == APP_A
+                    && entry.kind == "frame"
+                    && entry.outcome == "dispatched"
+            })
+            .map(|entry| entry.seq)
+        else {
+            return cursor;
+        };
+        let applied = fixture
+            .handle
+            .wait_log_for_test(WAIT, |log| {
+                log.iter().any(|entry| {
+                    entry.seq > dispatched
+                        && entry.pid == APP_A
+                        && entry.kind == "observation"
+                        && entry.outcome == "applied"
+                })
+            })
+            .expect("owner readback observation of the applied frame batch never arrived");
+        let observation = applied
+            .iter()
+            .find(|entry| {
+                entry.seq > dispatched
+                    && entry.pid == APP_A
+                    && entry.kind == "observation"
+                    && entry.outcome == "applied"
+            })
+            .expect("applied observation present");
+        let reply = fixture
+            .handle
+            .wait_log_for_test(WAIT, |log| {
+                log.iter().any(|entry| {
+                    entry.seq > observation.seq
+                        && entry.kind == "core-reply"
+                        && entry.ref_id == observation.ref_id
+                        && entry.outcome.starts_with("reconcile-")
+                })
+            })
+            .expect("reconcile reply to the owner readback never emitted");
+        let reply = reply
+            .iter()
+            .find(|entry| {
+                entry.seq > observation.seq
+                    && entry.kind == "core-reply"
+                    && entry.ref_id == observation.ref_id
+                    && entry.outcome.starts_with("reconcile-")
+            })
+            .expect("reconcile reply present");
+        cursor = reply.seq;
+        if reply.count == 0 {
+            return cursor;
+        }
+    }
 }
 
 fn send_focus_right(fixture: &Fixture) {
@@ -505,6 +612,7 @@ fn native_focus_walk_retains_at_edge_per_tier1() {
         ),
     );
     fixture.handle.update_focus_evidence(agreeing(APP_A, 1));
+    let mut cursor = log_mark(&fixture);
     fixture.handle.launch_app(APP_A).expect("launch");
     // Causal startup fence (no sleep/retry): `launch_app` readiness only
     // proves the worker queued `Launch`, not that its startup snapshot
@@ -527,22 +635,23 @@ fn native_focus_walk_retains_at_edge_per_tier1() {
     assert!(fixture.handle.flush(FLUSH));
     // Drain initial frames so later applied traffic is focus-driven.
     while fixture.applied_rx.try_recv().is_ok() {}
+    // The startup plan's writes land asynchronously; fence them through
+    // their engine-applied owner readback before the first chord so no
+    // follow-up observation can race its report.
+    cursor = fence_owner_writes(&fixture, startup_generation, cursor);
 
     // Step 1: win1 -> win2.
     send_focus_right(&fixture);
     let cmd = fixture.focus_rx.recv_timeout(WAIT).expect("first dispatch");
     assert_eq!(cmd.window, "1001_2");
     assert!(fixture.handle.flush(FLUSH));
+    cursor = fence_owner_writes(&fixture, startup_generation, cursor);
 
     // Arrival on win2, step 2: win2 -> win3.
     let generation = startup_generation;
-    let windows = vec![
-        win_at(1, 8, 8, 100, 100),
-        win_at(2, 200, 8, 100, 100),
-        win_at(3, 400, 8, 100, 100),
-    ];
-    arrive_focused(&fixture, generation, windows.clone(), 2);
+    arrive_focused(&fixture, generation, 2);
     assert!(fixture.handle.flush(FLUSH));
+    cursor = fence_owner_writes(&fixture, generation, cursor);
     send_focus_right(&fixture);
     let cmd = fixture
         .focus_rx
@@ -550,10 +659,12 @@ fn native_focus_walk_retains_at_edge_per_tier1() {
         .expect("second dispatch");
     assert_eq!(cmd.window, "1001_3");
     assert!(fixture.handle.flush(FLUSH));
+    cursor = fence_owner_writes(&fixture, generation, cursor);
 
     // Arrival on win3, step 3 at the exhausted edge: no dispatch.
-    arrive_focused(&fixture, generation, windows.clone(), 3);
+    arrive_focused(&fixture, generation, 3);
     assert!(fixture.handle.flush(FLUSH));
+    cursor = fence_owner_writes(&fixture, generation, cursor);
     while fixture.focus_rx.try_recv().is_ok() {}
     // Before/after invariants across the refused edge: no plan change, no
     // native focus dispatch, or changed applied frames.
@@ -600,6 +711,11 @@ fn native_focus_walk_retains_at_edge_per_tier1() {
         diagnostics.focus_dispatched, before_dispatched,
         "refused edge must not dispatch native focus"
     );
+    // The refused edge reconciles Accepted, so its reply can rewrite the
+    // unchanged plan; fence any such write through its owner readback
+    // before draining the post-edge applies (a plain flush would only
+    // fence work already queued, leaving the readback to race recovery).
+    cursor = fence_owner_writes(&fixture, generation, cursor);
     // The refused edge reconciles Accepted, and the runtime actuates the
     // full desired snapshot on reconcile: identical plan frames are
     // rewritten to native. The honest invariant is no frame CHANGE: every
@@ -619,11 +735,11 @@ fn native_focus_walk_retains_at_edge_per_tier1() {
             "post-edge frame must rewrite only the unchanged plan: {window:?} got {rect:?}"
         );
     }
-
     // Recovery: an external arrival back on win2 steps to win3 again, so a
     // retained edge never wedges later focus.
-    arrive_focused(&fixture, generation, windows, 2);
+    arrive_focused(&fixture, generation, 2);
     assert!(fixture.handle.flush(FLUSH));
+    fence_owner_writes(&fixture, generation, cursor);
     send_focus_right(&fixture);
     let cmd = fixture
         .focus_rx
