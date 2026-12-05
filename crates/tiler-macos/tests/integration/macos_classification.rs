@@ -2,19 +2,24 @@
 //!
 //! Deterministic fakes drive the runtime through its public typed handoffs;
 //! every test classifies typed AX/CG/app facts through
-//! [`tiler_macos::classifier`] and submits the rendered observations over the
-//! existing fake engine path (`submit_observation` + `flush`), asserting
-//! actual core outputs (desired geometry, applied frames, counted outcomes).
-//! No live AX, no taps, no Spaces, no desktop effects.
+//! [`tiler_macos::classifier`] and scripts them into the owning worker's
+//! poll inbox — the same route the live backend uses. That single owner
+//! publishes every read and pairs its completed native attempts with the
+//! freshly read owner facts, so tests assert actual core outputs (desired
+//! geometry, applied frames, counted outcomes). No live AX, no taps, no
+//! Spaces, no desktop effects.
 //!
-//! Fixture contract (mirrors `runtime_phase1.rs`): the fake backend's
-//! `snapshot()` always fails honestly, so the worker never publishes and the
-//! test owns the whole per-app sequence space starting at 1. Positive waits
-//! ride the fake's applied-record condvar (the record itself is the proof,
-//! no polling); negative assertions first fence causally with
-//! `wait_app_settled_for_test` (worker drain-through plus engine tails for
-//! every relevant batch) and then assert immediate absence: nothing
-//! outstanding can arrive late, so no quiet-time poll is needed.
+//! Fixture contract: the fake owns one scripted native world per app. Every
+//! poll returns the scripted classifier facts with the frames the app
+//! actually keeps after landed setters (native clamps and exogenous moves
+//! included), so a post-write observation is a real read, never a replay of
+//! the pre-write shape. Positive waits ride the fake's applied-record
+//! condvar (the record itself is the proof, no polling); every scripted read
+//! is fenced with `wait_app_settled_for_test` (worker drain-through plus
+//! engine tails for every relevant batch, including attempts awaiting fresh
+//! facts); negative assertions assert immediate absence after that same
+//! fence: nothing outstanding can arrive late, so no quiet-time poll is
+//! needed.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,16 +33,15 @@ use tiler_macos::classifier::{
 };
 use tiler_macos::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
 use tiler_macos::runtime::{
-    AxCompletion, FrameCommand, ObservedWindow, Runtime, RuntimeConfig, RuntimeHandle,
-    ScopedBackendSnapshot, ScopedObservation, ScopedWindowMeta, ShutdownOutcome, SubmitOutcome,
-    TopologyMode, WindowSizeHints,
+    AxCompletion, FocusEvidence, FrameCommand, ObservedWindow, Runtime, RuntimeConfig,
+    RuntimeHandle, ScopedBackendSnapshot, ScopedWindowMeta, ShutdownOutcome, TopologyMode,
+    WindowSizeHints,
 };
 use tiler_macos::runtime_backend::{AxBackend, AxBackendFactory, EffectHook, NativeInputStub};
 use tiler_macos::runtime_types::ExcludedOmission;
 use tiler_macos::topology;
 
 const APP_A: u32 = 1001;
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // -- Lean fakes ---------------------------------------------------------------
@@ -53,8 +57,8 @@ struct Applied {
 struct FakeState {
     applied: Vec<Applied>,
     /// Native AX frame retained per window: a successful setter call leaves
-    /// the frame the app owns, so later reads report it instead of the
-    /// pre-write shape the test declared (see [`observed_windows`]).
+    /// the frame the app owns, so every later read reports it instead of the
+    /// pre-write shape the test declared.
     frames: BTreeMap<u32, (i32, i32, i32, i32)>,
     /// Modelled app height ceilings per window: the app's own toolkit limit
     /// narrows every taller request to this height (a native clamp, reported
@@ -68,6 +72,13 @@ struct FakeState {
     /// Worker-bound (current) topology revision, stamped on every polled
     /// snapshot so the engine's revision fence matches.
     bound: Option<u64>,
+    /// Last scripted owner world (classifier facts) consumed from the
+    /// inbox. Every poll reads this world, so a post-write observation is a
+    /// fresh native read rather than a replay of the pre-write submission.
+    scripted: Option<ScopedBackendSnapshot>,
+    /// Scripted reads consumed by the owning worker, in send order: the
+    /// test's causal fence that one scripted read reached the owner.
+    scripts_consumed: u64,
 }
 
 struct FakeFactory {
@@ -87,6 +98,30 @@ impl AxBackendFactory for FakeFactory {
 struct FakeBackend {
     state: Arc<(Mutex<FakeState>, Condvar)>,
     poll_rx: Option<mpsc::Receiver<Result<ScopedBackendSnapshot, String>>>,
+}
+
+impl FakeBackend {
+    /// Read the scripted world the way the app's own toolkit would report
+    /// it: every landed setter (or modelled native clamp) is the frame the
+    /// window keeps, so the read is post-write truth. `None` until the test
+    /// scripts a world, never a fabricated empty observation.
+    fn current_read(&self) -> Option<ScopedBackendSnapshot> {
+        let (lock, _) = &*self.state;
+        let state = lock.lock().expect("mutex");
+        let mut snapshot = state.scripted.clone()?;
+        for window in &mut snapshot.windows {
+            if let Some(&(x, y, w, h)) = state.frames.get(&window.wid) {
+                window.x = x;
+                window.y = y;
+                window.w = w;
+                window.h = h;
+            }
+        }
+        if let Some(revision) = state.bound {
+            snapshot.revision = revision;
+        }
+        Some(snapshot)
+    }
 }
 
 impl AxBackend for FakeBackend {
@@ -118,9 +153,14 @@ impl AxBackend for FakeBackend {
     }
 
     fn snapshot(&mut self) -> Result<Vec<ObservedWindow>, String> {
-        // Honest failure keeps the manual sequence space exclusive to the
-        // test (see module docs); retained engine state is preserved.
-        Err("fake snapshot not configured".to_owned())
+        // Legacy unscoped path: this fixture is native-scoped (the live
+        // route), so it fails honestly instead of publishing a partial read.
+        Err("fake unscoped snapshot not configured".to_owned())
+    }
+
+    fn snapshot_scoped(&mut self) -> Result<ScopedBackendSnapshot, String> {
+        self.current_read()
+            .ok_or_else(|| "fake snapshot not configured".to_owned())
     }
 
     fn bind_effect_hook(&mut self, hook: &EffectHook) {
@@ -134,36 +174,44 @@ impl AxBackend for FakeBackend {
         if stop.load(Ordering::SeqCst) {
             return None;
         }
-        let (lock, _) = &*self.state;
-        let bound = lock.lock().expect("mutex").bound;
-        // Wake-driven: returns immediately on send; the bound only caps stop
-        // latency. A correct backend stamps the revision it read under.
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(result) => Some(result.map(|mut snapshot| {
-                if let Some(revision) = bound {
-                    snapshot.revision = revision;
+        match rx.try_recv() {
+            Ok(Ok(snapshot)) => {
+                let (lock, wake) = &*self.state;
+                {
+                    let mut state = lock.lock().expect("mutex");
+                    state.scripted = Some(snapshot);
+                    state.scripts_consumed += 1;
                 }
-                snapshot
-            })),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // The consumption record itself wakes the test's fence.
+                wake.notify_all();
+            }
+            Ok(Err(reason)) => return Some(Err(reason)),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
                 self.poll_rx = None;
-                None
+                return None;
             }
         }
+        // Every poll is a read of the current native world, so the owner
+        // pairs buffered attempts with post-write owner facts; unchanged
+        // worlds dedup in staging instead of republishing.
+        self.current_read().map(Ok)
     }
 }
 
 struct Fixture {
     handle: RuntimeHandle,
     state: Arc<(Mutex<FakeState>, Condvar)>,
-    /// Published native topology revision every manual observation fences
-    /// against (one display, Spaces 11+12).
-    revision: u64,
+    /// The owning worker's scripted read lane (installed before launch).
+    observations: mpsc::Sender<Result<ScopedBackendSnapshot, String>>,
 }
 
 fn start(config: RuntimeConfig) -> Fixture {
     let state = Arc::new((Mutex::new(FakeState::default()), Condvar::new()));
+    // The inbox must exist before the worker is created: `launch_app` takes
+    // it at backend creation, exactly like the live adapter.
+    let (observations, rx) = mpsc::channel::<Result<ScopedBackendSnapshot, String>>();
+    state.0.lock().expect("mutex").inboxes.insert(APP_A, rx);
     let handle = Runtime::start(
         RuntimeConfig {
             topology_mode: TopologyMode::Native,
@@ -175,14 +223,13 @@ fn start(config: RuntimeConfig) -> Fixture {
         Arc::new(NativeInputStub),
     )
     .expect("runtime starts offline");
-    // Manual observations carry no Space membership; the native topology
-    // supplies the single 1920x1080 scope the class cases tile into (the
-    // same display their synthetic frames already name).
-    let revision = handle.update_topology_with(single_display_snapshot(), &user_space);
+    // The native topology supplies the single 1920x1080 scope the class
+    // cases tile into (the same display their synthetic frames name).
+    handle.update_topology_with(single_display_snapshot(), &user_space);
     Fixture {
         handle,
         state,
-        revision,
+        observations,
     }
 }
 
@@ -277,27 +324,8 @@ fn partial_zero_hints() -> WindowSizeHints {
     }
 }
 
-/// Read the frame retained by a setter or changed by [`move_native`].
-/// A window without either kind of update keeps its classifier frame.
-fn observed_windows(fixture: &Fixture, items: &[ClassifiedWindow]) -> Vec<ObservedWindow> {
-    let state = fixture.state.0.lock().expect("mutex");
-    items
-        .iter()
-        .filter_map(ClassifiedWindow::to_observed)
-        .map(|mut window| {
-            if let Some(&(x, y, w, h)) = state.frames.get(&window.wid) {
-                window.x = x;
-                window.y = y;
-                window.w = w;
-                window.h = h;
-            }
-            window
-        })
-        .collect()
-}
-
 /// Model a genuine exogenous native frame change (the user or the app moved
-/// the window): later reports read this frame back instead of the retained
+/// the window): later reads report this frame instead of the retained
 /// setter frame.
 fn move_native(fixture: &Fixture, wid: u32, rect: (i32, i32, i32, i32)) {
     fixture
@@ -386,8 +414,14 @@ fn wait_completions(fixture: &Fixture, token: &str, count: u64) {
     );
 }
 
-fn submit(fixture: &Fixture, pid: u32, generation: u64, seq: u64, items: &[ClassifiedWindow]) {
-    submit_focused(fixture, pid, generation, seq, items, None);
+/// Script one classifier-shaped owner read into the owning worker (the
+/// single sequence space, exactly like the live backend's poll): the fake
+/// answers the worker's next poll with these facts plus the native frames
+/// the app actually keeps, so any buffered attempt is paired with fresh
+/// owner truth. Returns only once the worker consumed the script, published
+/// it, and settled every attempt tail through the engine.
+fn submit(fixture: &Fixture, pid: u32, generation: u64, items: &[ClassifiedWindow]) {
+    submit_omitted(fixture, pid, generation, items, None, None);
 }
 
 /// Focus-carrying variant. A sole-window restore must name the restored
@@ -398,147 +432,116 @@ fn submit_focused(
     fixture: &Fixture,
     pid: u32,
     generation: u64,
-    seq: u64,
     items: &[ClassifiedWindow],
     focused_wid: Option<u32>,
 ) {
-    let observed: Vec<ObservedWindow> = observed_windows(fixture, items);
-    // Native topology: manual observations are scoped snapshots homed by
-    // exact Space membership (11), with neutral truthful metadata and the
-    // same agreeing global-focus legs the classifier fixtures attest.
-    let (frontmost_pid, ax_focus) = match focused_wid {
-        Some(wid) => (Some(pid), Some((pid, Some(wid)))),
-        None => (None, None),
-    };
-    let mut cg_owner_wids: Vec<u32> = observed.iter().map(|w| w.wid).collect();
-    cg_owner_wids.sort_unstable();
-    cg_owner_wids.dedup();
-    let meta: Vec<ScopedWindowMeta> = items
-        .iter()
-        .filter(|item| item.to_observed().is_some())
-        .map(|item| {
-            // The classifier's own float origin rides back as the exact
-            // native fact that caused it: the scoped route re-derives the
-            // exception core-side from facts, never from a synthetic flag.
-            let (role, subrole, modal) = match item.disposition {
-                Disposition::Float(FloatReason::Sheet) => (
-                    Some(ROLE_SHEET.to_owned()),
-                    Some(SUBROLE_FLOATING.to_owned()),
-                    Some(false),
-                ),
-                Disposition::Float(FloatReason::DialogSubrole) => (
-                    Some(tiler_macos::classifier::ROLE_WINDOW.to_owned()),
-                    Some(SUBROLE_DIALOG.to_owned()),
-                    Some(false),
-                ),
-                Disposition::Float(FloatReason::Modal) => (
-                    Some(tiler_macos::classifier::ROLE_WINDOW.to_owned()),
-                    Some(tiler_macos::classifier::SUBROLE_STANDARD.to_owned()),
-                    Some(true),
-                ),
-                _ => (
-                    Some(tiler_macos::classifier::ROLE_WINDOW.to_owned()),
-                    Some(tiler_macos::classifier::SUBROLE_STANDARD.to_owned()),
-                    Some(false),
-                ),
-            };
-            ScopedWindowMeta {
-                wid: item.wid,
-                spaces: vec![11],
-                fullscreen: item.fullscreen,
-                minimized: false,
-                hidden: false,
-                role,
-                subrole,
-                modal,
-                resizable: Some(true),
-                layer: Some(0),
-                app_id: Some("com.example.app".to_owned()),
-                activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
-            }
-        })
-        .collect();
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(ScopedObservation {
-            pid,
-            generation,
-            seq,
-            windows: observed,
-            focused_wid,
-            revision: fixture.revision,
-            frontmost_pid,
-            ax_focus,
-            cg_owned: focused_wid.is_some(),
-            meta,
-            cg_complete: true,
-            cg_owner_wids,
-        }),
-        SubmitOutcome::Accepted
-    );
+    submit_omitted(fixture, pid, generation, items, None, focused_wid);
+}
+
+/// Omitted-window variant: the classifier's truthful exclusion rides with
+/// its retained meta row, so minimize and hidden-app evidence reach the
+/// engine as real native facts (never a synthetic absence or close).
+fn submit_omitted(
+    fixture: &Fixture,
+    pid: u32,
+    generation: u64,
+    items: &[ClassifiedWindow],
+    omitted: Option<(&ClassifiedWindow, ExcludeReason)>,
+    focused_wid: Option<u32>,
+) {
+    if let Some(wid) = focused_wid {
+        fixture.handle.update_focus_evidence(FocusEvidence {
+            frontmost_pid: Some(pid),
+            frontmost_bundle: None,
+            ax_focus: Some((pid, Some(wid))),
+        });
+    }
+    let consumed = fixture.state.0.lock().expect("mutex").scripts_consumed;
+    fixture
+        .observations
+        .send(Ok(scoped_snapshot(pid, items, omitted, focused_wid)))
+        .expect("observation inbox");
+    // Causal intake fence: the worker has taken this scripted read (the
+    // count is recorded inside the poll, before it stages or publishes).
+    wait_scripted(fixture, consumed + 1);
+    // Publish + pairing + engine tails: a real attempt can never be left
+    // buffered here (it would keep the worker unsettled).
     assert!(
-        fixture.handle.flush(FLUSH_TIMEOUT),
-        "engine flush timed out"
+        fixture
+            .handle
+            .wait_app_settled_for_test(pid, generation, WAIT_TIMEOUT),
+        "worker did not settle after a scripted observation"
     );
 }
 
-/// Install the production autonomous-observation route for one pid: the
-/// owning worker polls this inbox and publishes every snapshot through the
-/// same scoped ingestion the live backend uses, classifier exclusions
-/// included. Must be called before launch (the worker takes it at creation).
-fn backend_observations(
-    fixture: &Fixture,
-    pid: u32,
-) -> mpsc::Sender<Result<ScopedBackendSnapshot, String>> {
-    let (tx, rx) = mpsc::channel::<Result<ScopedBackendSnapshot, String>>();
-    fixture
-        .state
-        .0
-        .lock()
-        .expect("mutex")
-        .inboxes
-        .insert(pid, rx);
-    tx
+/// Park until the owning worker consumed `count` scripted reads in total
+/// (the fake's own record is the proof; the condition parks on its wake,
+/// never a poll).
+fn wait_scripted(fixture: &Fixture, count: u64) {
+    let (lock, wake) = &*fixture.state;
+    let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+    let mut guard = lock.lock().expect("mutex");
+    loop {
+        if guard.scripts_consumed >= count {
+            return;
+        }
+        let now = std::time::Instant::now();
+        assert!(
+            now < deadline,
+            "worker never consumed scripted read #{count}: {} consumed",
+            guard.scripts_consumed
+        );
+        guard = wake
+            .wait_timeout_while(guard, deadline - now, |state| {
+                state.scripts_consumed < count
+            })
+            .expect("mutex")
+            .0;
+    }
 }
 
 /// One production-shaped scoped snapshot: `live` windows are observed and
-/// `minimized` rides the classifier's omission with its truthful
-/// `ExcludeReason::Minimized` fact plus a retained meta row (the adapter
-/// mints the D23 minimized record from exactly that pair). Every window is
-/// CG-owned, minimized ones included.
+/// `omitted` rides the classifier's truthful reason plus its retained meta
+/// row (the adapter mints the D23 minimized record and the hidden lane from
+/// exactly those facts). Every window is CG-owned, omitted ones included.
 fn scoped_snapshot(
+    pid: u32,
     live: &[ClassifiedWindow],
-    minimized: Option<&ClassifiedWindow>,
+    omitted: Option<(&ClassifiedWindow, ExcludeReason)>,
+    focused_wid: Option<u32>,
 ) -> ScopedBackendSnapshot {
     let windows: Vec<ObservedWindow> = live
         .iter()
         .filter_map(ClassifiedWindow::to_observed)
         .collect();
-    let excluded_reasons: Vec<ExcludedOmission> = minimized
-        .map(|item| ExcludedOmission {
+    let excluded_reasons: Vec<ExcludedOmission> = omitted
+        .map(|(item, reason)| ExcludedOmission {
             wid: item.wid,
-            reason: ExcludeReason::Minimized,
+            reason,
         })
         .into_iter()
         .collect();
     let mut meta: Vec<ScopedWindowMeta> = live
         .iter()
-        .map(|item| meta_row(item, false))
-        .chain(minimized.map(|item| meta_row(item, true)))
+        .filter(|item| item.to_observed().is_some())
+        .map(|item| meta_row(item, None))
+        .chain(omitted.map(|(item, reason)| meta_row(item, Some(reason))))
         .collect();
     meta.sort_by_key(|row| row.wid);
     let mut cg_owner_wids: Vec<u32> = live
         .iter()
+        .filter(|item| item.to_observed().is_some())
         .map(|item| item.wid)
-        .chain(minimized.map(|item| item.wid))
+        .chain(omitted.map(|(item, _)| item.wid))
         .collect();
     cg_owner_wids.sort_unstable();
     cg_owner_wids.dedup();
     ScopedBackendSnapshot {
         windows,
-        focused_wid: None,
-        focus_cg_owned: false,
+        focused_wid,
+        focus_cg_owned: focused_wid.is_some(),
         focus_evidence: None,
-        sys_focus: None,
+        sys_focus: focused_wid.map(|wid| (pid, Some(wid))),
         global_focus: None,
         excluded: excluded_reasons.len(),
         excluded_reasons,
@@ -550,16 +553,25 @@ fn scoped_snapshot(
     }
 }
 
-fn meta_row(item: &ClassifiedWindow, minimized: bool) -> ScopedWindowMeta {
+fn meta_row(item: &ClassifiedWindow, omitted: Option<ExcludeReason>) -> ScopedWindowMeta {
+    // The classifier's own exception origin rides back as the exact native
+    // fact that caused it: the scoped route re-derives the exception
+    // core-side from raw facts, never from a synthetic flag.
+    let (role, subrole, modal) = match item.disposition {
+        Disposition::Float(FloatReason::Sheet) => (ROLE_SHEET, SUBROLE_FLOATING, false),
+        Disposition::Float(FloatReason::DialogSubrole) => (ROLE_WINDOW, SUBROLE_DIALOG, false),
+        Disposition::Float(FloatReason::Modal) => (ROLE_WINDOW, SUBROLE_STANDARD, true),
+        _ => (ROLE_WINDOW, SUBROLE_STANDARD, false),
+    };
     ScopedWindowMeta {
         wid: item.wid,
         spaces: vec![11],
         fullscreen: item.fullscreen,
-        minimized,
-        hidden: false,
-        role: Some(ROLE_WINDOW.to_owned()),
-        subrole: Some(SUBROLE_STANDARD.to_owned()),
-        modal: Some(false),
+        minimized: omitted == Some(ExcludeReason::Minimized),
+        hidden: omitted == Some(ExcludeReason::HiddenApp),
+        role: Some(role.to_owned()),
+        subrole: Some(subrole.to_owned()),
+        modal: Some(modal),
         resizable: Some(true),
         layer: Some(0),
         app_id: Some("com.example.app".to_owned()),
@@ -576,6 +588,13 @@ fn desired_names(fixture: &Fixture) -> Vec<String> {
         .collect();
     names.sort_unstable();
     names
+}
+
+/// Core-side proof that a fresh (non-deduped) owner observation was
+/// published by the owning worker: every changed scoped snapshot must
+/// reach the engine, while equal no-feedback reads stay dropped.
+fn published_observations(fixture: &Fixture) -> u64 {
+    fixture.handle.diagnostics().observations_published
 }
 
 fn desired_rect(fixture: &Fixture, window: &str) -> Option<(i32, i32, i32, i32)> {
@@ -650,7 +669,6 @@ fn normal_tiles_and_sheet_floats_without_writes_or_reflow() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[tile(11, 0, 0, 960, 1080), tile(12, 960, 0, 960, 1080)],
     );
     assert_eq!(desired_names(&fixture), vec!["1001_11", "1001_12"]);
@@ -677,7 +695,6 @@ fn normal_tiles_and_sheet_floats_without_writes_or_reflow() {
         &fixture,
         APP_A,
         generation,
-        2,
         &[
             tile(11, 0, 0, 960, 1080),
             tile(12, 960, 0, 960, 1080),
@@ -717,7 +734,6 @@ fn dialog_subrole_floats_without_sibling_allocation() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[tile(11, 0, 0, 1920, 1080), dialog],
     );
     // The lone tile keeps the whole domain; the dialog is membership only.
@@ -734,40 +750,38 @@ fn fixed_hints_float_automatic_under_both_axes() {
 
     // Seed the domain with an ordinary tile first: arrivals then classify
     // through convergence (the realistic launch-into-live-session flow).
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        1,
-        &[tile(12, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(12, 0, 0, 1920, 1080)]);
     assert_eq!(desired_names(&fixture), vec!["1001_12"]);
     wait_applied(&fixture, "1001_12");
     drain_applied(&fixture);
 
     // Fixed-size arrival floats automatic (membership only, D8): the
     // ordinary sibling tiles alone and the fixed window takes no write.
+    let published = published_observations(&fixture);
     submit(
         &fixture,
         APP_A,
         generation,
-        2,
         &[
             fixed_tile(11, 0, 0, 640, 480, fixed_hints()),
             tile(12, 0, 0, 960, 1080),
         ],
     );
+    assert!(
+        published_observations(&fixture) > published,
+        "the fixed-floater arrival reached core as a fresh observation"
+    );
     assert_eq!(desired_names(&fixture), vec!["1001_12"]);
-    wait_applied(&fixture, "1001_12");
+    // The lone tile keeps its allocation: the fixed floater takes no write,
+    // and the settled sibling is never rewritten redundantly.
+    assert_no_applied(&fixture, "1001_12");
     assert_no_applied(&fixture, "1001_11");
-    drain_applied(&fixture);
 
     // G-05 partial-zero is NOT fixed under both-axes: it tiles normally.
     submit(
         &fixture,
         APP_A,
         generation,
-        3,
         &[
             fixed_tile(11, 0, 0, 640, 480, fixed_hints()),
             tile(12, 0, 0, 960, 1080),
@@ -798,30 +812,30 @@ fn partial_zero_floats_automatic_under_either_axis() {
     });
     let generation = fixture.handle.launch_app(APP_A).expect("launch");
 
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        1,
-        &[tile(12, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(12, 0, 0, 1920, 1080)]);
     assert_eq!(desired_names(&fixture), vec!["1001_12"]);
     wait_applied(&fixture, "1001_12");
     drain_applied(&fixture);
 
     // The genuinely fixed nonzero axis pins under either-axis-fixed.
+    let published = published_observations(&fixture);
     submit(
         &fixture,
         APP_A,
         generation,
-        2,
         &[
             fixed_tile(13, 0, 0, 640, 100, partial_zero_hints()),
             tile(12, 0, 0, 960, 1080),
         ],
     );
+    assert!(
+        published_observations(&fixture) > published,
+        "the pinned floater arrival reached core as a fresh observation"
+    );
     assert_eq!(desired_names(&fixture), vec!["1001_12"]);
-    wait_applied(&fixture, "1001_12");
+    // The retained tile keeps its allocation: the pinned floater takes no
+    // write, and the settled sibling is never rewritten redundantly.
+    assert_no_applied(&fixture, "1001_12");
     assert_no_applied(&fixture, "1001_13");
     shutdown_clean(&fixture);
 }
@@ -847,7 +861,6 @@ fn unsettable_unhinted_ghostty_window_tiles_normally() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[unsettable, tile(12, 960, 0, 960, 1080)],
     );
     assert_eq!(desired_names(&fixture), vec!["1001_11", "1001_12"]);
@@ -877,13 +890,7 @@ fn live_born_fullscreen_arrival_holds_on_seeded_domain() {
     };
     // Seed the domain first: born arrivals hold through convergence on the
     // live session (a game launching into a live desktop, not into a void).
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        1,
-        &[tile(10, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(10, 0, 0, 1920, 1080)]);
     assert_eq!(desired_names(&fixture), vec!["1001_10"]);
     wait_applied(&fixture, "1001_10");
     drain_applied(&fixture);
@@ -893,13 +900,11 @@ fn live_born_fullscreen_arrival_holds_on_seeded_domain() {
         &fixture,
         APP_A,
         generation,
-        2,
         &[tile(10, 0, 0, 1920, 1080), born(21)],
     );
     assert_eq!(desired_names(&fixture), vec!["1001_10"]);
-    wait_applied(&fixture, "1001_10");
+    assert_no_applied(&fixture, "1001_10");
     assert_no_applied(&fixture, "1001_21");
-    drain_applied(&fixture);
 
     // First exit with current fixed hints floats automatic; a second born
     // arrival in the same observation still holds.
@@ -908,7 +913,6 @@ fn live_born_fullscreen_arrival_holds_on_seeded_domain() {
         &fixture,
         APP_A,
         generation,
-        3,
         &[tile(10, 0, 0, 1920, 1080), exited_fixed.clone(), born(22)],
     );
     assert_eq!(
@@ -916,17 +920,15 @@ fn live_born_fullscreen_arrival_holds_on_seeded_domain() {
         vec!["1001_10"],
         "fixed first exit floats, second born holds"
     );
-    wait_applied(&fixture, "1001_10");
+    assert_no_applied(&fixture, "1001_10");
     assert_no_applied(&fixture, "1001_21");
     assert_no_applied(&fixture, "1001_22");
-    drain_applied(&fixture);
 
     // A hintless first exit tiles outright.
     submit(
         &fixture,
         APP_A,
         generation,
-        4,
         &[
             tile(10, 0, 0, 1920, 1080),
             exited_fixed,
@@ -944,19 +946,16 @@ fn retained_fullscreen_keeps_slot_without_writes() {
     let fixture = start(RuntimeConfig::default());
     let generation = fixture.handle.launch_app(APP_A).expect("launch");
 
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        1,
-        &[tile(11, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(11, 0, 0, 1920, 1080)]);
     assert_eq!(desired_names(&fixture), vec!["1001_11"]);
     let first = wait_applied(&fixture, "1001_11");
     drain_applied(&fixture);
 
     // The retained tile goes native fullscreen: membership (slot) is kept
-    // while the emission filter withholds every geometry write.
+    // while the emission filter withholds every geometry write. The overlay
+    // is a real native move (the window server owns the fullscreen frame),
+    // so the later exit has a genuine frame to restore.
+    move_native(&fixture, 11, (0, 0, 1920, 1080));
     let overlay = classify_window(
         frame(11, 0, 0, 1920, 1080),
         &AxFacts {
@@ -967,7 +966,7 @@ fn retained_fullscreen_keeps_slot_without_writes() {
         &AppFacts::regular(),
     );
     assert_eq!(overlay.disposition, Disposition::Fullscreen);
-    submit(&fixture, APP_A, generation, 2, &[overlay]);
+    submit(&fixture, APP_A, generation, &[overlay]);
     let diagnostics = fixture.handle.diagnostics();
     assert!(
         diagnostics.frames_overlay_skipped >= 1,
@@ -981,13 +980,7 @@ fn retained_fullscreen_keeps_slot_without_writes() {
     assert_no_applied(&fixture, "1001_11");
 
     // Exit returns to the kept slot with the same geometry.
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        3,
-        &[tile(11, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(11, 0, 0, 1920, 1080)]);
     assert_eq!(desired_names(&fixture), vec!["1001_11"]);
     let second = wait_applied(&fixture, "1001_11");
     assert_eq!(second.rect, first.rect, "exit restores the kept slot");
@@ -1004,12 +997,12 @@ fn minimized_window_leaves_layout_and_rejoins_on_restore() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[tile(11, 0, 0, 960, 1080), tile(12, 960, 0, 960, 1080)],
     );
     wait_applied(&fixture, "1001_11");
     wait_applied(&fixture, "1001_12");
-    let two_up = desired_rect(&fixture, "1001_12").expect("tile planned");
+    let birth_11 = desired_rect(&fixture, "1001_11").expect("tile planned");
+    let birth_12 = desired_rect(&fixture, "1001_12").expect("tile planned");
     drain_applied(&fixture);
 
     // Minimized windows are omitted from the submission (classifier
@@ -1026,30 +1019,33 @@ fn minimized_window_leaves_layout_and_rejoins_on_restore() {
     );
     assert!(matches!(minimized.disposition, Disposition::Excluded(_)));
     assert!(minimized.to_observed().is_none());
-    submit(
+    submit_omitted(
         &fixture,
         APP_A,
         generation,
-        2,
         &[tile(12, 960, 0, 960, 1080)],
+        Some((&minimized, ExcludeReason::Minimized)),
+        None,
     );
     assert_eq!(desired_names(&fixture), vec!["1001_12"]);
     assert_ne!(
         desired_rect(&fixture, "1001_12"),
-        Some(two_up),
+        Some(birth_12),
         "survivor reflows into the released allocation"
     );
 
-    // Restore rejoins (D23 slot) instead of vanishing or duplicating.
+    // Restore rejoins (D23 slot) instead of vanishing or duplicating. The
+    // app kept its native frame while minimized, so rejoining needs no
+    // write: plan truth must name the exact stored rects.
     submit(
         &fixture,
         APP_A,
         generation,
-        3,
         &[tile(11, 0, 0, 960, 1080), tile(12, 960, 0, 960, 1080)],
     );
     assert_eq!(desired_names(&fixture), vec!["1001_11", "1001_12"]);
-    wait_applied(&fixture, "1001_11");
+    assert_eq!(desired_rect(&fixture, "1001_11"), Some(birth_11));
+    assert_eq!(desired_rect(&fixture, "1001_12"), Some(birth_12));
     shutdown_clean(&fixture);
 }
 
@@ -1058,13 +1054,7 @@ fn hidden_app_windows_leave_layout_and_recover() {
     let fixture = start(RuntimeConfig::default());
     let generation = fixture.handle.launch_app(APP_A).expect("launch");
 
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        1,
-        &[tile(11, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(11, 0, 0, 1920, 1080)]);
     wait_applied(&fixture, "1001_11");
     drain_applied(&fixture);
 
@@ -1080,7 +1070,14 @@ fn hidden_app_windows_leave_layout_and_recover() {
         },
     );
     assert!(matches!(hidden.disposition, Disposition::Excluded(_)));
-    submit(&fixture, APP_A, generation, 2, &[]);
+    submit_omitted(
+        &fixture,
+        APP_A,
+        generation,
+        &[],
+        Some((&hidden, ExcludeReason::HiddenApp)),
+        None,
+    );
     assert!(desired_names(&fixture).is_empty());
     assert_no_applied(&fixture, "1001_11");
 
@@ -1088,12 +1085,13 @@ fn hidden_app_windows_leave_layout_and_recover() {
         &fixture,
         APP_A,
         generation,
-        3,
         &[tile(11, 0, 0, 1920, 1080)],
         Some(11),
     );
     assert_eq!(desired_names(&fixture), vec!["1001_11"]);
-    wait_applied(&fixture, "1001_11");
+    // The app kept its native frame while hidden, so the rejoin is
+    // redundant: the window returns to plan truth with no churn write.
+    assert_no_applied(&fixture, "1001_11");
     shutdown_clean(&fixture);
 }
 
@@ -1114,17 +1112,11 @@ fn retired_exception_only_domain_reseeds_cleanly() {
         &CgFacts::normal(),
         &AppFacts::regular(),
     );
-    submit(&fixture, APP_A, generation, 1, &[sheet]);
+    submit(&fixture, APP_A, generation, &[sheet]);
     assert!(desired_names(&fixture).is_empty());
-    submit(&fixture, APP_A, generation, 2, &[]);
+    submit(&fixture, APP_A, generation, &[]);
     assert!(desired_names(&fixture).is_empty());
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        3,
-        &[tile(11, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(11, 0, 0, 1920, 1080)]);
     assert_eq!(desired_names(&fixture), vec!["1001_11"]);
     wait_applied(&fixture, "1001_11");
     shutdown_clean(&fixture);
@@ -1156,7 +1148,7 @@ fn cold_born_fullscreen_only_holds_slotless() {
         &CgFacts::normal(),
         &AppFacts::regular(),
     );
-    submit(&fixture, APP_A, generation, 1, &[born]);
+    submit(&fixture, APP_A, generation, &[born]);
     assert!(
         desired_names(&fixture).is_empty(),
         "cold born holds slotless"
@@ -1175,7 +1167,6 @@ fn cold_born_fullscreen_only_holds_slotless() {
         &fixture,
         APP_A,
         generation,
-        2,
         &[tile(21, 0, 0, 1920, 1080)],
         Some(21),
     );
@@ -1194,7 +1185,7 @@ fn cold_born_fullscreen_only_holds_slotless() {
         &CgFacts::normal(),
         &AppFacts::regular(),
     );
-    submit(&fixture, APP_A, generation, 3, &[overlay]);
+    submit(&fixture, APP_A, generation, &[overlay]);
     assert_eq!(desired_names(&fixture), vec!["1001_21"]);
     assert!(
         fixture.handle.diagnostics().frames_overlay_skipped >= 1,
@@ -1215,7 +1206,6 @@ fn cold_fixed_only_floats_automatic() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[fixed_tile(11, 0, 0, 640, 480, fixed_hints())],
     );
     assert_eq!(
@@ -1233,7 +1223,7 @@ fn cold_fixed_only_floats_automatic() {
 
     // D2: hint loss on the retained automatic never reclassifies — it stays
     // floating with its origin instead of tiling.
-    submit(&fixture, APP_A, generation, 2, &[tile(11, 0, 0, 640, 480)]);
+    submit(&fixture, APP_A, generation, &[tile(11, 0, 0, 640, 480)]);
     assert_eq!(
         desired_names(&fixture),
         Vec::<String>::new(),
@@ -1254,7 +1244,6 @@ fn cold_mixed_fixed_and_tile_first_observation() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[
             fixed_tile(11, 0, 0, 640, 480, fixed_hints()),
             tile(12, 0, 0, 960, 1080),
@@ -1283,7 +1272,6 @@ fn two_tile_retained_fullscreen_keeps_both_allocations() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[tile(10, 0, 0, 960, 1080), tile(11, 960, 0, 960, 1080)],
     );
     assert_eq!(desired_names(&fixture), vec!["1001_10", "1001_11"]);
@@ -1306,7 +1294,6 @@ fn two_tile_retained_fullscreen_keeps_both_allocations() {
         &fixture,
         APP_A,
         generation,
-        2,
         &[tile(10, 0, 0, 960, 1080), overlay],
     );
     assert_eq!(
@@ -1320,7 +1307,9 @@ fn two_tile_retained_fullscreen_keeps_both_allocations() {
         fixture.handle.diagnostics().frames_overlay_skipped >= 1,
         "overlay write withheld"
     );
-    wait_applied(&fixture, "1001_10");
+    // Neither reserved slot churns: the sibling keeps its allocation and
+    // the overlay member takes no write.
+    assert_no_applied(&fixture, "1001_10");
     assert_no_applied(&fixture, "1001_11");
     shutdown_clean(&fixture);
 }
@@ -1351,7 +1340,7 @@ fn fullscreen_exit_reclassifies_fresh_hints_not_birth_hints() {
         &CgFacts::normal(),
         &AppFacts::regular(),
     );
-    submit(&fixture, APP_A, generation, 1, &[born_fixed, born_plain]);
+    submit(&fixture, APP_A, generation, &[born_fixed, born_plain]);
     assert!(
         desired_names(&fixture).is_empty(),
         "both born arrivals hold (birth hints decide nothing)"
@@ -1366,7 +1355,6 @@ fn fullscreen_exit_reclassifies_fresh_hints_not_birth_hints() {
         &fixture,
         APP_A,
         generation,
-        2,
         &[
             tile(21, 0, 0, 1920, 1080),
             fixed_tile(22, 0, 0, 640, 480, fixed_hints()),
@@ -1409,7 +1397,7 @@ fn dialog_with_fullscreen_holds_truthful_without_writes() {
         observed.fullscreen,
         "fullscreen fact survives on dialog exceptions"
     );
-    submit(&fixture, APP_A, generation, 1, &[dialog_fs]);
+    submit(&fixture, APP_A, generation, &[dialog_fs]);
     assert!(
         desired_names(&fixture).is_empty(),
         "fullscreen dialog takes no allocation"
@@ -1433,7 +1421,7 @@ fn dialog_with_fullscreen_holds_truthful_without_writes() {
         &CgFacts::normal(),
         &AppFacts::regular(),
     );
-    submit(&fixture, APP_A, generation, 2, &[dialog]);
+    submit(&fixture, APP_A, generation, &[dialog]);
     assert!(desired_names(&fixture).is_empty());
     assert_no_applied(&fixture, "1001_13");
     drain_applied(&fixture);
@@ -1452,7 +1440,7 @@ fn dialog_with_fullscreen_holds_truthful_without_writes() {
     );
     let observed_again = dialog_fs_again.to_observed().expect("dialog submits");
     assert!(observed_again.floating && observed_again.fullscreen);
-    submit(&fixture, APP_A, generation, 3, &[dialog_fs_again]);
+    submit(&fixture, APP_A, generation, &[dialog_fs_again]);
     assert!(desired_names(&fixture).is_empty());
     assert_no_applied(&fixture, "1001_13");
     shutdown_clean(&fixture);
@@ -1486,7 +1474,6 @@ fn nonzero_layer_floating_panel_takes_no_allocation() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[tile(10, 0, 0, 1920, 1080), panel],
     );
     assert_eq!(desired_names(&fixture), vec!["1001_10"]);
@@ -1516,13 +1503,7 @@ fn one_point_native_clamp_holds_and_rearms_on_observed_change() {
     let clamped = (8, 8, 1904, 1063);
     hold_native_height(&fixture, 11, clamped.3);
 
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        1,
-        &[tile(11, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(11, 0, 0, 1920, 1080)]);
     assert_eq!(desired_rect(&fixture, "1001_11"), Some(desired));
     let first = wait_applied_count(&fixture, "1001_11", 1);
     assert_eq!(
@@ -1536,13 +1517,7 @@ fn one_point_native_clamp_holds_and_rearms_on_observed_change() {
     // The next report observes the frame the app kept: the completion is an
     // accepted-but-clamped write for this exact pair, so the rewrite is
     // withheld in the same report (desire stays intact as plan truth).
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        2,
-        &[tile(11, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(11, 0, 0, 1920, 1080)]);
     assert_eq!(
         desired_rect(&fixture, "1001_11"),
         Some(desired),
@@ -1575,7 +1550,6 @@ fn one_point_native_clamp_holds_and_rearms_on_observed_change() {
         &fixture,
         APP_A,
         generation,
-        3,
         &[tile(11, 0, 0, 1920, 1080), sheet.clone()],
     );
     assert_eq!(
@@ -1597,7 +1571,6 @@ fn one_point_native_clamp_holds_and_rearms_on_observed_change() {
         &fixture,
         APP_A,
         generation,
-        4,
         &[tile(11, 0, 0, 1920, 1080), sheet],
     );
     assert_eq!(
@@ -1627,7 +1600,6 @@ fn minimized_fullscreen_return_fresh_admits_on_exit() {
         &fixture,
         APP_A,
         generation,
-        1,
         &[
             tile(10, 0, 0, 640, 1080),
             tile(11, 640, 0, 640, 1080),
@@ -1644,13 +1616,25 @@ fn minimized_fullscreen_return_fresh_admits_on_exit() {
     let birth_11 = desired_rect(&fixture, "1001_11").expect("tile planned");
     drain_applied(&fixture);
 
-    // Minimized middle: omitted, slot stored, survivors reflow.
-    submit(
+    // Minimized middle: the classifier exclusion (never a synthetic
+    // absence) leaves membership, stores the D23 slot, and survivors reflow.
+    let minimized = classify_window(
+        frame(11, 640, 0, 640, 1080),
+        &AxFacts {
+            minimized: true,
+            ..AxFacts::standard()
+        },
+        &CgFacts::normal(),
+        &AppFacts::regular(),
+    );
+    assert!(matches!(minimized.disposition, Disposition::Excluded(_)));
+    submit_omitted(
         &fixture,
         APP_A,
         generation,
-        2,
         &[tile(10, 0, 0, 640, 1080), tile(12, 1280, 0, 640, 1080)],
+        Some((&minimized, ExcludeReason::Minimized)),
+        None,
     );
     assert_eq!(desired_names(&fixture), vec!["1001_10", "1001_12"]);
     let pair_10 = desired_rect(&fixture, "1001_10").expect("tile planned");
@@ -1671,7 +1655,6 @@ fn minimized_fullscreen_return_fresh_admits_on_exit() {
         &fixture,
         APP_A,
         generation,
-        3,
         &[
             tile(10, 0, 0, 640, 1080),
             returning_fs,
@@ -1698,7 +1681,6 @@ fn minimized_fullscreen_return_fresh_admits_on_exit() {
         &fixture,
         APP_A,
         generation,
-        4,
         &[
             tile(10, 0, 0, 640, 1080),
             tile(11, 640, 0, 640, 1080),
@@ -1726,23 +1708,20 @@ fn plain_minimize_restore_is_position_exact() {
     //
     // Driven through the production route: the backend reports the
     // minimized window as the classifier's omission with its truthful
-    // `ExcludeReason::Minimized` fact (the manual
-    // `submit_scoped_observation` leg always reports `excluded: 0`, so it
-    // cannot express a minimize at all). That fact is what mints the
+    // `ExcludeReason::Minimized` fact. That fact is what mints the
     // adapter's retained minimized record and, with it, the core's D23
     // restore slot.
     let fixture = start(RuntimeConfig::default());
-    let inbox = backend_observations(&fixture, APP_A);
-    let _generation = fixture.handle.launch_app(APP_A).expect("launch");
+    let generation = fixture.handle.launch_app(APP_A).expect("launch");
     let tile_10 = tile(10, 0, 0, 960, 1080);
     let tile_11 = tile(11, 960, 0, 960, 1080);
 
-    inbox
-        .send(Ok(scoped_snapshot(
-            &[tile_10.clone(), tile_11.clone()],
-            None,
-        )))
-        .expect("birth snapshot");
+    submit(
+        &fixture,
+        APP_A,
+        generation,
+        &[tile_10.clone(), tile_11.clone()],
+    );
     wait_applied(&fixture, "1001_10");
     wait_applied(&fixture, "1001_11");
     let birth_10 = desired_rect(&fixture, "1001_10").expect("tile planned");
@@ -1766,12 +1745,14 @@ fn plain_minimize_restore_is_position_exact() {
         minimized.to_observed().is_none(),
         "a minimized window publishes as an omission, not an observed tile"
     );
-    inbox
-        .send(Ok(scoped_snapshot(
-            std::slice::from_ref(&tile_10),
-            Some(&minimized),
-        )))
-        .expect("minimize snapshot");
+    submit_omitted(
+        &fixture,
+        APP_A,
+        generation,
+        std::slice::from_ref(&tile_10),
+        Some((&minimized, ExcludeReason::Minimized)),
+        None,
+    );
     let reflowed = wait_applied(&fixture, "1001_10");
     assert_ne!(
         reflowed.rect, birth_10,
@@ -1782,17 +1763,18 @@ fn plain_minimize_restore_is_position_exact() {
     drain_applied(&fixture);
 
     // Restore rejoins the stored D23 slot exactly: same rects as birth,
-    // not merely the same set of windows.
-    inbox
-        .send(Ok(scoped_snapshot(
-            &[tile_10.clone(), tile_11.clone()],
-            None,
-        )))
-        .expect("restore snapshot");
-    wait_applied(&fixture, "1001_11");
+    // not merely the same set of windows. The app kept its native frame
+    // while minimized, so the rejoin is redundant and writes nothing.
+    submit(
+        &fixture,
+        APP_A,
+        generation,
+        &[tile_10.clone(), tile_11.clone()],
+    );
     assert_eq!(desired_names(&fixture), vec!["1001_10", "1001_11"]);
     assert_eq!(desired_rect(&fixture, "1001_10"), Some(birth_10));
     assert_eq!(desired_rect(&fixture, "1001_11"), Some(birth_11));
+    assert_no_applied(&fixture, "1001_11");
     shutdown_clean(&fixture);
 }
 
@@ -1829,15 +1811,9 @@ fn own_bundle_accessory_and_prohibited_never_submit() {
     // an empty submission converges (no close report exists on this path).
     let fixture = start(RuntimeConfig::default());
     let generation = fixture.handle.launch_app(APP_A).expect("launch");
-    submit(
-        &fixture,
-        APP_A,
-        generation,
-        1,
-        &[tile(11, 0, 0, 1920, 1080)],
-    );
+    submit(&fixture, APP_A, generation, &[tile(11, 0, 0, 1920, 1080)]);
     wait_applied(&fixture, "1001_11");
-    submit(&fixture, APP_A, generation, 2, &[]);
+    submit(&fixture, APP_A, generation, &[]);
     assert!(desired_names(&fixture).is_empty());
     shutdown_clean(&fixture);
 }

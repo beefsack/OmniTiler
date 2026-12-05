@@ -9,10 +9,15 @@
 //! failure depended on admission order.
 //!
 //! Fakes drive the runtime through the native surface with the live leg's
-//! shape: sequential admits with the closer focused, worker applies,
-//! readback of the plan as truth, the closer reporting empty while alive,
-//! then staggered stale survivor re-reports. No live AX, no taps, no
-//! Spaces, no desktop effects.
+//! shape: a scripted host inventory is the single observation lane, each
+//! owning worker admits its window sequentially with the closer focused,
+//! applies the plan into the same inventory, and its post-write owner read
+//! returns that actual geometry (a clamped completion readback wins when
+//! attested) so attempted writes pair with fresh facts. The closer then
+//! reports empty while its app stays alive and frontmost, and the
+//! survivors re-report stale pre-close frames. No live AX, no taps, no
+//! Spaces, no desktop effects, no sleeps: every scripted change is followed
+//! by the owner's published read and a processing barrier.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
@@ -24,9 +29,9 @@ use std::time::Duration;
 
 use tiler_macos::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
 use tiler_macos::runtime::{
-    AxCompletion, FocusCommand, FrameCommand, ObservedWindow, Runtime, RuntimeConfig,
-    RuntimeHandle, ScopedObservation, ScopedWindowMeta, ShutdownOutcome, SubmitOutcome,
-    TopologyMode, WindowSizeHints,
+    AxCompletion, FocusCommand, FocusEvidence, FrameCommand, ObservedWindow, Runtime,
+    RuntimeConfig, RuntimeHandle, ScopedBackendSnapshot, ScopedWindowMeta, ShutdownOutcome,
+    TopologyMode, WindowSizeHints, window_id,
 };
 use tiler_macos::runtime_backend::RawKeyEvent;
 use tiler_macos::runtime_backend::{AxBackend, AxBackendFactory, InputSource, InputSourceFactory};
@@ -38,6 +43,199 @@ const APP_C: u32 = 1003;
 const FLUSH: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(5);
 
+// -- Scripted host inventory -------------------------------------------------
+
+/// The host inventory every fake owner snapshots from. It is the ONE
+/// observation lane: the test only mutates host state and each owning worker
+/// publishes its own monotonic read sequence (startup, scripted changes, and
+/// its own post-write reads). A per-app epoch makes each scripted mutation
+/// observable exactly once; frame writes update the inventory silently so
+/// only the writer's paired post-write read reports them.
+#[derive(Default)]
+struct HostScript {
+    state: Mutex<ScriptState>,
+}
+
+#[derive(Default)]
+struct ScriptState {
+    revision: u64,
+    windows: BTreeMap<u32, Vec<ScriptWindow>>,
+    /// Global selected focus as the host holds it. A mutation is a host
+    /// event for the apps whose local focus fact changed.
+    focus: Option<(u32, u32)>,
+    /// Per-app read generation consumed by exactly one owner poll.
+    epochs: BTreeMap<u32, u64>,
+}
+
+#[derive(Clone)]
+struct ScriptWindow {
+    window: ObservedWindow,
+    spaces: Vec<u64>,
+}
+
+impl HostScript {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn set_revision(&self, revision: u64) {
+        self.state.lock().expect("mutex").revision = revision;
+    }
+
+    fn add_window(&self, pid: u32, window: ObservedWindow, spaces: &[u64]) {
+        let mut state = self.state.lock().expect("mutex");
+        state.windows.entry(pid).or_default().push(ScriptWindow {
+            window,
+            spaces: spaces.to_vec(),
+        });
+        bump_epoch(&mut state, pid);
+    }
+
+    fn remove_window(&self, pid: u32, wid: u32) {
+        let mut state = self.state.lock().expect("mutex");
+        if let Some(windows) = state.windows.get_mut(&pid) {
+            windows.retain(|row| row.window.wid != wid);
+        }
+        if state.focus == Some((pid, wid)) {
+            // The focused window closed. The app itself stays alive and
+            // frontmost; its owner now proves windowless focus.
+            state.focus = None;
+        }
+        bump_epoch(&mut state, pid);
+    }
+
+    fn set_window_rect(&self, pid: u32, wid: u32, x: i32, y: i32, w: i32, h: i32) {
+        let mut state = self.state.lock().expect("mutex");
+        let row = state
+            .windows
+            .get_mut(&pid)
+            .and_then(|windows| windows.iter_mut().find(|row| row.window.wid == wid))
+            .unwrap_or_else(|| panic!("scripted window {pid}_{wid} is not hosted"));
+        row.window.x = x;
+        row.window.y = y;
+        row.window.w = w;
+        row.window.h = h;
+        bump_epoch(&mut state, pid);
+    }
+
+    fn set_focus(&self, focus: Option<(u32, u32)>) {
+        let mut state = self.state.lock().expect("mutex");
+        if state.focus == focus {
+            return;
+        }
+        let mut pids: BTreeSet<u32> = BTreeSet::new();
+        for (pid, _) in [state.focus, focus].into_iter().flatten() {
+            pids.insert(pid);
+        }
+        state.focus = focus;
+        for pid in pids {
+            bump_epoch(&mut state, pid);
+        }
+    }
+
+    /// Geometry the host actually holds. Frame writes land here before the
+    /// owner's post-write read, so this is what native truth reports — never
+    /// the desired plan.
+    fn actual_geometry(&self) -> BTreeMap<String, (i32, i32, i32, i32)> {
+        let state = self.state.lock().expect("mutex");
+        state
+            .windows
+            .iter()
+            .flat_map(|(pid, windows)| {
+                windows.iter().map(move |row| {
+                    (
+                        window_id(*pid, row.window.wid),
+                        (row.window.x, row.window.y, row.window.w, row.window.h),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn snapshot(&self, pid: u32) -> ScopedBackendSnapshot {
+        let state = self.state.lock().expect("mutex");
+        let windows = state.windows.get(&pid).cloned().unwrap_or_default();
+        let focused = state
+            .focus
+            .filter(|(fpid, fwid)| {
+                *fpid == pid && windows.iter().any(|row| row.window.wid == *fwid)
+            })
+            .map(|(_, wid)| wid);
+        let mut cg_owner_wids: Vec<u32> = windows.iter().map(|row| row.window.wid).collect();
+        cg_owner_wids.sort_unstable();
+        cg_owner_wids.dedup();
+        let meta_rows = windows
+            .iter()
+            .map(|row| {
+                let mut row_meta = meta(row.window.wid, &row.spaces);
+                row_meta.fullscreen = row.window.fullscreen;
+                row_meta
+            })
+            .collect();
+        ScopedBackendSnapshot {
+            windows: windows.into_iter().map(|row| row.window).collect(),
+            focused_wid: focused,
+            // The fake attests CG ownership of the selected window it
+            // reports, and a fresh complete CG read for this PID every time.
+            focus_cg_owned: focused.is_some(),
+            // Worker-stamped from the runtime's main-thread focus supplier:
+            // a backend never forges global focus.
+            focus_evidence: None,
+            sys_focus: Some((pid, focused)),
+            global_focus: None,
+            meta: meta_rows,
+            excluded: 0,
+            excluded_reasons: Vec::new(),
+            cg_complete: true,
+            cg_owner_wids,
+            cg_alive: Vec::new(),
+            revision: state.revision,
+        }
+    }
+
+    /// One fresh read per scripted mutation. `seen` is the owner's own read
+    /// cursor; post-write reads call [`Self::snapshot`] directly instead of
+    /// consuming an epoch.
+    fn poll(&self, pid: u32, seen: &mut u64) -> Option<ScopedBackendSnapshot> {
+        let epoch = self
+            .state
+            .lock()
+            .expect("mutex")
+            .epochs
+            .get(&pid)
+            .copied()
+            .unwrap_or(0);
+        if epoch == *seen {
+            return None;
+        }
+        *seen = epoch;
+        Some(self.snapshot(pid))
+    }
+
+    /// Record the geometry the write actually left behind. A completion
+    /// readback, when present, carries the host's clamped truth and wins
+    /// over the requested rect; otherwise the write applied exactly. No
+    /// epoch bump: the owning worker's paired post-write read publishes it,
+    /// and no other owner observes this app's windows.
+    fn record_applied(&self, pid: u32, wid: u32, rect: (i32, i32, i32, i32)) {
+        let mut state = self.state.lock().expect("mutex");
+        if let Some(row) = state
+            .windows
+            .get_mut(&pid)
+            .and_then(|windows| windows.iter_mut().find(|row| row.window.wid == wid))
+        {
+            row.window.x = rect.0;
+            row.window.y = rect.1;
+            row.window.w = rect.2;
+            row.window.h = rect.3;
+        }
+    }
+}
+
+fn bump_epoch(state: &mut ScriptState, pid: u32) {
+    *state.epochs.entry(pid).or_insert(0) += 1;
+}
+
 // -- Fakes -------------------------------------------------------------------
 
 /// One applied frame: pid, cmd id, window id, rect, topology revision.
@@ -46,6 +244,7 @@ type AppliedRecord = (u32, u64, String, (i32, i32, i32, i32), u64);
 struct FakeInner {
     applied_tx: mpsc::Sender<AppliedRecord>,
     focus_tx: mpsc::Sender<FocusCommand>,
+    host: Arc<HostScript>,
 }
 
 struct FakeFactory {
@@ -53,9 +252,11 @@ struct FakeFactory {
 }
 
 impl AxBackendFactory for FakeFactory {
-    fn create(&self, _pid: u32) -> Result<Box<dyn AxBackend>, String> {
+    fn create(&self, pid: u32) -> Result<Box<dyn AxBackend>, String> {
         Ok(Box::new(FakeBackend {
             inner: Arc::clone(&self.inner),
+            pid,
+            polled_epoch: 0,
             bound: None,
         }))
     }
@@ -63,6 +264,8 @@ impl AxBackendFactory for FakeFactory {
 
 struct FakeBackend {
     inner: Arc<FakeInner>,
+    pid: u32,
+    polled_epoch: u64,
     bound: Option<u64>,
 }
 
@@ -75,30 +278,42 @@ impl AxBackend for FakeBackend {
             (cmd.x, cmd.y, cmd.w, cmd.h),
             cmd.topology_revision,
         ));
-        AxCompletion::Applied {
+        // No scripted clamp here: the applied write leaves exactly its
+        // target. Handle a future clamped readback identically — the host
+        // inventory records the readback truth, never the requested plan.
+        let completion = AxCompletion::Applied {
             elapsed_ms: 0,
             readback_xywh: None,
-        }
+        };
+        let actual = match &completion {
+            AxCompletion::Applied {
+                readback_xywh: Some(rect),
+                ..
+            } => *rect,
+            _ => (cmd.x, cmd.y, cmd.w, cmd.h),
+        };
+        self.inner.host.record_applied(cmd.pid, cmd.wid, actual);
+        completion
     }
 
     fn snapshot(&mut self) -> Result<Vec<ObservedWindow>, String> {
-        Err("close-reflow tests drive scoped observations directly".to_owned())
+        Err("close-reflow hosts observe through the scoped inventory".to_owned())
     }
 
-    fn snapshot_scoped(&mut self) -> Result<tiler_macos::runtime::ScopedBackendSnapshot, String> {
-        Err("close-reflow tests drive scoped observations directly".to_owned())
+    fn snapshot_scoped(&mut self) -> Result<ScopedBackendSnapshot, String> {
+        // The worker's post-write read: the fresh owner facts that pair with
+        // the attempted writes in the same publication.
+        Ok(self.inner.host.snapshot(self.pid))
     }
 
-    fn poll_scoped(
-        &mut self,
-        _stop: &AtomicBool,
-    ) -> Option<Result<tiler_macos::runtime::ScopedBackendSnapshot, String>> {
-        // No autonomous polling: every observation is test-driven, so
-        // arrivals are exactly the live leg's script. Returning `None`
-        // immediately never spins: the worker parks in the frame-slot wait
-        // (bounded observe slice) when no frames are queued, which also
-        // bounds stop latency without any fixed delay.
-        None
+    fn poll_scoped(&mut self, _stop: &AtomicBool) -> Option<Result<ScopedBackendSnapshot, String>> {
+        // Scripted host changes are the only autonomous source: one read per
+        // epoch, `None` otherwise (the worker parks in its bounded observe
+        // slice), so arrivals are exactly the live leg's script.
+        self.inner
+            .host
+            .poll(self.pid, &mut self.polled_epoch)
+            .map(Ok)
     }
 
     fn dispatch_focus(&mut self, cmd: &FocusCommand) -> AxCompletion {
@@ -148,6 +363,7 @@ impl InputSourceFactory for FakeInput {
 
 struct Fixture {
     handle: RuntimeHandle,
+    host: Arc<HostScript>,
     applied_rx: mpsc::Receiver<AppliedRecord>,
     #[allow(dead_code)]
     input_tx: mpsc::Sender<RawKeyEvent>,
@@ -157,9 +373,11 @@ fn start() -> Fixture {
     let (applied_tx, applied_rx) = mpsc::channel();
     let (focus_tx, _focus_rx) = mpsc::channel();
     let (input_tx, input_rx) = mpsc::channel();
+    let host = Arc::new(HostScript::new());
     let inner = Arc::new(FakeInner {
         applied_tx,
         focus_tx,
+        host: Arc::clone(&host),
     });
     let handle = Runtime::start(
         RuntimeConfig {
@@ -176,6 +394,7 @@ fn start() -> Fixture {
     .expect("runtime starts");
     Fixture {
         handle,
+        host,
         applied_rx,
         input_tx,
     }
@@ -254,46 +473,43 @@ fn meta(wid: u32, spaces: &[u64]) -> ScopedWindowMeta {
     }
 }
 
-fn scoped_obs(
-    pid: u32,
-    generation: u64,
-    seq: u64,
-    members: Vec<(ObservedWindow, Vec<u64>)>,
-    focused_wid: Option<u32>,
-    revision: u64,
-) -> ScopedObservation {
-    let windows: Vec<ObservedWindow> = members.iter().map(|(window, _)| *window).collect();
-    let meta: Vec<ScopedWindowMeta> = members
+/// Highest ring sequence currently allocated.
+fn log_mark(handle: &RuntimeHandle) -> u64 {
+    handle
+        .log_snapshot()
         .iter()
-        .map(|(window, spaces)| {
-            let mut row = meta(window.wid, spaces);
-            row.fullscreen = window.fullscreen;
-            row
+        .map(|entry| entry.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Park until the owning worker publishes a fresh scoped observation after
+/// `since`. A publish is emitted after the inbox enqueue, so a following
+/// engine flush is a causal proof that this exact owner read was processed.
+fn wait_owner_published(handle: &RuntimeHandle, pid: u32, since: u64, what: &str) {
+    handle
+        .wait_log_for_test(WAIT, |log| {
+            log.iter().any(|entry| {
+                entry.seq > since
+                    && entry.pid == pid
+                    && entry.kind == "observation"
+                    && entry.outcome == "published"
+            })
         })
-        .collect();
-    // Agreeing global evidence: frontmost + AX + CG all name the reporter.
-    let (frontmost_pid, ax_focus) = match focused_wid {
-        Some(wid) => (Some(pid), Some((pid, Some(wid)))),
-        None => (None, None),
-    };
-    // Fake attests a fresh complete CG read for its own windows.
-    let mut cg_owner_wids: Vec<u32> = windows.iter().map(|w| w.wid).collect();
-    cg_owner_wids.sort_unstable();
-    cg_owner_wids.dedup();
-    ScopedObservation {
-        pid,
-        generation,
-        seq,
-        windows,
-        focused_wid,
-        revision,
-        frontmost_pid,
-        ax_focus,
-        cg_owned: focused_wid.is_some(),
-        meta,
-        cg_complete: true,
-        cg_owner_wids,
-    }
+        .unwrap_or_else(|| {
+            panic!(
+                "{what}: owner {pid} published no fresh observation; log {:?}",
+                handle.log_snapshot()
+            )
+        });
+}
+
+fn desired_rects(handle: &RuntimeHandle) -> BTreeMap<String, (i32, i32, i32, i32)> {
+    handle
+        .last_desired_geometry()
+        .iter()
+        .map(|frame| (frame.window.clone(), (frame.x, frame.y, frame.w, frame.h)))
+        .collect()
 }
 
 fn settle_watermark(handle: &RuntimeHandle) -> Vec<u64> {
@@ -430,6 +646,23 @@ fn scope_holds_since(handle: &RuntimeHandle, seq: u64) -> Vec<String> {
         .collect()
 }
 
+/// Park until the ring records an accepted reconcile reply. The reply
+/// counter is bumped before its ring entry, so a later counter read cannot
+/// race the dispatch that produced this entry.
+fn wait_reconcile_accepted(handle: &RuntimeHandle, what: &str) {
+    handle
+        .wait_log_for_test(WAIT, |log| {
+            log.iter()
+                .any(|entry| entry.kind == "core-reply" && entry.outcome == "reconcile-accepted")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{what}: ring never recorded an accepted reconcile: {:?}",
+                handle.log_snapshot()
+            )
+        });
+}
+
 fn wait_scope_hold(handle: &RuntimeHandle, outcome: &str) {
     // Parks on the shared condition until the ring's scope entry lands:
     // ring entries commit under the same lock that notifies, so the
@@ -460,83 +693,70 @@ fn shutdown_clean(fixture: &Fixture) {
 
 /// Live 3-app partial-close shape end to end: `pids` admit in
 /// `admit_order` (indices) with the closer focused like the live
-/// frontmost, workers apply the plan and re-observe it (readback), then
-/// the closer reports empty while alive. Survivors must reflow with
-/// actuated frames and keep converging on staggered stale re-reports —
-/// never wedge the scope with zero frames.
+/// frontmost, owners apply the plan into the host inventory and their
+/// paired post-write reads return that actual geometry, then the closer's
+/// window disappears from the host while its app stays alive. Survivors
+/// must reflow with actuated frames and keep converging on staggered stale
+/// re-reports — never wedge the scope with zero frames.
 fn run_native_close_case(pids: &[u32], closer_idx: usize, admit_order: &[usize], label: &str) {
     let fixture = start();
     let revision = fixture
         .handle
         .update_topology_with(one_display_snapshot(), &user_space);
-    let mut generations = BTreeMap::new();
-    for pid in pids {
-        generations.insert(*pid, fixture.handle.launch_app(*pid).expect("launch"));
-    }
+    fixture.host.set_revision(revision);
+    let closer = pids[closer_idx];
     let wid_of = |i: usize| 10 + i as u32;
-    // Sequential admits; the closer is the observed focus throughout.
+    // The closer is the live frontmost throughout: the host never moves
+    // native focus, even after its focused window closes. Publishing the
+    // frontmost leg is main-thread truth; each owner stamps its own fresh
+    // selected-oracle leg into the snapshot at send time.
+    fixture.host.set_focus(Some((closer, wid_of(closer_idx))));
+    fixture.handle.update_focus_evidence(FocusEvidence {
+        frontmost_pid: Some(closer),
+        frontmost_bundle: None,
+        ax_focus: None,
+    });
+    for pid in pids {
+        fixture.handle.launch_app(*pid).expect("launch");
+    }
+    // Every owner published its startup (empty) read. Settle before the
+    // scripted admits so each admission is the only fresh lane event.
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+
+    let mut want: BTreeSet<String> = BTreeSet::new();
     for i in admit_order {
         let pid = pids[*i];
         let wid = wid_of(*i);
-        let focused = if *i == closer_idx { Some(wid) } else { None };
-        assert_eq!(
-            fixture.handle.submit_scoped_observation(scoped_obs(
-                pid,
-                generations[&pid],
-                1,
-                vec![(win_at(wid, 0, 0, 100, 100), vec![1])],
-                focused,
-                revision
-            )),
-            SubmitOutcome::Accepted,
-            "{label}: admit must submit"
+        let mark = log_mark(&fixture.handle);
+        fixture
+            .host
+            .add_window(pid, win_at(wid, 0, 0, 100, 100), &[1]);
+        wait_owner_published(&fixture.handle, pid, mark, &format!("{label}: admit {pid}"));
+        assert!(
+            fixture.handle.flush(FLUSH),
+            "{label}: admit flush never completed"
         );
+        want.insert(format!("{pid}_{wid}"));
+        wait_desired(&fixture.handle, &want, &format!("{label}: admit {pid}"));
+        // Owner applies and its paired post-write read lands before the
+        // next admission, exactly like the live readback-then-admit shape.
+        settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     }
-    assert!(fixture.handle.flush(FLUSH));
-    let want: BTreeSet<String> = pids
+    let want_all: BTreeSet<String> = pids
         .iter()
         .enumerate()
         .map(|(i, pid)| format!("{pid}_{}", wid_of(i)))
         .collect();
-    wait_desired(&fixture.handle, &want, "admit");
-    // Live readback: report the planned geometry back as observed truth so
-    // retained truth equals the plan before the close, as on the desktop.
-    for (i, pid) in pids.iter().enumerate() {
-        let wid = wid_of(i);
-        let frame = fixture
-            .handle
-            .last_desired_geometry()
-            .iter()
-            .find(|frame| frame.window == format!("{pid}_{wid}"))
-            .cloned()
-            .expect("admitted frame");
-        let focused = if i == closer_idx { Some(wid) } else { None };
-        assert_eq!(
-            fixture.handle.submit_scoped_observation(scoped_obs(
-                *pid,
-                generations[pid],
-                2,
-                vec![(win_at(wid, frame.x, frame.y, frame.w, frame.h), vec![1])],
-                focused,
-                revision
-            )),
-            SubmitOutcome::Accepted,
-            "{label}: readback must submit"
-        );
-    }
-    assert!(fixture.handle.flush(FLUSH));
-    wait_desired(&fixture.handle, &want, "readback");
-    // Let applies land, then drain so post-close applies are attributable.
-    // The settlement fence proves every worker pass drained through the
-    // causal marks, so the single drain below is exact — no fixed window.
-    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    wait_desired(&fixture.handle, &want_all, &format!("{label}: readback"));
+    // Retained native truth is exactly the plan: every owner's post-write
+    // read reported the geometry its write actually left behind.
+    let pre_close = desired_rects(&fixture.handle);
+    assert_eq!(
+        fixture.host.actual_geometry(),
+        pre_close,
+        "{label}: owner readback must retain actual native geometry"
+    );
     drain_applied(&fixture);
-    let pre_close: BTreeMap<String, (i32, i32, i32, i32)> = fixture
-        .handle
-        .last_desired_geometry()
-        .iter()
-        .map(|frame| (frame.window.clone(), (frame.x, frame.y, frame.w, frame.h)))
-        .collect();
     let accepted_before = fixture
         .handle
         .diagnostics()
@@ -544,44 +764,58 @@ fn run_native_close_case(pids: &[u32], closer_idx: usize, admit_order: &[usize],
         .get("reconcile-accepted")
         .copied()
         .unwrap_or(0);
-    let log_seq = fixture
-        .handle
-        .log_snapshot()
-        .iter()
-        .map(|entry| entry.seq)
-        .max()
-        .unwrap_or(0);
+    let log_seq = log_mark(&fixture.handle);
 
-    // The close: empty observation from the live closer app.
-    let closer = pids[closer_idx];
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            closer,
-            generations[&closer],
-            3,
-            Vec::new(),
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted,
-        "{label}: close must submit"
+    // The close: the focused window disappears from the host inventory
+    // while its app stays alive and frontmost.
+    let mark = log_mark(&fixture.handle);
+    fixture.host.remove_window(closer, wid_of(closer_idx));
+    wait_owner_published(&fixture.handle, closer, mark, &format!("{label}: close"));
+    assert!(
+        fixture.handle.flush(FLUSH),
+        "{label}: close flush never completed"
     );
-    assert!(fixture.handle.flush(FLUSH));
     // Survivors reflow: the desired plan holds exactly the survivors, and
     // every survivor actuates to its new frame.
-    let survivors: BTreeSet<String> = want
+    let survivors: BTreeSet<String> = want_all
         .iter()
         .filter(|window| !window.starts_with(&format!("{closer}_")))
         .cloned()
         .collect();
-    wait_desired(&fixture.handle, &survivors, "close reflow");
-    let want_rects: BTreeMap<String, (i32, i32, i32, i32)> = fixture
-        .handle
-        .last_desired_geometry()
+    wait_desired(
+        &fixture.handle,
+        &survivors,
+        &format!("{label}: close reflow"),
+    );
+    // Fence before naming the final plan: survivor post-write reads may
+    // reflow the plan again, so converged truth is read only once every
+    // owner pass and engine tail is quiet.
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    let converged = desired_rects(&fixture.handle);
+    assert_eq!(
+        converged.keys().cloned().collect::<BTreeSet<_>>(),
+        survivors,
+        "{label}: close plan must hold exactly the survivors"
+    );
+    assert_eq!(
+        fixture.host.actual_geometry(),
+        converged,
+        "{label}: survivor post-write reads must retain actual geometry"
+    );
+    // Exact native-write oracle: only survivors whose frame actually
+    // changed need an apply (an unchanged target is redundant-skipped, and
+    // its retained truth is already the plan). Their applied completions are
+    // buffered and carry exactly the converged rects.
+    let moved: BTreeMap<String, (i32, i32, i32, i32)> = converged
         .iter()
-        .map(|frame| (frame.window.clone(), (frame.x, frame.y, frame.w, frame.h)))
+        .filter(|(window, rect)| pre_close.get(*window) != Some(*rect))
+        .map(|(window, rect)| (window.clone(), *rect))
         .collect();
-    wait_applied_all(&fixture, &want_rects, "close reflow actuation");
+    assert!(
+        !moved.is_empty(),
+        "{label}: closing the focused window must reflow at least one survivor"
+    );
+    wait_applied_all(&fixture, &moved, "close reflow actuation");
     let diagnostics = fixture.handle.diagnostics();
     assert!(
         diagnostics
@@ -598,30 +832,54 @@ fn run_native_close_case(pids: &[u32], closer_idx: usize, admit_order: &[usize],
         "{label}: close must not hold any scope: {:?}",
         scope_holds_since(&fixture.handle, log_seq)
     );
-    // Live stagger: survivors re-report stale pre-close frames while still
-    // unfocused. Convergence must hold (no wedge, no scope hold).
+
+    // Live stagger: survivors that moved re-report stale pre-close frames
+    // while still unfocused. Their owner reads are the only lane;
+    // convergence must hold (no wedge, no scope hold). A survivor whose
+    // frame did not move has no stale frame to re-report.
     drain_applied(&fixture);
+    let mut stale_marks = BTreeMap::new();
     for (i, pid) in pids.iter().enumerate() {
         if *pid == closer {
             continue;
         }
         let wid = wid_of(i);
-        let (x, y, w, h) = pre_close[&format!("{pid}_{wid}")];
-        assert_eq!(
-            fixture.handle.submit_scoped_observation(scoped_obs(
-                *pid,
-                generations[pid],
-                4,
-                vec![(win_at(wid, x, y, w, h), vec![1])],
-                None,
-                revision
-            )),
-            SubmitOutcome::Accepted,
-            "{label}: survivor re-report must submit"
+        let window = format!("{pid}_{wid}");
+        let Some(&target) = moved.get(&window) else {
+            continue;
+        };
+        let (x, y, w, h) = pre_close[&window];
+        assert_ne!(
+            (x, y, w, h),
+            target,
+            "{label}: a stale re-report must differ from the converged frame"
         );
+        stale_marks.insert(*pid, log_mark(&fixture.handle));
+        fixture.host.set_window_rect(*pid, wid, x, y, w, h);
     }
-    assert!(fixture.handle.flush(FLUSH));
-    wait_desired(&fixture.handle, &survivors, "staggered reconverge");
+    assert!(
+        !stale_marks.is_empty(),
+        "{label}: at least one survivor must re-report a stale frame"
+    );
+    for (pid, mark) in stale_marks {
+        wait_owner_published(&fixture.handle, pid, mark, &format!("{label}: stale {pid}"));
+    }
+    assert!(
+        fixture.handle.flush(FLUSH),
+        "{label}: stale flush never completed"
+    );
+    wait_applied_all(&fixture, &moved, "staggered reconverge actuation");
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    assert_eq!(
+        fixture.host.actual_geometry(),
+        converged,
+        "{label}: stale re-reports must converge back to the exact frames"
+    );
+    wait_desired(
+        &fixture.handle,
+        &survivors,
+        &format!("{label}: staggered reconverge"),
+    );
     assert!(
         scope_holds_since(&fixture.handle, log_seq).is_empty(),
         "{label}: staggered reports must not hold any scope: {:?}",
@@ -663,20 +921,11 @@ fn held_scope_names_its_reason_in_the_ring() {
     let revision = fixture
         .handle
         .update_topology_with(degenerate_snapshot(), &user_space);
-    let generation = fixture.handle.launch_app(APP_A).expect("launch");
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            generation,
-            1,
-            vec![(win_at(7, 0, 0, 50, 5), vec![1])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    fixture.host.set_revision(revision);
+    fixture.host.add_window(APP_A, win_at(7, 0, 0, 50, 5), &[1]);
+    fixture.handle.launch_app(APP_A).expect("launch");
     wait_scope_hold(&fixture.handle, "held-constraint-clamp");
+    wait_reconcile_accepted(&fixture.handle, "held scope");
     assert!(
         fixture.handle.last_desired_geometry().is_empty(),
         "a held scope plans no geometry"

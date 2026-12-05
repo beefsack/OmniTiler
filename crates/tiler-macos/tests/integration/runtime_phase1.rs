@@ -575,15 +575,21 @@ fn attest_focus(fixture: &Fixture, pid: u32, wid: u32) {
         .insert(pid, (pid, Some(wid)));
 }
 
-/// Explicit snapshot content for one pid (startup + readback source).
-/// Configuring — even with an empty vec — is what lets the worker publish.
-fn configure_snapshot(fixture: &Fixture, pid: u32, windows: Vec<ObservedWindow>) {
-    fixture
-        .ax
-        .scoped
+/// Install explicit owner-read facts directly on a fake (for runtimes built
+/// without a [`Fixture`], such as the collect-sink tests). The owner read is
+/// the only carrier for a write's completion: the startup publication and
+/// the post-write paired read both report exactly these facts.
+fn install_snapshot(ax: &FakeAxInner, pid: u32, windows: Vec<ObservedWindow>) {
+    ax.scoped
         .lock()
         .expect("mutex")
         .insert(pid, backend_snapshot(windows, None));
+}
+
+/// Explicit snapshot content for one pid (startup + readback source).
+/// Configuring — even with an empty vec — is what lets the worker publish.
+fn configure_snapshot(fixture: &Fixture, pid: u32, windows: Vec<ObservedWindow>) {
+    install_snapshot(&fixture.ax, pid, windows);
 }
 
 /// Explicit snapshot content with known focus (startup + readback source).
@@ -2257,19 +2263,16 @@ fn terminate_keeps_survivors_operational() {
 #[test]
 fn backend_timeout_completion_is_honest_not_truth() {
     let fixture = start(test_config());
-    let revision = fixture
+    // The fake's scoped store is the owner thread's real read: startup
+    // publishes it (the first core plan) and the post-write read pairs the
+    // timeout with equal fresh facts. Configured before launch so no read
+    // can race the scripted state.
+    configure_snapshot(&fixture, APP_A, vec![win(11, 0, 0, 1920, 1080)]);
+    fixture
         .handle
         .update_topology_with(single_display_snapshot(), &user_space);
-    let generation = fixture.handle.launch_app(APP_A).expect("launch");
     fixture.ax.timeout_once.lock().expect("mutex").insert(APP_A);
-    fixture.handle.submit_scoped_observation(obs(
-        APP_A,
-        generation,
-        1,
-        vec![win(11, 0, 0, 1920, 1080)],
-        Some(11),
-        revision,
-    ));
+    fixture.handle.launch_app(APP_A).expect("launch");
     flush(&fixture.handle);
     // The timeout completion arrives as a result, and the engine logs it
     // without treating it as observed truth: the desired plan is unchanged
@@ -2284,8 +2287,13 @@ fn backend_timeout_completion_is_honest_not_truth() {
         1,
         "timeout completion must be recorded honestly: {diagnostics:?}"
     );
+    // Fence the paired round before the absence check: the completion and
+    // its owner observation are engine-consumed, and nothing may re-actuate
+    // after them.
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT_TIMEOUT);
+    flush(&fixture.handle);
     assert!(
-        fixture.applied_rx.try_recv().is_err(),
+        drain_applied(&fixture).is_empty(),
         "a timeout must not fabricate an applied frame"
     );
     assert_eq!(fixture.handle.last_desired_geometry().len(), 1);
@@ -2295,18 +2303,14 @@ fn backend_timeout_completion_is_honest_not_truth() {
 #[test]
 fn structured_log_reconstructs_lifecycle() {
     let fixture = start(test_config());
-    let revision = fixture
+    // One truthful owner read drives the whole lifecycle: startup publishes
+    // it, and the post-write read pairs the applied completion with the same
+    // fresh facts.
+    configure_snapshot(&fixture, APP_A, vec![win(11, 0, 0, 1920, 1080)]);
+    fixture
         .handle
         .update_topology_with(single_display_snapshot(), &user_space);
     let generation = fixture.handle.launch_app(APP_A).expect("launch");
-    fixture.handle.submit_scoped_observation(obs(
-        APP_A,
-        generation,
-        1,
-        vec![win(11, 0, 0, 1920, 1080)],
-        Some(11),
-        revision,
-    ));
     flush(&fixture.handle);
     let _ = wait_applied(&fixture);
     // The applied completion is processed asynchronously; rendezvous with
@@ -2918,6 +2922,38 @@ fn startup_change_and_readback_converge_without_replay() {
     let first = wait_applied(&fixture);
     assert_eq!(first.generation, generation);
 
+    // A frame receipt does not beat its owner observation: the paired report
+    // follows the dispatch. Park on that send (ring order proves it follows
+    // a dispatch) before scripting the change, so the publication
+    // accounting below has no race. The read equals the startup send, so
+    // this also proves equal facts are published when feedback is owed.
+    wait_log_entries(
+        &fixture.handle,
+        |log| {
+            let mut dispatched = false;
+            for entry in log {
+                if entry.kind == "frame" && entry.outcome == "dispatched" {
+                    dispatched = true;
+                } else if dispatched && entry.kind == "observation" && entry.outcome == "published"
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        "paired owner observation after frame dispatch",
+    );
+    let paired = wait_diagnostics(
+        &fixture.handle,
+        |d| d.observations_published >= 2,
+        "startup and paired post-write publications",
+    );
+    assert_eq!(
+        paired.observations_published, 2,
+        "startup plus the paired post-write report: {paired:?}"
+    );
+    drain_applied(&fixture);
+
     // Change handoff: backend streams v2 (snapshot store updated alongside,
     // as live native state would be), the core re-plans, the worker
     // actuates the re-planned rects.
@@ -2933,28 +2969,35 @@ fn startup_change_and_readback_converge_without_replay() {
     flush(&fixture.handle);
 
     // Readback handoff: post-apply re-reads match the last published state,
-    // so nothing republishes — a native clamp/refusal never replays
-    // endlessly. Drain applies, settle, and prove the publish count rests
-    // at exactly startup + change.
+    // so a matching read with no owed feedback is deduplicated. A report
+    // that carries write feedback is published even with equal facts: it is
+    // the completion's only carrier, so the count is not the pre-pair
+    // startup+change baseline. Causal quiescence below still proves no
+    // replay.
     let diagnostics = wait_diagnostics(
         &fixture.handle,
-        |d| d.observations_published >= 2,
+        |d| d.observations_published >= 3,
         "change publication",
     );
-    assert_eq!(
-        diagnostics.observations_published, 2,
-        "readbacks must skip unchanged state: {diagnostics:?}"
+    assert!(
+        diagnostics.observations_published >= 3,
+        "startup, paired write feedback, and the change must publish: {diagnostics:?}"
     );
-    drain_applied(&fixture);
     // Causal quiescence instead of an absence window: the per-app worker
     // fence plus engine barriers repeat only while the watermark moves
     // (new work actually appearing). A replaying readback would keep
     // publishing and never let the fence rest.
     settle_known(&fixture.handle, std::time::Instant::now() + WAIT_TIMEOUT);
     flush(&fixture.handle);
+    // Every genuinely dispatched write batch owes one paired report (its
+    // completion carrier), so the settled count is startup + change + one
+    // per batch. A redundant skip owes none. Exact equality proves the
+    // readbacks reached a fixed point instead of replaying.
+    let change_applied = drain_applied(&fixture);
+    let expected = 3 + u64::from(!change_applied.is_empty());
     assert_eq!(
         fixture.handle.diagnostics().observations_published,
-        2,
+        expected,
         "no replay after convergence: {:?}",
         fixture.handle.diagnostics()
     );
@@ -3179,18 +3222,14 @@ fn start_with_collect(
 #[test]
 fn structured_sink_reconstructs_start_to_stop() {
     let sink = Arc::new(CollectSink::new());
-    let (handle, _ax, applied_rx, _entered_rx, _input_tx) =
+    let (handle, ax, applied_rx, _entered_rx, _input_tx) =
         start_with_collect(test_config(), Arc::clone(&sink));
-    let revision = handle.update_topology_with(single_display_snapshot(), &user_space);
-    let generation = handle.launch_app(APP_A).expect("launch");
-    handle.submit_scoped_observation(obs(
-        APP_A,
-        generation,
-        1,
-        vec![win(11, 0, 0, 1920, 1080)],
-        Some(11),
-        revision,
-    ));
+    // The owner read is the only completion carrier: startup publishes this
+    // scripted truth and the post-write read pairs the applied result with
+    // equal fresh facts.
+    install_snapshot(&ax, APP_A, vec![win(11, 0, 0, 1920, 1080)]);
+    handle.update_topology_with(single_display_snapshot(), &user_space);
+    handle.launch_app(APP_A).expect("launch");
     assert!(handle.flush(FLUSH_TIMEOUT));
     let applied = applied_rx
         .recv_timeout(WAIT_TIMEOUT)
@@ -3294,24 +3333,26 @@ fn failed_completion_reason_is_sanitized_not_leaked() {
     let sink = Arc::new(CollectSink::new());
     let (handle, ax, applied_rx, _entered_rx, _input_tx) =
         start_with_collect(test_config(), Arc::clone(&sink));
-    let revision = handle.update_topology_with(single_display_snapshot(), &user_space);
-    let generation = handle.launch_app(APP_A).expect("launch");
+    // A refused apply still owes one owner read: the scripted store carries
+    // the same facts so the timeout pairs instead of being retained forever.
+    install_snapshot(&ax, APP_A, vec![win(11, 0, 0, 1920, 1080)]);
+    handle.update_topology_with(single_display_snapshot(), &user_space);
     // A refused apply reports dispatch truth with a sanitized static token;
     // the raw backend string never reaches the sink.
     ax.timeout_once.lock().expect("mutex").insert(APP_A);
-    handle.submit_scoped_observation(obs(
-        APP_A,
-        generation,
-        1,
-        vec![win(11, 0, 0, 1920, 1080)],
-        Some(11),
-        revision,
-    ));
+    let generation = handle.launch_app(APP_A).expect("launch");
     assert!(handle.flush(FLUSH_TIMEOUT));
     wait_diagnostics(
         &handle,
         |d| d.completions.get("timeout").copied().unwrap_or(0) >= 1,
         "timeout completion",
+    );
+    // Fence the paired round before the absence check: the completion and
+    // its owner observation are engine-consumed, and nothing may re-actuate
+    // after them.
+    assert!(
+        handle.wait_app_settled_for_test(APP_A, generation, WAIT_TIMEOUT),
+        "timeout round must settle before the absence check"
     );
     assert!(
         applied_rx.try_recv().is_err(),
@@ -3630,20 +3671,14 @@ fn failed_ax_status_reaches_sink_as_allowlisted_token() {
     let sink = Arc::new(CollectSink::new());
     let (handle, ax, _applied_rx, _entered_rx, _input_tx) =
         start_with_collect(test_config(), Arc::clone(&sink));
-    let revision = handle.update_topology_with(single_display_snapshot(), &user_space);
-    let generation = handle.launch_app(APP_A).expect("launch");
     // One refused apply carrying a specific OS status: the completion must
     // preserve the cause as an allowlisted token instead of collapsing it
-    // into the coarse `failed-set` bucket.
+    // into the coarse `failed-set` bucket. The owner read carries it, so the
+    // scripted truth is installed before launch.
+    install_snapshot(&ax, APP_A, vec![win(11, 0, 0, 1920, 1080)]);
+    handle.update_topology_with(single_display_snapshot(), &user_space);
     ax.fail_status_once.lock().expect("mutex").insert(APP_A);
-    handle.submit_scoped_observation(obs(
-        APP_A,
-        generation,
-        1,
-        vec![win(11, 0, 0, 1920, 1080)],
-        Some(11),
-        revision,
-    ));
+    handle.launch_app(APP_A).expect("launch");
     assert!(handle.flush(FLUSH_TIMEOUT));
     wait_diagnostics(
         &handle,

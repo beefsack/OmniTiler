@@ -35,6 +35,206 @@ const APP_C: u32 = 1003;
 const FLUSH: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(5);
 
+// -- Scripted host inventory -------------------------------------------------
+
+/// One scripted native world per app: the single owner read lane. The test
+/// mutates host state only; each owning worker snapshots its own windows,
+/// membership and focus on its next poll. A landed frame write updates this
+/// inventory before the owner's paired post-write read, so every readback is
+/// the host's actual retained frame, never the requested plan.
+#[derive(Default)]
+struct ScriptedHost {
+    state: Mutex<HostState>,
+}
+
+#[derive(Default)]
+struct HostState {
+    windows: BTreeMap<u32, Vec<HostWindow>>,
+    /// App-local focused window, as its own toolkit would report it.
+    focus: BTreeMap<u32, u32>,
+    /// Per-app read generation consumed by exactly one owner poll.
+    epochs: BTreeMap<u32, u64>,
+}
+
+#[derive(Clone)]
+struct HostWindow {
+    window: ObservedWindow,
+    spaces: Vec<u64>,
+}
+
+impl ScriptedHost {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn add_window(&self, pid: u32, window: ObservedWindow, spaces: &[u64]) {
+        let mut state = self.state.lock().expect("mutex");
+        state.windows.entry(pid).or_default().push(HostWindow {
+            window,
+            spaces: spaces.to_vec(),
+        });
+        bump_epoch(&mut state, pid);
+    }
+
+    fn remove_window(&self, pid: u32, wid: u32) {
+        let mut state = self.state.lock().expect("mutex");
+        if let Some(windows) = state.windows.get_mut(&pid) {
+            windows.retain(|row| row.window.wid != wid);
+        }
+        if state.focus.get(&pid) == Some(&wid) {
+            state.focus.remove(&pid);
+        }
+        bump_epoch(&mut state, pid);
+    }
+
+    /// Replace this app's whole inventory (an app-side frame/membership
+    /// change) and wake its owner exactly once.
+    fn set_windows(&self, pid: u32, rows: Vec<(ObservedWindow, Vec<u64>)>) {
+        let mut state = self.state.lock().expect("mutex");
+        let windows: Vec<HostWindow> = rows
+            .into_iter()
+            .map(|(window, spaces)| HostWindow { window, spaces })
+            .collect();
+        let focused = state.focus.get(&pid).copied();
+        if focused.is_some_and(|wid| !windows.iter().any(|row| row.window.wid == wid)) {
+            state.focus.remove(&pid);
+        }
+        state.windows.insert(pid, windows);
+        bump_epoch(&mut state, pid);
+    }
+
+    /// An exogenous native move: the app's own frame changes without any
+    /// tile write, so the next owner read reports exactly this rect.
+    fn set_window_rect(&self, pid: u32, wid: u32, rect: (i32, i32, i32, i32)) {
+        let mut state = self.state.lock().expect("mutex");
+        let row = state
+            .windows
+            .get_mut(&pid)
+            .and_then(|windows| windows.iter_mut().find(|row| row.window.wid == wid))
+            .unwrap_or_else(|| panic!("scripted window {pid}_{wid} is not hosted"));
+        row.window.x = rect.0;
+        row.window.y = rect.1;
+        row.window.w = rect.2;
+        row.window.h = rect.3;
+        bump_epoch(&mut state, pid);
+    }
+
+    fn set_focus(&self, pid: u32, wid: Option<u32>) {
+        let mut state = self.state.lock().expect("mutex");
+        match wid {
+            Some(wid) => {
+                state.focus.insert(pid, wid);
+            }
+            None => {
+                state.focus.remove(&pid);
+            }
+        }
+        bump_epoch(&mut state, pid);
+    }
+
+    /// Wake one owner for an ordinary poll whose world did not change. An
+    /// equal snapshot without frame feedback must deduplicate, never
+    /// republish.
+    fn bump(&self, pid: u32) {
+        let mut state = self.state.lock().expect("mutex");
+        bump_epoch(&mut state, pid);
+    }
+
+    /// Geometry the host actually holds (the native truth a later read
+    /// reports), keyed by `pid_wid`.
+    fn actual_geometry(&self) -> BTreeMap<String, (i32, i32, i32, i32)> {
+        let state = self.state.lock().expect("mutex");
+        state
+            .windows
+            .iter()
+            .flat_map(|(pid, windows)| {
+                windows.iter().map(move |row| {
+                    (
+                        format!("{pid}_{}", row.window.wid),
+                        (row.window.x, row.window.y, row.window.w, row.window.h),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn snapshot(&self, pid: u32) -> ScopedBackendSnapshot {
+        let state = self.state.lock().expect("mutex");
+        let windows = state.windows.get(&pid).cloned().unwrap_or_default();
+        let focused = state
+            .focus
+            .get(&pid)
+            .copied()
+            .filter(|wid| windows.iter().any(|row| row.window.wid == *wid));
+        let mut cg_owner_wids: Vec<u32> = windows.iter().map(|row| row.window.wid).collect();
+        cg_owner_wids.sort_unstable();
+        cg_owner_wids.dedup();
+        let meta_rows = windows
+            .iter()
+            .map(|row| {
+                let mut row_meta = meta(row.window.wid, &row.spaces);
+                row_meta.fullscreen = row.window.fullscreen;
+                row_meta
+            })
+            .collect();
+        ScopedBackendSnapshot {
+            windows: windows.into_iter().map(|row| row.window).collect(),
+            focused_wid: focused,
+            // The fake attests CG ownership of the selected window it
+            // reports, and a fresh complete CG read for this PID.
+            focus_cg_owned: focused.is_some(),
+            focus_evidence: None,
+            sys_focus: focused.map(|wid| (pid, Some(wid))),
+            global_focus: None,
+            meta: meta_rows,
+            excluded: 0,
+            excluded_reasons: Vec::new(),
+            cg_complete: true,
+            cg_owner_wids,
+            cg_alive: Vec::new(),
+            revision: 0,
+        }
+    }
+
+    fn poll(&self, pid: u32, seen: &mut u64) -> Option<ScopedBackendSnapshot> {
+        let epoch = self
+            .state
+            .lock()
+            .expect("mutex")
+            .epochs
+            .get(&pid)
+            .copied()
+            .unwrap_or(0);
+        if epoch == *seen {
+            return None;
+        }
+        *seen = epoch;
+        Some(self.snapshot(pid))
+    }
+
+    /// Record the frame the write actually left behind. A completion
+    /// readback, when present, is the host's clamped truth and wins over the
+    /// requested rect. No epoch bump: the owning worker's paired post-write
+    /// read publishes it, and no other owner observes this app's windows.
+    fn record_applied(&self, pid: u32, wid: u32, rect: (i32, i32, i32, i32)) {
+        let mut state = self.state.lock().expect("mutex");
+        if let Some(row) = state
+            .windows
+            .get_mut(&pid)
+            .and_then(|windows| windows.iter_mut().find(|row| row.window.wid == wid))
+        {
+            row.window.x = rect.0;
+            row.window.y = rect.1;
+            row.window.w = rect.2;
+            row.window.h = rect.3;
+        }
+    }
+}
+
+fn bump_epoch(state: &mut HostState, pid: u32) {
+    *state.epochs.entry(pid).or_default() += 1;
+}
+
 // -- Fakes -------------------------------------------------------------------
 
 /// One applied frame: pid, cmd id, window id, rect, topology revision.
@@ -45,6 +245,9 @@ struct FakeInner {
     /// Scripted scoped snapshots per pid (absent = read fails closed, so
     /// manually driven tests keep their own sequence space).
     scoped: Mutex<BTreeMap<u32, ScopedBackendSnapshot>>,
+    /// Owner-lane world for the hosted tests; absent keeps the legacy static
+    /// snapshot lane used by direct-submission tests.
+    host: Option<Arc<ScriptedHost>>,
     /// Autonomous scoped inboxes, one per pid, installed before launch.
     poll_inboxes: Mutex<BTreeMap<u32, mpsc::Receiver<ScopedBackendSnapshot>>>,
     /// Latest-wins focus dispatches observed per pid.
@@ -78,6 +281,9 @@ impl AxBackendFactory for FakeFactory {
             inner: Arc::clone(&self.inner),
             bound: None,
             poll_rx: self.inner.poll_inboxes.lock().expect("mutex").remove(&pid),
+            host: self.inner.host.clone(),
+            polled_epoch: 0,
+            polled_revision: None,
         }))
     }
 }
@@ -87,6 +293,12 @@ struct FakeBackend {
     inner: Arc<FakeInner>,
     bound: Option<u64>,
     poll_rx: Option<mpsc::Receiver<ScopedBackendSnapshot>>,
+    host: Option<Arc<ScriptedHost>>,
+    /// Last scripted-host read generation this owner consumed.
+    polled_epoch: u64,
+    /// Last bound revision this owner read under; a change forces exactly
+    /// one reread (native observer semantics), never a timer.
+    polled_revision: Option<u64>,
 }
 
 impl AxBackend for FakeBackend {
@@ -133,10 +345,23 @@ impl AxBackend for FakeBackend {
         // The accepted call reports exactly the frame it left behind: the
         // core needs the bounded readback to tell a successful-but-clamped
         // write from a setter that never landed.
-        AxCompletion::Applied {
+        let completion = AxCompletion::Applied {
             elapsed_ms: 0,
             readback_xywh: Some((cmd.x, cmd.y, cmd.w, cmd.h)),
+        };
+        if let (
+            Some(host),
+            AxCompletion::Applied {
+                readback_xywh: Some(rect),
+                ..
+            },
+        ) = (self.host.as_ref(), &completion)
+        {
+            // The owner's paired post-write read must report the host's
+            // actual retained frame, not the requested plan.
+            host.record_applied(self.pid, cmd.wid, *rect);
         }
+        completion
     }
 
     fn snapshot(&mut self) -> Result<Vec<ObservedWindow>, String> {
@@ -157,6 +382,9 @@ impl AxBackend for FakeBackend {
     fn selected_focus_evidence(&mut self) -> Option<(u32, Option<u32>)> {
         // Truthful owner-thread read: the scripted snapshot's own attested
         // selected-oracle pair; absent means unreadable (never a guess).
+        if let Some(host) = &self.host {
+            return host.snapshot(self.pid).sys_focus;
+        }
         self.inner
             .scoped
             .lock()
@@ -169,6 +397,13 @@ impl AxBackend for FakeBackend {
         let revision = self
             .bound
             .ok_or_else(|| format!("pid {}: no native context bound", self.pid))?;
+        if let Some(host) = &self.host {
+            // The worker's post-write read: actual retained host geometry
+            // plus the current revision, never the pre-write shape.
+            let mut snapshot = host.snapshot(self.pid);
+            snapshot.revision = revision;
+            return Ok(snapshot);
+        }
         let mut snapshot = self
             .inner
             .scoped
@@ -184,10 +419,24 @@ impl AxBackend for FakeBackend {
     }
 
     fn poll_scoped(&mut self, stop: &AtomicBool) -> Option<Result<ScopedBackendSnapshot, String>> {
-        let rx = self.poll_rx.as_ref()?;
         if stop.load(Ordering::SeqCst) {
             return None;
         }
+        if let Some(host) = &self.host {
+            let revision = self.bound?;
+            // A revision change requests one whole-owner reread on this
+            // pump (native observer semantics), never a timer.
+            if self.polled_revision != Some(revision) {
+                self.polled_revision = Some(revision);
+                let mut snapshot = host.snapshot(self.pid);
+                snapshot.revision = revision;
+                return Some(Ok(snapshot));
+            }
+            let mut snapshot = host.poll(self.pid, &mut self.polled_epoch)?;
+            snapshot.revision = revision;
+            return Some(Ok(snapshot));
+        }
+        let rx = self.poll_rx.as_ref()?;
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(mut snapshot) => {
                 if let Some(revision) = self.bound {
@@ -255,6 +504,7 @@ impl InputSource for FakeSource {
 struct Fixture {
     handle: RuntimeHandle,
     inner: Arc<FakeInner>,
+    host: Option<Arc<ScriptedHost>>,
     applied_rx: mpsc::Receiver<AppliedRecord>,
     focus_rx: mpsc::Receiver<FocusCommand>,
     input_tx: mpsc::Sender<RawKeyEvent>,
@@ -268,12 +518,23 @@ fn scoped_config() -> RuntimeConfig {
 }
 
 fn start(config: RuntimeConfig) -> Fixture {
+    start_with(config, None)
+}
+
+/// Hosted native fixture: the scripted host inventory is the single owner
+/// read lane, so every observation is a real retained-frame readback.
+fn start_hosted(config: RuntimeConfig) -> Fixture {
+    start_with(config, Some(Arc::new(ScriptedHost::new())))
+}
+
+fn start_with(config: RuntimeConfig, host: Option<Arc<ScriptedHost>>) -> Fixture {
     let (applied_tx, applied_rx) = mpsc::channel();
     let (focus_tx, focus_rx) = mpsc::channel();
     let (input_tx, input_rx) = mpsc::channel();
     let inner = Arc::new(FakeInner {
         applied_tx,
         scoped: Mutex::new(BTreeMap::new()),
+        host: host.clone(),
         poll_inboxes: Mutex::new(BTreeMap::new()),
         focus_tx,
         gates: Mutex::new(BTreeMap::new()),
@@ -294,10 +555,15 @@ fn start(config: RuntimeConfig) -> Fixture {
     Fixture {
         handle,
         inner,
+        host,
         applied_rx,
         focus_rx,
         input_tx,
     }
+}
+
+fn host(fixture: &Fixture) -> &ScriptedHost {
+    fixture.host.as_deref().expect("hosted fixture")
 }
 
 fn win(wid: u32) -> ObservedWindow {
@@ -543,30 +809,7 @@ fn wait_applied_pair(
     )
 }
 
-/// Collect one applied record per wanted window, order-free and
-/// deadline-bounded, then return the frame the fake setter left per window:
-/// the fake AX layer's retained native fact, which later reports must read
-/// back instead of the pre-write shape the test declared.
-fn wait_applied_rects(fixture: &Fixture, wants: &[&str]) -> BTreeMap<String, (i32, i32, i32, i32)> {
-    let deadline = std::time::Instant::now() + WAIT;
-    let mut rects = BTreeMap::new();
-    while wants.iter().any(|want| !rects.contains_key(*want)) {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            panic!("no applied frames for {wants:?}: got {rects:?}");
-        }
-        match fixture.applied_rx.recv_timeout(remaining) {
-            Ok(record) if wants.contains(&record.2.as_str()) => {
-                rects.insert(record.2, record.3);
-            }
-            Ok(_) => continue,
-            Err(_) => panic!("no applied frames for {wants:?}: got {rects:?}"),
-        }
-    }
-    rects
-}
-
-/// Observed window at one retained native frame (see [`wait_applied_rects`]).
+/// Observed window at one retained native frame.
 fn retained(
     rects: &BTreeMap<String, (i32, i32, i32, i32)>,
     window: &str,
@@ -680,6 +923,111 @@ fn settle_known(handle: &RuntimeHandle, deadline: std::time::Instant) {
             "system never quiesced: {watermark:?}"
         );
     }
+}
+
+/// Highest ring sequence currently allocated.
+fn log_mark(handle: &RuntimeHandle) -> u64 {
+    handle
+        .log_snapshot()
+        .iter()
+        .map(|entry| entry.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Park until the owning worker publishes a fresh scoped observation after
+/// `since`. A publish is emitted after the inbox enqueue, so the following
+/// flush is a causal proof that this exact owner read was queued.
+fn wait_owner_published(handle: &RuntimeHandle, pid: u32, since: u64, what: &str) {
+    handle
+        .wait_log_for_test(WAIT, |log| {
+            log.iter().any(|entry| {
+                entry.seq > since
+                    && entry.pid == pid
+                    && entry.kind == "observation"
+                    && entry.outcome == "published"
+            })
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{what}: owner {pid} published no fresh observation; log {:?}",
+                handle.log_snapshot()
+            )
+        });
+}
+
+/// Park until the engine admits a fresh observation for `pid` after `since`.
+/// The applied line is emitted only after every admission gate passed, so a
+/// scripted read can never advance on mailbox completion alone.
+fn wait_owner_admitted(handle: &RuntimeHandle, pid: u32, since: u64, what: &str) {
+    handle
+        .wait_log_for_test(WAIT, |log| {
+            log.iter().any(|entry| {
+                entry.seq > since
+                    && entry.pid == pid
+                    && entry.kind == "observation"
+                    && entry.outcome == "applied"
+            })
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{what}: engine never admitted owner {pid}'s fresh observation; log {:?}",
+                handle.log_snapshot()
+            )
+        });
+}
+
+/// Apply one scripted host change and prove both causal steps before the
+/// script advances: the owning worker published the new read, then the
+/// engine admitted it. The trailing settlement drains the frames and paired
+/// post-write readbacks the admission caused.
+fn scripted_change(fixture: &Fixture, pid: u32, what: &str, change: impl FnOnce(&ScriptedHost)) {
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    let mark = log_mark(&fixture.handle);
+    change(host(fixture));
+    wait_owner_published(&fixture.handle, pid, mark, what);
+    assert!(fixture.handle.flush(FLUSH), "{what}: flush never completed");
+    wait_owner_admitted(&fixture.handle, pid, mark, what);
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+}
+
+/// A topology change makes every launched owner reread once under the new
+/// revision. Returns once all those reads were engine-admitted and every
+/// resulting frame/readback tail settled.
+fn topology_change_hosted(
+    fixture: &Fixture,
+    what: &str,
+    change: impl FnOnce(&RuntimeHandle) -> u64,
+) -> u64 {
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    let mark = log_mark(&fixture.handle);
+    let revision = change(&fixture.handle);
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    for pid in [APP_A, APP_B, APP_C] {
+        if fixture.handle.app_generation(pid).is_some() {
+            wait_owner_admitted(&fixture.handle, pid, mark, what);
+        }
+    }
+    revision
+}
+
+/// Publish the focus change through both production legs: the owner's own
+/// read reports the app-local selected window (host state), and the main
+/// thread supplies the frontmost/AX evidence. The owner's revision-stable
+/// refresh is the causal arrival; settle proves the engine consumed it.
+fn observe_focused_hosted(fixture: &Fixture, pid: u32, wid: u32, what: &str) {
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    let mark = log_mark(&fixture.handle);
+    host(fixture).set_focus(pid, Some(wid));
+    fixture.handle.update_focus_evidence(FocusEvidence {
+        frontmost_pid: Some(pid),
+        frontmost_bundle: None,
+        ax_focus: Some((pid, Some(wid))),
+    });
+    wait_owner_published(&fixture.handle, pid, mark, what);
+    assert!(fixture.handle.flush(FLUSH), "{what}: flush never completed");
+    wait_owner_admitted(&fixture.handle, pid, mark, what);
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
 }
 
 fn wait_diagnostics(
@@ -1155,42 +1503,53 @@ fn live_topology_path_degrades_closed() {
 
 #[test]
 fn observer_reread_publishes_fresh_truth_without_storm() {
-    // Worker-driven streaming: the startup snapshot plans, then an
-    // observer notification delivers a reread with moved geometry. The
-    // engine consumes it (publication count grows) and settles — no
-    // republish storm follows.
-    let fixture = start(scoped_config());
+    // Worker-driven streaming: the startup read plans, then an observer
+    // notification delivers a reread with moved geometry. Every read is the
+    // host's actual retained frame, so the publication a completed attempt
+    // owes is one bounded feedback read — never a republish loop. An equal
+    // poll without an outstanding attempt must deduplicate instead.
+    let fixture = start_hosted(scoped_config());
     fixture
         .handle
         .update_topology_with(two_display_snapshot(), &user_space);
-    let (poll_tx, poll_rx) = mpsc::channel();
-    fixture
-        .inner
-        .poll_inboxes
-        .lock()
-        .expect("mutex")
-        .insert(APP_A, poll_rx);
-    install(
-        &fixture,
-        APP_A,
-        scripted(vec![win_at(1, 0, 0, 100, 100)], vec![vec![11]], None),
-    );
+    host(&fixture).add_window(APP_A, win_at(1, 0, 0, 100, 100), &[11]);
     fixture.handle.launch_app(APP_A).expect("launch");
-    assert!(fixture.handle.flush(FLUSH));
-    let _ = wait_applied(&fixture, "1001_1");
-
-    // Live change: the window moves. The scripted truth moves first (later
-    // reads agree), then the observer notification delivers the reread —
-    // so the post-apply readback confirms instead of reverting.
-    let moved = scripted(vec![win_at(1, 300, 300, 100, 100)], vec![vec![11]], None);
-    install(&fixture, APP_A, moved.clone());
-    poll_tx.send(moved).expect("observer notification delivers");
-    wait_diagnostics(
-        &fixture.handle,
-        |d| d.observations_published >= 2,
-        "reread publication",
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    let startup = wait_applied(&fixture, "1001_1");
+    let baseline = fixture.handle.diagnostics().observations_published;
+    assert!(baseline >= 1, "startup read must publish");
+    assert!(within(startup.3, work_areas()[0]));
+    assert_eq!(
+        host(&fixture).actual_geometry()["1001_1"],
+        startup.3,
+        "startup attempt must leave actual tiled geometry"
     );
-    assert!(fixture.handle.flush(FLUSH));
+
+    // Ordinary equal poll: the owner rereads an unchanged world and must
+    // deduplicate it (no busy republish).
+    host(&fixture).bump(APP_A);
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    assert_eq!(
+        fixture.handle.diagnostics().observations_published,
+        baseline,
+        "an equal poll without frame feedback must not republish"
+    );
+
+    // Live change: the window moves. The host truth moves first, and its
+    // owner's next read publishes it; any write this causes is paired with
+    // a fresh retained-frame readback.
+    scripted_change(&fixture, APP_A, "observer move", |host| {
+        host.set_window_rect(APP_A, 1, (300, 300, 100, 100));
+    });
+    let moved_publications = fixture.handle.diagnostics().observations_published;
+    let fresh = moved_publications - baseline;
+    assert_eq!(
+        fresh,
+        2,
+        "one fresh reread plus exactly one equal feedback readback (the feedback-owed \
+         publish that distinguishes a completed attempt from an ordinary poll), got {fresh}: {:?}",
+        fixture.handle.diagnostics()
+    );
     // Settles: the publication count holds (fresh truth consumed once),
     // and the plan still covers exactly the homed member. The settlement
     // fence proves every worker pass drained, so a storm would already be
@@ -1198,7 +1557,7 @@ fn observer_reread_publishes_fresh_truth_without_storm() {
     settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     assert_eq!(
         fixture.handle.diagnostics().observations_published,
-        2,
+        moved_publications,
         "reread must not storm: {:?}",
         fixture.handle.diagnostics()
     );
@@ -1210,6 +1569,10 @@ fn observer_reread_publishes_fresh_truth_without_storm() {
             .map(|f| f.window.as_str())
             .collect::<Vec<_>>(),
         vec!["1001_1"]
+    );
+    assert!(
+        within(host(&fixture).actual_geometry()["1001_1"], work_areas()[0]),
+        "settled readback must report the actual tiled frame"
     );
     shutdown_clean(&fixture);
 }
@@ -1325,42 +1688,35 @@ fn space_switch_preserves_hidden_layout_without_retirement() {
     // current to 12 tiles the newly-visible window there while 11 keeps
     // its exact session (no retirement, no frames or focus into the
     // hidden Space); switching back restores the exact moved frames.
-    let fixture = start(scoped_config());
+    let fixture = start_hosted(scoped_config());
     let mut first = two_display_snapshot();
     first.rows[0].spaces = vec![11, 12];
     first.rows[0].current = Some(11);
     first.revision =
         topology::fingerprint_snapshot(&first.displays, &first.rows, first.separate_spaces);
-    let revision = fixture.handle.update_topology_with(first, &user_space);
-    let gen_a = fixture.handle.launch_app(APP_A).expect("launch");
-    let gen_b = fixture.handle.launch_app(APP_B).expect("launch B");
-    // A tiles three windows on 11 (a real tree, not a single split);
-    // B holds display 2's witness on 21.
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            10,
-            vec![(win(1), vec![11]), (win(2), vec![11]), (win(4), vec![11]),],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            10,
-            vec![(win(9), vec![21])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
-    let birth = wait_applied_rects(&fixture, &["1001_1", "1001_2", "1001_4"]);
-    while fixture.applied_rx.try_recv().is_ok() {}
+    fixture.handle.update_topology_with(first, &user_space);
+    // A tiles three windows on 11 (a real tree, not a single split); B
+    // holds display 2's witness on 21. The host inventory is the only
+    // observation lane, so every startup/readback is a real retained frame.
+    host(&fixture).add_window(APP_A, win(1), &[11]);
+    host(&fixture).add_window(APP_A, win(2), &[11]);
+    host(&fixture).add_window(APP_A, win(4), &[11]);
+    host(&fixture).add_window(APP_B, win(9), &[21]);
+    fixture.handle.launch_app(APP_A).expect("launch");
+    fixture.handle.launch_app(APP_B).expect("launch B");
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    let applied: BTreeSet<_> = fixture
+        .applied_rx
+        .try_iter()
+        .map(|record| record.2)
+        .collect();
+    let birth = host(&fixture).actual_geometry();
+    for window in ["1001_1", "1001_2", "1001_4"] {
+        assert!(
+            applied.contains(window),
+            "startup must apply a frame to {window}: {applied:?}"
+        );
+    }
     // Nontrivial layout: focus the leftmost window and move it right.
     // Leftmost-picked (never assumed order) so the move always has a
     // right neighbor; with three windows grouping/swapping always
@@ -1385,22 +1741,9 @@ fn space_switch_preserves_hidden_layout_without_retirement() {
         .filter(|f| f.window.starts_with("1001_"))
         .map(|f| (f.window.clone(), (f.x, f.y, f.w, f.h)))
         .collect();
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            11,
-            vec![
-                (retained(&birth, "1001_1", 1), vec![11]),
-                (retained(&birth, "1001_2", 2), vec![11]),
-                (retained(&birth, "1001_4", 4), vec![11]),
-            ],
-            Some(focus_wid),
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    // Focus enters through the owner's own read plus the main thread's
+    // frontmost leg, exactly like the live owner-slot handoff.
+    observe_focused_hosted(&fixture, APP_A, focus_wid, "focus leftmost");
     while fixture.applied_rx.try_recv().is_ok() {}
     // Fence the input thread's handoff first: its engine job can queue
     // behind the flush barrier otherwise, and the flush below would prove
@@ -1474,8 +1817,6 @@ fn space_switch_preserves_hidden_layout_without_retirement() {
             .map(|(_, r)| *r)
             .expect("moved window")
     };
-    let moved_frames: BTreeMap<String, (i32, i32, i32, i32)> =
-        moved_rects.iter().cloned().collect();
     while fixture.applied_rx.try_recv().is_ok() {}
     // Switch display 1 to 12 (11 stays known): A reports its triple
     // hidden plus a new window on 12; B is undisturbed.
@@ -1484,35 +1825,14 @@ fn space_switch_preserves_hidden_layout_without_retirement() {
     moved.rows[0].current = Some(12);
     moved.revision =
         topology::fingerprint_snapshot(&moved.displays, &moved.rows, moved.separate_spaces);
-    let revision2 = fixture.handle.update_topology_with(moved, &user_space);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            20,
-            vec![
-                (retained(&moved_frames, "1001_1", 1), vec![11]),
-                (retained(&moved_frames, "1001_2", 2), vec![11]),
-                (retained(&moved_frames, "1001_4", 4), vec![11]),
-                (win(3), vec![12]),
-            ],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            20,
-            vec![(win(9), vec![21])],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    let revision2 = topology_change_hosted(&fixture, "switch to 12", |handle| {
+        handle.update_topology_with(moved, &user_space)
+    });
+    // A new helper becomes visible on the now-current Space. The hidden
+    // triple reports its retained moved frames and stays silent.
+    scripted_change(&fixture, APP_A, "new window on 12", |host| {
+        host.add_window(APP_A, win(3), &[12]);
+    });
     // Only the current Space actuates: the newly-visible window tiles in
     // display 1's work area; the hidden triple takes no writes.
     let c = wait_applied(&fixture, "1001_3");
@@ -1561,41 +1881,29 @@ fn space_switch_preserves_hidden_layout_without_retirement() {
         .collect();
     desired.sort();
     assert_eq!(desired, vec!["1001_3".to_owned(), "1002_9".to_owned()]);
+    // The hidden triple's app-side frames drift while parked (the host
+    // remains the app's only truth); switching back reports those stale
+    // shapes, so the retained session must rewrite its exact moved layout.
+    scripted_change(&fixture, APP_A, "hidden frames drift", |host| {
+        host.set_windows(
+            APP_A,
+            vec![
+                (retained(&birth, "1001_1", 1), vec![11]),
+                (retained(&birth, "1001_2", 2), vec![11]),
+                (retained(&birth, "1001_4", 4), vec![11]),
+                (win_at(3, c.3.0, c.3.1, c.3.2, c.3.3), vec![12]),
+            ],
+        );
+    });
     // Switch back to 11: the triple returns with its exact moved frames.
     let mut back = two_display_snapshot();
     back.rows[0].spaces = vec![11, 12];
     back.rows[0].current = Some(11);
     back.revision =
         topology::fingerprint_snapshot(&back.displays, &back.rows, back.separate_spaces);
-    let revision3 = fixture.handle.update_topology_with(back, &user_space);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            30,
-            vec![
-                (retained(&moved_frames, "1001_1", 1), vec![11]),
-                (retained(&moved_frames, "1001_2", 2), vec![11]),
-                (retained(&moved_frames, "1001_4", 4), vec![11]),
-                (win_at(3, c.3.0, c.3.1, c.3.2, c.3.3), vec![12]),
-            ],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            30,
-            vec![(win(9), vec![21])],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    topology_change_hosted(&fixture, "switch back to 11", |handle| {
+        handle.update_topology_with(back, &user_space)
+    });
     let r1 = wait_applied_to(
         &fixture,
         "1001_1",
@@ -1924,38 +2232,19 @@ fn offcurrent_close_prunes_and_return_converges() {
     // A window closed while its Space is hidden prunes from the hidden
     // session without disturbing the current Space; returning converges
     // the survivor (which now fills the domain alone).
-    let fixture = start(scoped_config());
+    let fixture = start_hosted(scoped_config());
     let mut first = two_display_snapshot();
     first.rows[0].spaces = vec![11, 12];
     first.rows[0].current = Some(11);
     first.revision =
         topology::fingerprint_snapshot(&first.displays, &first.rows, first.separate_spaces);
-    let revision = fixture.handle.update_topology_with(first, &user_space);
-    let gen_a = fixture.handle.launch_app(APP_A).expect("launch");
-    let gen_b = fixture.handle.launch_app(APP_B).expect("launch B");
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            10,
-            vec![(win(1), vec![11]), (win(2), vec![11]),],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            10,
-            vec![(win(9), vec![21])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    fixture.handle.update_topology_with(first, &user_space);
+    host(&fixture).add_window(APP_A, win(1), &[11]);
+    host(&fixture).add_window(APP_A, win(2), &[11]);
+    host(&fixture).add_window(APP_B, win(9), &[21]);
+    fixture.handle.launch_app(APP_A).expect("launch");
+    fixture.handle.launch_app(APP_B).expect("launch B");
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     let f1 = wait_applied(&fixture, "1001_1");
     let _ = wait_applied(&fixture, "1001_2");
     while fixture.applied_rx.try_recv().is_ok() {}
@@ -1966,33 +2255,11 @@ fn offcurrent_close_prunes_and_return_converges() {
     moved.rows[0].current = Some(12);
     moved.revision =
         topology::fingerprint_snapshot(&moved.displays, &moved.rows, moved.separate_spaces);
-    let revision2 = fixture.handle.update_topology_with(moved, &user_space);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            20,
-            vec![(win(1), vec![11]), (win(2), vec![11]),],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            20,
-            vec![(win(9), vec![21])],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    let revision2 = topology_change_hosted(&fixture, "switch to 12", |handle| {
+        handle.update_topology_with(moved, &user_space)
+    });
     // Settlement fence proves every worker pass drained, so the single
     // drain below is exact — no fixed window.
-    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     while let Ok(record) = fixture.applied_rx.try_recv() {
         // Generation-gated like the switch test: only frames planned
         // under the switched revision count as hidden writes.
@@ -2002,48 +2269,18 @@ fn offcurrent_close_prunes_and_return_converges() {
     }
     // Close window 2 while hidden (simply absent from its app's next
     // snapshot — actual missing, not mere off-current).
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            30,
-            vec![(win(1), vec![11]),],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    scripted_change(&fixture, APP_A, "close hidden window", |host| {
+        host.remove_window(APP_A, 2);
+    });
     // Return to 11: only the survivor converges, filling the domain alone.
     let mut back = two_display_snapshot();
     back.rows[0].spaces = vec![11, 12];
     back.rows[0].current = Some(11);
     back.revision =
         topology::fingerprint_snapshot(&back.displays, &back.rows, back.separate_spaces);
-    let revision3 = fixture.handle.update_topology_with(back, &user_space);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            40,
-            vec![(win(1), vec![11]),],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            30,
-            vec![(win(9), vec![21])],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    topology_change_hosted(&fixture, "return to 11", |handle| {
+        handle.update_topology_with(back, &user_space)
+    });
     // Converge to the planned survivor frame (deterministic post-barrier
     // truth): superseded half-width records can land late under load.
     let survivor = fixture
@@ -2090,38 +2327,19 @@ fn space_type_gap_retains_hidden_layout_without_release() {
     // switches to 12 while 11 reads unreadable (hidden, silent, retained),
     // then returns to a readable 11 with the exact same frames and no
     // retirement anywhere in between.
-    let fixture = start(scoped_config());
+    let fixture = start_hosted(scoped_config());
     let mut first = two_display_snapshot();
     first.rows[0].spaces = vec![11, 12];
     first.rows[0].current = Some(11);
     first.revision =
         topology::fingerprint_snapshot(&first.displays, &first.rows, first.separate_spaces);
-    let revision = fixture.handle.update_topology_with(first, &user_space);
-    let gen_a = fixture.handle.launch_app(APP_A).expect("launch");
-    let gen_b = fixture.handle.launch_app(APP_B).expect("launch B");
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            10,
-            vec![(win(1), vec![11]), (win(2), vec![11]),],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            10,
-            vec![(win(9), vec![21])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    fixture.handle.update_topology_with(first, &user_space);
+    host(&fixture).add_window(APP_A, win(1), &[11]);
+    host(&fixture).add_window(APP_A, win(2), &[11]);
+    host(&fixture).add_window(APP_B, win(9), &[21]);
+    fixture.handle.launch_app(APP_A).expect("launch");
+    fixture.handle.launch_app(APP_B).expect("launch B");
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     let f1 = wait_applied(&fixture, "1001_1");
     let f2 = wait_applied(&fixture, "1001_2");
     while fixture.applied_rx.try_recv().is_ok() {}
@@ -2135,35 +2353,18 @@ fn space_type_gap_retains_hidden_layout_without_release() {
     let gap_type = |sid: u64| {
         if sid == 11 { None } else { user_space(sid) }
     };
-    let revision2 = fixture.handle.update_topology_with(moved, &gap_type);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            20,
-            vec![(win(1), vec![11]), (win(2), vec![11]), (win(3), vec![12]),],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            20,
-            vec![(win(9), vec![21])],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    let revision2 = topology_change_hosted(&fixture, "type gap switch", |handle| {
+        handle.update_topology_with(moved, &gap_type)
+    });
+    // The newly-visible window arrives on the current Space while 11's
+    // type is unknown; the whole report stays held.
+    scripted_change(&fixture, APP_A, "gap window on 12", |host| {
+        host.add_window(APP_A, win(3), &[12]);
+    });
     // Whole-report hold: the gap fences every scope, so the new
     // window on the current Space takes no writes either.
     // Settlement fence proves every worker pass drained, so the single
     // drain below is exact — no fixed window.
-    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     while let Ok(record) = fixture.applied_rx.try_recv() {
         // Generation-gated: only frames planned under the gap revision
         // count.
@@ -2199,30 +2400,18 @@ fn space_type_gap_retains_hidden_layout_without_release() {
     back.rows[0].current = Some(11);
     back.revision =
         topology::fingerprint_snapshot(&back.displays, &back.rows, back.separate_spaces);
-    let revision3 = fixture.handle.update_topology_with(back, &user_space);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
+    // The hidden pair's app-side frames drift under the gap; the readable
+    // return reports those stale shapes and must restore the exact
+    // pre-gap layout.
+    scripted_change(&fixture, APP_A, "gap frames drift", |host| {
+        host.set_windows(
             APP_A,
-            gen_a,
-            30,
-            vec![(win(1), vec![11]), (win(2), vec![11]), (win(3), vec![12]),],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            30,
-            vec![(win(9), vec![21])],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+            vec![(win(1), vec![11]), (win(2), vec![11]), (win(3), vec![12])],
+        );
+    });
+    topology_change_hosted(&fixture, "readable return to 11", |handle| {
+        handle.update_topology_with(back, &user_space)
+    });
     let r1 = wait_applied(&fixture, "1001_1");
     let r2 = wait_applied(&fixture, "1001_2");
     assert_eq!(r1.3, f1.3, "readable return restores exact frames");
@@ -2245,38 +2434,20 @@ fn skipped_display_parks_layout_then_resumes_exact() {
     // reconciles, and no effects instead of releasing. Fresh evidence for
     // the same keys resumes the exact pre-gap frames with no retirement
     // anywhere.
-    let fixture = start(scoped_config());
+    let fixture = start_hosted(scoped_config());
     let mut first = two_display_snapshot();
     first.rows[0].spaces = vec![11, 12];
     first.rows[0].current = Some(11);
     first.revision =
         topology::fingerprint_snapshot(&first.displays, &first.rows, first.separate_spaces);
-    let revision = fixture.handle.update_topology_with(first, &user_space);
-    let gen_a = fixture.handle.launch_app(APP_A).expect("launch");
-    let gen_b = fixture.handle.launch_app(APP_B).expect("launch B");
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            10,
-            vec![(win(1), vec![11]), (win(2), vec![11]), (win(4), vec![11]),],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            10,
-            vec![(win(9), vec![21])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    fixture.handle.update_topology_with(first, &user_space);
+    host(&fixture).add_window(APP_A, win(1), &[11]);
+    host(&fixture).add_window(APP_A, win(2), &[11]);
+    host(&fixture).add_window(APP_A, win(4), &[11]);
+    host(&fixture).add_window(APP_B, win(9), &[21]);
+    fixture.handle.launch_app(APP_A).expect("launch");
+    fixture.handle.launch_app(APP_B).expect("launch B");
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     let f1 = wait_applied(&fixture, "1001_1");
     let f2 = wait_applied(&fixture, "1001_2");
     let f4 = wait_applied(&fixture, "1001_4");
@@ -2294,30 +2465,9 @@ fn skipped_display_parks_layout_then_resumes_exact() {
         ],
         Some(true),
     );
-    let revision2 = fixture.handle.update_topology_with(gap, &user_space);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            20,
-            vec![(win(1), vec![11]), (win(2), vec![11]), (win(4), vec![11]),],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            20,
-            vec![(win(9), vec![21])],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    let revision2 = topology_change_hosted(&fixture, "skipped display gap", |handle| {
+        handle.update_topology_with(gap, &user_space)
+    });
     // The skip is recognized (not silent), and the parked triple takes
     // no writes while display 2 keeps tiling alone.
     assert!(
@@ -2330,7 +2480,6 @@ fn skipped_display_parks_layout_then_resumes_exact() {
     );
     // Settlement fence proves every worker pass drained, so the single
     // drain below is exact — no fixed window.
-    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     while let Ok(record) = fixture.applied_rx.try_recv() {
         // Generation-gated: only frames planned under the gap revision
         // count.
@@ -2363,30 +2512,17 @@ fn skipped_display_parks_layout_then_resumes_exact() {
     back.rows[0].current = Some(11);
     back.revision =
         topology::fingerprint_snapshot(&back.displays, &back.rows, back.separate_spaces);
-    let revision3 = fixture.handle.update_topology_with(back, &user_space);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
+    // The parked triple's app-side frames drift during the gap; the resume
+    // reports those stale shapes and must restore the exact pre-gap layout.
+    scripted_change(&fixture, APP_A, "parked frames drift", |host| {
+        host.set_windows(
             APP_A,
-            gen_a,
-            30,
-            vec![(win(1), vec![11]), (win(2), vec![11]), (win(4), vec![11]),],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            30,
-            vec![(win(9), vec![21])],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+            vec![(win(1), vec![11]), (win(2), vec![11]), (win(4), vec![11])],
+        );
+    });
+    topology_change_hosted(&fixture, "resume display 1", |handle| {
+        handle.update_topology_with(back, &user_space)
+    });
     let r1 = wait_applied(&fixture, "1001_1");
     let r2 = wait_applied(&fixture, "1001_2");
     let r4 = wait_applied(&fixture, "1001_4");
@@ -2409,36 +2545,15 @@ fn skip_then_actual_removal_releases() {
     // A skipped (still-present) display parks without release; removing
     // it for real afterwards releases its domains normally while the
     // surviving display is undisturbed.
-    let fixture = start(scoped_config());
+    let fixture = start_hosted(scoped_config());
     fixture
         .handle
         .update_topology_with(two_display_snapshot(), &user_space);
-    let gen_a = fixture.handle.launch_app(APP_A).expect("launch");
-    let gen_b = fixture.handle.launch_app(APP_B).expect("launch B");
-    let revision = fixture.handle.topology_revision().expect("revision");
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            10,
-            vec![(win(1), vec![11])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            10,
-            vec![(win(2), vec![21])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    host(&fixture).add_window(APP_A, win(1), &[11]);
+    host(&fixture).add_window(APP_B, win(2), &[21]);
+    fixture.handle.launch_app(APP_A).expect("launch");
+    fixture.handle.launch_app(APP_B).expect("launch B");
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     let _ = wait_applied_pair(&fixture, "1001_1", "1002_2");
     while fixture.applied_rx.try_recv().is_ok() {}
     // Skip display 1 first (unhomable row, still present): parked, never
@@ -2454,33 +2569,11 @@ fn skip_then_actual_removal_releases() {
         ],
         Some(true),
     );
-    let revision2 = fixture.handle.update_topology_with(gap, &user_space);
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            20,
-            vec![(win(1), vec![11])],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            20,
-            vec![(win(2), vec![21])],
-            None,
-            revision2
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    let revision2 = topology_change_hosted(&fixture, "skip display 1", |handle| {
+        handle.update_topology_with(gap, &user_space)
+    });
     // Settlement fence proves every worker pass drained, so the single
     // drain below is exact — no fixed window.
-    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     while let Ok(record) = fixture.applied_rx.try_recv() {
         // Generation-gated: only frames planned under the gap revision
         // count.
@@ -2503,32 +2596,19 @@ fn skip_then_actual_removal_releases() {
         &[row(Some("uuid-2"), &[21], Some(21))],
         Some(true),
     );
-    let revision3 = fixture.handle.update_topology_with(single, &user_space);
+    topology_change_hosted(&fixture, "unplug display 1", |handle| {
+        handle.update_topology_with(single, &user_space)
+    });
     // The parked app reports covering-but-homeless (unplugged display),
     // riding unknown so its stale hold stops fencing the inventory.
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            30,
-            vec![(win(1), vec![])],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            30,
-            vec![(win(2), vec![21])],
-            None,
-            revision3
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    scripted_change(&fixture, APP_A, "covering homeless report", |host| {
+        host.set_windows(APP_A, vec![(win(1), vec![])]);
+    });
+    // The survivor's app-side frame moved meanwhile; its fresh report is
+    // what actuates against the surviving display's new work area.
+    scripted_change(&fixture, APP_B, "survivor re-report", |host| {
+        host.set_window_rect(APP_B, 2, (0, 0, 100, 100));
+    });
     let b = wait_applied(&fixture, "1002_2");
     assert!(
         within(b.3, (0, 0, 1440, 900)),
@@ -3521,38 +3601,27 @@ fn hidden_space_roundtrip_preserves_per_window_slots_across_blind_interval() {
     // counter (zero hidden dispatches); the return leg collects every
     // applied record under the file's usual WAIT deadline and forbids any
     // intermediate reassignment.
-    let fixture = start(scoped_config());
-    let revision = fixture
+    let fixture = start_hosted(scoped_config());
+    fixture
         .handle
         .update_topology_with(two_space_snapshot(), &user_space);
-    let gen_a = fixture.handle.launch_app(APP_A).expect("launch A");
-    let gen_b = fixture.handle.launch_app(APP_B).expect("launch B");
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            10,
-            vec![(win(1), vec![11]), (win(2), vec![11]), (win(3), vec![11])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            10,
-            vec![(win(1), vec![11])],
-            Some(1),
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
-    // Settled oracle: the core's exact desired plan, fenced by the flush
-    // above (the plan is written synchronously on the engine thread, so no
-    // quiescence wait is needed to read it).
+    host(&fixture).add_window(APP_A, win(1), &[11]);
+    host(&fixture).add_window(APP_A, win(2), &[11]);
+    host(&fixture).add_window(APP_A, win(3), &[11]);
+    host(&fixture).add_window(APP_B, win(1), &[11]);
+    // The helper is focused throughout: owner-local selected read plus the
+    // main thread's frontmost leg.
+    host(&fixture).set_focus(APP_B, Some(1));
+    fixture.handle.update_focus_evidence(FocusEvidence {
+        frontmost_pid: Some(APP_B),
+        frontmost_bundle: None,
+        ax_focus: Some((APP_B, Some(1))),
+    });
+    fixture.handle.launch_app(APP_A).expect("launch A");
+    fixture.handle.launch_app(APP_B).expect("launch B");
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    // Settled oracle: the core's exact desired plan, fenced by the settle
+    // above (the plan is written synchronously on the engine thread).
     let mut settled: BTreeMap<String, (i32, i32, i32, i32)> = BTreeMap::new();
     for row in fixture.handle.last_desired_geometry() {
         settled.insert(row.window.clone(), (row.x, row.y, row.w, row.h));
@@ -3562,37 +3631,13 @@ fn hidden_space_roundtrip_preserves_per_window_slots_across_blind_interval() {
         vec!["1001_1", "1001_2", "1001_3", "1002_1"],
         "settled plan must tile exactly the four admitted windows"
     );
-    let at = |window: &str, wid: u32| {
-        let rect = settled[window];
-        (win_at(wid, rect.0, rect.1, rect.2, rect.3), vec![11])
-    };
-    // Converged readback: live AX re-reads the tiled frames, so the
-    // return-leg snapshots below carry settled geometry exactly like a
-    // live readback (observed rectangles never steer the core plan, but
-    // the shape matches production, where AX reports real frames).
+    // Converged readback: every owner's paired post-write read retained
+    // the host's actual tiled frames, exactly like a live readback.
     assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            11,
-            vec![at("1001_1", 1), at("1001_2", 2), at("1001_3", 3)],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
+        host(&fixture).actual_geometry(),
+        settled,
+        "owner readback must retain the settled native frames"
     );
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            11,
-            vec![at("1002_1", 1)],
-            Some(1),
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
     // No drain needed here: pre-return leftovers all carry settled rects,
     // and the return collector below attributes records by per-app command
     // id, so stragglers can neither false-fail nor satisfy convergence.
@@ -3602,33 +3647,21 @@ fn hidden_space_roundtrip_preserves_per_window_slots_across_blind_interval() {
     arrived.rows[0].current = Some(12);
     arrived.revision =
         topology::fingerprint_snapshot(&arrived.displays, &arrived.rows, arrived.separate_spaces);
-    let revision = fixture.handle.update_topology_with(arrived, &user_space);
+    let revision = topology_change_hosted(&fixture, "arrive on 12", |handle| {
+        handle.update_topology_with(arrived, &user_space)
+    });
     let emitted_before = fixture.handle.diagnostics().frames_emitted;
-    for seq in [12, 13] {
-        assert_eq!(
-            fixture.handle.submit_scoped_observation(scoped_obs(
-                APP_A,
-                gen_a,
-                seq,
-                vec![],
-                None,
-                revision
-            )),
-            SubmitOutcome::Accepted
-        );
-        assert_eq!(
-            fixture.handle.submit_scoped_observation(scoped_obs(
-                APP_B,
-                gen_b,
-                seq,
-                vec![],
-                None,
-                revision
-            )),
-            SubmitOutcome::Accepted
-        );
-        assert!(fixture.handle.flush(FLUSH));
-    }
+    // Blind AX: the hidden apps report successful but EMPTY reads. The
+    // second logical round is an equal poll, which must deduplicate.
+    scripted_change(&fixture, APP_A, "blind A", |host| {
+        host.set_windows(APP_A, Vec::new());
+    });
+    scripted_change(&fixture, APP_B, "blind B", |host| {
+        host.set_windows(APP_B, Vec::new());
+    });
+    host(&fixture).bump(APP_A);
+    host(&fixture).bump(APP_B);
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     // Hidden legs dispatch nothing: non-current rows are filtered before
     // emission, so the cumulative counter must not advance.
     assert_eq!(
@@ -3657,23 +3690,14 @@ fn hidden_space_roundtrip_preserves_per_window_slots_across_blind_interval() {
     );
     // Independent domain: a new helper admitted on the current 12 tiles
     // there without touching the hidden Space-11 layout.
-    let gen_c = fixture.handle.launch_app(APP_C).expect("launch C");
+    host(&fixture).add_window(APP_C, win(1), &[12]);
     let emitted_before = fixture.handle.diagnostics().frames_emitted;
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_C,
-            gen_c,
-            10,
-            vec![(win(1), vec![12])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    let mark = log_mark(&fixture.handle);
+    fixture.handle.launch_app(APP_C).expect("launch C");
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    wait_owner_admitted(&fixture.handle, APP_C, mark, "launch C");
     // Whole-report hold: the blind apps fence every scope, so the
     // helper admitted here takes no writes either.
-    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
     while let Ok(record) = fixture.applied_rx.try_recv() {
         if record.4 == revision {
             panic!("blind-interval admission takes no writes: {record:?}");
@@ -3702,6 +3726,20 @@ fn hidden_space_roundtrip_preserves_per_window_slots_across_blind_interval() {
         vec![(1001, 1), (1001, 2), (1001, 3), (1002, 1)],
         "admission on 12 must preserve every hidden member"
     );
+    // While blind, the hidden apps' own frames drift. On return their
+    // fresh reports list the Space-11 windows in reverse enumeration
+    // order with those stale shapes, so per-window identity is re-proved
+    // by the applied frames instead of a redundant-skip shortcut.
+    scripted_change(&fixture, APP_A, "restore hidden A", |host| {
+        host.set_windows(
+            APP_A,
+            vec![(win(3), vec![11]), (win(2), vec![11]), (win(1), vec![11])],
+        );
+    });
+    scripted_change(&fixture, APP_B, "restore hidden B", |host| {
+        host.set_focus(APP_B, Some(1));
+        host.set_windows(APP_B, vec![(win(1), vec![11])]);
+    });
     // Return trip to 11: AX re-lists the Space-11 windows in reverse
     // enumeration order (the live re-listing order hypothesis behind the
     // outer-swap fingerprint); the helper on 12 goes blind in turn.
@@ -3725,44 +3763,10 @@ fn hidden_space_roundtrip_preserves_per_window_slots_across_blind_interval() {
     back.rows[0].current = Some(11);
     back.revision =
         topology::fingerprint_snapshot(&back.displays, &back.rows, back.separate_spaces);
-    let revision = fixture.handle.update_topology_with(back, &user_space);
     let emitted_before = fixture.handle.diagnostics().frames_emitted;
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_A,
-            gen_a,
-            14,
-            vec![at("1001_3", 3), at("1001_2", 2), at("1001_1", 1)],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_B,
-            gen_b,
-            14,
-            vec![at("1002_1", 1)],
-            Some(1),
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
-    assert_eq!(
-        fixture.handle.submit_scoped_observation(scoped_obs(
-            APP_C,
-            gen_c,
-            11,
-            vec![(win(1), vec![12])],
-            None,
-            revision
-        )),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    topology_change_hosted(&fixture, "return to 11", |handle| {
+        handle.update_topology_with(back, &user_space)
+    });
     // The return leg must dispatch (guards vacuity-by-straggler: without
     // fresh dispatches the collector below could converge on pre-return
     // records alone).
@@ -3815,11 +3819,9 @@ fn hidden_space_roundtrip_preserves_per_window_slots_across_blind_interval() {
     );
     // Identity stability: every return-leg frame carries its settled
     // rect — any slot reassignment, intermediate or final, fails here.
-    // (Offline the worker cannot redundant-skip — its last-scoped
-    // readback only converges via backend reads, which direct submits
-    // bypass — so same-rect rewrites still arrive; live they are
-    // suppressed once AX reads the frames back. The invariant under test
-    // is identity stability, which same-rect rewrites preserve.)
+    // The hidden apps' frames drifted while blind, so the resumed layout
+    // rewrites every window (no redundant-skip shortcut can vacate the
+    // walk). The invariant under test is identity stability.
     let mut mismatched: Vec<String> = Vec::new();
     for record in &returned {
         let expected = &settled[&record.2];

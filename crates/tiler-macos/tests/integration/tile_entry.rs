@@ -26,9 +26,8 @@ use tiler_macos::input::cg_flag_bits;
 use tiler_macos::input_match::TapKeyKind;
 use tiler_macos::native_input::tile_catalogue;
 use tiler_macos::runtime::{
-    AxCompletion, InputDirection, ObservedWindow, Runtime, RuntimeConfig, RuntimeHandle,
-    ScopedBackendSnapshot, ScopedObservation, ScopedWindowMeta, ShutdownOutcome, SubmitOutcome,
-    TopologyMode,
+    AxCompletion, FocusEvidence, InputDirection, ObservedWindow, Runtime, RuntimeConfig,
+    RuntimeHandle, ScopedBackendSnapshot, ScopedWindowMeta, ShutdownOutcome, TopologyMode,
 };
 use tiler_macos::runtime_backend::{
     AxBackend, AxBackendFactory, InputSource, InputSourceFactory, RawKeyEvent,
@@ -55,6 +54,11 @@ struct FakeInner {
     /// Scripted scoped snapshots per pid (absent = read fails closed, so
     /// the worker-driven startup below owns its own sequence space).
     scoped: Mutex<BTreeMap<u32, ScopedBackendSnapshot>>,
+    /// Test-authored owner focus truth: `Some(wid)` makes this fake's own
+    /// reads report that app-local window plus its CG and selected-oracle
+    /// legs, joining the main-thread evidence the fixture publishes.
+    /// `None` keeps the startup snapshot unfocused.
+    focused: Mutex<Option<u32>>,
     /// Every frame actually applied through the backend, in application
     /// order. Offline evidence that a composed maximize reply reached the
     /// native effect lane, not just the desired geometry cache.
@@ -65,6 +69,52 @@ struct FakeBackend {
     pid: u32,
     inner: Arc<FakeInner>,
     bound: Option<u64>,
+    /// Last revision this fake's autonomous poll reported; a revision
+    /// change drives exactly one whole-owner reread (native observer
+    /// semantics), never a timer and never a repeated equal read.
+    polled_revision: Option<u64>,
+}
+
+impl FakeBackend {
+    /// One owner-thread read: the scripted inventory overlaid with this
+    /// fake's actual applied frames (a setter never rewrites back to the
+    /// original script) and the test-authored focus joined to the same
+    /// app-local, CG, and selected-oracle legs a real owner attests. The
+    /// worker stamps the main-thread frontmost evidence over the top.
+    fn owner_read(&self) -> Result<ScopedBackendSnapshot, String> {
+        let revision = self
+            .bound
+            .ok_or_else(|| format!("pid {}: no native context bound", self.pid))?;
+        let mut snapshot = self
+            .inner
+            .scoped
+            .lock()
+            .expect("mutex")
+            .get(&self.pid)
+            .cloned()
+            .ok_or_else(|| format!("no scoped snapshot for pid {}", self.pid))?;
+        // A correct backend stamps the bound (current) revision it read
+        // under; the engine re-fences it.
+        snapshot.revision = revision;
+        for record in self.inner.applied.lock().expect("mutex").iter() {
+            if let Some(window) = snapshot.windows.iter_mut().find(|w| w.wid == record.wid) {
+                window.x = record.x;
+                window.y = record.y;
+                window.w = record.w;
+                window.h = record.h;
+            }
+        }
+        let focused = self
+            .inner
+            .focused
+            .lock()
+            .expect("mutex")
+            .filter(|wid| snapshot.windows.iter().any(|w| w.wid == *wid));
+        snapshot.focused_wid = focused;
+        snapshot.focus_cg_owned = focused.is_some();
+        snapshot.sys_focus = focused.map(|wid| (self.pid, Some(wid)));
+        Ok(snapshot)
+    }
 }
 
 impl AxBackend for FakeBackend {
@@ -98,21 +148,22 @@ impl AxBackend for FakeBackend {
     }
 
     fn snapshot_scoped(&mut self) -> Result<ScopedBackendSnapshot, String> {
-        let revision = self
-            .bound
-            .ok_or_else(|| format!("pid {}: no native context bound", self.pid))?;
-        let mut snapshot = self
-            .inner
-            .scoped
-            .lock()
-            .expect("mutex")
-            .get(&self.pid)
-            .cloned()
-            .ok_or_else(|| format!("no scoped snapshot for pid {}", self.pid))?;
-        // A correct backend stamps the bound (current) revision it read
-        // under; the engine re-fences it.
-        snapshot.revision = revision;
-        Ok(snapshot)
+        self.owner_read()
+    }
+
+    fn poll_scoped(&mut self, stop: &AtomicBool) -> Option<Result<ScopedBackendSnapshot, String>> {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        let revision = self.bound?;
+        if self.polled_revision == Some(revision) {
+            return None;
+        }
+        // A revision-changing publication requests one whole-owner reread on
+        // this pump. A failed read consumes the attempt and preserves
+        // retained engine state; it never retries on a timer.
+        self.polled_revision = Some(revision);
+        Some(self.owner_read())
     }
 }
 
@@ -126,6 +177,7 @@ impl AxBackendFactory for FakeFactory {
             pid,
             inner: Arc::clone(&self.inner),
             bound: None,
+            polled_revision: None,
         }))
     }
 }
@@ -186,8 +238,9 @@ fn win(wid: u32, x: i32, y: i32, w: i32, h: i32) -> ObservedWindow {
 struct Fixture {
     handle: RuntimeHandle,
     input_tx: mpsc::Sender<RawKeyEvent>,
-    revision: u64,
-    applied: Arc<Mutex<Vec<AppliedFrame>>>,
+    /// Shared fake state: the test authors owner focus here while the
+    /// worker publishes the main-thread evidence that joins it.
+    inner: Arc<FakeInner>,
 }
 
 /// Default native topology: one display, Spaces 11+12 with 11 current.
@@ -270,7 +323,9 @@ fn catalogue_windows() -> Vec<ObservedWindow> {
 }
 
 /// Worker-published startup snapshot: same windows, exact current-Space
-/// membership, unfocused (the focused submit below owns focus truth).
+/// membership, unfocused. Focus enters through the owner's own later reads
+/// after [`observe_focused`] authors it, never through a fabricated startup
+/// claim.
 fn scripted() -> ScopedBackendSnapshot {
     let windows = catalogue_windows();
     let meta: Vec<ScopedWindowMeta> = windows.iter().map(|w| meta(w.wid, vec![11])).collect();
@@ -291,27 +346,6 @@ fn scripted() -> ScopedBackendSnapshot {
     }
 }
 
-/// Focused scoped observation: agreeing global evidence (frontmost + AX +
-/// CG all name the reporter), exact membership, fresh complete CG read.
-fn scoped_obs(generation: u64, seq: u64, focused: u32, revision: u64) -> ScopedObservation {
-    let windows = catalogue_windows();
-    let meta: Vec<ScopedWindowMeta> = windows.iter().map(|w| meta(w.wid, vec![11])).collect();
-    ScopedObservation {
-        pid: APP,
-        generation,
-        seq,
-        windows,
-        focused_wid: Some(focused),
-        revision,
-        frontmost_pid: Some(APP),
-        ax_focus: Some((APP, Some(focused))),
-        cg_owned: true,
-        meta,
-        cg_complete: true,
-        cg_owner_wids: vec![1, 2, 3],
-    }
-}
-
 fn start_catalogue() -> Fixture {
     let (input_tx, input_rx) = mpsc::channel();
     let config = RuntimeConfig {
@@ -319,10 +353,10 @@ fn start_catalogue() -> Fixture {
         tile_bindings: Some(tile_catalogue()),
         ..RuntimeConfig::default()
     };
-    let applied = Arc::new(Mutex::new(Vec::new()));
     let inner = Arc::new(FakeInner {
         scoped: Mutex::new(BTreeMap::new()),
-        applied: Arc::clone(&applied),
+        focused: Mutex::new(None),
+        applied: Arc::new(Mutex::new(Vec::new())),
     });
     let handle = Runtime::start(
         config,
@@ -334,32 +368,47 @@ fn start_catalogue() -> Fixture {
         }),
     )
     .expect("runtime starts");
-    let revision = handle.update_topology_with(single_display_snapshot(), &user_space);
+    handle.update_topology_with(single_display_snapshot(), &user_space);
     inner.scoped.lock().expect("mutex").insert(APP, scripted());
     Fixture {
         handle,
         input_tx,
-        revision,
-        applied,
+        inner,
     }
 }
 
-fn observe_focused(fixture: &Fixture, generation: u64, wid: u32) {
-    // The worker's own startup observation takes sequence 1, so this
-    // superseeding sequence 2 must be QUEUED after it: the startup send
-    // happens after `launch_app` reports ready, so without this wait the
-    // seq-2 submit can win the inbox race, seq 1 is then rejected as
-    // out-of-order, and the focus arrives at admission (`tiled`) instead
-    // of as a focus projection — the geometry oracles below assume the
-    // projection path (focused tile parked top-right, interior left edge).
+/// Publish the focus change through the same two legs production joins:
+/// the owner's own read reports `wid` as app-local focus with its CG and
+/// selected-oracle legs, and the main thread supplies the frontmost leg.
+/// The owner's forced reread is the causal arrival evidence; settle then
+/// proves the engine consumed it and drains the resulting frames and
+/// post-write readbacks, so later chords see retained focus rather than a
+/// cleared/unpromoted read.
+fn observe_focused(fixture: &Fixture, wid: u32) {
+    // The worker's startup observation is sequence 1; settle it so the
+    // pre-focus admission plan and its readbacks are complete before the
+    // focus change is published.
     wait_startup_observation(&fixture.handle);
-    assert_eq!(
-        fixture
-            .handle
-            .submit_scoped_observation(scoped_obs(generation, 2, wid, fixture.revision)),
-        SubmitOutcome::Accepted
-    );
-    assert!(fixture.handle.flush(FLUSH));
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    let published = fixture.handle.diagnostics().observations_published;
+
+    *fixture.inner.focused.lock().expect("mutex") = Some(wid);
+    fixture.handle.update_focus_evidence(FocusEvidence {
+        frontmost_pid: Some(APP),
+        frontmost_bundle: None,
+        ax_focus: Some((APP, Some(wid))),
+    });
+
+    // Frontmost-change refresh: the owner must reread and publish the new
+    // focus truth (no timer; the worker's own send is the evidence). The
+    // settle fence then proves the engine consumed that publication.
+    fixture
+        .handle
+        .wait_diagnostics_for_test(WAIT, |diagnostics| {
+            diagnostics.observations_published > published
+        })
+        .unwrap_or_else(|| panic!("owner never republished the focus change"));
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
 }
 
 fn send_key(fixture: &Fixture, flags: u64, key_code: u32) {
@@ -512,8 +561,8 @@ fn reply_count(handle: &RuntimeHandle, prefix: &str) -> u64 {
 #[test]
 fn catalogue_forwards_focus_move_float_with_exact_arms() {
     let fixture = start_catalogue();
-    let generation = fixture.handle.launch_app(APP).expect("launch");
-    observe_focused(&fixture, generation, 1);
+    fixture.handle.launch_app(APP).expect("launch");
+    observe_focused(&fixture, 1);
 
     const CTRL: u64 = 0x0004_0000;
     const SHIFT: u64 = 0x0002_0000;
@@ -558,8 +607,8 @@ fn catalogue_forwards_focus_move_float_with_exact_arms() {
 #[test]
 fn catalogue_ignores_extras_keyups_and_unrelated() {
     let fixture = start_catalogue();
-    let generation = fixture.handle.launch_app(APP).expect("launch");
-    observe_focused(&fixture, generation, 1);
+    fixture.handle.launch_app(APP).expect("launch");
+    observe_focused(&fixture, 1);
 
     const CTRL: u64 = 0x0004_0000;
     const SHIFT: u64 = 0x0002_0000;
@@ -901,6 +950,7 @@ fn desired_frame(handle: &RuntimeHandle, window: &str) -> Option<(i32, i32, i32,
 
 fn applied_for(fixture: &Fixture, wid: u32) -> Vec<(i32, i32, i32, i32)> {
     fixture
+        .inner
         .applied
         .lock()
         .expect("mutex")
@@ -929,8 +979,8 @@ fn catalogue_resize_arms_are_exact() {
     const CTRL: u64 = 0x0004_0000;
     const SHIFT: u64 = 0x0002_0000;
     let fixture = start_catalogue();
-    let generation = fixture.handle.launch_app(APP).expect("launch");
-    observe_focused(&fixture, generation, 1);
+    fixture.handle.launch_app(APP).expect("launch");
+    observe_focused(&fixture, 1);
 
     let mut forwarded = fixture.handle.diagnostics().input_forwarded;
     // Focus, move, grow, shrink on H: one forward each, serialized.
@@ -977,8 +1027,8 @@ fn catalogue_resize_grow_shrink_moves_frames_by_shared_steps() {
     const CTRL: u64 = 0x0004_0000;
     const SHIFT: u64 = 0x0002_0000;
     let fixture = start_catalogue();
-    let generation = fixture.handle.launch_app(APP).expect("launch");
-    observe_focused(&fixture, generation, 1);
+    fixture.handle.launch_app(APP).expect("launch");
+    observe_focused(&fixture, 1);
     assert!(fixture.handle.flush(FLUSH));
 
     let w0 = desired_width(&fixture.handle, "1001_1").expect("planned frame for 1001_1");
@@ -1020,8 +1070,8 @@ fn catalogue_orientation_toggles_once_per_press_with_frame_change() {
     // (Windows R-LAY-01 one-per-press parity).
     const CTRL: u64 = 0x0004_0000;
     let fixture = start_catalogue();
-    let generation = fixture.handle.launch_app(APP).expect("launch");
-    observe_focused(&fixture, generation, 1);
+    fixture.handle.launch_app(APP).expect("launch");
+    observe_focused(&fixture, 1);
     assert!(fixture.handle.flush(FLUSH));
     let before = desired_snapshot(&fixture.handle);
     assert!(!before.is_empty());
@@ -1076,8 +1126,8 @@ fn catalogue_maximize_composes_work_area_and_restores_base_on_repress() {
     // repeat consumes without dispatch until M comes back up.
     const CTRL: u64 = 0x0004_0000;
     let fixture = start_catalogue();
-    let generation = fixture.handle.launch_app(APP).expect("launch");
-    observe_focused(&fixture, generation, 1);
+    fixture.handle.launch_app(APP).expect("launch");
+    observe_focused(&fixture, 1);
     let deadline = std::time::Instant::now() + WAIT;
     settle_known(&fixture.handle, deadline);
 
@@ -1157,15 +1207,18 @@ fn catalogue_maximize_composes_work_area_and_restores_base_on_repress() {
     settle_known(&fixture.handle, deadline);
     assert_eq!(applied_for(&fixture, 1).last(), Some(&(0, 0, 1440, 900)));
 
-    let revision = fixture
+    fixture
         .handle
         .update_topology_with(snapshot_with_visible_work_area(1280.0, 800.0), &user_space);
-    assert_eq!(
-        fixture
-            .handle
-            .submit_scoped_observation(scoped_obs(generation, 3, 1, revision)),
-        SubmitOutcome::Accepted
-    );
+    // The revision change makes the owner reread once (native observer
+    // semantics) with its actual geometry and focus join; the engine's
+    // recomputed overlay is the causal proof the fresh topology reached core.
+    fixture
+        .handle
+        .wait_diagnostics_for_test(WAIT, |_| {
+            desired_frame(&fixture.handle, "1001_1") == Some((0, 0, 1280, 800))
+        })
+        .unwrap_or_else(|| panic!("new work area never recomputed the maximize overlay"));
     settle_known(&fixture.handle, deadline);
     assert_eq!(
         desired_frame(&fixture.handle, "1001_1"),
