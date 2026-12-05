@@ -2388,7 +2388,7 @@ fn incomplete_roster_never_releases() {
                     SB_NEW.to_owned(),
                 ],
                 created_native: Some(SB_NEW.to_owned()),
-                attempt_ms: 4,
+                attempt_ms: 3,
             }],
         ),
     );
@@ -2398,6 +2398,12 @@ fn incomplete_roster_never_releases() {
         .find(|row| row.output.0 == "out-a" && row.native_binding.as_deref() == Some(UA1))
         .expect("complete roster adopts the vacated desktop fresh");
     assert_ne!(fresh_row.id, migrated, "fresh row is never the migrated id");
+    assert!(
+        complete.workspaces.iter().any(|row| row.output.0 == "out-b"
+            && row.id == migrated
+            && row.native_binding.as_deref() == Some(SB_NEW)),
+        "the identical redelivery binds the migrated workspace on the target"
+    );
 }
 
 #[test]

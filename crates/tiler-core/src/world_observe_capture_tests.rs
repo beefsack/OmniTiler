@@ -11719,6 +11719,271 @@ fn staged_native_creation_exact_tuple_clocks_and_first_receipt() {
     assert!(retained.ambiguous, "future stamp ambiguous");
 }
 
+fn seed_incomplete_creation_engine_5a() -> WorldEngine {
+    let mut engine = engine_settle_host();
+    engine.world.workspace.mapping.insert(
+        "out-a".to_owned(),
+        vec!["ws-1".to_owned(), "ws-9".to_owned()],
+    );
+    engine.world.settlement.native_map.insert(
+        ("out-a".to_owned(), "native-out-a-0".to_owned()),
+        "ws-1".to_owned(),
+    );
+    engine
+        .world
+        .settlement
+        .retained_creations
+        .push(retained_creation_5a(10));
+    // A complete usable baseline latches readiness; the incomplete report
+    // under test is a later topology readback, never the pre-ready bootstrap.
+    let boot = host_report(
+        1,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["native-out-a-0"], "native-out-a-0")],
+        vec![host_fact("win-a", "out-a", 0, "native-out-a-0")],
+        "",
+        None,
+    );
+    host_accepted(&mut engine, &boot);
+    engine
+}
+
+fn incomplete_creation_report_5a(seq: u64, order: &[&str]) -> WorldReportV4 {
+    let mut report = host_report(
+        seq,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", order, "native-out-a-0")],
+        vec![host_fact("win-a", "out-a", 0, "native-out-a-0")],
+        "",
+        None,
+    );
+    report.inventory_complete = false;
+    report.monotonic_ms = 20;
+    report
+}
+
+#[test]
+fn incomplete_native_creation_attempt_settles_on_later_complete_list() {
+    // The adapter's one-shot attempt arrives on an incomplete-inventory
+    // report and is drained from its pending lane there. Core must consume
+    // the exact receipt anyway: the later complete list carries no repeated
+    // receipt, so only that retained evidence can bind the created desktop
+    // instead of republishing the spent authorization for a blind
+    // re-execution (which the adapter no longer holds).
+    let mut engine = seed_incomplete_creation_engine_5a();
+    let order = ["native-out-a-0", "native-out-a-2"];
+    let mut first = incomplete_creation_report_5a(2, &order);
+    let mut attempt = creation_row("op-c", "ws-9", "out-a");
+    attempt.order_after = order.iter().map(|id| (*id).to_owned()).collect();
+    attempt.attempt_ms = 15;
+    first.creation_attempts = vec![attempt];
+    let first_reply = host_accepted(&mut engine, &first);
+    assert!(
+        first_reply
+            .workspaces
+            .iter()
+            .all(|row| row.native_binding.as_deref() != Some("native-out-a-2")),
+        "incomplete inventory never binds: {:?}",
+        first_reply.workspaces
+    );
+    let mut second = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &order, "native-out-a-0")],
+        vec![host_fact("win-a", "out-a", 0, "native-out-a-0")],
+        "",
+        None,
+    );
+    second.monotonic_ms = 30;
+    let settled = host_accepted(&mut engine, &second);
+    let bound = settled
+        .workspaces
+        .iter()
+        .find(|row| row.existence && row.native_binding.as_deref() == Some("native-out-a-2"));
+    assert_eq!(
+        bound.map(|row| row.id.as_str()),
+        Some("ws-9"),
+        "first exact receipt settles the later complete list: {:?}",
+        settled.workspaces
+    );
+    assert!(
+        settled.native_creations.is_empty(),
+        "spent evidence is never republished: {:?}",
+        settled.native_creations
+    );
+}
+
+#[test]
+fn changed_native_creation_replay_across_incomplete_boundary_holds() {
+    // A changed replay for the same op across the incomplete boundary must
+    // latch ambiguity without overwriting the first receipt. The replay names
+    // a desktop the first receipt never claimed; settling it would bind a
+    // fabricated mapping, so the hold is the only correct outcome.
+    let mut engine = shared_host_engine_5a();
+    for output in ["out-a", "out-b"] {
+        engine.world.workspace.mapping.insert(
+            output.to_owned(),
+            vec!["ws-1".to_owned(), "ws-9".to_owned()],
+        );
+        engine
+            .world
+            .workspace
+            .views
+            .insert(output.to_owned(), "ws-1".to_owned());
+        engine.world.settlement.native_map.insert(
+            (output.to_owned(), "native-out-a-0".to_owned()),
+            "ws-1".to_owned(),
+        );
+    }
+    engine
+        .world
+        .settlement
+        .retained_creations
+        .push(retained_creation_5a(10));
+    let boot = host_report(
+        1,
+        vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+        vec![
+            host_native("out-a", &["native-out-a-0"], "native-out-a-0"),
+            host_native("out-b", &["native-out-a-0"], "native-out-a-0"),
+        ],
+        vec![host_fact("win-a", "out-a", 0, "native-out-a-0")],
+        "",
+        None,
+    );
+    host_accepted(&mut engine, &boot);
+    let mut first = incomplete_creation_report_5a(2, &["native-out-a-0", "native-out-a-1"]);
+    first.screens = vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")];
+    first.native = vec![
+        host_native(
+            "out-a",
+            &["native-out-a-0", "native-out-a-1"],
+            "native-out-a-0",
+        ),
+        host_native(
+            "out-b",
+            &["native-out-a-0", "native-out-a-1"],
+            "native-out-a-0",
+        ),
+    ];
+    let mut attempt = creation_row("op-c", "ws-9", "out-a");
+    attempt.order_after = vec!["native-out-a-0".to_owned(), "native-out-a-1".to_owned()];
+    attempt.created_native = Some("native-out-a-1".to_owned());
+    attempt.attempt_ms = 15;
+    first.creation_attempts = vec![attempt];
+    host_accepted(&mut engine, &first);
+
+    let mut replay = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+        vec![
+            host_native(
+                "out-a",
+                &["native-out-a-0", "native-out-a-2"],
+                "native-out-a-0",
+            ),
+            host_native(
+                "out-b",
+                &["native-out-a-0", "native-out-a-2"],
+                "native-out-a-0",
+            ),
+        ],
+        vec![host_fact("win-a", "out-a", 0, "native-out-a-0")],
+        "",
+        None,
+    );
+    replay.monotonic_ms = 20;
+    let mut changed = creation_row("op-c", "ws-9", "out-a");
+    changed.order_after = vec!["native-out-a-0".to_owned(), "native-out-a-2".to_owned()];
+    changed.created_native = Some("native-out-a-2".to_owned());
+    changed.attempt_ms = 16;
+    replay.creation_attempts = vec![changed];
+    let held = host_accepted(&mut engine, &replay);
+    assert!(
+        held.workspaces
+            .iter()
+            .all(|row| row.native_binding.as_deref() != Some("native-out-a-2")),
+        "changed replay never binds its fabricated id: {:?}",
+        held.workspaces
+    );
+    let row = held
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-a" && row.id == "ws-9")
+        .expect("pending logical publishes");
+    assert_eq!(
+        row.hold,
+        Some(HoldReason::AmbiguousCreation),
+        "changed evidence holds: {:?}",
+        held.workspaces
+    );
+    assert!(
+        held.native_creations.is_empty(),
+        "ambiguous evidence carries no execution work: {:?}",
+        held.native_creations
+    );
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .retained_creations
+            .first()
+            .and_then(|retained| retained.pending.as_ref())
+            .and_then(|pending| pending.created_native.as_deref()),
+        Some("native-out-a-1"),
+        "the first receipt is never overwritten"
+    );
+}
+
+#[test]
+fn incomplete_future_native_creation_receipt_holds_after_clock_catches_up() {
+    // The receipt is future at delivery on the incomplete report. Once the
+    // complete list arrives the receipt clock has caught up, but invalid
+    // timing must stay recorded: the late readback settles nothing and never
+    // re-authorizes execution.
+    let mut engine = seed_incomplete_creation_engine_5a();
+    let order = ["native-out-a-0", "native-out-a-1"];
+    let mut first = incomplete_creation_report_5a(2, &order);
+    let mut future = creation_row("op-c", "ws-9", "out-a");
+    future.order_after = order.iter().map(|id| (*id).to_owned()).collect();
+    future.attempt_ms = 25;
+    first.creation_attempts = vec![future];
+    host_accepted(&mut engine, &first);
+    let mut second = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &order, "native-out-a-0")],
+        vec![host_fact("win-a", "out-a", 0, "native-out-a-0")],
+        "",
+        None,
+    );
+    second.monotonic_ms = 30;
+    let held = host_accepted(&mut engine, &second);
+    assert!(
+        held.workspaces
+            .iter()
+            .all(|row| row.native_binding.as_deref() != Some("native-out-a-1")),
+        "caught-up clock never proves invalid timing: {:?}",
+        held.workspaces
+    );
+    let row = held
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-a" && row.id == "ws-9")
+        .expect("pending logical publishes");
+    assert_eq!(
+        row.hold,
+        Some(HoldReason::AmbiguousCreation),
+        "invalid timing holds: {:?}",
+        held.workspaces
+    );
+    assert!(
+        held.native_creations.is_empty(),
+        "held evidence carries no execution work: {:?}",
+        held.native_creations
+    );
+}
+
 #[test]
 fn staged_native_creation_hold_exact_tuple_and_unmapped_gate() {
     // Positive: an outstanding creation faces a fresh unmapped

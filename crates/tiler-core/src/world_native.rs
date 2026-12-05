@@ -854,6 +854,13 @@ impl WorldTransaction<'_> {
         } else {
             self.prune_retained_creations();
             self.clear_retired_by_evidence();
+            // Consume raw creation attempts once per report, before any
+            // mode or inventory-completeness branch: the adapter drains
+            // its pending attempt lane in the report that carries the
+            // receipt even when the topology readback is partial, so a
+            // later complete observation with no repeated receipt still
+            // settles the first exact evidence.
+            self.stage_native_creation_attempts();
         }
         if shared {
             self.converge_native_shared();
@@ -1717,22 +1724,85 @@ impl WorldTransaction<'_> {
         false
     }
 
+    /// Stage the first exact raw creation attempt per retained op and
+    /// latch its delivery-time validity.
+    ///
+    /// Runs once per report before any mode, inventory-completeness, or
+    /// output-order branch: the adapter drains its pending attempt lane in
+    /// the report that carries the receipt, so dropping it on an
+    /// incomplete report would leave the authorization republished for a
+    /// blind re-execution the adapter no longer holds. A later complete
+    /// observation with no repeated receipt still settles the latched
+    /// attempt.
+    ///
+    /// Rules, strict in the attempt's favor only when exact:
+    /// - Only the first exact-correlated attempt is consumed; a changed
+    ///   replay for the same op (different after-image or different
+    ///   correlated id) latches ambiguity instead of overwriting the
+    ///   consumed evidence.
+    /// - Refused/threw, future stamp, pre-mint stamp, a stale mint-time
+    ///   baseline on an uncorrelated receipt, or a correlated id that is
+    ///   not new (already in `before`) latch ambiguity (no blind recreate,
+    ///   never a new op). A future stamp is judged against this report's
+    ///   receipt clock, the clock that was current when the attempt was
+    ///   delivered; a later caught-up clock never clears that hold. A
+    ///   correlated receipt's `before` may truthfully include outside
+    ///   desktops that arrived after mint (never a baseline refusal); only
+    ///   its named desktop settles it.
+    ///
+    /// The claimed order delta is validated later, against a complete
+    /// nonempty readback, by [`Self::settle_native_creations`].
+    ///
+    /// Capability-named note: core owns consumption; one authorization per
+    /// op.
+    fn stage_native_creation_attempts(&mut self) {
+        let clock = self.world.staged.observation.monotonic_ms;
+        for index in 0..self.world.settlement.retained_creations.len() {
+            let attempt = {
+                let retained = &self.world.settlement.retained_creations[index];
+                self.creation_attempt_for(
+                    &retained.operation_id,
+                    &retained.logical_workspace,
+                    &retained.target_output,
+                )
+            };
+            if let Some(attempt) = attempt {
+                let slot = &mut self.world.settlement.retained_creations[index];
+                match slot.pending.as_ref() {
+                    None => slot.pending = Some(attempt),
+                    Some(staged) if *staged == attempt => {}
+                    Some(_) => slot.ambiguous = true,
+                }
+            }
+            let retained = &self.world.settlement.retained_creations[index];
+            let inconsistent = match retained.pending.as_ref() {
+                None => false,
+                Some(attempt) => {
+                    !matches!(attempt.setter, crate::world_report::FrameSetter::Accepted)
+                        || (attempt.created_native.is_none()
+                            && attempt.order_before != retained.order_before)
+                        || (clock != 0 && attempt.attempt_ms > clock)
+                        || (retained.minted_ms != 0 && attempt.attempt_ms < retained.minted_ms)
+                        || attempt.created_native.as_ref().is_some_and(|created| {
+                            attempt.order_before.iter().any(|id| id == created)
+                        })
+                }
+            };
+            if inconsistent {
+                self.world.settlement.retained_creations[index].ambiguous = true;
+            }
+        }
+    }
+
     /// Settle retained creations for one output against the fresh readback.
     ///
     /// Returns true when the output is blocked: an outstanding creation
     /// still needs correlation against fresh candidates there, so nothing
-    /// binds and nothing is adopted as outside on this output. Rules,
-    /// strict in the attempt's favor only when exact:
-    /// - Only the first exact-correlated attempt is consumed; a changed
-    ///   replay for the same op (different after-image or different
-    ///   correlated id) latches ambiguity instead of overwriting
-    ///   the consumed evidence.
-    /// - Refused/threw, future stamp, pre-mint stamp, a stale mint-time
-    ///   baseline on an uncorrelated receipt, or a correlated id that is
-    ///   not new (already in `before`) latch ambiguity (no blind recreate,
-    ///   never a new op). A correlated receipt's `before` may truthfully
-    ///   include outside desktops that arrived after mint (never a
-    ///   baseline refusal); only its named desktop settles it.
+    /// binds and nothing is adopted as outside on this output. Receipts
+    /// are consumed and their delivery-time validity latched by
+    /// [`Self::stage_native_creation_attempts`] before this runs; only a
+    /// complete nonempty order validates and binds here. Rules, strict in
+    /// the attempt's favor only when exact:
     /// - A claimed delta must equal the fresh readback; a no-delta
     ///   Accepted attempt stays pending (a later unique readback delta may
     ///   still settle it) instead of latching a permanent order mismatch.
@@ -1783,55 +1853,22 @@ impl WorldTransaction<'_> {
         if pending_here.is_empty() {
             return false;
         }
-        // Stage only the first exact attempt per op: a changed replay for
-        // an already-consumed op latches ambiguity instead of overwriting
-        // the consumed evidence.
-        for index in &pending_here {
-            let retained = &self.world.settlement.retained_creations[*index];
-            let Some(attempt) = self.creation_attempt_for(
-                &retained.operation_id,
-                &retained.logical_workspace,
-                &retained.target_output,
-            ) else {
-                continue;
-            };
-            let slot = &mut self.world.settlement.retained_creations[*index];
-            match slot.pending.as_ref() {
-                None => slot.pending = Some(attempt),
-                Some(staged) if *staged != attempt => slot.ambiguous = true,
-                _ => {}
-            }
-        }
-        // Validate staged attempts: refusal, future or pre-mint stamps, a
-        // stale mint-time baseline on an uncorrelated receipt, and a
-        // correlated id that is not new (already in `before`) all latch
-        // ambiguity. A correlated receipt's `before` may truthfully
-        // include outside desktops that arrived after mint (never a
-        // baseline refusal); only its named desktop settles it. A no-delta
-        // uncorrelated Accepted attempt stays pending: the desktop may
-        // simply not be visible yet. A correlated receipt skips the
-        // after-image comparison (a raced readback never invalidates
-        // causal proof); only its named desktop settles it.
+        // Delivery-time validity was consumed when the receipt was staged
+        // ([`Self::stage_native_creation_attempts`]); only the claimed
+        // order delta needs this fresh complete readback. An uncorrelated
+        // attempt that claims a delta must match it exactly, and a
+        // no-delta Accepted attempt stays pending (the desktop may simply
+        // not be visible yet). A correlated receipt skips the after-image
+        // comparison (a raced readback never invalidates causal proof):
+        // only its named desktop settles it.
         for index in &pending_here {
             let inconsistent = {
                 let retained = &self.world.settlement.retained_creations[*index];
-                match retained.pending.as_ref() {
-                    None => false,
-                    Some(attempt) => {
-                        !matches!(attempt.setter, crate::world_report::FrameSetter::Accepted)
-                            || (attempt.created_native.is_none()
-                                && attempt.order_before != retained.order_before)
-                            || (self.world.staged.observation.monotonic_ms != 0
-                                && attempt.attempt_ms > self.world.staged.observation.monotonic_ms)
-                            || (retained.minted_ms != 0 && attempt.attempt_ms < retained.minted_ms)
-                            || attempt.created_native.as_ref().is_some_and(|created| {
-                                attempt.order_before.iter().any(|id| id == created)
-                            })
-                            || (attempt.created_native.is_none()
-                                && attempt.order_after != attempt.order_before
-                                && attempt.order_after != order)
-                    }
-                }
+                retained.pending.as_ref().is_some_and(|attempt| {
+                    attempt.created_native.is_none()
+                        && attempt.order_after != attempt.order_before
+                        && attempt.order_after != order
+                })
             };
             if inconsistent {
                 self.world.settlement.retained_creations[*index].ambiguous = true;
