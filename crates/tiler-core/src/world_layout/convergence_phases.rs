@@ -199,9 +199,17 @@ pub(super) fn classify_observed_windows(
     }
 
     // Adapter-asserted origin on a known floating exception adopts the
-    // marker unless a tile win competes.
+    // marker unless a tile win competes. A fullscreen overlay never adopts:
+    // its `fixed_auto` only mirrors birth hints, not a float origin, so the
+    // latch would outlive the overlay and a later hintless exit could never
+    // leave the exception lane.
     for (id, entry) in observed_by_id {
-        if !entry.floating || !entry.fixed_auto || entry.fixed_suppress || entry.sticky {
+        if !entry.floating
+            || !entry.fixed_auto
+            || entry.fullscreen
+            || entry.fixed_suppress
+            || entry.sticky
+        {
             continue;
         }
         if !domains.contains_exception(id) || automatic_fixed.contains(*id) {

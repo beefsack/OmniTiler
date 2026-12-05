@@ -875,6 +875,49 @@ fn born_fullscreen_holds_then_exits_fresh_fixed_floats() {
 }
 
 #[test]
+fn repeated_fullscreen_fixed_hints_never_latches_automatic_fixed() {
+    // A known fullscreen exception reads floating|fixed_auto from its birth
+    // hints even though the overlay (not a float origin) holds it. Repeating
+    // that report must not adopt the automatic-fixed latch: the first
+    // non-fullscreen hintless exit has to classify fresh and tile.
+    let mut layout = fixed_layout();
+    let held = obs(
+        "win-s",
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        fixed_hints(),
+    );
+    converge(&mut layout, vec![held.clone()]).expect("born FS holds");
+    assert!(
+        layout.is_exception(&key(), &WindowId("win-s".to_owned())),
+        "held slotless"
+    );
+    assert!(
+        !layout.is_automatic_fixed_float(&key(), &WindowId("win-s".to_owned())),
+        "no marker while held"
+    );
+    converge(&mut layout, vec![held]).expect("repeated FS holds");
+    assert!(
+        !layout.is_automatic_fixed_float(&key(), &WindowId("win-s".to_owned())),
+        "a fullscreen report never latches the automatic-fixed origin"
+    );
+    converge(&mut layout, vec![plain("win-s")]).expect("hintless exit tiles");
+    assert_eq!(
+        tiled_ids(&layout),
+        vec!["win-s".to_owned()],
+        "hintless exit takes a tiled frame"
+    );
+    assert!(
+        !layout.is_exception(&key(), &WindowId("win-s".to_owned())),
+        "tiling releases the held exception"
+    );
+}
+
+#[test]
 fn born_fullscreen_nonfixed_exit_tiles() {
     let mut layout = fixed_layout();
     converge(
