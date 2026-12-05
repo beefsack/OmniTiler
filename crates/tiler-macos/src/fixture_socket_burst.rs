@@ -669,7 +669,8 @@ mod tests {
         let ids = ["base-0-0".to_owned(), "base-0-1".to_owned()];
         let actions = churn(&ids, positions, 0);
         assert_eq!(actions.len(), 12);
-        for (index, triple) in actions.chunks_exact(3).enumerate() {
+        let (triples, _) = actions.as_chunks::<3>();
+        for (index, triple) in triples.iter().enumerate() {
             let extra = format!("extra-0-{index}");
             assert_eq!(triple[0], spawn(&extra, positions[index % 2]));
             assert_eq!(triple[1]["op"], "set");
