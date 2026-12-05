@@ -272,16 +272,6 @@
 - Status: active, 2026-10-18.
 - Evidence: [physical reconnect/rehome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase2-kde-physical-reconnect.md), [discriminator](../spec/reference-outcomes.md#kde-dual-output-admission-and-workspace-scope-discriminators).
 
-### Tentative aligned migration D5 source refill
-- Decision: Retire the aligned replacement-cell exclusion.
-- Why: The [common v4 model](#common-v4-per-output-workspaces) has no replacement cell; [common D5 refill](#workspace-migration-d5-source-refill) applies.
-- Status: retired, 2026-11-08.
-
-### Tentative aligned empty-cell and spare lifecycle
-- Decision: Retire aligned-cell/global-hole lifecycle refinements; retain existing empty-spare reuse and occupy-to-create-spare in the common model.
-- Why: Aligned-only cell policy is replaced by [common v4 lifecycle](#common-v4-per-output-workspaces), not a new selection or sticky policy.
-- Status: retired, 2026-11-08.
-
 ### Windows owner, workspace storage and recovery
 - Decision: Use one normal single per-user/session owner executable with standalone stop/restore. Persist `core.workspace.default_tiled` in schema-v1 Windows settings; older files backfill true. Tray changes only the saved field and settings polling confirms runtime adoption. Recovery ledger v4 stores min/max show state without geometry; readers accept v1-v3. The window-lifetime membership property is inert and distrusted.
 - Why: not recorded.
