@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use crate::config::ProbeModifier;
 use crate::fixture_frame::FramePoint;
@@ -21,9 +23,10 @@ use super::orchestration::{
     pre_chord_placement_holds, run_body_then_finish, run_guarded_between_launch,
 };
 use super::store::{
-    StoreDirMeta, StoreFile, StoreSnapshot, read_store_snapshot, require_m3_float_rows,
-    require_m4_absence, store_hydration_state,
+    StoreDirMeta, StoreFile, StoreSnapshot, require_m4_absence, store_hydration_state,
 };
+#[cfg(unix)]
+use super::store::{read_store_snapshot, require_m3_float_rows};
 use super::{
     FixtureRestartOpts, RESTART_CAFFEINATE_MARGIN_SECONDS, RestartMode, restart_caffeine_seconds,
     restart_launch_dir, restart_run_id, validate_restart_opts,
@@ -590,12 +593,14 @@ fn captured_historical_split_is_not_the_fresh_survivor_adoption() {
         .expect("the corrected staging yields the same arrangement across restart");
 }
 
+#[cfg(unix)]
 fn store_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("restart-store-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
+#[cfg(unix)]
 fn write_store(dir: &Path, bytes: &[u8]) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).expect("store dir creates");
@@ -654,6 +659,7 @@ fn store_snapshot_with_entries(entries: Vec<serde_json::Value>) -> StoreSnapshot
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_float_rows_require_exact_binding_and_no_unexpected_float() {
     let binding = crate::intent_store::LiveBinding {
@@ -781,6 +787,7 @@ fn overlap_guard_excludes_the_controller_and_dead_product_entries() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn store_fingerprint_refuses_byte_and_metadata_drift() {
     let dir = store_dir("drift");

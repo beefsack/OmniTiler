@@ -41,6 +41,7 @@
 //! The synthetic skeleton carries zero outer gap and raw [`PHASE1_BOUNDS`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -49,10 +50,12 @@ use tiler_core::geometry::Rect;
 use tiler_core::gesture::{GestureIngress, GestureSettled};
 use tiler_core::session::DomainKey;
 use tiler_core::world_engine::WorldEngine;
+#[cfg(unix)]
+use tiler_core::world_report::IntentRecord;
 use tiler_core::world_report::{
-    FocusFeedback, FrameAttempt, FramePurpose, FrameSetter, HoldReason, IntentRecord,
-    MemberAttempt, NativeCreationAttempt, OperationEvent, SwitchEvent, ViewAttempt, WorldCommand,
-    WorldReplyV4, WorldReportV4,
+    FocusFeedback, FrameAttempt, FramePurpose, FrameSetter, HoldReason, MemberAttempt,
+    NativeCreationAttempt, OperationEvent, SwitchEvent, ViewAttempt, WorldCommand, WorldReplyV4,
+    WorldReportV4,
 };
 
 use crate::focus_route::FocusRoute;
@@ -313,21 +316,26 @@ pub(crate) struct WorldSession {
     /// when `$HOME`/the audit-session namespace is unavailable (fail closed:
     /// a save then holds until a durable backend exists, always retried on a
     /// later accepted reply, never latched permanently).
+    #[cfg(unix)]
     intent_store: Option<crate::intent_store::IntentStore>,
     /// Live-lifetime binding probe for the intent store. Production reads
     /// the OS; tests supply deterministic lifetimes without spawning apps.
+    #[cfg(unix)]
     intent_identity: Option<crate::intent_store::IdentityProbe>,
     /// Process-liveness probe for the intent store. Production reads the
     /// OS; tests supply deterministic liveness without spawning apps.
     /// `None` means [`crate::intent_store::live_process`].
+    #[cfg(unix)]
     intent_process: Option<crate::intent_store::ProcessProbe>,
     /// Windows whose stored row was already imported into a report, each
     /// imported at most once: a window admitted in one report never rides a
     /// later report, while a window first seen later still hydrates.
+    #[cfg(unix)]
     intent_admitted: BTreeSet<String>,
     /// Windows already diagnosed as live-but-unverifiable for persistence,
     /// so the recovery path emits one bounded line per window, never one per
     /// accepted reply.
+    #[cfg(unix)]
     intent_unverifiable: BTreeSet<String>,
     /// Applied retained switch terminals, latest per owning output in the
     /// projection's stable output order (see
@@ -468,10 +476,15 @@ impl WorldSession {
                 presentation_style: crate::active_border::PresentationStylePx::default(),
                 connection_bound: false,
                 initial_settings: None,
+                #[cfg(unix)]
                 intent_store: None,
+                #[cfg(unix)]
                 intent_identity: None,
+                #[cfg(unix)]
                 intent_process: None,
+                #[cfg(unix)]
                 intent_admitted: BTreeSet::new(),
+                #[cfg(unix)]
                 intent_unverifiable: BTreeSet::new(),
                 switch_settlements: Vec::new(),
                 operation_settlements: Vec::new(),
@@ -527,10 +540,15 @@ impl WorldSession {
             presentation_style: crate::active_border::PresentationStylePx::default(),
             connection_bound,
             initial_settings,
+            #[cfg(unix)]
             intent_store: None,
+            #[cfg(unix)]
             intent_identity: None,
+            #[cfg(unix)]
             intent_process: None,
+            #[cfg(unix)]
             intent_admitted: BTreeSet::new(),
+            #[cfg(unix)]
             intent_unverifiable: BTreeSet::new(),
             switch_settlements: Vec::new(),
             operation_settlements: Vec::new(),
@@ -572,7 +590,7 @@ impl WorldSession {
     }
 
     /// Attach the adapter-owned durable intent store.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn attach_intent_store(&mut self, store: crate::intent_store::IntentStore) {
         self.intent_store = Some(store);
     }
@@ -581,6 +599,7 @@ impl WorldSession {
     /// its directory. `None` when the mode is disabled or the store cannot
     /// be opened (fail closed: no store, no persistence). The engine owner
     /// calls this once at startup; it never opens a store implicitly.
+    #[cfg(unix)]
     pub(crate) fn open_intent_store(
         &mut self,
         mode: &crate::runtime_types::IntentStoreMode,
@@ -593,28 +612,29 @@ impl WorldSession {
 
     /// Override the live-lifetime binding probe (tests only; production
     /// reads the OS through [`crate::intent_store::live_binding`]).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_intent_identity(&mut self, probe: crate::intent_store::IdentityProbe) {
         self.intent_identity = Some(probe);
     }
 
     /// Override the process-liveness probe (tests only; production reads
     /// the OS through [`crate::intent_store::live_process`]).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_intent_process_liveness(&mut self, probe: crate::intent_store::ProcessProbe) {
         self.intent_process = Some(probe);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn intent_unverifiable_windows(&self) -> &BTreeSet<String> {
         &self.intent_unverifiable
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn intent_store_attached(&self) -> bool {
         self.intent_store.is_some()
     }
 
+    #[cfg(unix)]
     fn live_intent_binding(&self, pid: u32) -> Option<crate::intent_store::LiveBinding> {
         match &self.intent_identity {
             Some(probe) => probe(pid),
@@ -622,6 +642,7 @@ impl WorldSession {
         }
     }
 
+    #[cfg(unix)]
     fn process_alive(&self, pid: u32) -> bool {
         match &self.intent_process {
             Some(probe) => probe(pid),
@@ -636,6 +657,7 @@ impl WorldSession {
     /// initializes core desire); a window first observed later still
     /// hydrates, while an already-imported window never rides again and
     /// never overwrites runtime intent.
+    #[cfg(unix)]
     pub(crate) fn intent_records_for_admission(&self, present: &[&str]) -> Vec<IntentRecord> {
         let Some(store) = self.intent_store.as_ref() else {
             return Vec::new();
@@ -666,6 +688,7 @@ impl WorldSession {
     /// Record the stored records actually shipped with an applied report.
     /// Only those windows are imported; a stored row that never rode (for
     /// example, its window was absent) keeps its chance to hydrate later.
+    #[cfg(unix)]
     pub(crate) fn mark_intent_admitted(&mut self, records: &[IntentRecord]) {
         for record in records {
             self.intent_admitted.insert(record.win.0.clone());
@@ -687,6 +710,7 @@ impl WorldSession {
     /// other rows still reconcile and the reply is not held), while a gone
     /// process keeps the recoverable whole-reply hold.
     /// Returns `true` when the reply must be held.
+    #[cfg(unix)]
     pub(crate) fn reconcile_intent(&mut self, reply: &WorldReplyV4) -> bool {
         if reply.intent_desired.is_empty() {
             return false;
@@ -1293,9 +1317,27 @@ impl WorldSession {
     }
 }
 
+/// Attach durable intent rows to one report before dispatch. Unix-only:
+/// the durable store is not compiled on other targets, so no rows exist to
+/// hydrate and the report's empty record set stays authoritative.
+#[cfg(unix)]
+fn hydrate_intent_records(session: &WorldSession, mut report: WorldReportV4) -> WorldReportV4 {
+    let records = {
+        let present: Vec<&str> = report
+            .windows
+            .iter()
+            .map(|window| window.window.0.as_str())
+            .collect();
+        session.intent_records_for_admission(&present)
+    };
+    report.intent_records = records;
+    report
+}
+
 /// Canonical runtime window identity (`"<pid>_<wid>"`) for an intent
 /// subject. Non-canonical text (leading zeros, extra separators) and the
 /// reserved low PID range are refused rather than guessed.
+#[cfg(unix)]
 fn canonical_intent_identity(win: &str) -> Option<(u32, u32)> {
     let (pid, wid) = parse_window_id(win)?;
     (pid > 1 && wid > 0 && window_id(pid, wid) == win).then_some((pid, wid))
@@ -1304,6 +1346,7 @@ fn canonical_intent_identity(win: &str) -> Option<(u32, u32)> {
 /// Normal-level diagnostic for one unverifiable intent binding. R15 permits
 /// the process identity but not the native window handle, so the canonical
 /// `<pid>_<wid>` id is reduced to its pid; malformed input names no subject.
+#[cfg(unix)]
 fn intent_unverifiable_diagnostic(win: &str) -> String {
     match canonical_intent_identity(win) {
         Some((pid, _)) => {
@@ -1765,7 +1808,9 @@ pub(crate) fn build_dispatch_report(
                 cursor_hit,
                 presentation,
             };
-            let mut report = build_report(&mut input);
+            let report = build_report(&mut input);
+            #[cfg(unix)]
+            let report = hydrate_intent_records(session, report);
             if detached_members.is_some()
                 && let Some(command_seq) = ticket_command_seq
             {
@@ -1781,15 +1826,6 @@ pub(crate) fn build_dispatch_report(
                     .collect();
                 session.detached_select_members = Some((command_seq, pins));
             }
-            let records = {
-                let present: Vec<&str> = report
-                    .windows
-                    .iter()
-                    .map(|window| window.window.0.as_str())
-                    .collect();
-                session.intent_records_for_admission(&present)
-            };
-            report.intent_records = records;
             Some(report)
         }
         DispatchContext::Synthetic => {
@@ -1883,16 +1919,9 @@ pub(crate) fn build_dispatch_report(
                     &style,
                 ),
             };
-            let mut report = build_report(&mut input);
-            let records = {
-                let present: Vec<&str> = report
-                    .windows
-                    .iter()
-                    .map(|window| window.window.0.as_str())
-                    .collect();
-                session.intent_records_for_admission(&present)
-            };
-            report.intent_records = records;
+            let report = build_report(&mut input);
+            #[cfg(unix)]
+            let report = hydrate_intent_records(session, report);
             Some(report)
         }
     }
@@ -2323,6 +2352,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn unverifiable_intent_diagnostic_redacts_native_window_id() {
         // R15: normal-level diagnostics may name the pid, never the native

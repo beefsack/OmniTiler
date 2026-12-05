@@ -2,9 +2,12 @@
 //! file, the M3 persisted-float-row proof and the M4 unchanged-absence proof.
 //! Read-only; never creates, repairs or deletes.
 
+#[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 use crate::fixture_leg::FIXTURE_SCOPE;
 
 // ---------------------------------------------------------------------------
@@ -13,6 +16,7 @@ use crate::fixture_leg::FIXTURE_SCOPE;
 
 /// Maximum bytes read from any one store file (the store's own bound plus
 /// one byte to detect an over-bound file).
+#[cfg(unix)]
 const STORE_READ_BOUND: u64 = crate::intent_store::MAX_STORE_FILE_BYTES as u64;
 
 /// Exact store-directory metadata retained for comparison.
@@ -129,6 +133,7 @@ pub(crate) fn store_hydration_state(snapshot: &StoreSnapshot) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn intent_row_file(name: &str) -> bool {
     name.starts_with("intent-v1-") && name.ends_with(".json")
 }
@@ -159,6 +164,7 @@ pub(crate) fn require_m4_absence(snapshot: &StoreSnapshot) -> Result<serde_json:
 /// `float:true`. Rows that do not claim a float are ignored here (the
 /// fingerprint guard still covers their bytes). Any malformed/ambiguous
 /// row refuses rather than guessing a binding.
+#[cfg(unix)]
 pub(crate) fn require_m3_float_rows(
     snapshot: &StoreSnapshot,
     float_windows: &[(String, u32)],
@@ -259,6 +265,7 @@ pub(crate) fn require_m3_float_rows(
 /// valid fingerprint (no persistence yet); a symlink, non-directory, nested
 /// entry, non-regular file, over-bound file, or unreadable metadata/bytes
 /// refuses as uncertainty. Read-only; never creates, repairs, or deletes.
+#[cfg(unix)]
 pub(crate) fn read_store_snapshot(store_dir: &Path) -> Result<StoreSnapshot, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir_meta = match std::fs::symlink_metadata(store_dir) {
@@ -363,6 +370,7 @@ pub(crate) fn read_store_snapshot(store_dir: &Path) -> Result<StoreSnapshot, Str
     })
 }
 
+#[cfg(unix)]
 fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
     use std::os::unix::fs::MetadataExt;
     meta.mtime()

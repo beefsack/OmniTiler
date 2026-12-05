@@ -779,6 +779,7 @@ pub(crate) fn typed_transact(session: &mut WorldSession, report: &WorldReportV4)
 /// unequal. A live process with an unverifiable lifetime is skipped, not held.
 /// There is no session-lifetime latch and no timer: a transient failure
 /// recovers on the next accepted reply.
+#[cfg(unix)]
 fn intent_write_hold(session: &mut WorldSession, reply: &WorldReplyV4) -> bool {
     session.reconcile_intent(reply)
 }
@@ -1098,26 +1099,29 @@ pub(crate) fn dispatch_gesture_report(
                 for id in &report.closed {
                     session.pending_closes.remove(id);
                 }
-                session.mark_intent_admitted(&report.intent_records);
-                if intent_write_hold(session, &applied) {
-                    count_token(shared, &format!("{op}-refused-intent-write-held"));
-                    emit(
-                        shared,
-                        pid,
-                        generation,
-                        seq,
-                        "core-reply",
-                        "intent-write-held",
-                        0,
-                    );
-                    return (
-                        DispatchVerdict::Refused {
-                            token: "intent-write-held".to_owned(),
-                            select_operation: None,
-                        },
-                        PreviewOutcome::HideTransient { reason: "held" },
-                        None,
-                    );
+                #[cfg(unix)]
+                {
+                    session.mark_intent_admitted(&report.intent_records);
+                    if intent_write_hold(session, &applied) {
+                        count_token(shared, &format!("{op}-refused-intent-write-held"));
+                        emit(
+                            shared,
+                            pid,
+                            generation,
+                            seq,
+                            "core-reply",
+                            "intent-write-held",
+                            0,
+                        );
+                        return (
+                            DispatchVerdict::Refused {
+                                token: "intent-write-held".to_owned(),
+                                select_operation: None,
+                            },
+                            PreviewOutcome::HideTransient { reason: "held" },
+                            None,
+                        );
+                    }
                 }
                 let Some(()) = prove_coherent(
                     retained, shared, inbox, &dispatch, &applied, op, pid, generation, seq,
@@ -1196,26 +1200,29 @@ pub(crate) fn dispatch_gesture_report(
                 for id in &report.closed {
                     session.pending_closes.remove(id);
                 }
-                session.mark_intent_admitted(&report.intent_records);
-                if intent_write_hold(session, &applied) {
-                    count_token(shared, &format!("{op}-refused-intent-write-held"));
-                    emit(
-                        shared,
-                        pid,
-                        generation,
-                        seq,
-                        "core-reply",
-                        "intent-write-held",
-                        0,
-                    );
-                    return (
-                        DispatchVerdict::Refused {
-                            token: "intent-write-held".to_owned(),
-                            select_operation: None,
-                        },
-                        PreviewOutcome::HideTransient { reason: "held" },
-                        None,
-                    );
+                #[cfg(unix)]
+                {
+                    session.mark_intent_admitted(&report.intent_records);
+                    if intent_write_hold(session, &applied) {
+                        count_token(shared, &format!("{op}-refused-intent-write-held"));
+                        emit(
+                            shared,
+                            pid,
+                            generation,
+                            seq,
+                            "core-reply",
+                            "intent-write-held",
+                            0,
+                        );
+                        return (
+                            DispatchVerdict::Refused {
+                                token: "intent-write-held".to_owned(),
+                                select_operation: None,
+                            },
+                            PreviewOutcome::HideTransient { reason: "held" },
+                            None,
+                        );
+                    }
                 }
                 let Some(()) = prove_coherent(
                     retained, shared, inbox, &dispatch, &applied, op, pid, generation, seq,
@@ -1945,32 +1952,35 @@ fn dispatch_ticket_inner(
                     for id in &report.closed {
                         session.pending_closes.remove(id);
                     }
-                    session.mark_intent_admitted(&report.intent_records);
-                    if intent_write_hold(session, &applied) {
-                        count_token(shared, &format!("{op}-refused-intent-write-held"));
-                        emit(
-                            shared,
-                            pid,
-                            generation,
-                            seq,
-                            "core-reply",
-                            "intent-write-held",
-                            0,
-                        );
-                        // Core already applied the command; record a
-                        // deferred fullscreen float placement even though
-                        // this reply is emission-refused.
-                        record_deferred_fullscreen_float_placement(
-                            session,
-                            retained,
-                            &applied,
-                            ticket.command.as_ref(),
-                            ticket.command_seq,
-                        );
-                        return DispatchVerdict::Refused {
-                            token: "intent-write-held".to_owned(),
-                            select_operation: select_operation.clone(),
-                        };
+                    #[cfg(unix)]
+                    {
+                        session.mark_intent_admitted(&report.intent_records);
+                        if intent_write_hold(session, &applied) {
+                            count_token(shared, &format!("{op}-refused-intent-write-held"));
+                            emit(
+                                shared,
+                                pid,
+                                generation,
+                                seq,
+                                "core-reply",
+                                "intent-write-held",
+                                0,
+                            );
+                            // Core already applied the command; record a
+                            // deferred fullscreen float placement even though
+                            // this reply is emission-refused.
+                            record_deferred_fullscreen_float_placement(
+                                session,
+                                retained,
+                                &applied,
+                                ticket.command.as_ref(),
+                                ticket.command_seq,
+                            );
+                            return DispatchVerdict::Refused {
+                                token: "intent-write-held".to_owned(),
+                                select_operation: select_operation.clone(),
+                            };
+                        }
                     }
                     let Some(()) = prove_coherent(
                         retained, shared, inbox, &dispatch, &applied, op, pid, generation, seq,
@@ -2120,32 +2130,35 @@ fn dispatch_ticket_inner(
                     for id in &report.closed {
                         session.pending_closes.remove(id);
                     }
-                    session.mark_intent_admitted(&report.intent_records);
-                    if intent_write_hold(session, &applied) {
-                        count_token(shared, &format!("{op}-refused-intent-write-held"));
-                        emit(
-                            shared,
-                            pid,
-                            generation,
-                            seq,
-                            "core-reply",
-                            "intent-write-held",
-                            0,
-                        );
-                        // Core already applied the command; record a
-                        // deferred fullscreen float placement even though
-                        // this reply is emission-refused.
-                        record_deferred_fullscreen_float_placement(
-                            session,
-                            retained,
-                            &applied,
-                            ticket.command.as_ref(),
-                            ticket.command_seq,
-                        );
-                        return DispatchVerdict::Refused {
-                            token: "intent-write-held".to_owned(),
-                            select_operation: select_operation.clone(),
-                        };
+                    #[cfg(unix)]
+                    {
+                        session.mark_intent_admitted(&report.intent_records);
+                        if intent_write_hold(session, &applied) {
+                            count_token(shared, &format!("{op}-refused-intent-write-held"));
+                            emit(
+                                shared,
+                                pid,
+                                generation,
+                                seq,
+                                "core-reply",
+                                "intent-write-held",
+                                0,
+                            );
+                            // Core already applied the command; record a
+                            // deferred fullscreen float placement even though
+                            // this reply is emission-refused.
+                            record_deferred_fullscreen_float_placement(
+                                session,
+                                retained,
+                                &applied,
+                                ticket.command.as_ref(),
+                                ticket.command_seq,
+                            );
+                            return DispatchVerdict::Refused {
+                                token: "intent-write-held".to_owned(),
+                                select_operation: select_operation.clone(),
+                            };
+                        }
                     }
                     let Some(()) = prove_coherent(
                         retained, shared, inbox, &dispatch, &applied, op, pid, generation, seq,
@@ -6218,9 +6231,11 @@ mod tests {
     }
 
     /// Deterministic live-lifetime bindings for adapter intent tests.
+    #[cfg(unix)]
     #[derive(Clone)]
     struct IdentityCell(Arc<Mutex<BTreeMap<u32, crate::intent_store::LiveBinding>>>);
 
+    #[cfg(unix)]
     impl IdentityCell {
         fn new(pid: u32, launch_date_ns: u64, bundle_id: &str) -> Self {
             let cell = Self(Arc::new(Mutex::new(BTreeMap::new())));
@@ -6244,6 +6259,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn intent_reply(
         win: &str,
         data: Option<tiler_core::intent_data::IntentData>,
@@ -6258,6 +6274,7 @@ mod tests {
         reply
     }
 
+    #[cfg(unix)]
     fn intent_session(
         store: crate::intent_store::IntentStore,
         identity: &IdentityCell,
@@ -6272,6 +6289,7 @@ mod tests {
         session
     }
 
+    #[cfg(unix)]
     fn store_snapshot(path: &std::path::Path) -> (Vec<u8>, std::time::SystemTime) {
         (
             std::fs::read(path).expect("read intent store"),
@@ -6282,6 +6300,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn intent_reconcile_writes_once_then_zero_on_equality_and_clears() {
         use std::os::unix::fs::PermissionsExt;
@@ -6342,6 +6361,7 @@ mod tests {
         assert_eq!(mode, 0o600);
     }
 
+    #[cfg(unix)]
     #[test]
     fn intent_failed_write_holds_then_recovers_on_later_accept() {
         use std::os::unix::fs::PermissionsExt;
@@ -6377,6 +6397,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn intent_skipped_issuing_publication_persists_on_later_reply() {
         let (_root, store) = crate::intent_store::test_store_parts();
@@ -6400,6 +6421,7 @@ mod tests {
         assert_eq!(mtime, store_snapshot(&path).1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn intent_store_mode_attaches_only_the_configured_store() {
         use crate::runtime_types::IntentStoreMode;
@@ -6445,6 +6467,7 @@ mod tests {
         assert!(path.exists(), "reconcile writes inside the isolated store");
     }
 
+    #[cfg(unix)]
     #[test]
     fn intent_alive_unverifiable_row_is_skipped_once_and_never_freezes() {
         let (_root, store) = crate::intent_store::test_store_parts();
@@ -6477,6 +6500,7 @@ mod tests {
         assert_eq!(session.intent_unverifiable_windows().len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn intent_gone_process_without_binding_still_holds() {
         let (_root, store) = crate::intent_store::test_store_parts();
@@ -6505,6 +6529,7 @@ mod tests {
         assert!(session.intent_unverifiable_windows().contains("4242_7"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn intent_lifetime_change_fences_equality_and_hydration() {
         let (_root, store) = crate::intent_store::test_store_parts();
@@ -6572,6 +6597,7 @@ mod tests {
         let _ = store_dir;
     }
 
+    #[cfg(unix)]
     #[test]
     fn intent_hydration_is_per_window_and_admits_late_apps_once() {
         let (root, mut store) = crate::intent_store::test_store_parts();
@@ -6999,6 +7025,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn ordinary_save_free_reply_not_held_and_dispatches() {
         // Ordinary admission/reflow emits no intent desires, so the durable
@@ -15622,6 +15649,7 @@ mod tests {
     }
 
     /// One live readable user Space matching the fixture screen (`out-a`).
+    #[cfg(unix)]
     fn ff_native_context() -> Arc<crate::runtime_types::NativeContext> {
         use tiler_core::directional::{OutputId, WorkspaceId};
         Arc::new(crate::runtime_types::NativeContext {
@@ -15645,6 +15673,7 @@ mod tests {
     /// Home the fixture windows on the context Space and give both the
     /// realistic ordinary macOS raw facts (role/subrole/layer/...) the core
     /// needs to classify them as managed tiles rather than held unknowns.
+    #[cfg(unix)]
     fn ff_home_windows(retained: &mut RetainedCore, ctx: &crate::runtime_types::NativeContext) {
         use crate::runtime_core::RosterEntry;
         use tiler_core::session::DomainKey;
@@ -18732,6 +18761,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn fullscreen_toggle_float_refused_after_accept_still_records_for_reveal() {
         // Real native-route dispatch (production report builder over a live

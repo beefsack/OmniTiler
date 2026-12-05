@@ -2056,8 +2056,14 @@ pub(crate) fn engine_main(
 ) -> EngineExit {
     // The watermark clock is the shared
     // input mark (submitters advance it; dispatches only stamp it).
-    let (native_mode, focus_route, clock, core_settings, intent_store_mode) = {
+    #[cfg(unix)]
+    let intent_store_mode;
+    let (native_mode, focus_route, clock, core_settings) = {
         let guard = lock_shared(&shared);
+        #[cfg(unix)]
+        {
+            intent_store_mode = guard.config.intent_store.clone();
+        }
         (
             matches!(
                 guard.config.topology_mode,
@@ -2066,15 +2072,15 @@ pub(crate) fn engine_main(
             guard.config.focus_route,
             Arc::clone(&guard.clock),
             guard.config.core_settings.clone(),
-            guard.config.intent_store.clone(),
         )
     };
     let mut session = WorldSession::new(native_mode, focus_route, clock, &core_settings);
     // Attach the configured durable intent store exactly once. Disabled (the
     // default) leaves the session storeless; the published directory is the
     // integration-observable proof of what the engine actually opened.
-    let intent_store_dir = session.open_intent_store(&intent_store_mode);
+    #[cfg(unix)]
     {
+        let intent_store_dir = session.open_intent_store(&intent_store_mode);
         let mut guard = lock_shared(&shared);
         guard.diagnostics.intent_store_dir =
             intent_store_dir.map(|dir| dir.to_string_lossy().into_owned());
@@ -13834,6 +13840,7 @@ mod trailing_join_tests {
     /// then applies normally (no permanent `ToggleFloat` freeze). A later
     /// accepted reply carrying the same retained projection writes nothing.
     /// A separate save-free control applies too.
+    #[cfg(unix)]
     #[test]
     fn durable_intent_toggle_float_does_not_freeze_the_session() {
         use crate::classifier::{ActivationPolicy, ROLE_WINDOW, SUBROLE_STANDARD};
@@ -14146,6 +14153,7 @@ mod trailing_join_tests {
     /// durable-intent gate — and the select that already executed core-side
     /// keeps its operation identity, so the held claim stores for feedback
     /// instead of leaking unbound. Nothing actuates.
+    #[cfg(unix)]
     #[test]
     fn accepted_intent_hold_drains_closes_and_keeps_select_identity() {
         use crate::classifier::{ActivationPolicy, ROLE_WINDOW, SUBROLE_STANDARD};

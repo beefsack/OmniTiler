@@ -17,11 +17,12 @@ use tiler_macos::config::ProbeModifier;
 use tiler_macos::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
 use tiler_macos::input::cg_flag_bits;
 use tiler_macos::input_match::TapKeyKind;
+#[cfg(unix)]
+use tiler_macos::runtime::IntentStoreMode;
 use tiler_macos::runtime::{
-    AxCompletion, FocusCommand, FrameCommand, InputDirection, IntentStoreMode, ObservedWindow,
-    Runtime, RuntimeConfig, RuntimeHandle, ScopedBackendSnapshot, ScopedObservation,
-    ScopedWindowMeta, ShutdownOutcome, StartupError, SubmitOutcome, TerminateOutcome, TopologyMode,
-    WorkerReadiness,
+    AxCompletion, FocusCommand, FrameCommand, InputDirection, ObservedWindow, Runtime,
+    RuntimeConfig, RuntimeHandle, ScopedBackendSnapshot, ScopedObservation, ScopedWindowMeta,
+    ShutdownOutcome, StartupError, SubmitOutcome, TerminateOutcome, TopologyMode, WorkerReadiness,
 };
 use tiler_macos::runtime_backend::{
     AxBackend, AxBackendFactory, InputSource, InputSourceFactory, RawKeyEvent,
@@ -3849,6 +3850,7 @@ fn borrowed_clone_drop_leaves_engine_and_workers_usable() {
     shutdown_clean(&fixture);
 }
 
+#[cfg(unix)]
 #[test]
 fn intent_store_mode_is_disabled_by_default_and_isolated_reaches_engine() {
     use std::os::unix::fs::PermissionsExt;

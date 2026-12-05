@@ -93,6 +93,7 @@ pub mod input_policy;
 pub mod input_session;
 pub mod input_session_legs;
 pub mod input_session_physical;
+#[cfg(unix)]
 pub(crate) mod intent_store;
 pub mod live_baseline;
 pub mod live_leg;
