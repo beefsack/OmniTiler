@@ -6663,6 +6663,52 @@ describe("world entry inline recovery regressions", () => {
         h.handle?.stop();
     });
 
+    for (const kind of ["busy", "unavailable"] as const) {
+        it(`keeps an ambiguous sealed exact replay byte-identical across bound ${kind} until reset`, () => {
+            const h = makeHarness();
+            discover(h);
+            const left = h.shortcuts.get("omnitiler-focus-left");
+            assert.ok(left !== undefined);
+            left();
+            const first = h.lastCall("DescribeWorld").payload;
+            assert.notEqual(requestOf(h)["inlineCommands"], undefined, "the sealed head carries its command");
+            // An unbound refusal proves nothing about the sealed head: the
+            // exact replay spends attempt 1 with the original bytes.
+            rejectUnbound(h, kind);
+            h.runTimers();
+            assert.equal(h.lastCall("DescribeWorld").payload, first, "the ambiguous attempt replays the exact envelope");
+            assert.ok(h.logs.some((l) => l.includes("inline-exact-replay attempt=1")),
+                "the unbound refusal enters the exact replay budget");
+            for (let attempt = 2; attempt <= 3; attempt += 1) {
+                rejectBound(h, kind);
+                h.runTimers();
+                assert.equal(h.lastCall("DescribeWorld").payload, first,
+                    `bound ${kind} attempt ${attempt} keeps the exact envelope, never a fresh source`);
+                assert.ok(h.logs.some((l) => l.includes(`inline-exact-replay attempt=${attempt}`)),
+                    `bound ${kind} attempt ${attempt} stays in the exact replay budget`);
+            }
+            rejectBound(h, kind);
+            assert.ok(
+                h.logs.some((l) => l.includes("inline-batch-failed reason=exact-replay-exhausted recovery=seal-reset")),
+                `a bound ${kind} on the exhausted exact replay resets the sealed context`,
+            );
+            assert.ok(!h.logs.some((l) => l.includes("inline-definitive-retry")),
+                `bound ${kind} on an exact replay never mints a definitive retry`);
+            assert.equal(handshakeCount(h), 2, "the ambiguous sealed control rediscovers");
+            const resetHandshake = h.calls.findIndex((call, index) =>
+                index > 0 && call.method === "DiscoverWorld" && JSON.parse(call.payload)["type"] === "handshake");
+            assert.ok(resetHandshake >= 0, "the reset starts a distinct handshake");
+            assert.deepEqual(
+                h.calls.flatMap((call, index) =>
+                    index > resetHandshake && call.method === "DescribeWorld" &&
+                    JSON.parse(call.payload)["inlineCommands"] !== undefined ? [index] : []),
+                [],
+                "the ambiguous sealed capture is never resent fresh",
+            );
+            h.handle?.stop();
+        });
+    }
+
     it("resets when a bound auth refusal follows an older ambiguous exact attempt", () => {
         const h = makeHarness();
         discover(h);

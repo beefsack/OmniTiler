@@ -7037,6 +7037,21 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
     };
 
+    // The broker raises its per-adapter native watermark floor on every
+    // accepted capture, ready:false bootstraps included. A held sealed cut
+    // frozen below the accepted fence can no longer ride its press-time
+    // binding on a fresh send; it owes a subject reproof first. Call once
+    // for every bound, non-mismatched broker acceptance before any early
+    // return that settles the flight.
+    const markParkedSealsAbove = (watermark: string): void => {
+        for (const entry of pendingInline) {
+            const seal = entry.seal;
+            if (seal !== undefined && !seal.proofOwed && compareU64(watermark, seal.watermark) > 0) {
+                seal.proofOwed = true;
+            }
+        }
+    };
+
     const sealRegisteredPress = (expected: string | undefined): Seal | undefined => {
         const gen = state.boundGen;
         if (gen === null || !pressIsCurrent()) return undefined;
@@ -7705,6 +7720,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             wakeFollowup();
             return true;
         }
+        if (exactReplayAmbiguity &&
+            (rejection.kind === "busy" || rejection.kind === "unavailable")) {
+            // This refusal does not resolve the older attempt's admission.
+            // Preserve the exact envelope and its existing replay budget.
+            if (parkAmbiguousCapture(envelope, flight, headOp)) return true;
+        }
         lastResolvedCaptureSource = flight.source;
         captureReplay = null;
         if (batch === undefined) {
@@ -7941,26 +7962,32 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     const processCoreReply = (): void => {
                     if (state.inFlight !== flight) return;
                     const batch = flightBatches.get(flight.source);
-                    let exactOutcomes = false;
+                    const bound = parsed.gen === state.boundGen && parsed.adapter === state.adapter &&
+                        parsed.source === flight.source && parsed.req === flight.source &&
+                        parsed.nativeInvalid === flight.watermark;
+                    const results = parsed.inlineResults;
+                    const intents = batch?.intents.length ?? 0;
+                    // A bound reply whose positional outcomes are exact (or a
+                    // ready:false bootstrap whose entries all stayed not-run)
+                    // was accepted by the broker, so its per-adapter native
+                    // watermark floor advanced even when ready:false. Wrong
+                    // bindings and positional mismatches never pay here.
+                    const exactOutcomes = intents === 0
+                        ? results === undefined
+                        : parsed.ready && results !== undefined && results.length === intents &&
+                            !results.some((result) => result.outcome === "not-run");
+                    const allNotRun = !parsed.ready && intents > 0 && results !== undefined &&
+                        results.length === intents && results.every((result) => result.outcome === "not-run");
+                    if (bound && (exactOutcomes || allNotRun)) markParkedSealsAbove(flight.watermark);
                     if (batch !== undefined) {
-                        if (parsed.gen !== state.boundGen || parsed.adapter !== state.adapter ||
-                            parsed.source !== flight.source || parsed.req !== flight.source ||
-                            parsed.nativeInvalid !== flight.watermark) {
+                        if (!bound) {
                             parkAmbiguousCapture(envelope, flight, headOp);
                             return;
                         }
-                        const results = parsed.inlineResults;
-                        exactOutcomes = batch.intents.length === 0
-                            ? results === undefined
-                            : results !== undefined && results.length === batch.intents.length &&
-                                !results.some((result) => result.outcome === "not-run");
                         if (!parsed.ready) {
                             // A pre-ready bootstrap executes and parks nothing:
                             // every inline entry is exactly not-run, so the
                             // exact bytes may be re-sent under a new source.
-                            const allNotRun = batch.intents.length > 0 && results !== undefined &&
-                                results.length === batch.intents.length &&
-                                results.every((result) => result.outcome === "not-run");
                             if (allNotRun) {
                                 retryDefinitive(flight, batch, headOp);
                                 return;
@@ -8146,9 +8173,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 seal.closed = { ...seal.closed, closed: seal.closed.closed.filter((id) => !closedIds.has(id)) };
                             }
                             if (seal.trace !== null) seal.trace.closed = seal.closed.closed;
-                            // Any ready acceptance binds the broker's watermark floor.
-                            // Reprove older held cuts before a fresh send.
-                            if (compareU64(flight.watermark, seal.watermark) > 0) seal.proofOwed = true;
                         }
                         scheduleDrain();
                     }

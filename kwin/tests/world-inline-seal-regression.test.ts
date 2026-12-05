@@ -60,6 +60,20 @@ function deliverDescribe(h: Harness, index: number, raw: string): void {
     (h.calls[index] as CapturedCall).callback(raw);
 }
 
+// Deliver one broker-shaped, capture-bound rejection without consulting the
+// live broker. Used only where the real broker cannot produce the refusal
+// deterministically (a queue-full whose external FIFO must stay empty); the
+// payload carries the exact envelope binding the production handler verifies.
+function deliverBoundRejection(h: Harness, index: number, kind: string, message: string): void {
+    const capture = describeEnvelopeAt(h, index);
+    deliverDescribe(h, index, JSON.stringify({
+        v: 4, outcome: "rejected", kind, message,
+        gen: capture["gen"], source: capture["source"],
+        nativeInvalid: capture["nativeInvalid"], clock: "1",
+        gestureAssoc: null, gestureSettledAssoc: null,
+    }));
+}
+
 // Deliver one recorded capture to the real broker and hand the real reply
 // back to the adapter without pumping production timers. Callers use this
 // when the assertion is about what the adapter does (or does not) dispatch
@@ -1439,6 +1453,358 @@ describe("inline sealed shortcut delivery through the real broker", () => {
                 assert.equal(h.logs.some((line) => line.includes(marker)), false,
                     `no hidden ${marker}: ${h.logs.filter((line) => line.includes(marker)).slice(-4).join("\n")}`);
             }
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("reproves a held seal after a pre-ready all-not-run batch exhausts above its fence", async () => {
+        // An unsealed head and a sealed press wait behind real settings at
+        // one fence. A benign frame invalidation moves the local fence above
+        // the seal's press-time cut, then a transient unusable screen makes
+        // the first capture a genuine pre-ready bootstrap: the broker accepts
+        // it and raises its native watermark floor while every inline entry
+        // stays not-run. Two bounded definitive retries exhaust the unsealed
+        // batch. Those pre-ready acceptances are the only broker acceptances
+        // before the held seal's fresh send; no ready reply and no seal-drop
+        // helper arms its proof.
+        const h = await makeHarness(D, [D, T]);
+        try {
+            const opened = await beginDiscoveryHandshake(h);
+            h.handle.requestFloat();
+            press(h);
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:command op=toggle-float")).length, 2,
+                "the unsealed intent and the sealed press were accepted locally");
+            assert.deepEqual(h.calls.slice(opened.settingsIndex + 1).filter((call) => call.method === "DescribeWorld"), [],
+                "both entries wait behind the real settings gate");
+
+            // A subject-neutral native invalidation moves the fence above
+            // both press-time cuts.
+            const t = winById(h, T);
+            t.frameGeometry = { ...t.frameGeometry, x: t.frameGeometry.x + 19 };
+            fireWindowSignal(h, T, "frameGeometryChanged");
+
+            // One transiently unusable screen makes the first post-settings
+            // capture a genuine pre-ready report.
+            const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+            const screen = screens[0];
+            assert.ok(screen !== undefined, "the fake surface names its active screen");
+            const usableGeometry = screen["geometry"];
+            screen["geometry"] = { x: 0, y: 0, width: 0, height: 0 };
+
+            await acceptDiscoverySettings(h, opened.settingsIndex, opened.gen);
+            const first = await awaitDescribeFrom(h, opened.settingsIndex + 1);
+            const firstCapture = describeEnvelopeAt(h, first);
+            assert.equal(firstCapture["gen"], opened.gen);
+            assert.equal(inlineCommands(firstCapture)?.length, 1, "the unsealed intent leads the first capture");
+            const firstScreens = (firstCapture["report"] as Body)["screens"] as Body[];
+            assert.equal(firstScreens[0]?.["complete"], false,
+                "the producer screen fact is genuinely pre-ready");
+            const acceptedFloor = String(firstCapture["nativeInvalid"]);
+
+            // Every bootstrap reply is a real ready:false all-not-run
+            // acceptance at the same raised floor.
+            const { reply: firstBootstrap } = await deliverRequestedCapture(h, first);
+            assert.equal(firstBootstrap["ready"], false, "the broker accepted a bootstrap");
+            assert.deepEqual(firstBootstrap["inlineResults"], [{ outcome: "not-run" }]);
+
+            const retries: number[] = [];
+            let previous = first;
+            for (let attempt = 1; attempt <= 2; attempt += 1) {
+                const retry = await awaitDescribeFrom(h, previous + 1);
+                const capture = describeEnvelopeAt(h, retry);
+                assert.notEqual(capture["source"], describeEnvelopeAt(h, previous)["source"],
+                    `pre-ready retry ${attempt} mints a fresh source`);
+                assert.equal(String(capture["nativeInvalid"]), acceptedFloor,
+                    "a definitive retry reuses the accepted binding");
+                assert.deepEqual(capture["report"], firstCapture["report"],
+                    "the frozen pre-ready report is retained");
+                assert.deepEqual(inlineCommands(capture), inlineCommands(firstCapture),
+                    "the frozen array is retained");
+                const { reply } = await deliverRequestedCapture(h, retry);
+                assert.equal(reply["ready"], false);
+                assert.deepEqual(reply["inlineResults"], [{ outcome: "not-run" }]);
+                retries.push(retry);
+                previous = retry;
+            }
+            assert.equal(
+                h.logs.filter((line) => line.includes("omnitiler:world:inline-definitive-retry attempt=")).length, 2,
+                "both definitive retries ran");
+            assert.equal(h.logs.some((line) => line.includes(
+                "omnitiler:world:inline-dropped reason=definitive-retry-exhausted count=1")), true,
+            "the unsealed head drops after its bounded retries");
+
+            // Readiness recovers before the held seal's proof; no broker
+            // capture is sent between the exhausted tail and the seal.
+            screen["geometry"] = usableGeometry;
+            const held = await awaitDescribeFrom(h, previous + 1);
+            const heldCapture = describeEnvelopeAt(h, held);
+            assert.equal(heldCapture["gen"], opened.gen);
+            assert.equal(String(heldCapture["nativeInvalid"]), acceptedFloor,
+                "the held seal is sent at the accepted bootstrap floor");
+            assert.equal(inlineCommands(heldCapture)?.length, 1, "the held seal rides its own capture");
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:inline-accepted")).length, 0,
+                "no ready acceptance intervenes before the seal");
+            assert.equal(h.logs.some((line) =>
+                line.includes("omnitiler:world:inline-dropped") && line.includes("seal=")), false,
+            "no seal-drop helper arms the proof");
+            const provenAt = h.logs.findIndex((line) => line.includes("omnitiler:world:inline-retry-proven seal="));
+            const dispatchAt = h.logs.findIndex((line) =>
+                line.includes("omnitiler:world:dispatch") && line.includes(String(heldCapture["source"])));
+            assert.ok(provenAt >= 0 && dispatchAt >= 0 && provenAt < dispatchAt,
+                `the held seal is reproved before its fresh send\n${h.logs.slice(-16).join("\n")}`);
+
+            await h.flushAt(held);
+            const heldReply = replyAt(h, held);
+            assert.notEqual(heldReply["outcome"], "rejected",
+                `the held seal must not be refused: ${JSON.stringify(heldReply)}`);
+            assert.equal(heldReply["ready"], true, `held reply: ${JSON.stringify(heldReply)}`);
+            assert.equal(heldReply["gen"], opened.gen);
+            assert.equal(floating(heldReply, D), true, "the held toggle executed once");
+            assertInlineReady(heldReply, [["toggle-float", D]]);
+            assert.equal(h.logs.some((line) => line.includes("rejected kind=stale-watermark")), false,
+                "the accepted floor never refuses the held seal as stale");
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:seal-irrecoverable")), false);
+            assert.equal(takeCalls(h).length, 0, "the whole recovery stays inline-only");
+            assert.equal(queueCalls(h).length, 0, "the adapter never filed a queue command");
+            assert.deepEqual(inlineCommandRecords(h, "toggle-float").map(({ index, position }) => [index, position]),
+                [[first, 0], [retries[0] as number, 0], [retries[1] as number, 0], [held, 0]],
+                "the unsealed head and retries stay not-run; the held seal executes once");
+            assert.deepEqual(h.calls.slice(opened.settingsIndex + 1).flatMap((call, offset) =>
+                call.method === "DiscoverWorld" && parse(call.payload)["type"] === "handshake"
+                    ? [opened.settingsIndex + 1 + offset] : []), [],
+            "the pre-ready recovery never rotates the generation");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("reproves a held seal after a genuine pre-ready inline-free drain reply above its fence", async () => {
+        // Queue-full refusals are injected while the external FIFO stays
+        // empty: the one genuine inline-free capacity drain below is a real
+        // broker pre-ready bootstrap, so its acceptance alone advances the
+        // real floor above the held seal's frozen cut. Drain refusals and the
+        // unsealed tail's second queue-full then clear the adapter's drain
+        // state without any ready acceptance or seal-drop helper.
+        const h = await makeHarness(D, [D, T]);
+        try {
+            const opened = await beginDiscoveryHandshake(h);
+            h.handle.requestFloat();
+            press(h);
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:command op=toggle-float")).length, 2,
+                "the unsealed intent and the sealed press were accepted locally");
+            assert.deepEqual(h.calls.slice(opened.settingsIndex + 1).filter((call) => call.method === "DescribeWorld"), [],
+                "both entries wait behind the real settings gate");
+
+            await acceptDiscoverySettings(h, opened.settingsIndex, opened.gen);
+            const refused = await awaitDescribeFrom(h, opened.settingsIndex + 1);
+            const refusedCapture = describeEnvelopeAt(h, refused);
+            assert.equal(inlineCommands(refusedCapture)?.length, 1, "the unsealed intent leads the first capture");
+            const frozenFence = String(refusedCapture["nativeInvalid"]);
+            deliverBoundRejection(h, refused, "queue-full", "command queue is full");
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:inline-queue-full drain=owed")), true,
+                "the refusal owes one inline-free capacity drain");
+
+            // A subject-neutral native invalidation moves the fence above the
+            // held seal's press-time cut; one transient unusable screen makes
+            // the capacity drain genuinely pre-ready.
+            const t = winById(h, T);
+            t.frameGeometry = { ...t.frameGeometry, x: t.frameGeometry.x + 23 };
+            fireWindowSignal(h, T, "frameGeometryChanged");
+            const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+            const screen = screens[0];
+            assert.ok(screen !== undefined, "the fake surface names its active screen");
+            const usableGeometry = screen["geometry"];
+            screen["geometry"] = { x: 0, y: 0, width: 0, height: 0 };
+
+            const preDrain = await awaitDescribeFrom(h, refused + 1);
+            const preDrainCapture = describeEnvelopeAt(h, preDrain);
+            assert.equal(inlineCommands(preDrainCapture), null, "the capacity drain is inline-free");
+            const preDrainScreens = (preDrainCapture["report"] as Body)["screens"] as Body[];
+            assert.equal(preDrainScreens[0]?.["complete"], false,
+                "the capacity drain screen fact is genuinely pre-ready");
+            const drainFence = String(preDrainCapture["nativeInvalid"]);
+            assert.ok(BigInt(drainFence) > BigInt(frozenFence),
+                "the drain rides a fence above the held seal's frozen cut");
+            const { reply: preDrainReply } = await deliverRequestedCapture(h, preDrain);
+            assert.equal(preDrainReply["ready"], false,
+                `the real broker answered a bootstrap: ${JSON.stringify(preDrainReply)}`);
+            assert.equal(preDrainReply["inlineResults"], undefined);
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:inline-drain-pre-ready")), true,
+                "the drain is held pre-ready");
+
+            // A fresh drain at the next fence is refused queue-full three
+            // times. These injected refusals resolve the unsealed drain
+            // without a ready apply; only the bootstrap above was accepted.
+            t.frameGeometry = { ...t.frameGeometry, x: t.frameGeometry.x + 29 };
+            fireWindowSignal(h, T, "frameGeometryChanged");
+            let previous = preDrain;
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+                const drain = await awaitDescribeFrom(h, previous + 1);
+                assert.equal(inlineCommands(describeEnvelopeAt(h, drain)), null, "a drain retry is inline-free");
+                deliverBoundRejection(h, drain, "queue-full", "command queue is full");
+                previous = drain;
+            }
+            assert.equal(h.logs.some((line) => line.includes(
+                "omnitiler:world:inline-drain-unapplied reason=drain-queue-full recovery=fresh-capture")), true,
+            "the unsealed drain clears after its bounded refusals");
+
+            const retry = await awaitDescribeFrom(h, previous + 1);
+            const retryCapture = describeEnvelopeAt(h, retry);
+            assert.equal(inlineCommands(retryCapture)?.length, 1, "the unsealed intent retries fresh");
+            deliverBoundRejection(h, retry, "queue-full", "command queue is full");
+            assert.equal(h.logs.some((line) => line.includes(
+                "omnitiler:world:inline-dropped reason=queue-full-second")), true,
+            "the second queue-full drops the unsealed tail alone");
+
+            // Readiness recovers before the held seal's proof. No ready
+            // acceptance and no seal-drop helper runs between the bootstrap
+            // drain reply and this send.
+            screen["geometry"] = usableGeometry;
+            const held = await awaitDescribeFrom(h, retry + 1);
+            const heldCapture = describeEnvelopeAt(h, held);
+            assert.equal(heldCapture["gen"], opened.gen);
+            assert.ok(BigInt(String(heldCapture["nativeInvalid"])) >= BigInt(drainFence),
+                "the held seal is sent at or above the accepted drain floor");
+            assert.equal(inlineCommands(heldCapture)?.length, 1, "the held seal rides its own capture");
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:inline-accepted")).length, 0,
+                "no ready acceptance intervenes before the seal");
+            assert.equal(h.logs.some((line) =>
+                line.includes("omnitiler:world:inline-dropped") && line.includes("seal=")), false,
+            "no seal-drop helper arms the proof");
+            const provenAt = h.logs.findIndex((line) => line.includes("omnitiler:world:inline-retry-proven seal="));
+            const dispatchAt = h.logs.findIndex((line) =>
+                line.includes("omnitiler:world:dispatch") && line.includes(String(heldCapture["source"])));
+            assert.ok(provenAt >= 0 && dispatchAt >= 0 && provenAt < dispatchAt,
+                `the held seal is reproved before its fresh send\n${h.logs.slice(-16).join("\n")}`);
+
+            await h.flushAt(held);
+            const heldReply = replyAt(h, held);
+            assert.notEqual(heldReply["outcome"], "rejected",
+                `the held seal must not be refused: ${JSON.stringify(heldReply)}`);
+            assert.equal(heldReply["ready"], true, `held reply: ${JSON.stringify(heldReply)}`);
+            assert.equal(floating(heldReply, D), true, "the held toggle executed once");
+            assertInlineReady(heldReply, [["toggle-float", D]]);
+            assert.equal(h.logs.some((line) => line.includes("rejected kind=stale-watermark")), false);
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:seal-irrecoverable")), false);
+            assert.equal(takeCalls(h).length, 0, "the whole recovery stays inline-only");
+            assert.equal(queueCalls(h).length, 0, "the adapter never filed a queue command");
+            assert.deepEqual(inlineCommandRecords(h, "toggle-float").map(({ index, position }) => [index, position]),
+                [[refused, 0], [retry, 0], [held, 0]],
+                "the refused intent, its definitive second refusal, and the seal are recorded once in order");
+            assert.deepEqual(h.calls.slice(refused + 1).flatMap((call, offset) =>
+                call.method === "DiscoverWorld" && parse(call.payload)["type"] === "handshake"
+                    ? [refused + 1 + offset] : []), [],
+            "the drain recovery never rotates the generation");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("marks a seal parked below a bound admitted stale-rev reply before its fresh send", async () => {
+        // The real broker never repeats a revision, so the first seal's retry
+        // reply is delivered as the broker's own valid ready body with the
+        // previously accepted rev restored (the higher native watermark is
+        // retained). The exact ready outcomes still prove admission, so the
+        // adapter retires that batch without rerun. The second seal froze
+        // below the retry's fence; no other acceptance and no drop helper
+        // runs before its fresh send.
+        const h = await makeHarness(D, [D, T]);
+        try {
+            const gen = await discover(h);
+            await queueExternalFocus(h, gen, D, 128);
+
+            const fromFirst = h.calls.length;
+            press(h);
+            const refused = await awaitDescribeFrom(h, fromFirst);
+            const refusedCapture = describeEnvelopeAt(h, refused);
+            assert.equal(inlineCommands(refusedCapture)?.length, 1, "the refused capture carries the first seal");
+            const { reply: refusal } = await deliverRequestedCapture(h, refused);
+            assert.equal(refusal["outcome"], "rejected");
+            assert.equal(refusal["kind"], "queue-full");
+
+            const drain = await awaitDescribeFrom(h, refused + 1);
+            assert.equal(inlineCommands(describeEnvelopeAt(h, drain)), null, "the capacity drain is inline-free");
+            const { reply: drainReply } = await deliverRequestedCapture(h, drain);
+            assert.equal(drainReply["ready"], true, `drain accepted: ${JSON.stringify(drainReply)}`);
+            const lastAcceptedRev = String(drainReply["rev"]);
+
+            // The second press freezes before a reentrant frame invalidation;
+            // the first seal's retry then dispatches at the newer fence.
+            const t = winById(h, T);
+            const pushLog = h.logs.push;
+            let reentered = false;
+            h.logs.push = (...items: string[]): number => {
+                const count = pushLog.apply(h.logs, items);
+                if (!reentered && items.some((line) =>
+                    line.includes("omnitiler:world:command op=toggle-float") && line.endsWith("depth=2"))) {
+                    reentered = true;
+                    t.frameGeometry = { ...t.frameGeometry, x: t.frameGeometry.x + 43 };
+                    fireWindowSignal(h, T, "frameGeometryChanged");
+                }
+                return count;
+            };
+            const mutableLogs = h.logs as unknown as { push?: (...items: string[]) => number };
+            try {
+                press(h);
+            } finally {
+                delete mutableLogs.push;
+            }
+            assert.equal(reentered, true, "the second press queued before the first retry dispatched");
+
+            const firstRetry = await awaitDescribeFrom(h, drain + 1);
+            const firstRetryCapture = describeEnvelopeAt(h, firstRetry);
+            assert.equal(inlineCommands(firstRetryCapture)?.length, 1, "the first seal retries");
+            const firstRetryWatermark = String(firstRetryCapture["nativeInvalid"]);
+
+            // The real broker admits the retry; the delivered reply repeats
+            // the previously accepted rev at the same exact binding.
+            const realRaw = await h.bridge.send("DescribeWorld", (h.calls[firstRetry] as CapturedCall).payload);
+            const realReply = parse(realRaw);
+            assert.equal(realReply["ready"], true, "the real broker admitted the retry");
+            assert.ok(BigInt(String(realReply["rev"])) > BigInt(lastAcceptedRev),
+                "the broker's own reply advances the publication");
+            deliverDescribe(h, firstRetry, JSON.stringify({ ...realReply, rev: lastAcceptedRev }));
+            assert.equal(h.logs.some((line) => line.includes(
+                "omnitiler:world:inline-admitted-stale reason=stale-rev count=1")), true,
+            "the exact outcomes prove admission despite the repeated rev");
+
+            // No later acceptance runs before the second seal's proof/send.
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:inline-accepted")).length, 0,
+                "the repeated rev never reaches the ready apply path");
+            const held = await awaitDescribeFrom(h, firstRetry + 1);
+            const heldCapture = describeEnvelopeAt(h, held);
+            assert.equal(heldCapture["gen"], gen);
+            assert.ok(BigInt(String(heldCapture["nativeInvalid"])) >= BigInt(firstRetryWatermark),
+                "the second seal is sent at the admitted reply's floor");
+            assert.equal(inlineCommands(heldCapture)?.length, 1, "the second seal rides alone");
+            assert.equal(h.logs.some((line) =>
+                line.includes("omnitiler:world:inline-dropped") && line.includes("seal=")), false,
+            "no seal-drop helper arms the proof");
+            const provenAt = h.logs.findIndex((line) => line.includes("omnitiler:world:inline-retry-proven seal="));
+            const dispatchAt = h.logs.findIndex((line) =>
+                line.includes("omnitiler:world:dispatch") && line.includes(String(heldCapture["source"])));
+            assert.ok(provenAt >= 0 && dispatchAt >= 0 && provenAt < dispatchAt,
+                `the second seal is reproved before its fresh send\n${h.logs.slice(-16).join("\n")}`);
+
+            await h.flushAt(held);
+            const heldReply = replyAt(h, held);
+            assert.notEqual(heldReply["outcome"], "rejected",
+                `the second seal must not be refused: ${JSON.stringify(heldReply)}`);
+            assert.equal(heldReply["ready"], true, `held reply: ${JSON.stringify(heldReply)}`);
+            assert.equal(floating(heldReply, D), false, "the second seal executed once");
+            assertInlineReady(heldReply, [["toggle-float", D]]);
+            assert.equal(h.logs.some((line) => line.includes("rejected kind=stale-watermark")), false);
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:seal-irrecoverable")), false);
+            assert.equal(takeCalls(h).length, 0, "the whole recovery stays inline-only");
+            assert.equal(queueCalls(h).length, 0, "the adapter never filed a queue command");
+            assert.deepEqual(inlineCommandRecords(h, "toggle-float").map(({ index, position }) => [index, position]),
+                [[refused, 0], [firstRetry, 0], [held, 0]],
+                "the refused first seal, its admitted retry, and the second seal cross once in order");
+            assert.deepEqual(h.calls.slice(refused + 1).flatMap((call, offset) =>
+                call.method === "DiscoverWorld" && parse(call.payload)["type"] === "handshake"
+                    ? [refused + 1 + offset] : []), [],
+            "the admitted stale reply never rotates the generation");
         } finally {
             await h.stop();
         }
