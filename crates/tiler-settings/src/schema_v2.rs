@@ -51,11 +51,12 @@ pub struct SettingsRefusal {
 }
 
 impl SettingsRefusal {
-    /// Build one refusal. `reason` is capped to a single UI-readable line.
+    /// Build one refusal. `path` and `reason` are escaped to one bounded
+    /// UI-readable line.
     #[must_use]
     pub fn new(path: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
-            path: path.into(),
+            path: bounded_path(path.into()),
             reason: bounded_reason(reason.into()),
         }
     }
@@ -68,14 +69,71 @@ impl fmt::Display for SettingsRefusal {
 }
 
 const MAX_REASON_CHARS: usize = 240;
+const MAX_PATH_CHARS: usize = 240;
 
 fn bounded_reason(reason: String) -> String {
-    if reason.chars().count() <= MAX_REASON_CHARS {
-        return reason;
+    bounded_line(reason, MAX_REASON_CHARS)
+}
+
+fn bounded_path(path: String) -> String {
+    bounded_line(path, MAX_PATH_CHARS)
+}
+
+/// Escape control characters so a refusal always renders as one line, then cap
+/// it at `limit` characters with a trailing ellipsis.
+fn bounded_line(text: String, limit: usize) -> String {
+    let mut count = 0usize;
+    let already_safe = text.chars().all(|character| {
+        count += 1;
+        count <= limit && !character.is_control()
+    });
+    if already_safe {
+        return text;
     }
-    let mut bounded: String = reason.chars().take(MAX_REASON_CHARS - 3).collect();
-    bounded.push_str("...");
+    bounded_chars(text.chars(), limit)
+}
+
+/// Stream `chars` into an escaped single-line value bounded to `limit`
+/// characters, reading only enough input to fill the cap and detect truncation.
+fn bounded_chars(chars: impl Iterator<Item = char>, limit: usize) -> String {
+    let mut bounded = String::with_capacity(limit);
+    let mut count = 0usize;
+    let mut truncated = false;
+    'input: for character in chars {
+        if character.is_control() {
+            for escaped in character.escape_default() {
+                if count == limit {
+                    truncated = true;
+                    break 'input;
+                }
+                bounded.push(escaped);
+                count += 1;
+            }
+        } else {
+            if count == limit {
+                truncated = true;
+                break;
+            }
+            bounded.push(character);
+            count += 1;
+        }
+    }
+    if truncated {
+        let keep = limit - 3;
+        let boundary = bounded
+            .char_indices()
+            .nth(keep)
+            .map_or(bounded.len(), |(index, _)| index);
+        bounded.truncate(boundary);
+        bounded.push_str("...");
+    }
     bounded
+}
+
+/// Bound a trusted literal prefix followed by an untrusted token without
+/// materializing the full token concatenation first.
+fn bounded_prefixed_path(prefix: &str, token: &str) -> String {
+    bounded_chars(prefix.chars().chain(token.chars()), MAX_PATH_CHARS)
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +764,7 @@ fn read_overrides(
     for (token, value) in object {
         let Some(action) = ActionId::parse(token) else {
             refusals.push(SettingsRefusal::new(
-                format!("shortcuts.overrides.{token}"),
+                bounded_prefixed_path("shortcuts.overrides.", token),
                 "unknown shortcut action token",
             ));
             continue;
@@ -1422,5 +1480,72 @@ mod tests {
             ]
         );
         assert!(diff(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn refusal_reason_is_one_bounded_escaped_line() {
+        let reason = format!("bad\nvalue\r\t{}", "x".repeat(MAX_REASON_CHARS));
+        let refusal = SettingsRefusal::new("shortcuts.profile", reason);
+        assert!(
+            !refusal.reason.chars().any(char::is_control),
+            "reason keeps a raw control character: {:?}",
+            refusal.reason
+        );
+        assert!(refusal.reason.contains("\\n"));
+        assert!(refusal.reason.contains("\\r"));
+        assert!(refusal.reason.contains("\\t"));
+        assert_eq!(refusal.reason.chars().count(), MAX_REASON_CHARS);
+        assert!(refusal.reason.ends_with("..."));
+
+        let normal = SettingsRefusal::new("gaps.outer", "above maximum 64");
+        assert_eq!(normal.path, "gaps.outer");
+        assert_eq!(normal.reason, "above maximum 64");
+    }
+
+    #[test]
+    fn unknown_override_key_path_is_bounded_and_escaped() {
+        let control_token = "a\nb\rc\u{7}d";
+        let long_token = "x".repeat(MAX_PATH_CHARS * 2);
+        let mut overrides = serde_json::Map::new();
+        overrides.insert(control_token.to_owned(), json!(["Primary+H"]));
+        overrides.insert(long_token.clone(), json!(["Primary+H"]));
+        let input = json!({
+            "version": 2,
+            "revision": 1,
+            "shortcuts": {"overrides": overrides}
+        });
+        let bytes = serde_json::to_vec(&input).expect("fixture serializes");
+        let parsed =
+            parse_document(&bytes, &PortableSettingsV2::default()).expect("valid envelope");
+
+        let control_path = parsed
+            .refusals
+            .iter()
+            .find(|refusal| refusal.path.starts_with("shortcuts.overrides.a"))
+            .expect("control key is refused")
+            .path
+            .clone();
+        assert_eq!(
+            control_path, "shortcuts.overrides.a\\nb\\rc\\u{7}d",
+            "controls are escaped without disturbing the useful prefix"
+        );
+
+        let long_path = parsed
+            .refusals
+            .iter()
+            .find(|refusal| refusal.path.starts_with("shortcuts.overrides.xxx"))
+            .expect("overlong key is refused")
+            .path
+            .clone();
+        assert!(long_path.starts_with("shortcuts.overrides."));
+        assert!(long_path.ends_with("..."));
+        assert_eq!(long_path.chars().count(), MAX_PATH_CHARS);
+        assert!(
+            parsed
+                .refusals
+                .iter()
+                .all(|refusal| !refusal.path.chars().any(char::is_control)),
+            "no refusal path carries a raw control character"
+        );
     }
 }

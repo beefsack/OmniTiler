@@ -88,11 +88,13 @@ impl PathCase {
 
 /// One deterministic scrubber instance for an export.
 ///
-/// Construct it once per export and pass every text, JSON, or journal file
-/// through [`Self::scrub`]. `home` is the resolved home directory; `hostname`
-/// and `username` are the resolved local names. A hostname shorter than three
-/// characters is not matched as a hostname to avoid replacing common short
-/// strings; a `user@host` token is still redacted when the username matches.
+/// Construct it once per export and pass every text, JSON, or journal
+/// file through [`Self::scrub`]; pass each already-decoded structured-log
+/// field value through [`Self::scrub_value`]. `home` is the resolved home
+/// directory; `hostname` and `username` are the resolved local names. A
+/// hostname shorter than three characters is not matched as a hostname to
+/// avoid replacing common short strings; a `user@host` token is still redacted
+/// when the username matches.
 #[derive(Clone, Debug)]
 pub struct Scrubber {
     home: Option<HomePath>,
@@ -129,10 +131,29 @@ impl Scrubber {
     /// the generic home fallback, and SIDs last.
     #[must_use]
     pub fn scrub(&self, text: &str) -> String {
+        self.scrub_with(text, false)
+    }
+
+    /// Scrubs one already-decoded field value as a single token.
+    ///
+    /// A matched URL or home path consumes the rest of `value`, so whitespace
+    /// decoded from `%20` cannot leave a path or URL tail outside the
+    /// replacement. Other passes keep their normal token boundaries. Callers
+    /// must pass one field value, not free text containing several tokens.
+    #[must_use]
+    pub fn scrub_value(&self, value: &str) -> String {
+        self.scrub_with(value, true)
+    }
+
+    fn scrub_with(&self, text: &str, whole_value: bool) -> String {
         let mut current: Cow<'_, str> = Cow::Borrowed(text);
-        current = next_stage(current, redact_urls);
-        current = next_stage(current, |input| self.redact_resolved_home(input));
-        current = next_stage(current, |input| self.redact_home_patterns(input));
+        current = next_stage(current, |input| redact_urls(input, whole_value));
+        current = next_stage(current, |input| {
+            self.redact_resolved_home(input, whole_value)
+        });
+        current = next_stage(current, |input| {
+            self.redact_home_patterns(input, whole_value)
+        });
         current = next_stage(current, |input| self.redact_runtime_uid(input));
         current = next_stage(current, |input| self.redact_user_host_tokens(input));
         current = next_stage(current, |input| self.redact_hostname_fields(input));
@@ -141,24 +162,24 @@ impl Scrubber {
         current.into_owned()
     }
 
-    fn redact_resolved_home(&self, text: &str) -> Option<String> {
+    fn redact_resolved_home(&self, text: &str, whole_value: bool) -> Option<String> {
         let home = self.home.as_ref()?;
         replace_spans(
             text,
             |input, start| {
                 let root_end = home.end_at(input, start, self.path_case)?;
-                Some(token_end_after(input, start, root_end))
+                Some(token_extent(input, start, root_end, whole_value))
             },
             HOME_TOKEN,
         )
     }
 
-    fn redact_home_patterns(&self, text: &str) -> Option<String> {
+    fn redact_home_patterns(&self, text: &str, whole_value: bool) -> Option<String> {
         replace_spans(
             text,
             |input, start| {
                 let root_end = self.fallback_home_end(input, start)?;
-                Some(token_end_after(input, start, root_end))
+                Some(token_extent(input, start, root_end, whole_value))
             },
             HOME_TOKEN,
         )
@@ -356,8 +377,9 @@ fn next_stage<'a>(input: Cow<'a, str>, stage: impl FnOnce(&str) -> Option<String
 /// A scheme starts at an ASCII letter and consumes following ASCII letters,
 /// digits, `+`, `-`, and `.`; the two separators after `:` may each be a raw
 /// `/` or a JSON-escaped `\/`. Matching is textual and deliberately accepts
-/// mixed encodings.
-fn redact_urls(text: &str) -> Option<String> {
+/// mixed encodings. With `whole_value`, a match consumes the rest of the
+/// input, which lets decoded `%20` whitespace stay inside the replacement.
+fn redact_urls(text: &str, whole_value: bool) -> Option<String> {
     let bytes = text.as_bytes();
     let mut output: Option<String> = None;
     let mut last = 0;
@@ -390,7 +412,7 @@ fn redact_urls(text: &str) -> Option<String> {
             if bytes.get(scheme_end) == Some(&b':')
                 && let Some(body_start) = url_separator_pair_end(bytes, scheme_end + 1)
             {
-                let end = token_end_after(text, pos, body_start);
+                let end = token_extent(text, pos, body_start, whole_value);
                 let output = output.get_or_insert_with(|| String::with_capacity(text.len()));
                 output.push_str(&text[last..pos]);
                 output.push_str(URL_TOKEN);
@@ -429,6 +451,20 @@ fn escaped_or_raw_slash_end(bytes: &[u8], pos: usize) -> Option<usize> {
         Some([b'/', ..]) => Some(pos + 1),
         Some([b'\\', b'/', ..]) => Some(pos + 2),
         _ => None,
+    }
+}
+
+/// Returns the extent of a match that starts at `start` and currently ends at
+/// `root_end`.
+///
+/// A decoded single field value is matched as one token, so whitespace
+/// decoded from `%20` stays inside the replacement. Free text keeps ordinary
+/// token boundaries.
+fn token_extent(text: &str, start: usize, root_end: usize, whole_value: bool) -> usize {
+    if whole_value {
+        text.len()
+    } else {
+        token_end_after(text, start, root_end)
     }
 }
 
@@ -1007,12 +1043,15 @@ pub fn kde_script_message_allowed(message: &str) -> bool {
     message.starts_with("omnitiler:") || message.contains("omnitiler-kwin")
 }
 
-/// Membership test for one KDE metadata/message pair. Time windows and line
-/// caps are applied by the exporter before calling this predicate.
+/// Membership test for one KDE metadata/process/message triple. Time windows
+/// and line caps are applied by the exporter before calling this predicate.
+/// `js` is shared by every KWin script and QML, so only an exact Wayland
+/// KWin process name and a literal OmniTiler prefix qualify those rows.
 #[must_use]
-pub fn kde_journal_record_allowed(category: &str, message: &str) -> bool {
+pub fn kde_journal_record_allowed(category: &str, comm: &str, message: &str) -> bool {
     kde_category_allowed(category)
         || (category == "kwin_scripting" && kde_script_message_allowed(message))
+        || (category == "js" && comm == "kwin_wayland" && message.starts_with("omnitiler:"))
 }
 
 /// True only for the exact approved GNOME Shell unit.
@@ -1386,6 +1425,32 @@ mod tests {
         );
         assert_eq!(run_home("x='/home/alice/a b';"), "x='<HOME-PATH>';");
         assert_eq!(run_home("/home/alice/a,b;c"), "<HOME-PATH>");
+    }
+
+    #[test]
+    fn decoded_field_values_use_whole_value_token_semantics() {
+        let home = Some("/home/alice");
+        let scrubber = Scrubber::new(home, PathCase::Sensitive, None, None);
+        let run_value = |text| scrubber.scrub_value(text);
+
+        assert_eq!(run_value("/home/alice/My Documents/tax.pdf"), "<HOME-PATH>");
+        assert_eq!(run_value("https://example.com/my secret"), "<URL>");
+        assert_eq!(run_value("/home/bob/My Documents/other.pdf"), "<HOME-PATH>");
+        assert_eq!(run_value("/usr/lib/libfoo.so"), "/usr/lib/libfoo.so");
+        assert_eq!(
+            run_value("/run/user/1000/My Documents/report.pdf"),
+            "/run/user/<UID>/My Documents/report.pdf"
+        );
+        assert_eq!(
+            run(
+                home,
+                PathCase::Sensitive,
+                None,
+                None,
+                "before /home/alice/My Documents after"
+            ),
+            "before <HOME-PATH> Documents after"
+        );
     }
 
     #[test]
@@ -1789,14 +1854,63 @@ mod tests {
         assert!(!kde_script_message_allowed("prefix omnitiler: suffix"));
         assert!(kde_journal_record_allowed(
             "omnitiler.activeborder",
+            "",
             "anything"
         ));
         assert!(kde_journal_record_allowed(
             "kwin_scripting",
+            ".kwin_wayland-w",
             "omnitiler: installed"
         ));
-        assert!(!kde_journal_record_allowed("kwin_scripting", "unrelated"));
-        assert!(!kde_journal_record_allowed("other", "omnitiler: installed"));
+        assert!(!kde_journal_record_allowed(
+            "kwin_scripting",
+            "kwin_wayland",
+            "unrelated"
+        ));
+        assert!(!kde_journal_record_allowed(
+            "other",
+            "kwin_wayland",
+            "omnitiler: installed"
+        ));
+        assert!(!kde_journal_record_allowed(
+            "js",
+            "kwin_wayland",
+            "unrelated"
+        ));
+    }
+
+    #[test]
+    fn kde_js_journal_rows_require_the_exact_wayland_comm_and_literal_prefix() {
+        assert!(kde_journal_record_allowed(
+            "js",
+            "kwin_wayland",
+            "omnitiler:world:ready ev=ready"
+        ));
+        assert!(!kde_journal_record_allowed(
+            "js",
+            ".kwin_wayland-w",
+            "omnitiler:world:ready ev=wrapper"
+        ));
+        assert!(!kde_journal_record_allowed(
+            "js",
+            "kwin_x11",
+            "omnitiler:world:ready ev=x11"
+        ));
+        assert!(!kde_journal_record_allowed(
+            "js",
+            "",
+            "omnitiler:world:ready ev=missing"
+        ));
+        assert!(!kde_journal_record_allowed(
+            "js",
+            "kwin_wayland",
+            "foreign omnitiler: prefix"
+        ));
+        assert!(!kde_journal_record_allowed(
+            "js",
+            "kwin_wayland",
+            "loaded omnitiler-kwin"
+        ));
     }
 
     #[test]

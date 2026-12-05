@@ -306,6 +306,9 @@ with the URL or path.
 Recognized JSON escapes immediately before a match remain outside the
 replacement.
 
+Each percent-decoded structured log field is already a single value, so
+matched URLs and home paths consume the rest of that value, including spaces.
+
 1. **Resolved user home directory**: replace the entire path, including the
    home directory itself and any descendant components, with `<HOME-PATH>`.
    Match the resolved `$HOME` / `%USERPROFILE%`, including forward slashes,
@@ -321,21 +324,24 @@ replacement.
    `<user>@<host>` tokens with `<HOST>` and `<USER>@<HOST>`.
 5. **Windows SIDs**: replace `S-1-5-21-[0-9-]+` with `<SID>`.
 6. **Optional app-name redaction** (`--redact-apps` / UI checkbox): replace
-   every recorded app class, bundle ID, executable basename, and user per-app
-   rule pattern in both `settings-effective.json`, `world-state-summary.json`,
-   and `logs/*` with a per-export salted 6-hex token (`app-<6hex>`), keeping
-   cross-file correlation intact while hiding which applications the user runs.
+   recorded app class, bundle ID, executable basename, and user per-app rule
+   pattern with a per-export salted 6-hex token (`app-<6hex>`), keeping
+   cross-file correlation intact. In JSON, only recognized app-name fields
+   are rewritten; unrelated metadata and schema tokens stay intact.
 7. **Journal strict allowlist (Linux)**: `compositor-journal.txt` NEVER dumps
    the user's full `kwin_wayland` or `gnome-shell` journal (which can contain
    other apps' errors or paths). It filters strictly to OmniTiler-owned lines:
    - **KDE**: `QT_CATEGORY=omnitiler.activeborder` (and any `omnitiler.*`
      category) plus `QT_CATEGORY=kwin_scripting` lines whose message starts
      with `omnitiler:` or mentions `omnitiler-kwin`, capped at the last 15 min
-     / 2,000 lines, then passed through `Scrubber`. `QT_CATEGORY=js` (KWin
-     script `console.log`, shared by every KWin script and QML) stays excluded
-     until live KDE evidence proves OmniTiler provenance (User 2026-12-05).
+     / 2,000 lines. `QT_CATEGORY=js` is shared by all KWin scripts and QML, so
+     those rows are admitted only with `_COMM=kwin_wayland` and a message that
+     starts with `omnitiler:`. All admitted rows use the same strict field
+     allowlist and scrubber.
    - **GNOME**: `org.gnome.Shell@wayland.service` lines matching `[omnitiler]`,
      capped at the last 15 min / 2,000 lines, then passed through `Scrubber`.
+   - The CLI omits journal capture if `journalctl` fails or exceeds its
+     two-second process deadline.
 
 ---
 

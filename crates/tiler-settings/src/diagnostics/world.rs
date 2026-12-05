@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tiler_core::world_report::HoldReason;
 
 /// Exact sanitized-summary v1 shape from
 /// `docs/porting/world-contract.md#linux-planner-diagnostics-control`.
@@ -133,26 +134,29 @@ fn valid_app_text(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Closed token set from `tiler_core::world_report::HoldReason`.
+/// Core's closed token set. The token strings come from
+/// `tiler_core::world_report::HoldReason::as_str`; `tiler-core` exposes no
+/// `ALL` constant, so the variants are listed here explicitly.
+const HOLD_REASONS: [HoldReason; 8] = [
+    HoldReason::Unreadable,
+    HoldReason::IncompleteInventory,
+    HoldReason::GestureBarrier,
+    HoldReason::RefusedTarget,
+    HoldReason::AmbiguousCreation,
+    HoldReason::OccupiedRemoval,
+    HoldReason::ConstraintClamp,
+    HoldReason::Minimized,
+];
+
 fn valid_hold_reason(value: &str) -> bool {
-    matches!(
-        value,
-        "unreadable"
-            | "incomplete-inventory"
-            | "gesture-barrier"
-            | "refused-target"
-            | "ambiguous-creation"
-            | "occupied-removal"
-            | "constraint-clamp"
-            | "minimized"
-    )
+    HOLD_REASONS.iter().any(|reason| reason.as_str() == value)
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
-    use super::project_world_summary;
+    use super::{HOLD_REASONS, project_world_summary, valid_hold_reason};
 
     fn base_summary() -> Value {
         json!({
@@ -204,6 +208,20 @@ mod tests {
         assert_eq!(object.len(), 3);
         assert!(!projected.to_string().contains("Secret"));
         assert_eq!(projected["windows"][0]["state"]["tiled"], Value::Bool(true));
+    }
+
+    #[test]
+    fn every_core_hold_reason_token_is_accepted() {
+        for reason in HOLD_REASONS {
+            let mut summary = base_summary();
+            summary["windows"][0]["hold_or_refusal_reason"] = json!(reason.as_str());
+            assert!(
+                project_world_summary(&summary).is_some(),
+                "rejected core hold reason {}",
+                reason.as_str()
+            );
+        }
+        assert!(!valid_hold_reason("unreadable "));
     }
 
     #[test]

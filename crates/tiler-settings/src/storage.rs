@@ -18,10 +18,10 @@
 //! corrupt file whose envelope cannot be interpreted. A valid v2 document
 //! (even one with leaf refusals), an oversized file, an unknown version, or an
 //! unreadable file returns [`SettingsStoreError::NotCorrupt`] or a load error
-//! and is never moved or overwritten. The backup is copied and synced as a
-//! private temporary first, then committed without clobbering to a sibling
-//! named `settings.json.corrupt.<unix-seconds>[.<n>].bak`; the Unix backup
-//! directory is synced before the destructive replacement. The committed
+//! and is never moved or overwritten. The classified bytes are written and
+//! synced as a private temporary first, then committed without clobbering to a
+//! sibling named `settings.json.corrupt.<unix-seconds>[.<n>].bak`; the Unix
+//! backup directory is synced before the destructive replacement. The committed
 //! backup path is returned in [`LoadedSettings::backup_path`].
 
 use std::fs::{self, File};
@@ -32,7 +32,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::shortcuts::HostPlatform;
 
 use crate::schema_v2::{
-    DocumentError, PortableSettingsV2, SettingsRefusal, document_bytes, parse_document,
+    DocumentError, ParsedDocument, PortableSettingsV2, SettingsRefusal, document_bytes,
+    parse_document,
 };
 
 /// Bound applied before parsing. A legitimate document is tiny; refusing an
@@ -209,30 +210,24 @@ pub fn load_with_defaults(
     path: &Path,
     defaults: &PortableSettingsV2,
 ) -> Result<LoadedSettings, SettingsLoadError> {
-    let Some(bytes) = read_existing(path)? else {
-        return Ok(LoadedSettings {
+    match read_document(path, defaults)? {
+        ExistingDocument::Missing => Ok(LoadedSettings {
             settings: host_seed(defaults),
             revision: 0,
             source: SettingsSource::Missing,
             refusals: Vec::new(),
             backup_path: None,
-        });
-    };
-    match parse_document(&bytes, defaults) {
-        Ok(parsed) => Ok(LoadedSettings {
+        }),
+        ExistingDocument::Parsed(parsed) => Ok(LoadedSettings {
             settings: parsed.settings,
             revision: parsed.revision,
             source: SettingsSource::Existing,
             refusals: parsed.refusals,
             backup_path: None,
         }),
-        Err(DocumentError::Corrupt(reason)) => Err(SettingsLoadError::Corrupt {
+        ExistingDocument::Corrupt { reason, .. } => Err(SettingsLoadError::Corrupt {
             path: path.to_path_buf(),
             reason,
-        }),
-        Err(DocumentError::UnknownVersion(version)) => Err(SettingsLoadError::UnknownVersion {
-            path: path.to_path_buf(),
-            version,
         }),
     }
 }
@@ -280,10 +275,13 @@ pub fn backup_and_reset_corrupt_for_host(
 /// revision 1. Returns the committed backup path in
 /// [`LoadedSettings::backup_path`].
 ///
-/// A sound v2 document (including one with leaf refusals) is never modified;
-/// it returns [`SettingsStoreError::NotCorrupt`]. Oversized, unknown-version,
-/// and unreadable files are preserved exactly: the version cannot be classified
-/// safely, so they return a load error without a backup or replacement.
+/// The source is read once under [`MAX_SETTINGS_BYTES`]; those exact classified
+/// bytes become the backup, so the backup cannot capture a later file and never
+/// performs an unbounded copy. A sound v2 document (including one with leaf
+/// refusals) is never modified; it returns [`SettingsStoreError::NotCorrupt`].
+/// Oversized, unknown-version, and unreadable files are preserved exactly: the
+/// version cannot be classified safely, so they return a load error without a
+/// backup or replacement.
 pub fn backup_and_reset_corrupt_with(
     path: &Path,
     replacement: &PortableSettingsV2,
@@ -292,17 +290,20 @@ pub fn backup_and_reset_corrupt_with(
     if !refusals.is_empty() {
         return Err(SettingsStoreError::InvalidDraft { refusals });
     }
-    match load(path) {
-        Ok(_) => {
+    let bytes = match read_document(path, &PortableSettingsV2::default())
+        .map_err(SettingsStoreError::Load)?
+    {
+        ExistingDocument::Corrupt { bytes, .. } => bytes,
+        ExistingDocument::Missing | ExistingDocument::Parsed(_) => {
             return Err(SettingsStoreError::NotCorrupt {
                 path: path.to_path_buf(),
             });
         }
-        Err(SettingsLoadError::Corrupt { .. }) => {}
-        Err(error) => return Err(SettingsStoreError::Load(error)),
-    }
+    };
+    #[cfg(test)]
+    test_seam::after_corrupt_classification(path);
 
-    let backup_path = backup_original(path)?;
+    let backup_path = backup_original(path, &bytes)?;
     write_document(path, replacement, 1)?;
     Ok(LoadedSettings {
         settings: replacement.clone(),
@@ -361,6 +362,32 @@ fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, SettingsLoadError> {
         });
     }
     Ok(Some(bytes))
+}
+
+/// One bounded read plus its document classification. A corrupt result keeps
+/// the exact bytes that were classified so Backup & Reset can persist them
+/// without reopening the source.
+enum ExistingDocument {
+    Missing,
+    Parsed(ParsedDocument),
+    Corrupt { bytes: Vec<u8>, reason: String },
+}
+
+fn read_document(
+    path: &Path,
+    defaults: &PortableSettingsV2,
+) -> Result<ExistingDocument, SettingsLoadError> {
+    let Some(bytes) = read_existing(path)? else {
+        return Ok(ExistingDocument::Missing);
+    };
+    match parse_document(&bytes, defaults) {
+        Ok(parsed) => Ok(ExistingDocument::Parsed(parsed)),
+        Err(DocumentError::Corrupt(reason)) => Ok(ExistingDocument::Corrupt { bytes, reason }),
+        Err(DocumentError::UnknownVersion(version)) => Err(SettingsLoadError::UnknownVersion {
+            path: path.to_path_buf(),
+            version,
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +453,7 @@ fn sync_directory(_path: &Path) -> io::Result<()> {
 // Backup
 // ---------------------------------------------------------------------------
 
-fn backup_original(path: &Path) -> Result<PathBuf, SettingsStoreError> {
+fn backup_original(path: &Path, bytes: &[u8]) -> Result<PathBuf, SettingsStoreError> {
     let parent = parent_directory(path);
     let file_name = path.file_name().ok_or_else(|| SettingsStoreError::Backup {
         path: path.to_path_buf(),
@@ -435,13 +462,10 @@ fn backup_original(path: &Path) -> Result<PathBuf, SettingsStoreError> {
             "settings path has no final file name",
         ),
     })?;
-    let mut source = File::open(path).map_err(|source| SettingsStoreError::Backup {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    // Copy into a private same-directory temporary first. The final backup
-    // name is only linked/renamed into place after the bytes and file metadata
-    // are synced, so a visible `.bak` is always complete.
+    // Write the bytes already classified from the single bounded read into a
+    // private same-directory temporary first. The final backup name is only
+    // linked/renamed into place after the bytes and file metadata are synced,
+    // so a visible `.bak` is always complete.
     let mut temp = tempfile::Builder::new()
         .prefix(".settings-backup.")
         .suffix(".tmp")
@@ -450,7 +474,8 @@ fn backup_original(path: &Path) -> Result<PathBuf, SettingsStoreError> {
             path: parent.to_path_buf(),
             source,
         })?;
-    io::copy(&mut source, temp.as_file_mut())
+    temp.as_file_mut()
+        .write_all(bytes)
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|source| SettingsStoreError::Backup {
             path: path.to_path_buf(),
@@ -505,6 +530,50 @@ fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+// ---------------------------------------------------------------------------
+// Test seams
+// ---------------------------------------------------------------------------
+
+/// Test-only hook that runs immediately after Backup & Reset classifies the
+/// source as corrupt and before the backup is written. Production builds
+/// contain no hook and no call.
+#[cfg(test)]
+mod test_seam {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static AFTER_CORRUPT_CLASSIFICATION: RefCell<Option<Hook>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Clears the hook when the test (including a panicking one) returns.
+    pub(super) struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            AFTER_CORRUPT_CLASSIFICATION.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn replace_after_classification(hook: impl FnMut(&Path) + 'static) -> Installed {
+        AFTER_CORRUPT_CLASSIFICATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        Installed
+    }
+
+    pub(super) fn after_corrupt_classification(path: &Path) {
+        AFTER_CORRUPT_CLASSIFICATION.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -756,6 +825,47 @@ mod tests {
                 .primary_modifier,
             PrimaryModifierRole::Super
         );
+    }
+
+    #[test]
+    fn backup_uses_classified_bytes_when_source_changes_after_classification() {
+        let dir = tempdir();
+        let path = settings_path(&dir);
+        let original = b"{ definitely corrupt";
+        write_bytes(&path, original);
+        let oversized = vec![b' '; usize::try_from(MAX_SETTINGS_BYTES).expect("fits") + 1];
+        let _hook = test_seam::replace_after_classification(move |source| {
+            fs::write(source, &oversized).expect("replace source after classification");
+        });
+
+        let reset = backup_and_reset_corrupt(&path).expect("reset");
+        let backup_path = reset.backup_path.expect("reports committed backup");
+        let backup = fs::read(&backup_path).expect("read backup");
+        assert_eq!(
+            backup,
+            original.as_slice(),
+            "backup must contain the bytes classified as corrupt, not a later file"
+        );
+        assert!(
+            backup.len() as u64 <= MAX_SETTINGS_BYTES,
+            "the backup path never receives more than one bounded read"
+        );
+        load(&path).expect("replacement is a clean v2 document");
+    }
+
+    #[test]
+    fn unreadable_path_is_a_load_error_and_is_not_reset() {
+        let dir = tempdir();
+        let path = settings_path(&dir);
+        fs::create_dir(&path).expect("directory standing in for an unreadable file");
+        let error =
+            backup_and_reset_corrupt(&path).expect_err("a directory cannot be read as a file");
+        assert!(matches!(
+            error,
+            SettingsStoreError::Load(SettingsLoadError::Io { .. })
+        ));
+        assert!(path.is_dir(), "a failed read leaves the path untouched");
+        assert!(backups(&dir).is_empty());
     }
 
     #[test]
