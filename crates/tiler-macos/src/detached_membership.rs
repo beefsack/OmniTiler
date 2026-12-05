@@ -38,9 +38,9 @@ use std::time::{Duration, Instant};
 use crate::runtime_types::BracketRead;
 
 /// Bound for one owner-serviced membership read, from request to receipt.
-/// The owner multiplexes at the worker observation slice, so a healthy
-/// owner answers within a few tens of milliseconds; the bound only caps a
-/// stopped or hung owner, which then refuses (never guesses).
+/// The owner is woken by the request's attached runloop signal, so a healthy
+/// owner answers immediately; the bound only caps a stopped or hung owner,
+/// which then refuses (never guesses).
 pub(crate) const MEMBERSHIP_PROBE_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 /// One per-app-owner request slot. Created with the app lifetime, owned by
@@ -50,6 +50,11 @@ pub(crate) const MEMBERSHIP_PROBE_TIMEOUT: Duration = Duration::from_millis(1_00
 pub(crate) struct MembershipProbeSlot {
     state: Mutex<ProbeState>,
     changed: Condvar,
+    /// Owner-worker runloop wake, attached at worker startup. `begin`
+    /// signals it AFTER publishing the request, so a parked owner services
+    /// it without waiting for an unrelated native event; `stop` signals it
+    /// so the owner observes teardown promptly.
+    runloop_wake: Mutex<Option<crate::ffi::MainWakeSignal>>,
 }
 
 #[derive(Debug, Default)]
@@ -85,6 +90,33 @@ impl MembershipProbeSlot {
         Self::default()
     }
 
+    /// Attach the owning worker's shareable runloop signal. An already-
+    /// stopped slot pokes immediately so a worker that attaches after
+    /// teardown still observes it on the next park return.
+    pub(crate) fn attach_runloop_wake(&self, signal: crate::ffi::MainWakeSignal) {
+        let stopped = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *self.runloop_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(signal.clone());
+            state.stopped
+        };
+        if stopped {
+            signal.signal();
+        }
+    }
+
+    /// Poke the owning worker's runloop park, if one is attached. Called
+    /// only AFTER the sticky request/stop state is committed.
+    fn notify_runloop(&self) {
+        let signal = self
+            .runloop_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(signal) = signal {
+            signal.signal();
+        }
+    }
+
     /// Begin exactly one bounded read on this owner slot. Refuses while the
     /// slot is stopped or another request is outstanding (never queues an
     /// unreceipted read).
@@ -107,6 +139,8 @@ impl MembershipProbeSlot {
             generation,
             wid,
         });
+        drop(state);
+        self.notify_runloop();
         Ok(MembershipProbeWaiter {
             slot: self,
             request,
@@ -156,6 +190,8 @@ impl MembershipProbeSlot {
         state.pending = None;
         state.reply = None;
         self.changed.notify_all();
+        drop(state);
+        self.notify_runloop();
     }
 }
 

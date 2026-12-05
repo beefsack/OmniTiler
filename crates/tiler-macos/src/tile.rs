@@ -4881,19 +4881,25 @@ mod native {
         let input_consumed_refused = consumed_refusals
             .iter()
             .fold(0u64, |total, row| total.saturating_add(row.count));
-        let (input_matched, input_tap_dropped, input_tap_unhandled) = match (&input, tap_report) {
-            (InputGuard::Tap(factory), Some(report)) => (
-                u64::from(report.matched),
-                u64::from(report.dropped),
-                factory.unhandled_edges(),
-            ),
-            _ => (0, 0, 0),
-        };
+        let (input_matched, input_tap_dropped, input_tap_unhandled, input_tap_gated) =
+            match (&input, tap_report) {
+                (InputGuard::Tap(factory), Some(report)) => (
+                    u64::from(report.matched),
+                    u64::from(report.dropped),
+                    factory.unhandled_edges(),
+                    factory.gated_edges(),
+                ),
+                _ => (0, 0, 0, 0),
+            };
+        // Gated owned downs were consumed before the engine, so the input
+        // owner's own ignored counter never saw them; fold them in once for
+        // both the published edge count and the reconciliation bucket.
+        let input_ignored = diagnostics.input_ignored.saturating_add(input_tap_gated);
 
         let input_tally = crate::native_input::TapEdgeTally {
             matched: input_matched,
             dispatched: diagnostics.input_dispatched,
-            ignored: diagnostics.input_ignored,
+            ignored: input_ignored,
             consumed_refused: input_consumed_refused,
             channel_dropped: input_tap_dropped,
             unhandled: input_tap_unhandled,
@@ -4964,7 +4970,7 @@ mod native {
             shutdown_retained: report.retained,
             shutdown_clean,
             input_forwarded: diagnostics.input_forwarded,
-            input_ignored: diagnostics.input_ignored,
+            input_ignored,
             input_matched,
             input_dispatched: diagnostics.input_dispatched,
             input_consumed_refused,

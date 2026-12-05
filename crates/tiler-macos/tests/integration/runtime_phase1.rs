@@ -14,7 +14,7 @@ use std::sync::{
 use std::time::Duration;
 
 use tiler_macos::config::ProbeModifier;
-use tiler_macos::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
+use tiler_macos::ffi::{DisplayRect, MainWakeSignal, NsDisplay, SlsDisplayRow};
 use tiler_macos::input::cg_flag_bits;
 use tiler_macos::input_match::TapKeyKind;
 #[cfg(unix)]
@@ -85,6 +85,10 @@ struct FakeAxInner {
     /// Autonomous scoped observation inboxes, one per pid, installed before
     /// launch and taken by the owning worker at creation.
     poll_inboxes: Mutex<BTreeMap<u32, mpsc::Receiver<Result<ScopedBackendSnapshot, String>>>>,
+    /// Owner-worker runloop wakes, registered at backend creation. A
+    /// scripted autonomous send pokes the owning worker explicitly: the
+    /// worker parks event-driven and never polls its source.
+    worker_wakes: Mutex<BTreeMap<u32, MainWakeSignal>>,
     panic_pids: Mutex<BTreeSet<u32>>,
     fail_create: AtomicBool,
     timeout_once: Mutex<BTreeSet<u32>>,
@@ -290,6 +294,14 @@ impl AxBackend for FakeAxBackend {
         Ok(snapshot)
     }
 
+    fn attach_worker_wake(&mut self, wake: MainWakeSignal) {
+        self.inner
+            .worker_wakes
+            .lock()
+            .expect("mutex")
+            .insert(self.pid, wake);
+    }
+
     fn poll_scoped(&mut self, stop: &AtomicBool) -> Option<Result<ScopedBackendSnapshot, String>> {
         // Poll gates (cloned out before waiting) let tests rendezvous with
         // a worker stuck inside its observation pump.
@@ -310,9 +322,9 @@ impl AxBackend for FakeAxBackend {
         if stop.load(Ordering::SeqCst) {
             return None;
         }
-        // Wake-driven: returns immediately on send; the bound only caps
-        // stop latency, it never polls.
-        match rx.recv_timeout(Duration::from_millis(20)) {
+        // The sender pokes this owner's runloop wake after publishing, so
+        // the drain is event-driven and never blocking.
+        match rx.try_recv() {
             Ok(result) => Some(result.map(|mut snapshot| {
                 // A correct backend stamps the bound (current) revision it
                 // read under; the engine re-fences it.
@@ -321,8 +333,8 @@ impl AxBackend for FakeAxBackend {
                 }
                 snapshot
             })),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
                 self.poll_rx = None;
                 None
             }
@@ -458,6 +470,7 @@ fn start(config: RuntimeConfig) -> Fixture {
         scoped: Mutex::new(BTreeMap::new()),
         snapshot_fail: Mutex::new(BTreeSet::new()),
         poll_inboxes: Mutex::new(BTreeMap::new()),
+        worker_wakes: Mutex::new(BTreeMap::new()),
         panic_pids: Mutex::new(BTreeSet::new()),
         fail_create: AtomicBool::new(false),
         timeout_once: Mutex::new(BTreeSet::new()),
@@ -611,14 +624,40 @@ fn configure_snapshot_focused(
         .insert(pid, backend_snapshot(windows, focused));
 }
 
+/// Test handle for one scripted autonomous inbox: publishing an observation
+/// pokes the owning worker's runloop wake explicitly. The worker is
+/// event-driven now, so a channel send that only deposited data would leave
+/// it parked forever.
+struct AutonomousSender {
+    pid: u32,
+    inner: Arc<FakeAxInner>,
+    tx: mpsc::Sender<Result<ScopedBackendSnapshot, String>>,
+}
+
+impl AutonomousSender {
+    fn send(&self, result: Result<ScopedBackendSnapshot, String>) -> Result<(), &'static str> {
+        self.tx.send(result).map_err(|_| "observer disconnected")?;
+        // Sticky inbox state is committed above; poke the owner second so a
+        // parked worker drains it without a timer.
+        let wake = self
+            .inner
+            .worker_wakes
+            .lock()
+            .expect("mutex")
+            .get(&self.pid)
+            .cloned();
+        if let Some(wake) = wake {
+            wake.signal();
+        }
+        Ok(())
+    }
+}
+
 /// Install an autonomous observation inbox for one pid. Must be called
 /// before launch (the owning worker takes it at creation). Returns the
 /// sender the test uses to emit backend observations without ever calling
 /// `submit_scoped_observation`.
-fn autonomous_app(
-    fixture: &Fixture,
-    pid: u32,
-) -> mpsc::Sender<Result<ScopedBackendSnapshot, String>> {
+fn autonomous_app(fixture: &Fixture, pid: u32) -> AutonomousSender {
     let (tx, rx) = mpsc::channel::<Result<ScopedBackendSnapshot, String>>();
     fixture
         .ax
@@ -626,7 +665,11 @@ fn autonomous_app(
         .lock()
         .expect("mutex")
         .insert(pid, rx);
-    tx
+    AutonomousSender {
+        pid,
+        inner: Arc::clone(&fixture.ax),
+        tx,
+    }
 }
 
 fn backend_snapshot(
@@ -1470,6 +1513,7 @@ fn input_panic_is_never_a_clean_stop() {
         scoped: Mutex::new(BTreeMap::new()),
         snapshot_fail: Mutex::new(BTreeSet::new()),
         poll_inboxes: Mutex::new(BTreeMap::new()),
+        worker_wakes: Mutex::new(BTreeMap::new()),
         panic_pids: Mutex::new(BTreeSet::new()),
         fail_create: AtomicBool::new(false),
         timeout_once: Mutex::new(BTreeSet::new()),
@@ -1538,6 +1582,7 @@ fn honest_startup_failures_leave_runtime_usable() {
         scoped: Mutex::new(BTreeMap::new()),
         snapshot_fail: Mutex::new(BTreeSet::new()),
         poll_inboxes: Mutex::new(BTreeMap::new()),
+        worker_wakes: Mutex::new(BTreeMap::new()),
         panic_pids: Mutex::new(BTreeSet::new()),
         fail_create: AtomicBool::new(true),
         timeout_once: Mutex::new(BTreeSet::new()),
@@ -1604,6 +1649,7 @@ fn input_startup_failure_cleans_up_the_engine() {
         scoped: Mutex::new(BTreeMap::new()),
         snapshot_fail: Mutex::new(BTreeSet::new()),
         poll_inboxes: Mutex::new(BTreeMap::new()),
+        worker_wakes: Mutex::new(BTreeMap::new()),
         panic_pids: Mutex::new(BTreeSet::new()),
         fail_create: AtomicBool::new(false),
         timeout_once: Mutex::new(BTreeSet::new()),
@@ -2878,6 +2924,11 @@ fn observation_failure_preserves_retained_state() {
         .update_topology_with(single_display_snapshot(), &user_space);
     fixture.handle.launch_app(APP_A).expect("launch");
     wait_desired_names(&fixture, &["1001_11"]);
+    // The owner turns event-driven now, so its paired post-write readback
+    // is not ordered w.r.t. this test thread. Settle every startup attempt
+    // and its publication before sampling, or a legitimate readback racing
+    // the scripted failure would be mistaken for a failure publication.
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT_TIMEOUT);
     let plan_before = fixture.handle.last_desired_geometry();
     let published_before = fixture.handle.diagnostics().observations_published;
 
@@ -3193,6 +3244,7 @@ fn start_with_collect(
         scoped: Mutex::new(BTreeMap::new()),
         snapshot_fail: Mutex::new(BTreeSet::new()),
         poll_inboxes: Mutex::new(BTreeMap::new()),
+        worker_wakes: Mutex::new(BTreeMap::new()),
         panic_pids: Mutex::new(BTreeSet::new()),
         fail_create: AtomicBool::new(false),
         timeout_once: Mutex::new(BTreeSet::new()),
@@ -3414,6 +3466,7 @@ fn slow_sink_never_stalls_engine_or_input() {
         scoped: Mutex::new(BTreeMap::new()),
         snapshot_fail: Mutex::new(BTreeSet::new()),
         poll_inboxes: Mutex::new(BTreeMap::new()),
+        worker_wakes: Mutex::new(BTreeMap::new()),
         panic_pids: Mutex::new(BTreeSet::new()),
         fail_create: AtomicBool::new(false),
         timeout_once: Mutex::new(BTreeSet::new()),
@@ -3601,6 +3654,7 @@ fn blocked_input_startup_retains_handle_for_reap() {
         scoped: Mutex::new(BTreeMap::new()),
         snapshot_fail: Mutex::new(BTreeSet::new()),
         poll_inboxes: Mutex::new(BTreeMap::new()),
+        worker_wakes: Mutex::new(BTreeMap::new()),
         panic_pids: Mutex::new(BTreeSet::new()),
         fail_create: AtomicBool::new(false),
         timeout_once: Mutex::new(BTreeSet::new()),

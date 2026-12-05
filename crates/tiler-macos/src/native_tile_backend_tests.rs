@@ -477,15 +477,15 @@ fn runtime_producer_bumps_cell_generation_without_new_seams() {
     assert!(runtime.contains("no-topology-rejected"));
     let worker = include_str!("runtime_worker.rs");
     assert!(worker.contains("revision-superseded"));
-    // No faster polling, no shared-core change: the owner slices keep
-    // their cadence and the core stays out of the diff.
-    assert!(worker.contains("OBSERVE_SLICE: Duration = Duration::from_millis(20)"));
+    // No polling slice, no pump cadence to cover a missing route, and no
+    // shared-core change: the owner parks on source wakes plus one genuine
+    // backend deadline.
+    assert!(!worker.contains("OBSERVE_SLICE"));
+    assert!(!worker.contains("pump("));
+    assert!(worker.contains("next_poll_deadline"));
     let backend = include_str!("native_tile_backend.rs");
-    assert!(
-        backend.contains(
-            "NATIVE_PUMP_SLICE: std::time::Duration = std::time::Duration::from_millis(20)"
-        )
-    );
+    assert!(!backend.contains("NATIVE_PUMP_SLICE"));
+    assert!(!backend.contains("observer.pump("));
     assert!(
         backend.contains("forbid(unsafe_code)"),
         "no new unsafe on the tile path"

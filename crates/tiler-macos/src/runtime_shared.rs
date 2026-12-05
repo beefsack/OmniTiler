@@ -29,6 +29,27 @@ use crate::world_sequencer::ObservationClock;
 /// Cap for the structured lifecycle log; oldest entries rotate out.
 const LOG_CAP: usize = 512;
 
+/// A created input owner registered for stop wake (see
+/// [`Shared::input_thread`]). The native signal is the one the source
+/// installed for its runloop park; portable sources leave it `None` and
+/// exit on the `unpark` after their sticky stop check.
+#[derive(Debug, Clone)]
+pub(crate) struct InputOwner {
+    pub(crate) thread: std::thread::Thread,
+    pub(crate) stop_wake: Option<crate::ffi::MainWakeSignal>,
+}
+
+impl InputOwner {
+    /// Wake a parked input owner after `stop_input` is stored. Both wakes
+    /// are best-effort carriers; the sticky flag remains the truth.
+    pub(crate) fn wake(&self) {
+        self.thread.unpark();
+        if let Some(wake) = &self.stop_wake {
+            wake.signal();
+        }
+    }
+}
+
 pub(crate) struct AppRecord {
     pub(crate) generation: u64,
     pub(crate) terminated: bool,
@@ -77,7 +98,72 @@ pub struct PublishedDisplayInputs {
 // generation is consumed even when the reread fails (no stale retry
 // loops); the backstop recovers and only a new bump rereads again.
 #[derive(Debug, Clone, Default)]
-pub struct NativeContextCell(Arc<Mutex<CellState>>);
+pub struct NativeContextCell {
+    state: Arc<Mutex<CellState>>,
+    /// Per-app-owner runloop signals registered at worker startup. Every
+    /// sticky publication that a parked owner must notice (context change,
+    /// explicit reread request, main-thread frontmost update, deferred
+    /// arrival-capture bind) signals them AFTER committing that state, so
+    /// no owner needs an unrelated native event to make progress. Empty
+    /// for standalone/test cells; registration is lifetime-scoped.
+    workers: WorkerWakes,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WorkerWakes(Arc<Mutex<WorkerWakeState>>);
+
+#[derive(Debug, Default)]
+struct WorkerWakeState {
+    next_token: u64,
+    signals: Vec<(u64, crate::ffi::MainWakeSignal)>,
+}
+
+impl WorkerWakes {
+    fn register(&self, signal: crate::ffi::MainWakeSignal) -> u64 {
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.next_token = state.next_token.wrapping_add(1).max(1);
+        let token = state.next_token;
+        state.signals.push((token, signal));
+        token
+    }
+
+    fn remove(&self, token: u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .signals
+            .retain(|(registered, _)| *registered != token);
+    }
+
+    fn wake_all(&self) {
+        let signals: Vec<crate::ffi::MainWakeSignal> = self
+            .0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .signals
+            .iter()
+            .map(|(_, signal)| signal.clone())
+            .collect();
+        for signal in signals {
+            signal.signal();
+        }
+    }
+}
+
+/// Lifetime-scoped owner registration in a [`NativeContextCell`]. Dropping
+/// it (worker exit on every path) removes the signal, so ended app
+/// generations never accumulate wake targets.
+#[derive(Debug)]
+pub(crate) struct WorkerWakeRegistration {
+    cell: NativeContextCell,
+    token: u64,
+}
+
+impl Drop for WorkerWakeRegistration {
+    fn drop(&mut self) {
+        self.cell.workers.remove(self.token);
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct CellState {
@@ -91,6 +177,28 @@ impl NativeContextCell {
         Self::default()
     }
 
+    /// Register one owning worker's runloop signal; the returned guard
+    /// removes it on worker exit. A worker registers before its backend can
+    /// publish, so a context/frontmost/reread publication landing during
+    /// startup already targets it.
+    pub(crate) fn attach_worker(
+        &self,
+        signal: crate::ffi::MainWakeSignal,
+    ) -> WorkerWakeRegistration {
+        let token = self.workers.register(signal);
+        WorkerWakeRegistration {
+            cell: self.clone(),
+            token,
+        }
+    }
+
+    /// Signal every registered owner. Call only AFTER committing the sticky
+    /// state that the owner re-takes (context store, reread bump, frontmost
+    /// update, deferred-intent bind); the wake only shortens the park.
+    pub(crate) fn wake_workers(&self) {
+        self.workers.wake_all();
+    }
+
     /// Publish a freshly derived context (or clear it with `None`). The
     /// generation bumps exactly when the effective publication changes: a
     /// `None`-to-`Some`/`Some`-to-`None` transition or a revision move. A
@@ -98,15 +206,26 @@ impl NativeContextCell {
     /// clear, which transitions `None`-to-`Some` and therefore bumps)
     /// never double-counts steady state.
     pub fn store(&self, ctx: Option<Arc<NativeContext>>) {
-        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        let changed = match (&state.ctx, &ctx) {
-            (None, None) => false,
-            (None, Some(_)) | (Some(_), None) => true,
-            (Some(current), Some(next)) => current.revision != next.revision,
+        let changed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let changed = match (&state.ctx, &ctx) {
+                (None, None) => false,
+                (None, Some(_)) | (Some(_), None) => true,
+                (Some(current), Some(next)) => current.revision != next.revision,
+            };
+            state.ctx = ctx;
+            if changed {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            changed
         };
-        state.ctx = ctx;
         if changed {
-            state.generation = state.generation.wrapping_add(1);
+            // Sticky context/generation committed above; wake parked owners
+            // second so they re-take it without waiting for a native event.
+            self.wake_workers();
         }
     }
 
@@ -114,8 +233,15 @@ impl NativeContextCell {
     /// native arrival): unconditionally bumps the generation once. Bursts
     /// coalesce into the single pending mark the owners consume once.
     pub fn request_reread(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        state.generation = state.generation.wrapping_add(1);
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+        }
+        // Sticky bump committed above; wake parked owners second.
+        self.wake_workers();
     }
 
     /// Load the current context, if any.
@@ -129,7 +255,10 @@ impl NativeContextCell {
     /// than the one it consumed.
     #[must_use]
     pub fn load_versioned(&self) -> (Option<Arc<NativeContext>>, u64) {
-        let state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         (state.ctx.clone(), state.generation)
     }
 
@@ -137,7 +266,7 @@ impl NativeContextCell {
     /// [`NativeContextCell::load_versioned`] to pair it with the context).
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .generation
@@ -451,10 +580,12 @@ pub(crate) struct Shared {
     pub(crate) engine_handle: Option<std::thread::JoinHandle<EngineExit>>,
     pub(crate) input_handle: Option<std::thread::JoinHandle<InputExit>>,
     pub(crate) logger_handle: Option<std::thread::JoinHandle<LoggerExit>>,
-    /// Parked input thread for prompt stop wake (`unpark` after `stop_input`
-    /// is set; an `unpark` before `park` grants a permit, so no wake is
-    /// lost).
-    pub(crate) input_thread: Option<std::thread::Thread>,
+    /// Parked input owner for prompt stop wake. The sticky `stop_input`
+    /// flag is stored BEFORE either leg: `thread` covers portable
+    /// `park`-based sources (`unpark` before `park` grants a permit, so no
+    /// wake is lost) and `stop_wake` pokes a native runloop park that an
+    /// `unpark` cannot interrupt.
+    pub(crate) input_thread: Option<InputOwner>,
     /// Cached terminal shutdown report: a repeated stop replays the exact
     /// terminal report instead of hiding a panic/timeout/unclean behind
     /// `AlreadyStopped`.
@@ -602,7 +733,22 @@ pub(crate) fn lock_focus(
 /// extra observation-only refusal, never stale actuation), and the
 /// submitter is told to retry. Lock-free; safe mid-flight from any thread.
 pub(crate) fn invalidate_clock(shared: &Mutex<Shared>) {
-    lock_shared(shared).clock.invalidate();
+    let wake = {
+        let guard = lock_shared(shared);
+        guard.clock.invalidate();
+        // The owner's arrival-capture dedup key includes this clock, so a
+        // bump while a selection-focus intent is still pending can enable a
+        // fresh capture attempt. Wake only then: idle runtimes never
+        // broadcast. Sticky clock/pending state is committed above; the
+        // cell clone is taken under the same lock, the wake runs outside.
+        guard
+            .selection_focus_pending
+            .is_some()
+            .then(|| guard.native_cell.clone())
+    };
+    if let Some(cell) = wake {
+        cell.wake_workers();
+    }
 }
 
 /// Publish one genuinely applied retained gesture terminal for the
@@ -823,6 +969,45 @@ mod tests {
         // revision (None-to-Some): the owners reread the restored truth.
         cell.store(Some(ctx(8)));
         assert_eq!(cell.generation(), 4);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_stop_wake_returns_a_deadline_free_park_after_sticky_stop() {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let worker_stop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            let wake = crate::ffi::RunloopWake::install().expect("headless runloop wake");
+            // Snapshot FIRST, then publish the owner: a stop/signal after
+            // this point is guaranteed to be caught by the park or the
+            // sticky read below.
+            let seen = wake.generation();
+            owner_tx
+                .send(InputOwner {
+                    thread: std::thread::current(),
+                    stop_wake: Some(wake.signal_handle()),
+                })
+                .expect("publish input owner");
+            if worker_stop.load(Ordering::SeqCst) {
+                return crate::ffi::RunloopPark::Signaled;
+            }
+            wake.park(seen, None)
+        });
+        let owner = owner_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("owner installed");
+        stop.store(true, Ordering::SeqCst);
+        owner.wake();
+        assert_eq!(
+            worker.join().expect("input worker"),
+            crate::ffi::RunloopPark::Signaled,
+            "sticky stop plus the native signal must return a no-deadline park"
+        );
     }
 
     #[test]

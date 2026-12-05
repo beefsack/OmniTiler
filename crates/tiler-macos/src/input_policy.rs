@@ -255,8 +255,9 @@ pub const fn disable_action(kind: DisableKind) -> DisableAction {
     }
 }
 
-/// What the owner must do on a bounded pump turn that reported NO OS
-/// notification yet reads directly disabled (`CGEventTapIsEnabled` false):
+/// What the owner must do on its coalesced fallback turn when NO OS
+/// notification arrived yet the tap reads directly disabled
+/// (`CGEventTapIsEnabled` false):
 /// re-enable the same tap when it verifies, else install a fresh tap (same
 /// chords, same eligibility, same owner thread). Returns `None` while the
 /// tap reads enabled (healthy) or while `explicit_fixture_hold` is set —

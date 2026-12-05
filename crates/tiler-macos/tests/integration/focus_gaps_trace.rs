@@ -27,7 +27,7 @@ use std::sync::{
 use std::time::Duration;
 
 use tiler_macos::config::ProbeModifier;
-use tiler_macos::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
+use tiler_macos::ffi::{DisplayRect, MainWakeSignal, NsDisplay, SlsDisplayRow};
 use tiler_macos::input::cg_flag_bits;
 use tiler_macos::input_match::TapKeyKind;
 use tiler_macos::runtime::{
@@ -53,6 +53,19 @@ struct FakeInner {
     scoped: Mutex<BTreeMap<u32, ScopedBackendSnapshot>>,
     focus_tx: mpsc::Sender<FocusCommand>,
     scoped_changed: AtomicBool,
+    /// Owner-worker runloop wakes, registered at backend creation. A
+    /// scripted backend change pokes the owning worker explicitly: the
+    /// worker parks event-driven and never polls its source.
+    worker_wakes: Mutex<BTreeMap<u32, MainWakeSignal>>,
+}
+
+impl FakeInner {
+    fn wake_owner(&self, pid: u32) {
+        let wake = self.worker_wakes.lock().expect("mutex").get(&pid).cloned();
+        if let Some(wake) = wake {
+            wake.signal();
+        }
+    }
 }
 
 struct FakeFactory {
@@ -134,6 +147,14 @@ impl AxBackend for FakeBackend {
         Ok(snapshot)
     }
 
+    fn attach_worker_wake(&mut self, wake: MainWakeSignal) {
+        self.inner
+            .worker_wakes
+            .lock()
+            .expect("mutex")
+            .insert(self.pid, wake);
+    }
+
     fn poll_scoped(&mut self, _stop: &AtomicBool) -> Option<Result<ScopedBackendSnapshot, String>> {
         self.inner
             .scoped_changed
@@ -207,6 +228,7 @@ fn start() -> Fixture {
         scoped: Mutex::new(BTreeMap::new()),
         focus_tx,
         scoped_changed: AtomicBool::new(false),
+        worker_wakes: Mutex::new(BTreeMap::new()),
     });
     let config = RuntimeConfig {
         topology_mode: TopologyMode::Native,
@@ -362,6 +384,9 @@ fn arrive_focused(fixture: &Fixture, generation: u64, focused: u32) {
     let watermark = log_mark(fixture);
     install(fixture, APP_A, scripted(windows, Some(focused)));
     fixture.inner.scoped_changed.store(true, Ordering::Release);
+    // Sticky source change committed above; poke the owner second so it
+    // reads the scripted focus without a polling cadence.
+    fixture.inner.wake_owner(APP_A);
     assert!(
         fixture
             .handle

@@ -12,15 +12,18 @@
 //! - The tap callback consumes every owned exact chord while interception
 //!   is held (suppress when armed, forward the hit) without consulting the
 //!   cache.
-//! - The input owner refreshes one [`AdmissionCache`] on a fixed cadence
-//!   from cheap live reads OUTSIDE the callback (session verdict, Secure
-//!   Input, NSWorkspace frontmost identity, SLPS front, exact scope, and a
-//!   plain store read of typed topology) and triages each consumed hit
-//!   owner-side. A denied hit drops with a static token and no effects.
-//!   Each scoped owned KeyDown is also re-bound to the grant at receipt:
-//!   the live SLPS front PID must still equal the NSWorkspace PID the grant
-//!   checked (no second NSWorkspace read, no AX), and a grant-left topology
-//!   invalidation denies even before the next cadence.
+//! - The input owner triages each consumed hit owner-side from one
+//!   [`AdmissionCache`]. A fresh cached grant is reused (bounded by
+//!   [`STALE_AFTER`]); a scoped owned KeyDown received with no cached grant
+//!   or a stale one re-attests once at receipt from cheap live reads
+//!   OUTSIDE the callback (session verdict, Secure Input, NSWorkspace
+//!   frontmost identity, SLPS front, exact scope, and a plain store read of
+//!   typed topology). There is no idle attest cadence, and unrelated or
+//!   key-up edges read nothing. A denied hit drops with a static token and
+//!   no effects. Each scoped owned KeyDown is also re-bound to the grant at
+//!   receipt: the live SLPS front PID must still equal the NSWorkspace PID
+//!   the grant checked (no second NSWorkspace read, no AX), and a
+//!   grant-left topology invalidation denies immediately.
 //! - After a global-release interval only, the owner drops its old guard
 //!   and installs a fresh guard on return to held interception
 //!   to avoid a disabled sticky cycle. Scoped denial never releases the
@@ -51,10 +54,11 @@
 //! observation and presentation through their own stores; native effects
 //! on an accepted reply still run every existing target fence.
 //!
-//! Staleness bounds: the input cache gate ([`STALE_AFTER`]) stays 500ms
-//! with a 250ms owner attest cadence ([`ATTEST_CADENCE`]). Initially deny;
-//! unknown reads deny. The callback never blocks; production main performs
-//! no AX.
+//! Staleness bounds: a published grant is reused for [`STALE_AFTER`]
+//! (500ms); past that the next scoped owned KeyDown re-attests once before
+//! forwarding, and unknown or still-stale evidence denies. There is no idle
+//! attest cadence. Initially deny; unknown reads deny. The callback never
+//! blocks; production main performs no AX.
 
 use std::sync::{
     LazyLock, Mutex,
@@ -64,9 +68,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-/// How often the owner re-attests (upper bound between cheap attest reads).
-pub const ATTEST_CADENCE: Duration = Duration::from_millis(250);
-/// Past this age without a fresh attest, the input cache denies (stale).
+/// Past this age without a fresh attest, the input cache denies (stale). A
+/// scoped owned KeyDown received past the bound re-attests once at receipt;
+/// there is no idle refresh cadence.
 pub const STALE_AFTER: Duration = Duration::from_millis(500);
 /// Publisher-record freshness for the border/drag fact stores (each app
 /// refreshes on notifications with a ~1s backstop). Never consulted by the
@@ -247,6 +251,92 @@ pub fn receipt_grant_verdict(
     Ok(())
 }
 
+/// Owner receipt admission for one scoped owned KeyDown: reuse a fresh
+/// cached grant, otherwise run one fresh live attest and then repeat the
+/// cached check (unknown or still-stale evidence denies). A fresh grant
+/// never calls `attest`, so a held chord repeat costs only the receipt
+/// bind; unrelated and key-up edges never reach this function at all.
+/// `live_slps_pid`/`topology_known` are read only after a grant exists, so
+/// a refusal reads no foreground. The unrestricted fixture gate keeps its
+/// existing exemption and never attests.
+pub fn receipt_admission(
+    cache: &AdmissionCache,
+    attest: impl FnOnce(),
+    live_slps_pid: impl FnOnce() -> Option<u32>,
+    topology_known: impl FnOnce() -> bool,
+) -> Result<(), AdmissionRefusal> {
+    if cache.is_unrestricted() {
+        cache.verdict()?;
+        return Ok(());
+    }
+    if cache.verdict().is_err() {
+        // Absent, stale, or previously refused: one fresh attest at
+        // receipt. Publishing here keeps the next held-repeat chord on the
+        // cached fast path for STALE_AFTER.
+        attest();
+        cache.verdict()?;
+    }
+    receipt_grant_verdict(cache.owner_pid(), live_slps_pid(), topology_known())
+}
+
+/// Pure current-session release gate over one receipt snapshot: `Some`
+/// while interception must be released, `None` in the ordinary unlocked
+/// state. Mirrors [`attest_verdict`]'s trust legs (never the scope,
+/// agreement, or topology legs): a locked/unknown session, known-active
+/// Secure Input, the lock screen, or an unreadable/invalid frontmost.
+/// Callers check this BEFORE forwarding a cached grant so a previously
+/// valid grant can never authorize a hit after a global-release
+/// transition. No OS read here.
+#[must_use]
+pub fn receipt_gate(s: &AttestSnapshot) -> Option<&'static str> {
+    if !s.session_unlocked {
+        return Some("session-not-unlocked");
+    }
+    if s.secure_active == Some(true) {
+        return Some("secure-input-active");
+    }
+    if s.lock_screen {
+        return Some("lock-screen");
+    }
+    match s.frontmost_pid {
+        Some(pid) if pid > 1 && s.frontmost_bundle_known => None,
+        _ => Some("session-unknown"),
+    }
+}
+
+/// Owner receipt admission over ONE already-gathered snapshot (no OS read
+/// here): reuse a fresh cached grant, otherwise attest directly from this
+/// snapshot and re-bind it, then require the grant to still agree with the
+/// SAME snapshot's live SLPS front and typed topology. Callers gate with
+/// [`receipt_gate`] FIRST so a global-release transition can never forward
+/// a previously valid grant, and gather the snapshot once so a stale
+/// re-attest never repeats the session/Secure Input/frontmost reads. The
+/// unrestricted fixture gate keeps its exemption and never attests.
+pub fn receipt_admission_from_snapshot(
+    cache: &AdmissionCache,
+    snapshot: &AttestSnapshot,
+) -> Result<(), AdmissionRefusal> {
+    if cache.is_unrestricted() {
+        cache.verdict()?;
+        return Ok(());
+    }
+    if cache.verdict().is_err() {
+        // Absent, stale, or previously refused: publish the snapshot's
+        // verdict (same foreground read as the bind below), never a second
+        // OS read.
+        cache.publish(
+            attest_verdict(snapshot),
+            snapshot.frontmost_pid.unwrap_or(0),
+        );
+        cache.verdict()?;
+    }
+    receipt_grant_verdict(
+        cache.owner_pid(),
+        snapshot.slps_pid,
+        snapshot.topology_known,
+    )
+}
+
 /// Typed current-topology store shared by the tile loop (publisher), the
 /// border/drag turns (revision plus current user Spaces), and the input
 /// admission gate (`known` only). Plain `Mutex`; the input owner locks it
@@ -396,6 +486,13 @@ impl AdmissionCache {
                 self.state.store(Self::GRANT, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Test-only: force the published grant past its deadline without a
+    /// sleep, so stale-receipt tests are deterministic at any origin age.
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self) {
+        self.expires_ms.store(0, Ordering::SeqCst);
     }
 
     /// Owner-triage verdict at the current clock: grant only while unexpired.
@@ -568,6 +665,189 @@ mod tests {
         assert_eq!(
             receipt_grant_verdict(1, Some(9999), false),
             Err(AdmissionRefusal::ReceiptGrantPidInvalid)
+        );
+    }
+
+    #[test]
+    fn receipt_attests_once_for_absent_or_stale_grants_and_denies_still_stale() {
+        use std::cell::Cell;
+
+        // Absent grant: one fresh attest admits, and the next held-repeat
+        // chord reuses it without another attest.
+        let cache = AdmissionCache::new_scoped();
+        let attests = Cell::new(0u32);
+        let live_reads = Cell::new(0u32);
+        let admit = |attest: &dyn Fn()| {
+            receipt_admission(
+                &cache,
+                attest,
+                || {
+                    live_reads.set(live_reads.get() + 1);
+                    Some(4242)
+                },
+                || true,
+            )
+        };
+        let fresh_attest = || {
+            attests.set(attests.get() + 1);
+            cache.publish_at_ms(Ok(()), 4242, now_ms());
+        };
+        assert_eq!(admit(&fresh_attest), Ok(()), "absent grant attests once");
+        assert_eq!(attests.get(), 1);
+        assert_eq!(live_reads.get(), 1, "receipt bind reads live SLPS once");
+        assert_eq!(admit(&fresh_attest), Ok(()), "fresh grant is reused");
+        assert_eq!(attests.get(), 1, "no second attest within STALE_AFTER");
+        assert_eq!(live_reads.get(), 2);
+
+        // Stale grant: a fresh attest replaces it before forwarding. A
+        // no-op attest leaves the stale verdict in place and denies.
+        cache.publish_at_ms(Ok(()), 4242, now_ms());
+        cache.expire_for_test();
+        assert_eq!(
+            cache.verdict(),
+            Err(AdmissionRefusal::GrantExpired),
+            "fake-clock grant is stale"
+        );
+        let stale_attest = || cache.publish_at_ms(Ok(()), 4242, now_ms());
+        assert_eq!(admit(&stale_attest), Ok(()));
+        assert_eq!(attests.get(), 1, "stale receipt attested once");
+        cache.publish_at_ms(Ok(()), 4242, now_ms());
+        cache.expire_for_test();
+        assert_eq!(
+            receipt_admission(&cache, || {}, || Some(4242), || true),
+            Err(AdmissionRefusal::GrantExpired),
+            "an attest that leaves the grant stale denies"
+        );
+
+        // A cached refusal is re-attested at receipt and recovers; a
+        // refused attest denies with its own reason and reads no live
+        // foreground.
+        cache.publish_at_ms(Err(AdmissionRefusal::OutOfScope), 4242, now_ms());
+        assert_eq!(admit(&fresh_attest), Ok(()), "cached refusal recovers");
+        cache.publish_at_ms(Err(AdmissionRefusal::OutOfScope), 4242, now_ms());
+        assert_eq!(
+            receipt_admission(
+                &cache,
+                || cache.publish_at_ms(Err(AdmissionRefusal::LockScreen), 4242, now_ms()),
+                || panic!("refused attest reads no live SLPS"),
+                || panic!("refused attest reads no topology"),
+            ),
+            Err(AdmissionRefusal::LockScreen)
+        );
+
+        // A fresh grant still denies when live SLPS moved or topology was
+        // invalidated; no attest runs on the cached fast path.
+        cache.publish_at_ms(Ok(()), 4242, now_ms());
+        assert_eq!(
+            receipt_admission(
+                &cache,
+                || panic!("fresh grant never attests"),
+                || Some(9999),
+                || true
+            ),
+            Err(AdmissionRefusal::ReceiptForegroundChanged)
+        );
+        assert_eq!(
+            receipt_admission(
+                &cache,
+                || panic!("fresh grant never attests"),
+                || Some(4242),
+                || false
+            ),
+            Err(AdmissionRefusal::ReceiptTopologyUnknown)
+        );
+
+        // The unrestricted fixture gate keeps its exemption: no attest and
+        // no live reads, while an explicitly published reason still shows.
+        let gate = AdmissionCache::new_unrestricted_test_gate();
+        assert_eq!(
+            receipt_admission(
+                &gate,
+                || panic!("fixture gate never attests"),
+                || panic!("fixture gate reads no SLPS"),
+                || panic!("fixture gate reads no topology"),
+            ),
+            Ok(())
+        );
+        gate.publish_at_ms(Err(AdmissionRefusal::SecureInputActive), 0, 0);
+        assert_eq!(
+            receipt_admission(&gate, || {}, || None, || false),
+            Err(AdmissionRefusal::SecureInputActive)
+        );
+    }
+
+    #[test]
+    fn receipt_gate_trips_only_on_current_global_release_legs() {
+        assert_eq!(receipt_gate(&snapshot()), None);
+        let mut s = snapshot();
+        s.secure_active = None;
+        assert_eq!(receipt_gate(&s), None, "unknown Secure Input proceeds");
+        for (name, reason) in [
+            ("session", "session-not-unlocked"),
+            ("secure", "secure-input-active"),
+            ("lock", "lock-screen"),
+            ("frontmost-none", "session-unknown"),
+            ("frontmost-low", "session-unknown"),
+            ("bundle-unknown", "session-unknown"),
+        ] {
+            let mut s = snapshot();
+            match name {
+                "session" => s.session_unlocked = false,
+                "secure" => s.secure_active = Some(true),
+                "lock" => s.lock_screen = true,
+                "frontmost-none" => s.frontmost_pid = None,
+                "frontmost-low" => s.frontmost_pid = Some(1),
+                "bundle-unknown" => s.frontmost_bundle_known = false,
+                _ => unreachable!("gate case"),
+            }
+            assert_eq!(receipt_gate(&s), Some(reason), "{name}");
+        }
+        // Scope, agreement, and topology legs are admission's job, not the
+        // release gate's: a scope-disallowed but readable desktop still
+        // reaches admission (and is refused there).
+        let mut s = snapshot();
+        s.scope_allowed = false;
+        s.slps_pid = Some(9999);
+        s.topology_known = false;
+        assert_eq!(receipt_gate(&s), None);
+    }
+
+    #[test]
+    fn snapshot_receipt_attests_and_binds_from_the_same_facts() {
+        let cache = AdmissionCache::new_scoped();
+        let s = snapshot();
+        // Absent grant: the snapshot itself attests, publishes its PID, and
+        // the same snapshot's live SLPS agrees at receipt.
+        assert_eq!(receipt_admission_from_snapshot(&cache, &s), Ok(()));
+        assert_eq!(cache.owner_pid(), 4242);
+        // Fresh grant reuses the cache and still binds the snapshot's live
+        // SLPS/topology without another attest.
+        let mut moved = s.clone();
+        moved.slps_pid = Some(9999);
+        assert_eq!(
+            receipt_admission_from_snapshot(&cache, &moved),
+            Err(AdmissionRefusal::ReceiptForegroundChanged)
+        );
+        let mut unknown_topology = s.clone();
+        unknown_topology.topology_known = false;
+        assert_eq!(
+            receipt_admission_from_snapshot(&cache, &unknown_topology),
+            Err(AdmissionRefusal::ReceiptTopologyUnknown)
+        );
+        // Stale grant: the snapshot attests; a denied snapshot publishes and
+        // returns its exact reason instead of forwarding.
+        cache.publish_at_ms(Ok(()), 4242, now_ms());
+        cache.expire_for_test();
+        let mut denied = s.clone();
+        denied.scope_allowed = false;
+        assert_eq!(
+            receipt_admission_from_snapshot(&cache, &denied),
+            Err(AdmissionRefusal::OutOfScope)
+        );
+        assert_eq!(
+            cache.verdict(),
+            Err(AdmissionRefusal::OutOfScope),
+            "the snapshot's refusal is the published grant"
         );
     }
 

@@ -1839,6 +1839,141 @@ fn post_create_exit_wait_answers_cancellation() {
     assert_eq!(*log.borrow(), vec!["arm", "append", "await"]);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn live_exit_wait_returns_retained_exit_without_parking() {
+    // The create leg may return after Dock already posted the exit: the
+    // latch generation is the sticky truth, so the wait returns before
+    // entering the host park (no deadline, no gesture delay).
+    let latch = SpaceSelectLatch::detached();
+    let from = latch.generation();
+    assert!(crate::ffi::handle_dock_exit_notification(
+        crate::ffi::MC_EXIT_NOTIFICATION,
+        &latch
+    ));
+    let cancel = AtomicBool::new(false);
+    let mut parked = false;
+    let result = crate::dock_swipe_select::await_mc_exit(
+        &latch,
+        from,
+        &cancel,
+        2_000,
+        || 0,
+        |_seen, _deadline| {
+            parked = true;
+            crate::ffi::RunloopPark::TimedOut
+        },
+    );
+    assert!(result.is_ok(), "retained exit releases the gate");
+    assert!(!parked, "a retained exit never enters the host park");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_exit_wait_cancel_pokes_the_park_before_the_deadline() {
+    // The job publishes its cancel bit, then cancels the job latch, which
+    // must wake the separate exit wait before its deadline.
+    let wake = crate::ffi::RunloopWake::install().expect("headless runloop wake");
+    let latch = SpaceSelectLatch::detached();
+    let job_latch = SpaceSelectLatch::detached();
+    job_latch.attach_cancel_wake(wake.signal_handle());
+    let from = latch.generation();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let driver = {
+        let cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            entered_rx.recv().expect("park entered");
+            cancel.store(true, Ordering::SeqCst);
+            job_latch.cancel();
+        })
+    };
+    let started = Instant::now();
+    let result = crate::dock_swipe_select::await_mc_exit(
+        &latch,
+        from,
+        &cancel,
+        10_000,
+        || wake.generation(),
+        |seen, deadline| {
+            let _ = entered_tx.send(());
+            wake.park_until(seen, deadline)
+        },
+    );
+    let elapsed = started.elapsed();
+    let _ = driver.join();
+    let err = result.expect_err("cancelled exit wait holds");
+    assert!(
+        err.reason
+            .contains("cancelled while awaiting Mission Control exit"),
+        "cancellation holds honestly: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(5_000),
+        "cancel poked the park instead of waiting out the deadline: {elapsed:?}"
+    );
+}
+
+#[test]
+fn live_exit_wait_consumes_latched_exit_after_native_source() {
+    // The AX callback sets the sticky generation and the native source
+    // returns the park: it does not publish a separate self-pipe poke.
+    let latch = SpaceSelectLatch::detached();
+    let from = latch.generation();
+    let cancel = AtomicBool::new(false);
+    let mut parks = 0;
+    let result = crate::dock_swipe_select::await_mc_exit(
+        &latch,
+        from,
+        &cancel,
+        10_000,
+        || 0,
+        |_, _| {
+            parks += 1;
+            assert!(crate::ffi::handle_dock_exit_notification(
+                crate::ffi::MC_EXIT_NOTIFICATION,
+                &latch
+            ));
+            crate::ffi::RunloopPark::SourceHandled
+        },
+    );
+    assert!(result.is_ok(), "exit delivery releases the gate");
+    assert_ne!(latch.generation(), from, "exit retained");
+    assert_eq!(parks, 1, "the latch, not a wake generation, proves exit");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_exit_wait_uses_the_genuine_deadline() {
+    // Quiet wait: the park receives the absolute bound (no periodic slice)
+    // and returns only when that deadline actually elapses, preserving the
+    // wedged-Dock hold.
+    let wake = crate::ffi::RunloopWake::install().expect("headless runloop wake");
+    let latch = SpaceSelectLatch::detached();
+    let from = latch.generation();
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let result = crate::dock_swipe_select::await_mc_exit(
+        &latch,
+        from,
+        &cancel,
+        30,
+        || wake.generation(),
+        |seen, deadline| wake.park_until(seen, deadline),
+    );
+    let elapsed = started.elapsed();
+    let err = result.expect_err("quiet wait holds at the wedged-Dock bound");
+    assert!(
+        err.reason
+            .contains("unobserved within 30ms (wedged-Dock guard)"),
+        "the genuine bound is named: {err}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(30),
+        "the wait spans the real deadline, not a shorter slice: {elapsed:?}"
+    );
+}
+
 #[test]
 fn mc_exit_notification_matches_exact_dock_name_only() {
     // Host-boundary name contract: exactly `AXExposeExit` signals — the

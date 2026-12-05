@@ -525,6 +525,8 @@ struct LatchInner {
 struct LatchState {
     generation: u64,
     cancelled: bool,
+    /// Only the select job awaiting a Dock exit needs a native cancel poke.
+    cancel_wake: Option<MainWakeSignal>,
 }
 
 /// Outcome of one latch wait: the space generation advanced, the job was
@@ -562,7 +564,7 @@ impl SpaceSelectWake {
         let latch = Arc::new(LatchInner {
             state: Mutex::new(LatchState {
                 generation: self.generation(),
-                cancelled: false,
+                ..LatchState::default()
             }),
             cvar: Condvar::new(),
         });
@@ -630,16 +632,13 @@ impl SpaceSelectLatch {
     /// subscriber registry — the watch callback advances exactly this
     /// latch via [`SpaceSelectLatch::notify`], and the waiter retains an
     /// early delivery through the generation check in
-    /// [`SpaceSelectLatch::wait`]. Pure `Mutex`/`Condvar` semantics on
-    /// every host.
+    /// [`SpaceSelectLatch::wait`]. The Dock watch's native source itself
+    /// returns its owner from a runloop park.
     #[must_use]
     pub fn detached() -> Self {
         Self {
             inner: Arc::new(LatchInner {
-                state: Mutex::new(LatchState {
-                    generation: 0,
-                    cancelled: false,
-                }),
+                state: Mutex::new(LatchState::default()),
                 cvar: Condvar::new(),
             }),
         }
@@ -669,24 +668,41 @@ impl SpaceSelectLatch {
 
     /// Request cancellation for this job and pulse its waiter promptly
     /// (never fakes a space notification: the generation is untouched, so
-    /// no waiter can mistake this for arrival).
+    /// no waiter can mistake this for arrival). A native cancel wake is
+    /// poked after the sticky cancellation bit is set.
     pub fn cancel(&self) {
-        {
+        let wake = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.cancelled = true;
+            state.cancel_wake.clone()
+        };
+        self.inner.cvar.notify_all();
+        if let Some(wake) = wake {
+            wake.signal();
         }
+    }
+
+    /// Advance this latch directly. The Dock watch calls this on retained
+    /// AX exit delivery; ordinary active-Space notifications advance the
+    /// latches through [`SpaceSelectWake::notify`].
+    pub fn notify(&self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
         self.inner.cvar.notify_all();
     }
 
-    /// Drive one synthetic notification at this latch (fixtures only: the
-    /// observer owns production notifications). Advances the generation
-    /// and pulses the waiter exactly like a real notification.
-    pub fn notify(&self) {
-        {
+    /// Poke the owner's native park on cancellation. An already-requested
+    /// cancellation also pokes on attach. Space notifications are not
+    /// cancellations and do not wake the Dock exit wait.
+    pub(crate) fn attach_cancel_wake(&self, wake: MainWakeSignal) {
+        let pending = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.generation = state.generation.wrapping_add(1);
+            state.cancel_wake = Some(wake.clone());
+            state.cancelled
+        };
+        if pending {
+            wake.signal();
         }
-        self.inner.cvar.notify_all();
     }
 
     /// Wait until the generation moves past `from`, cancellation arrives,
@@ -765,22 +781,37 @@ pub enum MainPark {
     TimedOut,
 }
 
-/// Host event-driven main-thread wake generation shared between native
-/// publishers (engine claim stores, effect-owner terminal finishes, owner
-/// thread exits, display/Space observer callbacks) and the main-thread
-/// tile controller.
+/// Outcome of one native runloop park on a thread-affine runloop wake:
+/// the shared wake advanced past the caller's snapshot, some installed
+/// runloop source was handled before the deadline (an AX notification,
+/// app/input work), or the deadline itself elapsed. `SourceHandled` is
+/// explicitly not a timeout: the caller re-takes its sticky state and
+/// parks again for the remaining time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunloopPark {
+    Signaled,
+    SourceHandled,
+    TimedOut,
+}
+
+/// Host event-driven wake generation shared between native publishers
+/// (engine claim stores, effect-owner terminal finishes, owner thread
+/// exits, display/Space observer callbacks) and host runloop waiters: the
+/// main-thread tile controller and thread-affine worker parks such as the
+/// Dock MC-exit wait.
 ///
 /// Race-closed protocol (causal identity, never timing): every publisher
 /// sets its sticky work flag FIRST (claim slot, settle atomic, display
-/// dirty) and calls [`MainWakeSignal::signal`] SECOND; the main thread
-/// snapshots [`MainWakeSignal::generation`] FIRST, takes the sticky flags
-/// SECOND, and parks only when no work is pending. The park rechecks the
-/// generation before entering the host runloop, so a signal-before-park
-/// never sleeps; a signal during the park arrives as a ready runloop
-/// source (self-pipe byte on macOS) and returns promptly; a signal after
-/// the park returns is caught by the next flag take. Sticky flags stay
-/// the work truth — the generation only shortens the wait, and the pipe
-/// byte is only the runloop poke (best-effort, never correctness).
+/// dirty, retained-exit generation, cancellation bit) and calls
+/// [`MainWakeSignal::signal`] SECOND; the waiter snapshots
+/// [`MainWakeSignal::generation`] FIRST, takes the sticky work SECOND, and
+/// parks only when no work is pending. The park rechecks the generation
+/// before entering the host runloop, so a signal-before-park never sleeps;
+/// a signal during the park arrives as a ready runloop source (self-pipe
+/// byte on macOS) and returns promptly; a signal after the park returns is
+/// caught by the next work take. Sticky flags stay the work truth — the
+/// generation only shortens the wait, and the pipe byte is only the
+/// runloop poke (best-effort, never correctness).
 ///
 /// Portable: `std` atomics plus a condition variable for the non-macOS
 /// stub park and offline protocol tests. No timers, no polling, no
@@ -840,9 +871,9 @@ impl MainWakeSignal {
         {
             // The shared clone keeps the write end alive across this write:
             // the installing wake's teardown can neither close nor reuse
-            // the fd under us. The byte is best-effort (full pipe during a
-            // burst, or no reader after teardown, fails closed as EPIPE —
-            // never SIGPIPE); the generation above is the truth.
+            // the fd under us. A full pipe is already readable; EPIPE
+            // means the reader tore down (NOSIGPIPE). Retry EINTR: it
+            // would otherwise leave an already parked reader asleep.
             let pipe: Option<Arc<OwnedFd>> = self
                 .inner
                 .poke
@@ -850,12 +881,17 @@ impl MainWakeSignal {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .clone();
             if let Some(pipe) = pipe {
-                // SAFETY: `as_raw_fd` borrows the live owned pipe end for
-                // the call only; a 1-byte pipe write touches no caller
-                // memory and never blocks (nonblocking end).
-                unsafe {
-                    let buf = [1u8];
-                    libc::write(pipe.as_fd().as_raw_fd(), buf.as_ptr().cast(), 1);
+                let buf = [1u8];
+                loop {
+                    // SAFETY: the fd and one-byte buffer are live for the
+                    // call; the pipe is nonblocking.
+                    if unsafe {
+                        libc::write(pipe.as_fd().as_raw_fd(), buf.as_ptr().cast(), buf.len())
+                    } >= 0
+                        || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -870,9 +906,10 @@ impl MainWakeSignal {
         self.inner.cvar.notify_all();
     }
 
-    /// Share ownership of the self-pipe write end at install (macOS only);
-    /// [`MainWakeSignal::detach_pipe`] clears it again at teardown. Either
-    /// side may drop first: the fd closes with the last clone.
+    /// Share ownership of the self-pipe write end at [`RunloopWake`]
+    /// install (macOS only); [`MainWakeSignal::detach_pipe`] clears it
+    /// again at teardown. Either side may drop first: the fd closes with
+    /// the last clone.
     #[cfg(target_os = "macos")]
     pub(crate) fn attach_pipe(&self, pipe: Arc<OwnedFd>) {
         *self
@@ -894,11 +931,33 @@ impl MainWakeSignal {
             .unwrap_or_else(|poison| poison.into_inner()) = None;
     }
 
+    /// Portable indefinite wait until the generation moves past `seen`
+    /// (the stub owner's park: no host runloop exists, so every publisher
+    /// must notify this condvar). Spurious wakeups re-check and re-wait;
+    /// there is no timeout and no periodic wake. macOS host owners park in
+    /// their runloop via [`RunloopWake::park`] instead so native sources
+    /// keep servicing.
+    #[cfg(not(target_os = "macos"))]
+    pub fn wait_for_change(&self, seen: u64) {
+        let mut guard = self
+            .inner
+            .parked
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while self.inner.generation.load(Ordering::SeqCst) == seen {
+            guard = self
+                .inner
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
     /// Portable wait until the generation moves past `from` or `timeout`
-    /// elapses (stub park plus offline protocol tests; the macOS main
-    /// thread parks in the host runloop instead so native sources keep
-    /// servicing). Spurious wakeups re-wait within the remaining slice.
-    /// Returns true on signal, false on timeout.
+    /// elapses (stub park plus offline protocol tests; macOS host waiters
+    /// park in their runloop via `RunloopWake` instead so native sources
+    /// keep servicing). Spurious wakeups re-wait within the remaining
+    /// slice. Returns true on signal, false on timeout.
     pub fn wait_for_advance(&self, from: u64, timeout: std::time::Duration) -> bool {
         let mut guard = self
             .inner
@@ -3286,23 +3345,25 @@ mod macos {
     //   `src/sys/observer.rs` + `src/sys/run_loop.rs` (same builder shape)
     //
     // Differences from those sources (deliberate): the callback here does NO
-    // subscription work and NO AX reads — it only bumps an atomic and
-    // non-blocking-wakes a bounded channel. Registration covers the shared
-    // session sets ([`AX_SESSION_APP_NOTIFICATIONS`] plus per-window
+    // subscription work and NO AX reads — it only bumps an atomic and then
+    // signals the owning worker's shareable runloop wake (sticky count
+    // first, signal second). Registration covers the shared session sets
+    // ([`AX_SESSION_APP_NOTIFICATIONS`] plus per-window
     // [`AX_SESSION_WINDOW_NOTIFICATIONS`]); per-window subscriptions re-sync
-    // when newly observed windows appear. There is deliberately NO
-    // cross-thread runloop wake handle: rift/glide expose one via `unsafe
-    // impl Send` on their `WakeupHandle`, which this crate forbids. Command
-    // and stop latency is therefore bounded by the caller's pump slice
-    // (correctness never depends on it); document the bound at the call
-    // site. Create, pump, sync, focused-read, and teardown all run on the
-    // owning worker thread.
+    // when newly observed windows appear. The wake handle is a plain
+    // atomic + owned self-pipe handle ([`super::MainWakeSignal`]), never a
+    // runloop object, so it crosses threads without any `unsafe impl Send`
+    // (rift/glide instead unsafe-impl `Send` on their `WakeupHandle`). The
+    // owner parks in its own runloop; delivery services the AX source and
+    // the signal returns the park, so command/stop latency needs no pump
+    // slice. Create, sync, focused-read, and teardown all run on the owning
+    // worker thread.
 
     use objc2_core_foundation::CFRunLoopSource;
 
     struct Phase1Refcon {
         notified: Arc<AtomicU32>,
-        wake: SyncSender<()>,
+        wake: super::MainWakeSignal,
     }
 
     unsafe extern "C-unwind" fn phase1_observer_callback(
@@ -3314,14 +3375,14 @@ mod macos {
         // SAFETY: `refcon` is the live `Box<Phase1Refcon>` installed by
         // `Phase1Observer::create`, reclaimed only after notifications are
         // removed and the runloop source is invalidated on the owner thread.
-        // Minimal work only: bump plus non-blocking wake. No AX, no layout,
-        // no log, no panics.
+        // Minimal work only: bump then signal (non-blocking self-pipe poke).
+        // No AX, no layout, no log, no panics.
         if refcon.is_null() {
             return;
         }
         let state = unsafe { &*(refcon as *const Phase1Refcon) };
         state.notified.fetch_add(1, Ordering::SeqCst);
-        let _ = state.wake.try_send(());
+        state.wake.signal();
     }
 
     struct Phase1WindowWatch {
@@ -3343,7 +3404,6 @@ mod macos {
         source: Option<CFRetained<CFRunLoopSource>>,
         refcon: Option<*mut Phase1Refcon>,
         notified: Arc<AtomicU32>,
-        wake_rx: std::sync::mpsc::Receiver<()>,
         _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
     }
 
@@ -3361,7 +3421,14 @@ mod macos {
         /// runloop. Registers the app-level session set; per-window
         /// subscriptions arrive via [`Self::sync_windows`]. The messaging
         /// timeout is set BEFORE any registration; refusal fails creation.
-        pub fn create(pid: i32, messaging_timeout_secs: f32) -> Result<Self, String> {
+        /// `wake` is the owning worker's runloop signal: every delivered
+        /// notification pokes it after bumping the sticky count (a detached
+        /// signal when no owner park exists, e.g. rootless unit use).
+        pub fn create(
+            pid: i32,
+            messaging_timeout_secs: f32,
+            wake: Option<super::MainWakeSignal>,
+        ) -> Result<Self, String> {
             if pid <= 1 {
                 return Err(format!("refusing reserved pid {pid}"));
             }
@@ -3391,10 +3458,9 @@ mod macos {
             let observer: CFRetained<AXObserver> =
                 unsafe { CFRetained::from_raw(NonNull::new(observer_raw).expect("non-null")) };
             let notified = Arc::new(AtomicU32::new(0));
-            let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(64);
             let refcon = Box::new(Phase1Refcon {
                 notified: notified.clone(),
-                wake: wake_tx,
+                wake: wake.unwrap_or_default(),
             });
             let refcon_ptr = Box::into_raw(refcon);
             let mut app_names: Vec<String> = Vec::new();
@@ -3454,29 +3520,15 @@ mod macos {
                 source: Some(source),
                 refcon: Some(refcon_ptr),
                 notified,
-                wake_rx,
                 _not_send: std::marker::PhantomData,
             })
         }
 
-        /// Pump the owner thread's runloop for at most `slice` (capped):
-        /// notifications delivered here only bump the counter (see
-        /// `take_notified`). The cap bounds command/stop latency without a
-        /// cross-thread wake handle; delivery itself still wakes the slice.
-        pub fn pump(&self, slice: Duration) {
-            while self.wake_rx.try_recv().is_ok() {}
-            // SAFETY: extern-static default-mode read; bounded slice keeps a
-            // hung app from stalling the owner past one slice.
-            unsafe {
-                let mode = kCFRunLoopDefaultMode;
-                CFRunLoop::run_in_mode(mode, slice.as_secs_f64().min(0.25), false);
-            }
-        }
-
         /// Notifications delivered since the last call (counter reset).
-        /// The wake channel is drained so it never accumulates.
+        /// Delivery is wake-driven: the owner parks in its runloop, each
+        /// callback bumps this count then signals the park, and the owner
+        /// drains the count when it re-takes its state.
         pub fn take_notified(&self) -> u32 {
-            while self.wake_rx.try_recv().is_ok() {}
             self.notified.swap(0, Ordering::SeqCst)
         }
 
@@ -3704,8 +3756,10 @@ mod macos {
     /// Thread-affine Dock MC-exit watch. `!Send + !Sync` via
     /// `PhantomData<Rc>` (no `unsafe impl`): the compiler rejects moving it
     /// off the owning select-owner thread. Arm BEFORE the create leg opens
-    /// Mission Control (no lost exit); pump the same thread's runloop while
-    /// awaiting delivery. Prefer explicit [`Self::shutdown`] for an honest
+    /// Mission Control (no lost exit); park the same thread's runloop while
+    /// awaiting delivery (see [`Self::park_until`]). The AX source itself
+    /// returns the park after recording exit; cancellation uses the
+    /// wake's self-pipe. Prefer explicit [`Self::shutdown`] for an honest
     /// teardown report; `disarm` covers the armed-but-never-awaited path and
     /// `Drop` repeats the same steps best-effort.
     pub struct DockExitWatch {
@@ -3713,6 +3767,7 @@ mod macos {
         app: AxElement,
         source: Option<CFRetained<CFRunLoopSource>>,
         refcon: Option<*mut DockExitRefcon>,
+        wake: RunloopWake,
         _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
     }
 
@@ -3739,6 +3794,9 @@ mod macos {
             if pid <= 1 {
                 return Err(format!("refusing reserved pid {pid}"));
             }
+            // The select job can cancel from another thread; keep its
+            // native cancel source on this runloop alongside the AX source.
+            let wake = RunloopWake::install()?;
             let app = AxElement::application(pid).ok_or_else(|| format!("bad pid {pid}"))?;
             if ax_set_messaging_timeout(&app, messaging_timeout_secs) != 0 {
                 return Err(format!(
@@ -3811,21 +3869,33 @@ mod macos {
                 app,
                 source: Some(source),
                 refcon: Some(refcon_ptr),
+                wake,
                 _not_send: std::marker::PhantomData,
             })
         }
 
-        /// Pump the owner thread's runloop for at most `slice`: the exit
-        /// callback (if Dock posted it) advances the latch here. The caller
-        /// bounds the total wait; the slice only bounds one pump so a hung
-        /// Dock cannot stall the owner past it.
-        pub fn pump(&self, slice: Duration) {
-            // SAFETY: extern-static default-mode read; bounded slice keeps a
-            // hung Dock from stalling the owner past one slice.
-            unsafe {
-                let mode = kCFRunLoopDefaultMode;
-                CFRunLoop::run_in_mode(mode, slice.as_secs_f64().min(0.25), false);
-            }
+        /// Shareable wake handle: the owning job's settle-latch cancellation
+        /// attaches it so `latch.cancel()` pokes this wait immediately.
+        #[must_use]
+        pub fn wake_handle(&self) -> super::MainWakeSignal {
+            self.wake.signal_handle()
+        }
+
+        /// Current wake generation. Snapshot this FIRST, then take the
+        /// sticky latch/cancel state, then call [`Self::park_until`].
+        #[must_use]
+        pub fn wake_generation(&self) -> u64 {
+            self.wake.generation()
+        }
+
+        /// Park the owning thread's runloop until the shared wake advances
+        /// past `seen`, any installed source is handled (the Dock exit
+        /// callback among them), or `deadline` actually elapses. The park
+        /// receives the remaining time, so one call spans the genuine bound
+        /// (never a fixed slice) and the caller re-takes its sticky state on
+        /// every return.
+        pub fn park_until(&self, seen: u64, deadline: std::time::Instant) -> super::RunloopPark {
+            self.wake.park_until(seen, deadline)
         }
 
         /// Honest teardown: removes the registration, invalidates the
@@ -6336,24 +6406,39 @@ mod macos {
 
     // -- Owned probe window (AppKit boundary; main thread only) --
 
-    /// Main-thread-owned host runloop wake (self-pipe runloop source).
-    /// `!Send + !Sync` via the retained CF objects (no `unsafe impl`):
-    /// install, park, and drop on the main thread only. Off-main
-    /// publishers never touch this — they hold the shareable
-    /// [`super::MainWakeSignal`] clone from
-    /// [`MainRunloopWake::signal_handle`] and call `signal()`.
+    /// Thread-affine native runloop wake (self-pipe runloop source),
+    /// installable on any thread's current runloop: the main thread, the
+    /// select owner, or a future app/input worker. `!Send + !Sync` via the
+    /// retained CF objects (no `unsafe impl`): install, park, service, and
+    /// drop on the owning thread only. Publisher threads never touch this —
+    /// they hold the shareable [`super::MainWakeSignal`] clone from
+    /// [`RunloopWake::signal_handle`] and call `signal()`.
+    ///
+    /// Race-closed protocol (causal identity, never timing): the publisher
+    /// sets its sticky work flag FIRST and calls [`super::MainWakeSignal::signal`]
+    /// SECOND; the parked thread snapshots
+    /// [`super::MainWakeSignal::generation`] FIRST, takes the sticky state
+    /// SECOND, and parks only when no work is pending. The park rechecks
+    /// the generation before entering the runloop, so a signal-before-park
+    /// never sleeps; a signal during the park arrives as a ready
+    /// file-descriptor source (self-pipe byte) and returns promptly; a
+    /// signal after the park returns is caught by the next sticky take.
+    /// The generation only shortens the wait — sticky flags stay the work
+    /// truth, and the pipe byte is a best-effort poke, never correctness.
     ///
     /// Host contract (Apple `CFRunLoop`, `CFFileDescriptor` docs): a pipe
     /// byte makes the file-descriptor source ready, and `run_in_mode` with
-    /// `return_after_source_handled` returns promptly when a source is
-    /// handled — so the parked main thread wakes immediately on signal
-    /// while native main-loop sources (display/Space notifications, app
-    /// events, AX legs on this runloop) keep servicing during the park.
+    /// `return_after_source_handled` returns when a source is handled — so
+    /// a parked thread wakes immediately on signal while native sources on
+    /// that runloop (display/Space notifications, AX observer sources, app
+    /// events) keep servicing during the park. The runloop is passed only
+    /// the remaining deadline, never a fixed slice: [`RunloopPark`] reports
+    /// a handled source separately from the deadline.
     /// `CFRunLoopGetMain`/`CFRunLoopWakeUp`-style cross-thread sharing is
     /// deliberately avoided: no CF object crosses threads, so no `Send` /
     /// `Sync` impl is needed — only a shared owned pipe handle crosses
     /// (see [`super::MainWakeSignal`]).
-    pub struct MainRunloopWake {
+    pub struct RunloopWake {
         signal: super::MainWakeSignal,
         read_fd: std::os::unix::io::OwnedFd,
         // Retained (never read): keeps the write end open for the whole
@@ -6367,8 +6452,8 @@ mod macos {
     }
 
     /// One-shot self-pipe callback: intentionally empty. The byte stays
-    /// queued until the main thread's post-park
-    /// [`MainRunloopWake::service_wake`] drains and re-arms; keeping the
+    /// queued until the owning thread's post-park
+    /// [`RunloopWake::service_wake`] drains and re-arms; keeping the
     /// callback minimal (no reads, no log, no panic) matches the observer
     /// callback policy (callback bodies never panic).
     unsafe extern "C-unwind" fn main_wake_callback(
@@ -6392,46 +6477,36 @@ mod macos {
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
             if flags < 0 {
-                return Err("main wake pipe flags unreadable".to_owned());
+                return Err("runloop wake pipe flags unreadable".to_owned());
             }
             if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                return Err("main wake pipe nonblocking refused".to_owned());
+                return Err("runloop wake pipe nonblocking refused".to_owned());
             }
             if libc::fcntl(fd, F_SETNOSIGPIPE, 1) < 0 {
-                return Err("main wake pipe nosigpipe refused".to_owned());
+                return Err("runloop wake pipe nosigpipe refused".to_owned());
             }
         }
         Ok(())
     }
 
-    impl MainRunloopWake {
+    impl RunloopWake {
         /// Install the self-pipe plus its runloop source on the calling
-        /// (main) thread. Fails closed before touching notification or
-        /// runloop state on any other thread, or when the pipe/CF setup
-        /// refuses.
+        /// thread's current runloop. Fails closed before touching runloop
+        /// state when the pipe/CF setup refuses; any thread with a runloop
+        /// may install (main, select owner, app/input worker).
         pub fn install() -> Result<Self, String> {
-            Self::install_inner(true)
+            Self::install_with_signal(super::MainWakeSignal::detached())
         }
 
-        /// Test-only install on the calling thread's runloop (pure CF plus
-        /// the pipe — no AppKit, no notification center — so headless test
-        /// threads can prove the signal-to-park round trip without a main
-        /// thread or a desktop).
-        #[cfg(test)]
-        pub(crate) fn install_for_test() -> Result<Self, String> {
-            Self::install_inner(false)
-        }
-
-        fn install_inner(require_main: bool) -> Result<Self, String> {
-            use objc2::MainThreadMarker;
-            if require_main && MainThreadMarker::new().is_none() {
-                return Err("main wake requires the main thread".to_owned());
-            }
+        /// Install a wake for a signal already shared with publishers.
+        /// A signal has one live owner; work published before installation
+        /// remains sticky for the owner's first turn.
+        pub(crate) fn install_with_signal(signal: super::MainWakeSignal) -> Result<Self, String> {
             let mut fds = [0 as libc::c_int; 2];
             // SAFETY: `pipe` writes two fresh fds into the stack array on
             // success; checked return before any other use.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return Err("main wake pipe refused".to_owned());
+                return Err("runloop wake pipe refused".to_owned());
             }
             // SAFETY: `pipe` succeeded, so both entries are fresh owned
             // fds; `OwnedFd` takes closes on every path below.
@@ -6440,7 +6515,7 @@ mod macos {
             if set_nonblocking(read_fd.as_raw_fd()).is_err()
                 || set_nonblocking(write_fd.as_raw_fd()).is_err()
             {
-                return Err("main wake pipe nonblocking refused".to_owned());
+                return Err("runloop wake pipe nonblocking refused".to_owned());
             }
             // SAFETY: maintained wrappers; `read_fd` is a valid owned pipe
             // end borrowed for the call only (`closeOnInvalidate=false`, so
@@ -6455,22 +6530,17 @@ mod macos {
                     std::ptr::null(),
                 )
             }
-            .ok_or_else(|| "main wake descriptor refused".to_owned())?;
+            .ok_or_else(|| "runloop wake descriptor refused".to_owned())?;
             fd_ref.enable_call_backs(kCFFileDescriptorReadCallBack);
             let Some(source) = CFFileDescriptor::new_run_loop_source(None, Some(&fd_ref), 0) else {
-                return Err("main wake source refused".to_owned());
+                return Err("runloop wake source refused".to_owned());
             };
-            let signal = super::MainWakeSignal::detached();
-            let write_pipe = Arc::new(write_fd);
-            signal.attach_pipe(Arc::clone(&write_pipe));
-            let Some(rl) = CFRunLoop::current() else {
-                signal.detach_pipe();
-                return Err("main wake runloop unavailable".to_owned());
-            };
-            // SAFETY: extern-static default-mode read (same pattern as
-            // `pump_runloop_once`); the static is a framework constant.
+            let rl = CFRunLoop::current().ok_or_else(|| "runloop wake unavailable".to_owned())?;
+            // SAFETY: extern-static framework mode constant.
             let mode = unsafe { kCFRunLoopDefaultMode };
             rl.add_source(Some(&source), mode);
+            let write_pipe = Arc::new(write_fd);
+            signal.attach_pipe(Arc::clone(&write_pipe));
             Ok(Self {
                 signal,
                 read_fd,
@@ -6480,8 +6550,8 @@ mod macos {
             })
         }
 
-        /// Shareable publisher signal for off-main threads (engine claim
-        /// stores, effect-owner terminal finishes, observer callbacks).
+        /// Shareable publisher signal for any thread (engine claim stores,
+        /// effect-owner terminal finishes, observer callbacks).
         #[must_use]
         pub fn signal_handle(&self) -> super::MainWakeSignal {
             self.signal.clone()
@@ -6493,40 +6563,58 @@ mod macos {
             self.signal.generation()
         }
 
-        /// Park the main thread in the host runloop until a publisher
-        /// signals past `seen` or `deadline` elapses. Signal-before-park
-        /// returns [`super::MainPark::Signaled`] without entering the
-        /// runloop (deterministic fast path); a signal during the park
-        /// returns promptly via the self-pipe source. Native sources keep
-        /// servicing while parked; the caller re-takes its sticky flags
-        /// after every return, so spurious native-source wakes only cost
-        /// a flag recheck. Never a condvar wait (that would stop servicing
-        /// main-runloop native notifications).
-        pub fn park_until(&self, seen: u64, deadline: std::time::Instant) -> super::MainPark {
+        /// Park the owning thread in its runloop until a publisher signals
+        /// past `seen`, a runloop source is handled, or `deadline` actually
+        /// elapses. Signal-before-park returns [`super::RunloopPark::Signaled`]
+        /// without entering the runloop (deterministic fast path); a signal
+        /// during the park returns promptly via the self-pipe source.
+        /// Native sources keep servicing while parked; the caller re-takes
+        /// its sticky state after every return, and `SourceHandled` is not
+        /// a deadline. Never a condvar wait (that would stop servicing
+        /// native notifications).
+        pub fn park_until(&self, seen: u64, deadline: std::time::Instant) -> super::RunloopPark {
+            self.park(seen, Some(deadline))
+        }
+
+        /// Like [`Self::park_until`], but with no host timer when there is
+        /// no deadline. Native sources and explicit pokes still return.
+        pub(crate) fn park(
+            &self,
+            seen: u64,
+            deadline: Option<std::time::Instant>,
+        ) -> super::RunloopPark {
             if self.signal.generation() != seen {
-                return super::MainPark::Signaled;
+                return super::RunloopPark::Signaled;
             }
             let now = std::time::Instant::now();
-            if now >= deadline {
-                return super::MainPark::TimedOut;
-            }
+            let seconds = match deadline {
+                Some(deadline) if now >= deadline => return super::RunloopPark::TimedOut,
+                Some(deadline) => (deadline - now).as_secs_f64(),
+                // Core Foundation uses its infinite-timeout branch for
+                // intervals above TIMER_INTERVAL_LIMIT, without a timer.
+                None => f64::INFINITY,
+            };
             objc2::rc::autoreleasepool(|_| {
                 // SAFETY: extern-static default-mode read (same pattern as
                 // `pump_runloop_once`); the static is a framework constant.
+                // The park receives only the remaining deadline, so a
+                // handled source returns early without shortening the bound.
                 let mode = unsafe { kCFRunLoopDefaultMode };
-                CFRunLoop::run_in_mode(mode, (deadline - now).as_secs_f64(), true);
+                CFRunLoop::run_in_mode(mode, seconds, true);
             });
             self.service_wake();
             if self.signal.generation() != seen {
-                super::MainPark::Signaled
+                super::RunloopPark::Signaled
+            } else if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                super::RunloopPark::TimedOut
             } else {
-                super::MainPark::TimedOut
+                super::RunloopPark::SourceHandled
             }
         }
 
         /// Re-arm the one-shot descriptor callback, then drain every
         /// pending poke byte (coalesced bursts collapse here). Runs on the
-        /// main thread after every park return. Correctness never depends
+        /// owning thread after every park return. Correctness never depends
         /// on the byte — the generation is the truth — so a drain/re-arm
         /// race only ever costs a redundant immediate park return and can
         /// never lose work.
@@ -6547,7 +6635,7 @@ mod macos {
         }
     }
 
-    impl Drop for MainRunloopWake {
+    impl Drop for RunloopWake {
         fn drop(&mut self) {
             // Teardown order: publishers join before the tile main function
             // returns (owner threads reaped, runtime shut down), so no new
@@ -6564,6 +6652,71 @@ mod macos {
             }
             self.fd_ref.invalidate();
             self.signal.detach_pipe();
+        }
+    }
+
+    /// Main-thread-owned [`RunloopWake`]: installation keeps the existing
+    /// main-thread-only contract, while the shared
+    /// [`super::MainWakeSignal`] clone is what off-main publishers hold.
+    /// The park keeps [`super::MainPark`]'s coarse contract (a handled
+    /// native source without a signal still reports `TimedOut`; the main
+    /// loop re-takes its sticky flags and re-parks within its own
+    /// deadline). Worker installs use [`RunloopWake`] directly.
+    pub struct MainRunloopWake {
+        wake: RunloopWake,
+    }
+
+    impl MainRunloopWake {
+        /// Install the self-pipe plus its runloop source on the calling
+        /// (main) thread. Fails closed before touching notification or
+        /// runloop state on any other thread, or when the pipe/CF setup
+        /// refuses.
+        pub fn install() -> Result<Self, String> {
+            if objc2::MainThreadMarker::new().is_none() {
+                return Err("main wake requires the main thread".to_owned());
+            }
+            Ok(Self {
+                wake: RunloopWake::install()?,
+            })
+        }
+
+        /// Test-only install on the calling thread's runloop (pure CF plus
+        /// the pipe — no AppKit, no notification center — so headless test
+        /// threads can prove the signal-to-park round trip without a main
+        /// thread or a desktop).
+        #[cfg(test)]
+        pub(crate) fn install_for_test() -> Result<Self, String> {
+            Ok(Self {
+                wake: RunloopWake::install()?,
+            })
+        }
+
+        /// Shareable publisher signal for off-main threads (engine claim
+        /// stores, effect-owner terminal finishes, observer callbacks).
+        #[must_use]
+        pub fn signal_handle(&self) -> super::MainWakeSignal {
+            self.wake.signal_handle()
+        }
+
+        /// Current wake generation (see [`super::MainWakeSignal`]).
+        #[must_use]
+        pub fn generation(&self) -> u64 {
+            self.wake.generation()
+        }
+
+        /// Park the main thread until a publisher signals past `seen` or
+        /// `deadline` elapses. Signal-before-park never enters the runloop;
+        /// a signal during the park returns promptly via the self-pipe
+        /// source; native sources keep servicing while parked and a handled
+        /// source without a signal reports [`super::MainPark::TimedOut`]
+        /// (the main loop re-takes its flags and re-parks).
+        pub fn park_until(&self, seen: u64, deadline: std::time::Instant) -> super::MainPark {
+            match self.wake.park_until(seen, deadline) {
+                super::RunloopPark::Signaled => super::MainPark::Signaled,
+                super::RunloopPark::SourceHandled | super::RunloopPark::TimedOut => {
+                    super::MainPark::TimedOut
+                }
+            }
         }
     }
 
@@ -8154,7 +8307,7 @@ mod macos {
                 return unarmed;
             };
             // SAFETY: extern-static common-mode read (same pattern as the
-            // main wake source); the static is a framework constant.
+            // runloop wake source); the static is a framework constant.
             let mode = unsafe { kCFRunLoopCommonModes };
             rl.add_timer(Some(&timer), mode);
             Self {
@@ -9592,13 +9745,14 @@ mod macos {
     //
     // The bounded probe tap above (`run_event_tap_bounded`) runs one chord
     // for a fixed duration on the calling thread. The tile input owner needs
-    // a continuous owned source instead: one tap over the whole catalogue
-    // with a bounded pump per slice, created/driven/destroyed on the owner
-    // thread. Matching reuses the exact [`decide_tap_event`] contract
-    // (exact chord only, extras fail; repeats forward as repeated KeyDown
-    // matches; modifier release clears pending; Caps/Fn bits sit outside
-    // the mask so they neither match nor break). Timeout disables re-enable
-    // on the same tap inside `pump` and verify before counting (an
+    // a continuous owned source instead: one tap over the whole catalogue,
+    // created/driven/destroyed on the owner thread and serviced by its
+    // runloop park (no timed slice). Matching reuses the exact
+    // [`decide_tap_event`] contract (exact chord only, extras fail; repeats
+    // forward as repeated KeyDown matches; modifier release clears pending;
+    // Caps/Fn bits sit outside the mask so they neither match nor break).
+    // Timeout disables are taken by [`TapSource::take_disable`], re-enable
+    // on the same tap and verify before counting (an
     // unverified re-enable surfaces as [`TapPump::NeedsRecreate`] so the
     // caller installs a fresh tap); a user disable surfaces as
     // [`TapPump::UserDisabled`] so the caller releases interception while
@@ -9681,8 +9835,8 @@ mod macos {
         /// logged recoverable state, released while gated and resumed or
         /// recreated when eligible; never terminal by name alone).
         pub user_disables: u32,
-        /// Owner-side enabled-readback-only recoveries: bounded pump turns
-        /// that reported no OS notification yet read directly disabled
+        /// Owner-side enabled-readback-only recoveries: coalesced fallback
+        /// checks that saw no OS notification yet read directly disabled
         /// (`CGEventTapIsEnabled` false). Never counted as a timeout.
         pub unnotified_disables: u32,
     }
@@ -9771,7 +9925,7 @@ mod macos {
         /// channel; counted in the same report as the match they lost.
         dropped: AtomicU32,
         /// Disable cause observed by the callback: 0 none, 1 timeout
-        /// (recovered inside `pump`), 2 user (refused by the caller).
+        /// (recovered by `take_disable`), 2 user (refused by the caller).
         disable_kind: AtomicU32,
         reenables: AtomicU32,
         /// Observed user-disable notifications (terminal evidence; each one
@@ -9779,9 +9933,9 @@ mod macos {
         /// name alone).
         user_disables: AtomicU32,
         /// Owner-side enabled-readback-only observations, recorded via
-        /// [`TapSource::note_unnotified_disabled`]: bounded pump turns with
-        /// no OS notification that still read directly disabled. Counted
-        /// here, never as a timeout.
+        /// [`TapSource::note_unnotified_disabled`]: coalesced fallback
+        /// checks with no OS notification that still read directly
+        /// disabled. Counted here, never as a timeout.
         unnotified: AtomicU32,
         /// Gate released (lock screen, Secure Input, unknown session): the
         /// callback passes everything untouched while set, so interception
@@ -9856,20 +10010,6 @@ mod macos {
         // drop (RAII disable).
         unsafe {
             CFRunLoop::get_current().remove_source(source, kCFRunLoopDefaultMode);
-        }
-    }
-
-    fn tap_runloop_pump(millis: u64) {
-        use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
-        use std::time::Duration;
-        // SAFETY: extern-static mode read (same pattern as the bounded
-        // probe tap); the slice bound caps stop latency.
-        unsafe {
-            CFRunLoop::run_in_mode(
-                kCFRunLoopDefaultMode,
-                Duration::from_millis(millis.min(250)),
-                false,
-            );
         }
     }
 
@@ -10151,16 +10291,17 @@ mod macos {
             })
         }
 
-        /// Pump one bounded runloop slice (at most ~250 ms). A timeout
-        /// disable re-enables on the same tap and verifies
+        /// Take the disable notification delivered by the owner's runloop.
+        /// A timeout attempts one verified same-tap re-enable
         /// (`CGEventTapIsEnabled`): verified recoveries return
         /// [`TapPump::TimeoutRecovered`] (counted); an unverified re-enable
         /// returns [`TapPump::NeedsRecreate`] so the owner installs a fresh
         /// tap instead of enabling the same tap twice. A user disable
         /// returns [`TapPump::UserDisabled`] (counted); the owner releases
         /// interception while gated and resumes or recreates when eligible.
-        pub fn pump(&mut self, millis: u64) -> TapPump {
-            tap_runloop_pump(millis);
+        /// `Held` means no notification was delivered; the owner's silent
+        /// disable health check runs on its coalesced fallback turn.
+        pub(crate) fn take_disable(&mut self) -> TapPump {
             match self.shared.disable_kind.swap(0, Ordering::SeqCst) {
                 0 => TapPump::Held,
                 1 => {
@@ -10227,8 +10368,8 @@ mod macos {
         /// `CGEvent::tap_is_enabled`): `false`
         /// after a DIRECT disable, `true` after recovery. The DIRECT legs
         /// gate on this reading (never on a callback atomic alone), and the
-        /// production owner health-checks it on every bounded pump turn that
-        /// reports no OS notification.
+        /// production owner health-checks it on its coalesced fallback turn
+        /// when no OS notification arrived.
         #[must_use]
         pub fn is_tap_direct_enabled(&self) -> bool {
             // SAFETY: same live-port borrow as above; read-only, no writes.
@@ -10246,10 +10387,10 @@ mod macos {
             self.is_tap_direct_enabled()
         }
 
-        /// Record one owner-side enabled-readback-only observation (bounded
-        /// pump turn with no OS notification that still read directly
-        /// disabled). Counted separately from timeouts; the owner carries
-        /// the count across fresh-guard recreations.
+        /// Record one owner-side enabled-readback-only observation
+        /// (coalesced fallback check with no OS notification that still read
+        /// directly disabled). Counted separately from timeouts; the owner
+        /// carries the count across fresh-guard recreations.
         pub fn note_unnotified_disabled(&self) {
             self.shared.unnotified.fetch_add(1, Ordering::SeqCst);
         }
@@ -10464,13 +10605,10 @@ mod macos {
             })
         }
 
-        /// Pump one bounded runloop slice (at most ~250 ms). Same recovery
-        /// contract as [`TapSource::pump`]: verified same-tap re-enable
-        /// counts [`TapPump::TimeoutRecovered`], unverified returns
-        /// [`TapPump::NeedsRecreate`], user disables return
-        /// [`TapPump::UserDisabled`].
-        pub fn pump(&mut self, millis: u64) -> TapPump {
-            tap_runloop_pump(millis);
+        /// Take the disable notification delivered by the owner's runloop.
+        /// A timeout attempts one verified same-tap re-enable; on failure
+        /// the owner recreates instead of enabling the same tap twice.
+        pub(crate) fn take_disable(&mut self) -> TapPump {
             match self.shared.disable_kind.swap(0, Ordering::SeqCst) {
                 0 => TapPump::Held,
                 1 => {
@@ -11348,9 +11486,9 @@ pub use macos::{
     AxHitDetail, BorderCarrier, BorderCarrierFlags, CgBounds, CgWindow, CgWindowBasic,
     DisplayChangeGuard, DisplayRect, DockExitWatch, DragMouseHit, DragMouseKind, DragTapSource,
     GroupUnderlayCarrier, HotkeySpi, KeyCounts, MainRunloopWake, MouseCounts, NsAppIdentity,
-    NsDisplay, Phase1Observer, SLPS_CPS_USER_GENERATED, SLPS_EVENT_LEN, SegmentReadback,
-    SegmentRow, SlpsPsn, SlsBridgedAvailability, SlsDisplayRow, SlsMoveSymbols, TapChordSpec,
-    TapHit, TapPump, TapSource, TapSourceReport, WorkspaceIndicator, activate_app,
+    NsDisplay, Phase1Observer, RunloopWake, SLPS_CPS_USER_GENERATED, SLPS_EVENT_LEN,
+    SegmentReadback, SegmentRow, SlpsPsn, SlsBridgedAvailability, SlsDisplayRow, SlsMoveSymbols,
+    TapChordSpec, TapHit, TapPump, TapSource, TapSourceReport, WorkspaceIndicator, activate_app,
     activation_policy_raw_for_pid, app_hidden_for_pid, audit_self, ax_action_names,
     ax_app_focus_leg, ax_attribute_names, ax_bool_attribute, ax_children, ax_direct_focused_read,
     ax_display_id, ax_element_at_position, ax_element_attribute, ax_elements_equal,
@@ -11513,7 +11651,7 @@ mod stub {
             Err(TapSetupError::Denied("event tap is macOS-only".to_owned()))
         }
 
-        pub fn pump(&mut self, _millis: u64) -> TapPump {
+        pub(crate) fn take_disable(&mut self) -> TapPump {
             TapPump::Held
         }
 
@@ -11559,6 +11697,64 @@ mod stub {
         }
     }
 
+    /// Off-platform runloop wake: no host runloop exists, so the portable
+    /// [`super::MainWakeSignal`] wait stands in for the self-pipe park (same
+    /// generation/signal protocol, no foreign objects). Product tap
+    /// creation fails closed before a wake installs here.
+    pub struct RunloopWake {
+        signal: super::MainWakeSignal,
+        _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl RunloopWake {
+        pub fn install() -> Result<Self, String> {
+            Self::install_with_signal(super::MainWakeSignal::detached())
+        }
+
+        pub(crate) fn install_with_signal(signal: super::MainWakeSignal) -> Result<Self, String> {
+            Ok(Self {
+                signal,
+                _not_send: std::marker::PhantomData,
+            })
+        }
+
+        #[must_use]
+        pub fn signal_handle(&self) -> super::MainWakeSignal {
+            self.signal.clone()
+        }
+
+        #[must_use]
+        pub fn generation(&self) -> u64 {
+            self.signal.generation()
+        }
+
+        pub(crate) fn park(
+            &self,
+            seen: u64,
+            deadline: Option<std::time::Instant>,
+        ) -> super::RunloopPark {
+            if self.signal.generation() != seen {
+                return super::RunloopPark::Signaled;
+            }
+            let now = std::time::Instant::now();
+            let timeout = match deadline {
+                Some(deadline) if now >= deadline => return super::RunloopPark::TimedOut,
+                Some(deadline) => deadline - now,
+                // Stand-in for the native no-timer park; a stop signal still
+                // returns through the portable wait.
+                None => std::time::Duration::from_secs(3600),
+            };
+            if self.signal.wait_for_advance(seen, timeout) {
+                return super::RunloopPark::Signaled;
+            }
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                super::RunloopPark::TimedOut
+            } else {
+                super::RunloopPark::SourceHandled
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DragMouseKind {
         Down,
@@ -11591,10 +11787,6 @@ mod stub {
             _tx: &std::sync::mpsc::Sender<DragMouseHit>,
         ) -> Result<Self, TapSetupError> {
             Err(TapSetupError::Denied("event tap is macOS-only".to_owned()))
-        }
-
-        pub fn pump(&mut self, _millis: u64) -> TapPump {
-            TapPump::Held
         }
 
         pub fn set_enabled(&self, _enabled: bool) {}
@@ -12064,11 +12256,13 @@ mod stub {
     }
 
     impl Phase1Observer {
-        pub fn create(_pid: i32, _messaging_timeout_secs: f32) -> Result<Self, String> {
+        pub fn create(
+            _pid: i32,
+            _messaging_timeout_secs: f32,
+            _wake: Option<super::MainWakeSignal>,
+        ) -> Result<Self, String> {
             Err("Phase1Observer is macOS-only".to_owned())
         }
-
-        pub fn pump(&self, _slice: Duration) {}
 
         pub fn take_notified(&self) -> u32 {
             0
@@ -12108,7 +12302,19 @@ mod stub {
             Err("DockExitWatch is macOS-only".to_owned())
         }
 
-        pub fn pump(&self, _slice: Duration) {}
+        #[must_use]
+        pub fn wake_handle(&self) -> super::MainWakeSignal {
+            super::MainWakeSignal::detached()
+        }
+
+        #[must_use]
+        pub fn wake_generation(&self) -> u64 {
+            0
+        }
+
+        pub fn park_until(&self, _seen: u64, _deadline: std::time::Instant) -> super::RunloopPark {
+            super::RunloopPark::TimedOut
+        }
 
         pub fn shutdown(self) -> Result<(), String> {
             Ok(())
@@ -12562,7 +12768,7 @@ pub use stub::{
     AX_ATTRIBUTE_UNSUPPORTED, AxElement, AxFrame, AxHitDetail, BorderCarrier, BorderCarrierFlags,
     CgBounds, CgWindow, CgWindowBasic, DisplayChangeGuard, DisplayRect, DockExitWatch,
     DragMouseHit, DragMouseKind, DragTapSource, GroupUnderlayCarrier, HotkeySpi, KeyCounts,
-    MainRunloopWake, MouseCounts, NsAppIdentity, NsDisplay, Phase1Observer,
+    MainRunloopWake, MouseCounts, NsAppIdentity, NsDisplay, Phase1Observer, RunloopWake,
     SLPS_CPS_USER_GENERATED, SLPS_EVENT_LEN, SegmentReadback, SegmentRow, SlpsPsn,
     SlsBridgedAvailability, SlsDisplayRow, SlsMoveSymbols, TapChordSpec, TapHit, TapPump,
     TapSource, TapSourceReport, WorkspaceIndicator, activate_app, activation_policy_raw_for_pid,
@@ -13552,6 +13758,191 @@ mod tests {
             wake.park_until(wake.generation(), std::time::Instant::now()),
             MainPark::TimedOut
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn test_runloop_wake() -> RunloopWake {
+        RunloopWake::install().expect("runloop wake installs without a desktop")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runloop_wake_park_returns_signal_before_wait() {
+        // Race closure, signal-before-park half (deterministic, no timing):
+        // a signal that lands before the park snapshot never enters the
+        // host wait; an already-reached deadline reports TimedOut without
+        // blocking.
+        let wake = test_runloop_wake();
+        let signal = wake.signal_handle();
+        let seen = signal.generation();
+        signal.signal();
+        assert_eq!(
+            wake.park_until(
+                seen,
+                std::time::Instant::now() + std::time::Duration::from_secs(30)
+            ),
+            RunloopPark::Signaled
+        );
+        assert_eq!(
+            wake.park_until(signal.generation(), std::time::Instant::now()),
+            RunloopPark::TimedOut
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runloop_wake_park_wakes_on_signal_during_wait() {
+        // Host round trip, causal (no sleeps): the driver signals
+        // immediately from another thread — landing before or during the
+        // park — and the park must report Signaled either way (fast path
+        // covers before, the self-pipe source covers during, so the
+        // interleaving needs no control). The deadline is a failure bound
+        // only, never proof of promptness.
+        let wake = test_runloop_wake();
+        let signal = wake.signal_handle();
+        let seen = signal.generation();
+        let driver = std::thread::spawn(move || signal.signal());
+        assert_eq!(
+            wake.park_until(
+                seen,
+                std::time::Instant::now() + std::time::Duration::from_secs(10)
+            ),
+            RunloopPark::Signaled
+        );
+        let _ = driver.join();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runloop_wake_quiet_park_returns_at_the_deadline() {
+        // A quiet park is bounded by the caller's actual deadline: no
+        // periodic slice and no early TimedOut. 25 ms is the full slice;
+        // the elapsed check is the semantic proof, not timing trivia.
+        let wake = test_runloop_wake();
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(25);
+        assert_eq!(
+            wake.park_until(wake.generation(), deadline),
+            RunloopPark::TimedOut
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_millis(25));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runloop_wake_park_returns_when_a_source_is_handled() {
+        // A handled native source returns the park before the deadline
+        // without reporting a timeout: the second descriptor is independent
+        // of the wake generation, mirroring AX observer sources on the Dock
+        // owner runloop.
+        use objc2_core_foundation::{
+            CFFileDescriptor, CFOptionFlags, CFRunLoop, kCFFileDescriptorReadCallBack,
+            kCFRunLoopDefaultMode,
+        };
+        use std::os::unix::io::FromRawFd;
+
+        unsafe extern "C-unwind" fn noop(
+            _fd: *mut CFFileDescriptor,
+            _flags: CFOptionFlags,
+            _info: *mut std::ffi::c_void,
+        ) {
+        }
+
+        let wake = test_runloop_wake();
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` succeeded; both entries are fresh owned fds.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        // SAFETY: maintained wrapper over the borrowed read end
+        // (`closeOnInvalidate=false`); no context pointer.
+        let fd_ref = unsafe {
+            CFFileDescriptor::new(
+                None,
+                read_fd.as_raw_fd(),
+                false,
+                Some(noop),
+                std::ptr::null(),
+            )
+        }
+        .expect("test descriptor");
+        fd_ref.enable_call_backs(kCFFileDescriptorReadCallBack);
+        let source =
+            CFFileDescriptor::new_run_loop_source(None, Some(&fd_ref), 0).expect("test source");
+        let rl = CFRunLoop::current().expect("test thread runloop");
+        // SAFETY: extern-static default-mode read; source/runloop live.
+        let mode = unsafe { kCFRunLoopDefaultMode };
+        rl.add_source(Some(&source), mode);
+        let writer = std::thread::spawn(move || {
+            let byte = [1u8];
+            // SAFETY: writes one byte to the live owned pipe end.
+            unsafe {
+                libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1);
+            }
+        });
+        let outcome = wake.park_until(
+            wake.generation(),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        );
+        let _ = writer.join();
+        rl.remove_source(Some(&source), mode);
+        fd_ref.invalidate();
+        assert_eq!(outcome, RunloopPark::SourceHandled);
+    }
+
+    #[test]
+    fn attached_latch_late_attach_pokes_only_pending_state() {
+        // Space delivery alone must not poke the unrelated Dock wait.
+        // Cancellation retained before attach does poke it.
+        let fresh = SpaceSelectLatch::detached();
+        fresh.notify();
+        let fresh_wake = MainWakeSignal::detached();
+        let fresh_seen = fresh_wake.generation();
+        fresh.attach_cancel_wake(fresh_wake.clone());
+        assert_eq!(
+            fresh_wake.generation(),
+            fresh_seen,
+            "fresh attach does not poke"
+        );
+
+        let pending = SpaceSelectLatch::detached();
+        pending.cancel();
+        let late_wake = MainWakeSignal::detached();
+        let late_seen = late_wake.generation();
+        pending.attach_cancel_wake(late_wake.clone());
+        assert_ne!(
+            late_wake.generation(),
+            late_seen,
+            "pending state pokes on late attach"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn attached_latch_cancel_pokes_runloop_park() {
+        // The job cancellation path is a latch cancel: the sticky
+        // cancellation bit is set first, then the attached wake pokes the
+        // parked runloop, so the wait returns without the deadline. The
+        // generation stays untouched (never a fake Space notification).
+        let wake = test_runloop_wake();
+        let latch = SpaceSelectLatch::detached();
+        latch.attach_cancel_wake(wake.signal_handle());
+        let from = latch.generation();
+        let seen = wake.generation();
+        let driver = {
+            let latch = latch.clone();
+            std::thread::spawn(move || latch.cancel())
+        };
+        assert_eq!(
+            wake.park_until(
+                seen,
+                std::time::Instant::now() + std::time::Duration::from_secs(10)
+            ),
+            RunloopPark::Signaled
+        );
+        let _ = driver.join();
+        assert!(latch.cancelled());
+        assert_eq!(latch.generation(), from, "cancel fakes no notification");
     }
 
     #[cfg(target_os = "macos")]

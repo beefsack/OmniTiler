@@ -48,15 +48,31 @@
 //! tap is the sole input route; off parks. No raw input is logged anywhere
 //! (counters only).
 //!
+//! Wake discipline: the owner parks in its thread runloop through
+//! [`RunloopWake`], so the tap source services input and OS disable
+//! notifications with no timed slice. Every sticky producer (runtime stop,
+//! fixture directive) stores its flag FIRST and signals the shared
+//! [`MainWakeSignal`] SECOND; the owner snapshots the generation FIRST and
+//! takes the flags/channel SECOND, then parks only when no work is pending.
+//! One coalesced [`HOST_EVENT_FALLBACK`] deadline exists only for host
+//! facts that deliver no runloop source (a silent tap disable and
+//! session/lock/Secure Input transitions); real events never reset or
+//! shorten it.
+//!
 //! Scoped eligibility (see [`crate::input_eligibility`]) gates AFTER
 //! suppression (consume-first, Windows parity): the owner attests fresh
 //! session/foreground/scope/topology facts outside the callback and
 //! publishes to one lock-free admission cache; the tap callback always
-//! consumes owned exact chords while interception is held. The input owner
-//! refuses each consumed hit owner-side without effects while the cache
-//! reads denied, and re-binds each scoped owned KeyDown to the grant at
-//! receipt (live SLPS must still name the attested NSWorkspace PID and the
-//! typed topology must still be known). Fullscreen, an empty Space, and an
+//! consumes owned exact chords while interception is held. Every scoped
+//! owned KeyDown takes ONE live receipt snapshot: the current global-release
+//! gate runs first (a cached grant can never authorize a hit after a
+//! lock/Secure Input transition, and a veto releases interception), then
+//! admission reuses a fresh grant or re-attests once from that same snapshot
+//! (no repeated session/Secure Input/frontmost reads) and re-binds its
+//! SLPS/topology legs. Unrelated and key-up edges read nothing. Refused hits
+//! drop owner-side without effects;
+//! a fresh grant still re-binds the live SLPS to the attested NSWorkspace
+//! PID and requires the typed topology to remain known. Fullscreen, an empty Space, and an
 //! absent or lagging AX focus do not deny an explicit command. Only the
 //! global lock / Secure Input / unknown-session release passes events
 //! untouched from inside the
@@ -71,13 +87,13 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::ProbeModifier;
 use crate::dev_selection::TileScope;
-use crate::ffi::{TapChordSpec, TapHit, TapPump, TapSource};
+use crate::ffi::{MainWakeSignal, RunloopWake, TapChordSpec, TapHit, TapPump, TapSource};
 use crate::input::cg_flag_bits;
 use crate::input_eligibility::{AdmissionCache, AdmissionRefusal, TopologyContextStore};
 use crate::input_match::TapKeyKind;
@@ -99,6 +115,17 @@ use crate::runtime_types::TileBinding;
 pub const CG_SHIFT_BIT: u64 = 0x0002_0000;
 /// `CGEventFlags` Alternate bit (matches [`cg_flag_bits`] mask space).
 pub const CG_ALT_BIT: u64 = 0x0008_0000;
+
+/// Coalesced fallback host-state check interval (at most 1 Hz). Real input
+/// and `TapDisabled*` notifications wake the owner through the tap's own
+/// runloop source, and every sticky producer signals the runloop wake; this
+/// deadline exists ONLY for host state that changes with no runloop source
+/// on the input thread: a silent CGEventTap disable
+/// (`CGEventTapIsEnabled` false with no notification, so no event can ever
+/// arrive to notice it) and session / lock / Secure Input transitions.
+/// It is never a poll cadence: unrelated native sources do not reset it,
+/// real events do not shorten it, and no other source's deadline folds in.
+pub const HOST_EVENT_FALLBACK: Duration = Duration::from_secs(1);
 
 /// The scoped-tile chord catalogue: 8 focus chords, 8 move
 /// chords (Shift arm), 8 grow chords (Alt arm, outwards), 8 shrink chords
@@ -297,39 +324,8 @@ fn creation_gate() -> Result<(), String> {
     }
 }
 
-/// Attest the one scoped input admission from cheap live reads OUTSIDE the
-/// callback and publish the typed verdict to `cache`. The caller never
-/// parks on a denial: denied foregrounds consume, and each hit refuses
-/// owner-side at the drain without effects.
-/// No AX, no SLS, no logging anywhere on this path.
-///
-/// The published owner PID is exactly the snapshot's NSWorkspace frontmost
-/// PID (0 when unreadable): the verdict and the cache grant share one
-/// foreground read, so a second read can never grant a PID the verdict did
-/// not check.
-fn attest_tile_admission(
-    scope: &TileScope,
-    cache: &AdmissionCache,
-    store: Option<&Arc<TopologyContextStore>>,
-    last_attest: &mut Option<Instant>,
-) {
-    if cache.is_unrestricted() {
-        return;
-    }
-    if let Some(last) = *last_attest
-        && last.elapsed() < crate::input_eligibility::ATTEST_CADENCE
-    {
-        return;
-    }
-    *last_attest = Some(Instant::now());
-    let snapshot = attest_live(scope, store);
-    let pid = snapshot.frontmost_pid.unwrap_or(0);
-    let verdict = crate::input_eligibility::attest_verdict(&snapshot);
-    cache.publish(verdict, pid);
-}
-
-/// Live SLPS front PID as a plain u32 (owner thread only; read for the
-/// attest snapshot and again at receipt-triage, never in the callback).
+/// Live SLPS front PID as a plain u32 (owner thread only; read inside the
+/// one receipt attest snapshot, never in the callback).
 fn live_slps_pid() -> Option<u32> {
     crate::ffi::slps_front_pid()
         .ok()
@@ -380,7 +376,7 @@ fn attest_live(
 /// passes. Secure Input / lock gating releases interception while gated
 /// and resumes narrowly when the ordinary unlocked state returns; every
 /// observed disable (timeout notification, user-input notification, or an
-/// enabled readback that disagrees with a Held pump turn) is a logged
+/// enabled readback that disagrees with a Held fallback turn) is a logged
 /// recoverable state — the same tap re-enables when it verifies, otherwise
 /// a fresh tap installs over the same chords — and only a hard creation
 /// denial refuses. Input admission gates AFTER suppression (consume-first:
@@ -527,6 +523,12 @@ pub struct TapTileFactory {
     /// or the source stopped (never triaged). Read with the consumed-refusal
     /// rows so every matched edge has exactly one terminal bucket.
     unhandled_edges: Arc<AtomicU64>,
+    /// Owned KeyDowns discarded because the current receipt snapshot hit
+    /// the global-release gate (lock/unknown session, Secure Input active,
+    /// lock screen, unusable frontmost). The edge was consumed and never
+    /// forwarded; the stop summary folds this into the ignored bucket so
+    /// the matched-edge partition stays exact.
+    gated_edges: Arc<AtomicU64>,
     /// Tile drag-preview Escape watch (`None` = unset: every non-drag
     /// caller): while the flag reads true, an otherwise-unmatched Escape
     /// KeyDown forwards unsuppressed on the escape channel so the client
@@ -536,6 +538,12 @@ pub struct TapTileFactory {
     /// [`TapTileFactory::with_drag_escape_watch`]; the tile drag route is
     /// the only production caller.
     drag_escape: DragEscapeWiring,
+    /// Shared runloop wake: installed by the owner thread's source and
+    /// signalled by every sticky producer (runtime stop through
+    /// [`InputSource::stop_wake`], fixture directives here) only AFTER its
+    /// flag is stored. Detached until install; a signal before install
+    /// stays visible through the generation.
+    wake: MainWakeSignal,
 }
 
 impl TapTileFactory {
@@ -553,6 +561,7 @@ impl TapTileFactory {
             gated_ms: Arc::new(AtomicU64::new(0)),
             consumed_refusals: Arc::new(ConsumedRefusalTally::new()),
             unhandled_edges: Arc::new(AtomicU64::new(0)),
+            gated_edges: Arc::new(AtomicU64::new(0)),
             stall_once_ms: 0,
             report: Arc::new(Mutex::new(crate::ffi::TapSourceReport {
                 matched: 0,
@@ -572,6 +581,7 @@ impl TapTileFactory {
             admission: Arc::new(AdmissionCache::new_scoped()),
             topology: None,
             drag_escape: None,
+            wake: MainWakeSignal::detached(),
         })
     }
 
@@ -661,7 +671,10 @@ impl TapTileFactory {
     /// the hold-to-release transition. `input-session`
     /// `--direct-disable-hold-ms` only; never production tile.
     pub fn set_direct_hold(&self, hold: bool) {
+        // Sticky flag FIRST, wake SECOND: the owner re-takes the flag after
+        // every park return, so a signal racing the store is never lost.
         self.direct_hold.store(hold, Ordering::SeqCst);
+        self.wake.signal();
     }
 
     /// Fixture-only EXPLICIT re-arm request (see field docs): the owner drops
@@ -672,6 +685,7 @@ impl TapTileFactory {
     /// leg fails closed.
     pub fn request_rearm(&self) {
         self.rearm_requested.store(true, Ordering::SeqCst);
+        self.wake.signal();
     }
 
     /// Fixture-only one-shot disable-once fault (see field docs): the owner
@@ -681,6 +695,7 @@ impl TapTileFactory {
     /// tile.
     pub fn request_disable_once(&self) {
         self.disable_once_fault.store(true, Ordering::SeqCst);
+        self.wake.signal();
     }
 
     /// Fresh-source epoch (see field docs): 0 until the first completed
@@ -744,6 +759,14 @@ impl TapTileFactory {
     pub fn unhandled_edges(&self) -> u64 {
         self.unhandled_edges.load(Ordering::SeqCst)
     }
+
+    /// Owned KeyDowns discarded by the current receipt gate (consumed but
+    /// never forwarded). The stop summary folds this into the ignored
+    /// bucket so matched edges still partition exactly.
+    #[must_use]
+    pub fn gated_edges(&self) -> u64 {
+        self.gated_edges.load(Ordering::SeqCst)
+    }
 }
 
 impl InputSourceFactory for TapTileFactory {
@@ -751,6 +774,12 @@ impl InputSourceFactory for TapTileFactory {
         // Gate BEFORE the tap install: never intercept while locked, unknown,
         // Secure Input active, or frontmost unreadable.
         creation_gate()?;
+        // Install the owner runloop wake before the tap can deliver: the
+        // shared signal already exists (the factory retained it), and a
+        // stop published before this point is still caught by the sticky
+        // `stop` check before the first park.
+        let wake = RunloopWake::install_with_signal(self.wake.clone())
+            .map_err(|cause| format!("input wake refused: {cause}"))?;
         let specs = tap_specs_for(self.modifier, &self.bindings);
         let (tx, rx) = mpsc::sync_channel::<TapHit>(64);
         let tap = if self.stall_once_ms > 0 {
@@ -765,6 +794,7 @@ impl InputSourceFactory for TapTileFactory {
         self.arm_drag_escape(&tap);
         Ok(Box::new(TapTileSource {
             tap,
+            wake,
             rx,
             specs,
             refusal: Arc::clone(&self.refusal),
@@ -772,6 +802,7 @@ impl InputSourceFactory for TapTileFactory {
             report: Arc::clone(&self.report),
             consumed_refusals: Arc::clone(&self.consumed_refusals),
             unhandled_edges: Arc::clone(&self.unhandled_edges),
+            gated_edges: Arc::clone(&self.gated_edges),
             carried: crate::ffi::TapSourceReport {
                 matched: 0,
                 suppressed: 0,
@@ -790,7 +821,8 @@ impl InputSourceFactory for TapTileFactory {
             scope: self.scope.clone(),
             admission: Arc::clone(&self.admission),
             topology: self.topology.clone(),
-            last_attest: None,
+            next_fallback: Instant::now() + HOST_EVENT_FALLBACK,
+            gate_since: None,
             was_ineligible: false,
             drag_escape: self.drag_escape.clone(),
         }))
@@ -803,6 +835,11 @@ impl InputSourceFactory for TapTileFactory {
 
 struct TapTileSource {
     tap: TapSource,
+    /// Thread-affine runloop wake (owner thread only): real tap events and
+    /// disable notifications return the park as a handled source, and every
+    /// sticky producer signals it. Installed once per owner and kept across
+    /// fresh tap guards.
+    wake: RunloopWake,
     rx: mpsc::Receiver<TapHit>,
     /// Same-chord specs for an EXPLICIT fresh re-arm (same chords and tap
     /// placement, new guard). Cloned at creation; never mutated.
@@ -825,7 +862,11 @@ struct TapTileSource {
     scope: TileScope,
     admission: Arc<AdmissionCache>,
     topology: Option<Arc<TopologyContextStore>>,
-    last_attest: Option<Instant>,
+    /// Next coalesced host fallback check (see [`HOST_EVENT_FALLBACK`]).
+    /// Fixed-rate: real events neither reset nor shorten it.
+    next_fallback: Instant,
+    /// Start of the current global-release interval (`gated_ms` accrual).
+    gate_since: Option<Instant>,
     /// True while the last loop observed the global release gate (lock
     /// screen, Secure Input, unknown session) with interception released.
     /// On return to the ordinary unlocked state the owner drops the old
@@ -844,6 +885,9 @@ struct TapTileSource {
     /// source's channel at stop) without owner-side triage. Exactly one
     /// shared total, readable after the owner retires.
     unhandled_edges: Arc<AtomicU64>,
+    /// Owned KeyDowns consumed and discarded by the receipt gate (see the
+    /// factory field); folded into the stop summary's ignored bucket.
+    gated_edges: Arc<AtomicU64>,
     /// Tile drag-preview Escape watch (cloned from the factory at
     /// creation; applied to every guard this owner installs, including
     /// fresh-guard recreations). `None` = unset.
@@ -868,24 +912,20 @@ pub(crate) fn consumed_hit_owned(
 }
 
 /// Admit a dequeued owned KeyDown (owner thread only, never the callback).
-/// The cached verdict comes first; a refusal here reads no native state.
-/// A fresh grant must still name the live SLPS foreground and the typed
-/// topology must still be known. The unrestricted fixture gate bypasses
-/// the bind; its posts carry a strict per-edge oracle.
+/// This is the cached-only helper used by unit seams: a fresh grant must
+/// still name the live SLPS foreground and the typed topology must still be
+/// known, and a denial reads no native state. Production receipt triage
+/// goes through [`crate::input_eligibility::receipt_admission`] with the
+/// live attest closure so an absent/stale grant is refreshed once. The
+/// unrestricted fixture gate bypasses the bind; its posts carry a strict
+/// per-edge oracle.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dequeue_admission(
     cache: &AdmissionCache,
     live_slps: impl FnOnce() -> Option<u32>,
     topology_known: impl FnOnce() -> bool,
 ) -> Result<(), AdmissionRefusal> {
-    cache.verdict()?;
-    if cache.is_unrestricted() {
-        return Ok(());
-    }
-    crate::input_eligibility::receipt_grant_verdict(
-        cache.owner_pid(),
-        live_slps(),
-        topology_known(),
-    )
+    crate::input_eligibility::receipt_admission(cache, || {}, live_slps, topology_known)
 }
 
 /// Pure channel-drain mapping for one received hit (no OS touch, no
@@ -966,6 +1006,9 @@ pub(crate) fn accumulate_tap_report(
 /// (a suppression decision, not a terminal destination). `dispatched`
 /// counts edges accepted by the engine control lane; downstream job
 /// invalidation at shutdown is action accounting, not lost tap edges.
+/// `ignored` includes owned chord downs the receipt gate discarded while
+/// interception was released (the engine never saw them, so they cannot
+/// appear in the input owner's own ignored counter).
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TapEdgeTally {
@@ -1035,6 +1078,24 @@ impl TapTileSource {
         let enabled = self.tap.is_tap_direct_enabled();
         self.direct_enabled
             .store(u64::from(enabled), Ordering::SeqCst);
+    }
+
+    /// Enter a global-release interval: release interception, start the
+    /// `gated_ms` accrual once, and remember to install a fresh guard when
+    /// the ordinary unlocked state returns.
+    fn release_for_gate(&mut self) {
+        self.tap.set_enabled(false);
+        self.gate_since.get_or_insert_with(Instant::now);
+        self.was_ineligible = true;
+    }
+
+    /// Finish the global-release interval and accrue its real elapsed
+    /// duration (no timed-slice approximation).
+    fn finish_gate_interval(&mut self) {
+        if let Some(since) = self.gate_since.take() {
+            let elapsed = since.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            self.gated_ms.fetch_add(elapsed, Ordering::SeqCst);
+        }
     }
 
     fn note_refusal(&self, reason: String) {
@@ -1213,6 +1274,11 @@ impl Drop for TapTileSource {
 impl InputSource for TapTileSource {
     fn next(&mut self, stop: &AtomicBool) -> Option<RawKeyEvent> {
         loop {
+            // Causal snapshot FIRST: every producer stores its sticky flag
+            // or channel hit BEFORE signalling, so a signal landing after
+            // this read makes the park below return without sleeping, and a
+            // hit already queued is drained before any wait.
+            let seen = self.wake.generation();
             if stop.load(Ordering::SeqCst) {
                 return None;
             }
@@ -1230,10 +1296,10 @@ impl InputSource for TapTileSource {
             // Fixture-only one-shot disable-once fault (`--disable-once`
             // only; the flag stays false in every production run, so
             // production behavior below is unchanged): disable the tap
-            // directly ONCE with no fixture hold, then keep pumping so the
+            // directly ONCE with no fixture hold, then keep servicing so the
             // tap recovers automatically through whichever path the OS takes
-            // (notification or readback-only); the leg reports the actual
-            // kind from the counters.
+            // (notification or fallback readback-only); the leg reports the
+            // actual kind from the counters.
             if self.disable_once_fault.swap(false, Ordering::SeqCst) {
                 self.tap.set_tap_direct_enabled(false);
                 self.publish_direct_enabled();
@@ -1242,14 +1308,16 @@ impl InputSource for TapTileSource {
             // `--direct-disable-hold-ms` only; the flag stays false in every
             // production run, so production behavior below is unchanged):
             // while held, the owner parks the tap directly OS-disabled and
-            // publishes the actual `CGEventTapIsEnabled` readback instead
-            // of pumping; the hold-to-release transition does a single
-            // direct re-enable, then the standard pump resumes.
+            // publishes the actual `CGEventTapIsEnabled` readback instead of
+            // recovering; the hold-to-release transition does a single
+            // direct re-enable, then ordinary servicing resumes. The
+            // fixture signals the same wake on release, so the deliberate
+            // hold owes no periodic deadline of its own.
             if self.direct_hold.load(Ordering::SeqCst) {
                 self.tap.set_tap_direct_enabled(false);
                 self.publish_direct_enabled();
                 self.holding_direct = true;
-                std::thread::park_timeout(std::time::Duration::from_millis(50));
+                let _ = self.wake.park(seen, None);
                 continue;
             }
             if self.holding_direct {
@@ -1257,87 +1325,45 @@ impl InputSource for TapTileSource {
                 self.publish_direct_enabled();
                 self.holding_direct = false;
             }
-            // Gated (lock screen, Secure Input, unknown session):
-            // interception releases until the ordinary unlocked state
-            // returns. Bounded park slices keep stop latency finite; the
-            // shutdown `unpark` wakes a parked slice early.
-            if let Some(_reason) = live_gate() {
-                self.tap.set_enabled(false);
-                std::thread::park_timeout(std::time::Duration::from_millis(50));
-                self.gated_ms.fetch_add(50, Ordering::SeqCst);
-                self.was_ineligible = true;
-                continue;
-            }
-            // Input admission AFTER suppression (consume-first): refresh
-            // the one cache from cheap live reads plus a plain typed
-            // topology read (cadence-throttled; unknown/stale denies) but
-            // never park or release here — out-of-scope, unknown topology,
-            // Secure Input, and foreground disagreement may consume and
-            // then refuse owner-side below. A known empty Space and an
-            // absent/lagging AX focus never deny an armed chord. Only the
-            // global gate above releases interception. No AX runs here.
-            attest_tile_admission(
-                &self.scope,
-                &self.admission,
-                self.topology.as_ref(),
-                &mut self.last_attest,
-            );
+            // Global release interval (lock screen, Secure Input, unknown
+            // session): interception stays released and nothing forwards
+            // until the coalesced fallback observes the ordinary unlocked
+            // state and a fresh guard installs. The release itself was
+            // entered through a notification or the same fallback.
             if self.was_ineligible {
-                self.was_ineligible = false;
-                if let Err(reason) = self.recreate_on_return_to_held() {
-                    let _ = reason;
-                    return None;
-                }
-                continue;
-            }
-            self.tap.set_enabled(true);
-            match self.tap.pump(20) {
-                TapPump::Held => {
-                    // Production owner-side health on every bounded pump
-                    // turn: the OS can leave a tap directly disabled with NO
-                    // notification (measured live: disable_kind=0 with
-                    // reenables=0, later tap_is_enabled=false with frozen
-                    // counters — `pump` then returns Held forever). A Held
-                    // turn that is not actually enabled recovers here with
-                    // its own unnotified-disabled counter (never the timeout
-                    // count), except under the EXPLICIT fixture hold, which
-                    // owns its deliberate disabled observation and release
-                    // (production never sets it, so the bypass is
-                    // structurally fixture-only).
-                    let held = fixture_hold_active(
-                        self.direct_hold.load(Ordering::SeqCst),
-                        self.holding_direct,
-                    );
-                    match unnotified_disable_action(self.tap.is_tap_direct_enabled(), held) {
-                        None => {}
-                        Some(DisableAction::ReenableSameTap) => {
-                            if let Err(reason) =
-                                self.recover_disabled("enabled-readback-only", true)
-                            {
-                                self.note_refusal(reason);
-                                self.publish_report();
-                                eprintln!(
-                                    "tiler-macos tile-tap: enabled-readback-only recovery refused; ending truthfully"
-                                );
-                                return None;
-                            }
-                            continue;
+                if Instant::now() >= self.next_fallback {
+                    self.next_fallback = Instant::now() + HOST_EVENT_FALLBACK;
+                    if live_gate().is_none() {
+                        self.finish_gate_interval();
+                        if let Err(_reason) = self.recreate_on_return_to_held() {
+                            return None;
                         }
-                        Some(_) => {
-                            unreachable!("readback-only recovery re-enables the same tap first")
-                        }
+                        continue;
                     }
                 }
+                let _ = self.wake.park(seen, Some(self.next_fallback));
+                continue;
+            }
+            // Notification-driven disable (immediate fast path): the tap
+            // callback stored the disable kind on the runloop turn that
+            // delivered the notification, and the handled source returned
+            // this park. Each kind keeps its existing terminal counter and
+            // recovery.
+            match self.tap.take_disable() {
+                TapPump::Held => {}
                 TapPump::TimeoutRecovered => {
-                    // Same-tap re-enable verified by the pump (counted in
-                    // the report). Static tokens and counts only.
+                    // Same-tap re-enable verified by the disable reader
+                    // (counted in the report). Static tokens and counts
+                    // only.
                     let counts = accumulate_tap_report(self.carried, self.tap.report());
+                    self.publish_report();
                     eprintln!(
                         "tiler-macos tile-tap: disabled by timeout; same-tap re-enable verified (reenables_after_timeout={} user_disables={} unnotified_disables={})",
                         counts.reenables_after_timeout,
                         counts.user_disables,
                         counts.unnotified_disables,
                     );
+                    continue;
                 }
                 TapPump::NeedsRecreate => {
                     // The same-tap re-enable did not verify: install a FRESH
@@ -1390,9 +1416,7 @@ impl InputSource for TapTileSource {
                         }
                     }
                     if live_gate().is_some() {
-                        self.tap.set_enabled(false);
-                        std::thread::park_timeout(std::time::Duration::from_millis(50));
-                        self.gated_ms.fetch_add(50, Ordering::SeqCst);
+                        self.release_for_gate();
                         continue;
                     }
                     if let Err(reason) = self.recover_disabled("user-input", false) {
@@ -1406,14 +1430,52 @@ impl InputSource for TapTileSource {
                     continue;
                 }
             }
-            // Publish per slice so the fault-injection leg observes the
-            // timeout re-enable mid-run (terminal evidence lands on drop).
-            // The DIRECT state readback rides along read-only (no scope
-            // writes on the production path).
-            self.publish_report();
-            self.publish_direct_enabled();
-            if stop.load(Ordering::SeqCst) {
-                return None;
+            // One coalesced fallback check per HOST_EVENT_FALLBACK turn, and
+            // only for host state that delivers no runloop source: session /
+            // lock / Secure Input transitions and a silent CGEventTap
+            // disable (no notification means no tap event can ever arrive
+            // to notice it). Real input and notifications returned above
+            // without moving this deadline, so this is not a poll cadence.
+            let now = Instant::now();
+            if now >= self.next_fallback {
+                self.next_fallback = now + HOST_EVENT_FALLBACK;
+                if let Some(_reason) = live_gate() {
+                    self.release_for_gate();
+                    continue;
+                }
+                // Silent-disable recovery: one actual enabled readback per
+                // fallback turn, counted under `unnotified_disables` when it
+                // recovers (never as a timeout). The fixture hold bypass is
+                // structural: production never sets it, and the hold path
+                // returned before this check.
+                let held = fixture_hold_active(
+                    self.direct_hold.load(Ordering::SeqCst),
+                    self.holding_direct,
+                );
+                let direct_enabled = self.tap.is_tap_direct_enabled();
+                self.direct_enabled
+                    .store(u64::from(direct_enabled), Ordering::SeqCst);
+                match unnotified_disable_action(direct_enabled, held) {
+                    None => {}
+                    Some(DisableAction::ReenableSameTap) => {
+                        if let Err(reason) = self.recover_disabled("enabled-readback-only", true) {
+                            self.note_refusal(reason);
+                            self.publish_report();
+                            eprintln!(
+                                "tiler-macos tile-tap: enabled-readback-only recovery refused; ending truthfully"
+                            );
+                            return None;
+                        }
+                        continue;
+                    }
+                    Some(_) => {
+                        unreachable!("readback-only recovery re-enables the same tap first")
+                    }
+                }
+                // No idle admission attest: a scoped owned KeyDown with an
+                // absent or stale grant re-attests once at receipt.
+                self.publish_report();
+                continue;
             }
             match self.rx.try_recv() {
                 Ok(hit) => {
@@ -1421,24 +1483,78 @@ impl InputSource for TapTileSource {
                     // the one admission cache; ups and unowned downs forward
                     // unchanged, while an owned down with a refusal drops
                     // here without effects (see `drain_received_hit`).
+                    // Owned chord downs take ONE live snapshot: the current
+                    // global-release gate runs before any cached grant, and
+                    // that same snapshot then feeds admission (a fresh grant
+                    // is reused; an absent/stale one attests and re-binds
+                    // without repeating the session/Secure Input/frontmost
+                    // reads). Key-ups and unowned keys read no OS state.
+                    let owned_down =
+                        hit.down && consumed_hit_owned(&self.specs, hit.key_code, hit.flags);
+                    // The unrestricted fixture gate never consults a cached
+                    // grant, so it keeps its per-edge oracle without extra
+                    // OS reads; product scoped admission always snapshots.
+                    let snapshot = (owned_down && !self.admission.is_unrestricted())
+                        .then(|| attest_live(&self.scope, self.topology.as_ref()));
+                    if let Some(snapshot) = &snapshot
+                        && crate::input_eligibility::receipt_gate(snapshot).is_some()
+                    {
+                        // A grant from before the global-release
+                        // transition never authorizes this hit: release
+                        // interception, count the consumed edge as
+                        // ignored, and recreate on the fallback return.
+                        self.release_for_gate();
+                        self.gated_edges.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
                     match drain_received_hit(&self.specs, &hit, || {
-                        dequeue_admission(&self.admission, live_slps_pid, || {
-                            self.topology.as_ref().is_some_and(|store| store.known())
-                        })
+                        match snapshot.as_ref() {
+                            Some(snapshot) => {
+                                crate::input_eligibility::receipt_admission_from_snapshot(
+                                    &self.admission,
+                                    snapshot,
+                                )
+                            }
+                            // Only the unrestricted fixture gate reaches
+                            // admission without a snapshot (`admit` runs
+                            // exactly for an owned down); it publishes no
+                            // grant to authorize and never reads OS state.
+                            None => self.admission.verdict(),
+                        }
                     }) {
-                        Ok(event) => return Some(event),
+                        Ok(event) => {
+                            // Report per delivered edge so the fixture
+                            // observes counters mid-run; terminal evidence
+                            // lands on drop.
+                            self.publish_report();
+                            return Some(event);
+                        }
                         Err(reason) => {
                             self.note_consumed_refusal(reason);
                             continue;
                         }
                     }
                 }
-                Err(_) => {
-                    // No hit this slice: pump again (the pump bound caps
-                    // stop latency; never a busy spin without the slice).
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // No sender can ever deliver again (owner teardown):
+                    // exit rather than park on a dead channel.
+                    return None;
                 }
             }
+            self.publish_report();
+            // One park with one deadline: the coalesced fallback. Native
+            // input, disable notifications, fixture directives, and stop
+            // all return it immediately; sticky flags remain the truth.
+            let _ = self.wake.park(seen, Some(self.next_fallback));
         }
+    }
+
+    /// The owner parks in the host runloop, so runtime stop must signal the
+    /// same runloop wake after storing the sticky flag (an `unpark` alone
+    /// cannot return that park).
+    fn stop_wake(&self) -> Option<MainWakeSignal> {
+        Some(self.wake.signal_handle())
     }
 }
 

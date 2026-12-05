@@ -1603,6 +1603,16 @@ pub struct ScopedAxBackend {
     border: Option<Arc<crate::border_runtime::BorderFactsStore>>,
     #[cfg(target_os = "macos")]
     observer: Option<crate::ffi::Phase1Observer>,
+    /// Owning worker's runloop signal, attached before the first poll. The
+    /// observer callback pokes it after its sticky notification bump, so a
+    /// parked owner services the source without a pump slice.
+    #[cfg(target_os = "macos")]
+    worker_wake: Option<crate::ffi::MainWakeSignal>,
+    /// Absolute retry instant after a failed observer registration; the
+    /// worker parks until it (or an explicit wake) instead of sampling a
+    /// slice. Cleared on successful registration.
+    #[cfg(target_os = "macos")]
+    observer_retry_at: Option<std::time::Instant>,
     /// Monotonic origin for the missed-notification backstop clock (set on
     /// first poll entry; millisecond offsets stay on this owner thread).
     #[cfg(target_os = "macos")]
@@ -1648,6 +1658,10 @@ impl ScopedAxBackend {
             hook: None,
             #[cfg(target_os = "macos")]
             observer: None,
+            #[cfg(target_os = "macos")]
+            worker_wake: None,
+            #[cfg(target_os = "macos")]
+            observer_retry_at: None,
             #[cfg(target_os = "macos")]
             backstop_origin: None,
             #[cfg(target_os = "macos")]
@@ -1838,6 +1852,28 @@ impl AxBackend for ScopedAxBackend {
         }
     }
 
+    fn attach_worker_wake(&mut self, wake: crate::ffi::MainWakeSignal) {
+        #[cfg(target_os = "macos")]
+        {
+            self.worker_wake = Some(wake);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = wake;
+        }
+    }
+
+    fn next_poll_deadline(&self) -> Option<std::time::Instant> {
+        #[cfg(target_os = "macos")]
+        {
+            self.next_poll_deadline_native()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     fn dispatch_focus(&mut self, cmd: &FocusCommand) -> AxCompletion {
         #[cfg(target_os = "macos")]
         {
@@ -1926,11 +1962,6 @@ mod native {
     fn messaging_secs() -> f32 {
         AX_CALL_TIMEOUT.as_secs_f32().max(0.5)
     }
-
-    /// Bound for one scoped observer pump slice (mirrors the Phase 1
-    /// backend): wake-driven delivery still applies (notifications interrupt
-    /// the slice); the bound only caps command/stop latency.
-    const NATIVE_PUMP_SLICE: std::time::Duration = std::time::Duration::from_millis(20);
 
     impl super::ScopedAxBackend {
         pub(super) fn snapshot_scoped_native(
@@ -2169,9 +2200,14 @@ mod native {
             // (thread-affine). Creation failure reports honestly (fail
             // closed) rather than claiming an empty stream.
             if self.observer.is_none() {
-                match crate::ffi::Phase1Observer::create(self.pid as i32, messaging_secs()) {
+                match crate::ffi::Phase1Observer::create(
+                    self.pid as i32,
+                    messaging_secs(),
+                    self.worker_wake.clone(),
+                ) {
                     Ok(observer) => {
                         self.observer = Some(observer);
+                        self.observer_retry_at = None;
                         // Initial sync regardless of notification: static
                         // window sets need subscriptions now, not on the
                         // next app-level event (which may never come). The
@@ -2222,19 +2258,25 @@ mod native {
                     Err(reason) => {
                         // Creation failure reports honestly (fail closed)
                         // rather than claiming an empty stream, and still
-                        // consumes the bump - no stacking; the backstop
-                        // retries on its cadence and a new bump rereads.
+                        // consumes the bump - no stacking. The retry is a
+                        // real absolute recovery deadline (parked until),
+                        // never a pump cadence, and a new generation bump
+                        // may reread sooner.
                         self.reread_seen_generation = Some(seen);
+                        self.observer_retry_at =
+                            Some(std::time::Instant::now() + super::SCOPED_BACKSTOP_INTERVAL);
                         return Some(Err(reason));
                     }
                 }
             }
             let observer = self.observer.as_mut().expect("created above");
-            observer.pump(NATIVE_PUMP_SLICE);
+            // Notifications are delivered while this owner parks in its
+            // runloop; the callback poked that wake after bumping the
+            // sticky count. No source pump happens here.
+            let notified = observer.take_notified() > 0;
             if stop.load(Ordering::SeqCst) {
                 return None;
             }
-            let notified = observer.take_notified() > 0;
             // Observer notifications trigger rereads (the notification
             // itself carries no window data, only the wake to re-read); a
             // consumed invalidation bump rereads too - a changed topology
@@ -2305,6 +2347,31 @@ mod native {
             }
             self.note_backstop_read(now_ms, result.is_err());
             Some(result)
+        }
+
+        /// Absolute instant of the next poll this backend needs without any
+        /// external event. Observer-registration failure parks until its
+        /// honest recovery instant; a registered observer parks until the
+        /// genuine silent-source backstop deadline (last completed read or
+        /// failure plus one interval). No context or no completed attempt
+        /// means nothing to backstop: the next poll is event-driven only.
+        pub(super) fn next_poll_deadline_native(&self) -> Option<std::time::Instant> {
+            if self.observer.is_none() {
+                return self.observer_retry_at;
+            }
+            let hook = self.hook.as_ref()?;
+            hook.cell.load()?;
+            let origin = self.backstop_origin?;
+            let last_ms = match (self.backstop_last_read_ms, self.backstop_last_failure_ms) {
+                (None, None) => return None,
+                (Some(read), None) => read,
+                (None, Some(failed)) | (Some(_), Some(failed)) => failed,
+            };
+            Some(
+                origin
+                    + std::time::Duration::from_millis(last_ms)
+                    + super::SCOPED_BACKSTOP_INTERVAL,
+            )
         }
 
         /// Record one completed poll reread for the backstop clock: success

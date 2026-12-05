@@ -605,8 +605,8 @@ fn cleanup_failed_start(
         guard.stop_input.store(true, Ordering::SeqCst);
         guard.input_thread.clone()
     };
-    if let Some(thread) = input_thread {
-        thread.unpark();
+    if let Some(owner) = input_thread {
+        owner.wake();
     }
     inbox.close_and_drain();
     inbox.wake_all();
@@ -1064,7 +1064,14 @@ impl RuntimeHandle {
             // owning worker stamps it into its snapshots — so there is no
             // incorporable truth to count here. The mark only fences
             // in-flight replies; the next snapshot-carrying job converges.
+            // Clock first: its optional pending-selection wake coalesces
+            // with the explicit frontmost wake below.
             invalidate_clock(&self.shared);
+            // Sticky evidence committed above; wake parked per-app owners
+            // second so each re-reads and re-stamps the new frontmost
+            // without waiting for an unrelated native event.
+            let cell = lock_shared(&self.shared).native_cell.clone();
+            cell.wake_workers();
             emit(&self.shared, 0, 0, 0, "focus", "evidence-updated", 0);
         }
     }
@@ -1549,10 +1556,11 @@ impl RuntimeHandle {
     /// Protocol: flush (the engine dispatches everything submitted so far,
     /// fixing the slot watermark), then wait for a worker mark drained
     /// through it (the batch is accounted, its attempts were made ahead of
-    /// the mark), then flush (the engine processes those tails), then wait
-    /// for a second mark from a later pass (when its attempt count matches
-    /// the first and nothing is retained, the post-flush pass proved
-    /// quiescent). A
+    /// the mark), then flush (the engine processes those tails), request one
+    /// explicit owner pass (the worker parks event-driven, so no polling
+    /// cadence exists to produce it), then wait for a second mark from that
+    /// pass (when its attempt count matches the first and nothing is
+    /// retained, the post-flush pass proved quiescent). A
     /// terminal (pre-exit) mark short-circuits the second wait: one barrier
     /// after it settles the lifetime, including when the worker parked in
     /// teardown before the baseline was read. Repeats while new work
@@ -1637,17 +1645,23 @@ impl RuntimeHandle {
         generation: u64,
         deadline: Instant,
     ) -> bool {
-        frames.arm_drain_mark();
         let target = frames.current_rev();
+        // Snapshot the mark sequence BEFORE arming (arming pokes the owner):
+        // a fast owner could otherwise record its eligible first mark
+        // between the wake and this baseline, park, and leave the wait below
+        // with no later mark to observe.
+        let baseline = frames.mark_seq();
+        frames.arm_drain_mark();
         // A terminal mark recorded before the baseline still settles: the
         // worker parked in teardown before this round started, so no second
         // mark will ever come. A slot has at most one teardown, so a
-        // terminal mark is never stale.
+        // terminal mark is never stale. Check after the baseline snapshot so
+        // one landing in between is reported here instead of being skipped
+        // by `wait_drain`'s sequence comparison.
         if frames.terminal_mark(generation, target).is_some() {
             return self.flush(deadline.saturating_duration_since(Instant::now()));
         }
-        let baseline = frames.mark_seq();
-        let Some((seq, first)) = frames.wait_drain(baseline, generation, target, deadline) else {
+        let Some((_, first)) = frames.wait_drain(baseline, generation, target, deadline) else {
             return false;
         };
         // A terminal mark ends the lifetime: its attempts predate it, so one
@@ -1660,7 +1674,21 @@ impl RuntimeHandle {
         if !self.flush(deadline.saturating_duration_since(Instant::now())) {
             return false;
         }
-        match frames.wait_drain(seq, generation, target, deadline) {
+        // The owner may have parked immediately after the first mark: no
+        // source exists to drive a second pass now that the worker is
+        // event-driven. Take a fresh baseline first so a mark recorded
+        // before this flush can never masquerade as the post-flush proof,
+        // then request exactly one fresh pass: the quiescence proof is
+        // causal, never a former polling cadence.
+        let second_baseline = frames.mark_seq();
+        // Recheck the baseline-independent terminal mark AFTER the snapshot:
+        // a teardown racing this point is then either reported here (recorded
+        // before the snapshot) or by the wait below (recorded after it).
+        if frames.terminal_mark(generation, target).is_some() {
+            return self.flush(deadline.saturating_duration_since(Instant::now()));
+        }
+        frames.request_owner_pass_for_test();
+        match frames.wait_drain(second_baseline, generation, target, deadline) {
             Some((_, second)) if second.terminal => {
                 self.flush(deadline.saturating_duration_since(Instant::now()))
             }
@@ -2201,8 +2229,8 @@ impl RuntimeHandle {
         }
         emit(&self.shared, 0, 0, 0, "shutdown", "stop-signalled", 0);
         // Wake parked owners without holding the shared lock.
-        if let Some(thread) = lock_shared(&self.shared).input_thread.clone() {
-            thread.unpark();
+        if let Some(owner) = lock_shared(&self.shared).input_thread.clone() {
+            owner.wake();
         }
         self.inbox.wake_all();
 
@@ -2405,8 +2433,8 @@ impl Drop for RuntimeHandle {
         // Disconnect the logger so it drains and exits; dropping a clone of
         // a borrowed handle never reaches here.
         drop(log_tx);
-        if let Some(thread) = input_thread {
-            thread.unpark();
+        if let Some(owner) = input_thread {
+            owner.wake();
         }
         self.inbox.wake_all();
     }

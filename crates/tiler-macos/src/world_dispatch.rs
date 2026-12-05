@@ -4323,7 +4323,7 @@ fn deferred_refusal_token(reason: FocusNoCallReason) -> &'static str {
 /// supersession): replaces any older pending intent naming another
 /// operation.
 fn bind_deferred_selection_focus(shared: &Arc<Mutex<Shared>>, deferred: &DeferredSelectionFocus) {
-    {
+    let cell = {
         let mut guard = lock_shared(shared);
         if guard
             .selection_focus_pending
@@ -4335,13 +4335,16 @@ fn bind_deferred_selection_focus(shared: &Arc<Mutex<Shared>>, deferred: &Deferre
             emit(shared, 0, 0, 0, "focus", "superseded-deferred", 1);
             let mut guard = lock_shared(shared);
             guard.selection_focus_pending = Some(deferred.clone());
-            drop(guard);
+            guard.native_cell.clone()
         } else {
             guard.selection_focus_pending = Some(deferred.clone());
-            drop(guard);
+            guard.native_cell.clone()
         }
-        emit(shared, 0, 0, 0, "focus", "deferred-bound", 1);
-    }
+    };
+    // Sticky intent committed above; wake parked owners second so the new
+    // arrival-capture key is attempted without an unrelated native event.
+    cell.wake_workers();
+    emit(shared, 0, 0, 0, "focus", "deferred-bound", 1);
 }
 
 /// Whether one retained arrival capture is current for the named request
@@ -17725,7 +17728,7 @@ mod tests {
                 .frames,
         );
         let stop = std::sync::atomic::AtomicBool::new(false);
-        match frames.wait_batch_or_quiet(&stop, std::time::Duration::ZERO) {
+        match frames.take_batch_or_quiet(&stop) {
             crate::runtime_thread::FrameWait::Batch(_, cmds) => cmds
                 .into_iter()
                 .map(|cmd| (cmd.window, cmd.operation))

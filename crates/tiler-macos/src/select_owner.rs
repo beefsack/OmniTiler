@@ -63,6 +63,10 @@ pub struct SelectJob {
     /// (`None` on lanes that have no runtime owner: the detached route then
     /// refuses instead of guessing). Carried across the serialized owner.
     pub(crate) membership: Option<crate::detached_membership::MembershipProbe>,
+    /// Per-job settle latch. Once a trailing create arms the Dock MC-exit
+    /// gate, that gate also attaches its native runloop wake here, so the
+    /// existing cancellation path below (`latch.cancel()`) pokes the exit
+    /// wait immediately as well as the settlement condvar.
     pub latch: Arc<SpaceSelectLatch>,
     pub wake: SpaceSelectWake,
     pub cancel: Arc<AtomicBool>,
@@ -544,9 +548,10 @@ impl SelectHandoff {
     /// Flag every queued and inflight job cancelled and pulse their settle
     /// latches, then wake the owner. The lane stays busy until each job's
     /// terminal completion: a cancelled pending job is still taken by the
-    /// owner and completed without actuation, and an inflight job settles
-    /// promptly through its latch. Returns whether anything was queued or
-    /// inflight.
+    /// owner and completed without actuation, an inflight settlement
+    /// returns through its latch, and an inflight Dock MC-exit wait returns
+    /// through the same latch's attached runloop wake. Returns whether
+    /// anything was queued or inflight.
     fn cancel(&self) -> bool {
         let lane = self.lane.lock().unwrap_or_else(|e| e.into_inner());
         let had = lane.pending.is_some() || lane.inflight.is_some();

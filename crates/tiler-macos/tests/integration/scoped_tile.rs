@@ -15,7 +15,7 @@ use std::sync::{
 use std::time::Duration;
 
 use tiler_macos::config::ProbeModifier;
-use tiler_macos::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
+use tiler_macos::ffi::{DisplayRect, MainWakeSignal, NsDisplay, SlsDisplayRow};
 use tiler_macos::input::cg_flag_bits;
 use tiler_macos::input_match::TapKeyKind;
 use tiler_macos::runtime::{
@@ -45,6 +45,10 @@ const WAIT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct ScriptedHost {
     state: Mutex<HostState>,
+    /// Owner-worker runloop wakes registered at backend creation. Every
+    /// scripted mutation pokes the affected owner explicitly: the worker
+    /// parks event-driven and never samples a poll cadence.
+    wakes: Mutex<BTreeMap<u32, MainWakeSignal>>,
 }
 
 #[derive(Default)]
@@ -67,77 +71,108 @@ impl ScriptedHost {
         Self::default()
     }
 
+    fn attach_worker_wake(&self, pid: u32, wake: MainWakeSignal) {
+        self.wakes.lock().expect("mutex").insert(pid, wake);
+    }
+
+    /// Sticky host mutation committed: poke the affected owner so it
+    /// observes the new epoch without a polling cadence.
+    fn wake_owner(&self, pid: u32) {
+        let wake = self.wakes.lock().expect("mutex").get(&pid).cloned();
+        if let Some(wake) = wake {
+            wake.signal();
+        }
+    }
+
     fn add_window(&self, pid: u32, window: ObservedWindow, spaces: &[u64]) {
-        let mut state = self.state.lock().expect("mutex");
-        state.windows.entry(pid).or_default().push(HostWindow {
-            window,
-            spaces: spaces.to_vec(),
-        });
-        bump_epoch(&mut state, pid);
+        {
+            let mut state = self.state.lock().expect("mutex");
+            state.windows.entry(pid).or_default().push(HostWindow {
+                window,
+                spaces: spaces.to_vec(),
+            });
+            bump_epoch(&mut state, pid);
+        }
+        self.wake_owner(pid);
     }
 
     fn remove_window(&self, pid: u32, wid: u32) {
-        let mut state = self.state.lock().expect("mutex");
-        if let Some(windows) = state.windows.get_mut(&pid) {
-            windows.retain(|row| row.window.wid != wid);
+        {
+            let mut state = self.state.lock().expect("mutex");
+            if let Some(windows) = state.windows.get_mut(&pid) {
+                windows.retain(|row| row.window.wid != wid);
+            }
+            if state.focus.get(&pid) == Some(&wid) {
+                state.focus.remove(&pid);
+            }
+            bump_epoch(&mut state, pid);
         }
-        if state.focus.get(&pid) == Some(&wid) {
-            state.focus.remove(&pid);
-        }
-        bump_epoch(&mut state, pid);
+        self.wake_owner(pid);
     }
 
     /// Replace this app's whole inventory (an app-side frame/membership
     /// change) and wake its owner exactly once.
     fn set_windows(&self, pid: u32, rows: Vec<(ObservedWindow, Vec<u64>)>) {
-        let mut state = self.state.lock().expect("mutex");
-        let windows: Vec<HostWindow> = rows
-            .into_iter()
-            .map(|(window, spaces)| HostWindow { window, spaces })
-            .collect();
-        let focused = state.focus.get(&pid).copied();
-        if focused.is_some_and(|wid| !windows.iter().any(|row| row.window.wid == wid)) {
-            state.focus.remove(&pid);
+        {
+            let mut state = self.state.lock().expect("mutex");
+            let windows: Vec<HostWindow> = rows
+                .into_iter()
+                .map(|(window, spaces)| HostWindow { window, spaces })
+                .collect();
+            let focused = state.focus.get(&pid).copied();
+            if focused.is_some_and(|wid| !windows.iter().any(|row| row.window.wid == wid)) {
+                state.focus.remove(&pid);
+            }
+            state.windows.insert(pid, windows);
+            bump_epoch(&mut state, pid);
         }
-        state.windows.insert(pid, windows);
-        bump_epoch(&mut state, pid);
+        self.wake_owner(pid);
     }
 
     /// An exogenous native move: the app's own frame changes without any
     /// tile write, so the next owner read reports exactly this rect.
     fn set_window_rect(&self, pid: u32, wid: u32, rect: (i32, i32, i32, i32)) {
-        let mut state = self.state.lock().expect("mutex");
-        let row = state
-            .windows
-            .get_mut(&pid)
-            .and_then(|windows| windows.iter_mut().find(|row| row.window.wid == wid))
-            .unwrap_or_else(|| panic!("scripted window {pid}_{wid} is not hosted"));
-        row.window.x = rect.0;
-        row.window.y = rect.1;
-        row.window.w = rect.2;
-        row.window.h = rect.3;
-        bump_epoch(&mut state, pid);
+        {
+            let mut state = self.state.lock().expect("mutex");
+            let row = state
+                .windows
+                .get_mut(&pid)
+                .and_then(|windows| windows.iter_mut().find(|row| row.window.wid == wid))
+                .unwrap_or_else(|| panic!("scripted window {pid}_{wid} is not hosted"));
+            row.window.x = rect.0;
+            row.window.y = rect.1;
+            row.window.w = rect.2;
+            row.window.h = rect.3;
+            bump_epoch(&mut state, pid);
+        }
+        self.wake_owner(pid);
     }
 
     fn set_focus(&self, pid: u32, wid: Option<u32>) {
-        let mut state = self.state.lock().expect("mutex");
-        match wid {
-            Some(wid) => {
-                state.focus.insert(pid, wid);
+        {
+            let mut state = self.state.lock().expect("mutex");
+            match wid {
+                Some(wid) => {
+                    state.focus.insert(pid, wid);
+                }
+                None => {
+                    state.focus.remove(&pid);
+                }
             }
-            None => {
-                state.focus.remove(&pid);
-            }
+            bump_epoch(&mut state, pid);
         }
-        bump_epoch(&mut state, pid);
+        self.wake_owner(pid);
     }
 
     /// Wake one owner for an ordinary poll whose world did not change. An
     /// equal snapshot without frame feedback must deduplicate, never
     /// republish.
     fn bump(&self, pid: u32) {
-        let mut state = self.state.lock().expect("mutex");
-        bump_epoch(&mut state, pid);
+        {
+            let mut state = self.state.lock().expect("mutex");
+            bump_epoch(&mut state, pid);
+        }
+        self.wake_owner(pid);
     }
 
     /// Geometry the host actually holds (the native truth a later read
@@ -418,6 +453,12 @@ impl AxBackend for FakeBackend {
         Ok(snapshot)
     }
 
+    fn attach_worker_wake(&mut self, wake: MainWakeSignal) {
+        if let Some(host) = &self.host {
+            host.attach_worker_wake(self.pid, wake);
+        }
+    }
+
     fn poll_scoped(&mut self, stop: &AtomicBool) -> Option<Result<ScopedBackendSnapshot, String>> {
         if stop.load(Ordering::SeqCst) {
             return None;
@@ -437,15 +478,15 @@ impl AxBackend for FakeBackend {
             return Some(Ok(snapshot));
         }
         let rx = self.poll_rx.as_ref()?;
-        match rx.recv_timeout(Duration::from_millis(20)) {
+        match rx.try_recv() {
             Ok(mut snapshot) => {
                 if let Some(revision) = self.bound {
                     snapshot.revision = revision;
                 }
                 Some(Ok(snapshot))
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
                 self.poll_rx = None;
                 None
             }

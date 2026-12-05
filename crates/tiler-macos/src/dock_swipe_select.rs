@@ -56,14 +56,9 @@ pub const SELECT_ARRIVAL_DEADLINE_MS: u64 = 3000;
 /// the select owner (and its shutdown drain). Not stabilization: the gate
 /// releases on the actual Dock `AXExposeExit` delivery, retained in the
 /// latch generation even when it fires before the create leg's close
-/// returns.
+/// returns. The native park receives this absolute deadline as remaining
+/// time; there is no periodic slice.
 pub const MC_EXIT_WAIT_MS: u64 = crate::mc_probe::MC_GROUP_POLL_MS;
-
-/// One runloop pump slice (ms) while awaiting the exit: delivery vehicle
-/// only (the owner thread must run its runloop for the observer callback
-/// to fire). Short enough to answer cancellation promptly; the total wait
-/// stays bounded by [`MC_EXIT_WAIT_MS`].
-pub const MC_EXIT_PUMP_MS: u64 = 50;
 
 /// Fresh native full-order row for one display: the raw SLS order (all
 /// Space kinds, including fullscreen the traversal crosses — the ordinal
@@ -170,7 +165,7 @@ pub(crate) trait McExitGate {
     /// it, even before the create leg's close returns.
     /// Failure refuses pre-effect: nothing appended, nothing to adopt.
     fn arm(&mut self) -> Result<(), DispatchError>;
-    /// Wait (pumping the owner runloop for deliveries) for the armed exit,
+    /// Wait (parking the owner runloop for deliveries) for the armed exit,
     /// cancellation, or the genuine [`MC_EXIT_WAIT_MS`] bound. One-shot:
     /// disarms before returning on every path. A post-append failure
     /// preserves the append — the shared `execute` already captured the
@@ -178,6 +173,11 @@ pub(crate) trait McExitGate {
     /// gesture while keeping ownership adoptable: never a silent loss,
     /// never an automatic replay.
     fn await_exit(&mut self, cancel: &AtomicBool) -> Result<(), DispatchError>;
+    /// Attach the armed wake to the job's settle latch so its existing
+    /// `cancel()` path (lane cancellation, shutdown, stop) pokes the exit
+    /// wait immediately instead of waiting out the deadline. Scripted gates
+    /// have no native wake and leave this as a no-op.
+    fn attach_cancel_wake(&self, _latch: &SpaceSelectLatch) {}
     /// Idempotent teardown for the armed-but-never-awaited path (the
     /// create leg failed, so no select follows).
     fn disarm(&mut self);
@@ -232,6 +232,12 @@ impl McExitGate for LiveMcExitGate {
         Ok(())
     }
 
+    fn attach_cancel_wake(&self, latch: &SpaceSelectLatch) {
+        if let Some(watch) = self.watch.as_ref() {
+            latch.attach_cancel_wake(watch.wake_handle());
+        }
+    }
+
     fn await_exit(&mut self, cancel: &AtomicBool) -> Result<(), DispatchError> {
         let result = self.await_exit_inner(cancel);
         self.disarm();
@@ -247,43 +253,69 @@ impl McExitGate for LiveMcExitGate {
 
 impl LiveMcExitGate {
     fn await_exit_inner(&self, cancel: &AtomicBool) -> Result<(), DispatchError> {
-        if self.watch.is_none() {
+        let Some(watch) = self.watch.as_ref() else {
             return Err(DispatchError::refused(
                 "exit gate awaited without an armed watch; refusing",
             ));
+        };
+        await_mc_exit(
+            &self.latch,
+            self.from,
+            cancel,
+            self.wait_ms,
+            || watch.wake_generation(),
+            |seen, deadline| watch.park_until(seen, deadline),
+        )
+    }
+}
+
+/// Wait until this owner's AX runloop source records Dock exit, the job
+/// pokes the self-pipe after cancelling, or the actual deadline expires.
+/// Snapshot the wake generation before checking sticky state so a concurrent
+/// cancel cannot be lost. Any handled source just returns to these checks;
+/// it does not imply exit or extend the deadline. The park seam also lets
+/// headless tests drive source delivery without a Dock.
+pub(crate) fn await_mc_exit<G, P>(
+    latch: &SpaceSelectLatch,
+    from: u64,
+    cancel: &AtomicBool,
+    wait_ms: u64,
+    mut generation: G,
+    mut park: P,
+) -> Result<(), DispatchError>
+where
+    G: FnMut() -> u64,
+    P: FnMut(u64, Instant) -> crate::ffi::RunloopPark,
+{
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        // Causal snapshot order: wake generation first, sticky state
+        // second. A retained exit delivered before the create leg's close
+        // returned already advanced the latch — no wait, no gesture delay.
+        let seen = generation();
+        if latch.generation() != from {
+            return Ok(());
         }
-        let deadline = Instant::now() + Duration::from_millis(self.wait_ms);
-        loop {
-            // Retained-signal fast path: an exit delivered before the
-            // create leg's close returned already advanced the latch — no
-            // wait, no gesture delay.
-            if self.latch.generation() != self.from {
-                return Ok(());
-            }
-            if cancel.load(Ordering::SeqCst) || self.latch.cancelled() {
-                // Post-arm cancellation: the append is verified and retained
-                // with proof while nothing is dispatched. MC exit is
-                // unproven, so this holds (never a proven refusal).
-                return Err(DispatchError::threw(
-                    "trailing post-create select unproven: cancelled while awaiting Mission Control exit; created Space retained with proof; no gesture dispatched",
-                ));
-            }
-            if Instant::now() >= deadline {
-                // Wedged-Dock guard: the append is verified and retained
-                // with proof; dispatching nothing is a post-actuation
-                // hold, never a proven refusal.
-                return Err(DispatchError::threw(format!(
-                    "trailing post-create select unproven: Mission Control exit (Dock AXExposeExit) unobserved within {}ms (wedged-Dock guard); created Space retained with proof; no gesture dispatched; a fresh action may reuse it, never an automatic replay",
-                    self.wait_ms
-                )));
-            }
-            // Event delivery vehicle: the observer callback fires only
-            // while this thread pumps its runloop. Bounded slice; the
-            // deadline above bounds the total.
-            if let Some(watch) = self.watch.as_ref() {
-                watch.pump(Duration::from_millis(MC_EXIT_PUMP_MS));
-            }
+        if cancel.load(Ordering::SeqCst) || latch.cancelled() {
+            // Post-arm cancellation: the append is verified and retained
+            // with proof while nothing is dispatched. MC exit is unproven,
+            // so this holds (never a proven refusal).
+            return Err(DispatchError::threw(
+                "trailing post-create select unproven: cancelled while awaiting Mission Control exit; created Space retained with proof; no gesture dispatched",
+            ));
         }
+        if Instant::now() >= deadline {
+            // Wedged-Dock guard: the append is verified and retained with
+            // proof; dispatching nothing is a post-actuation hold, never a
+            // proven refusal.
+            return Err(DispatchError::threw(format!(
+                "trailing post-create select unproven: Mission Control exit (Dock AXExposeExit) unobserved within {}ms (wedged-Dock guard); created Space retained with proof; no gesture dispatched; a fresh action may reuse it, never an automatic replay",
+                wait_ms
+            )));
+        }
+        // Service native delivery and the independent cancellation pipe
+        // within the same remaining deadline.
+        let _ = park(seen, deadline);
     }
 }
 
@@ -1836,6 +1868,10 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         self.exit_gate
             .arm()
             .map_err(|e| DispatchError::refused(format!("trailing create refused: {e}")))?;
+        // The job's existing settle-latch cancellation (lane cancel,
+        // shutdown, stop) must poke the exit wait immediately: share the
+        // armed watch's wake through that latch before the select can park.
+        self.exit_gate.attach_cancel_wake(&self.latch);
         self.exit_armed = true;
         let append = self.creator.create_append(
             self.legs.display_index,

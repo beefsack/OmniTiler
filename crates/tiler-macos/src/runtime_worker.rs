@@ -13,7 +13,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::Instant;
 
 use crate::runtime::{Shared, emit, lock_shared};
 use crate::runtime_backend::{AxBackend, AxBackendFactory};
@@ -43,12 +43,104 @@ use tiler_core::world_report::{
 /// Immutable request tuple plus the sampled stamps that dedup one capture.
 type ArrivalCaptureKey = (String, u64, String, String, u64, u64, u64, u64);
 
-/// Bound for one worker multiplex slice: frame waits and backend
-/// observation pumps share this cadence. Command wake stays immediate
-/// (slot `Condvar`); autonomous fake observations wake immediately (channel
-/// `recv_timeout`); native notifications interrupt the runloop pump. The
-/// bound only caps quiet-slice latency — correctness never depends on it.
-const OBSERVE_SLICE: Duration = Duration::from_millis(20);
+/// Owner-thread park for the app worker. On macOS this is the ffi self-pipe
+/// runloop wake installed on this worker's runloop: AX notifications are
+/// serviced by the park itself, and every producer (commands, focus,
+/// membership, context, stop) signals the same generation. Elsewhere it is
+/// the portable condvar signal, which has no native source to service.
+struct WorkerPark {
+    #[cfg(target_os = "macos")]
+    runloop: crate::ffi::RunloopWake,
+    signal: crate::ffi::MainWakeSignal,
+}
+
+impl WorkerPark {
+    /// Install on the calling (worker) thread and return the shareable
+    /// signal publishers must poke. Never a timer and never a pump.
+    fn install() -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let runloop = crate::ffi::RunloopWake::install()?;
+            let signal = runloop.signal_handle();
+            Ok(Self { runloop, signal })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(Self {
+                signal: crate::ffi::MainWakeSignal::detached(),
+            })
+        }
+    }
+
+    fn signal(&self) -> crate::ffi::MainWakeSignal {
+        self.signal.clone()
+    }
+
+    fn generation(&self) -> u64 {
+        self.signal.generation()
+    }
+
+    /// Park until the generation moves past `seen`, the optional genuine
+    /// source deadline expires, or a native source needs servicing (macOS).
+    /// The deadline comes from the backend's own recovery/backstop reason,
+    /// never a cadence to cover a missing route.
+    fn park(&self, seen: u64, deadline: Option<Instant>) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.runloop.park(seen, deadline);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now < deadline {
+                        let _ = self
+                            .signal
+                            .wait_for_advance(seen, deadline.saturating_duration_since(now));
+                    }
+                }
+                // True indefinite park: every publisher (command, focus,
+                // membership, context, backpressure, stop) pulses the
+                // portable condvar after committing its sticky state.
+                None => self.signal.wait_for_change(seen),
+            }
+        }
+    }
+}
+
+/// One park per worker turn. Only a retained OBSERVATION is retryable:
+/// first register for inbox capacity, THEN re-check; if the engine drained
+/// in between, retry the send immediately instead of parking; if not, the
+/// eventual data dequeue wakes this park. Retained frame results alone are
+/// NOT retryable: they may only be published paired with their next fresh
+/// observation (a source wake or the backend's own deadline), so they must
+/// never skip the park. Skipping it would spin the worker without servicing
+/// the runloop source or honoring the deadline, and the observation that
+/// would carry them could never arrive. The backend deadline is re-read at
+/// this exact point (a completed poll has already re-based its backstop), so
+/// a stale one only costs an immediate, harmless return.
+fn park_turn(
+    park: &WorkerPark,
+    seen: u64,
+    backend: &mut dyn AxBackend,
+    inbox: &Inbox,
+    has_retryable_observation: bool,
+) {
+    if !has_retryable_observation {
+        park.park(seen, backend.next_poll_deadline());
+        return;
+    }
+    let token = inbox.note_backpressure(park.signal());
+    if inbox.data_capacity_available() {
+        // Capacity recovered before registration became visible to the
+        // drain side; skip the park and retry the send now.
+        inbox.clear_backpressure(token);
+        return;
+    }
+    park.park(seen, backend.next_poll_deadline());
+    inbox.clear_backpressure(token);
+}
 
 /// Publish one worker-stamped observation. Sequence and generation are
 /// stamped here, never by the backend. Returns false under backpressure
@@ -1212,6 +1304,23 @@ pub(crate) fn app_worker_main(
     stop: Arc<AtomicBool>,
     ready: Arc<Mutex<Option<Result<(), String>>>>,
 ) -> WorkerExit {
+    // Install the owner park first: the AX observer must be created with
+    // this signal so a notification landing during startup is never lost.
+    let park = match WorkerPark::install() {
+        Ok(park) => park,
+        Err(reason) => {
+            membership.stop();
+            *ready.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Err(reason));
+            return WorkerExit::Clean;
+        }
+    };
+    let wake = park.signal();
+    frames.attach_runloop_wake(wake.clone());
+    focus.attach_runloop_wake(wake.clone());
+    membership.attach_runloop_wake(wake.clone());
+    // Context/frontmost/reread publications can target this worker from the
+    // first startup instant; the guard removes it on every exit path.
+    let _wake_registration = lock_shared(&shared).native_cell.attach_worker(wake.clone());
     let mut backend = match factory.create(pid) {
         Ok(backend) => backend,
         Err(reason) => {
@@ -1220,6 +1329,7 @@ pub(crate) fn app_worker_main(
             return WorkerExit::Clean;
         }
     };
+    backend.attach_worker_wake(wake);
     // Backend exists: queue admission before marking ready, so `Ready`
     // implies the engine `Launch` is already in the control lane. Dropped on
     // a stopped runtime (the entry is gone; the engine rejects it as stale).
@@ -1355,6 +1465,11 @@ pub(crate) fn app_worker_main(
         if stop.load(Ordering::SeqCst) || frames.is_stopped() {
             break;
         }
+        // Sticky-generation snapshot BEFORE any source read: producers set
+        // their state then signal; if that signal lands mid-turn, this
+        // turn's drains have already seen the state and the end-of-turn
+        // park returns immediately instead of sleeping through it.
+        let seen = park.generation();
         let feedback_owed = has_frame_feedback(&completed_frames);
         if native_mode {
             // Bounded read-only detached-membership service at the
@@ -1720,20 +1835,27 @@ pub(crate) fn app_worker_main(
         if stop.load(Ordering::SeqCst) || frames.is_stopped() {
             break;
         }
-        let (taken_rev, cmds) = match frames.wait_batch_or_quiet(&stop, OBSERVE_SLICE) {
+        let (taken_rev, cmds) = match frames.take_batch_or_quiet(&stop) {
             FrameWait::Stopped => break,
             FrameWait::Quiet(observed_rev) => {
                 // The slot held nothing at the observed revision, so
                 // everything through it is drained. The revision comes from
-                // the same guard as the wait: no queued-but-untaken batch
+                // the same guard as the take: no queued-but-untaken batch
                 // can hide between the wake and this read.
                 drained = observed_rev;
+                // A retained observation is retryable on the next turn; a
+                // retained frame result is not (it waits for its next paired
+                // observation), so only the observation may skip the park.
+                let retryable_observation = !pending.is_empty() || pending_scoped.is_some();
                 frames.note_drain(WorkerDrainMark::pass(
                     generation,
                     drained,
                     sends_attempted,
-                    !pending.is_empty() || pending_scoped.is_some() || !completed_frames.is_empty(),
+                    retryable_observation || !completed_frames.is_empty(),
                 ));
+                // Nothing ready this turn: one park enforces any genuine
+                // source deadline and wakes on the next event.
+                park_turn(&park, seen, &mut *backend, &inbox, retryable_observation);
                 continue;
             }
             FrameWait::Batch(taken_rev, cmds) => (taken_rev, cmds),
@@ -2050,17 +2172,22 @@ pub(crate) fn app_worker_main(
                 &traces_csv,
             );
         }
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
         // Calls are accounted; buffered completions and the readback
-        // still owe a publication pass before the batch settles.
+        // still owe a publication pass before the batch settles. A failed
+        // readback clears pending above, so genuinely buffered results may
+        // be the only retained work: they must not skip the park (they
+        // cannot be sent without the next fresh observation).
+        let retryable_observation = !pending.is_empty() || pending_scoped.is_some();
         frames.note_drain(WorkerDrainMark::pass(
             generation,
             drained,
             sends_attempted,
-            !pending.is_empty() || pending_scoped.is_some() || !completed_frames.is_empty(),
+            retryable_observation || !completed_frames.is_empty(),
         ));
+        // One park per turn, after every source/control/inbox drain. A
+        // stop that landed during the turn is already signalled, so this
+        // never sleeps through termination.
+        park_turn(&park, seen, &mut *backend, &inbox, retryable_observation);
     }
     // Calls that returned during termination still owe an engine result
     // for lifetime rejection and accounting; there will be no owner read.
@@ -2642,6 +2769,18 @@ mod arrival_capture_dedupe_tests {
             gesture_settlement: None,
             gesture_settlement_seq: 0,
         }))
+    }
+
+    /// Shared fixture for worker-loop tests that own no selection intent:
+    /// native mode with the same revision the scripted frame rows carry.
+    pub(super) fn worker_shared() -> Arc<Mutex<Shared>> {
+        let shared = test_shared(pending_for("adapter-1", "gen-1"));
+        {
+            let mut guard = lock_shared(&shared);
+            guard.selection_focus_pending = None;
+            guard.config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        }
+        shared
     }
 
     #[test]
@@ -3809,5 +3948,431 @@ mod settled_fence_tests {
         );
         let report = handle.shutdown(Duration::from_secs(5));
         assert_eq!(report.outcome, ShutdownOutcome::Clean);
+    }
+}
+
+#[cfg(test)]
+mod park_tests {
+    use std::collections::BTreeMap;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    use crate::detached_membership::MembershipProbeSlot;
+    use crate::ffi::MainWakeSignal;
+    use crate::runtime::{FrameCommand, ObservedWindow, WindowSizeHints, lock_shared};
+    use crate::runtime_backend::{AxBackend, AxBackendFactory};
+    use crate::runtime_thread::{EngineJob, FocusSlot, FrameSlot, Inbox};
+    use crate::runtime_types::{AxCompletion, ScopedBackendSnapshot};
+
+    use super::WorkerPark;
+    use super::app_worker_main;
+    use super::arrival_capture_dedupe_tests::worker_shared;
+    use crate::runtime_lifecycle::WorkerExit;
+
+    /// Model the worker loop around the park: a source-handled return with
+    /// no generation advance is a spurious/stale wake and parks again, just
+    /// as the real loop re-drains and re-parks. The deadline bounds a
+    /// broken wake without polling.
+    fn park_until_changed(park: &WorkerPark, seen: u64) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut generation = park.generation();
+        while generation == seen {
+            assert!(Instant::now() < deadline, "park never observed a wake");
+            park.park(generation, Some(deadline));
+            generation = park.generation();
+        }
+        generation
+    }
+
+    fn frame_cmd(id: u64) -> FrameCommand {
+        FrameCommand {
+            pid: 7,
+            generation: 1,
+            cmd_id: id,
+            window: "7_1".to_owned(),
+            wid: 1,
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            topology_revision: 0,
+            domain: None,
+            controlled: true,
+            operation: None,
+        }
+    }
+
+    /// Headless proof of the worker's event-driven park: a real slot publish
+    /// returns the parked owner without any pump/sleep, and a stop returns
+    /// the next park through the same signal. Channel handshakes pin the
+    /// ordering (snapshot seen before the publisher acts), so neither phase
+    /// can pass by racing the initial generation check.
+    #[test]
+    fn slot_publish_and_stop_wake_the_worker_park() {
+        let slot = Arc::new(FrameSlot::new());
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_slot = Arc::clone(&slot);
+        let worker = std::thread::spawn(move || {
+            let park = WorkerPark::install().expect("headless worker park");
+            worker_slot.attach_runloop_wake(park.signal());
+            let seen = park.generation();
+            first_tx.send(()).expect("test alive");
+            let seen = park_until_changed(&park, seen);
+            second_tx.send(seen).expect("test alive");
+            let advanced = park_until_changed(&park, seen) > seen;
+            done_tx.send(advanced).expect("test alive");
+        });
+
+        first_rx.recv().expect("worker installed its park");
+        assert!(
+            slot.set_latest(7, vec![frame_cmd(1)], &BTreeMap::new(), 1)
+                .is_some(),
+            "publish accepted"
+        );
+        let seen_second = second_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slot publish woke the parked worker (no pump)");
+        slot.stop();
+        let advanced = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop woke the parked worker promptly");
+        assert!(advanced, "stop advanced the park generation");
+        worker.join().expect("worker exits");
+        assert!(seen_second > 0, "publish advanced the generation");
+    }
+
+    const PID: u32 = 4242;
+    const GENERATION: u64 = 1;
+    const REVISION: u64 = 9;
+    const WAIT: Duration = Duration::from_secs(5);
+
+    struct ParkState {
+        snapshots: AtomicUsize,
+        applied: Mutex<Vec<u64>>,
+        fail_readbacks: AtomicBool,
+        readback_failures: AtomicUsize,
+        source_ready: AtomicBool,
+        wake: Mutex<Option<MainWakeSignal>>,
+        deadlines: Mutex<mpsc::Sender<usize>>,
+    }
+
+    struct ParkBackend {
+        state: Arc<ParkState>,
+    }
+
+    impl AxBackend for ParkBackend {
+        fn apply_frame(&mut self, cmd: &FrameCommand) -> AxCompletion {
+            self.state
+                .applied
+                .lock()
+                .expect("applied mutex")
+                .push(cmd.cmd_id);
+            AxCompletion::Applied {
+                elapsed_ms: 0,
+                readback_xywh: None,
+            }
+        }
+
+        fn snapshot(&mut self) -> Result<Vec<ObservedWindow>, String> {
+            Ok(Vec::new())
+        }
+
+        fn snapshot_scoped(&mut self) -> Result<ScopedBackendSnapshot, String> {
+            self.state.snapshots.fetch_add(1, Ordering::SeqCst);
+            if self.state.fail_readbacks.load(Ordering::SeqCst) {
+                self.state.readback_failures.fetch_add(1, Ordering::SeqCst);
+                return Err("scripted readback failure".to_owned());
+            }
+            Ok(owner_snapshot(0))
+        }
+
+        fn poll_scoped(
+            &mut self,
+            stop: &AtomicBool,
+        ) -> Option<Result<ScopedBackendSnapshot, String>> {
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.state
+                .source_ready
+                .swap(false, Ordering::SeqCst)
+                .then(|| Ok(owner_snapshot(40)))
+        }
+
+        fn next_poll_deadline(&self) -> Option<Instant> {
+            let failures = self.state.readback_failures.load(Ordering::SeqCst);
+            let _ = self
+                .state
+                .deadlines
+                .lock()
+                .expect("deadline sender mutex")
+                .send(failures);
+            None
+        }
+
+        fn attach_worker_wake(&mut self, wake: MainWakeSignal) {
+            *self.state.wake.lock().expect("wake mutex") = Some(wake);
+        }
+
+        fn shutdown(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct ParkFactory {
+        state: Arc<ParkState>,
+    }
+
+    impl AxBackendFactory for ParkFactory {
+        fn create(&self, _pid: u32) -> Result<Box<dyn AxBackend>, String> {
+            Ok(Box::new(ParkBackend {
+                state: Arc::clone(&self.state),
+            }))
+        }
+    }
+
+    fn owner_snapshot(x: i32) -> ScopedBackendSnapshot {
+        ScopedBackendSnapshot {
+            windows: vec![ObservedWindow {
+                wid: 7,
+                x,
+                y: 0,
+                w: 100,
+                h: 100,
+                floating: false,
+                fullscreen: false,
+                hints: WindowSizeHints {
+                    min_w: None,
+                    min_h: None,
+                    max_w: None,
+                    max_h: None,
+                },
+            }],
+            focused_wid: Some(7),
+            focus_cg_owned: true,
+            focus_evidence: None,
+            sys_focus: None,
+            global_focus: None,
+            meta: Vec::new(),
+            excluded: 0,
+            excluded_reasons: Vec::new(),
+            cg_complete: true,
+            cg_owner_wids: vec![7],
+            cg_alive: Vec::new(),
+            revision: REVISION,
+        }
+    }
+
+    fn batch_cmd(cmd_id: u64, wid: u32, x: i32) -> FrameCommand {
+        FrameCommand {
+            pid: PID,
+            generation: GENERATION,
+            cmd_id,
+            window: format!("{PID}_{wid}"),
+            wid,
+            x,
+            y: 0,
+            w: 200,
+            h: 100,
+            topology_revision: REVISION,
+            domain: None,
+            controlled: true,
+            operation: None,
+        }
+    }
+
+    /// Bounded engine-side receive: a job from the live worker, or a test
+    /// failure that releases the blocked receiver instead of hanging.
+    fn recv_job(inbox: &Arc<Inbox>, stop: &Arc<AtomicBool>) -> EngineJob {
+        let (tx, rx) = mpsc::channel();
+        let reader_inbox = Arc::clone(inbox);
+        let reader_stop = Arc::clone(stop);
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(reader_inbox.recv(&reader_stop));
+        });
+        match rx.recv_timeout(WAIT) {
+            Ok(Some(job)) => {
+                reader.join().expect("inbox reader joins");
+                job
+            }
+            Ok(None) => {
+                reader.join().expect("inbox reader joins");
+                panic!("inbox closed before the worker delivered its job");
+            }
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                inbox.close_and_drain();
+                reader.join().expect("inbox reader joins");
+                panic!("worker never delivered the expected job");
+            }
+        }
+    }
+
+    /// Positive-event wait: the worker parked after the scripted readback
+    /// failure. A capacity fast-return never reads the backend deadline, so
+    /// this is exactly the proof that the quiet turn reached its park.
+    fn wait_for_park_after_readback_failure(deadlines: &mpsc::Receiver<usize>) {
+        let timeout = Instant::now() + WAIT;
+        loop {
+            let remaining = timeout.saturating_duration_since(Instant::now());
+            match deadlines.recv_timeout(remaining) {
+                Ok(failures) if failures > 0 => return,
+                Ok(_) => {}
+                Err(_) => panic!(
+                    "worker never parked after the failed readback; retained frame results kept it in a capacity retry loop"
+                ),
+            }
+        }
+    }
+
+    /// Always release a live worker (and its park) when the test exits,
+    /// including assertion failures before the normal teardown.
+    struct StopWorker {
+        stop: Arc<AtomicBool>,
+        frames: Arc<FrameSlot>,
+    }
+
+    impl Drop for StopWorker {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.frames.stop();
+        }
+    }
+
+    /// Regression: a failed post-write readback clears the pending
+    /// observation but leaves genuine applied results buffered. Their next
+    /// publication is only legal paired with fresh owner facts, so the quiet
+    /// turn must PARK and wait for a real observation wake. The pre-fix
+    /// capacity retry treated the buffered results as retryable, fast-
+    /// returned while capacity was available, and spun without ever
+    /// servicing the source (or its deadline) that supplies the pair.
+    #[test]
+    fn failed_readback_results_park_until_a_real_observation_wakes() {
+        let shared = worker_shared();
+        assert_eq!(lock_shared(&shared).topology_revision, REVISION);
+        let (deadline_tx, deadline_rx) = mpsc::channel();
+        let state = Arc::new(ParkState {
+            snapshots: AtomicUsize::new(0),
+            applied: Mutex::new(Vec::new()),
+            fail_readbacks: AtomicBool::new(false),
+            readback_failures: AtomicUsize::new(0),
+            source_ready: AtomicBool::new(false),
+            wake: Mutex::new(None),
+            deadlines: Mutex::new(deadline_tx),
+        });
+        let frames = Arc::new(FrameSlot::new());
+        let focus = Arc::new(FocusSlot::new());
+        let membership = Arc::new(MembershipProbeSlot::new());
+        let inbox = Arc::new(Inbox::new(8));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(Mutex::new(None));
+        let worker = {
+            let shared = Arc::clone(&shared);
+            let state = Arc::clone(&state);
+            let frames = Arc::clone(&frames);
+            let focus = Arc::clone(&focus);
+            let membership = Arc::clone(&membership);
+            let inbox = Arc::clone(&inbox);
+            let stop = Arc::clone(&stop);
+            let ready = Arc::clone(&ready);
+            std::thread::spawn(move || {
+                app_worker_main(
+                    PID,
+                    GENERATION,
+                    Arc::new(ParkFactory { state }),
+                    frames,
+                    focus,
+                    membership,
+                    inbox,
+                    shared,
+                    stop,
+                    ready,
+                )
+            })
+        };
+        let _stop_worker = StopWorker {
+            stop: Arc::clone(&stop),
+            frames: Arc::clone(&frames),
+        };
+        // Startup admissions, in order: the launch control then sequence 1.
+        assert!(matches!(
+            recv_job(&inbox, &stop),
+            EngineJob::Launch {
+                pid: PID,
+                generation: GENERATION
+            }
+        ));
+        assert!(matches!(
+            recv_job(&inbox, &stop),
+            EngineJob::ScopedObservation { seq: 1, .. }
+        ));
+        // The post-write readback now fails: pending is cleared, but both
+        // applied results stay buffered (feedback cannot be reported
+        // against pre-write facts).
+        state.fail_readbacks.store(true, Ordering::SeqCst);
+        assert!(
+            frames
+                .set_latest(
+                    PID,
+                    vec![batch_cmd(1, 7, 10), batch_cmd(2, 8, 250)],
+                    &BTreeMap::new(),
+                    GENERATION,
+                )
+                .is_some(),
+            "frame slot accepted the batch"
+        );
+        // Only a park reaches the backend deadline; the pre-fix spin never
+        // gets here while the inbox has free capacity.
+        wait_for_park_after_readback_failure(&deadline_rx);
+        assert_eq!(*state.applied.lock().expect("applied mutex"), vec![1, 2]);
+        assert_eq!(state.snapshots.load(Ordering::SeqCst), 2);
+        assert_eq!(state.readback_failures.load(Ordering::SeqCst), 1);
+
+        // The real observation wake: fresh owner facts pair both retained
+        // attempts in one admission, results first.
+        state.source_ready.store(true, Ordering::SeqCst);
+        state
+            .wake
+            .lock()
+            .expect("wake mutex")
+            .as_ref()
+            .expect("worker wake attached")
+            .signal();
+        assert!(matches!(
+            recv_job(&inbox, &stop),
+            EngineJob::AxResult { cmd_id: 1, .. }
+        ));
+        assert!(matches!(
+            recv_job(&inbox, &stop),
+            EngineJob::AxResult { cmd_id: 2, .. }
+        ));
+        match recv_job(&inbox, &stop) {
+            EngineJob::ScopedObservation {
+                seq: 2, snapshot, ..
+            } => {
+                assert_eq!(snapshot.windows.len(), 1);
+                assert_eq!(snapshot.windows[0].x, 40);
+                assert_eq!(snapshot.focused_wid, Some(7));
+            }
+            _ => panic!("expected the paired observation"),
+        }
+        stop.store(true, Ordering::SeqCst);
+        frames.stop();
+        assert_eq!(worker.join().expect("worker joins"), WorkerExit::Clean);
+        {
+            let guard = lock_shared(&shared);
+            assert_eq!(guard.diagnostics.observation_failures, 1);
+            assert_eq!(guard.diagnostics.observations_published, 2);
+            assert_eq!(
+                guard.diagnostics.result_dropped_full, 0,
+                "the retained results must pair, never drop"
+            );
+        }
     }
 }

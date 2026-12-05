@@ -16,7 +16,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use tiler_macos::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
+use tiler_macos::ffi::{DisplayRect, MainWakeSignal, NsDisplay, SlsDisplayRow};
 use tiler_macos::input_match::TapKeyKind;
 use tiler_macos::runtime::{
     AxCompletion, FrameCommand, ObservedWindow, Runtime, RuntimeConfig, RuntimeHandle,
@@ -75,6 +75,10 @@ struct FakeAxInner {
     /// Autonomous scoped observation inboxes, one per pid, installed before
     /// launch and taken by the owning worker at creation.
     poll_inboxes: Mutex<BTreeMap<u32, mpsc::Receiver<Result<ScopedBackendSnapshot, String>>>>,
+    /// Owner-worker runloop wakes, registered at backend creation. A
+    /// scripted autonomous send pokes the owning worker explicitly: the
+    /// worker parks event-driven and never polls its source.
+    worker_wakes: Mutex<BTreeMap<u32, MainWakeSignal>>,
     panic_pids: Mutex<BTreeSet<u32>>,
     fail_create: AtomicBool,
     timeout_once: Mutex<BTreeSet<u32>>,
@@ -230,6 +234,14 @@ impl AxBackend for FakeAxBackend {
         Ok(snapshot)
     }
 
+    fn attach_worker_wake(&mut self, wake: MainWakeSignal) {
+        self.inner
+            .worker_wakes
+            .lock()
+            .expect("mutex")
+            .insert(self.pid, wake);
+    }
+
     fn poll_scoped(&mut self, stop: &AtomicBool) -> Option<Result<ScopedBackendSnapshot, String>> {
         // Poll gates (cloned out before waiting) let tests rendezvous with
         // a worker stuck inside its observation pump.
@@ -250,9 +262,9 @@ impl AxBackend for FakeAxBackend {
         if stop.load(Ordering::SeqCst) {
             return None;
         }
-        // Wake-driven: returns immediately on send; the bound only caps
-        // stop latency, it never polls.
-        match rx.recv_timeout(Duration::from_millis(20)) {
+        // The sender pokes this owner's runloop wake after publishing, so
+        // the drain is event-driven and never blocking.
+        match rx.try_recv() {
             Ok(result) => Some(result.map(|mut snapshot| {
                 // A correct backend stamps the bound (current) revision it
                 // read under; the engine re-fences it.
@@ -261,8 +273,8 @@ impl AxBackend for FakeAxBackend {
                 }
                 snapshot
             })),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
                 self.poll_rx = None;
                 None
             }
@@ -377,6 +389,7 @@ fn start(config: RuntimeConfig) -> Fixture {
         scoped: Mutex::new(BTreeMap::new()),
         snapshot_fail: Mutex::new(BTreeSet::new()),
         poll_inboxes: Mutex::new(BTreeMap::new()),
+        worker_wakes: Mutex::new(BTreeMap::new()),
         panic_pids: Mutex::new(BTreeSet::new()),
         fail_create: AtomicBool::new(false),
         timeout_once: Mutex::new(BTreeSet::new()),
@@ -416,14 +429,40 @@ fn configure_snapshot(fixture: &Fixture, pid: u32, windows: Vec<ObservedWindow>)
         .insert(pid, backend_snapshot(windows, None));
 }
 
+/// Test handle for one scripted autonomous inbox: publishing an observation
+/// pokes the owning worker's runloop wake explicitly. The worker is
+/// event-driven now, so a channel send that only deposited data would leave
+/// it parked forever.
+struct AutonomousSender {
+    pid: u32,
+    inner: Arc<FakeAxInner>,
+    tx: mpsc::Sender<Result<ScopedBackendSnapshot, String>>,
+}
+
+impl AutonomousSender {
+    fn send(&self, result: Result<ScopedBackendSnapshot, String>) -> Result<(), &'static str> {
+        self.tx.send(result).map_err(|_| "observer disconnected")?;
+        // Sticky inbox state is committed above; poke the owner second so a
+        // parked worker drains it without a timer.
+        let wake = self
+            .inner
+            .worker_wakes
+            .lock()
+            .expect("mutex")
+            .get(&self.pid)
+            .cloned();
+        if let Some(wake) = wake {
+            wake.signal();
+        }
+        Ok(())
+    }
+}
+
 /// Install an autonomous observation inbox for one pid. Must be called
 /// before launch (the owning worker takes it at creation). Returns the
 /// sender the test uses to emit backend observations without ever calling
 /// `submit_scoped_observation`.
-fn autonomous_app(
-    fixture: &Fixture,
-    pid: u32,
-) -> mpsc::Sender<Result<ScopedBackendSnapshot, String>> {
+fn autonomous_app(fixture: &Fixture, pid: u32) -> AutonomousSender {
     let (tx, rx) = mpsc::channel::<Result<ScopedBackendSnapshot, String>>();
     fixture
         .ax
@@ -431,7 +470,11 @@ fn autonomous_app(
         .lock()
         .expect("mutex")
         .insert(pid, rx);
-    tx
+    AutonomousSender {
+        pid,
+        inner: Arc::clone(&fixture.ax),
+        tx,
+    }
 }
 
 fn backend_snapshot(

@@ -31,7 +31,7 @@ use tiler_macos::classifier::{
     FloatReason, ROLE_SHEET, ROLE_WINDOW, SUBROLE_DIALOG, SUBROLE_FLOATING, SUBROLE_STANDARD,
     WindowFrame, classify_window,
 };
-use tiler_macos::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
+use tiler_macos::ffi::{DisplayRect, MainWakeSignal, NsDisplay, SlsDisplayRow};
 use tiler_macos::runtime::{
     AxCompletion, FocusEvidence, FrameCommand, ObservedWindow, Runtime, RuntimeConfig,
     RuntimeHandle, ScopedBackendSnapshot, ScopedWindowMeta, ShutdownOutcome, TopologyMode,
@@ -79,6 +79,10 @@ struct FakeState {
     /// Scripted reads consumed by the owning worker, in send order: the
     /// test's causal fence that one scripted read reached the owner.
     scripts_consumed: u64,
+    /// Owner-worker runloop wakes, registered at backend creation. A
+    /// scripted observation send pokes the owning worker explicitly: the
+    /// worker parks event-driven and never polls its source.
+    worker_wakes: BTreeMap<u32, MainWakeSignal>,
 }
 
 struct FakeFactory {
@@ -89,6 +93,7 @@ impl AxBackendFactory for FakeFactory {
     fn create(&self, pid: u32) -> Result<Box<dyn AxBackend>, String> {
         let poll_rx = self.state.0.lock().expect("mutex").inboxes.remove(&pid);
         Ok(Box::new(FakeBackend {
+            pid,
             state: Arc::clone(&self.state),
             poll_rx,
         }))
@@ -96,6 +101,7 @@ impl AxBackendFactory for FakeFactory {
 }
 
 struct FakeBackend {
+    pid: u32,
     state: Arc<(Mutex<FakeState>, Condvar)>,
     poll_rx: Option<mpsc::Receiver<Result<ScopedBackendSnapshot, String>>>,
 }
@@ -169,6 +175,15 @@ impl AxBackend for FakeBackend {
         lock.lock().expect("mutex").bound = revision;
     }
 
+    fn attach_worker_wake(&mut self, wake: MainWakeSignal) {
+        self.state
+            .0
+            .lock()
+            .expect("mutex")
+            .worker_wakes
+            .insert(self.pid, wake);
+    }
+
     fn poll_scoped(&mut self, stop: &AtomicBool) -> Option<Result<ScopedBackendSnapshot, String>> {
         let rx = self.poll_rx.as_ref()?;
         if stop.load(Ordering::SeqCst) {
@@ -199,19 +214,53 @@ impl AxBackend for FakeBackend {
     }
 }
 
+/// Test handle for the scripted observation lane: publishing a read pokes
+/// the owning worker's runloop wake explicitly. The worker is event-driven
+/// now, so a channel send that only deposited data would leave it parked.
+struct ObservationSender {
+    pid: u32,
+    state: Arc<(Mutex<FakeState>, Condvar)>,
+    tx: mpsc::Sender<Result<ScopedBackendSnapshot, String>>,
+}
+
+impl ObservationSender {
+    fn send(&self, result: Result<ScopedBackendSnapshot, String>) -> Result<(), &'static str> {
+        self.tx.send(result).map_err(|_| "observer disconnected")?;
+        // Sticky inbox state is committed above; poke the owner second so a
+        // parked worker drains it without a timer.
+        let wake = self
+            .state
+            .0
+            .lock()
+            .expect("mutex")
+            .worker_wakes
+            .get(&self.pid)
+            .cloned();
+        if let Some(wake) = wake {
+            wake.signal();
+        }
+        Ok(())
+    }
+}
+
 struct Fixture {
     handle: RuntimeHandle,
     state: Arc<(Mutex<FakeState>, Condvar)>,
     /// The owning worker's scripted read lane (installed before launch).
-    observations: mpsc::Sender<Result<ScopedBackendSnapshot, String>>,
+    observations: ObservationSender,
 }
 
 fn start(config: RuntimeConfig) -> Fixture {
     let state = Arc::new((Mutex::new(FakeState::default()), Condvar::new()));
     // The inbox must exist before the worker is created: `launch_app` takes
     // it at backend creation, exactly like the live adapter.
-    let (observations, rx) = mpsc::channel::<Result<ScopedBackendSnapshot, String>>();
+    let (observations_tx, rx) = mpsc::channel::<Result<ScopedBackendSnapshot, String>>();
     state.0.lock().expect("mutex").inboxes.insert(APP_A, rx);
+    let observations = ObservationSender {
+        pid: APP_A,
+        state: Arc::clone(&state),
+        tx: observations_tx,
+    };
     let handle = Runtime::start(
         RuntimeConfig {
             topology_mode: TopologyMode::Native,

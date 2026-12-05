@@ -98,10 +98,16 @@ pub(crate) fn input_main_bound(
     bindings: &[TileBinding],
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) -> InputExit {
-    // Retain the parked thread so stop/shutdown can `unpark` it awake.
-    lock_shared(&shared).input_thread = Some(std::thread::current());
     let mut source = match factory.create() {
         Ok(source) => {
+            // Register the owner BEFORE readiness so a stop/shutdown that
+            // races startup can wake it (the sticky flag alone would leave
+            // a native runloop park asleep). The signal is an extra wake;
+            // the stop flag remains the truth.
+            lock_shared(&shared).input_thread = Some(crate::runtime_shared::InputOwner {
+                thread: std::thread::current(),
+                stop_wake: source.stop_wake(),
+            });
             let _ = ready_tx.send(Ok(()));
             source
         }

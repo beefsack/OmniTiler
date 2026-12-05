@@ -487,8 +487,8 @@ fn eligibility_cache_refuses_and_resumes_triage() {
 
 #[test]
 fn held_turn_health_recovers_unnotified_disable_outside_the_fixture_hold() {
-    // Simulates the owner's decision on a bounded pump turn that reported
-    // Held (no OS notification): enabled reads healthy, a directly-disabled
+    // Simulates the owner's decision on a coalesced fallback turn that
+    // reported Held (no OS notification): enabled reads healthy, a directly-disabled
     // read without the fixture hold recovers via same-tap re-enable (never
     // the timeout count), and the explicit fixture hold bypasses recovery
     // while its deliberate disabled observation or release transition runs.

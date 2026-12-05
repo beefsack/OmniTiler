@@ -14,7 +14,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tiler_core::directional::WindowId;
 
@@ -554,6 +554,19 @@ pub(crate) fn select_frame_feedback(results: &mut [EngineJob], budget: usize) ->
 pub(crate) struct Inbox {
     state: Mutex<InboxState>,
     wake: Condvar,
+    /// Owner-worker runloop signals waiting for data capacity. A worker
+    /// registers (with a token) only while it retains unsent observation
+    /// work and the lane is full; the engine wakes every registration
+    /// AFTER a data dequeue frees a slot. This keeps capacity recovery
+    /// event-driven: no worker parks forever on a drained inbox, and idle
+    /// workers pay nothing.
+    backpressure: Mutex<BackpressureState>,
+}
+
+#[derive(Debug, Default)]
+struct BackpressureState {
+    next_token: u64,
+    waiters: Vec<(u64, crate::ffi::MainWakeSignal)>,
 }
 
 impl Inbox {
@@ -566,6 +579,54 @@ impl Inbox {
                 closed: false,
             }),
             wake: Condvar::new(),
+            backpressure: Mutex::new(BackpressureState::default()),
+        }
+    }
+
+    /// Register one owner worker's runloop signal as waiting for data
+    /// capacity. Call AFTER a refused data send and BEFORE re-checking
+    /// capacity, so a dequeue that lands in between is either seen by the
+    /// check or wakes the registration; the caller clears it on every
+    /// return and re-registers only while still blocked.
+    pub(crate) fn note_backpressure(&self, signal: crate::ffi::MainWakeSignal) -> u64 {
+        let mut state = self
+            .backpressure
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.next_token = state.next_token.wrapping_add(1).max(1);
+        let token = state.next_token;
+        state.waiters.push((token, signal));
+        token
+    }
+
+    pub(crate) fn clear_backpressure(&self, token: u64) {
+        self.backpressure
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .waiters
+            .retain(|(registered, _)| *registered != token);
+    }
+
+    /// Whether one more data admission could succeed now. Closed lanes
+    /// report false (no capacity can recover after teardown).
+    pub(crate) fn data_capacity_available(&self) -> bool {
+        let state = self.state.lock().expect("inbox mutex");
+        !state.closed && state.data_len < state.data_capacity
+    }
+
+    /// Wake every capacity-starved owner after a data dequeue. Called with
+    /// no inbox lock held; registrations are consumed (a still-blocked
+    /// worker re-registers before its next park).
+    fn wake_backpressured(&self) {
+        let waiters: Vec<(u64, crate::ffi::MainWakeSignal)> = std::mem::take(
+            &mut self
+                .backpressure
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .waiters,
+        );
+        for (_, signal) in waiters {
+            signal.signal();
         }
     }
 
@@ -648,8 +709,15 @@ impl Inbox {
                 return None;
             }
             if let Some(job) = state.queue.pop_front() {
-                if job.is_data() {
+                let freed_data = job.is_data();
+                if freed_data {
                     state.data_len -= 1;
+                }
+                drop(state);
+                if freed_data {
+                    // Data capacity committed above; wake workers that were
+                    // waiting for a slot second, outside the inbox lock.
+                    self.wake_backpressured();
                 }
                 return Some(job);
             }
@@ -673,6 +741,10 @@ impl Inbox {
         }
         state.data_len = 0;
         self.wake.notify_all();
+        drop(state);
+        // Capacity is closed, never recovered; still wake every registered
+        // owner so none remains parked waiting for a slot that cannot free.
+        self.wake_backpressured();
         (control, data)
     }
 
@@ -750,8 +822,8 @@ pub(crate) struct WorkerDrainMark {
     pub(crate) dropped_unsent: bool,
 }
 
-/// Atomic outcome of one worker multiplex wait on a [`FrameSlot`]: a taken
-/// batch with its revision, a quiet slice with the revision verifiably
+/// Atomic outcome of one worker multiplex drain on a [`FrameSlot`]: a taken
+/// batch with its revision, a quiet pass with the revision verifiably
 /// observed empty, or teardown. `Quiet` carries the observed revision so the
 /// worker never names a revision it did not see drained.
 #[derive(Debug)]
@@ -1045,6 +1117,11 @@ fn in_flight_loss<V: FrameFenceView>(
 pub struct FrameSlot {
     state: Mutex<FrameSlotState>,
     wake: Condvar,
+    /// Owner-worker runloop wake, attached by `app_worker_main` at startup.
+    /// Publishers signal it AFTER committing the new latest set (or stop),
+    /// so a worker parked on its own runloop returns without polling.
+    /// `None` until attach (portable/test slots that never park).
+    runloop_wake: Mutex<Option<crate::ffi::MainWakeSignal>>,
     /// Test-only drain-mark gate: unset in production. Only terminal
     /// (pre-exit) marks record unarmed, so a teardown that precedes arming
     /// still proves settlement; ordinary passes early-return on one atomic
@@ -1086,7 +1163,35 @@ impl FrameSlot {
                 mark: None,
             }),
             wake: Condvar::new(),
+            runloop_wake: Mutex::new(None),
             mark_armed: AtomicBool::new(false),
+        }
+    }
+
+    /// Attach the owning worker's shareable runloop signal. Signal-before-
+    /// attach is retained: an already-stopped slot pokes immediately so the
+    /// worker's next park returns instead of sleeping through teardown.
+    pub(crate) fn attach_runloop_wake(&self, signal: crate::ffi::MainWakeSignal) {
+        let stopped = {
+            let state = self.state.lock().expect("frame slot mutex");
+            *self.runloop_wake.lock().expect("frame slot wake mutex") = Some(signal.clone());
+            state.stopped
+        };
+        if stopped {
+            signal.signal();
+        }
+    }
+
+    /// Poke the owning worker's runloop park, if one is attached. Called
+    /// only AFTER the sticky state (latest set / stopped) is committed.
+    fn notify_runloop(&self) {
+        let signal = self
+            .runloop_wake
+            .lock()
+            .expect("frame slot wake mutex")
+            .clone();
+        if let Some(signal) = signal {
+            signal.signal();
         }
     }
 
@@ -1184,6 +1289,10 @@ impl FrameSlot {
         state.latest = Some(next);
         state.rev += 1;
         self.wake.notify_one();
+        drop(state);
+        // Sticky latest set is committed above; poke the owning worker's
+        // runloop park second (the condvar covers test-only blocking takes).
+        self.notify_runloop();
         Some(update)
     }
 
@@ -1293,6 +1402,19 @@ impl FrameSlot {
     /// unarmed passes cost one atomic load and never lock or wake.
     pub(crate) fn arm_drain_mark(&self) {
         self.mark_armed.store(true, Ordering::SeqCst);
+        // A parked worker may have recorded its last (unarmed) pass before
+        // this fence armed. Poke it so it takes one fresh turn and records
+        // a post-arm mark: a test-only wake, never a production cadence.
+        self.notify_runloop();
+    }
+
+    /// Request one fresh owner pass for the settlement fence: poke the
+    /// attached owner wake without changing any sticky state. The fence
+    /// must not rely on a polling cadence to obtain its post-flush
+    /// quiescence mark; the owner otherwise parks as soon as its last pass
+    /// ends. Test-only (production never calls it).
+    pub(crate) fn request_owner_pass_for_test(&self) {
+        self.notify_runloop();
     }
 
     /// Record one worker end-of-pass drain mark. Terminal (pre-exit) marks
@@ -1367,8 +1489,8 @@ impl FrameSlot {
         None
     }
 
-    /// Blocking take used by unit tests; production workers multiplex with
-    /// [`FrameSlot::wait_batch_or_quiet`].
+    /// Blocking take used by unit tests; production workers drain with
+    /// [`FrameSlot::take_batch_or_quiet`] then park on their runloop wake.
     #[cfg_attr(not(test), allow(dead_code))]
     fn take_versioned(&self, stop: &AtomicBool) -> Option<(u64, Vec<FrameCommand>)> {
         let mut state = self.state.lock().expect("frame slot mutex");
@@ -1383,30 +1505,17 @@ impl FrameSlot {
         }
     }
 
-    /// Bounded multiplex wait with an atomic observation: waits at most
-    /// `timeout` for a pending set, then reports what this call genuinely
-    /// saw under one guard. `Quiet(rev)` names a revision observed empty
-    /// with the lock held from wake to observation, so no `set_latest` can
-    /// land between the wait and the read (a torn separate `current_rev`
-    /// could name a queued-but-untaken revision). Command wake is still
-    /// immediate (`set_latest` notifies with `notify_one`); the bound only
-    /// caps observation cadence and stop latency. A stolen wakeup only
-    /// delays the worker until its own timeout: every waiter here is
-    /// predicate-gated, so a missed notification can delay but never
-    /// falsely satisfy a drain wait.
-    pub(crate) fn wait_batch_or_quiet(&self, stop: &AtomicBool, timeout: Duration) -> FrameWait {
+    /// Non-blocking multiplex drain with an atomic observation: takes a
+    /// pending set or reports the revision observed empty under one guard.
+    /// `Quiet(rev)` names a revision observed empty with the lock held from
+    /// the check to the read, so no `set_latest` can land between them (a
+    /// torn separate `current_rev` could name a queued-but-untaken
+    /// revision). The worker parks on its attached runloop wake AFTER this
+    /// drain; `set_latest` and `stop` poke that wake after committing
+    /// their sticky state, so a missing condvar wake cannot strand the
+    /// worker. A quiet pass is the exact drain proof the worker records.
+    pub(crate) fn take_batch_or_quiet(&self, stop: &AtomicBool) -> FrameWait {
         let mut state = self.state.lock().expect("frame slot mutex");
-        if state.stopped || stop.load(Ordering::SeqCst) {
-            return FrameWait::Stopped;
-        }
-        if let Some(cmds) = state.latest.take() {
-            return FrameWait::Batch(state.rev, cmds);
-        }
-        let (guard, _) = self
-            .wake
-            .wait_timeout(state, timeout)
-            .expect("frame slot mutex");
-        state = guard;
         if state.stopped || stop.load(Ordering::SeqCst) {
             return FrameWait::Stopped;
         }
@@ -1428,6 +1537,10 @@ impl FrameSlot {
         // check sees `Retired` and withholds, never writes a dead lifetime.
         state.inflight = None;
         self.wake.notify_all();
+        drop(state);
+        // Sticky stop committed above; poke the parked owner so teardown is
+        // prompt even when no frame command is pending.
+        self.notify_runloop();
     }
 }
 
@@ -1435,11 +1548,14 @@ impl FrameSlot {
 /// command (a newer desired focus supersedes - refocusing an already
 /// superseded target would fight the plan). Stopping drops the pending
 /// command (queued focus is invalidated on terminate). Unlike [`FrameSlot`]
-/// there is no revision token or blocking take: the worker polls once per
-/// multiplex iteration (bounded cadence), which also bounds focus latency
-/// without a second condvar to multiplex.
+/// there is no revision token or blocking take: the worker drains it once
+/// per multiplex turn and parks on its own runloop wake, which
+/// `set_latest`/`stop` poke after committing the sticky command, so focus
+/// latency needs no polling cadence.
 pub(crate) struct FocusSlot {
     state: Mutex<FocusSlotState>,
+    /// Owner-worker runloop wake (see [`FocusSlot::attach_runloop_wake`]).
+    runloop_wake: Mutex<Option<crate::ffi::MainWakeSignal>>,
 }
 
 struct FocusSlotState {
@@ -1454,6 +1570,34 @@ impl FocusSlot {
                 latest: None,
                 stopped: false,
             }),
+            runloop_wake: Mutex::new(None),
+        }
+    }
+
+    /// Attach the owning worker's shareable runloop signal. A slot already
+    /// stopped pokes immediately so a worker that attaches after teardown
+    /// still observes it on the next park return.
+    pub(crate) fn attach_runloop_wake(&self, signal: crate::ffi::MainWakeSignal) {
+        let stopped = {
+            let state = self.state.lock().expect("focus slot mutex");
+            *self.runloop_wake.lock().expect("focus slot wake mutex") = Some(signal.clone());
+            state.stopped
+        };
+        if stopped {
+            signal.signal();
+        }
+    }
+
+    /// Poke the owning worker's runloop park, if one is attached. Called
+    /// only AFTER the sticky command/stop state is committed.
+    fn notify_runloop(&self) {
+        let signal = self
+            .runloop_wake
+            .lock()
+            .expect("focus slot wake mutex")
+            .clone();
+        if let Some(signal) = signal {
+            signal.signal();
         }
     }
 
@@ -1465,6 +1609,8 @@ impl FocusSlot {
             return None;
         }
         state.latest = Some(cmd);
+        drop(state);
+        self.notify_runloop();
         Some(())
     }
 
@@ -1481,6 +1627,8 @@ impl FocusSlot {
         let mut state = self.state.lock().expect("focus slot mutex");
         state.stopped = true;
         state.latest = None;
+        drop(state);
+        self.notify_runloop();
     }
 }
 
@@ -3984,6 +4132,47 @@ mod tests {
         // Stop admission is independent too.
         let (control_dropped, data_dropped) = inbox.close_and_drain();
         assert_eq!((control_dropped, data_dropped), (0, 0));
+    }
+
+    #[test]
+    fn data_dequeue_wakes_capacity_waiter_but_control_does_not() {
+        let inbox = Inbox::new(1);
+        assert!(inbox.try_send_data(EngineJob::Observation {
+            pid: 9,
+            generation: 1,
+            seq: 1,
+            windows: Vec::new(),
+            focused_wid: None,
+        }));
+        let signal = crate::ffi::MainWakeSignal::detached();
+        let token = inbox.note_backpressure(signal.clone());
+        assert!(!inbox.data_capacity_available());
+        let stop = AtomicBool::new(false);
+        let seen = signal.generation();
+        // FIFO: the filled data slot is dequeued first and frees capacity.
+        assert!(matches!(
+            inbox.recv(&stop),
+            Some(EngineJob::Observation { .. })
+        ));
+        assert_ne!(
+            signal.generation(),
+            seen,
+            "data dequeue wakes the registered capacity waiter"
+        );
+        inbox.clear_backpressure(token);
+        assert!(inbox.data_capacity_available());
+        // A control dequeue frees no data slot, so it must not wake.
+        let token = inbox.note_backpressure(signal.clone());
+        let (barrier_tx, _barrier_rx) = mpsc::channel::<()>();
+        assert!(inbox.send_control(EngineJob::Barrier(barrier_tx)));
+        let seen = signal.generation();
+        assert!(matches!(inbox.recv(&stop), Some(EngineJob::Barrier(_))));
+        assert_eq!(
+            signal.generation(),
+            seen,
+            "control dequeue frees no data slot"
+        );
+        inbox.clear_backpressure(token);
     }
 
     #[test]
@@ -12733,7 +12922,7 @@ mod trailing_join_tests {
             };
             // Drain any bootstrap reconcile command before the chord; the
             // only command left afterwards would be this focus reply's.
-            let _ = origin_frames.wait_batch_or_quiet(&stop, Duration::from_millis(0));
+            let _ = origin_frames.take_batch_or_quiet(&stop);
             process_job(
                 EngineJob::InputAction {
                     action,
@@ -12802,9 +12991,7 @@ mod trailing_join_tests {
             // retained allocation from before the overlay, not a write
             // authorization), so the proof of no setter is the untouched
             // authority/operation above plus the origin app's write slot.
-            if let FrameWait::Batch(_, commands) =
-                origin_frames.wait_batch_or_quiet(&stop, Duration::from_millis(0))
-            {
+            if let FrameWait::Batch(_, commands) = origin_frames.take_batch_or_quiet(&stop) {
                 assert!(
                     !commands.iter().any(|command| command.window == origin_id),
                     "{label}: the origin never receives a frame command"

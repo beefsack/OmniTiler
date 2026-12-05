@@ -1032,12 +1032,16 @@ fn catalogue_resize_grow_shrink_moves_frames_by_shared_steps() {
     assert!(fixture.handle.flush(FLUSH));
 
     let w0 = desired_width(&fixture.handle, "1001_1").expect("planned frame for 1001_1");
+    let deadline = std::time::Instant::now() + WAIT;
 
+    // Each press settles before the next one: the post-apply readback
+    // publishes its own observation, and a fresh report racing it would be
+    // rejected as stale-observation instead of moving the frame.
     // Grow left (H): first press plans and widens by the shared 12px step.
     let baseline = fixture.handle.diagnostics().input_forwarded;
     send_key(&fixture, CTRL | ALT, 0x04);
     wait_forwarded(&fixture.handle, baseline);
-    assert!(fixture.handle.flush(FLUSH));
+    settle_known(&fixture.handle, deadline);
     assert!(reply_count(&fixture.handle, "resize-") >= 1);
     let w1 = desired_width(&fixture.handle, "1001_1").expect("frame after grow");
     assert_eq!(w1, w0 + 12, "first grow press moves the shared 12px step");
@@ -1046,7 +1050,7 @@ fn catalogue_resize_grow_shrink_moves_frames_by_shared_steps() {
     let baseline = fixture.handle.diagnostics().input_forwarded;
     send_key(&fixture, CTRL | ALT, 0x04);
     wait_forwarded(&fixture.handle, baseline);
-    assert!(fixture.handle.flush(FLUSH));
+    settle_known(&fixture.handle, deadline);
     let w2 = desired_width(&fixture.handle, "1001_1").expect("frame after repeat");
     assert_eq!(w2, w1 + 14, "held repeat advances to the shared 14px step");
 
@@ -1055,7 +1059,7 @@ fn catalogue_resize_grow_shrink_moves_frames_by_shared_steps() {
     let baseline = fixture.handle.diagnostics().input_forwarded;
     send_key(&fixture, CTRL | ALT | SHIFT, 0x04);
     wait_forwarded(&fixture.handle, baseline);
-    assert!(fixture.handle.flush(FLUSH));
+    settle_known(&fixture.handle, deadline);
     let w3 = desired_width(&fixture.handle, "1001_1").expect("frame after shrink");
     assert_eq!(w3, w2 - 12, "mode change restarts the shared schedule");
 

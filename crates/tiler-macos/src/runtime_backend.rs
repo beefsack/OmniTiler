@@ -25,10 +25,11 @@
 //!   (no autonomous observations: manually driven offline tests keep working
 //!   without claiming streaming). The native backend overrides it with the
 //!   thread-affine [`crate::ffi::Phase1Observer`]: the notification callback
-//!   does no layout/log/AX work (atomic bump plus non-blocking wake only);
-//!   the owner thread pumps a bounded runloop slice and re-reads. Portable
-//!   fakes override it with a wake-driven channel (`recv_timeout`: wakes
-//!   immediately on send, the bound only caps stop latency).
+//!   does no layout/log/AX work (atomic bump plus a runloop wake of the
+//!   owning worker); the owner drains the notification count and re-reads.
+//!   The owner worker parks once per turn on its own runloop wake, so no
+//!   fixed slice samples the source. [`AxBackend::next_poll_deadline`]
+//!   carries any genuine silent-source recovery bound.
 //! - Sequence and generation are stamped by the owning worker at publish
 //!   time, never by the backend, so a backend cannot forge a lifetime.
 //!
@@ -43,13 +44,13 @@
 //!   added.
 //! - Notification streaming is wired per-app through `Phase1Observer`
 //!   (app-level session notifications plus per-window session notifications,
-//!   re-synced when newly observed windows appear). Command wake uses a
-//!   bounded runloop slice: there is deliberately NO cross-thread runloop
-//!   wake handle, because the maintained `objc2-core-foundation` runloop
-//!   types are not `Send` and this crate forbids custom `unsafe impl
-//!   Send/Sync` (the rift/glide `WakeupHandle` pattern needs exactly such an
-//!   impl). Worst-case extra latency on either direction is one
-//!   [`NATIVE_PUMP_SLICE`]; correctness never depends on it.
+//!   re-synced when newly observed windows appear). The observer callback
+//!   signals the owning worker's shareable runloop wake (see
+//!   [`crate::ffi::MainWakeSignal`]); the command slot, focus slot,
+//!   membership slot, and context cell do the same after committing their
+//!   sticky state, so the worker parks in its runloop and all native
+//!   sources keep servicing. No fixed pump slice and no cross-thread runloop
+//!   object handoff (only the owned self-pipe handle crosses threads).
 //! - Native tap installation is NOT performed here: tap activation stays an
 //!   explicit separate live acceptance. [`NativeInputStub`] parks honestly
 //!   (see [`native_tap_status`]); installing a tap is never needed to test
@@ -64,13 +65,6 @@ use crate::runtime::{AxCompletion, FrameCommand, ObservedWindow};
 use crate::runtime_types::{FocusCommand, ScopedBackendSnapshot};
 
 pub use crate::runtime_observe::BackendSnapshot;
-
-/// Bound for one native observer pump slice. Wake-driven delivery still
-/// applies (notifications interrupt the slice); the bound only caps command/
-/// stop latency in the absence of a cross-thread wake primitive (see module
-/// docs: no `unsafe impl Send/Sync` for a wake handle).
-#[cfg(target_os = "macos")]
-const NATIVE_PUMP_SLICE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Raw key event from an input source. `flags` carries the raw OS modifier
 /// bits (`CGEventFlags` space; see [`crate::input::cg_flag_bits`]) so the
@@ -143,6 +137,20 @@ pub trait AxBackend {
     /// fake backends the same way the native slice bounds the runloop pump.
     fn poll_observation(&mut self, stop: &AtomicBool) -> Option<Result<BackendSnapshot, String>> {
         let _ = stop;
+        None
+    }
+    /// Attach the owning worker's shareable runloop signal. A backend that
+    /// installs a thread-affine notification source MUST hand it to that
+    /// source so a delivered notification wakes the parked owner; the
+    /// default ignores it (backends without an autonomous source).
+    fn attach_worker_wake(&mut self, wake: crate::ffi::MainWakeSignal) {
+        let _ = wake;
+    }
+    /// Absolute instant at which this backend needs a poll with no external
+    /// event: a genuine silent-source recovery bound (lost-notification
+    /// backstop, observer-registration retry). `None` means park until a
+    /// source or explicit wake. Never a poll cadence.
+    fn next_poll_deadline(&self) -> Option<std::time::Instant> {
         None
     }
     /// Tear down thread-affine state (observer unsubscribe, source
@@ -229,13 +237,22 @@ pub trait AxBackendFactory: Send + Sync {
 
 /// Input event source. Created, driven, and destroyed inside the dedicated
 /// input thread. `next` blocks until an event arrives or `stop` is set, and
-/// must return promptly (within milliseconds) once `stop` is set. EOS
-/// contract: `None` is unexpected end-of-stream (disconnect/exhaustion), not
-/// an idle tick. The input owner treats a `None` without `stop` as an honest
-/// unexpected exit (counted, logged, thread exits) and never busy-spins on
-/// it.
+/// must return promptly once `stop` is set. EOS contract: `None` is
+/// unexpected end-of-stream (disconnect/exhaustion), not an idle tick. The
+/// input owner treats a `None` without `stop` as an honest unexpected exit
+/// (counted, logged, thread exits) and never busy-spins on it.
 pub trait InputSource {
     fn next(&mut self, stop: &AtomicBool) -> Option<RawKeyEvent>;
+
+    /// Optional native runloop stop wake. A source that parks in a host
+    /// runloop cannot observe `std::thread::unpark`, so it returns the
+    /// [`crate::ffi::MainWakeSignal`] installed by its create here; runtime
+    /// stop stores the sticky `stop` flag FIRST and then signals it (plus
+    /// the portable `unpark`). Portable/`park`-based sources keep the
+    /// default `None`; a signal is only ever an extra wake, never the truth.
+    fn stop_wake(&self) -> Option<crate::ffi::MainWakeSignal> {
+        None
+    }
 }
 
 /// Factory for the input source. Shared; `create` runs inside the input
@@ -301,6 +318,8 @@ impl AxBackendFactory for NativeAxFactory {
         Ok(Box::new(NativeAxBackend {
             pid,
             observer: None,
+            worker_wake: None,
+            observer_retry_at: None,
         }))
     }
 }
@@ -309,12 +328,38 @@ impl AxBackendFactory for NativeAxFactory {
 struct NativeAxBackend {
     pid: u32,
     observer: Option<crate::ffi::Phase1Observer>,
+    /// Owning worker's runloop signal, attached before the first poll. The
+    /// observer callback pokes it after its sticky notification bump.
+    worker_wake: Option<crate::ffi::MainWakeSignal>,
+    /// Honest observer-registration retry instant after a failed create:
+    /// the worker parks until it instead of sampling a pump cadence.
+    observer_retry_at: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl NativeAxBackend {
+    /// Absolute retry instant after a failed observer create; `None` once
+    /// an observer exists (the legacy backend has no silent-read backstop).
+    fn observer_retry_deadline(&self) -> Option<std::time::Instant> {
+        if self.observer.is_none() {
+            self.observer_retry_at
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn messaging_secs() -> f32 {
     AX_CALL_TIMEOUT.as_secs_f32().max(0.5)
 }
+
+/// Genuine recovery bound after an observer registration refusal: the
+/// owner retries at this absolute interval (never a pump cadence). A
+/// successful registration clears it; other source/command wakes may
+/// retry sooner, which is honest event-driven work, not polling.
+#[cfg(target_os = "macos")]
+const OBSERVER_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(target_os = "macos")]
 impl AxBackend for NativeAxBackend {
@@ -423,30 +468,52 @@ impl AxBackend for NativeAxBackend {
         // The factory already validated `pid <= i32::MAX`, so this cast is
         // exact.
         if self.observer.is_none() {
-            match crate::ffi::Phase1Observer::create(self.pid as i32, messaging_secs()) {
+            match crate::ffi::Phase1Observer::create(
+                self.pid as i32,
+                messaging_secs(),
+                self.worker_wake.clone(),
+            ) {
                 Ok(observer) => {
                     self.observer = Some(observer);
+                    self.observer_retry_at = None;
                     // Initial sync regardless of notification: preexisting
                     // startup windows need move/resize subscriptions now, not
                     // on the next app-level event (which may never come for
                     // a static window set). A sync refusal is reported
                     // honestly — a failed subscription is never assumed
                     // success — and publishes nothing, preserving retained
-                    // geometry for the next pump.
+                    // geometry for the next event.
                     return Some(self.read_observed());
                 }
-                Err(reason) => return Some(Err(reason)),
+                Err(reason) => {
+                    // Honest recovery, never a busy retry: the next attempt
+                    // is scheduled at a real absolute deadline (the worker
+                    // parks until it) unless another source wake arrives.
+                    self.observer_retry_at =
+                        Some(std::time::Instant::now() + OBSERVER_RETRY_INTERVAL);
+                    return Some(Err(reason));
+                }
             }
         }
         let observer = self.observer.as_mut().expect("created above");
-        observer.pump(NATIVE_PUMP_SLICE);
+        // Notifications are delivered while the owner parks in its runloop;
+        // the callback signalled that wake after bumping the sticky count.
+        let notified = observer.take_notified() > 0;
         if stop.load(Ordering::SeqCst) {
             return None;
         }
-        if observer.take_notified() == 0 {
+        if !notified {
             return None;
         }
         Some(self.read_observed())
+    }
+
+    fn attach_worker_wake(&mut self, wake: crate::ffi::MainWakeSignal) {
+        self.worker_wake = Some(wake);
+    }
+
+    fn next_poll_deadline(&self) -> Option<std::time::Instant> {
+        self.observer_retry_deadline()
     }
 
     fn shutdown(&mut self) -> Result<(), String> {

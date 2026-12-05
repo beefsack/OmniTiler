@@ -1036,6 +1036,7 @@ mod live {
         carrier: DragCarrierGuard,
         stop: Arc<std::sync::atomic::AtomicBool>,
         gate: Arc<std::sync::atomic::AtomicBool>,
+        wake: crate::ffi::MainWakeSignal,
         thread: Option<std::thread::JoinHandle<()>>,
         report_slot: Arc<std::sync::Mutex<crate::ffi::TapSourceReport>>,
         refusal_slot: Arc<std::sync::Mutex<Option<String>>>,
@@ -1094,6 +1095,7 @@ mod live {
             let (tx, rx) = std::sync::mpsc::channel::<crate::ffi::DragMouseHit>();
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let wake = crate::ffi::MainWakeSignal::detached();
             let report_slot = Arc::new(std::sync::Mutex::new(crate::ffi::TapSourceReport {
                 matched: 0,
                 suppressed: 0,
@@ -1109,6 +1111,7 @@ mod live {
             // a denial lands in the refusal slot (never a panic).
             let thread_stop = Arc::clone(&stop);
             let thread_gate = Arc::clone(&gate);
+            let thread_wake = wake.clone();
             let thread_report = Arc::clone(&report_slot);
             let thread_refusal = Arc::clone(&refusal_slot);
             let thread_tap_gate = Arc::clone(&tap_gate);
@@ -1122,6 +1125,7 @@ mod live {
                         tx,
                         thread_stop,
                         thread_gate,
+                        thread_wake,
                         thread_report,
                         thread_refusal,
                     );
@@ -1137,6 +1141,7 @@ mod live {
                 carrier: DragCarrierGuard::new(mtm),
                 stop,
                 gate,
+                wake,
                 thread: Some(thread),
                 report_slot,
                 refusal_slot,
@@ -1153,6 +1158,7 @@ mod live {
         pub fn stop_owner(&mut self) -> (crate::ffi::TapSourceReport, Option<String>) {
             use std::sync::atomic::Ordering;
             self.stop.store(true, Ordering::SeqCst);
+            self.wake.signal();
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
@@ -1167,14 +1173,18 @@ mod live {
                 .clone();
             (report, refusal)
         }
+
+        fn set_gate(&self, released: bool) {
+            use std::sync::atomic::Ordering;
+            if self.gate.swap(released, Ordering::SeqCst) != released {
+                self.wake.signal();
+            }
+        }
     }
 
-    /// Mouse-tap owner thread body (its only home for the thread-bound
-    /// guard): create, bounded pump slices, fresh-guard recreation on
-    /// unverified re-enable, gate release on lock/Secure Input. A
-    /// creation/recreation denial records the refusal and parks (tiling
-    /// continues without the preview arm). Never blocks the tap callback
-    /// (pump slices bound stop latency) and never touches AX/core/log.
+    /// Own the mouse tap and its runloop. Native delivery and explicit
+    /// gate/stop wakes drive this loop; a denied create or re-create
+    /// records the refusal without arming the preview.
     #[allow(clippy::too_many_arguments)]
     fn drag_tap_owner(
         tap_gate: Arc<crate::drag_drop::DragTapGate>,
@@ -1183,10 +1193,21 @@ mod live {
         tx: std::sync::mpsc::Sender<crate::ffi::DragMouseHit>,
         stop: Arc<std::sync::atomic::AtomicBool>,
         gate: Arc<std::sync::atomic::AtomicBool>,
+        wake: crate::ffi::MainWakeSignal,
         report_slot: Arc<std::sync::Mutex<crate::ffi::TapSourceReport>>,
         refusal_slot: Arc<std::sync::Mutex<Option<String>>>,
     ) {
         use std::sync::atomic::Ordering;
+        let wake = match crate::ffi::RunloopWake::install_with_signal(wake) {
+            Ok(wake) => wake,
+            Err(reason) => {
+                *refusal_slot
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) =
+                    Some(format!("drag tap wake refused: {reason}"));
+                return;
+            }
+        };
         let publish = |source: &crate::ffi::DragTapSource| {
             *report_slot
                 .lock()
@@ -1205,17 +1226,20 @@ mod live {
             };
         let mut was_released = false;
         loop {
+            let seen = wake.generation();
             if stop.load(Ordering::SeqCst) {
                 break;
             }
             let released = gate.load(Ordering::SeqCst);
             source.set_enabled(!released);
             if released {
-                // Park released while gated; the return recreates fresh
-                // (never a second same-tap enable after a stall).
+                // The return recreates fresh (never a second same-tap
+                // enable after a stall). Service native deliveries while
+                // released, but only a gate transition re-arms the tap.
                 was_released = true;
-                source.pump(100);
+                let _ = source.take_disable();
                 publish(&source);
+                wake.park(seen, None);
                 continue;
             }
             if was_released {
@@ -1235,7 +1259,7 @@ mod live {
                     }
                 }
             }
-            match source.pump(100) {
+            match source.take_disable() {
                 crate::ffi::TapPump::Held | crate::ffi::TapPump::TimeoutRecovered => {}
                 crate::ffi::TapPump::NeedsRecreate => {
                     match crate::ffi::DragTapSource::create(&tap_gate, meta_want, meta_mask, &tx) {
@@ -1255,9 +1279,12 @@ mod live {
                 }
                 crate::ffi::TapPump::UserDisabled => {
                     was_released = true;
+                    publish(&source);
+                    continue;
                 }
             }
             publish(&source);
+            wake.park(seen, None);
         }
         publish(&source);
     }
@@ -1377,10 +1404,7 @@ mod live {
         use super::{DragPlan, SampleGuards, fences_for, resolve_press_owner};
         use std::sync::atomic::Ordering;
         // Tap gate follows lock/Secure Input (released = pass untouched).
-        state.gate.store(
-            !reads.session_unlocked || reads.secure_active,
-            Ordering::SeqCst,
-        );
+        state.set_gate(!reads.session_unlocked || reads.secure_active);
         // Escape arrives on the channel plus the coalesced pending flag
         // (the flag survives a full channel; the turn drains both, and the
         // session consumes the cancel only while a gesture holds).
