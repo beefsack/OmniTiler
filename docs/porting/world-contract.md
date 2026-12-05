@@ -1131,8 +1131,10 @@ the outer v4 capture envelope:
   can call `DescribeWorld`. The array carries existing [v4 command objects](#worldcommand-payloads),
   not queue envelopes or producer command counters. Null and non-arrays
   refuse. Omitting the field or sending `[]` preserves the existing reply
-  shape and encoding; there is no version bump. KWin continues to use the
-  external queue lane.
+  shape and encoding; there is no version bump. KWin sends shortcut
+  segments inline; external senders keep the queue lane. An irrecoverable
+  inline cut the broker never admitted drops alone without generation
+  reset ([KDE rapid input](../decisions/commands.md#kde-rapid-input)).
 - The broker validates every entry before dispatch. If the parked FIFO and
   inline array together exceed 128 entries, the whole capture refuses as
   `queue-full`. Invalid inline input refuses in-band without rotating the
