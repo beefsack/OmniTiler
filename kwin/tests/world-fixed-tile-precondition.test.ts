@@ -9,7 +9,7 @@
 // extra report rounds between enable and the immediate command: exact
 // intervening command/report counts are asserted, and the enable/tile replies
 // pin the exact window set plus logical/native bindings (never type-only).
-// Every test emits its complete unsliced calls/reports/replies/takes/store
+// Every test emits its complete unsliced calls/reports/replies/inline results/store
 // trace via test-context diagnostics (success included; no repo artifact).
 // If a complete-report case refuses, the test stops with the exact trace (no
 // production fix here). The incomplete case is an observe-only held report,
@@ -24,7 +24,6 @@ import { dirname, join, resolve } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 
 import { startWorldAdapterEntry } from "../src/world-entry";
-import { createMiniBroker, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 
 const WIN_O = "11111111-1111-1111-1111-111111111111";
 const WIN_F = "44444444-4444-4444-4444-444444444444";
@@ -62,7 +61,7 @@ class WorldBridge {
         this.proc = proc;
         const stdout = proc.stdout;
         if (stdout === null || stdout === undefined) {
-            throw new Error("world_eval stdout unavailable");
+            throw new Error("broker_world_eval stdout unavailable");
         }
         createInterface({ input: stdout }).on("line", (line: string) => {
             this.waiters.shift()?.resolve(line);
@@ -74,7 +73,7 @@ class WorldBridge {
             this.failAll(error instanceof Error ? error : new Error(String(error)));
         });
         proc.on("close", (code, signal) => {
-            this.failAll(new Error(`world_eval exited code=${String(code)} signal=${String(signal)} tail=${this.stderrTail.slice(-2000)}`));
+            this.failAll(new Error(`broker_world_eval exited code=${String(code)} signal=${String(signal)} tail=${this.stderrTail.slice(-2000)}`));
         });
     }
 
@@ -89,7 +88,7 @@ class WorldBridge {
 
     static start(): WorldBridge {
         return new WorldBridge(
-            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-protocol", "--example", "world_eval"], {
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
                 cwd: repoRoot(),
                 stdio: ["pipe", "pipe", "pipe"],
             }),
@@ -101,7 +100,7 @@ class WorldBridge {
             return Promise.reject(new Error(this.dead));
         }
         if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-            return Promise.reject(new Error("world_eval process already exited"));
+            return Promise.reject(new Error("broker_world_eval process already exited"));
         }
         const line = JSON.stringify({ method, body: payload });
         return new Promise<string>((resolve, reject) => {
@@ -192,21 +191,17 @@ interface CapturedCall {
 interface FlushedRound {
     readonly index: number;
     readonly envelope: string;
-    readonly stamped: string;
-    readonly raw: string;
     readonly bound: string;
     readonly parsed: Record<string, unknown>;
 }
 
 interface Harness {
     readonly bridge: WorldBridge;
-    readonly broker: MiniBroker;
     workspace: Record<string, unknown>;
     readonly calls: CapturedCall[];
     readonly answered: Set<number>;
     readonly replies: Map<number, string>;
     readonly rounds: FlushedRound[];
-    readonly takeReplies: string[];
     readonly storeWrites: string[];
     readonly timers: Array<{ delayMs: number; callback: () => void; cancelled: boolean; fired: boolean }>;
     readonly logs: string[];
@@ -222,7 +217,7 @@ interface Harness {
     runTimers: (maxDelay?: number) => void;
     flushOne: () => Promise<FlushedRound>;
     flushAll: () => Promise<void>;
-    queueBodies: () => Array<{ index: number; body: Record<string, unknown> }>;
+    inlineCommands: () => Array<{ index: number; body: Record<string, unknown> }>;
     stop: () => Promise<void>;
 }
 
@@ -292,13 +287,11 @@ async function makeHarness(): Promise<Harness> {
     }
     const harness: Harness = {
         bridge: WorldBridge.start(),
-        broker: createMiniBroker(),
         workspace: {},
         calls: [],
         answered: new Set<number>(),
         replies: new Map<number, string>(),
         rounds: [],
-        takeReplies: [],
         storeWrites,
         timers: [],
         logs: [],
@@ -332,13 +325,11 @@ async function makeHarness(): Promise<Harness> {
             const index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
             assert.ok(index >= 0, `expected a queued DescribeWorld dispatch (queued=${harness.calls.length} answered=${harness.answered.size})`);
             const envelope = (harness.calls[index] as CapturedCall).payload;
-            const stamped = harness.broker.stampCapture(envelope);
-            const { reply: raw, settlements } = parseRawEvalWithSettlements(await harness.bridge.send("DescribeWorldWithSettlements", stamped));
-            const bound = harness.broker.bindReply(raw, envelope, settlements);
+            const bound = await harness.bridge.send("DescribeWorld", envelope);
             harness.answered.add(index);
             harness.replies.set(index, bound);
             const parsed = JSON.parse(bound) as Record<string, unknown>;
-            const round: FlushedRound = { index, envelope, stamped, raw, bound, parsed };
+            const round: FlushedRound = { index, envelope, bound, parsed };
             harness.rounds.push(round);
             (harness.calls[index] as CapturedCall).callback(bound);
             return round;
@@ -353,14 +344,21 @@ async function makeHarness(): Promise<Harness> {
             }
             throw new Error("flushAll did not converge: planner keeps dispatching");
         },
-        queueBodies: (): Array<{ index: number; body: Record<string, unknown> }> => {
+        inlineCommands: (): Array<{ index: number; body: Record<string, unknown> }> => {
             const out: Array<{ index: number; body: Record<string, unknown> }> = [];
             harness.calls.forEach((call, index) => {
-                if (call.method !== "QueueWorldCommand") {
+                if (call.method !== "DescribeWorld") {
                     return;
                 }
                 try {
-                    out.push({ index, body: JSON.parse(call.payload) as Record<string, unknown> });
+                    const body = JSON.parse(call.payload) as Record<string, unknown>;
+                    const inline = body["inlineCommands"];
+                    if (!Array.isArray(inline)) {
+                        return;
+                    }
+                    for (const command of inline as Array<Record<string, unknown>>) {
+                        out.push({ index, body: command });
+                    }
                 } catch {
                     return;
                 }
@@ -502,17 +500,10 @@ async function makeHarness(): Promise<Harness> {
                 callback(JSON.stringify({ v: 2, correlation_id: corr, outcome: "stored", stored: intentStored.length }));
                 return;
             }
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
             harness.calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(harness.broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                const takeReply = harness.broker.answerTake(payload);
-                harness.takeReplies.push(takeReply);
-                callback(takeReply);
-            }
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer = { delayMs, callback, cancelled: false, fired: false };
@@ -551,10 +542,9 @@ async function discover(h: Harness): Promise<string> {
     assert.equal(hsReply["adapter"], "test-adapter", "handshake retains the producer adapter, never a broker incarnation");
     assert.equal(hsReply["req"], hsBody["req"], "handshake echoes the request correlation");
     assert.ok(typeof hsReply["gen"] === "string" && (hsReply["gen"] as string) !== "", "handshake mints the serving generation");
-    const hsBound = h.broker.bindDiscovery(hsReplyText);
-    assert.equal((JSON.parse(hsBound) as Record<string, unknown>)["adapter"], "test-adapter", "harness passes the producer lifetime through");
-    (h.calls[hsIndex] as CapturedCall).callback(hsBound);
-    const gen = h.broker.gen;
+    assert.equal(hsReply["adapter"], "test-adapter", "harness passes the producer lifetime through");
+    (h.calls[hsIndex] as CapturedCall).callback(hsReplyText);
+    const gen = hsReply["gen"] as string;
     assert.ok(gen.length > 0, "generation bound");
     const setIndex = h.calls.findIndex((call, at) => at > hsIndex && call.method === "DiscoverWorld");
     assert.ok(setIndex >= 0, "revisioned settings follow the handshake");
@@ -580,40 +570,36 @@ async function discover(h: Harness): Promise<string> {
     return gen;
 }
 
-function queueOpOf(body: Record<string, unknown>): string {
-    const command = body["command"] as Record<string, unknown>;
-    const nested = command["command"] as Record<string, unknown> | undefined;
-    if (nested !== undefined && typeof nested["op"] === "string") {
-        return `operation:${nested["op"] as string}`;
-    }
-    return String(command["op"]);
-}
-
-function countQueueOp(h: Harness, op: string): number {
-    return h.queueBodies().filter((q) => queueOpOf(q.body) === op).length;
+function countInlineOp(h: Harness, op: string): number {
+    return h.inlineCommands().filter((q) => q.body["op"] === op).length;
 }
 
 function describeCount(h: Harness): number {
     return h.calls.filter((c) => c.method === "DescribeWorld").length;
 }
 
-function lastReadyTake(h: Harness): Record<string, unknown> | null {
-    const readys = h.takeReplies
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .filter((r) => r["outcome"] === "ready");
-    if (readys.length === 0) {
-        return null;
+function lastInlineResult(h: Harness): Record<string, unknown> | null {
+    for (let at = h.rounds.length - 1; at >= 0; at -= 1) {
+        const parsed = (h.rounds[at] as FlushedRound).parsed;
+        const results = parsed["inlineResults"];
+        if (!Array.isArray(results)) {
+            continue;
+        }
+        for (const row of [...(results as Array<Record<string, unknown>>)].reverse()) {
+            if (row["outcome"] === "ready" && row["result"] !== undefined && row["result"] !== null) {
+                return row["result"] as Record<string, unknown>;
+            }
+        }
     }
-    return (readys[readys.length - 1] as Record<string, unknown>)["result"] as Record<string, unknown> | null;
+    return null;
 }
 
 function fullTrace(h: Harness): Record<string, unknown> {
     return {
         calls: h.calls.map((c) => ({ method: c.method, payload: c.payload })),
-        rounds: h.rounds.map((r) => ({ index: r.index, envelope: r.envelope, stamped: r.stamped, raw: r.raw, bound: r.bound })),
-        takeReplies: [...h.takeReplies],
+        rounds: h.rounds.map((r) => ({ index: r.index, envelope: r.envelope, bound: r.bound })),
         storeWrites: [...h.storeWrites],
-        queues: h.queueBodies(),
+        inline: h.inlineCommands(),
         geometryWrites: [...h.geometryWrites],
         membershipWrites: [...h.membershipWrites],
         viewSwitches: [...h.viewSwitches],
@@ -630,7 +616,7 @@ function failWithTrace(t: TestContext, h: Harness, label: string, round: Flushed
     const parsed = round.parsed;
     assert.fail(
         `${label}: kind=${String(parsed["kind"] ?? "")} outcome=${String(parsed["outcome"] ?? "")} ready=${String(parsed["ready"] ?? "")} `
-        + `round=${round.index} extra=${JSON.stringify(extra)} (complete calls/reports/replies/takes in the test diagnostics above)`,
+        + `round=${round.index} extra=${JSON.stringify(extra)} (complete calls/reports/replies/inline results in the test diagnostics above)`,
     );
 }
 
@@ -639,7 +625,14 @@ function assertBoundTransport(round: FlushedRound, envelope: Record<string, unkn
     assert.equal(parsed["source"], envelope["source"], `bound reply carries the capture source (round ${round.index})`);
     assert.ok(typeof parsed["clock"] === "string", `bound reply carries the dispatch clock (round ${round.index})`);
     assert.ok("nativeInvalid" in parsed, `bound reply carries the native watermark (round ${round.index})`);
-    assert.equal("result" in parsed, false, `terminal result rides the take lane only, never the capture reply (round ${round.index})`);
+    const inline = envelope["inlineCommands"];
+    if (Array.isArray(inline)) {
+        const results = parsed["inlineResults"];
+        assert.ok(Array.isArray(results), `command-bearing reply carries positional inline results (round ${round.index})`);
+        assert.equal((results as Array<unknown>).length, inline.length, `inline results close every requested command (round ${round.index})`);
+    } else {
+        assert.equal("inlineResults" in parsed, false, `commandless reply carries no inline results (round ${round.index})`);
+    }
 }
 
 function assertExactBindings(h: Harness, round: FlushedRound, label: string): string {
@@ -710,14 +703,16 @@ function assertEnablePrecondition(h: Harness, round: FlushedRound): string {
 }
 
 async function enableWorkspace(h: Harness, t: TestContext): Promise<{ round: FlushedRound }> {
-    const tilesBefore = countQueueOp(h, "toggle-workspace-tiling");
+    const tilesBefore = countInlineOp(h, "toggle-workspace-tiling");
     const describesBefore = describeCount(h);
     assert.equal(h.handle.getWorkspaceTilingSnapshot().tiled, false, "precondition: workspace starts floating");
     h.handle.requestWorkspaceTilingToggle();
     h.runTimers();
-    const filed = h.queueBodies().filter((q) => queueOpOf(q.body) === "toggle-workspace-tiling");
-    assert.equal(filed.length, tilesBefore + 1, `enable files exactly one toggle-workspace-tiling command: ${JSON.stringify(h.queueBodies().map((q) => queueOpOf(q.body)))}`);
-    const cmd = (filed[filed.length - 1] as { body: Record<string, unknown> }).body["command"] as Record<string, unknown>;
+    const filed = h.inlineCommands().filter((q) => q.body["op"] === "toggle-workspace-tiling");
+    assert.equal(filed.length, tilesBefore + 1, `enable files exactly one toggle-workspace-tiling command: ${JSON.stringify(h.inlineCommands().map((q) => q.body["op"]))}`);
+    const enableHead = filed[filed.length - 1] as { body: Record<string, unknown> };
+    const cmd = enableHead.body;
+    assert.equal(cmd["op"], "toggle-workspace-tiling", "enable carries the tiling op inline");
     assert.equal(cmd["out"], OUT, "enable names the single output");
     // Exactly ONE enable report dispatched: the press queues a single
     // DescribeWorld and the single flush converges tiling. A scheduled
@@ -746,14 +741,14 @@ async function runFixedTileLeg(intervening: 0 | 2, t: TestContext): Promise<void
         await discover(h);
         h.runTimers();
         await h.flushAll();
-        assert.equal(countQueueOp(h, "toggle-workspace-tiling"), 0, "no enable command before the leg");
+        assert.equal(countInlineOp(h, "toggle-workspace-tiling"), 0, "no enable command before the leg");
         const { round: enableRound } = await enableWorkspace(h, t);
         const enableLogical = assertEnablePrecondition(h, enableRound);
         const fixedBraced = `{${WIN_F}}`;
         // Independent observation-only rounds between enable and the
         // immediate tile command (0 or 2 by leg). Each must file no
         // command and stay accepted on a complete report.
-        const queuesBeforeGap = h.queueBodies().length;
+        const queuesBeforeGap = h.inlineCommands().length;
         const describesBeforeGap = describeCount(h);
         for (let i = 0; i < intervening; i += 1) {
             h.fire("windowActivated");
@@ -766,25 +761,26 @@ async function runFixedTileLeg(intervening: 0 | 2, t: TestContext): Promise<void
             }
             assertBoundTransport(round, JSON.parse(round.envelope) as Record<string, unknown>);
         }
-        assert.equal(h.queueBodies().length, queuesBeforeGap, `exactly ${intervening} observation-only gap rounds file no command`);
+        assert.equal(h.inlineCommands().length, queuesBeforeGap, `exactly ${intervening} observation-only gap rounds file no command`);
         assert.equal(describeCount(h) - describesBeforeGap, intervening, `exactly ${intervening} intervening DescribeWorld rounds`);
         // Immediate explicit tile with no silent settle in between: exactly
         // one new queue (toggle-float) and exactly one new DescribeWorld
         // queued by the press before the flush below.
-        const queuesBeforeTile = h.queueBodies().length;
+        const queuesBeforeTile = h.inlineCommands().length;
         const describesBeforeTile = describeCount(h);
         h.setActive(fixedBraced);
         h.handle.requestFloat();
         h.runTimers();
-        const newQueues = h.queueBodies().slice(queuesBeforeTile);
-        assert.equal(newQueues.length, 1, `immediate tile files exactly one command, got ${JSON.stringify(newQueues.map((q) => queueOpOf(q.body)))}`);
-        assert.equal(queueOpOf((newQueues[0] as { body: Record<string, unknown> }).body), "toggle-float", "immediate command is the explicit toggle-float");
-        const direct = ((newQueues[0] as { body: Record<string, unknown> }).body["command"] as Record<string, unknown>);
+        const newQueues = h.inlineCommands().slice(queuesBeforeTile);
+        assert.equal(newQueues.length, 1, `immediate tile files exactly one command, got ${JSON.stringify(newQueues.map((q) => q.body["op"]))}`);
+        const tileHead = newQueues[0] as { body: Record<string, unknown> };
+        assert.equal(tileHead.body["op"], "toggle-float", "immediate command is the explicit toggle-float");
+        const direct = tileHead.body;
         assert.equal(direct["op"], "toggle-float", "immediate command is the direct toggle-float");
         assert.ok(!("command" in direct), "direct v4 shape carries no operation wrapper");
         // Ordinary keyboard intents resolve implicit at core current focus
-        // (docs/decisions/commands.md#kde-rapid-input); the terminal
-        // take result below keeps the explicit fixed-client id.
+        // (docs/decisions/commands.md#kde-rapid-input); the positional
+        // terminal inline result below keeps the explicit fixed-client id.
         assert.deepEqual(direct["win"], { currentFocus: true }, "explicit tile resolves implicit at execution (marker on the wire)");
         assert.ok(Array.isArray(direct["rect"]), "floating fixed unfloat carries the live frame");
         assert.equal(describeCount(h) - describesBeforeTile, 1, "press queues exactly one DescribeWorld before the tile flush (no silent extra rounds)");
@@ -805,19 +801,19 @@ async function runFixedTileLeg(intervening: 0 | 2, t: TestContext): Promise<void
         assert.equal(fixedRow["frame_auth"], "controlled", `fixed tile under controlled frame authority: ${JSON.stringify(fixedRow)}`);
         assert.equal(fixedRow["member_auth"], "controlled", `fixed tile under controlled membership authority: ${JSON.stringify(fixedRow)}`);
         assert.ok(fixedRow["frame"] !== null, `fixed tile carries desired geometry: ${JSON.stringify(fixedRow)}`);
-        const takeResult = lastReadyTake(h);
-        assert.ok(takeResult !== null, `take lane carries the terminal result (takes=${h.takeReplies.length})`);
+        const takeResult = lastInlineResult(h);
+        assert.ok(takeResult !== null, `bound capture carries the positional terminal result`);
         assert.equal((takeResult as Record<string, unknown>)["op"], "toggle-float", `terminal result is the toggle-float: ${JSON.stringify(takeResult)}`);
         assert.equal((takeResult as Record<string, unknown>)["win"], WIN_F, "terminal result names the fixed client");
         assert.equal((takeResult as Record<string, unknown>)["rect"], null, "explicit tile carries a null rect result");
         // Converge the acceptance: one more observation-only round lets
-        // the take-lane terminal settle the tile override, then the fixed
+        // the positional terminal settle the tile override, then the fixed
         // tile sticks with zero further commands and the store keeps the
         // tile override disjoint from floats.
         h.fire("windowActivated");
         h.runTimers();
         await h.flushAll();
-        assert.equal(countQueueOp(h, "toggle-float"), 1, "explicit tile never replays after settlement");
+        assert.equal(countInlineOp(h, "toggle-float"), 1, "explicit tile never replays after settlement");
         const settledWrites = h.storeWrites.map((raw) => JSON.parse(raw) as Record<string, unknown>);
         assert.ok(settledWrites.length >= 1, `expected settled store writes, got ${settledWrites.length}`);
         // Schema2 exact opaque persistence: every write carries the v2

@@ -12,7 +12,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
-import { DISABLED_PRESENTATION } from "./world-wire-harness";
+import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 const WS_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const WIN_A = "11111111-1111-1111-1111-111111111111";
@@ -62,6 +62,9 @@ function makeHarness(initial: LiveSpec[]) {
     const geometryWrites: string[] = [];
     let activeBraced: string | null = initial.length > 0 ? (initial[0] as LiveSpec).braced : null;
     const calls: Array<{ method: string; payload: string; callback: (reply: unknown) => void }> = [];
+    // Positional inline settlement: every command capture records its
+    // requested arity so the bound accept can close exactly those slots.
+    const pendingInline = new Map<string, Array<Record<string, unknown>>>();
     const timers: Array<{ delay: number; cb: () => void }> = [];
     const logs: string[] = [];
     type Handler = (payload?: unknown) => void;
@@ -158,21 +161,13 @@ function makeHarness(initial: LiveSpec[]) {
         adapter: "test-adapter",
         callDbus: (_s, _p, _i, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }            }
+            if (method === "DescribeWorld") {
+                const body = JSON.parse(payload) as Record<string, unknown>;
+                const inline = body["inlineCommands"];
+                if (Array.isArray(inline) && inline.length > 0) {
+                    pendingInline.set(body["source"] as string, inline.map(() => ({ outcome: "ready", result: null })));
+                }
+            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -213,11 +208,12 @@ function makeHarness(initial: LiveSpec[]) {
         // output): the producer adapter lifetime, the serving generation,
         // the capture source correlation and native watermark. This
         // scripted harness advances broker obs and revision together.
-        // Terminal results ride the take lane requester-only, never the
-        // capture reply.
+        // Command outcomes settle positionally in this bound reply.
         const { result, ...snapshot } = extra;
-        if (result !== undefined) {
-            (globalThis as Record<string, unknown>)["__takeResult"] = result;
+        const inlineResults = pendingInline.get(source);
+        pendingInline.delete(source);
+        if (inlineResults !== undefined && result !== undefined) {
+            inlineResults[0] = { outcome: "ready", result };
         }
         const text = JSON.stringify({
             v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
@@ -234,6 +230,7 @@ function makeHarness(initial: LiveSpec[]) {
             scopes: [{ scope: { kind: "workspace", out: OUT, ws: WS_A }, auth: "controlled", reason: "" }],
             workspaces: [], outputs: [], windows: [], transfers: [], dragPreview: null,
             ...snapshot,
+            ...(inlineResults === undefined ? {} : { inlineResults }),
         });
         const parsed = parseWorldReply(text);
         assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -282,7 +279,7 @@ function makeHarness(initial: LiveSpec[]) {
         // Replying here leaves the flight idle for the test body.
         const auto = lastCall("DescribeWorld");
         const autoBody = JSON.parse(auto.payload);
-        assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+        assert.equal(autoBody["inlineCommands"], undefined, "the idle capture carries no inline batch");
         auto.callback(accepted(gen, autoBody.source, autoBody.nativeInvalid, "0"));
     };
     const fire = (name: keyof typeof signals, payload?: unknown): void => {
@@ -302,6 +299,8 @@ function makeHarness(initial: LiveSpec[]) {
             const f = liveFrame(bare);
             return [f.x, f.y, f.width, f.height];
         },
+        commandOf: (payload: string): Record<string, unknown> | null =>
+            inlineCommandsOf(payload)[0] ?? null,
     };
 }
 
@@ -341,9 +340,10 @@ const winRow = (
 });
 
 describe("world unfloat immediate retile", () => {
-    // Filed requestFloat commands carry the implicit execution-time
-    // marker (docs/decisions/commands.md#kde-rapid-input); accepted
-    // results below keep explicit subject ids.
+    // Requested requestFloat commands ride the capture-local inline batch
+    // with the implicit execution-time marker
+    // (docs/decisions/commands.md#kde-rapid-input); accepted inline results
+    // below keep explicit subject ids.
     it("floats in place then retiles synchronously with no focus event between", () => {
         const h = makeHarness([
             termSpec(WIN_A, { x: 0, y: 0, width: 400, height: 600 }),
@@ -359,9 +359,9 @@ describe("world unfloat immediate retile", () => {
         h.runTimers();
         let call = h.lastCall("DescribeWorld");
         let body = JSON.parse(call.payload) as Record<string, unknown>;
-        const filedFloat = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
+        const filedFloat = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         assert.deepEqual(
-            filedFloat["command"] as Record<string, unknown>,
+            filedFloat,
             { op: "toggle-float", win: { currentFocus: true }, rect: null },
         );
         call.callback(h.accepted("gen-1", body["source"] as string, body["nativeInvalid"] as string, "1", {
@@ -385,9 +385,9 @@ describe("world unfloat immediate retile", () => {
         h.runTimers();
         call = h.lastCall("DescribeWorld");
         body = JSON.parse(call.payload) as Record<string, unknown>;
-        const filedUnfloat = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
+        const filedUnfloat = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         assert.deepEqual(
-            filedUnfloat["command"] as Record<string, unknown>,
+            filedUnfloat,
             { op: "toggle-float", win: { currentFocus: true }, rect: [...TILE_LEFT] },
         );
         call.callback(h.accepted("gen-1", body["source"] as string, body["nativeInvalid"] as string, "2", {
@@ -450,9 +450,9 @@ describe("world unfloat immediate retile", () => {
         h.runTimers();
         const call = h.lastCall("DescribeWorld");
         const body = JSON.parse(call.payload) as Record<string, unknown>;
-        const filedFixed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
+        const filedFixed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         assert.deepEqual(
-            filedFixed["command"] as Record<string, unknown>,
+            filedFixed,
             { op: "toggle-float", win: { currentFocus: true }, rect: [...FLOAT_F] },
         );
         const writesBefore = h.geometryWrites.length;

@@ -49,7 +49,6 @@ import {
 } from "../src/world-report";
 import { applyWorldRoster, createWorldRosterSpendState } from "../src/world-roster";
 import {
-    awaitQueueCount,
     deskById,
     discover,
     lastDescribeReply,
@@ -311,11 +310,18 @@ async function mintFour(h: Harness, dispatch: number): Promise<Minted> {
     const requests: string[] = [issuing];
     const rawReplies: string[] = [];
     rawReplies.push(await h.bridge.send("DescribeWorld", issuing));
+    // The command rides only the issuing capture. Re-emissions are
+    // commandless observations: replaying the inline batch would execute
+    // the same press four times instead of advancing one retained reply.
+    const { inlineCommands: issuingCommands, ...commandlessEnvelope } = envelope as Record<string, unknown> & {
+        inlineCommands?: unknown;
+    };
+    void issuingCommands;
     for (let i = 1; i <= 3; i += 1) {
         const predecessor = JSON.parse(rawReplies[i - 1]!) as { rev: string };
         const report = envelope["report"] as Record<string, unknown>;
         const clone = {
-            ...(envelope as object),
+            ...(commandlessEnvelope as object),
             source: `${envelope["source"] as string}-r${String(i + 1)}`,
             sourceSeq: String(seqBase + i),
             report: { ...report, focusChanges: { after: predecessor.rev, events: [] } },
@@ -825,8 +831,10 @@ describe("world retained focus requests genuine producer", () => {
             assert.deepEqual(h.viewWrites, [], "startup does not switch away from the origin");
             const from = h.calls.length;
             h.handle.requestWorkspaceSelect(2);
-            await awaitQueueCount(h, "select-numbered", 1);
             const dispatch = await awaitDispatch(h, from);
+            const issuing = JSON.parse(h.calls[dispatch]?.payload as string) as { inlineCommands?: Array<Record<string, unknown>> };
+            assert.equal(issuing.inlineCommands?.length, 1, "selection rides the issuing capture inline");
+            assert.equal(issuing.inlineCommands?.[0]?.["op"], "select-numbered", "issuing inline command is the numbered selection");
             const minted = await mintFour(h, dispatch);
             await proveLatestOnly(h, dispatch, minted, {
                 cause: "explicit-command",

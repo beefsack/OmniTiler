@@ -88,9 +88,9 @@ function applyBoundReply(target: string, id: string, request: { cause: "automati
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
     // capture source correlation and the local native watermark. Broker
-    // obs/rev advance together here; the terminal result stays null
-    // (requester-only on the take lane). Focus rides the retained
-    // focusRequest lane; the retired effects lane stays empty.
+    // obs/rev advance together here; this apply-only leg supplies no
+    // transport command outcome. Focus rides the retained focusRequest
+    // lane; the retired effects lane stays empty.
     const state = new WorldAdapterState("test-adapter", "owner-a");
     assert.equal(state.onDiscovery("gen-1", "test-adapter"), true);
     state.invalidate();
@@ -427,23 +427,7 @@ function makeEntryHarness(qmlLists = false): EntryHarness {
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"],
-                    globalCmd: String(calls.filter((q) => q.method === "QueueWorldCommand").length) }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }
-            } else if (method === "ReadNativePreimage") {
+            if (method === "ReadNativePreimage") {
                 // Synchronous empty-seed ack (v1 exact keys): the store
                 // hydrates for the live generation with zero retained rows.
                 const seedBody = JSON.parse(payload) as Record<string, unknown>;
@@ -529,8 +513,8 @@ function entryAcceptedReply(gen: string, source: string, nativeInvalid: string, 
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
     // capture source correlation and native watermark. This scripted
-    // harness advances broker obs and revision together; terminal results
-    // stay requester-only on the take lane.
+    // harness advances broker obs and revision together; explicit command
+    // outcomes arrive positionally on this same reply.
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
         ready: true, consumed: false,
@@ -564,12 +548,12 @@ function entryDiscover(h: EntryHarness, gen = "gen-1"): void {
     h.runTimers();
     // Settle the discovery-triggered observation report first: the entry
     // auto-dispatches one observation-only DescribeWorld on bind, and a
-    // command issued while it is in flight queues in FIFO order behind it.
-    // Replying here leaves the flight idle for the test body.
+    // command issued while it is in flight waits for the next capture in
+    // FIFO order. Replying here leaves the flight idle for the test body.
     const auto = [...h.calls].reverse().find((c) => c.method === "DescribeWorld");
     assert.ok(auto !== undefined);
     const autoBody = JSON.parse(auto.payload);
-    assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+    assert.equal(autoBody["inlineCommands"], undefined, "the idle capture carries no inline batch");
     assert.equal((autoBody["report"] as Record<string, unknown>)["command"], undefined, "inner reports never carry a command");
     auto.callback(entryAcceptedReply(gen, autoBody["source"] as string, autoBody["nativeInvalid"] as string, "0"));
 }
@@ -581,13 +565,21 @@ function entryRound(h: EntryHarness, extra: Record<string, unknown> = {}): void 
     assert.ok(call !== undefined);
     const body = JSON.parse(call.payload);
     h.rev.n += 1;
-    // Terminal results ride the take lane requester-only, never the
-    // capture reply.
+    // The requested command rides this capture's inline batch; close
+    // exactly those positions and let the scripted terminal result fill
+    // the sole command slot.
     const { result, ...snapshot } = extra;
+    const inline = body["inlineCommands"];
+    assert.ok(Array.isArray(inline) && inline.length === 1, "the request carries one inline command");
+    const inlineResults: Array<{ outcome: "ready"; result: unknown }> =
+        inline.map(() => ({ outcome: "ready", result: null }));
     if (result !== undefined) {
-        (globalThis as Record<string, unknown>)["__takeResult"] = result;
+        inlineResults[0] = { outcome: "ready", result };
     }
-    call.callback(entryAcceptedReply("gen-1", body.source, body.nativeInvalid, String(h.rev.n), snapshot));
+    call.callback(entryAcceptedReply("gen-1", body.source, body.nativeInvalid, String(h.rev.n), {
+        ...snapshot,
+        inlineResults,
+    }));
 }
 
 describe("world entry automatic-float stacking", () => {

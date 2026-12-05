@@ -345,15 +345,10 @@ describe("world ordinary frame engine carrier", () => {
             owner: "owner-a",
             adapter: "test-adapter",
             callDbus: (_service, _path, _iface, method, payload, callback): void => {
-                if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+                if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                     return;
                 }
                 calls.push({ method, payload, callback });
-                if (method === "QueueWorldCommand") {
-                    callback(broker.answerQueue(payload));
-                } else if (method === "TakeCommandResult") {
-                    callback(broker.answerTake(payload));
-                }
             },
             scheduleOnce: (delayMs, callback): (() => void) => {
                 const timer: Timer = { delayMs, callback, cancelled: false, fired: false };

@@ -1,0 +1,863 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { setImmediate } from "node:timers/promises";
+
+import { WORLD_TIMEOUT_MS } from "../src/world-entry";
+import {
+    awaitDescribeFrom,
+    describeEnvelopeAt,
+    discover,
+    inlineCommandRecords,
+    makeHarness,
+    winById,
+    type CapturedCall,
+    type Harness,
+} from "./world-producer-harness";
+
+type Body = Record<string, unknown>;
+const D = "win-d";
+const T = "win-t";
+const EXTERNAL_WIN = "win-external";
+const EXTERNAL_CLIENT = "external-panel";
+
+function parse(raw: string): Body {
+    return JSON.parse(raw) as Body;
+}
+
+function press(h: Harness): void {
+    const shortcut = h.shortcuts.get("Meta+G");
+    assert.ok(shortcut, "registered toggle-float shortcut");
+    shortcut();
+}
+
+function activate(h: Harness, id: string): void {
+    h.activeRef = winById(h, id);
+    h.fire("windowActivated", h.activeRef);
+}
+
+function inlineCommands(capture: Body): Body[] | null {
+    const raw = capture["inlineCommands"];
+    return raw === undefined ? null : raw as Body[];
+}
+
+function queueCalls(h: Harness): CapturedCall[] {
+    return h.calls.filter((call) => call.method === "QueueWorldCommand");
+}
+
+function takeCalls(h: Harness): CapturedCall[] {
+    return h.calls.filter((call) => call.method === "TakeCommandResult");
+}
+
+function replyAt(h: Harness, index: number): Body {
+    const raw = h.replies.get(index);
+    assert.ok(raw !== undefined, `answered capture ${index}`);
+    return parse(raw);
+}
+
+function deliverDescribe(h: Harness, index: number, raw: string): void {
+    h.answered.add(index);
+    h.replies.set(index, raw);
+    (h.calls[index] as CapturedCall).callback(raw);
+}
+
+// Deliver one recorded capture to the real broker and hand the real reply
+// back to the adapter without pumping production timers. Callers use this
+// when the assertion is about what the adapter does (or does not) dispatch
+// after the reply; flushAt would pump and hide an unwanted resend.
+async function deliverRequestedCapture(
+    h: Harness,
+    index: number,
+    payloadOverride?: string,
+): Promise<{ raw: string; reply: Body }> {
+    const payload = payloadOverride ?? (h.calls[index] as CapturedCall).payload;
+    const raw = await h.bridge.send("DescribeWorld", payload);
+    deliverDescribe(h, index, raw);
+    return { raw, reply: parse(raw) };
+}
+
+async function pumpTimers(h: Harness, rounds: number): Promise<void> {
+    for (let round = 0; round < rounds; round += 1) {
+        h.runTimers();
+        await setImmediate();
+    }
+}
+
+function unhandledDescribes(h: Harness, from: number): number[] {
+    return h.calls.flatMap((call, index) =>
+        index >= from && call.method === "DescribeWorld" && !h.answered.has(index) ? [index] : []);
+}
+
+function fireWindowSignal(
+    h: Harness,
+    win: string,
+    signal: "frameGeometryChanged" | "outputChanged" | "desktopsChanged" | "hiddenChanged",
+): void {
+    const ref = winById(h, win);
+    const handlers = ref.__signals[signal].handlers;
+    assert.ok(handlers.length > 0, `${signal} subscribed on ${win}`);
+    for (const handler of [...handlers]) {
+        handler();
+    }
+}
+
+function floating(reply: Body, win: string): boolean | null {
+    const rows = reply["windows"] as Body[] | undefined;
+    const value = rows?.find((row) => row["win"] === win)?.["floating"];
+    return typeof value === "boolean" ? value : null;
+}
+
+function assertInlineReady(reply: Body, expected: ReadonlyArray<readonly [string, string]>): void {
+    assert.equal(reply["ready"], true, `incorporated inline reply: ${JSON.stringify(reply)}`);
+    const rows = reply["inlineResults"] as Body[] | undefined;
+    assert.ok(Array.isArray(rows), `inline reply carries positional results: ${JSON.stringify(reply)}`);
+    assert.equal(rows.length, expected.length, "one inline result per input command");
+    rows.forEach((row, index) => {
+        assert.equal(row["outcome"], "ready", `inline result ${index}`);
+        const result = row["result"] as Body | null;
+        const pair = expected[index];
+        assert.ok(pair !== undefined, `expected subject ${index}`);
+        assert.deepEqual([result?.["op"], result?.["win"]], [pair[0], pair[1]],
+            `inline result ${index} subject`);
+    });
+}
+
+async function until(h: Harness, predicate: () => boolean, message: string): Promise<void> {
+    const deadline = performance.now() + 5_000;
+    while (performance.now() < deadline) {
+        if (predicate()) {
+            return;
+        }
+        h.runTimers();
+        await setImmediate();
+    }
+    assert.ok(predicate(), `${message}\n${h.logs.slice(-12).join("\n")}`);
+}
+
+async function queueExternalFocus(h: Harness, gen: string, win: string, count: number): Promise<void> {
+    for (let cmd = 1; cmd <= count; cmd += 1) {
+        const reply = parse(await h.bridge.send("QueueWorldCommand", JSON.stringify({
+            v: 4, gen, client: EXTERNAL_CLIENT, clientCmd: String(cmd),
+            command: { op: "focus", win },
+        })));
+        assert.equal(reply["outcome"], "queued", `external focus ${cmd} filed: ${JSON.stringify(reply)}`);
+    }
+}
+
+// The eval seam has one fixed sender and no D-Bus auth. It still routes
+// unknown methods through the production WorldService.error_body, so this
+// is the genuine unbound bind_response shape (empty source, zero watermark)
+// produced by the broker itself; only the kind is substituted for the
+// authorization path the seam cannot reach.
+async function realUnboundBody(h: Harness): Promise<Body> {
+    const body = parse(await h.bridge.send("WaitWorldWake", "{}"));
+    assert.equal(body["v"], 4);
+    assert.equal(body["outcome"], "rejected");
+    assert.equal(body["kind"], "unknown-value");
+    assert.equal(body["source"], "");
+    assert.equal(body["nativeInvalid"], "0");
+    assert.equal(body["gestureAssoc"], null);
+    assert.equal(body["gestureSettledAssoc"], null);
+    assert.equal(typeof body["gen"], "string");
+    assert.equal(typeof body["clock"], "string");
+    assert.equal(typeof body["message"], "string");
+    return body;
+}
+
+// Manual subset of the harness discovery pump: bind the real handshake but
+// leave the production settings reply unanswered. A registered press filed
+// here is parked by the settings gate; the next real settings acceptance
+// dispatches it as the first capture observation, before any commandless
+// capture can be accepted.
+async function beginDiscoveryHandshake(h: Harness): Promise<{ gen: string; settingsIndex: number }> {
+    const hsIndex = h.calls.findIndex((call) => call.method === "DiscoverWorld");
+    assert.ok(hsIndex >= 0, "entry discovers on start");
+    const hsPayload = (h.calls[hsIndex] as CapturedCall).payload;
+    const hsBody = parse(hsPayload);
+    assert.equal(hsBody["type"], "handshake", "first discovery is the handshake");
+    assert.equal(hsBody["adapter"], "test-adapter", "handshake carries the producer adapter");
+    const hsReplyText = await h.bridge.send("DiscoverWorld", hsPayload);
+    const hsReply = parse(hsReplyText);
+    assert.equal(hsReply["type"], "handshake-reply", "engine answers the handshake");
+    assert.equal(hsReply["ready"], false, "accepted handshake carries ready:false");
+    assert.equal(hsReply["kind"], "", "accepted handshake carries an empty kind");
+    assert.equal(hsReply["adapter"], "test-adapter", "handshake retains the producer adapter");
+    assert.equal(hsReply["req"], hsBody["req"], "handshake echoes the request correlation");
+    assert.equal(typeof hsReply["gen"], "string");
+    const gen = hsReply["gen"] as string;
+    assert.notEqual(gen, "", "handshake mints the serving generation");
+    (h.calls[hsIndex] as CapturedCall).callback(hsReplyText);
+
+    const settingsIndex = h.calls.findIndex((call, at) =>
+        at > hsIndex && call.method === "DiscoverWorld");
+    assert.ok(settingsIndex >= 0, "revisioned settings follow the handshake");
+    const settingsBody = parse((h.calls[settingsIndex] as CapturedCall).payload);
+    assert.equal(settingsBody["type"], "settings");
+    assert.equal(settingsBody["adapter"], "test-adapter");
+    assert.equal(settingsBody["gen"], gen);
+    assert.equal(settingsBody["rev"], "1", "first settings snapshot carries rev 1");
+    return { gen, settingsIndex };
+}
+
+async function acceptDiscoverySettings(h: Harness, index: number, gen: string): Promise<void> {
+    const payload = (h.calls[index] as CapturedCall).payload;
+    const body = parse(payload);
+    assert.equal(body["type"], "settings");
+    const replyText = await h.bridge.send("DiscoverWorld", payload);
+    const reply = parse(replyText);
+    assert.equal(reply["type"], "settings-reply", "engine answers settings");
+    assert.equal(reply["status"], "accepted", `settings accepted, got ${replyText.slice(0, 300)}`);
+    assert.equal(reply["adapter"], "test-adapter");
+    assert.equal(reply["gen"], gen);
+    assert.equal(reply["req"], body["req"]);
+    assert.equal(reply["rev"], body["rev"]);
+    h.replies.set(index, replyText);
+    (h.calls[index] as CapturedCall).callback(replyText);
+}
+
+async function awaitCaptureOrDiscovery(
+    h: Harness,
+    from: number,
+): Promise<{ kind: "capture"; index: number } | { kind: "discovery" }> {
+    for (let round = 0; round < 200; round += 1) {
+        const discovery = h.calls.findIndex((call, at) =>
+            at >= from && call.method === "DiscoverWorld" && !h.answered.has(at));
+        if (discovery >= 0) {
+            return { kind: "discovery" };
+        }
+        const capture = h.calls.findIndex((call, at) =>
+            at >= from && call.method === "DescribeWorld" && !h.answered.has(at));
+        if (capture >= 0) {
+            return { kind: "capture", index: capture };
+        }
+        h.runTimers();
+        await setImmediate();
+    }
+    assert.fail("an unbound refusal left no replay, recovery capture, or rediscovery");
+}
+
+async function driveUntilFloating(h: Harness, from: number, win: string): Promise<void> {
+    let cursor = from;
+    for (let round = 0; round < 8; round += 1) {
+        const index = await awaitDescribeFrom(h, cursor);
+        await h.flushAt(index);
+        if (floating(replyAt(h, index), win) === true) {
+            return;
+        }
+        cursor = index + 1;
+        h.runTimers();
+        await setImmediate();
+    }
+    assert.fail(`the entry never applied the later press to ${win}`);
+}
+
+describe("inline sealed shortcut delivery through the real broker", () => {
+    it("carries a sealed shortcut in one inline capture with no queue or take round trip", async () => {
+        const h = await makeHarness(D, [D, T]);
+        try {
+            await discover(h);
+            const from = h.calls.length;
+            press(h);
+            assert.equal(queueCalls(h).length, 0, "an inline press must not file QueueWorldCommand");
+
+            const index = await awaitDescribeFrom(h, from);
+            const capture = describeEnvelopeAt(h, index);
+            const commands = inlineCommands(capture);
+            assert.ok(commands !== null && commands.length === 1, "one sealed command rides the capture");
+            assert.equal(commands[0]?.["op"], "toggle-float");
+            assert.equal(commands[0]?.["rect"], null);
+            assert.deepEqual(commands[0]?.["win"], { currentFocus: true });
+
+            await h.flushAt(index);
+            const reply = replyAt(h, index);
+            assert.equal(floating(reply, D), true);
+            assertInlineReady(reply, [["toggle-float", D]]);
+            assert.equal(takeCalls(h).length, 0, "inline work has no take lane");
+            assert.equal(queueCalls(h).length, 0, "no external queue entry is minted");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("replays a lost ready capture byte-for-byte and never re-executes the inline toggle", async () => {
+        const h = await makeHarness(D, [D, T]);
+        try {
+            await discover(h);
+            const from = h.calls.length;
+            const priorTimers = new Set(h.timers);
+            press(h);
+            assert.equal(queueCalls(h).length, 0, "an inline press must not file QueueWorldCommand");
+            const first = await awaitDescribeFrom(h, from);
+            const payload = (h.calls[first] as CapturedCall).payload;
+            const capture = describeEnvelopeAt(h, first);
+            assert.equal(inlineCommands(capture)?.length, 1);
+            const watchdog = h.timers.find((timer) =>
+                !priorTimers.has(timer) && !timer.cancelled && !timer.fired &&
+                timer.delayMs === WORLD_TIMEOUT_MS);
+            assert.ok(watchdog, "capture ACK watchdog");
+
+            // The broker really incorporates the inline toggle. Its ready
+            // result is never delivered to the adapter: only the callback
+            // is lost, exactly like a dropped D-Bus reply.
+            const firstRaw = await h.bridge.send("DescribeWorld", payload);
+            const firstReply = parse(firstRaw);
+            assert.equal(floating(firstReply, D), true, "the broker executed before the callback loss");
+            assertInlineReady(firstReply, [["toggle-float", D]]);
+            assert.equal(h.replies.has(first), false, "the ready result never reached the adapter");
+
+            watchdog.fired = true;
+            watchdog.callback();
+            const replay = await awaitDescribeFrom(h, first + 1);
+            assert.equal((h.calls[replay] as CapturedCall).payload, payload,
+                "ambiguous delivery replays the identical envelope");
+            await h.flushAt(replay);
+            assert.equal(h.replies.get(replay), firstRaw,
+                "the broker's remembered bytes settle the replay without re-execution");
+            const recovered = replyAt(h, replay);
+            assert.equal(recovered["rev"], firstReply["rev"], "exact replay publishes no new revision");
+            assert.equal(floating(recovered, D), true, "the toggle is not executed a second time");
+            assertInlineReady(recovered, [["toggle-float", D]]);
+            assert.equal(takeCalls(h).length, 0, "inline recovery never claims a take result");
+            assert.equal(queueCalls(h).length, 0, "inline recovery never files the queue lane");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("rebinds a real pre-ready not-run inline reply with the frozen report and array intact", async () => {
+        const h = await makeHarness(D, [D, T]);
+        try {
+            // The stock discover(h) settles the initial ready world. Bind
+            // the real handshake manually and leave settings unanswered so
+            // the first accepted report is still ahead of us.
+            const opened = await beginDiscoveryHandshake(h);
+            // One unreadable native fact makes the adapter's own capture
+            // pre-ready; the broker then returns the genuine bootstrap
+            // verdict (ready:false, every inline entry not-run). Reflect.set
+            // writes the deliberately invalid native value without casting
+            // the fake window to an unchecked shape.
+            Reflect.set(winById(h, T), "wantsInput", "unreadable");
+            const from = h.calls.length;
+            press(h);
+            assert.equal(queueCalls(h).length, 0, "an inline press must not file QueueWorldCommand");
+            assert.deepEqual(h.calls.slice(from).filter((call) => call.method === "DescribeWorld"), [],
+                "the sealed press waits behind the real settings gate");
+            // The real settings acceptance synchronously dispatches the
+            // parked seal; no commandless ready capture precedes it.
+            await acceptDiscoverySettings(h, opened.settingsIndex, opened.gen);
+            const first = await awaitDescribeFrom(h, from);
+            const frozen = describeEnvelopeAt(h, first);
+            const commands = inlineCommands(frozen);
+            assert.ok(commands !== null && commands.length === 1, "the sealed command rides the pre-ready capture");
+            assert.equal((frozen["report"] as Body)["complete"], false,
+                "the producer report is genuinely pre-ready");
+
+            await h.flushAt(first);
+            const bootstrap = replyAt(h, first);
+            assert.equal(bootstrap["ready"], false, "the broker accepted a bootstrap, not a ready run");
+            const rows = bootstrap["inlineResults"] as Body[] | undefined;
+            assert.ok(Array.isArray(rows) && rows.length === 1, "one not-run row per inline entry");
+            assert.deepEqual(Object.keys(rows[0] as Body), ["outcome"]);
+            assert.equal(rows[0]?.["outcome"], "not-run");
+
+            // not-run is definitive: nothing was retained or executed, so
+            // the same frozen report and exact array must ride a fresh
+            // source. Slicing the envelope or rebuilding the report would
+            // lose the press-time cut.
+            const retry = await awaitDescribeFrom(h, first + 1);
+            const fresh = describeEnvelopeAt(h, retry);
+            assert.notEqual(fresh["source"], frozen["source"], "a definitive retry mints a fresh source");
+            assert.ok(BigInt(fresh["sourceSeq"] as string) > BigInt(frozen["sourceSeq"] as string));
+            assert.equal(fresh["nativeInvalid"], frozen["nativeInvalid"]);
+            assert.deepEqual(fresh["report"], frozen["report"],
+                "the exact frozen report is structurally retained");
+            assert.deepEqual(inlineCommands(fresh), commands,
+                "the exact inline array is structurally retained");
+            // JSON.parse alone would silently discard a duplicate outer
+            // inlineCommands key. The real broker must admit these bytes.
+            await h.flushAt(retry);
+            const rebound = replyAt(h, retry);
+            assert.equal(rebound["ready"], false, `rebound request was admitted: ${JSON.stringify(rebound)}`);
+            assert.deepEqual(rebound["inlineResults"], [{ outcome: "not-run" }]);
+            assert.equal(queueCalls(h).length, 0, "the rebind stays on the inline lane");
+            assert.equal(takeCalls(h).length, 0, "not-run never becomes a take result");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("holds a pre-ready inline-free queue-full drain until real readiness, then proves the seal and executes once", async () => {
+        // Fixture boundary: only the one forwarded inline-free drain
+        // envelope has its screen fact marked unusable (the exact bootstrap
+        // shape a producer emits for a held screen). Every subject-bearing
+        // report row, the held seal's complete frozen press-time report, and
+        // the entire broker response stay genuine. The queue-full refusal
+        // below is what keeps the first capture from advancing readiness.
+        const h = await makeHarness(D, [D, T, EXTERNAL_WIN]);
+        try {
+            const opened = await beginDiscoveryHandshake(h);
+
+            // External FIFO really fills before readiness: the queue lane
+            // admits commands, but no capture has made the broker ready.
+            // Their focus target is the already-focused press window so the
+            // drain's own state change is subject-neutral to the held seal.
+            await queueExternalFocus(h, opened.gen, D, 128);
+            const fullProbe = parse(await h.bridge.send("QueueWorldCommand", JSON.stringify({
+                v: 4, gen: opened.gen, client: EXTERNAL_CLIENT, clientCmd: "129",
+                command: { op: "focus", win: D },
+            })));
+            assert.equal(fullProbe["outcome"], "rejected");
+            assert.equal(fullProbe["kind"], "queue-full", "the broker queue is genuinely full");
+            const pendingBefore = parse(await h.bridge.send("TakeCommandResult", JSON.stringify({
+                v: 4, gen: opened.gen, client: EXTERNAL_CLIENT, clientCmd: "1",
+            })));
+            assert.equal(pendingBefore["outcome"], "pending");
+
+            const from = h.calls.length;
+            press(h);
+            assert.equal(queueCalls(h).length, 0, "an inline press must not file QueueWorldCommand");
+            assert.deepEqual(h.calls.slice(from).filter((call) => call.method === "DescribeWorld"), [],
+                "the sealed press waits behind the real settings gate");
+            await acceptDiscoverySettings(h, opened.settingsIndex, opened.gen);
+
+            // The real broker refuses the whole capture before any inline
+            // admission or FIFO drain.
+            const refused = await awaitDescribeFrom(h, from);
+            const frozenCapture = describeEnvelopeAt(h, refused);
+            assert.equal(frozenCapture["gen"], opened.gen);
+            assert.equal((frozenCapture["report"] as Body)["complete"], true,
+                "the frozen press-time observation is complete, so its subject is provable");
+            assert.equal(inlineCommands(frozenCapture)?.length, 1, "the refused capture carries the sealed command");
+            assert.equal(unhandledDescribes(h, refused + 1).length, 0, "no drain precedes the refusal reply");
+            await h.flushAt(refused);
+            const refusal = replyAt(h, refused);
+            assert.equal(refusal["outcome"], "rejected");
+            assert.equal(refusal["kind"], "queue-full");
+            const pendingAfterRefusal = parse(await h.bridge.send("TakeCommandResult", JSON.stringify({
+                v: 4, gen: opened.gen, client: EXTERNAL_CLIENT, clientCmd: "1",
+            })));
+            assert.equal(pendingAfterRefusal["outcome"], "pending", "the refusal drained no FIFO entry");
+
+            // The one inline-free capacity drain observes a genuine
+            // pre-ready bootstrap (real broker reply, ready:false).
+            const preDrainIndex = await awaitDescribeFrom(h, refused + 1);
+            const preDrainCapture = describeEnvelopeAt(h, preDrainIndex);
+            assert.equal(preDrainCapture["gen"], opened.gen);
+            assert.equal(inlineCommands(preDrainCapture), null, "the capacity drain is inline-free");
+            const preDrainPayload = (h.calls[preDrainIndex] as CapturedCall).payload;
+            const forwarded = parse(preDrainPayload);
+            const forwardedReport = forwarded["report"] as Body;
+            const forwardedScreens = forwardedReport["screens"] as Body[];
+            assert.ok(Array.isArray(forwardedScreens) && forwardedScreens.length === 1,
+                "the forwarded drain carries one real screen fact");
+            forwardedScreens[0] = {
+                ...(forwardedScreens[0] as Body), complete: false, full: null, work: null,
+            };
+            const injectedPayload = JSON.stringify(forwarded);
+            assert.deepEqual(
+                { ...forwardedReport, screens: null },
+                { ...(preDrainCapture["report"] as Body), screens: null },
+                "only readiness-bearing screen facts change; the native subject rows are untouched",
+            );
+            const { reply: preDrain } = await deliverRequestedCapture(h, preDrainIndex, injectedPayload);
+            assert.equal(preDrain["gen"], opened.gen);
+            assert.equal(preDrain["source"], preDrainCapture["source"]);
+            assert.equal(preDrain["ready"], false, "the real broker answered a valid bootstrap");
+            assert.equal(preDrain["inlineResults"], undefined, "an inline-free bootstrap carries no rows");
+
+            // A pre-ready bootstrap is definitive for an inline-free drain:
+            // nothing was parked or executed, so retrying the exact cached
+            // bytes or resetting the generation is wrong. The hold and the
+            // bounded replay budget stay untouched until a real readiness
+            // change wakes a fresh drain.
+            await pumpTimers(h, 8);
+            assert.deepEqual(unhandledDescribes(h, preDrainIndex + 1), [],
+                "no cached pre-ready drain bytes are resent before readiness changes");
+            assert.deepEqual(h.calls.slice(preDrainIndex + 1).flatMap((call, offset) =>
+                call.method === "DiscoverWorld" && parse(call.payload)["type"] === "handshake"
+                    ? [preDrainIndex + 1 + offset] : []), [],
+            "a pre-ready drain never resets the serving generation");
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:inline-exact-replay")), false,
+                "no exact-replay attempt is spent on a valid bootstrap");
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:seal-irrecoverable")), false,
+                "the held seal is not failed closed while readiness is unchanged");
+            const pendingAfterPreDrain = parse(await h.bridge.send("TakeCommandResult", JSON.stringify({
+                v: 4, gen: opened.gen, client: EXTERNAL_CLIENT, clientCmd: "1",
+            })));
+            assert.equal(pendingAfterPreDrain["outcome"], "pending",
+                "a pre-ready bootstrap does not drain the external FIFO");
+
+            // Real readiness recovers: a tracked window emits a
+            // subject-neutral frame event, waking the held drain with a
+            // native-invalidation watermark advance. No activation or
+            // selector change is involved.
+            const t = winById(h, T);
+            t.frameGeometry = { ...t.frameGeometry, x: t.frameGeometry.x + 10 };
+            fireWindowSignal(h, T, "frameGeometryChanged");
+
+            const freshDrain = await awaitDescribeFrom(h, preDrainIndex + 1);
+            const freshCapture = describeEnvelopeAt(h, freshDrain);
+            const freshPayload = (h.calls[freshDrain] as CapturedCall).payload;
+            assert.notEqual(freshPayload, preDrainPayload,
+                "readiness recovery dispatches a fresh, not cached, drain");
+            assert.notEqual(freshPayload, injectedPayload,
+                "the readiness retry is not the injected pre-ready envelope");
+            assert.notEqual(freshCapture["source"], preDrainCapture["source"]);
+            assert.ok(BigInt(freshCapture["sourceSeq"] as string) >
+                BigInt(preDrainCapture["sourceSeq"] as string));
+            assert.ok(BigInt(freshCapture["nativeInvalid"] as string) >
+                BigInt(preDrainCapture["nativeInvalid"] as string),
+            "the wake is a native-invalidation advance, not an activation or selector change");
+            assert.equal(freshCapture["gen"], opened.gen, "the drain stays in the same generation");
+            assert.equal((freshCapture["report"] as Body)["complete"], true);
+            assert.equal(inlineCommands(freshCapture), null, "the fresh capacity drain is inline-free");
+            await h.flushAt(freshDrain);
+            const drained = replyAt(h, freshDrain);
+            assert.equal(drained["ready"], true, `readiness drain accepted: ${JSON.stringify(drained)}`);
+            assert.equal(drained["gen"], opened.gen);
+            assert.equal(drained["inlineResults"], undefined, "an inline-free drain carries no rows");
+            assert.equal((drained["focusRequest"] as Body | null)?.["target"], D,
+                "the real broker drained the intact external FIFO");
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:inline-drain-applied")), true,
+                "the drain apply armed the held press-cut proof");
+
+            // The held seal is reproved just before its own fresh send and
+            // rides the exact frozen press-time report and inline array.
+            const held = await awaitDescribeFrom(h, freshDrain + 1);
+            const heldCapture = describeEnvelopeAt(h, held);
+            assert.equal(heldCapture["gen"], opened.gen);
+            assert.notEqual(heldCapture["source"], freshCapture["source"]);
+            assert.equal(heldCapture["nativeInvalid"], freshCapture["nativeInvalid"],
+                "post-drain continuity reproves a monotonic broker binding without relabeling the frozen report");
+            // The frozen report rides unchanged; only focus-change continuity
+            // may advance to the accepted drain revision (`after`), which is
+            // the transport's normal incorporated-row cut, not a rebuild.
+            assert.deepEqual(
+                { ...(heldCapture["report"] as Body), focusChanges: null },
+                { ...(frozenCapture["report"] as Body), focusChanges: null },
+                "the exact frozen press-time report is retained across readiness recovery",
+            );
+            assert.deepEqual(inlineCommands(heldCapture), inlineCommands(frozenCapture),
+                "the exact sealed array is retained across readiness recovery");
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:inline-retry-proven")), true,
+                "the held seal was reproved before the fresh send");
+            await h.flushAt(held);
+            const heldReply = replyAt(h, held);
+            assert.equal(heldReply["ready"], true,
+                `held reply: ${JSON.stringify(heldReply)}`);
+            assert.equal(floating(heldReply, D), true,
+                `held toggle result: ${JSON.stringify(heldReply)}`);
+            assertInlineReady(heldReply, [["toggle-float", D]]);
+
+            // Execution happened exactly once: the refused attempt was
+            // never admitted, and only the held fresh send produced a
+            // toggle result.
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:command op=toggle-float")).length, 1,
+                "the single press was accepted locally and executed once");
+            const toggleCaptures = h.calls.flatMap((call, index) =>
+                call.method === "DescribeWorld" && inlineCommands(parse(call.payload)) !== null ? [index] : []);
+            assert.deepEqual(toggleCaptures, [refused, held], "distinct refused and held capture indexes");
+            assert.equal(takeCalls(h).length, 0, "the whole recovery stays inline-only");
+            assert.equal(queueCalls(h).length, 0, "the adapter never filed a queue command");
+
+            // The external FIFO survived the pre-ready refusal/bootstrap and
+            // was settled once by the ready drain in the same generation.
+            for (const clientCmd of ["1", "64", "128"]) {
+                const taken = parse(await h.bridge.send("TakeCommandResult", JSON.stringify({
+                    v: 4, gen: opened.gen, client: EXTERNAL_CLIENT, clientCmd,
+                })));
+                assert.notEqual(taken["outcome"], "pending", `external command ${clientCmd} drained`);
+                assert.notEqual(taken["outcome"], "rejected", `external command ${clientCmd} stayed in generation`);
+            }
+            assert.deepEqual(h.calls.slice(refused + 1).flatMap((call, offset) =>
+                call.method === "DiscoverWorld" && parse(call.payload)["type"] === "handshake"
+                    ? [refused + 1 + offset] : []), [],
+            "no readiness recovery, proof, or retry rotated the generation");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("drains a full FIFO inline-free and drops the refused and later cuts when the drain is superseded", async () => {
+        const h = await makeHarness(D, [D, T, EXTERNAL_WIN]);
+        try {
+            const gen = await discover(h);
+            const from = h.calls.length;
+            // A state-changing external FIFO: the drain focuses a different
+            // window. Activating T while that drain is outstanding supersedes
+            // its apply; the drain must still drop both seals and clear any
+            // inline resume rather than retrying poison against the new focus.
+            await queueExternalFocus(h, gen, EXTERNAL_WIN, 128);
+            press(h);
+            assert.equal(queueCalls(h).length, 0, "an inline press must not file QueueWorldCommand");
+            const refused = await awaitDescribeFrom(h, from);
+            const frozen = describeEnvelopeAt(h, refused);
+            assert.equal(inlineCommands(frozen)?.length, 1, "the refused capture carries the sealed command");
+            await h.flushAt(refused);
+            const refusal = replyAt(h, refused);
+            assert.equal(refusal["outcome"], "rejected");
+            assert.equal(refusal["kind"], "queue-full");
+            const pendingTake = parse(await h.bridge.send("TakeCommandResult", JSON.stringify({
+                v: 4, gen, client: EXTERNAL_CLIENT, clientCmd: "1",
+            })));
+            assert.equal(pendingTake["outcome"], "pending",
+                "the whole-capture refusal drained nothing");
+
+            const drain = await awaitDescribeFrom(h, refused + 1);
+            const drainCapture = describeEnvelopeAt(h, drain);
+            assert.equal(inlineCommands(drainCapture), null, "the capacity drain is inline-free");
+
+            // A later sealed press is accepted and retains its own proof,
+            // but it must not reach the wire while the drain is outstanding.
+            activate(h, T);
+            press(h);
+            h.runTimers();
+            await setImmediate();
+            assert.deepEqual(h.calls.flatMap((call, index) =>
+                index >= drain + 1 && call.method === "DescribeWorld" && !h.answered.has(index) ? [index] : []),
+            [], "a later seal waits for the drain apply");
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:command op=toggle-float")).length, 2,
+                "both presses were accepted while the drain was owed");
+
+            await h.flushAt(drain);
+            const drainReply = replyAt(h, drain);
+            assert.equal(drainReply["ready"], true, `drained reply: ${JSON.stringify(drainReply)}`);
+            const drainFocus = drainReply["focusRequest"] as Body | null;
+            assert.equal(drainFocus?.["target"], EXTERNAL_WIN,
+                "the real core drained the external FIFO focus request");
+            assert.equal(h.focused.includes(EXTERNAL_WIN), false,
+                "the activation superseded the drain, so no native focus actuation may run");
+            const staleTrace = "omnitiler:world:stale reason=superseded-during-flight recovery=catchup";
+            const drainTrace = "omnitiler:world:inline-drain-unapplied reason=superseded-during-flight recovery=seal-reset";
+            const resetTrace = "omnitiler:world:seal-irrecoverable recovery=rediscover";
+            await until(h, () => h.logs.includes(resetTrace),
+                "the superseded drain resets the irrecoverable seal");
+            const staleAt = h.logs.indexOf(staleTrace);
+            const drainAt = h.logs.indexOf(drainTrace);
+            const resetAt = h.logs.indexOf(resetTrace);
+            assert.ok(staleAt >= 0 && drainAt > staleAt && resetAt > drainAt,
+                `superseded drain trace order: ${h.logs.slice(-12).join("\n")}`);
+            assert.equal(floating(drainReply, D), false, "the refused toggle never ran");
+            assert.equal(floating(drainReply, T), false, "the later toggle never ran");
+
+            // The reset must not retry either seal under the old generation.
+            const resetHandshake = h.calls.findIndex((call, index) =>
+                index > drain && call.method === "DiscoverWorld" &&
+                parse(call.payload)["type"] === "handshake");
+            assert.ok(resetHandshake > drain, "the seal reset starts a distinct handshake");
+            assert.deepEqual(h.calls.flatMap((call, index) =>
+                index > drain && index < resetHandshake && call.method === "DescribeWorld" &&
+                inlineCommands(describeEnvelopeAt(h, index)) !== null ? [index] : []),
+            [], "neither seal is retried before the generation reset");
+
+            // Complete the real new-generation handshake/settings before
+            // pressing again. The old external FIFO belonged to the dead
+            // core: a take for its first command is unknown, not pending.
+            const newGen = await discover(h, resetHandshake);
+            assert.notEqual(newGen, gen, "the seal reset binds a distinct core generation");
+            const staleTake = parse(await h.bridge.send("TakeCommandResult", JSON.stringify({
+                v: 4, gen: newGen, client: EXTERNAL_CLIENT, clientCmd: "1",
+            })));
+            assert.equal(staleTake["outcome"], "rejected",
+                "the old FIFO tail is not visible in the new generation");
+            assert.equal(staleTake["kind"], "unknown-command",
+                "the old FIFO did not cross the distinct core generation");
+
+            const beforeFresh = h.calls.length;
+            assert.deepEqual(h.calls.flatMap((call, index) =>
+                index > drain && index < beforeFresh && call.method === "DescribeWorld" &&
+                inlineCommands(describeEnvelopeAt(h, index)) !== null ? [index] : []),
+            [], "no stale resume emits a command-bearing capture after rediscovery");
+
+            // The new generation's initial observation already carries the
+            // T activation; form a genuinely new press-time cut here.
+            const freshFrom = h.calls.length;
+            press(h);
+            const fresh = await awaitDescribeFrom(h, freshFrom);
+            const freshCapture = describeEnvelopeAt(h, fresh);
+            assert.equal(inlineCommands(freshCapture)?.length, 1, "a new coherent press forms a fresh cut");
+            await h.flushAt(fresh);
+            assert.equal(floating(replyAt(h, fresh), T), true);
+            assert.equal(takeCalls(h).length, 0, "the whole capacity path stays inline-only");
+            assert.equal(queueCalls(h).length, 0, "the whole capacity path stays off the queue lane");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("drains once for distinct coherent held seals, reproving each just before its own send", async () => {
+        const h = await makeHarness(D, [D, T, EXTERNAL_WIN]);
+        try {
+            const gen = await discover(h);
+            // The external FIFO is real, but its focus target is the
+            // already-focused press window so the drain apply is
+            // subject-neutral to both held seals.
+            await queueExternalFocus(h, gen, D, 128);
+            const from = h.calls.length;
+            press(h);
+            // The first seal is already `started` on its in-flight capture,
+            // so this same-subject callback forms a second distinct seal
+            // instead of extending the first.
+            const refused = await awaitDescribeFrom(h, from);
+            press(h);
+            assert.deepEqual(unhandledDescribes(h, refused + 1), [],
+                "the second seal waits behind the in-flight first capture");
+
+            await h.flushAt(refused);
+            const refusal = replyAt(h, refused);
+            assert.equal(refusal["outcome"], "rejected");
+            assert.equal(refusal["kind"], "queue-full");
+
+            const drain = await awaitDescribeFrom(h, refused + 1);
+            const drainCapture = describeEnvelopeAt(h, drain);
+            assert.equal(drainCapture["gen"], gen);
+            assert.equal(inlineCommands(drainCapture), null, "the capacity drain is inline-free");
+            await h.flushAt(drain);
+            const drainReply = replyAt(h, drain);
+            assert.equal(drainReply["ready"], true, `multi-seal drain accepted: ${JSON.stringify(drainReply)}`);
+            assert.equal((drainReply["focusRequest"] as Body | null)?.["target"], D,
+                "the drain ran the intact external FIFO in the same generation");
+
+            // Both held seals received their first post-drain subject proof;
+            // neither is retried until its own fresh send is reproved.
+            const appliedAt = h.logs.flatMap((line, index) =>
+                line.includes("omnitiler:world:inline-drain-applied") ? [index] : []);
+            assert.equal(appliedAt.length, 2, `one first proof per distinct held seal\n${h.logs.slice(-40).join("\n")}`);
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:inline-drain-unproven")), false);
+            assert.equal(h.logs.some((line) => line.includes("omnitiler:world:seal-irrecoverable")), false,
+                "the coherent held seals never reset the generation");
+
+            const heldOne = await awaitDescribeFrom(h, drain + 1);
+            const heldOneCapture = describeEnvelopeAt(h, heldOne);
+            assert.equal(heldOneCapture["gen"], gen);
+            assert.equal(inlineCommands(heldOneCapture)?.length, 1, "the first held seal rides alone");
+            await h.flushAt(heldOne);
+            const heldOneReply = replyAt(h, heldOne);
+            assert.equal(heldOneReply["ready"], true);
+            assert.equal(floating(heldOneReply, D), true, "the first held seal executed in press order");
+            assertInlineReady(heldOneReply, [["toggle-float", D]]);
+
+            const heldTwo = await awaitDescribeFrom(h, heldOne + 1);
+            const heldTwoCapture = describeEnvelopeAt(h, heldTwo);
+            assert.equal(heldTwoCapture["gen"], gen);
+            assert.equal(inlineCommands(heldTwoCapture)?.length, 1, "the second held seal rides alone");
+            await h.flushAt(heldTwo);
+            const heldTwoReply = replyAt(h, heldTwo);
+            assert.equal(heldTwoReply["ready"], true);
+            assert.equal(floating(heldTwoReply, D), false, "the second held seal executed once after the first");
+            assertInlineReady(heldTwoReply, [["toggle-float", D]]);
+
+            // Distinct wire cuts, exact order, one live outcome each.
+            assert.ok(refused < heldOne && heldOne < heldTwo, "distinct ordered capture indexes");
+            assert.deepEqual(inlineCommandRecords(h, "toggle-float").map(({ index, position }) =>
+                [index, position]), [[refused, 0], [heldOne, 0], [heldTwo, 0]]);
+            assert.equal(h.logs.filter((line) => line.includes("omnitiler:world:command op=toggle-float")).length, 2,
+                "two press seals, no duplicate execution");
+            const provenAt = h.logs.flatMap((line, index) =>
+                line.includes("omnitiler:world:inline-retry-proven") ? [index] : []);
+            assert.equal(provenAt.length, 2, "each held seal is reproved before its own send");
+            assert.ok(appliedAt[1]! < provenAt[0]!, "both first proofs precede the first retry proof");
+            const dispatchAt = (index: number): number => {
+                const source = String(describeEnvelopeAt(h, index)["source"]);
+                return h.logs.findIndex((line) =>
+                    line.includes(`omnitiler:world:dispatch src=${source} `));
+            };
+            assert.ok(provenAt[0]! < dispatchAt(heldOne), "the first proof is just before its own send");
+            assert.ok(dispatchAt(heldOne) < provenAt[1]! && provenAt[1]! < dispatchAt(heldTwo),
+                "the second proof follows the first outcome and precedes its own send");
+
+            // The external FIFO drained once, still under the same
+            // generation, and no queue/take lane was used for the seals.
+            for (const clientCmd of ["1", "128"]) {
+                const taken = parse(await h.bridge.send("TakeCommandResult", JSON.stringify({
+                    v: 4, gen, client: EXTERNAL_CLIENT, clientCmd,
+                })));
+                assert.notEqual(taken["outcome"], "pending", `external command ${clientCmd} drained`);
+                assert.notEqual(taken["outcome"], "rejected", `external command ${clientCmd} stayed in generation`);
+            }
+            assert.deepEqual(h.calls.slice(drain + 1).flatMap((call, offset) =>
+                call.method === "DiscoverWorld" && parse(call.payload)["type"] === "handshake"
+                    ? [drain + 1 + offset] : []), [],
+            "ordered held recovery never rotates the generation");
+            assert.equal(takeCalls(h).length, 0, "the held seals stay inline-only");
+            assert.equal(queueCalls(h).length, 0, "the held seals never file the queue lane");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    for (const kind of ["unauthorized", "namespace-unavailable"] as const) {
+        it(`releases an observation-only flight after an unbound ${kind} refusal without resetting`, async () => {
+            const h = await makeHarness(D, [D, T]);
+            try {
+                const gen = await discover(h);
+                const template = await realUnboundBody(h);
+                const from = h.calls.length;
+                activate(h, T);
+                const observation = await awaitDescribeFrom(h, from);
+                const envelope = describeEnvelopeAt(h, observation);
+                assert.equal(envelope["gen"], gen);
+                assert.equal(inlineCommands(envelope), null);
+                deliverDescribe(h, observation, JSON.stringify({ ...template, gen, kind, message: kind }));
+
+                const freshFrom = h.calls.length;
+                press(h);
+                await driveUntilFloating(h, freshFrom, T);
+                assert.equal(h.calls.slice(observation + 1).some((call) =>
+                    call.method === "DiscoverWorld" && parse(call.payload)["type"] === "handshake"), false,
+                "a commandless refusal does not reset the serving generation");
+                const sent = h.calls.slice(freshFrom).find((call) =>
+                    call.method === "DescribeWorld" && inlineCommands(parse(call.payload)) !== null);
+                assert.ok(sent, "the next press acquired the released flight");
+                assert.equal(parse(sent.payload)["gen"], gen);
+                assert.equal(queueCalls(h).length, 0);
+                assert.equal(takeCalls(h).length, 0);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`releases the inline flight after an unbound ${kind} refusal`, async () => {
+            const h = await makeHarness(D, [D, T]);
+            try {
+                const gen = await discover(h);
+                // The evaluator cannot run D-Bus auth; namespace-unavailable
+                // was observed from the real planner service with no KWin
+                // owner (the review's "owner-unresolved" framing). The
+                // unauthorized kind is synthetic but rides the same real
+                // unbound error_body shape.
+                const template = await realUnboundBody(h);
+                const from = h.calls.length;
+                press(h);
+                assert.equal(queueCalls(h).length, 0, "an inline press must not file QueueWorldCommand");
+                const first = await awaitDescribeFrom(h, from);
+                assert.equal(inlineCommands(describeEnvelopeAt(h, first))?.length, 1);
+
+                const injected = JSON.stringify({ ...template, gen, kind, message: kind });
+                deliverDescribe(h, first, injected);
+                assert.equal(replyAt(h, first)["source"], "", "the refusal is unbound");
+
+                // The binding-mismatched sealed refusal may recover by exact
+                // replay or by a generation rediscovery. Both are permitted;
+                // both must release the flight. Settle the recovery before
+                // pressing so the liveness probe is a genuinely fresh cut.
+                const recovery = await awaitCaptureOrDiscovery(h, first + 1);
+                if (recovery.kind === "discovery") {
+                    await discover(h, first + 1);
+                } else {
+                    await h.flushAt(recovery.index);
+                }
+
+                // A new press after the unbound rejection is the liveness
+                // probe: a leaked inFlight would fence every later capture.
+                const freshFrom = h.calls.length;
+                activate(h, T);
+                press(h);
+                await driveUntilFloating(h, freshFrom, T);
+                assert.equal(takeCalls(h).length, 0, "unbound recovery stays inline-only");
+                assert.equal(queueCalls(h).length, 0, "unbound recovery never files the queue lane");
+            } finally {
+                await h.stop();
+            }
+        });
+    }
+});

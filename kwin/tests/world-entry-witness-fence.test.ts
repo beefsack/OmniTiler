@@ -10,7 +10,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { startWorldAdapterEntry } from "../src/world-entry";
+import { startWorldAdapterEntry, type WorldEntryHandle } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
 import { isCanonicalU64 } from "../src/world-seq";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
@@ -115,11 +115,13 @@ interface Harness {
     wins: FakeWindow[];
     activeRef: { current: FakeWindow };
     hook: { fireOnRead: (() => void) | null };
-    handle: ReturnType<typeof startWorldAdapterEntry>;
+    handle: WorldEntryHandle;
     boundGen: { value: string };
     answeredEffect: Set<CapturedCall>;
     rejectNext: { payload: string | null };
-    holdQueue: { value: boolean };
+    holdDescribe: { value: boolean };
+    answeredDescribes: Set<CapturedCall>;
+    answerDescribe: (call: CapturedCall) => void;
     runTimers: (maxDelay?: number) => void;
     describes: () => CapturedCall[];
     lastReport: () => Record<string, unknown>;
@@ -139,7 +141,8 @@ function makeHarness(): Harness {
     const boundGen = { value: "gen-1" };
     const answeredEffect = new Set<CapturedCall>();
     const rejectNext: { payload: string | null } = { payload: null };
-    const holdQueue = { value: false };
+    const holdDescribe = { value: false };
+    const answeredDescribes = new Set<CapturedCall>();
     const signals: Record<string, FakeSignal> = {
         windowAdded: fakeSignal(),
         windowRemoved: fakeSignal(),
@@ -178,13 +181,21 @@ function makeHarness(): Harness {
         createDesktop: () => undefined,
         removeDesktop: () => undefined,
     };
+    const answerDescribe = (call: CapturedCall): void => {
+        answeredDescribes.add(call);
+        const body = JSON.parse(call.payload) as Record<string, unknown>;
+        describeRev += 1;
+        replyObs += 1;
+        call.callback(acceptedReply(boundGen.value, body, String(describeRev)));
+    };
     const handle = startWorldAdapterEntry({
         options: { perOutputVirtualDesktops: true },
         workspace: surface,
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
-            calls.push({ method, payload, callback });
+            const call: CapturedCall = { method, payload, callback };
+            calls.push(call);
             if (method === "DescribeWorld") {
                 if (rejectNext.payload !== null) {
                     const rejected = rejectNext.payload;
@@ -192,22 +203,21 @@ function makeHarness(): Harness {
                     callback(rejected);
                     return;
                 }
-                const body = JSON.parse(payload) as { source: string; nativeInvalid: string };
-                describeRev += 1;
-                replyObs += 1;
-                callback(acceptedReply(boundGen.value, body.source, body.nativeInvalid, String(describeRev)));
-            } else if (method === "QueueWorldCommand") {
-                if (holdQueue.value) {
+                if (holdDescribe.value) {
                     return;
                 }
-                const qbody = JSON.parse(payload) as { client: string; clientCmd: string };
-                callback(JSON.stringify({
-                    v: 4, outcome: "queued", gen: boundGen.value,
-                    client: qbody.client, clientCmd: qbody.clientCmd, globalCmd: "1",
-                }));
-            } else if (method === "TakeCommandResult") {
-                callback(JSON.stringify({ v: 4, outcome: "pending", gen: boundGen.value }));
+                answerDescribe(call);
+                return;
             }
+            // Discovery is answered explicitly by the handshake/settings
+            // helpers, and the wait/preimage/presentation background lanes
+            // run on their own timers outside this capture-broker script.
+            // Any other method is a retired local synthetic lane.
+            assert.ok(
+                method === "DiscoverWorld" || method === "WaitWorldWake" ||
+                method === "ReadNativePreimage" || method === "ReadWorldPresentation",
+                `local synthetic broker lane is retired: ${method}`,
+            );
         },
         effectCallDbus: (_service, _path, _iface, method, payload, callback) => {
             effectCalls.push({ method, payload, callback });
@@ -239,7 +249,7 @@ function makeHarness(): Harness {
         assert.ok(found !== undefined, "expected a DescribeWorld capture");
         return (JSON.parse(found.payload) as { report: Record<string, unknown> }).report;
     };
-    return { calls, effectCalls, timers, signals, wins, activeRef, hook, handle, boundGen, answeredEffect, rejectNext, holdQueue, runTimers, describes, lastReport };
+    return { calls, effectCalls, timers, signals, wins, activeRef, hook, handle, boundGen, answeredEffect, rejectNext, holdDescribe, answeredDescribes, answerDescribe, runTimers, describes, lastReport };
 }
 
 function answerHandshake(h: Harness, gen = "gen-1"): void {
@@ -282,20 +292,46 @@ function answerSettings(h: Harness, gen = "gen-1", required = true): void {
     }));
 }
 
-function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: string): string {
+function acceptedReply(gen: string, envelope: Record<string, unknown>, rev: string): string {
+    const source = envelope["source"];
+    assert.equal(typeof source, "string", "capture source is a string");
+    const inline = envelope["inlineCommands"];
+    const commands = Array.isArray(inline) ? inline : [];
+    const inlineResults = commands.length === 0 ? undefined : commands.map(() => ({
+        outcome: "ready",
+        result: null,
+    }));
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
         ready: true, consumed: false,
-        source, nativeInvalid, clock: "1",
+        source, nativeInvalid: envelope["nativeInvalid"], clock: "1",
         gestureSettled: null, gestureAssoc: null, gestureSettledAssoc: null, operationSettled: [], nativeCreations: [],
         warpRequest: null, intentDesired: [], switchSettled: [], diagnostics: [],
         presentation: DISABLED_PRESENTATION,
         scopes: [{ scope: { kind: "workspace", out: "out", ws: "ws1" }, auth: "controlled", reason: "" }],
         workspaces: [], outputs: [], windows: [], transfers: [], focusRequest: null, dragPreview: null,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
     return text;
+}
+
+function inlineCommands(envelope: Record<string, unknown>): Array<Record<string, unknown>> {
+    const inline = envelope["inlineCommands"];
+    if (inline === undefined) {
+        return [];
+    }
+    assert.ok(Array.isArray(inline), "inlineCommands is an array");
+    return inline.map((entry) => {
+        assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry), "inline command is an object");
+        return entry as Record<string, unknown>;
+    });
+}
+
+function releaseHeldDescribe(h: Harness, call: CapturedCall): void {
+    assert.ok(!h.answeredDescribes.has(call), "held capture is not answered yet");
+    h.answerDescribe(call);
 }
 
 function discover(h: Harness, gen = "gen-1"): void {
@@ -313,16 +349,6 @@ function answerFacts(h: Harness, bytes: string): void {
     h.answeredEffect.add(waiter);
     waiter.callback(bytes);
     answerSettings(h, h.boundGen.value, false);
-}
-
-function answerQueued(h: Harness): void {
-    const call = [...h.calls].reverse().find((c) => c.method === "QueueWorldCommand");
-    assert.ok(call !== undefined, "expected a filed QueueWorldCommand");
-    const qbody = JSON.parse(call.payload) as { client: string; clientCmd: string };
-    call.callback(JSON.stringify({
-        v: 4, outcome: "queued", gen: h.boundGen.value,
-        client: qbody.client, clientCmd: qbody.clientCmd, globalCmd: "1",
-    }));
 }
 
 function envelopeOf(call: CapturedCall): Record<string, unknown> {
@@ -449,7 +475,7 @@ describe("production-entry FrameWitness fence", () => {
         h.handle?.stop();
     });
 
-    it("delayed queue reply sends the retained capture mark", () => {
+    it("delayed capture reply sends the retained capture mark", () => {
         const h = makeHarness();
         discover(h);
         answerFacts(h, factsBytes("effect-1", "7"));
@@ -457,17 +483,21 @@ describe("production-entry FrameWitness fence", () => {
         h.runTimers();
         const mark = witnessOf(h.lastReport())?.["obs"] as string;
         assert.ok(isCanonicalU64(mark), "precondition: quiet capture mints");
-        // Hold the QueueWorld reply across the async broker gap: the capture
-        // is filed but no DescribeWorld may fly before the reply lands.
-        h.holdQueue.value = true;
+        // Hold the bound capture reply across the async broker gap: the
+        // command is already inside the filed envelope but no follow-up
+        // capture may fly while the reply is outstanding.
+        h.holdDescribe.value = true;
+        const sentBefore = h.describes().length;
         h.handle?.requestWorkspaceRelative(1);
         h.runTimers();
-        const queued = h.calls.filter((c) => c.method === "QueueWorldCommand");
-        assert.equal(queued.length, 1, "command files exactly one queue request");
-        const sentBefore = h.describes().length;
-        answerQueued(h);
-        assert.equal(h.describes().length, sentBefore + 1, "queue accept sends exactly one capture");
-        const sent = envelopeOf(h.describes()[sentBefore] as CapturedCall);
+        const held = h.describes().slice(sentBefore);
+        assert.equal(held.length, 1, "command dispatches exactly one capture");
+        const sent = envelopeOf(held[0] as CapturedCall);
+        assert.equal(inlineCommands(sent).length, 1, "the command rides the held capture inline");
+        assert.equal(inlineCommands(sent)[0]?.["op"], "select-relative");
+        assert.equal(h.describes().length, sentBefore + 1, "no re-dispatch while the reply is held");
+        releaseHeldDescribe(h, held[0] as CapturedCall);
+        assert.equal(h.describes().length, sentBefore + 1, "accepting the held capture does not re-capture");
         const report = sent["report"] as Record<string, unknown>;
         const witness = witnessOf(report);
         assert.ok(witness !== null, "retained capture still proves");
@@ -478,7 +508,7 @@ describe("production-entry FrameWitness fence", () => {
         h.handle?.stop();
     });
 
-    it("queue-gap invalidation recaptures instead of sending the stale mark", () => {
+    it("capture-gap invalidation drains a fresh mark instead of only the raced capture", () => {
         const h = makeHarness();
         discover(h);
         answerFacts(h, factsBytes("effect-1", "7"));
@@ -486,28 +516,33 @@ describe("production-entry FrameWitness fence", () => {
         h.runTimers();
         const mark = witnessOf(h.lastReport())?.["obs"] as string;
         assert.ok(isCanonicalU64(mark), "precondition: quiet capture mints");
-        // Hold the QueueWorld reply, then invalidate across the gap: the
-        // actual fileQueue path detects the changed mark and recaptures
-        // instead of sending the stale observation.
-        h.holdQueue.value = true;
+        // Hold the command's bound capture, then invalidate across the
+        // in-flight gap. The raced envelope keeps the mark it was built
+        // with; the entry must schedule a fresh capture after the reply
+        // rather than treating the raced bytes as settled.
+        h.holdDescribe.value = true;
+        const sentBefore = h.describes().length;
         h.handle?.requestWorkspaceRelative(1);
         h.runTimers();
-        assert.equal(h.calls.filter((c) => c.method === "QueueWorldCommand").length, 1, "command files");
-        const sentBefore = h.describes().length;
+        const held = h.describes().slice(sentBefore);
+        assert.equal(held.length, 1, "command capture dispatched");
+        const raced = envelopeOf(held[0] as CapturedCall);
+        assert.equal(inlineCommands(raced).length, 1, "command rides the raced capture inline");
+        assert.equal(raced["nativeInvalid"], mark, "the pre-gap capture retains the mark it captured");
         fire(h, "desktopsChanged");
-        answerQueued(h);
-        // The queue accept honestly defers to the invalidation-armed
-        // debounce (no synchronous preempt of the armed timer, so the burst
-        // file pump can never reenter dispatch): the debounce drains a fresh
-        // capture after the filings settle.
+        h.holdDescribe.value = false;
+        releaseHeldDescribe(h, held[0] as CapturedCall);
+        // The accept honestly defers to the invalidation-armed debounce (no
+        // synchronous preempt of the armed timer), which drains a fresh
+        // capture after the raced one settles.
         h.runTimers();
-        const fresh = h.describes().slice(sentBefore);
+        const fresh = h.describes().slice(sentBefore + 1);
         assert.ok(fresh.length >= 1, "gap invalidation drains a fresh capture");
         const first = envelopeOf(fresh[0] as CapturedCall);
         const firstReport = first["report"] as Record<string, unknown>;
         const firstWitness = witnessOf(firstReport);
         assert.ok(firstWitness !== null, "fresh capture proves");
-        assert.notEqual(firstWitness["obs"], mark, "stale mark is never sent");
+        assert.notEqual(firstWitness["obs"], mark, "post-gap mark is fresh");
         assert.equal(first["nativeInvalid"], firstWitness["obs"], "envelope watermark matches the fresh mark");
         assert.ok(isCanonicalU64(firstWitness["obs"]), "fresh mark is canonical");
         assert.equal(firstReport["focused"], "win-a", "report stays alive");

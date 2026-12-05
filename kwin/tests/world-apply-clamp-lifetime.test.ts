@@ -327,7 +327,7 @@ async function makeHarness(): Promise<Harness> {
         },
         flush: async () => {
             const index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
-            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush to the real Engine");
+            assert.ok(index >= 0, "expected a pending DescribeWorld dispatch to flush to the real Engine");
             const envelope = (harness.calls[index] as CapturedCall).payload;
             const stamped = harness.broker.stampCapture(envelope);
             const { reply: coreReply, settlements } = parseRawEvalWithSettlements(await harness.bridge.send("DescribeWorldWithSettlements", stamped));
@@ -434,15 +434,10 @@ async function makeHarness(): Promise<Harness> {
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback): void => {
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
             harness.calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(harness.broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                callback(harness.broker.answerTake(payload));
-            }
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer = { delayMs, callback, cancelled: false, fired: false };

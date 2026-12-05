@@ -18,7 +18,6 @@ import {
     isWorldRejection,
     type WorldAttemptLanes,
     type WorldAfterShown,
-    type WorldCommand,
     type WorldCreationAttempt,
     type WorldFocusCause,
     type WorldFocusFeedback,
@@ -26,7 +25,6 @@ import {
     type WorldFrameAttempt,
     type WorldMemberAttempt,
     type WorldReply,
-    type WorldReplyResult,
     type WorldStateAttempt,
     type WorldViewAttempt,
 } from "./world-report";
@@ -73,30 +71,14 @@ export interface PendingCreationReceipt {
     attemptMs: string;
 }
 
-// One queued user intent awaiting the queue-then-capture route. keepSubject
-// is LOCAL routing only (float-origin fallback keeps its press-time subject
-// instead of converting to the implicit marker): it never rides the
-// wire. clientCmd is minted at press; payload is the exact QueueWorldCommand
-// bytes; filed tracks a filed-but-unresolved identity; filing tracks an
-// in-flight QueueWorldCommand send; gen binds the serving generation.
-export interface QueuedIntent {
-    command: WorldCommand;
-    keepSubject: boolean;
-    clientCmd: string;
-    payload: string;
-    gen: string;
-    filed: boolean;
-    filing: boolean;
-}
-
+// One active capture correlation. clientCmd is the first positional
+// inline intent this capture carries (null for commandless drains and
+// observation-only captures); outcomes settle in the same reply.
 export interface CaptureFlight {
     source: string;
     watermark: string;
     subjectGuard: number | null;
     torn?: true;
-    // Queue-client command the fresh capture drains (FIFO head), if any.
-    // Terminal results arrive requester-only via TakeCommandResult, never
-    // in the capture reply.
     clientCmd: string | null;
     // Raw native gesture identity carried by this exact capture (terminal
     // phases only), or null. The ack after the core GestureSettled binds to
@@ -240,10 +222,6 @@ export class WorldAdapterState {
     creationPending = new Map<string, PendingCreationReceipt>();
     // Last accepted desired snapshot for per-property diffing.
     lastReply: WorldReply | null = null;
-    // Last terminal take result, for entry routing (drag-preview,
-    // toggle-float, group highlight consume take results, never the
-    // capture reply).
-    lastTakeResult: WorldReplyResult | null = null;
 
     constructor(adapter: string, owner: string) {
         this.adapter = adapter;
@@ -944,10 +922,8 @@ export class WorldAdapterState {
     }
 
     noteRejectedOrTransportError(): void {
-        // Busy/timeout/transport loss: retain dirty work and the queued
-        // intent order, drop the flight (never silently replay a queued
-        // head: it was already shifted at queue-send), and wait for the
-        // next native event. No idle polling, no timer retry.
+        // Keep dirty work for an observation-only capture on the next
+        // event. Owned inline batches handle recovery before this path.
         this.inFlight = null;
         this.observationOnlyCatchup = true;
         this.dirty = true;
@@ -1035,7 +1011,6 @@ export class WorldAdapterState {
         this.focusChanges.reset();
         this.inFlight = null;
         this.lastReply = null;
-        this.lastTakeResult = null;
         this.hasAccepted = false;
         this.lastAcceptedRev = "0";
         this.nextClientCmd = "1";

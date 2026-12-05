@@ -1,14 +1,14 @@
 // Disjoint migration family recorder: replays the
 // `test-fixtures/kde-v4-active/migration` input sequence through the
-// production entry plus the genuine `world_eval` engine and the
-// test-only `MiniBroker` shim: handshake/settings, seed capture,
-// migrate-directional queue, drain capture, take. Writes active equivalents
-// to an explicit fresh OUTDIR outside the repo. Pure exported module with no
-// main side effect (safe to import from test bundles); the standalone CLI
-// entry is `world-migration-record-cli.ts`.
+// production entry plus the genuine `broker_world_eval` engine over the
+// production DescribeWorld lane: handshake/settings, seed capture and the
+// capture carrying the inline migrate-directional command. Writes a fresh
+// recording to an explicit OUTDIR outside the repo. Pure
+// exported module with no main side effect (safe to import from test
+// bundles); the standalone CLI entry is `world-migration-record-cli.ts`.
 //
 // Run through the declared development environment, with fresh output paths:
-//   cargo build --offline -p tiler-protocol --example world_eval
+//   cargo build --offline -p tiler-broker --example broker_world_eval
 //   kwin/node_modules/.bin/esbuild kwin/tests/world-migration-record-cli.ts --bundle --platform=node --format=cjs --target=es2020 --outfile="$RECORDER_JS"
 //   node "$RECORDER_JS" --out-dir "$OUT_DIR" [--bridge-binary "$BRIDGE_BIN"]
 // BRIDGE_BIN follows Cargo's configured target directory. An existing output
@@ -18,8 +18,7 @@
 // per-run entry `source` nonce and its bound `req` echo are rewritten to the
 // stable `src-a` token in the capture files via exact quoted-string
 // replacement (no JSON re-serialization; inner report/reply bytes
-// untouched). `gen` (`world-eval-0`), `nativeInvalid`, `obs`/`rev`/`clock`
-// are deterministic across runs.
+// untouched). The real broker generation and clock are not normalized.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -27,7 +26,6 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { startWorldAdapterEntry, WORLD_DEBOUNCE_MS } from "../src/world-entry";
 import { parseWorldReply, isCoreWorldReply } from "../src/world-report";
-import { createMiniBroker, parseRawEvalWithSettlements } from "./world-wire-harness";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -41,7 +39,7 @@ function repoRoot(): string {
 }
 
 export function defaultMigrationBridgeBinary(): string {
-    return join(repoRoot(), "target", "debug", "examples", "world_eval");
+    return join(repoRoot(), "target", "debug", "examples", "broker_world_eval");
 }
 
 export interface MigrationRecordOptions {
@@ -242,11 +240,8 @@ export async function recordMigrationFamily(options: MigrationRecordOptions): Pr
         throw new Error(`refusing to overwrite existing output directory: ${options.outDir}`);
     }
     const bridge = Bridge.start(options.bridgeBinary ?? defaultMigrationBridgeBinary());
-    const broker = createMiniBroker();
     const calls: Call[] = [];
     const timers: Array<{ delay: number; callback: () => void }> = [];
-    const takePayloads: string[] = [];
-    const takeReplies: string[] = [];
     const runTimers = (): void => {
         for (let i = 0; i < timers.length; i += 1) {
             const timer = timers[i] as { delay: number; callback: () => void };
@@ -264,15 +259,9 @@ export async function recordMigrationFamily(options: MigrationRecordOptions): Pr
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
+            assertRecord(method !== "QueueWorldCommand" && method !== "TakeCommandResult",
+                `the entry's migration is inline, not ${method}`);
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                takePayloads.push(payload);
-                const reply = broker.answerTake(payload);
-                takeReplies.push(reply);
-                callback(reply);
-            }
         },
         scheduleOnce: (delay, callback) => {
             timers.push({ delay, callback });
@@ -295,13 +284,11 @@ export async function recordMigrationFamily(options: MigrationRecordOptions): Pr
                 return;
             }
             next.done = true;
-            const stamped = broker.stampCapture(next.payload);
-            const { reply: raw, settlements } = parseRawEvalWithSettlements(await bridge.send("DescribeWorldWithSettlements", stamped));
+            const bound = await bridge.send("DescribeWorld", next.payload);
             assertRecord(
-                (JSON.parse(raw) as Record<string, unknown>)["outcome"] !== "rejected",
-                `engine accepts capture: ${raw.slice(0, 300)}`,
+                (JSON.parse(bound) as Record<string, unknown>)["outcome"] !== "rejected",
+                `engine accepts capture: ${bound.slice(0, 300)}`,
             );
-            const bound = broker.bindReply(raw, next.payload, settlements);
             flushed.push({ envelope: next.payload, bound });
             next.callback(bound);
             runTimers();
@@ -317,7 +304,7 @@ export async function recordMigrationFamily(options: MigrationRecordOptions): Pr
             (JSON.parse(handshakeReply) as Record<string, unknown>)["type"] === "handshake-reply",
             "engine answers handshake",
         );
-        (handshake as Call).callback(broker.bindDiscovery(handshakeReply));
+        (handshake as Call).callback(handshakeReply);
         const settings = calls.find((call, index) => call.method === "DiscoverWorld" && index > 0);
         assertRecord(settings !== undefined, "settings follow");
         const settingsRequest = (settings as Call).payload;
@@ -336,29 +323,36 @@ export async function recordMigrationFamily(options: MigrationRecordOptions): Pr
         assertRecord(seedParsed.transfers.length === 0, "seed capture is transfer-free");
         handle.requestWorkspaceMigrate("right");
         runTimers();
-        const queue = calls.find((call) => call.method === "QueueWorldCommand");
-        assertRecord(queue !== undefined, "migration files a queue command");
-        const queueRequest = (queue as Call).payload;
-        const queued = JSON.parse(queueRequest) as Record<string, unknown>;
-        assertRecord(
-            (queued["command"] as Record<string, unknown>)["op"] === "migrate-directional",
-            "queued op is migrate-directional",
-        );
+        const inlineCall = calls.find((call) => {
+            if (call.method !== "DescribeWorld") {
+                return false;
+            }
+            const commands = (JSON.parse(call.payload) as Record<string, unknown>)["inlineCommands"];
+            return Array.isArray(commands) && commands.length > 0;
+        });
+        assertRecord(inlineCall !== undefined, "migration rides a capture inline");
+        const inlineEnvelope = (inlineCall as Call).payload;
+        const inlineCommands = (JSON.parse(inlineEnvelope) as Record<string, unknown>)["inlineCommands"] as Array<Record<string, unknown>>;
+        assertRecord(inlineCommands.length === 1, "one migrate-directional command rides inline");
+        assertRecord(inlineCommands[0]?.["op"] === "migrate-directional", "inline op is migrate-directional");
         await flushDescribe();
-        assertRecord(flushed.length >= 2, "drain capture emitted");
-        const drain = flushed[flushed.length - 1] as { envelope: string; bound: string };
-        const drainParsed = parseWorldReply(drain.bound);
-        assertRecord(drainParsed !== null && isCoreWorldReply(drainParsed), "drain reply parses");
-        const kinds = drainParsed.transfers.map((transfer) => transfer.kind).sort();
-        assertRecord(kinds.includes("migration"), `drain retains the migration transfer: ${JSON.stringify(kinds)}`);
-        assertRecord(drainParsed.dragPreview === null, "drain carries no dragPreview");
-        assertRecord(!("result" in (JSON.parse(drain.bound) as Record<string, unknown>)), "core reply carries no result lane");
-        assertRecord(takePayloads.length >= 1, "entry takes the terminal result");
-        const takeRequest = takePayloads[takePayloads.length - 1] as string;
-        const takeReply = JSON.parse(takeReplies[takeReplies.length - 1] as string) as Record<string, unknown>;
+        const accepted = flushed.find((capture) => capture.envelope === inlineEnvelope);
+        assertRecord(accepted !== undefined, "the command-bearing capture received its own reply");
+        const parsed = parseWorldReply(accepted.bound);
+        assertRecord(parsed !== null && isCoreWorldReply(parsed), "command-bearing reply parses");
+        const kinds = parsed.transfers.map((transfer) => transfer.kind).sort();
+        assertRecord(kinds.includes("migration"), `reply retains the migration transfer: ${JSON.stringify(kinds)}`);
+        assertRecord(parsed.dragPreview === null, "command-bearing reply carries no dragPreview");
+        const bytes = JSON.parse(accepted.bound) as Record<string, unknown>;
+        assertRecord(!("result" in bytes), "core reply carries no top-level result lane");
+        const settlements = bytes["inlineResults"];
+        assertRecord(Array.isArray(settlements) && settlements.length === 1, "one positional settlement returns for the inline command");
+        const settlement = (settlements as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
+        assertRecord(settlement["outcome"] === "ready", `inline settlement is ready: ${JSON.stringify(settlement).slice(0, 200)}`);
+        const inlineResult = settlement["result"] ?? null;
         assertRecord(
-            takeReply["outcome"] === "ready",
-            `take collects the terminal result: ${JSON.stringify(takeReply).slice(0, 200)}`,
+            (inlineResult as Record<string, unknown> | null)?.["op"] === "migrate-workspace",
+            `inline settlement carries the migrate-workspace result: ${JSON.stringify(inlineResult).slice(0, 200)}`,
         );
         mkdirSync(options.outDir, { recursive: true });
         const pending: Array<[string, string]> = [
@@ -366,12 +360,10 @@ export async function recordMigrationFamily(options: MigrationRecordOptions): Pr
             ["settings.request.json", settingsRequest],
             ["capture-seed-1.envelope.json", seed.envelope],
             ["capture-seed-1.reply.json", seed.bound],
-            ["queue.request.json", queueRequest],
-            ["capture-drain.envelope.json", drain.envelope],
-            ["capture-drain.reply.json", drain.bound],
-            ["MIGRATE_DRAIN.reply.json", drain.bound],
-            ["take.request.json", takeRequest],
-            ["MIGRATE_TAKE.result.json", JSON.stringify((takeReply["result"] as unknown) ?? null)],
+            ["capture-inline.envelope.json", accepted.envelope],
+            ["capture-inline.reply.json", accepted.bound],
+            ["inline.command.json", JSON.stringify(inlineCommands)],
+            ["MIGRATE_INLINE.result.json", JSON.stringify(inlineResult)],
         ];
         // Volatile normalization: rewrite only the exact per-run entry
         // source nonce (quoted, so no substring of other content can match)
@@ -388,7 +380,7 @@ export async function recordMigrationFamily(options: MigrationRecordOptions): Pr
         let count = 0;
         for (const [name, bytes] of pending) {
             let out = bytes;
-            if (name.includes("capture-") || name === "MIGRATE_DRAIN.reply.json") {
+            if (name.startsWith("capture-")) {
                 for (const nonce of nonces) {
                     out = out.split(nonce).join(JSON.stringify("src-a"));
                 }

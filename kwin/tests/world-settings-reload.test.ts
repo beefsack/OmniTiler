@@ -125,6 +125,22 @@ interface Harness {
     lastCall: (method: string) => { method: string; payload: string; callback: (reply: unknown) => void };
 }
 
+// Capture-local inline batch size keyed by the capture source: local
+// shortcut presses ride DescribeWorld positional `inlineCommands`, so the
+// scripted broker answers one positional outcome per command (ready null)
+// and never invents a queue/take lane.
+const captureInlineCounts = new Map<string, number>();
+
+function noteCapture(payload: string): void {
+    const body = JSON.parse(payload) as Record<string, unknown>;
+    const source = body["source"];
+    if (typeof source !== "string") {
+        return;
+    }
+    const inline = body["inlineCommands"];
+    captureInlineCounts.set(source, Array.isArray(inline) ? inline.length : 0);
+}
+
 function makeHarness(): Harness {
     const settings: Settings = {
         innerGap: 8,
@@ -176,19 +192,9 @@ function makeHarness(): Harness {
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: "gen-1", globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
-                }            }
+            if (method === "DescribeWorld") {
+                noteCapture(payload);
+            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -237,6 +243,13 @@ function makeHarness(): Harness {
 
 // Synthetic strict-v4 accepts; obs/rev are independent of nativeInvalid.
 function accept(gen: string, source: string, nativeInvalid: string, rev: string): string {
+    // Local shortcut work has no external queue/take lane: one positional
+    // ready outcome per command the capture carried, null where the
+    // snapshot alone is the outcome. Commandless captures stay bare.
+    const inlineCount = captureInlineCounts.get(source) ?? 0;
+    const inlineResults = inlineCount === 0
+        ? undefined
+        : Array.from({ length: inlineCount }, () => ({ outcome: "ready", result: null }));
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
         ready: true, consumed: false,
@@ -252,6 +265,7 @@ function accept(gen: string, source: string, nativeInvalid: string, rev: string)
         scopes: [{ scope: { kind: "workspace", out: "out", ws: "ws1" }, auth: "controlled", reason: "" }],
         workspaces: [], outputs: [], windows: [],
         transfers: [], dragPreview: null,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -312,28 +326,43 @@ function discover(h: Harness, gen = "gen-1"): void {
     // body starts from an idle flight.
     const auto = h.lastCall("DescribeWorld");
     const autoBody = JSON.parse(auto.payload);
-    assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+    assert.equal(autoBody["command"], undefined, "captures never carry a command");
+    assert.equal(autoBody["inlineCommands"], undefined, "bootstrap captures carry no inline batch");
     assert.equal(autoBody["v"], 4);
     assert.ok(!("v" in (autoBody["report"] as Record<string, unknown>)));
     auto.callback(accept(gen, autoBody.source, autoBody.nativeInvalid, "0"));
 }
 
+function singleInlineCommand(h: Harness, op: string): Record<string, unknown> {
+    const body = JSON.parse(h.lastPayload("DescribeWorld")) as Record<string, unknown>;
+    const inline = body["inlineCommands"];
+    assert.ok(Array.isArray(inline) && inline.length === 1,
+        `expected exactly one capture-local inline command, got ${JSON.stringify(inline)}`);
+    const command = inline[0] as Record<string, unknown>;
+    assert.equal(command["op"], op);
+    assert.equal(
+        h.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length,
+        0,
+        "local shortcut commands never use the external queue/take lanes",
+    );
+    return command;
+}
+
 function moveSameAxis(h: Harness): string {
-    const req = JSON.parse(h.lastPayload("QueueWorldCommand")) as Record<string, unknown>;
-    const cmd = req["command"] as Record<string, unknown>;
-    assert.equal(cmd["op"], "move-directional");
+    const cmd = singleInlineCommand(h, "move-directional");
     return cmd["sameAxis"] as string;
 }
 
 function resizePress(h: Harness): number {
-    const req = JSON.parse(h.lastPayload("QueueWorldCommand")) as Record<string, unknown>;
-    const cmd = req["command"] as Record<string, unknown>;
-    assert.equal(cmd["op"], "resize");
+    const cmd = singleInlineCommand(h, "resize");
     return cmd["press"] as number;
 }
 
 function settle(h: Harness, rev: string): void {
     const req = JSON.parse(h.lastPayload("DescribeWorld")) as Record<string, unknown>;
+    const inline = req["inlineCommands"];
+    assert.ok(Array.isArray(inline) && inline.length === 1,
+        "command captures carry exactly one capture-local inline command");
     h.lastCall("DescribeWorld").callback(
         accept("gen-1", req["source"] as string, req["nativeInvalid"] as string, rev),
     );
@@ -720,19 +749,9 @@ describe("world workspace mode startup", () => {
             adapter: "test-adapter",
             callDbus: (_service, _path, _iface, method, payload, callback) => {
                 calls.push({ method, payload, callback });
-                if (method === "QueueWorldCommand") {
-                    const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                    const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                    callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                        client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-                } else if (method === "TakeCommandResult") {
-                    const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                    if (stagedTake !== undefined) {
-                        delete (globalThis as Record<string, unknown>)["__takeResult"];
-                        callback(JSON.stringify({ v: 4, outcome: "ready", gen: "gen-1", globalCmd: "1", result: stagedTake }));
-                    } else {
-                        callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
-                    }                }
+                if (method === "DescribeWorld") {
+                    noteCapture(payload);
+                }
             },
             scheduleOnce: (delay, cb) => {
                 timers.push({ delay, cb });
@@ -883,19 +902,9 @@ describe("world shortcut profile startup", () => {
             adapter: "test-adapter",
             callDbus: (_service, _path, _iface, method, payload, callback) => {
                 calls.push({ method, payload, callback });
-                if (method === "QueueWorldCommand") {
-                    const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                    const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                    callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                        client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-                } else if (method === "TakeCommandResult") {
-                    const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                    if (stagedTake !== undefined) {
-                        delete (globalThis as Record<string, unknown>)["__takeResult"];
-                        callback(JSON.stringify({ v: 4, outcome: "ready", gen: "gen-1", globalCmd: "1", result: stagedTake }));
-                    } else {
-                        callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
-                    }                }
+                if (method === "DescribeWorld") {
+                    noteCapture(payload);
+                }
             },
             scheduleOnce: () => () => undefined,
             log: (message) => {

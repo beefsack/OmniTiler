@@ -6,10 +6,11 @@
 // Flow under test: handshake plus revisioned settings on DiscoverWorld (typed
 // connection family, settings accepted before the first report) ->
 // DescribeWorld envelope {v:4,adapter,gen,source,sourceSeq,nativeInvalid} with
-// a commandless v4 native-fact inner report -> bound core reply +
-// source/nativeInvalid/clock -> user commands via QueueWorldCommand
-// {v:4,client,clientCmd,command} drained by the next fresh capture, terminal
-// results requester-only via TakeCommandResult.
+// a v4 native-fact inner report -> bound core reply +
+// source/nativeInvalid/clock. Local commands ride the capture's positional
+// `inlineCommands` batch and settle from `inlineResults`; the external
+// QueueWorldCommand/TakeCommandResult codecs and reply lanes remain tested
+// for other senders and stay queue/take.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -26,7 +27,7 @@ import {
     parseWorldReply,
 } from "../src/world-report";
 import { buildHandshakeRequest, defaultKwinCapabilities, ownApplicationIdentity } from "../src/world-connection";
-import { createMiniBroker, parseRawEvalWithSettlements } from "./world-wire-harness";
+import { createMiniBroker, inlineCommandsOf, parseRawEvalWithSettlements } from "./world-wire-harness";
 
 interface FakeDesktop {
     id: string;
@@ -134,6 +135,7 @@ function startFlow() {
     const { surface, world } = makeSurface();
     const calls: Call[] = [];
     const timers: Array<{ delay: number; cb: () => void }> = [];
+    const logs: string[] = [];
     const handle = startWorldAdapterEntry({
         options: { perOutputVirtualDesktops: true },
         workspace: surface,
@@ -146,13 +148,15 @@ function startFlow() {
             timers.push({ delay, cb });
             return () => undefined;
         },
-        log: () => undefined,
+        log: (message) => {
+            logs.push(message);
+        },
         gestureActive: () => false,
         registerShortcutFn: () => true,
         readWorkspaceModeFn: () => "per-output-local",
     });
     assert.ok(handle !== null);
-    return { handle: handle as NonNullable<typeof handle>, calls, timers, world };
+    return { handle: handle as NonNullable<typeof handle>, calls, timers, logs, world };
 }
 
 function lastCall(calls: Call[], method: string): Call {
@@ -163,6 +167,10 @@ function lastCall(calls: Call[], method: string): Call {
 
 function acceptCapture(gen: string, envelope: Record<string, unknown>, rev: string, extra: Record<string, unknown> = {}): string {
     // Synthetic strict-v4 receipt; obs/rev are independent of nativeInvalid.
+    // The authored reply closes exactly the capture's requested inline
+    // positions; a caller may override the positional batch through `extra`.
+    const inline = inlineCommandsOf(JSON.stringify(envelope));
+    const inlineResults = inline.length === 0 ? undefined : inline.map(() => ({ outcome: "ready", result: null }));
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: envelope["source"], obs: rev, rev,
         ready: true, consumed: false,
@@ -184,6 +192,7 @@ function acceptCapture(gen: string, envelope: Record<string, unknown>, rev: stri
         intentDesired: [], switchSettled: [], diagnostics: [],
         presentation: DISABLED_PRESENTATION,
         source: envelope["source"], nativeInvalid: envelope["nativeInvalid"], clock: "7",
+        ...(inlineResults === undefined ? {} : { inlineResults }),
         ...extra,
     });
     const parsed = parseWorldReply(text);
@@ -369,17 +378,17 @@ describe("world wire fixture (TS construction <-> Rust codec)", () => {
                 t.cb();
             }
         }
-        const queue = lastCall(flow.calls, "QueueWorldCommand");
-        const filed = JSON.parse(queue.payload) as Record<string, unknown>;
-        queue.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: filed["client"], clientCmd: filed["clientCmd"], globalCmd: "1",
-        }));
         const drained = lastCall(flow.calls, "DescribeWorld");
         const drainedBody = JSON.parse(drained.payload) as Record<string, unknown>;
         assert.equal(drainedBody["sourceSeq"], "2");
         assert.notEqual(drainedBody["source"], firstBody["source"]);
         assert.equal(drainedBody["nativeInvalid"], firstBody["nativeInvalid"], "capture sequence advances without native invalidation");
+        const inline = inlineCommandsOf(drained.payload);
+        assert.equal(inline.length, 1, "the press rides this capture inline");
+        assert.equal(inline[0]?.["op"], "send-numbered");
+        drained.callback(acceptCapture("gen-1", drainedBody, "1"));
+        assert.ok(!flow.calls.some((c) => c.method === "QueueWorldCommand"), "inline command never files externally");
+        assert.ok(!flow.calls.some((c) => c.method === "TakeCommandResult"), "inline command never takes externally");
         flow.handle.stop();
     });
 
@@ -441,14 +450,9 @@ describe("world wire fixture (TS construction <-> Rust codec)", () => {
                 t.cb();
             }
         }
-        const queue = lastCall(flow.calls, "QueueWorldCommand");
-        const filed = JSON.parse(queue.payload) as Record<string, unknown>;
-        queue.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: filed["client"], clientCmd: filed["clientCmd"], globalCmd: "1",
-        }));
         const drained = lastCall(flow.calls, "DescribeWorld");
         const drainedBody = JSON.parse(drained.payload) as Record<string, unknown>;
+        assert.equal(inlineCommandsOf(drained.payload).length, 1, "the press rides the stale-rev capture inline");
         drained.callback(acceptCapture("gen-1", drainedBody, "1"));
         assert.equal(flow.world.geometryWrites.length, writes, "stale rev applies nothing");
         // The parser decodes TakeCommandResult truthfully: success omits the
@@ -477,7 +481,7 @@ describe("world wire fixture (TS construction <-> Rust codec)", () => {
         flow.handle.stop();
     });
 
-    it("numbered moves file exact send-numbered commands and take terminal results", () => {
+    it("numbered moves carry exact send-numbered inline commands and settle positionally", () => {
         const flow = startFlow();
         discoverFlow(flow);
         const runTimers = (): void => {
@@ -500,39 +504,33 @@ describe("world wire fixture (TS construction <-> Rust codec)", () => {
         }
         flow.handle.requestWorkspaceMove(0, false);
         runTimers();
-        const queue = lastCall(flow.calls, "QueueWorldCommand");
-        const filed = JSON.parse(queue.payload) as Record<string, unknown>;
-        assert.deepEqual([...Object.keys(filed)].sort(), ["client", "clientCmd", "command", "gen", "v"].sort());
-        assert.equal(filed["v"], 4);
-        assert.equal(filed["gen"], "gen-1", "queue binds the serving generation");
-        assert.ok(isCanonicalU64(filed["clientCmd"]));
-        const command = filed["command"] as Record<string, unknown>;
-        assert.equal(command["op"], "send-numbered");
-        // Ordinary keyboard intents resolve implicit at core current focus
-        // (docs/decisions/commands.md#kde-rapid-input).
-        assert.deepEqual(command["win"], { currentFocus: true });
-        assert.equal(command["index"], 0);
-        assert.equal(command["follow"], false);
-        assert.deepEqual(command["source"], { implicit: "home-then-action" });
-        // Reply queued: the entry drains with a fresh commandless capture.
-        queue.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: filed["client"], clientCmd: filed["clientCmd"], globalCmd: "1",
-        }));
-        const drained = lastCall(flow.calls, "DescribeWorld");
-        const drainedBody = JSON.parse(drained.payload) as Record<string, unknown>;
-        assert.ok((drainedBody["source"] as string) !== (JSON.parse(queue.payload) as Record<string, unknown>)["clientCmd"]);
-        assert.ok(!("command" in drainedBody), "drained envelope stays commandless on the wire");
-        const drainedReport = drainedBody["report"] as Record<string, unknown>;
-        assert.ok(!("command" in drainedReport), "drained capture stays commandless on the wire");
-        drained.callback(acceptCapture("gen-1", drainedBody, "2"));
-        // Terminal result arrives requester-only via TakeCommandResult.
-        const take = lastCall(flow.calls, "TakeCommandResult");
-        const takeBody = JSON.parse(take.payload) as Record<string, unknown>;
-        assert.deepEqual(takeBody, {
-            v: 4, gen: "gen-1", client: filed["client"], clientCmd: filed["clientCmd"],
+        const capture = lastCall(flow.calls, "DescribeWorld");
+        const body = JSON.parse(capture.payload) as Record<string, unknown>;
+        const inline = inlineCommandsOf(capture.payload);
+        assert.equal(inline.length, 1, "the press rides exactly one inline command");
+        const command = inline[0] as Record<string, unknown>;
+        assert.deepEqual(command, {
+            op: "send-numbered",
+            win: { currentFocus: true },
+            source: { implicit: "home-then-action" },
+            index: 0,
+            follow: false,
         });
-        take.callback(JSON.stringify({ v: 4, outcome: "ready", gen: "gen-1", globalCmd: "1", result: null }));
+        // The outer capture stays broker-shaped: no legacy command lanes in
+        // either envelope or inner report, and no queue/take traffic.
+        assert.ok(!("command" in body), "capture envelope carries no command lane");
+        assert.ok(!("cmdSeq" in body), "capture envelope carries no broker command sequence");
+        const report = body["report"] as Record<string, unknown>;
+        assert.ok(!("command" in report) && !("cmdSeq" in report), "inner report stays commandless on the wire");
+        assert.ok(!flow.calls.some((c) => c.method === "QueueWorldCommand"), "entry never files an external queue command");
+        assert.ok(!flow.calls.some((c) => c.method === "TakeCommandResult"), "entry never takes an external terminal");
+        // The authored bound reply closes the requested position with the
+        // same closed command-result decoder as the external take lane.
+        const bound = acceptCapture("gen-1", body, "2");
+        const results = (JSON.parse(bound) as Record<string, unknown>)["inlineResults"] as Array<Record<string, unknown>>;
+        assert.deepEqual(results, [{ outcome: "ready", result: null }], "one positional ready settlement");
+        capture.callback(bound);
+        // External take replies remain decodable for other senders.
         const parsedTake = parseWorldReply(JSON.stringify({ v: 4, outcome: "ready", gen: "gen-1", globalCmd: "1", result: null }));
         assert.ok(parsedTake !== null && !isWorldRejection(parsedTake) && !isCoreWorldReply(parsedTake) && !isWorldQueueReply(parsedTake));
         flow.handle.stop();
@@ -703,7 +701,7 @@ describe("world wire fixture (TS construction <-> Rust codec)", () => {
         assert.ok(parseWorldReply(JSON.stringify(edge)) !== null, "in-bounds limit preview parses");
     });
 
-    it("a timed-out queue redelivers the identical queue bytes under the same clientCmd", () => {
+    it("a timed-out capture redelivers identical Describe bytes and settles its inline batch once", () => {
         const flow = startFlow();
         discoverFlow(flow);
         const runTimers = (): void => {
@@ -723,47 +721,56 @@ describe("world wire fixture (TS construction <-> Rust codec)", () => {
         }
         flow.handle.requestWorkspaceMove(0, false);
         runTimers();
-        const firstQueue = lastCall(flow.calls, "QueueWorldCommand");
-        const firstPayload = firstQueue.payload;
-        const firstBody = JSON.parse(firstPayload) as Record<string, unknown>;
-        // Expire the queue flight without answering: the transport reply
-        // is lost, so the filed-but-unacked command stays unresolved and
-        // nothing files a duplicate. (The harness cancel is a no-op, so
-        // stale discovery/capture timeouts linger: the queue timeout is
-        // the latest 2000ms arm.)
+        const first = lastCall(flow.calls, "DescribeWorld");
+        const firstPayload = first.payload;
+        assert.equal(inlineCommandsOf(firstPayload).length, 1, "first capture carries the press inline");
+        // Expire the in-flight capture without answering: the transport
+        // reply is lost, so the exact envelope and its inline batch stay
+        // unresolved and nothing mints a duplicate command. (The harness
+        // cancel is a no-op, so stale discovery/capture timeouts linger:
+        // the capture timeout is the latest 2000ms arm.)
         const timeout = [...flow.timers].reverse().find((t) => t.delay === 2000);
-        assert.ok(timeout !== undefined, "queue timeout armed");
+        assert.ok(timeout !== undefined, "capture timeout armed");
         flow.timers.splice(flow.timers.indexOf(timeout as { delay: number; cb: () => void }), 1);
         (timeout as { cb: () => void }).cb();
-        assert.ok(!flow.calls.some((c) => c.method === "TakeCommandResult"), "lost queue files no take");
-        // The next event-driven dispatch redelivers THE SAME queue bytes
-        // (the broker high-water dedups the same clientCmd, never
-        // re-executes) instead of minting a numbered duplicate.
+        assert.ok(!flow.calls.some((c) => c.method === "TakeCommandResult"), "lost capture files no take");
+        // A press while the ambiguous capture is parked stays behind it: it
+        // must not mint a second inline command beside the unresolved one
+        // and never rides the exact replay.
         flow.handle.requestWorkspaceMove(1, false);
-        runTimers();
-        const queues = flow.calls.filter((c) => c.method === "QueueWorldCommand");
-        assert.equal(queues.length, 2, "exactly one redelivery, no duplicate numbering");
-        assert.equal((queues[1] as { payload: string }).payload, firstPayload, "redelivery is byte-identical");
-        (queues[1] as { callback: (reply: unknown) => void }).callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: firstBody["client"], clientCmd: firstBody["clientCmd"], globalCmd: "1",
-        }));
-        const drained = lastCall(flow.calls, "DescribeWorld");
-        const drainedBody = JSON.parse(drained.payload) as Record<string, unknown>;
-        drained.callback(acceptCapture("gen-1", drainedBody, "2"));
-        // The terminal take collects exactly once under the original
-        // identity (the broker re-serves the redelivered filing).
-        const takes = flow.calls.filter((c) => c.method === "TakeCommandResult");
-        assert.equal(takes.length, 1, "one terminal take for the redelivered command");
-        const takeBody = JSON.parse((takes[0] as { payload: string }).payload) as Record<string, unknown>;
-        assert.equal(takeBody["clientCmd"], firstBody["clientCmd"]);
-        (takes[0] as { callback: (reply: unknown) => void }).callback(
-            JSON.stringify({ v: 4, outcome: "ready", gen: "gen-1", globalCmd: "1", result: null }),
+        assert.ok(
+            flow.logs.some((l) => l.includes("op=send-numbered label=workspace-move") && l.includes("depth=2")),
+            "the second press parks behind the sent inline head",
         );
+        assert.ok(flow.logs.some((l) => l.includes("inline-exact-replay attempt=1")),
+            "the lost capture parks for exact inline replay");
+        runTimers();
+        const describes = flow.calls.filter((c) => c.method === "DescribeWorld");
+        const replayed = describes[describes.length - 1] as Call;
+        assert.equal(replayed.payload, firstPayload, "redelivery is byte-identical: same source, sequence, and inline batch");
+        assert.equal(describes.filter((c) => inlineCommandsOf(c.payload).length > 0).length, 2,
+            "exactly one redelivery of the command-bearing capture");
+        assert.equal(inlineCommandsOf(replayed.payload).length, 1,
+            "the parked second press never rides the ambiguous replay");
+        assert.ok(!flow.calls.some((c) => c.method === "QueueWorldCommand"), "no external queue filing");
+        // The bound reply settles the original inline position exactly once;
+        // the parked second press drains separately afterwards.
+        const replayedBody = JSON.parse(replayed.payload) as Record<string, unknown>;
+        replayed.callback(acceptCapture("gen-1", replayedBody, "2"));
+        assert.equal(describes.filter((c) => inlineCommandsOf(c.payload).length > 1).length, 0,
+            "no capture ever carries more than one unresolved command");
+        runTimers();
+        const tail = [...flow.calls].reverse().find((c) => c.method === "DescribeWorld" && c !== first && c !== replayed);
+        assert.ok(tail !== undefined, "the parked press dispatches after the replay settles");
+        const tailInline = inlineCommandsOf((tail as Call).payload);
+        assert.equal(tailInline.length, 1, "the parked press drains alone");
+        assert.equal(tailInline[0]?.["op"], "send-numbered");
+        assert.equal(tailInline[0]?.["index"], 1, "the parked press keeps its own index");
+        (tail as Call).callback(acceptCapture("gen-1", JSON.parse((tail as Call).payload) as Record<string, unknown>, "3"));
         flow.handle.stop();
     });
 
-    it("a pending take holds the snapshot while a null ready settles success", () => {
+    it("a null-ready inline settlement applies the accepted snapshot while pending take stays external", () => {
         const flow = startFlow();
         discoverFlow(flow);
         const runTimers = (): void => {
@@ -789,23 +796,21 @@ describe("world wire fixture (TS construction <-> Rust codec)", () => {
         );
         const readyNull = parseWorldReply('{"v":4,"outcome":"ready","gen":"gen-1","globalCmd":"3","result":null}');
         assert.ok(readyNull !== null && (readyNull as { outcome?: unknown }).outcome === "ready");
-        // Entry level: a pending take still applies the accepted snapshot
-        // (the command stays undecided server-side) and a later null
-        // ready settles cleanly with no terminal handler doubling.
+        // Entry level: a null-ready positional settlement still applies the
+        // accepted snapshot, and the external pending-take shape remains a
+        // distinct codec outcome for other senders with no terminal
+        // handler doubling in this entry.
         flow.handle.requestWorkspaceMove(0, false);
         runTimers();
-        const queue = lastCall(flow.calls, "QueueWorldCommand");
-        const filed = JSON.parse(queue.payload) as Record<string, unknown>;
-        queue.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: filed["client"], clientCmd: filed["clientCmd"], globalCmd: "1",
-        }));
         const drained = lastCall(flow.calls, "DescribeWorld");
         const drainedBody = JSON.parse(drained.payload) as Record<string, unknown>;
-        drained.callback(acceptCapture("gen-1", drainedBody, "2"));
-        const take = lastCall(flow.calls, "TakeCommandResult");
-        take.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
-        assert.ok(flow.world.geometryWrites.some((w) => w.startsWith("win-a@10,10")), "pending take still applies");
+        assert.equal(inlineCommandsOf(drained.payload).length, 1, "the press rides the capture inline");
+        const bound = acceptCapture("gen-1", drainedBody, "2");
+        assert.deepEqual((JSON.parse(bound) as Record<string, unknown>)["inlineResults"],
+            [{ outcome: "ready", result: null }], "null ready is a successful positional settlement");
+        drained.callback(bound);
+        assert.ok(flow.world.geometryWrites.some((w) => w.startsWith("win-a@10,10")), "null-ready inline still applies the snapshot");
+        assert.ok(!flow.calls.some((c) => c.method === "TakeCommandResult"), "inline settlement files no external take");
         flow.handle.stop();
     });
 

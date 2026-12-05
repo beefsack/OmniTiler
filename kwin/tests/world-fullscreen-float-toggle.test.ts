@@ -13,7 +13,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
-import { DISABLED_PRESENTATION } from "./world-wire-harness";
+import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 const WS_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const WIN_A = "11111111-1111-1111-1111-111111111111";
@@ -65,10 +65,9 @@ function makeHarness(initial: LiveSpec[]) {
     const focusWrites: string[] = [];
     const aboveWrites: string[] = [];
     const nativeStateWrites: string[] = [];
-    // Queue/take lane generation: the fake broker binds its replies to
-    // this generation (default gen-1); generation-mismatch tests advance
-    // it so a rebound press files on the new generation.
-    let queueGen = "gen-1";
+    // Positional inline settlement: each command capture records its
+    // requested arity so the bound accept can close exactly those slots.
+    const pendingInline = new Map<string, Array<Record<string, unknown>>>();
     // Applied-flag lag hook: a stuck window records requested native
     // setters in call order but its script getters keep returning the
     // pre-write applied values (Wayland client-ack lag).
@@ -275,17 +274,11 @@ function makeHarness(initial: LiveSpec[]) {
         adapter: "test-adapter",
         callDbus: (_s, _p, _i, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: queueGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: queueGen }));
+            if (method === "DescribeWorld") {
+                const body = JSON.parse(payload) as Record<string, unknown>;
+                const inline = body["inlineCommands"];
+                if (Array.isArray(inline) && inline.length > 0) {
+                    pendingInline.set(body["source"] as string, inline.map(() => ({ outcome: "ready", result: null })));
                 }
             } else if (method === "ReadNativePreimage") {
                 // Synchronous empty-seed ack (v1 exact keys): the store
@@ -346,11 +339,12 @@ function makeHarness(initial: LiveSpec[]) {
         // output): the producer adapter lifetime, the serving generation,
         // the capture source correlation and native watermark. This
         // scripted harness advances broker obs and revision together.
-        // Terminal results ride the take lane requester-only, never the
-        // capture reply.
+        // Command outcomes settle positionally in this bound reply.
         const { result, ...snapshot } = extra;
-        if (result !== undefined) {
-            (globalThis as Record<string, unknown>)["__takeResult"] = result;
+        const inlineResults = pendingInline.get(source);
+        pendingInline.delete(source);
+        if (inlineResults !== undefined && result !== undefined) {
+            inlineResults[0] = { outcome: "ready", result };
         }
         const text = JSON.stringify({
             v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
@@ -367,6 +361,7 @@ function makeHarness(initial: LiveSpec[]) {
             scopes: [{ scope: { kind: "workspace", out: OUT, ws: WS_A }, auth: "controlled", reason: "" }],
             workspaces: [], outputs: [], windows: [], transfers: [], dragPreview: null,
             ...snapshot,
+            ...(inlineResults === undefined ? {} : { inlineResults }),
         });
         const parsed = parseWorldReply(text);
         assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -415,7 +410,7 @@ function makeHarness(initial: LiveSpec[]) {
         // Replying here leaves the flight idle for the test body.
         const auto = lastCall("DescribeWorld");
         const autoBody = JSON.parse(auto.payload);
-        assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+        assert.equal(autoBody["inlineCommands"], undefined, "discovery observation carries no inline command");
         auto.callback(accepted(gen, autoBody.source, autoBody.nativeInvalid, "0"));
     };
     const fire = (name: keyof typeof signals, payload?: unknown): void => {
@@ -448,18 +443,13 @@ function makeHarness(initial: LiveSpec[]) {
         stickApplied: (bare: string): void => {
             appliedStuck.add(`{${bare}}`);
         },
-        setQueueGen: (gen: string): void => {
-            queueGen = gen;
-        },
         liveFrame: (bare: string): [number, number, number, number] => {
             const spec = live.get(`{${bare}}`);
             assert.ok(spec !== undefined, `live window ${bare}`);
             return [spec.frame.x, spec.frame.y, spec.frame.width, spec.frame.height];
         },
-        commandOf: (payload: string): Record<string, unknown> | null => {
-            const parsed = JSON.parse(payload) as Record<string, unknown>;
-            return (parsed["command"] as Record<string, unknown> | undefined) ?? null;
-        },
+        commandOf: (payload: string): Record<string, unknown> | null =>
+            inlineCommandsOf(payload)[0] ?? null,
     };
 }
 
@@ -502,7 +492,7 @@ describe("world fullscreen float toggle", () => {
     // Ordinary keyboard windowed intents (requestFloat/requestMaximize/
     // requestFullscreen below) file win:{currentFocus:true}, resolved at
     // core execution time (docs/decisions/commands.md#kde-rapid-input).
-    // Terminal take results and reply rows keep explicit subject ids.
+    // Terminal inline results and reply rows keep explicit subject ids.
     it("single toggle floats beneath retained fullscreen with zero subject writes", () => {
         const h = makeHarness([
             termSpec(WIN_A, { x: FULLSCREEN_FRAME[0], y: FULLSCREEN_FRAME[1], width: FULLSCREEN_FRAME[2], height: FULLSCREEN_FRAME[3] }, { fullScreen: true }),
@@ -517,9 +507,9 @@ describe("world fullscreen float toggle", () => {
         h.runTimers();
         let call = h.lastCall("DescribeWorld");
         let body = JSON.parse(call.payload) as Record<string, unknown>;
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
+        const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         assert.deepEqual(
-            filed["command"] as Record<string, unknown>,
+            filed,
             { op: "toggle-float", win: { currentFocus: true }, rect: null },
             "fullscreen float carries no rect, never the fullscreen frame",
         );
@@ -574,9 +564,9 @@ describe("world fullscreen float toggle", () => {
         h.runTimers();
         call = h.lastCall("DescribeWorld");
         body = JSON.parse(call.payload) as Record<string, unknown>;
-        const filedUnfloat = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
+        const filedUnfloat = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         assert.deepEqual(
-            filedUnfloat["command"] as Record<string, unknown>,
+            filedUnfloat,
             { op: "toggle-float", win: { currentFocus: true }, rect: null },
             "fullscreen unfloat carries no rect, never the fullscreen frame",
         );
@@ -602,9 +592,9 @@ describe("world fullscreen float toggle", () => {
         h.runTimers();
         call = h.lastCall("DescribeWorld");
         body = JSON.parse(call.payload) as Record<string, unknown>;
-        const filedRefloat = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
+        const filedRefloat = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         assert.deepEqual(
-            filedRefloat["command"] as Record<string, unknown>,
+            filedRefloat,
             { op: "toggle-float", win: { currentFocus: true }, rect: null },
             "refloat still carries no rect (core reuses the retained placement)",
         );
@@ -720,9 +710,9 @@ describe("world fullscreen float toggle", () => {
         // never arms under fullscreen.
         entry.requestFloat();
         h.runTimers();
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
+        const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         assert.deepEqual(
-            filed["command"] as Record<string, unknown>,
+            filed,
             { op: "toggle-float", win: { currentFocus: true }, rect: null },
         );
         assert.deepEqual(h.subjectWrites(`{${WIN_A}}`), [], "no geometry write to the fullscreen maximized subject");
@@ -736,7 +726,7 @@ describe("world fullscreen float toggle", () => {
 describe("world maximize toggle", () => {
     // Filed requestMaximize commands carry the implicit execution-time
     // marker (docs/decisions/commands.md#kde-rapid-input); descriptive
-    // take results below keep explicit subject ids.
+    // inline results below keep explicit subject ids.
     const maximizeResult = (maximized: boolean, clearFullscreen: boolean, wasMaximized: boolean): Record<string, unknown> => ({
         op: "maximize", win: WIN_A, maximized, clearFullscreen, wasMaximized,
     });
@@ -757,7 +747,7 @@ describe("world maximize toggle", () => {
         }));
     };
     // Controlled state rows are the only native authority (atomic
-    // migration): descriptive take results never actuate. Each lane is an
+    // migration): descriptive inline results never actuate. Each lane is an
     // exact v4 state target (property/value/auth/reason/cmdSeq); paired
     // clear-first legs share one cmdSeq across fullscreen:false and
     // maximized so the executor clears before maximizing.
@@ -811,12 +801,12 @@ describe("world maximize toggle", () => {
 
         entry.requestMaximize();
         h.runTimers();
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(filed["command"], { op: "toggle-maximize", win: { currentFocus: true } });
-        // Descriptive take result alone never actuates (retired legacy
+        const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(filed, { op: "toggle-maximize", win: { currentFocus: true } });
+        // Descriptive inline result alone never actuates (retired legacy
         // pending path): zero native writes from the terminal alone.
         acceptMaximize(h, "1", tiledWindows(), maximizeResult(true, true, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         // The matching Controlled rows drive the executor: exact KWin
         // `fullScreen` clear first, then `setMaximize(true, true)` with no
         // applied readback between them.
@@ -853,7 +843,7 @@ describe("world maximize toggle", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximize(h, "1", tiledWindows(), maximizeResult(true, true, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         nextAccept(h, "2", { windows: clearMaxWindows("1") });
         assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [
             `{${WIN_A}}@fullScreen=false`,
@@ -862,8 +852,8 @@ describe("world maximize toggle", () => {
 
         entry.requestMaximize();
         h.runTimers();
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(filed["command"], { op: "toggle-maximize", win: { currentFocus: true } });
+        const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(filed, { op: "toggle-maximize", win: { currentFocus: true } });
         acceptMaximize(h, "3", tiledWindows(), maximizeResult(false, false, true));
         assert.equal(h.subjectNativeWrites(`{${WIN_A}}`).length, 2, "descriptive restore result writes nothing");
         // Restore is a maximize-only Controlled row: setMaximize without
@@ -905,13 +895,13 @@ describe("world maximize toggle", () => {
 
         entry.requestMaximize();
         h.runTimers();
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(filed["command"], { op: "toggle-maximize", win: { currentFocus: true } });
+        const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(filed, { op: "toggle-maximize", win: { currentFocus: true } });
         acceptMaximize(h, "2", [
             winRow(WIN_A, FLOAT_A, "untouched", { frame_op: "op-1", floating: true }),
             winRow(WIN_B, TILE_B_FULL, "controlled"),
         ], maximizeResult(true, true, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         nextAccept(h, "3", {
             windows: [
                 winRow(WIN_A, FLOAT_A, "untouched", { frame_op: "op-1", floating: true, state: [fullRow(false, "1"), maxRow(true, "1")] }),
@@ -967,10 +957,10 @@ describe("world maximize toggle", () => {
 
         entry.requestMaximize();
         h.runTimers();
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(filed["command"], { op: "toggle-maximize", win: { currentFocus: true } });
+        const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(filed, { op: "toggle-maximize", win: { currentFocus: true } });
         acceptMaximize(h, "1", tiledWindows(), maximizeResult(true, true, true));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         nextAccept(h, "2", { windows: clearMaxWindows("1") });
         assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [
             `{${WIN_A}}@fullScreen=false`,
@@ -991,10 +981,10 @@ describe("world maximize toggle", () => {
 
         entry.requestMaximize();
         h.runTimers();
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(filed["command"], { op: "toggle-maximize", win: { currentFocus: true } });
+        const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(filed, { op: "toggle-maximize", win: { currentFocus: true } });
         acceptMaximize(h, "1", tiledWindows(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         nextAccept(h, "2", { windows: maxOnlyWindows(true, "1") });
         assert.deepEqual(
             h.subjectNativeWrites(`{${WIN_A}}`),
@@ -1021,8 +1011,9 @@ describe("world maximize toggle", () => {
     });
 
     it("stale replies drop, focus never gates, and duplicate rows never replay the setters", () => {
-        // Stale-req replies settle nothing: the later fresh Controlled
-        // rows still execute exactly once.
+        // A mismatched req/source on an inline capture is ambiguous: it
+        // actuates nothing and the exact envelope replays until its
+        // canonical bytes settle; later fresh rows never re-execute.
         const stale = makeHarness([
             termSpec(WIN_A, { x: FULLSCREEN_FRAME[0], y: FULLSCREEN_FRAME[1], width: FULLSCREEN_FRAME[2], height: FULLSCREEN_FRAME[3] }, { fullScreen: true }),
             termSpec(WIN_B, { x: 400, y: 0, width: 400, height: 600 }),
@@ -1030,31 +1021,40 @@ describe("world maximize toggle", () => {
         stale.discover();
         stale.nonNullHandle.requestMaximize();
         stale.runTimers();
+        let boundReply = "";
+        let boundSource = "";
         {
-            stale.fire("windowActivated");
-            stale.runTimers();
             const flight = stale.lastCall("DescribeWorld");
             const flightBody = JSON.parse(flight.payload) as Record<string, unknown>;
-            const staleReply = stale.accepted("gen-1", flightBody["source"] as string, flightBody["nativeInvalid"] as string, "9", {
+            boundSource = flightBody["source"] as string;
+            boundReply = stale.accepted("gen-1", boundSource, flightBody["nativeInvalid"] as string, "9", {
                 windows: clearMaxWindows("1"),
             });
-            flight.callback(JSON.stringify({ ...(JSON.parse(staleReply) as Record<string, unknown>), req: "req-999", source: "req-999" }));
+            flight.callback(JSON.stringify({ ...(JSON.parse(boundReply) as Record<string, unknown>), req: "req-999", source: "req-999" }));
         }
         assert.deepEqual(stale.subjectNativeWrites(`{${WIN_A}}`), [], "stale reply writes nothing");
-        assert.ok(stale.logs.some((l) => l.includes("stale reason=stale-req")), "wrong-req reply goes stale");
+        assert.ok(!stale.logs.some((l) => l.includes("stale reason=stale-req")), "ambiguous inline stale never actuates as a drop");
+        stale.runTimers();
+        {
+            const replay = stale.lastCall("DescribeWorld");
+            const replayBody = JSON.parse(replay.payload) as Record<string, unknown>;
+            assert.equal(replayBody["source"], boundSource, "ambiguous capture replays the exact source");
+            replay.callback(boundReply);
+        }
+        assert.deepEqual(stale.subjectNativeWrites(`{${WIN_A}}`), [
+            `{${WIN_A}}@fullScreen=false`,
+            `{${WIN_A}}@setMaximize:true,true`,
+        ], "exact canonical replay settles before later progress");
         stale.fire("windowActivated");
         stale.runTimers();
         {
             const call = stale.lastCall("DescribeWorld");
             const body = JSON.parse(call.payload) as Record<string, unknown>;
-            call.callback(stale.accepted("gen-1", body["source"] as string, body["nativeInvalid"] as string, "1", {
+            call.callback(stale.accepted("gen-1", body["source"] as string, body["nativeInvalid"] as string, "10", {
                 windows: clearMaxWindows("1"),
             }));
         }
-        assert.deepEqual(stale.subjectNativeWrites(`{${WIN_A}}`), [
-            `{${WIN_A}}@fullScreen=false`,
-            `{${WIN_A}}@setMaximize:true,true`,
-        ], "fresh rows execute after the stale drop");
+        assert.equal(stale.subjectNativeWrites(`{${WIN_A}}`).length, 2, "replayed rows never re-execute");
 
         // Core owns the verdict: a moved focus never gates Controlled
         // state rows (no permanent focus gate for state rows).
@@ -1168,16 +1168,16 @@ describe("world maximize toggle", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximize(h, "1", tiledWindows(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         // A newer fullscreen input files its own existing command with
         // zero direct writes: there is no shared pending lane to
         // supersede, and the older maximize rows still execute on their
         // own authority.
         entry.requestFullscreen();
         h.runTimers();
-        const fsFiled = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(fsFiled["command"], { op: "toggle-fullscreen", win: { currentFocus: true } }, "fullscreen files the existing core command");
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "enqueue writes nothing directly");
+        const fsFiled = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(fsFiled, { op: "toggle-fullscreen", win: { currentFocus: true } }, "fullscreen files the existing core command");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "inline dispatch writes nothing directly");
         assert.ok(!h.logs.some((l) => l.includes("native-pending-superseded")), "no shared pending to supersede");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "independent commands never fail each other");
         // The fullscreen request flight is still in flight: accept it
@@ -1208,7 +1208,7 @@ describe("world maximize toggle", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximize(h, "1", tiledWindows(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         // Core owns the verdict: moving focus before the rows land never
         // gates them (no permanent focus gate for state rows).
         h.setActive(WIN_B);
@@ -1229,7 +1229,7 @@ describe("world maximize toggle", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximize(h, "1", tiledWindows(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         h.live.delete(`{${WIN_A}}`);
         nextAccept(h, "2", { windows: maxOnlyWindows(true, "1") });
         assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "departed window takes no writes");
@@ -1267,7 +1267,7 @@ describe("world native pending settlement", () => {
         termSpec(WIN_B, { x: 400, y: 0, width: 400, height: 600 }),
     ];
     // Controlled state rows are the only native authority (atomic
-    // migration): descriptive take results never actuate. Each lane is an
+    // migration): descriptive inline results never actuate. Each lane is an
     // exact v4 state target (property/value/auth/reason/cmdSeq).
     const maxRow = (value: boolean, cmdSeq: string | null): Record<string, unknown> => ({
         property: "maximized", value, auth: "controlled", reason: "", cmdSeq,
@@ -1323,7 +1323,7 @@ describe("world native pending settlement", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximizeGen(h, "gen-1", "1", tiledOrdinary(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         assert.equal(h.live.get(`{${WIN_A}}`)?.maximizeMode, 0, "applied maximize still pre-write");
         assert.ok(!legacyTokens.some((t) => h.logs.some((l) => l.includes(t))), "legacy pending path dormant");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "no refusal before the rows land");
@@ -1369,11 +1369,11 @@ describe("world native pending settlement", () => {
         h.stickApplied(WIN_A);
         entry.requestFullscreen();
         h.runTimers();
-        const enterFiled = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(enterFiled["command"], { op: "toggle-fullscreen", win: { currentFocus: true } }, "enter files the existing core command");
+        const enterFiled = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(enterFiled, { op: "toggle-fullscreen", win: { currentFocus: true } }, "enter files the existing core command");
         assert.ok(!legacyTokens.some((t) => h.logs.some((l) => l.includes(t))), "no legacy pending traffic");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "no refusal before the rows land");
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "enqueue writes nothing directly");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "inline dispatch writes nothing directly");
         assert.equal(h.live.get(`{${WIN_A}}`)?.fullScreen, false, "applied fullscreen still pre-write");
         // The Controlled rows execute sync at the accept. The request
         // flight is still in flight: accept it directly (a fire here
@@ -1392,11 +1392,11 @@ describe("world native pending settlement", () => {
 
         entry.requestFullscreen();
         h.runTimers();
-        const exitFiled = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(exitFiled["command"], { op: "toggle-fullscreen", win: { currentFocus: true } }, "exit files the existing core command");
+        const exitFiled = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(exitFiled, { op: "toggle-fullscreen", win: { currentFocus: true } }, "exit files the existing core command");
         assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [
             `{${WIN_A}}@fullScreen=true`,
-        ], "exit enqueue writes nothing directly");
+        ], "exit inline dispatch writes nothing directly");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "no refusal before the exit rows");
         // The exit request flight is still in flight: accept it directly.
         directAcceptGen(h, "gen-1", "3", [
@@ -1420,8 +1420,8 @@ describe("world native pending settlement", () => {
         h.stickApplied(WIN_A);
         entry.requestFullscreen();
         h.runTimers();
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "enqueue writes nothing directly");
-        assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "enqueue never fails the shortcut");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "inline dispatch writes nothing directly");
+        assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "inline dispatch never fails the shortcut");
         // The request flight is still in flight: accept it directly (a
         // fire here would supersede it before the rows land).
         directAcceptGen(h, "gen-1", "1", [
@@ -1439,7 +1439,7 @@ describe("world native pending settlement", () => {
         assert.ok(!legacyTokens.some((t) => h.logs.some((l) => l.includes(t))), "legacy pending path dormant");
     });
 
-    it("an intervening queued command files alongside with no shared pending", () => {
+    it("an intervening inline command rides alongside with no shared pending", () => {
         const h = makeHarness(tiledPair());
         h.discover();
         const entry = h.nonNullHandle;
@@ -1447,14 +1447,14 @@ describe("world native pending settlement", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximizeGen(h, "gen-1", "1", tiledOrdinary(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
-        // A queued focus input files its own command: there is no shared
-        // pending lane to supersede, and the maximize rows still execute
-        // on their own authority.
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
+        // An intervening focus input rides its own inline slot: there is
+        // no shared pending lane to supersede, and the maximize rows still
+        // execute on their own authority.
         entry.requestFocus("left");
         h.runTimers();
-        const focusFiled = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.equal((focusFiled["command"] as Record<string, unknown>)["op"], "focus-directional", "focus files its own command");
+        const focusFiled = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.equal(focusFiled["op"], "focus-directional", "focus files its own command");
         assert.ok(!h.logs.some((l) => l.includes("native-pending-superseded")), "no shared pending to supersede");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "independent commands never fail each other");
         // The focus request flight is still in flight: accept it directly
@@ -1474,12 +1474,14 @@ describe("world native pending settlement", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximizeGen(h, "gen-1", "1", tiledOrdinary(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         h.fire("windowActivated");
         h.runTimers();
-        h.lastCall("DescribeWorld").callback(JSON.stringify({
+        const rejectedFlight = h.lastCall("DescribeWorld");
+        const rejectedBody = JSON.parse(rejectedFlight.payload) as Record<string, unknown>;
+        rejectedFlight.callback(JSON.stringify({
             v: 4, outcome: "rejected", kind: "busy", message: "busy", gen: "gen-1",
-            source: "", nativeInvalid: "0", clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
+            source: rejectedBody["source"], nativeInvalid: rejectedBody["nativeInvalid"], clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
         }));
         assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "rejection writes nothing");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "rejection never fails the shortcut label");
@@ -1500,7 +1502,7 @@ describe("world native pending settlement", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximizeGen(h, "gen-1", "1", tiledOrdinary(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         h.fire("windowActivated");
         h.runTimers();
         const flight = h.lastCall("DescribeWorld");
@@ -1530,12 +1532,14 @@ describe("world native pending settlement", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximizeGen(h, "gen-1", "1", tiledOrdinary(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         h.fire("windowActivated");
         h.runTimers();
-        h.lastCall("DescribeWorld").callback(JSON.stringify({
+        const mismatchFlight = h.lastCall("DescribeWorld");
+        const mismatchBody = JSON.parse(mismatchFlight.payload) as Record<string, unknown>;
+        mismatchFlight.callback(JSON.stringify({
             v: 4, outcome: "rejected", kind: "generation-mismatch", message: "stale", gen: "gen-2",
-            source: "", nativeInvalid: "0", clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
+            source: mismatchBody["source"], nativeInvalid: mismatchBody["nativeInvalid"], clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
         }));
         assert.ok(h.logs.some((l) => l.includes("generation-mismatch recovery=rediscover")), "mismatch rediscovers");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "mismatch never fails the shortcut label");
@@ -1595,16 +1599,15 @@ describe("world native pending settlement", () => {
             auto.callback(h.accepted("gen-2", autoBody["source"] as string, autoBody["nativeInvalid"] as string, "0"));
         }
         assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "dead generation wrote nothing");
-        // The rebound generation rebinds the fake broker lanes too.
-        h.setQueueGen("gen-2");
-        // A fresh press flows on the rebound generation: the take result
-        // stays descriptive, the Controlled rows execute sync at accept.
+        // The rebound generation is the only binding: a fresh press flows
+        // on it with its command inline, and the Controlled rows execute
+        // synchronously at accept.
         entry.requestMaximize();
         h.runTimers();
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(filed["command"], { op: "toggle-maximize", win: { currentFocus: true } });
+        const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(filed, { op: "toggle-maximize", win: { currentFocus: true } });
         acceptMaximizeGen(h, "gen-2", "1", tiledOrdinary(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         nextAcceptGen(h, "gen-2", "2", maxOnlyOrdinary(true, "1"));
         assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [`{${WIN_A}}@setMaximize:true,true`], "fresh press executes on gen-2");
         nextAcceptGen(h, "gen-2", "3", tiledOrdinary());
@@ -1619,7 +1622,7 @@ describe("world native pending settlement", () => {
         staleH.nonNullHandle.requestMaximize();
         staleH.runTimers();
         acceptMaximizeGen(staleH, "gen-1", "1", tiledOrdinary(), maximizeResult(true, false, false));
-        assert.deepEqual(staleH.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(staleH.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         const callsBefore = staleH.calls.length;
         staleH.nonNullHandle.stop();
         staleH.fire("windowActivated");
@@ -1633,7 +1636,7 @@ describe("world native pending settlement", () => {
         entry.requestMaximize();
         h.runTimers();
         acceptMaximizeGen(h, "gen-1", "1", tiledOrdinary(), maximizeResult(true, false, false));
-        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive take result writes nothing");
+        assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [], "descriptive inline result writes nothing");
         nextAcceptGen(h, "gen-1", "2", maxOnlyOrdinary(true, "1"));
         assert.deepEqual(h.subjectNativeWrites(`{${WIN_A}}`), [`{${WIN_A}}@setMaximize:true,true`], "fresh entry executes");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "fresh entry never fails");

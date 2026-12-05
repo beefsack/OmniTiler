@@ -704,7 +704,7 @@ describe("genuine broker_world_eval -> production entry retained gesture journey
         };
         let holdNextDescribe = false;
         let omitNextNativeGesture = false;
-        let queueCommandCount = 0;
+        let inlineCommandCount = 0;
         let lastOriginalDescribeNativeGesture: unknown = null;
         let lastNativeInvalid = "0";
         let lastDescribePayload = "";
@@ -717,12 +717,12 @@ describe("genuine broker_world_eval -> production entry retained gesture journey
             owner: "owner-a",
             adapter: "test-adapter",
             callDbus: (_s, _p, _i, method, payload, callback) => {
-                if (method === "QueueWorldCommand") {
-                    queueCommandCount += 1;
-                }
                 let outgoing = payload;
                 if (method === "DescribeWorld") {
-                    const origEnv = JSON.parse(payload) as { report: Record<string, unknown> };
+                    const origEnv = JSON.parse(payload) as { report: Record<string, unknown>; inlineCommands?: unknown[] };
+                    if (Array.isArray(origEnv.inlineCommands)) {
+                        inlineCommandCount += origEnv.inlineCommands.length;
+                    }
                     lastOriginalDescribeNativeGesture = origEnv.report["nativeGesture"] ?? null;
                     if (omitNextNativeGesture) {
                         omitNextNativeGesture = false;
@@ -827,7 +827,7 @@ describe("genuine broker_world_eval -> production entry retained gesture journey
             await bridge.close();
         };
 
-        return { bridge, wins, removeWin, activateWin, workspace, handle, timers, gestureCalls, logs, heldReplies, queueCommandCount: () => queueCommandCount, lastOriginalDescribeNativeGesture: () => lastOriginalDescribeNativeGesture, lastNativeInvalid: () => lastNativeInvalid, lastDescribePayload: () => lastDescribePayload, lastDescribeReply: () => lastDescribeReply, flush, runTimers, runNextLongestTimer, runNewestTimer, settle, setHoldDescribe, setOmitNextNativeGesture, popWaitGesture, ackCalls, stop };
+        return { bridge, wins, removeWin, activateWin, workspace, handle, timers, gestureCalls, logs, heldReplies, inlineCommandCount: () => inlineCommandCount, lastOriginalDescribeNativeGesture: () => lastOriginalDescribeNativeGesture, lastNativeInvalid: () => lastNativeInvalid, lastDescribePayload: () => lastDescribePayload, lastDescribeReply: () => lastDescribeReply, flush, runTimers, runNextLongestTimer, runNewestTimer, settle, setHoldDescribe, setOmitNextNativeGesture, popWaitGesture, ackCalls, stop };
     }
 
     it("withholds issuing + 2 intermediates, first delivers 4th retry reply, retires once, and ignores redelivery", { timeout: 60000 }, async () => {
@@ -998,7 +998,7 @@ describe("genuine broker_world_eval -> production entry retained gesture journey
             const finalSent = JSON.parse(h.lastDescribePayload()) as { report: Record<string, unknown> };
             assert.equal(finalSent.report["nativeGesture"], null, "final outgoing capture has transport-omitted nativeGesture");
             assert.equal(finalSent.report["gesture"], false, "final outgoing capture has gesture=false");
-            assert.equal(h.queueCommandCount(), 0, "no QueueWorldCommand issued during commandless journey");
+            assert.equal(h.inlineCommandCount(), 0, "commandless journey sends no inlineCommands on the capture");
 
             const finalParsed = parseWorldReply(h.lastDescribeReply());
             assert.ok(isCoreWorldReply(finalParsed));

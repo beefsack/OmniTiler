@@ -1,6 +1,6 @@
-// Stall regression: retired send source refused + FIFO head drop.
-// Fixed builders emit only `home-then-action`; a queue shape refusal
-// (`snapshot-invalid`/`command-invalid`) drops the head so later focus,
+// Stall regression: retired send source refused + inline head drop.
+// Fixed builders emit only `home-then-action`; an inline shape refusal
+// (a whole-capture `unknown-value`) drops the batch so later focus,
 // select and observe work continue. Uses the real engine via MiniBroker.
 
 import { describe, it } from "node:test";
@@ -11,7 +11,7 @@ import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
 
 import { startWorldAdapterEntry } from "../src/world-entry";
-import { createMiniBroker, parseRawEvalWithSettlements } from "./world-wire-harness";
+import { createMiniBroker, inlineCommandsOf, parseRawEvalWithSettlements } from "./world-wire-harness";
 import {
     cmdFocus,
     cmdFocusDirectional,
@@ -125,8 +125,6 @@ describe("kde command ingress stall", () => {
         const answered = new Set<number>();
         const timers: Timer[] = [];
         const logs: string[] = [];
-        const heldQueue: Array<{ payload: string; callback: (r: unknown) => void }> = [];
-        let holdQueue = false;
         const tail = (): string => ` logs-tail:\n${logs.slice(-12).join("\n")}`;
         const surface = {
             windowList: () => wins,
@@ -152,13 +150,6 @@ describe("kde command ingress stall", () => {
             adapter: "test-adapter",
             callDbus: (_s, _p, _i, method, payload, callback) => {
                 calls.push({ method, payload, callback });
-                if (method === "QueueWorldCommand" && !holdQueue) {
-                    callback(broker.answerQueue(payload));
-                } else if (method === "QueueWorldCommand" && holdQueue) {
-                    heldQueue.push({ payload, callback });
-                } else if (method === "TakeCommandResult") {
-                    callback(broker.answerTake(payload));
-                }
             },
             scheduleOnce: (delay, cb) => {
                 const t: Timer = { delayMs: delay, callback: cb, cancelled: false, fired: false };
@@ -197,10 +188,12 @@ describe("kde command ingress stall", () => {
             stampedOps.push(stampedCmd === null ? "(commandless)" : String(stampedCmd["op"]));
             const { reply: coreText, settlements } = parseRawEvalWithSettlements(await bridge.send("DescribeWorldWithSettlements", stamped));
             const core = JSON.parse(coreText) as Record<string, unknown>;
-            if (stampedCmd !== null) {
-                commandReplies.push({ op: String(stampedCmd["op"]), reply: core });
-            }
+            // The broker owns positional `inlineResults` on the bound reply;
+            // the raw engine reply carries only dispositions.
             const bound = broker.bindReply(coreText, envelope, settlements);
+            if (stampedCmd !== null) {
+                commandReplies.push({ op: String(stampedCmd["op"]), reply: JSON.parse(bound) as Record<string, unknown> });
+            }
             answered.add(index);
             calls[index]!.callback(bound);
             return core;
@@ -230,22 +223,29 @@ describe("kde command ingress stall", () => {
             }
             throw new Error(`settle did not converge${tail()}`);
         };
-        const commandPayloads = (op: string): Array<Record<string, unknown>> => {
-            const out: Array<Record<string, unknown>> = [];
-            for (const c of calls) {
-                if (c.method !== "QueueWorldCommand") {
+        const inlineCommandsIn = (op: string): Array<{ index: number; command: Record<string, unknown> }> => {
+            const out: Array<{ index: number; command: Record<string, unknown> }> = [];
+            for (let index = 0; index < calls.length; index += 1) {
+                const call = calls[index];
+                if (call?.method !== "DescribeWorld") {
                     continue;
                 }
                 try {
-                    const body = JSON.parse(c.payload) as Record<string, unknown>;
-                    if ((body["command"] as Record<string, unknown> | null)?.["op"] === op) {
-                        out.push(body);
+                    for (const command of inlineCommandsOf(call.payload)) {
+                        if (command["op"] === op) {
+                            out.push({ index, command });
+                        }
                     }
                 } catch {
                     continue;
                 }
             }
             return out;
+        };
+        const forgeInline = (envelopePayload: string, command: Record<string, unknown>): string => {
+            const envelope = JSON.parse(envelopePayload) as Record<string, unknown>;
+            envelope["inlineCommands"] = [command];
+            return JSON.stringify(envelope);
         };
         try {
             const hsIdx = calls.findIndex((c) => {
@@ -291,9 +291,9 @@ describe("kde command ingress stall", () => {
             assert.ok(Array.isArray(core["windows"]) && (core["windows"] as unknown[]).length > 0, "baseline observes windows");
 
             // Part A: isolated raw-decoder table of every builder with a src
-            // caller. Each candidate is queued on the test broker and stamped
-            // into a real capture carrying that exact command, so a pending
-            // commandless capture cannot false-positive as a decode pass.
+            // caller. Each candidate is forged into a real capture envelope's
+            // `inlineCommands` and stamped, so a pending commandless capture
+            // cannot false-positive as a decode pass.
             const templateIdx = [...answered].reverse().find((at) => calls[at]?.method === "DescribeWorld");
             assert.ok(templateIdx !== undefined, `capture template exists${tail()}`);
             const template = calls[templateIdx as number]!.payload;
@@ -319,11 +319,9 @@ describe("kde command ingress stall", () => {
             push(cmdSendDirectional("win-a", "left", true), "send-directional");
             push(cmdMigrateDirectional("left"), "migrate-directional");
             push(cmdToggleWorkspaceTiling("out", "ws1"), "toggle-workspace-tiling");
-            let seq = 0;
             for (const { op, command } of candidates) {
-                seq += 1;
-                broker.answerQueue(JSON.stringify({ v: 4, gen, client: "table", clientCmd: String(seq), command }));
-                const stamped = broker.stampCapture(template);
+                const forged = forgeInline(template, command);
+                const stamped = broker.stampCapture(forged);
                 const stampedCmd = (JSON.parse(stamped) as Record<string, unknown>)["command"] as Record<string, unknown> | null;
                 assert.ok(stampedCmd !== null && String(stampedCmd["op"]) === op, `${op} rides the stamped report${tail()}`);
                 if (op === "send-numbered" || op === "send-relative") {
@@ -331,14 +329,20 @@ describe("kde command ingress stall", () => {
                 }
                 const { reply: text, settlements } = parseRawEvalWithSettlements(await bridge.send("DescribeWorldWithSettlements", stamped));
                 const reply = JSON.parse(text) as Record<string, unknown>;
-                broker.bindReply(text, template, settlements);
-                assert.ok(
-                    reply["outcome"] !== "rejected" || (reply["kind"] !== "unknown-value" && reply["kind"] !== "unknown-field" && reply["kind"] !== "malformed"),
-                    `${op} decodes, got ${JSON.stringify(reply).slice(0, 200)}${tail()}`,
-                );
+                const bound = broker.bindReply(text, forged, settlements);
+                // A stale frozen template may refuse the whole capture for a
+                // non-decode reason; only the command decode classes prove a
+                // builder failure. A decode-invalid inline command refuses
+                // the whole capture before any settlement.
                 if (reply["outcome"] === "rejected") {
+                    assert.ok(reply["kind"] !== "unknown-value" && reply["kind"] !== "unknown-field" && reply["kind"] !== "malformed",
+                        `${op} decodes, got ${JSON.stringify(reply).slice(0, 200)}${tail()}`);
                     assert.notEqual(reply["message"], "command-invalid", `${op} no shape refusal${tail()}`);
+                    continue;
                 }
+                const rows = (JSON.parse(bound) as Record<string, unknown>)["inlineResults"] as Array<Record<string, unknown>>;
+                assert.equal(rows?.length, 1, `${op} binds one positional inline outcome${tail()}`);
+                assert.notEqual(rows[0]?.["outcome"], "not-run", `${op} executes inline${tail()}`);
             }
 
             // Part B: production entry capture plus the native toggle-float
@@ -348,55 +352,61 @@ describe("kde command ingress stall", () => {
             h.requestFloat();
             runTimers();
             const floated = await settle();
-            assert.ok(commandPayloads("toggle-float").length >= 1, `toggle-float files via native callback${tail()}`);
+            assert.ok(inlineCommandsIn("toggle-float").length >= 1, `toggle-float rides a production capture inline${tail()}`);
             assert.ok(stampedOps.includes("toggle-float"), `toggle-float rides its draining capture${tail()}`);
-            for (const r of floated) {
-                if (r["outcome"] === "rejected") {
-                    assert.notEqual((r as Record<string, unknown>)["message"], "command-invalid", `toggle-float no shape refusal${tail()}`);
-                }
-            }
+            const floatReply = commandReplies.find((r) => r.op === "toggle-float")?.reply;
+            assert.ok(floatReply !== undefined, `toggle-float capture answered${tail()}`);
+            assert.notEqual(floatReply["outcome"], "rejected", `toggle-float capture accepted, got ${JSON.stringify(floatReply).slice(0, 200)}${tail()}`);
+            const floatOutcomes = floatReply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(floatOutcomes?.length, 1, `toggle-float binds one inline outcome${tail()}`);
+            assert.notEqual(floatOutcomes[0]?.["outcome"], "not-run", `toggle-float executes inline${tail()}`);
             assert.ok(!logs.some((l) => l.includes("command-busy")), `no busy while draining${tail()}`);
             core = floated.length > 0 ? (floated[floated.length - 1] as Record<string, unknown>) : core;
 
-            // FIFO poison: hold the next filed head, mutate its command at
-            // the transport seam to the retired token, prove those same bytes
-            // fail the strict decoder, then relay the genuine failure under
-            // the documented production mapping in `world_broker/command.rs`:
-            // `queue_command_call` rejects a failed `decode_command_value_v4`
-            // as snapshot-invalid/command-invalid.
-            holdQueue = true;
+            // Inline poison: take the next production capture carrying the
+            // built `send-numbered`, mutate its inline command at the
+            // transport seam to the retired token, prove the same bytes fail
+            // the strict decoder as a whole-capture `unknown-value` refusal,
+            // then deliver that genuine refusal to the producer and prove the
+            // batch drops (no replay) while later commands still drain.
             h.requestWorkspaceMove(1, false);
             runTimers();
-            assert.ok(heldQueue.length === 1, `poison head files, got ${heldQueue.length}${tail()}`);
-            const poisonBody = JSON.parse(heldQueue[0]!.payload) as Record<string, unknown>;
-            assert.equal((poisonBody["command"] as Record<string, unknown>)["op"], "send-numbered", `poison head is send-numbered${tail()}`);
-            assert.deepEqual((poisonBody["command"] as Record<string, unknown>)["source"], { implicit: "home-then-action" });
-            const poisonCmd = { ...(poisonBody["command"] as Record<string, unknown>), source: { implicit: "home-then-cached-live" } };
-            const mutatedQueuePayload = JSON.stringify({ ...(poisonBody as object), command: poisonCmd });
-            broker.answerQueue(mutatedQueuePayload);
-            const probeStamped = broker.stampCapture(template);
+            const poison = inlineCommandsIn("send-numbered").find((entry) => !answered.has(entry.index));
+            assert.ok(poison !== undefined, `poison capture files${tail()}`);
+            assert.deepEqual(poison.command["source"], { implicit: "home-then-action" });
+            const poisonCmd = { ...poison.command, source: { implicit: "home-then-cached-live" } };
+            const mutatedEnvelope = forgeInline(calls[poison.index]!.payload, poisonCmd);
+            const probeStamped = broker.stampCapture(mutatedEnvelope);
             const probeCmd = (JSON.parse(probeStamped) as Record<string, unknown>)["command"] as Record<string, unknown> | null;
-            assert.ok(probeCmd !== null && String(probeCmd["op"]) === "send-numbered", `probe carries the mutated retired head${tail()}`);
+            assert.ok(probeCmd !== null && String(probeCmd["op"]) === "send-numbered", `probe carries the mutated retired command${tail()}`);
             assert.deepEqual(probeCmd["source"], { implicit: "home-then-cached-live" });
             const { reply: probeText, settlements: probeSettlements } = parseRawEvalWithSettlements(await bridge.send("DescribeWorldWithSettlements", probeStamped));
             const probeReply = JSON.parse(probeText) as Record<string, unknown>;
             assert.equal(probeReply["outcome"], "rejected", `retired token refuses on the real decoder${tail()}`);
             assert.equal(probeReply["kind"], "unknown-value", "retired source fails command decoding");
-            broker.bindReply(probeText, template, probeSettlements);
-            heldQueue[0]!.callback(JSON.stringify({ v: 4, outcome: "rejected", kind: "snapshot-invalid", message: "command-invalid", gen, source: "", nativeInvalid: "0", clock: "1", gestureAssoc: null, gestureSettledAssoc: null }));
-            heldQueue.length = 0;
-            holdQueue = false;
-            assert.ok(logs.some((l) => l.includes("command-dropped")), `shape refusal drops the head${tail()}`);
+            const probeBound = broker.bindReply(probeText, mutatedEnvelope, probeSettlements);
+            assert.equal((JSON.parse(probeBound) as Record<string, unknown>)["inlineResults"], undefined,
+                "a whole-capture refusal carries no inline outcomes");
+            answered.add(poison.index);
+            calls[poison.index]!.callback(probeBound);
+            assert.ok(logs.some((l) => l.includes("inline-dropped reason=rejected count=1")),
+                `shape refusal drops the batch${tail()}`);
             await settle();
+            assert.equal(inlineCommandsIn("send-numbered").length, 1, `dropped inline command never replays${tail()}`);
 
             stampedOps.length = 0;
             h.requestFocus("right");
             runTimers();
             const focusReplies = await settle();
-            const focusFiled = commandPayloads("focus-directional");
-            assert.ok(focusFiled.length >= 1, `focus files after the drop${tail()}`);
+            const focusFiled = inlineCommandsIn("focus-directional");
+            assert.ok(focusFiled.length >= 1, `focus rides a capture after the drop${tail()}`);
             assert.ok(stampedOps.includes("focus-directional"), `focus drains its own command${tail()}`);
-            assert.notEqual(commandReplies.find((r) => r.op === "focus-directional")?.reply["outcome"], "rejected", "focus command capture accepted");
+            const focusReply = commandReplies.find((r) => r.op === "focus-directional")?.reply;
+            assert.ok(focusReply !== undefined, "focus command capture answered");
+            assert.notEqual(focusReply["outcome"], "rejected", "focus command capture accepted");
+            const focusOutcomes = focusReply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(focusOutcomes?.length, 1, "focus binds one inline outcome");
+            assert.notEqual(focusOutcomes[0]?.["outcome"], "not-run", "focus executes inline");
             core = focusReplies.length > 0 ? (focusReplies[focusReplies.length - 1] as Record<string, unknown>) : core;
             assert.notEqual(core["outcome"], "rejected", `focus drains core-accepted after the drop${tail()}`);
 
@@ -404,10 +414,15 @@ describe("kde command ingress stall", () => {
             h.requestWorkspaceSelect(1);
             runTimers();
             const selectReplies = await settle();
-            const selectFiled = commandPayloads("select-numbered");
-            assert.ok(selectFiled.length >= 1, `select files after the drop${tail()}`);
+            const selectFiled = inlineCommandsIn("select-numbered");
+            assert.ok(selectFiled.length >= 1, `select rides a capture after the drop${tail()}`);
             assert.ok(stampedOps.includes("select-numbered"), `select drains its own command${tail()}`);
-            assert.notEqual(commandReplies.find((r) => r.op === "select-numbered")?.reply["outcome"], "rejected", "select command capture accepted");
+            const selectReply = commandReplies.find((r) => r.op === "select-numbered")?.reply;
+            assert.ok(selectReply !== undefined, "select command capture answered");
+            assert.notEqual(selectReply["outcome"], "rejected", "select command capture accepted");
+            const selectOutcomes = selectReply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(selectOutcomes?.length, 1, "select binds one inline outcome");
+            assert.notEqual(selectOutcomes[0]?.["outcome"], "not-run", "select executes inline");
             core = selectReplies.length > 0 ? (selectReplies[selectReplies.length - 1] as Record<string, unknown>) : core;
             assert.notEqual(core["outcome"], "rejected", `select drains core-accepted after the drop${tail()}`);
 

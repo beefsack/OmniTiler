@@ -25,10 +25,11 @@ import type { WorldObservation } from "../src/world-observe";
 import type { WorldReplyResult } from "../src/world-report";
 import { applyWorldRoster, createWorldRosterSpendState, type WorldRosterHost } from "../src/world-roster";
 import {
-    awaitDescribeFrom,
-    awaitQueueCount,
+    awaitDispatch,
     deskById,
     discover,
+    inlineCommandRecords,
+    inlineOutcomesAt,
     makeHarness,
     winById,
 } from "./world-producer-harness";
@@ -906,14 +907,20 @@ describe("world migration member authority", () => {
             await discover(h);
             await h.settle();
             h.handle.requestWorkspaceMigrate("right");
-            await awaitQueueCount(h, "migrate-directional", 1);
-            const cmds = h.commandPayloads("migrate-directional");
-            assert.equal(cmds.length, 1, "one genuine migrate-directional command filed");
-            const cmdIndex = cmds[0]?.index as number;
-            const drainIndex = await awaitDescribeFrom(h, cmdIndex + 1);
+            const cmdIndex = await awaitDispatch(h);
+            const cmds = inlineCommandRecords(h, "migrate-directional");
+            assert.equal(cmds.length, 1, "one genuine migrate-directional inline command dispatched");
+            assert.equal(cmds[0]?.index, cmdIndex, "the command rides the dispatched capture");
+            const position = cmds[0]?.position as number;
+            await h.flushAt(cmdIndex);
             await h.settle();
-            brokerReplyRaw = h.replies.get(drainIndex) ?? "";
-            assert.ok(brokerReplyRaw !== "", "checked broker returned drain reply");
+            brokerReplyRaw = h.replies.get(cmdIndex) ?? "";
+            assert.ok(brokerReplyRaw !== "", "checked broker returned the capture reply");
+            const drainOutcomes = inlineOutcomesAt(h, cmdIndex).filter((outcome) => outcome.outcome === "ready");
+            assert.ok(
+                drainOutcomes.some((outcome) => outcome.position === position),
+                "the migrate command settles positionally on its own capture",
+            );
         } finally {
             h.handle.stop();
             await h.bridge.close();

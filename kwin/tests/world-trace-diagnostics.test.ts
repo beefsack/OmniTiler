@@ -58,6 +58,22 @@ function fakeSignal(): { handlers: Array<(...a: Array<unknown>) => void>; signal
     return { handlers, signal: { connect: (h) => { handlers.push(h); }, disconnect: (h) => { const i = handlers.indexOf(h); if (i >= 0) handlers.splice(i, 1); } } };
 }
 
+// Capture-local inline batch size keyed by the capture source: local
+// shortcut presses ride DescribeWorld positional `inlineCommands`, and the
+// bound reply must carry exactly one positional outcome per entry. The
+// scripted broker answers ready/null unless a test stages a typed result.
+const captureInlineCounts = new Map<string, number>();
+
+function noteCapture(payload: string): void {
+    const body = JSON.parse(payload) as Record<string, unknown>;
+    const source = body["source"];
+    if (typeof source !== "string") {
+        return;
+    }
+    const inline = body["inlineCommands"];
+    captureInlineCounts.set(source, Array.isArray(inline) ? inline.length : 0);
+}
+
 interface Harness {
     wins: FakeWin[]; activeId: string;
     calls: Array<{ method: string; payload: string; callback: (reply: unknown) => void; answered: boolean }>;
@@ -117,31 +133,8 @@ function makeHarness(extraDesktops: readonly string[] = [], mode: "per-output-lo
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             const call = { method, payload, callback, answered: false };
             calls.push(call);
-            if (method === "QueueWorldCommand") {
-                const body = JSON.parse(payload) as Record<string, unknown>;
-                call.answered = true;
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: body["gen"], client: body["client"], clientCmd: body["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const body = JSON.parse(payload) as Record<string, unknown>;
-                const clientCmd = body["clientCmd"] as string;
-                const takeMap = (globalThis as Record<string, unknown>)["__traceTakeMap"] as Record<string, unknown> | undefined;
-                if (takeMap !== undefined && Object.prototype.hasOwnProperty.call(takeMap, clientCmd)) {
-                    const staged = takeMap[clientCmd] as Record<string, unknown>;
-                    delete takeMap[clientCmd];
-                    call.answered = true;
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: body["gen"], globalCmd: "1", result: staged }));
-                    return;
-                }
-                const staged = (globalThis as Record<string, unknown>)["__traceTake"] as Record<string, unknown> | undefined;
-                const stagedFor = (globalThis as Record<string, unknown>)["__traceTakeFor"] as string | undefined;
-                call.answered = true;
-                if (staged !== undefined && (stagedFor === undefined || stagedFor === body["clientCmd"])) {
-                    delete (globalThis as Record<string, unknown>)["__traceTake"];
-                    delete (globalThis as Record<string, unknown>)["__traceTakeFor"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: body["gen"], globalCmd: "1", result: staged }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: body["gen"] }));
-                }
+            if (method === "DescribeWorld") {
+                noteCapture(payload);
             } else if (method === "ReadNativePreimage") {
                 const corr = (JSON.parse(payload) as Record<string, unknown>)["correlation_id"] as string;
                 call.answered = true;
@@ -183,18 +176,14 @@ function makeHarness(extraDesktops: readonly string[] = [], mode: "per-output-lo
 }
 
 function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: string, extra: Record<string, unknown> = {}): string {
-    const { take, takeFor, takeMap, ...snapshot } = extra;
-    if (takeMap !== undefined) {
-        (globalThis as Record<string, unknown>)["__traceTakeMap"] = { ...(takeMap as Record<string, unknown>) };
-    }
-    if (take !== undefined) {
-        (globalThis as Record<string, unknown>)["__traceTake"] = take;
-        if (takeFor !== undefined) {
-            (globalThis as Record<string, unknown>)["__traceTakeFor"] = takeFor;
-        } else {
-            delete (globalThis as Record<string, unknown>)["__traceTakeFor"];
-        }
-    }
+    // Local shortcut work has no external queue/take lane. The scripted
+    // broker binds one positional outcome per capture-local inline command:
+    // ready/null by default, or a staged closed result row supplied by the
+    // test through `extra.inlineResults`.
+    const inlineCount = captureInlineCounts.get(source) ?? 0;
+    const inlineResults = extra["inlineResults"] ?? (inlineCount === 0
+        ? undefined
+        : Array.from({ length: inlineCount }, () => ({ outcome: "ready", result: null })));
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
         ready: true, consumed: false, source, nativeInvalid, clock: "1",
@@ -205,7 +194,8 @@ function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: 
         presentation: DISABLED_PRESENTATION,
         scopes: [{ scope: { kind: "workspace", out: OUT, ws: WS }, auth: "controlled", reason: "" }],
         workspaces: [], outputs: [], windows: [], transfers: [], dragPreview: null,
-        ...snapshot,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
+        ...extra,
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -239,6 +229,7 @@ function discover(h: Harness, gen = "gen-1"): void {
     h.runTimers();
     const auto = h.lastCall("DescribeWorld");
     const body = JSON.parse(auto.payload) as Record<string, unknown>;
+    assert.equal(body["inlineCommands"], undefined, "bootstrap captures carry no inline batch");
     auto.callback(acceptedReply(gen, body["source"] as string, body["nativeInvalid"] as string, "0"));
 }
 
@@ -291,6 +282,28 @@ function ackWriteIfPending(h: Harness): void {
 const traceLines = (h: Harness, ev: string): string[] =>
     h.logs.filter((l) => l.includes("omnitiler:world:trace") && l.includes(`ev=${ev}`));
 
+// Local press ids stay local: inline wire entries carry no clientCmd, so
+// this fixture reads the exact requesting id from the same-device
+// `ev=cmd` trace row the display attributes, in submission order.
+function commandTraceIds(h: Harness, op: string): string[] {
+    const ids: string[] = [];
+    for (const line of traceLines(h, "cmd")) {
+        if (!line.includes(`op=${op}`)) {
+            continue;
+        }
+        const match = line.match(/ clientCmd=([0-9]+) /);
+        assert.ok(match !== null, `ev=cmd row carries its local clientCmd: ${line}`);
+        ids.push((match as RegExpMatchArray)[1] as string);
+    }
+    return ids;
+}
+
+function lastCommandId(h: Harness, op: string): string {
+    const ids = commandTraceIds(h, op);
+    assert.ok(ids.length > 0, `expected an ev=cmd row for op=${op}`);
+    return ids[ids.length - 1] as string;
+}
+
 describe("world trace diagnostics (rapid float and sticky)", () => {
     it("rapid float spam records per-press subjects and per-apply plans with attempts", () => {
         const h = makeHarness();
@@ -301,7 +314,7 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
         // Unfloat replies carry controlled tile frame+member plans so the
         // float clears and the converging writes record frame attempts.
         // Each cycle drains catchup captures and persist acks first:
-        // park-first FIFO queues each press behind any debounce or flight
+        // park-first FIFO parks each press behind any debounce or flight
         // instead of refusing as busy, so each press sends exactly its own
         // flight in press order.
         let floating = false;
@@ -318,6 +331,10 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
             h.runTimers();
             assert.equal(descCalls().length, before + 1, `press ${press} sends exactly its flight`);
             const req = JSON.parse(descCalls()[descCalls().length - 1]!.payload) as Record<string, unknown>;
+            const inline = req["inlineCommands"];
+            assert.ok(Array.isArray(inline) && inline.length === 1,
+                `press ${press} rides exactly one capture-local inline command: ${JSON.stringify(inline)}`);
+            assert.equal((inline[0] as Record<string, unknown>)["op"], "toggle-float");
             const frame = floating && press > 1 ? FLOAT_A : TILE_A;
             descCalls()[descCalls().length - 1]!.callback(
                 acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, nextRev(), {
@@ -330,7 +347,12 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
                         }),
                         winRow(WIN_B, { floating: false, frame_auth: "untouched", frame_hold: "", frame: TILE_B, alloc: TILE_B }),
                     ],
-                    ...(press === 1 ? { take: { op: "toggle-float", win: WIN_A, rect: [...TILE_A] }, takeFor: "1" } : {}),
+                    ...(press === 1 ? {
+                        inlineResults: [{
+                            outcome: "ready",
+                            result: { op: "toggle-float", win: WIN_A, rect: [...TILE_A] },
+                        }],
+                    } : {}),
                 }),
             );
             answeredDesc += 1;
@@ -403,7 +425,7 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
             assert.ok(line.includes("basis=take") || line.includes("basis=press"),
                 `press-window row is honestly labeled take or press, never guessed: ${line}`);
         }
-        // The staged take result resolves the marker subject and rides the
+        // The staged inline result resolves the marker subject and rides the
         // exact take line; unresolved presses ride press-basis rows.
         const takes = subjects.filter((l) => l.includes("take=toggle-float@"));
         assert.ok(takes.length >= 1, `a staged take result is attributed: ${subjects.join("\n")}`);
@@ -426,38 +448,50 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
         discover(h);
         h.handle.requestFloat();
         h.runTimers();
-        const queued = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        const cmd = queued["clientCmd"] as string;
+        const cmd = lastCommandId(h, "toggle-float");
         const req = JSON.parse(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.ok(Array.isArray(req["inlineCommands"]) && (req["inlineCommands"] as unknown[]).length === 1,
+            "no-space refusal rides one capture-local inline command");
+        assert.equal(
+            h.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length,
+            0,
+            "local presses never use the external queue/take lanes",
+        );
         answerDescribe(h, req, "1", {
             windows: [
                 winRow(WIN_A, { floating: true, frame_auth: "untouched", frame_hold: "", frame: [...FLOAT_A], alloc: [...FLOAT_A] }),
                 winRow(WIN_B, { floating: false, frame_auth: "untouched", frame_hold: "", frame: [...TILE_B], alloc: [...TILE_B] }),
             ],
-            takeMap: { [cmd]: { op: "toggle-float", win: WIN_A, rect: null, noSpace: true } },
+            inlineResults: [{ outcome: "ready", result: { op: "toggle-float", win: WIN_A, rect: null, noSpace: true } }],
         });
         h.runTimers();
         ackWriteIfPending(h);
         h.runTimers();
         const subjects = traceLines(h, "subject").filter((l) => l.includes(`win=${WIN_A}`));
         assert.ok(subjects.some((l) => l.includes(`clientCmd=${cmd}`) && l.includes("basis=take") && l.includes("take=toggle-float@-@noSpace=1")),
-            `refusal take keeps rect and noSpace on its take-basis line: ${subjects.join("\n")}`);
+            `refusal inline result keeps rect and noSpace on its take-basis line: ${subjects.join("\n")}`);
         h.handle.stop();
-        // Rejected kind terminal: the kind rides the same take display
-        // under the exact requesting clientCmd.
+        // Rejected kind terminal: the kind rides the same local result
+        // display under the exact requesting clientCmd.
         const h2 = makeHarness();
         discover(h2);
         h2.handle.requestFloat();
         h2.runTimers();
-        const queued2 = JSON.parse(h2.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        const cmd2 = queued2["clientCmd"] as string;
+        const cmd2 = lastCommandId(h2, "toggle-float");
         const req2 = JSON.parse(h2.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.ok(Array.isArray(req2["inlineCommands"]) && (req2["inlineCommands"] as unknown[]).length === 1,
+            "rejection rides one capture-local inline command");
+        assert.equal(
+            h2.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length,
+            0,
+            "local presses never use the external queue/take lanes",
+        );
         answerDescribe(h2, req2, "1", {
             windows: [
                 winRow(WIN_A, { floating: false, frame_auth: "untouched", frame_hold: "", frame: [...TILE_A], alloc: [...TILE_A] }),
                 winRow(WIN_B, { floating: false, frame_auth: "untouched", frame_hold: "", frame: [...TILE_B], alloc: [...TILE_B] }),
             ],
-            takeMap: { [cmd2]: { op: "rejected", kind: "focus-unknown" } },
+            inlineResults: [{ outcome: "failed", kind: "focus-unknown", message: "unknown focus" }],
         });
         h2.runTimers();
         ackWriteIfPending(h2);
@@ -728,7 +762,8 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
     });
 
     it("implicit focus subjects resolve only by exact clientCmd take", () => {
-        // Leg 1: no takes staged - both implicit presses stay unassigned.
+        // Leg 1: no resolving results - both implicit presses stay
+        // unassigned.
         // Park-first FIFO sends one flight per press: answer each flight
         // in turn so both applies run before asserting.
         const h1 = makeHarness();
@@ -767,10 +802,10 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
         assert.ok(un1.every((l) => l.includes("result=pending")), `unassigned evidence is pending: ${un1.join("\n")}`);
         h1.handle.stop();
         // Leg 2: only clientCmd 2 has a broker-attributed win - cmd1 must
-        // stay unassigned, never inherit cmd2's win by order. The take map
-        // is staged inter-flight (keyed by clientCmd, after the first
-        // flight's apply so the cmd1 flight cannot consume cmd2's entry);
-        // both sequential flights are then drained.
+        // stay unassigned, never inherit cmd2's win by order. The second
+        // flight's positional inline reply names its own win after the
+        // first flight's apply, so cmd1 can never consume it; both
+        // sequential flights are then drained.
         const h2 = makeHarness();
         discover(h2);
         h2.setActive(null);
@@ -785,17 +820,22 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
             h2.runTimers();
             ackWriteIfPending(h2);
             h2.runTimers();
-            // Stage cmd2's broker attribution only now: the first flight's
-            // undecided-wide take collection must leave cmd2 pending (else
-            // the ready result is consumed by a flight whose batch excludes
-            // cmd2 and never reaches any apply).
-            (globalThis as Record<string, unknown>)["__traceTakeMap"] = {
-                "2": { op: "directional", outcome: "focus-unfocused-retained", win: WIN_B, rect: null, cause: null },
-            };
+            // The second flight's own capture-local inline batch excludes
+            // cmd1; stage cmd2's attribution on that reply only, so cmd1's
+            // apply cannot consume it.
             const descs2 = h2.calls.filter((c) => c.method === "DescribeWorld");
             if (descs2.length > descs.length) {
                 const reqB = JSON.parse(descs2[descs2.length - 1]!.payload) as Record<string, unknown>;
-                answerDescribe(h2, reqB, "2", { windows: winRows12 });
+                const inline = reqB["inlineCommands"];
+                assert.ok(Array.isArray(inline) && inline.length === 1,
+                    `second flight carries only its own capture-local command: ${JSON.stringify(inline)}`);
+                answerDescribe(h2, reqB, "2", {
+                    windows: winRows12,
+                    inlineResults: [{
+                        outcome: "ready",
+                        result: { op: "directional", outcome: "focus-unfocused-retained", win: WIN_B, rect: null, cause: null },
+                    }],
+                });
                 h2.runTimers();
                 ackWriteIfPending(h2);
                 h2.runTimers();
@@ -818,22 +858,26 @@ describe("world trace diagnostics (rapid float and sticky)", () => {
 describe("world trace subject-basis display caps", () => {
     // Direct-handle sticky commands are unsealed: later presses file while
     // the first flight is outstanding, then share its follow-up capture.
-    // Stage takes on the batch's reply so each attribution is observed there.
+    // Stage results on the batch's reply so each attribution is observed there.
     it("batched eight-command flight emits at most eight combined subject rows", () => {
         const h = makeHarness();
         discover(h);
         h.handle.requestSticky();
         h.runTimers();
-        assert.equal(h.calls.filter((c) => c.method === "QueueWorldCommand").length, 1, `first press files one queue command`);
+        assert.equal(h.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length, 0,
+            "local presses never use the external queue/take lanes");
         assert.equal(h.calls.filter((c) => c.method === "DescribeWorld").length - 1, 1, `first press sends its own flight`);
         for (let i = 0; i < 8; i += 1) {
             h.handle.requestSticky();
         }
         h.runTimers();
-        const queues = h.calls.filter((c) => c.method === "QueueWorldCommand");
-        assert.equal(queues.length, 9, "all nine presses file while the first flight is outstanding");
-        // Takes stay pending until the batched flight.
+        const cmdIds = commandTraceIds(h, "toggle-sticky");
+        assert.equal(cmdIds.length, 9, "all nine presses log their local command ids");
+        // The first flight settles from its own single inline entry.
         const firstReq = JSON.parse(h.calls.filter((c) => c.method === "DescribeWorld")[1]!.payload) as Record<string, unknown>;
+        const firstInline = firstReq["inlineCommands"];
+        assert.ok(Array.isArray(firstInline) && firstInline.length === 1,
+            `first press carries its own capture-local command: ${JSON.stringify(firstInline)}`);
         answerDescribe(h, firstReq, "1", {
             windows: [
                 winRow(WIN_A, { floating: false, frame_auth: "untouched", frame_hold: "", frame: [...TILE_A], alloc: [...TILE_A] }),
@@ -843,24 +887,28 @@ describe("world trace subject-basis display caps", () => {
         h.runTimers();
         const descs = h.calls.filter((c) => c.method === "DescribeWorld");
         assert.equal(descs.length, 3, `one follow-up capture drains the eight parked commands (auto + first + batch)`);
-        const batchCmds = queues.slice(queues.length - 8).map((c) => (JSON.parse(c.payload) as Record<string, unknown>)["clientCmd"] as string);
-        for (const q of queues.slice(queues.length - 8)) {
-            const wire = (JSON.parse(q.payload) as Record<string, unknown>)["command"] as Record<string, unknown>;
-            assert.deepEqual(wire["win"], { currentFocus: true }, `batched press queues the marker: ${JSON.stringify(wire)}`);
-        }
+        const batchCmds = cmdIds.slice(1);
+        assert.equal(batchCmds.length, 8, "the follow-up owns the eight parked local ids");
         const req = JSON.parse(descs[descs.length - 1]!.payload) as Record<string, unknown>;
         const batchSrc = req["source"] as string;
-        const takeMap: Record<string, unknown> = {};
+        const inline = req["inlineCommands"];
+        assert.ok(Array.isArray(inline) && inline.length === 8,
+            `the follow-up carries eight positional local commands: ${JSON.stringify(inline)}`);
+        const inlineResults: Array<Record<string, unknown>> = [];
         const windows: Record<string, unknown>[] = [];
         for (let i = 0; i < 8; i += 1) {
+            const command = inline[i] as Record<string, unknown>;
+            assert.equal(command["op"], "toggle-sticky", `position ${i} carries its submitted op`);
+            assert.deepEqual(command["win"], { currentFocus: true }, `position ${i} carries the submitted marker: ${JSON.stringify(command)}`);
             const target = `win-${i + 1}`;
-            // Synthetic take attribution: only the win string and exact
-            // clientCmd key matter to the display logic under test.
-            takeMap[batchCmds[i] as string] = { op: "toggle-float", win: target, rect: null };
+            // Synthetic attribution: only the win string matters to the
+            // display logic; the positional reply carries it for exactly
+            // the matching local command.
+            inlineResults.push({ outcome: "ready", result: { op: "toggle-float", win: target, rect: null } });
             windows.push(winRow(target, { floating: false, frame_auth: "untouched", frame_hold: "", frame: [...TILE_A], alloc: [...TILE_A] }));
         }
         windows.push(winRow("win-9", { floating: false, frame_auth: "untouched", frame_hold: "", frame: [...TILE_B], alloc: [...TILE_B] }));
-        answerDescribe(h, req, "2", { windows, takeMap });
+        answerDescribe(h, req, "2", { windows, inlineResults });
         h.runTimers();
         ackWriteIfPending(h);
         h.runTimers();
@@ -889,8 +937,10 @@ describe("world trace subject-basis display caps", () => {
         h.handle.requestSticky();
         h.handle.requestSticky();
         h.runTimers();
-        const queues = h.calls.filter((c) => c.method === "QueueWorldCommand");
-        assert.equal(queues.length, 3, "all three presses file while the first flight is outstanding");
+        assert.equal(h.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length, 0,
+            "local presses never use the external queue/take lanes");
+        const cmdIds = commandTraceIds(h, "toggle-sticky");
+        assert.equal(cmdIds.length, 3, "all three presses log their local command ids");
         const firstReq = JSON.parse(h.calls.filter((c) => c.method === "DescribeWorld")[1]!.payload) as Record<string, unknown>;
         answerDescribe(h, firstReq, "1", {
             windows: [
@@ -901,20 +951,23 @@ describe("world trace subject-basis display caps", () => {
         h.runTimers();
         const descs = h.calls.filter((c) => c.method === "DescribeWorld");
         assert.equal(descs.length, 3, `one follow-up capture carries the two-command batch (auto + first + batch)`);
-        const batchCmds = queues.slice(queues.length - 2).map((c) => (JSON.parse(c.payload) as Record<string, unknown>)["clientCmd"] as string);
+        const batchCmds = cmdIds.slice(1);
         const req = JSON.parse(descs[descs.length - 1]!.payload) as Record<string, unknown>;
         const batchSrc = req["source"] as string;
+        const inline = req["inlineCommands"];
+        assert.ok(Array.isArray(inline) && inline.length === 2,
+            `the follow-up carries both positional local commands: ${JSON.stringify(inline)}`);
+        for (let i = 0; i < 2; i += 1) {
+            assert.equal((inline[i] as Record<string, unknown>)["op"], "toggle-sticky");
+        }
         answerDescribe(h, req, "2", {
             windows: [
                 winRow(WIN_A, { state: [st("sticky", true, "controlled", "", "2"), st("above", true, "controlled", "", "2")] }),
             ],
-            takeMap: {
-                // Synthetic take attribution (same valid float-take shape
-                // the existing conversion test stages): only the exact
-                // clientCmd key and win string matter to the display logic.
-                [batchCmds[0] as string]: { op: "toggle-float", win: WIN_A, rect: null },
-                [batchCmds[1] as string]: { op: "toggle-float", win: WIN_A, rect: null },
-            },
+            // Synthetic attribution (same valid float-result shape the
+            // conversion test stages): one positional row per command, both
+            // naming the shared win under test.
+            inlineResults: batchCmds.map(() => ({ outcome: "ready", result: { op: "toggle-float", win: WIN_A, rect: null } })),
         });
         answerOldestWrite(h);
         h.runTimers();
@@ -1229,18 +1282,22 @@ describe("world trace subject-basis correction", () => {
         discover(h);
         h.handle.requestFloat();
         h.runTimers();
-        const queued = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        const cmd = queued["clientCmd"] as string;
-        const wire = (queued as Record<string, unknown>)["command"] as Record<string, unknown> | undefined;
-        // Production conversion path: press id A queues the closed marker.
-        assert.deepEqual(wire?.["win"], { currentFocus: true }, `ordinary press queues the marker: ${JSON.stringify(wire)}`);
+        const cmd = lastCommandId(h, "toggle-float");
         const req = JSON.parse(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        const inline = req["inlineCommands"];
+        assert.ok(Array.isArray(inline) && inline.length === 1,
+            `ordinary press rides one capture-local inline command: ${JSON.stringify(inline)}`);
+        const wire = inline[0] as Record<string, unknown>;
+        // Production conversion path: press id A captures the closed marker.
+        assert.deepEqual(wire["win"], { currentFocus: true }, `ordinary press captures the marker: ${JSON.stringify(wire)}`);
+        assert.equal(h.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length, 0,
+            "local presses never use the external queue/take lanes");
         answerDescribe(h, req, "1", {
             windows: [
                 winRow(WIN_A, { floating: false, frame_auth: "untouched", frame_hold: "", frame: [...TILE_A], alloc: [...TILE_A] }),
                 winRow(WIN_B, { floating: false, frame_auth: "untouched", frame_hold: "", frame: [...TILE_B], alloc: [...TILE_B] }),
             ],
-            takeMap: { [cmd]: { op: "toggle-float", win: WIN_B, rect: null } },
+            inlineResults: [{ outcome: "ready", result: { op: "toggle-float", win: WIN_B, rect: null } }],
         });
         h.runTimers();
         ackWriteIfPending(h);
@@ -1264,11 +1321,15 @@ describe("world trace subject-basis correction", () => {
         discover(h);
         h.handle.requestSticky();
         h.runTimers();
-        const queued = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        const cmd = queued["clientCmd"] as string;
-        const wire = (queued as Record<string, unknown>)["command"] as Record<string, unknown> | undefined;
-        assert.deepEqual(wire?.["win"], { currentFocus: true }, `ordinary sticky queues the marker: ${JSON.stringify(wire)}`);
+        const cmd = lastCommandId(h, "toggle-sticky");
         const req = JSON.parse(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        const inline = req["inlineCommands"];
+        assert.ok(Array.isArray(inline) && inline.length === 1,
+            `ordinary sticky press rides one capture-local inline command: ${JSON.stringify(inline)}`);
+        const wire = inline[0] as Record<string, unknown>;
+        assert.deepEqual(wire["win"], { currentFocus: true }, `ordinary sticky captures the marker: ${JSON.stringify(wire)}`);
+        assert.equal(h.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length, 0,
+            "local presses never use the external queue/take lanes");
         answerDescribe(h, req, "1", {
             windows: [winRow(WIN_A, { state: [st("sticky", true, "controlled", "", "1"), st("above", true, "controlled", "", "1")] })],
         });

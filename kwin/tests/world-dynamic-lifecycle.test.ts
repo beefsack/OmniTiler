@@ -28,7 +28,7 @@ import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
-import { createMiniBroker, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
+
 
 class WorldBridge {
     private readonly proc: ChildProcess;
@@ -43,7 +43,7 @@ class WorldBridge {
         this.proc = proc;
         const stdout = proc.stdout;
         if (stdout === null || stdout === undefined) {
-            throw new Error("world_eval stdout unavailable");
+            throw new Error("broker_world_eval stdout unavailable");
         }
         createInterface({ input: stdout }).on("line", (line: string) => {
             this.waiters.shift()?.resolve(line);
@@ -55,7 +55,7 @@ class WorldBridge {
             this.failAll(error instanceof Error ? error : new Error(String(error)));
         });
         proc.on("close", (code, signal) => {
-            this.failAll(new Error(`world_eval exited with code ${String(code)} signal=${signal} stderr=${this.stderrTail.slice(-2000)}`));
+            this.failAll(new Error(`broker_world_eval exited with code ${String(code)} signal=${signal} stderr=${this.stderrTail.slice(-2000)}`));
         });
     }
 
@@ -70,7 +70,7 @@ class WorldBridge {
 
     static start(): WorldBridge {
         return new WorldBridge(
-            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-protocol", "--example", "world_eval"], {
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
                 stdio: ["pipe", "pipe", "pipe"],
             }),
         );
@@ -81,7 +81,7 @@ class WorldBridge {
             return Promise.reject(new Error(this.dead));
         }
         if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-            return Promise.reject(new Error("world_eval process already exited"));
+            return Promise.reject(new Error("broker_world_eval process already exited"));
         }
         const line = JSON.stringify({ method, body: payload });
         return new Promise<string>((resolve, reject) => {
@@ -199,7 +199,6 @@ interface Timer {
 
 interface Harness {
     readonly bridge: WorldBridge;
-    readonly broker: MiniBroker;
     readonly wins: FakeWindow[];
     readonly desktops: FakeDesktop[];
     readonly screens: Array<{ name: string; geometry: Record<string, number> }>;
@@ -207,7 +206,6 @@ interface Harness {
     readonly calls: CapturedCall[];
     readonly answered: Set<number>;
     readonly replies: Map<number, string>;
-    readonly takeReplies: string[];
     readonly timers: Timer[];
     readonly viewWrites: string[];
     // Actual native setter counts (not desires): creations append here with
@@ -333,7 +331,6 @@ async function makeLifecycleHarness(opts: MakeOpts = {}): Promise<Harness> {
     }
     const harness: Harness = {
         bridge: WorldBridge.start(),
-        broker: createMiniBroker(),
         wins,
         desktops,
         screens,
@@ -341,7 +338,6 @@ async function makeLifecycleHarness(opts: MakeOpts = {}): Promise<Harness> {
         calls: [],
         answered: new Set<number>(),
         replies: new Map<number, string>(),
-        takeReplies: [],
         timers: [],
         viewWrites: [],
         creations: [],
@@ -370,11 +366,9 @@ async function makeLifecycleHarness(opts: MakeOpts = {}): Promise<Harness> {
         },
         flush: async () => {
             const index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
-            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush to the real Engine");
+            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush to the production broker");
             const envelope = (harness.calls[index] as CapturedCall).payload;
-            const stamped = harness.broker.stampCapture(envelope);
-            const { reply: coreReply, settlements } = parseRawEvalWithSettlements(await harness.bridge.send("DescribeWorldWithSettlements", stamped));
-            const reply = harness.broker.bindReply(coreReply, envelope, settlements);
+            const reply = await harness.bridge.send("DescribeWorld", envelope);
             harness.answered.add(index);
             harness.replies.set(index, reply);
             (harness.calls[index] as CapturedCall).callback(reply);
@@ -521,17 +515,10 @@ async function makeLifecycleHarness(opts: MakeOpts = {}): Promise<Harness> {
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback): void => {
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
             harness.calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(harness.broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                const takeReply = harness.broker.answerTake(payload);
-                harness.takeReplies.push(takeReply);
-                callback(takeReply);
-            }
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer: Timer = { delayMs, callback, cancelled: false, fired: false };
@@ -577,8 +564,7 @@ async function discoverOnly(h: Harness): Promise<void> {
     const hsReply = JSON.parse(hsReplyText) as Record<string, unknown>;
     assert.equal(hsReply["type"], "handshake-reply", "engine answers the handshake");
     const gen = hsReply["gen"] as string;
-    const boundHs = h.broker.bindDiscovery(hsReplyText);
-    (h.calls[hsIndex] as CapturedCall).callback(boundHs);
+    (h.calls[hsIndex] as CapturedCall).callback(hsReplyText);
     const setIndex = h.calls.findIndex((call, at) => at > hsIndex && call.method === "DiscoverWorld");
     assert.ok(setIndex >= 0, "revisioned settings follow the handshake");
     const setReplyText = await h.bridge.send("DiscoverWorld", (h.calls[setIndex] as CapturedCall).payload);
@@ -609,8 +595,7 @@ async function discoverAndSettleAs(h: Harness, shared: boolean): Promise<void> {
     const hsReply = JSON.parse(hsReplyText) as Record<string, unknown>;
     assert.equal(hsReply["type"], "handshake-reply", "engine answers the handshake");
     const gen = hsReply["gen"] as string;
-    const boundHs = h.broker.bindDiscovery(hsReplyText);
-    (h.calls[hsIndex] as CapturedCall).callback(boundHs);
+    (h.calls[hsIndex] as CapturedCall).callback(hsReplyText);
     const setIndex = h.calls.findIndex((call, at) => at > hsIndex && call.method === "DiscoverWorld");
     assert.ok(setIndex >= 0, "revisioned settings follow the handshake");
     const setReplyText = await h.bridge.send("DiscoverWorld", (h.calls[setIndex] as CapturedCall).payload);

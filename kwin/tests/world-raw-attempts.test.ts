@@ -149,9 +149,6 @@ function startFlow(separate = false): Flow {
         adapter: "test-adapter",
         callDbus: (_s, _p, _i, method, payload, callback) => {
             base.calls.push({ method, payload, callback });
-            if (method === "TakeCommandResult") {
-                callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
-            }
         },
         scheduleOnce: (delay, cb) => {
             base.timers.push({ delay, cb });

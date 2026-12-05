@@ -17,7 +17,6 @@ import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
-import { createMiniBroker, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -43,7 +42,7 @@ class WorldBridge {
         this.proc = proc;
         const stdout = proc.stdout;
         if (stdout === null || stdout === undefined) {
-            throw new Error("world_eval stdout unavailable");
+            throw new Error("broker_world_eval stdout unavailable");
         }
         createInterface({ input: stdout }).on("line", (line: string) => {
             this.waiters.shift()?.resolve(line);
@@ -55,7 +54,7 @@ class WorldBridge {
             this.failAll(error instanceof Error ? error : new Error(String(error)));
         });
         proc.on("close", (code, signal) => {
-            this.failAll(new Error(`world_eval exited with code ${String(code)} signal=${String(signal)} stderr=${this.stderrTail.slice(-2000)}`));
+            this.failAll(new Error(`broker_world_eval exited with code ${String(code)} signal=${String(signal)} stderr=${this.stderrTail.slice(-2000)}`));
         });
     }
 
@@ -70,7 +69,7 @@ class WorldBridge {
 
     static start(): WorldBridge {
         return new WorldBridge(
-            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-protocol", "--example", "world_eval"], {
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
                 cwd: repoRoot(),
                 stdio: ["pipe", "pipe", "pipe"],
             }),
@@ -82,7 +81,7 @@ class WorldBridge {
             return Promise.reject(new Error(this.dead));
         }
         if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-            return Promise.reject(new Error("world_eval process already exited"));
+            return Promise.reject(new Error("broker_world_eval process already exited"));
         }
         const line = JSON.stringify({ method, body: payload });
         return new Promise<string>((resolve, reject) => {
@@ -200,7 +199,6 @@ interface Timer {
 
 interface Harness {
     readonly bridge: WorldBridge;
-    readonly broker: MiniBroker;
     readonly wins: FakeWindow[];
     readonly desktops: FakeDesktop[];
     readonly screens: Array<{ name: string; geometry: Record<string, number> }>;
@@ -208,7 +206,6 @@ interface Harness {
     readonly calls: CapturedCall[];
     readonly answered: Set<number>;
     readonly replies: Map<number, string>;
-    readonly takeReplies: string[];
     readonly timers: Timer[];
     readonly logs: string[];
     readonly workspaceFires: string[];
@@ -328,7 +325,6 @@ async function makeHarness(): Promise<Harness> {
     }
     const harness: Harness = {
         bridge: WorldBridge.start(),
-        broker: createMiniBroker(),
         wins,
         desktops,
         screens,
@@ -341,7 +337,6 @@ async function makeHarness(): Promise<Harness> {
         rosterWrites: [],
         captureWrappers: new Map(),
         replies: new Map<number, string>(),
-        takeReplies: [],
         timers: [],
         logs: [],
         workspaceFires: [],
@@ -383,15 +378,11 @@ async function makeHarness(): Promise<Harness> {
         },
         flush: async () => {
             const index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
-            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush to the real Engine");
-            // Mini-broker stamping: the envelope becomes the exact core
-            // report the sole broker would dispatch (own namespace plus at
-            // most one queued command), and the core reply returns bound
-            // with a nulled terminal result.
+            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush to the production broker");
+            // The broker evaluates the exact producer envelope and binds
+            // the reply, including positional inline command settlement.
             const envelope = (harness.calls[index] as CapturedCall).payload;
-            const stamped = harness.broker.stampCapture(envelope);
-            const { reply: coreReply, settlements } = parseRawEvalWithSettlements(await harness.bridge.send("DescribeWorldWithSettlements", stamped));
-            const reply = harness.broker.bindReply(coreReply, envelope, settlements);
+            const reply = await harness.bridge.send("DescribeWorld", envelope);
             harness.answered.add(index);
             harness.replies.set(index, reply);
             (harness.calls[index] as CapturedCall).callback(reply);
@@ -551,17 +542,10 @@ async function makeHarness(): Promise<Harness> {
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback): void => {
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
             harness.calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(harness.broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                const takeReply = harness.broker.answerTake(payload);
-                harness.takeReplies.push(takeReply);
-                callback(takeReply);
-            }
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer: Timer = { delayMs, callback, cancelled: false, fired: false };
@@ -601,10 +585,9 @@ async function discover(h: Harness): Promise<string> {
     assert.equal(hsReply["req"], hsBody["req"], "handshake echoes the request correlation");
     assert.ok(typeof hsReply["gen"] === "string" && (hsReply["gen"] as string) !== "", "handshake mints the serving generation");
     const gen = hsReply["gen"] as string;
-    const boundHs = h.broker.bindDiscovery(hsReplyText);
-    assert.equal((JSON.parse(boundHs) as Record<string, unknown>)["adapter"], "test-adapter", "harness passes the producer lifetime through");
-    assert.equal(h.broker.gen, gen, "harness records the actual serving generation");
-    (h.calls[hsIndex] as CapturedCall).callback(boundHs);
+    assert.equal((JSON.parse(hsReplyText) as Record<string, unknown>)["adapter"], "test-adapter", "harness passes the producer lifetime through");
+    assert.equal(hsReply["gen"], gen, "harness records the actual serving generation");
+    (h.calls[hsIndex] as CapturedCall).callback(hsReplyText);
     const setIndex = h.calls.findIndex((call, at) => at > hsIndex && call.method === "DiscoverWorld");
     assert.ok(setIndex >= 0, "revisioned settings follow the handshake");
     const setBody = JSON.parse((h.calls[setIndex] as CapturedCall).payload) as Record<string, unknown>;
@@ -637,11 +620,43 @@ async function discover(h: Harness): Promise<string> {
 function lastReply(h: Harness): Record<string, unknown> {
     const indices = [...h.replies.keys()].filter((at) => (h.calls[at] as CapturedCall).method === "DescribeWorld");
     assert.ok(indices.length > 0, "at least one answered DescribeWorld");
-    const raw = h.replies.get(Math.max(...indices) as number) as string;
+    const at = Math.max(...indices) as number;
+    const raw = h.replies.get(at) as string;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     assert.equal(parsed["outcome"] ?? "accepted", "accepted", `fresh reply accepted, got ${raw.slice(0, 300)}`);
-    assert.equal("result" in parsed, false, "terminal result rides the take lane only, never the capture reply");
+    const envelope = JSON.parse((h.calls[at] as CapturedCall).payload) as Record<string, unknown>;
+    const inline = envelope["inlineCommands"];
+    if (Array.isArray(inline)) {
+        const results = parsed["inlineResults"];
+        assert.ok(Array.isArray(results), "command-bearing reply carries positional inline results");
+        assert.equal((results as Array<unknown>).length, inline.length, "inline results close every requested command");
+    } else {
+        assert.equal("inlineResults" in parsed, false, "commandless reply carries no inline results");
+    }
     return parsed;
+}
+
+function inlineOpCount(h: Harness, op: string): number {
+    let count = 0;
+    for (const call of h.calls) {
+        if (call.method !== "DescribeWorld") {
+            continue;
+        }
+        try {
+            const inline = (JSON.parse(call.payload) as Record<string, unknown>)["inlineCommands"];
+            if (!Array.isArray(inline)) {
+                continue;
+            }
+            for (const command of inline as Array<Record<string, unknown>>) {
+                if (command["op"] === op) {
+                    count += 1;
+                }
+            }
+        } catch {
+            continue;
+        }
+    }
+    return count;
 }
 
 function transfersOf(reply: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -942,36 +957,18 @@ describe("world native homing", () => {
 
             // Leg 4: own window send still settles exactly once (no
             // loop/replay/stall from the new subscriptions).
-            // v2 command lane: presses file QueueWorldCommand; DescribeWorld
-            // envelopes carry no inline command.
+            // Inline command lane: presses ride the capture's positional
+            // inlineCommands; commandless observations carry none.
             h.activeScreen = { name: RIGHT };
             h.activeRef = winB;
             h.selectDesktop(RIGHT, "ws-2");
             h.fire("windowActivated", winB);
             await h.settle();
-            const sendsBefore = h.calls.filter((c) => {
-                if (c.method !== "QueueWorldCommand") {
-                    return false;
-                }
-                try {
-                    return ((JSON.parse(c.payload) as Record<string, unknown>)["command"] as Record<string, unknown>)["op"] === "send-directional";
-                } catch {
-                    return false;
-                }
-            }).length;
+            const sendsBefore = inlineOpCount(h, "send-directional");
             const outputBefore = h.outputRequests.length;
             h.handle.requestSendToOutput("left", true);
             await h.settle();
-            const sendsAfter = h.calls.filter((c) => {
-                if (c.method !== "QueueWorldCommand") {
-                    return false;
-                }
-                try {
-                    return ((JSON.parse(c.payload) as Record<string, unknown>)["command"] as Record<string, unknown>)["op"] === "send-directional";
-                } catch {
-                    return false;
-                }
-            }).length;
+            const sendsAfter = inlineOpCount(h, "send-directional");
             assert.equal(sendsAfter - sendsBefore, 1, "own window send dispatches exactly once");
             assert.deepEqual(h.outputRequests.slice(outputBefore), [winB], "own send performs one native output write");
             assert.equal(winB.output.name, LEFT, "own send crosses to the destination output");
@@ -998,29 +995,11 @@ describe("world native homing", () => {
             h.selectDesktop(RIGHT, "ws-1");
             h.fire("windowActivated", h.activeRef);
             await h.settle();
-            const migrateBefore = h.calls.filter((c) => {
-                if (c.method !== "QueueWorldCommand") {
-                    return false;
-                }
-                try {
-                    return ((JSON.parse(c.payload) as Record<string, unknown>)["command"] as Record<string, unknown> | null)?.["op"] === "migrate-directional";
-                } catch {
-                    return false;
-                }
-            }).length;
+            const migrateBefore = inlineOpCount(h, "migrate-directional");
             const outputBefore = h.outputRequests.length;
             h.handle.requestWorkspaceMigrate("left");
             await h.settle();
-            const migrateAfter = h.calls.filter((c) => {
-                if (c.method !== "QueueWorldCommand") {
-                    return false;
-                }
-                try {
-                    return ((JSON.parse(c.payload) as Record<string, unknown>)["command"] as Record<string, unknown> | null)?.["op"] === "migrate-directional";
-                } catch {
-                    return false;
-                }
-            }).length;
+            const migrateAfter = inlineOpCount(h, "migrate-directional");
             assert.equal(migrateAfter - migrateBefore, 1, "own migration dispatches exactly once");
             assert.deepEqual(h.outputRequests.slice(outputBefore).map(win => win.internalId), ["win-a"], "migration crosses once without replay");
             assert.deepEqual(transfersOf(lastReply(h)), [], "migration settles with no retained transfers");

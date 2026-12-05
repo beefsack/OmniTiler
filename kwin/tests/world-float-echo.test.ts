@@ -132,23 +132,6 @@ function setup(stored: Array<{ win: string; data: string }>): Harness {
                 return;
             }
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"],
-                    globalCmd: String(calls.filter((q) => q.method === "QueueWorldCommand").length) }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }
-            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -264,8 +247,8 @@ function replyFor(h: Harness, mutate: (body: Record<string, unknown>) => void, r
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
     // capture source correlation and native watermark. This scripted
-    // harness advances broker obs and revision together; terminal results
-    // stay requester-only on the take lane.
+    // harness advances broker obs and revision together; command outcomes
+    // settle positionally inside the bound capture reply.
     const pending: Record<string, unknown> = {
         v: 4, adapter: "test-adapter", gen: "gen-1",
         req: body["source"], obs: rev, rev,
@@ -284,14 +267,20 @@ function replyFor(h: Harness, mutate: (body: Record<string, unknown>) => void, r
         windows: [],
     };
     mutate(pending);
-    // Terminal results ride Take, never the capture lane: strip the
-    // requester-only result first, then validate the actual sent bytes
-    // (never the pre-projection pending object).
+    // Command outcomes ride the same bound capture: exactly one closed row
+    // per requested inline command, with the scripted terminal result (if
+    // any) filling the sole command position. Validate the actual sent
+    // bytes (never the pre-projection pending object).
     const { result, ...snapshot } = pending;
-    if (result !== undefined && result !== null) {
-        (globalThis as Record<string, unknown>)["__takeResult"] = result;
+    const inline = body["inlineCommands"];
+    let inlineResults: Array<Record<string, unknown>> | undefined;
+    if (Array.isArray(inline) && inline.length > 0) {
+        inlineResults = inline.map(() => ({ outcome: "ready", result: null }));
+        if (result !== undefined && result !== null) {
+            inlineResults[0] = { outcome: "ready", result };
+        }
     }
-    const text = JSON.stringify({ ...snapshot, dragPreview: null });
+    const text = JSON.stringify({ ...snapshot, dragPreview: null, ...(inlineResults === undefined ? {} : { inlineResults }) });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
     last.callback(text);

@@ -3,8 +3,9 @@
 // only and validated below through the real parseWorldReply; scenario
 // tokens mirror the retired v3 reply-float.json fixture without converting
 // it, and these bytes are not real-core output): the window row carries the stable
-// core property token `frame_op`, plus the correlated take-lane `result`
-// provenance: the apply writes the exact native frame once per operation, spends
+// core property token `frame_op`, while this file constructs the apply
+// unit directly (transport command outcomes are covered by the entry
+// tests): the apply writes the exact native frame once per operation, spends
 // before the setter so duplicates never re-place, settles applied only on
 // read-back proof, and never lets unrelated later replies steal the native
 // float frame. A lost result reply still recovers through the retained row
@@ -75,9 +76,9 @@ function loadReply(): WorldReply {
     }));
     assert.ok(parsed !== null && !isWorldRejection(parsed));
     const reply = parsed as WorldReply;
-    // v4 core replies carry dragPreview (null here); the terminal
-    // toggle-float result rides TakeCommandResult (tested in command-result).
-    // Float placement here uses the retained frame_op token.
+    // v4 core replies carry dragPreview (null here); this apply-only leg
+    // supplies no transport command outcome. Float placement here uses the
+    // retained frame_op token.
     assert.equal(reply.dragPreview, null);
     assert.equal(reply.windows.find((w) => w.win === "win-a")?.frame_op, OP);
     return reply;

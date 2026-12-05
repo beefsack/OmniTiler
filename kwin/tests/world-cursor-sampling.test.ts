@@ -154,16 +154,6 @@ function makeHarness() {
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const body = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof body["gen"] === "string" ? (body["gen"] as string) : GEN;
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: body["client"], clientCmd: body["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : GEN;
-                callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -194,9 +184,16 @@ function makeHarness() {
                 continue;
             }
             calls.splice(i, 1);
-            const body = JSON.parse(call.payload) as { source: string; nativeInvalid: string };
+            const body = JSON.parse(call.payload) as { source: string; nativeInvalid: string; inlineCommands?: unknown };
             rev += 1;
-            call.callback(acceptedReply(body.source, body.nativeInvalid, String(rev), extra));
+            // Nonempty inline batches settle positionally on this same
+            // reply; observation-only captures omit the sibling entirely.
+            const inlineResults = Array.isArray(body.inlineCommands)
+                ? body.inlineCommands.map(() => ({ outcome: "ready", result: null }))
+                : [];
+            call.callback(acceptedReply(body.source, body.nativeInvalid, String(rev), inlineResults.length > 0
+                ? { ...extra, inlineResults }
+                : extra));
         }
     };
     let rev = 0;

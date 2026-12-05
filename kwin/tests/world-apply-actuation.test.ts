@@ -16,8 +16,8 @@
 // only and validated below through the real parseWorldReply; these bytes
 // are not real-core output): the handshake/settings bootstrap binds the
 // producer adapter lifetime, captures echo source correlation with an
-// independent broker obs, and the terminal result rides TakeCommandResult
-// requester-only.
+// independent broker obs, and each capture's command batch rides the
+// envelope with positional outcomes on the same reply.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -25,7 +25,7 @@ import { startWorldAdapterEntry } from "../src/world-entry";
 import { applyWorldReply, type ApplyEnv } from "../src/world-apply";
 import { WorldAdapterState } from "../src/world-state";
 import { parseWorldReply, isCoreWorldReply, type WorldRosterPlan } from "../src/world-report";
-import { DISABLED_PRESENTATION } from "./world-wire-harness";
+import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 interface FakeDesktop {
     id: string;
@@ -331,22 +331,6 @@ function makeHarness(mode: "shared" | "per-output-local" | "global-unique" = "sh
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"],
-                    globalCmd: String(calls.filter((q) => q.method === "QueueWorldCommand").length) }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -435,51 +419,17 @@ function discover(h: Harness, gen = "gen-1"): void {
     const auto = h.calls.filter((c) => c.method === "DescribeWorld").pop() as CapturedCall | undefined;
     assert.ok(auto !== undefined, "expected DescribeWorld after settings accept");
     const autoBody = JSON.parse(auto.payload) as Record<string, unknown>;
-    assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+    assert.equal(autoBody["inlineCommands"], undefined, "the idle capture carries no inline batch");
     const report = autoBody["report"] as Record<string, unknown>;
     assert.equal(report["command"], undefined, "inner reports never carry a command");
     auto.callback(acceptedReply(gen, autoBody["source"] as string, autoBody["nativeInvalid"] as string, "0"));
-    answerTake(h, null);
     h.runTimers();
 }
 
-// The broker files every queued command; the fake transport answers queued
-// immediately so the entry drains on its next fresh capture, exactly like
-// the production wake path (our own queue dispatches our own capture).
-function answerQueue(h: Harness): void {
-    for (const c of h.calls.filter((c) => c.method === "QueueWorldCommand")) {
-        const marked = c as CapturedCall & { answered?: boolean };
-        if (marked.answered === true) {
-            continue;
-        }
-        marked.answered = true;
-        const body = JSON.parse(c.payload) as Record<string, unknown>;
-        const queueGen = typeof body["gen"] === "string" ? (body["gen"] as string) : "gen-1";
-        c.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: queueGen,
-            client: body["client"], clientCmd: body["clientCmd"],
-            globalCmd: String(h.calls.filter((q) => q.method === "QueueWorldCommand").length),
-        }));
-    }
-}
-
-// Terminal take collection: pending by default (the settlement stays
-// re-readable server-side); a staged result answers ready exactly once.
-// Observation-only captures file no Take (clientCmd null), so a missing
-// Take is a no-op, not a failure.
-function answerTake(h: Harness, result: Record<string, unknown> | null): void {
-    const take = [...h.calls].reverse().find((c) => c.method === "TakeCommandResult");
-    if (take === undefined) {
-        return;
-    }
-    const takeBody = JSON.parse(take.payload) as Record<string, unknown>;
-    const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-    take.callback(JSON.stringify(result === null
-        ? { v: 4, outcome: "pending", gen: takeGen }
-        : { v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result }));
-}
-
-function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: string, extra: Record<string, unknown> = {}): string {
+// A nonempty inline batch settles positionally on its own capture reply:
+// one entry per input position. These legs issue no result-bearing
+// commands, so each ready outcome carries a null result.
+function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: string, extra: Record<string, unknown> = {}, inlineCommands: unknown = undefined): string {
     // Bound rows the broker always ships alongside transfers (fused
     // here, matching the fake natives): adapter-side resolution never
     // falls back to native string equality. Tests with a second output
@@ -490,9 +440,12 @@ function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: 
     const workspaces = [fused("ws1", "out", 0), fused("ws2", "out", 1), fused("ws3", "out", 2), fused("ws2", "out-2", 0)];
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
-    // capture source correlation, the native watermark, and an
-    // independent broker obs; the terminal result stays null (the take
-    // lane serves it requester-only).
+    // capture source correlation, the native watermark, and an independent
+    // broker obs. Any inline batch on the request settles positionally on
+    // this same bound reply.
+    const inlineResults = Array.isArray(inlineCommands)
+        ? inlineCommands.map(() => ({ outcome: "ready", result: null }))
+        : [];
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
         ready: true, consumed: false,
@@ -510,6 +463,7 @@ function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: 
         transfers: [],
         dragPreview: null,
         ...extra,
+        ...(inlineResults.length > 0 ? { inlineResults } : {}),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -522,17 +476,14 @@ function lastDescribe(h: Harness): CapturedCall {
     return found as CapturedCall;
 }
 
-// Dispatch one debounced report (timers), file any queued head, and reply
-// accepted with rev from the counter. Returns the envelope payload the
-// reply answered.
+// Dispatch one debounced report (timers) and reply accepted with rev from
+// the counter. Returns the envelope payload the reply answered.
 function dispatchAndReply(h: Harness, rev: { n: number }, extra: Record<string, unknown> = {}): Record<string, unknown> {
     h.runTimers();
-    answerQueue(h);
     const call = lastDescribe(h);
     const body = JSON.parse(call.payload) as Record<string, unknown>;
     rev.n += 1;
-    call.callback(acceptedReply("gen-1", body["source"] as string, body["nativeInvalid"] as string, String(rev.n), extra));
-    answerTake(h, null);
+    call.callback(acceptedReply("gen-1", body["source"] as string, body["nativeInvalid"] as string, String(rev.n), extra, body["inlineCommands"]));
     return body;
 }
 
@@ -544,9 +495,9 @@ function drain(h: Harness, rev: { n: number }): void {
     h.runTimers();
 }
 
-// Wire-exactness oracle for the queue lane (replaces the deleted verdict
-// transport): every filed command uses the exact v2 vocabulary with no
-// invented routing keys.
+// Wire-exactness oracle for the inline lane (replaces the deleted verdict
+// transport): every capture-local command uses the exact v4 vocabulary with
+// no invented routing keys.
 const KNOWN_OPS = new Set([
     "focus", "send", "select-workspace", "select-numbered",
     "select-relative", "select-previous", "select-trailing", "send-relative",
@@ -555,14 +506,15 @@ const KNOWN_OPS = new Set([
     "migrate-directional",
 ]);
 
-function noInventedQueueOps(h: Harness): void {
-    for (const c of h.calls.filter((c) => c.method === "QueueWorldCommand")) {
+function noInventedInlineOps(h: Harness): void {
+    for (const c of h.calls.filter((c) => c.method === "DescribeWorld")) {
         const body = JSON.parse(c.payload) as Record<string, unknown>;
-        assert.equal(body["v"], 4, "queue lane is versioned v4");
-        const command = body["command"] as Record<string, unknown>;
-        assert.ok(KNOWN_OPS.has(command["op"] as string), `unknown queue op ${command["op"]}`);
-        assert.ok(!("floatSubject" in command), "no local routing key on the wire");
-        assert.ok(!("from" in command && command["op"] === "migrate-directional"), "no legacy migrate keys");
+        assert.equal(body["v"], 4, "capture lane is versioned v4");
+        for (const command of inlineCommandsOf(c.payload)) {
+            assert.ok(KNOWN_OPS.has(command["op"] as string), `unknown inline op ${command["op"]}`);
+            assert.ok(!("floatSubject" in command), "no local routing key on the wire");
+            assert.ok(!("from" in command && command["op"] === "migrate-directional"), "no legacy migrate keys");
+        }
     }
 }
 
@@ -644,8 +596,8 @@ describe("world actuation identity and proof", () => {
         h.runTimers();
         // Read-back proof settles on the same flight under the stable core
         // op: no second setter above proves it. Verdict transport is
-        // deleted; the stable transfer op rides the queue lane instead.
-        noInventedQueueOps(h);
+        // deleted; the stable transfer op rides the inline command lane.
+        noInventedInlineOps(h);
         // The native side has converged meanwhile: the next flight confirms
         // with read-back proof and issues no second setter call.
         dispatchAndReply(h, rev, {
@@ -654,7 +606,7 @@ describe("world actuation identity and proof", () => {
         });
         assert.equal(h.world.membershipCalls.length, 1, "confirmed without repeating the setter");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // A repeated identical desired target stays quiet.
         dispatchAndReply(h, rev, { windows: [winRow("win-a", "ws2")] });
         assert.equal(h.world.membershipCalls.length, 1, "identical target never re-actuates");
@@ -679,7 +631,7 @@ describe("world actuation identity and proof", () => {
         assert.equal(h.world.membershipCalls.length, 1, "boundary membership actuates natively");
         assert.equal(h.world.geometryWrites.length, 0, "no frame writes on the floating side");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // Untouched rows never actuate on their own: a reply without the
         // transfer stays completely quiet.
         dispatchAndReply(h, rev, {
@@ -711,7 +663,7 @@ describe("world actuation identity and proof", () => {
         assert.equal(h.world.membershipCalls.length, 1, "both-floating membership actuates natively");
         assert.equal(h.world.geometryWrites.length, 0, "both-floating writes no frames");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
     });
 
     it("holds delayed native completion without repeating, then confirms", () => {
@@ -734,7 +686,7 @@ describe("world actuation identity and proof", () => {
         h.runTimers();
         // Ambiguity holds locally (never a second attempt above); verdict
         // transport is deleted.
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // The native side completes late: flush plus a native event, then
         // the next flight confirms with proof and no new setter call.
         h.faults.deferMembership = false;
@@ -746,7 +698,7 @@ describe("world actuation identity and proof", () => {
         });
         assert.equal(h.world.membershipCalls.length, 1, "late proof confirms without a second attempt");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
     });
 
     it("treats a throwing setter as ambiguous and a mutating throw as applied", () => {
@@ -763,7 +715,7 @@ describe("world actuation identity and proof", () => {
         h.runTimers();
         // The throw stays ambiguous (never a second attempt below), never
         // refused-proven; verdict transport is deleted.
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // No repeat while ambiguous.
         dispatchAndReply(h, rev, {
             windows: [winRow("win-a", "ws1")],
@@ -782,7 +734,7 @@ describe("world actuation identity and proof", () => {
         h.runTimers();
         // Still ambiguous (never a second attempt below); verdict transport
         // is deleted.
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // Late native convergence completes it with proof, no new attempt.
         h.rawApplyMembership.get("win-a")?.([h.world.desktops.find((d) => d.id === "ws2") as FakeDesktop]);
         h.fire("windowActivated");
@@ -792,7 +744,7 @@ describe("world actuation identity and proof", () => {
         });
         assert.equal(h.world.membershipCalls.length, 1, "proof confirms without a second attempt");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // A mutating throw still proves applied on read-back.
         const h2 = makeHarness();
         discover(h2);
@@ -806,7 +758,7 @@ describe("world actuation identity and proof", () => {
         h2.runTimers();
         // Read-back proof wins over the throw (no new attempt above);
         // verdict transport is deleted.
-        noInventedQueueOps(h2);
+        noInventedInlineOps(h2);
     });
 
     it("actuates a view-only transfer under its stable op with no repeat", () => {
@@ -825,7 +777,7 @@ describe("world actuation identity and proof", () => {
         h.runTimers();
         // Synchronous proof settles on the same flight (one switch above);
         // verdict transport is deleted.
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // Identical view target confirms without a second switch.
         dispatchAndReply(h, rev, {
             outputs: [{ out: "out", view: "ws2", mode: "tiled", hold: "" }],
@@ -833,7 +785,7 @@ describe("world actuation identity and proof", () => {
         });
         assert.deepEqual(h.world.viewSwitches, ["ws2"], "confirmed view never re-switches");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
     });
 
     it("follows a window transfer view under the same operation", () => {
@@ -848,9 +800,9 @@ describe("world actuation identity and proof", () => {
         assert.equal(h.world.membershipCalls.length, 1);
         assert.deepEqual(h.world.viewSwitches, ["ws2"], "follow switches under the same op");
         h.runTimers();
-        // No synthetic follow identity rides the queue lane (checked above);
+        // No synthetic follow identity rides the inline lane (checked above);
         // verdict transport is deleted.
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
     });
 
     it("moves across outputs with freshness between send and desktop set", () => {
@@ -866,7 +818,7 @@ describe("world actuation identity and proof", () => {
         assert.deepEqual(h.world.outputWrites, ["win-a=>out-2"], "output send ran first");
         assert.equal(h.world.membershipCalls.length, 1, "desktop set ran second");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // No repeat once homed across outputs.
         dispatchAndReply(h, rev, {
             windows: [{ ...winRow("win-a", "ws2"), out: "out-2" }],
@@ -923,7 +875,7 @@ describe("world actuation identity and proof", () => {
         h.runTimers();
         // External input settles superseded locally (never fought above);
         // verdict transport is deleted.
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
     });
 
     it("applies self-feedback multi-window work but stops on native input", () => {
@@ -945,7 +897,7 @@ describe("world actuation identity and proof", () => {
                 { op: "op-1", kind: "window", win: "win-a", out: "out", ws: "ws2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null },
                 { op: "op-2", kind: "window", win: "win-b", out: "out", ws: "ws1", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null },
             ],
-        }));
+        }, body["inlineCommands"]));
         assert.equal(h.world.membershipCalls.length, callsBefore + 2, "self feedback never stops sibling work");
         // A synchronous native echo between setters stops the remainder.
         const h2 = makeHarness();
@@ -1103,7 +1055,7 @@ describe("world actuation identity and proof", () => {
         assert.equal(h.world.created.length, 1, "only the first desire created");
         assert.ok(h.logs.some((l) => l.includes(" mk=1 ")), "only the proven desire counts, no steal");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // Next flight: both ops spent, neither repeats.
         delete h.faults.createFaults["wl-b"];
         h.fire("desktopsChanged");
@@ -1155,7 +1107,7 @@ describe("world actuation identity and proof", () => {
         dispatchAndReply(h, rev, { workspaces: [unbound], nativeCreations: desires });
         assert.equal(h.world.createCalls, 1, "spent op never re-executes, user desktop never claimed");
         h.runTimers();
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // Even healthy, the spent op never re-attempts; the receipt stays
         // uncorrelated (the later user desktop is core-side evidence, never
         // an adapter claim).
@@ -1281,7 +1233,6 @@ describe("world actuation identity and proof", () => {
         // spends nothing and no receipt is recorded.
         h.fire("desktopsChanged");
         h.runTimers();
-        answerQueue(h);
         const call = lastDescribe(h);
         const body = JSON.parse(call.payload) as Record<string, unknown>;
         h.fire("desktopsChanged");
@@ -1290,8 +1241,7 @@ describe("world actuation identity and proof", () => {
             workspaces: [unbound],
             nativeCreations: [desire("op-native-1", "wl-1")],
             transfers: [viewTransfer],
-        }));
-        answerTake(h, null);
+        }, body["inlineCommands"]));
         assert.equal(h.world.createCalls, 0, "superseded publication spends nothing");
         assert.equal(h.world.created.length, 0, "no native created on superseded reply");
         assert.ok(h.logs.some((l) => l.includes("superseded-during-flight")), "superseded reply is skipped, not applied");
@@ -1359,7 +1309,6 @@ describe("world actuation identity and proof", () => {
         // recovery only, never a blind replay).
         h.fire("desktopsChanged");
         h.runTimers();
-        answerQueue(h);
         const lostCall = lastDescribe(h);
         const lostBody = JSON.parse(lostCall.payload) as Record<string, unknown>;
         const lostReport = (lostBody["report"] ?? lostBody) as Record<string, unknown>;
@@ -1367,7 +1316,6 @@ describe("world actuation identity and proof", () => {
         assert.equal(lostAttempts.length, 1, "receipt rides the lost flight");
         assert.equal(lostAttempts[0]?.["op"], "op-native-1");
         assert.equal(lostAttempts[0]?.["created"], created);
-        const queueBefore = h.calls.filter((c) => c.method === "QueueWorldCommand").length;
         const memberBefore = h.world.membershipCalls.length;
         const viewBefore = h.world.viewSwitches.length;
         h.runTimers(2000);
@@ -1375,11 +1323,10 @@ describe("world actuation identity and proof", () => {
         assert.equal(h.world.createCalls, 1, "timeout never remints");
         // Actual redelivery is a fresh capture (new source/watermark)
         // carrying the byte-identical receipt row, never a same-envelope
-        // replay, fresh resize observation, membership write, or Queue
-        // filing: only the retained creation lane may carry it.
+        // replay, fresh resize observation, membership write, or inline
+        // batch: only the retained creation lane may carry it.
         h.fire("desktopsChanged");
         h.runTimers();
-        answerQueue(h);
         const redeliveredCall = lastDescribe(h);
         assert.ok(redeliveredCall !== lostCall, "redelivery is a fresh capture, never same-envelope reuse");
         const redeliveredBody = JSON.parse(redeliveredCall.payload) as Record<string, unknown>;
@@ -1389,7 +1336,7 @@ describe("world actuation identity and proof", () => {
         assert.deepEqual(redeliveredAttempts, lostAttempts, "identical receipt payload redelivers verbatim: op/ws/out/setter/before/after/created/attemptMs");
         assert.equal(redeliveredAttempts[0]?.["op"], "op-native-1", "exact op correlation");
         assert.equal(redeliveredAttempts[0]?.["created"], created, "exact op-native correlation");
-        assert.equal(h.calls.filter((c) => c.method === "QueueWorldCommand").length, queueBefore, "redelivery files no Queue substitute");
+        assert.equal(redeliveredBody["inlineCommands"], undefined, "redelivery carries no inline substitute");
         assert.equal(h.world.membershipCalls.length, memberBefore, "redelivery performs no membership substitute");
         assert.equal(h.world.viewSwitches.length, viewBefore, "pending view stays incomplete and unswitched through timed-out ACK and redelivery");
         // Deliver the redelivered flight (desire retained to prove the
@@ -1400,8 +1347,7 @@ describe("world actuation identity and proof", () => {
             workspaces: [unbound],
             nativeCreations: desires,
             transfers: [viewTransfer],
-        }));
-        answerTake(h, null);
+        }, redeliveredBody["inlineCommands"]));
         assert.equal(h.world.createCalls, 1, "redelivered ACK never remints");
         assert.equal(h.world.viewSwitches.length, viewBefore, "redelivered receipt alone completes no view switch");
         h.fire("desktopsChanged");
@@ -1491,7 +1437,7 @@ describe("world actuation identity and proof", () => {
         h.runTimers();
         // Focus applies once with proof (focused above); no invented queue
         // ops ride the lane.
-        noInventedQueueOps(h);
+        noInventedInlineOps(h);
         // A repeated identical publication never re-actuates.
         const callsBefore = h.world.focused.length;
         drain(h, rev);
@@ -1684,7 +1630,7 @@ describe("world hotplug displacement production", () => {
                 // View proof settles on the same flight (one switch above);
                 // verdict transport is deleted.
                 assert.equal(h.world.outputWrites.length, 0, "unplug sends no already-homed window");
-                noInventedQueueOps(h);
+                noInventedInlineOps(h);
                 drain(h, rev);
             } else {
                 // Shared mode displaces nothing: the reply carries no
@@ -1757,7 +1703,7 @@ describe("world hotplug displacement production", () => {
                 h.runTimers();
                 // Receipt must carry both selector preimages and the
                 // returned member's exact native homing.
-                noInventedQueueOps(h);
+                noInventedInlineOps(h);
                 // An identical repeated reply never re-actuates.
                 const callsAfter = h.world.membershipCalls.length;
                 const outsAfter = h.world.outputWrites.length;

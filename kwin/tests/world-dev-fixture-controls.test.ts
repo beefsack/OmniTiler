@@ -244,7 +244,16 @@ function makeHarness(scopeClass?: string | readonly string[], opts: { floatInten
     ): string => {
         rev += 1;
         obs += 1;
-        const body = JSON.parse(payload) as { source: string; nativeInvalid: string; gen: string };
+        const body = JSON.parse(payload) as {
+            source: string; nativeInvalid: string; gen: string;
+            inlineCommands?: ReadonlyArray<Record<string, unknown>>;
+        };
+        // Positional binding: one outcome per capture-local inline command.
+        const inline = body.inlineCommands ?? [];
+        const inlineResults = inline.length === 0 ? undefined : inline.map(() => ({
+            outcome: "ready",
+            result: null,
+        }));
         const rect = opts.winRect ?? [0, 0, 200, 200];
         const defaultWindows = [{
             win: "win-a",
@@ -294,6 +303,7 @@ function makeHarness(scopeClass?: string | readonly string[], opts: { floatInten
             nativeInvalid: body.nativeInvalid,
             clock: "1",
             presentation: DISABLED_PRESENTATION,
+            ...(inlineResults === undefined ? {} : { inlineResults }),
         });
         assert.ok(parseWorldReply(text) !== null, "nextReply must be valid v4 WorldReply");
         return text;
@@ -548,30 +558,28 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             h.calls.length = 0;
             h.presentationCalls.length = 0;
 
-            // Deliver the terminal before the press so the frozen command cut carries both.
-            // The skipped reply must still discharge settlement and collect the command result.
+            // Deliver the terminal before the press so the capture cut carries both.
+            // The skipped reply must still discharge settlement and retain the
+            // positional inline outcome bound to the press.
             const waitGesture = h.gestureCalls.find((c) => c.method === "WaitGesture");
             assert.ok(waitGesture !== undefined);
             waitGesture.callback(gestureSnapshotJson({ phase: "released", serial: "9", revision: "4" }));
             const focusLeft = h.shortcuts.get("omnitiler-focus-left");
             assert.ok(focusLeft !== undefined);
             focusLeft.cb();
-            const queueCall = h.calls.find((c) => c.method === "QueueWorldCommand");
-            assert.ok(queueCall !== undefined);
-            const qBody = JSON.parse(queueCall.payload) as { client: string; clientCmd: string };
-            queueCall.callback(JSON.stringify({
-                v: 4, outcome: "queued", gen: "gen-1", client: qBody.client, clientCmd: qBody.clientCmd, globalCmd: "1",
-            }));
             h.runTimers();
 
             const previewCap = h.calls.find((c) => c.method === "DescribeWorld");
             assert.ok(previewCap !== undefined);
             const previewBody = JSON.parse(previewCap.payload) as {
                 source: string;
+                inlineCommands?: ReadonlyArray<Record<string, unknown>>;
                 report: { nativeGesture: { serial: string; phase: string } | null };
             };
             assert.equal(previewBody.report.nativeGesture?.serial, "9");
             assert.equal(previewBody.report.nativeGesture?.phase, "released");
+            assert.equal(previewBody.inlineCommands?.length, 1, "the press rides the capture-local inline batch");
+            assert.equal(previewBody.inlineCommands?.[0]?.["op"], "focus-directional");
             const previewReq = previewBody.source;
             previewCap.callback(h.nextReply(previewCap.payload, {
                 dragPreview: {
@@ -591,10 +599,16 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
                 gestureSettledAssoc: { instance: "gesture-1", serial: "9", coreId: "9" },
             }));
 
-            // Verify TakeCommandResult was called and answer it.
-            const takeCall = h.calls.find((c) => c.method === "TakeCommandResult");
-            assert.ok(takeCall !== undefined, "command-result collection preserved on skipped preview reply");
-            takeCall.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
+            // The skipped reply still settles its bound inline outcome.
+            assert.ok(
+                h.logs.some((l) => l.startsWith(`omnitiler:world:trace ev=settlement-receipt gen=gen-1 req=${previewReq} `)),
+                "inline settlement receipt preserved on skipped preview reply",
+            );
+            assert.equal(
+                h.calls.filter((c) => c.method === "TakeCommandResult" || c.method === "QueueWorldCommand").length,
+                0,
+                "no local queue or take lane exists",
+            );
 
             // Verify actuator path was skipped (no geometry writes), preview-only ReadWorldPresentation ran,
             // terminal AckGesture ran, and exact witness was logged.
@@ -633,9 +647,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
                 },
                 winRect: [88, 88, 200, 200],
             }));
-            const afterTake = h.calls.find((c) => c.method === "TakeCommandResult");
-            assert.ok(afterTake !== undefined);
-            afterTake.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
             assert.equal(h.geometryWrites.length, 1, "subsequent non-null preview reply applies normally");
 
             // Generation reset and stop cleanup.
@@ -707,29 +718,27 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             assert.ok(h.logs.includes("omnitiler:world:trace ev=dev-skip-world-reply state=armed gen=gen-1"));
 
             // The command cut must already contain the terminal before the press.
-            // Omission must preserve both command-result collection and terminal discharge.
+            // Omission must preserve terminal discharge and settle the bound
+            // inline outcome without applying the reply.
             const waitGesture = h.gestureCalls.find((c) => c.method === "WaitGesture");
             assert.ok(waitGesture !== undefined);
             waitGesture.callback(gestureSnapshotJson({ phase: "released", serial: "9", revision: "4" }));
             const focusLeft = h.shortcuts.get("omnitiler-focus-left");
             assert.ok(focusLeft !== undefined);
             focusLeft.cb();
-            const queueCall = h.calls.find((c) => c.method === "QueueWorldCommand");
-            assert.ok(queueCall !== undefined);
-            const qBody = JSON.parse(queueCall.payload) as { client: string; clientCmd: string };
-            queueCall.callback(JSON.stringify({
-                v: 4, outcome: "queued", gen: "gen-1", client: qBody.client, clientCmd: qBody.clientCmd, globalCmd: "1",
-            }));
             h.runTimers();
 
             const omittedCap = h.calls.find((c) => c.method === "DescribeWorld");
             assert.ok(omittedCap !== undefined);
             const omittedBody = JSON.parse(omittedCap.payload) as {
                 source: string;
+                inlineCommands?: ReadonlyArray<Record<string, unknown>>;
                 report: { nativeGesture: { serial: string; phase: string } | null };
             };
             assert.equal(omittedBody.report.nativeGesture?.serial, "9");
             assert.equal(omittedBody.report.nativeGesture?.phase, "released");
+            assert.equal(omittedBody.inlineCommands?.length, 1, "the press rides the capture-local inline batch");
+            assert.equal(omittedBody.inlineCommands?.[0]?.["op"], "focus-directional");
             const omittedReq = omittedBody.source;
             const retainedData = "{\"v\":1,\"float\":true,\"stickyPrior\":null}";
             omittedCap.callback(h.nextReply(omittedCap.payload, {
@@ -740,10 +749,16 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
                 gestureSettledAssoc: { instance: "gesture-1", serial: "9", coreId: "9" },
             }));
 
-            // Verify TakeCommandResult was called and answer it.
-            const takeCall = h.calls.find((c) => c.method === "TakeCommandResult");
-            assert.ok(takeCall !== undefined, "command-result collection preserved on omitted world reply");
-            takeCall.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
+            // The omitted reply still settles its bound inline outcome.
+            assert.ok(
+                h.logs.some((l) => l.startsWith(`omnitiler:world:trace ev=settlement-receipt gen=gen-1 req=${omittedReq} `)),
+                "inline settlement receipt preserved on omitted world reply",
+            );
+            assert.equal(
+                h.calls.filter((c) => c.method === "TakeCommandResult" || c.method === "QueueWorldCommand").length,
+                0,
+                "no local queue or take lane exists",
+            );
 
             // Zero WriteFloatIntent and zero native application!
             assert.equal(h.calls.filter((c) => c.method === "WriteFloatIntent").length, 0, "omitted reply issues zero WriteFloatIntent");
@@ -769,9 +784,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
                 intentDesired: [{ win: "win-a", data: retainedData }],
                 winRect: [88, 88, 200, 200],
             }));
-            const persistTake = h.calls.find((c) => c.method === "TakeCommandResult");
-            assert.ok(persistTake !== undefined);
-            persistTake.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
             const writesAfterProjection = h.calls.filter((c) => c.method === "WriteFloatIntent");
             assert.equal(writesAfterProjection.length, 1, "later commandless same retained projection causes exactly one WriteFloatIntent");
             assert.equal(h.geometryWrites.length, 0, "native apply waits until WriteFloatIntent completes");
@@ -793,9 +805,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
                 intentDesired: [{ win: "win-a", data: retainedData }],
                 winRect: [99, 99, 200, 200],
             }));
-            const unchangedTake = h.calls.find((c) => c.method === "TakeCommandResult");
-            assert.ok(unchangedTake !== undefined);
-            unchangedTake.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
             assert.equal(h.calls.filter((c) => c.method === "WriteFloatIntent").length, 0, "unchanged later publication causes zero WriteFloatIntent");
             assert.deepEqual(h.geometryWrites, ["99,99,200,200"]);
 
@@ -860,8 +869,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             assert.ok(cap0 !== undefined);
             const req0 = (JSON.parse(cap0.payload) as { source: string }).source;
             cap0.callback(h.nextReply(cap0.payload, { winRect: [10, 20, 300, 400] }));
-            const take0 = h.calls.find((c) => c.method === "TakeCommandResult");
-            take0?.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
 
             const receipt0 = h.logs.find((l) => l.startsWith(`omnitiler:world:trace ev=describe-receipt gen=gen-1 req=${req0} `));
             assert.ok(receipt0 !== undefined, "zero-projected-targets describe-receipt logged");
@@ -902,8 +909,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
                     state: [{ property: "above", value: true, auth: "controlled", reason: "", cmdSeq: "42" }],
                 }],
             }));
-            const takeAbove = h.calls.find((c) => c.method === "TakeCommandResult");
-            takeAbove?.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
 
             const receiptAbove = h.logs.find((l) => l.startsWith(`omnitiler:world:trace ev=describe-receipt gen=gen-1 req=${reqAbove} `));
             assert.ok(receiptAbove !== undefined);
@@ -950,8 +955,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
                 focusRequest: { id: "focus-5", target: "win-a", rev: "3", cause: "explicit-command", out: "out", ws: "wl-1", cmdSeq: "101", afterShown: null },
                 dragPreview: { id: "6", rev: "3", domainOut: "out", domainWs: "wl-1", sourceOut: "out", sourceWs: "wl-1", rect: [1, 2, 30, 40], hover: null, win: "win-a" },
             }));
-            const takeMulti = h.calls.find((c) => c.method === "TakeCommandResult");
-            takeMulti?.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
 
             const receiptMulti = h.logs.find((l) => l.startsWith(`omnitiler:world:trace ev=describe-receipt gen=gen-1 req=${reqMulti} `));
             assert.ok(receiptMulti !== undefined, "describe-receipt emitted before dev-skip");
@@ -977,8 +980,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             assert.ok(capDone !== undefined);
             const reqDone = (JSON.parse(capDone.payload) as { source: string }).source;
             capDone.callback(h.nextReply(capDone.payload, { winRect: [50, 60, 220, 240] }));
-            const takeDone = h.calls.find((c) => c.method === "TakeCommandResult");
-            takeDone?.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
             const receiptDone = h.logs.find((l) => l.startsWith(`omnitiler:world:trace ev=describe-receipt gen=gen-1 req=${reqDone} `));
             assert.ok(receiptDone !== undefined);
             assert.match(receiptDone, /rev=4 obs=4 .*projectedTargets=0 /);
@@ -1000,8 +1001,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             const cap = h.calls.find((c) => c.method === "DescribeWorld");
             assert.ok(cap !== undefined);
             cap.callback(h.nextReply(cap.payload, { winRect: [77, 88, 210, 220] }));
-            const take = h.calls.find((c) => c.method === "TakeCommandResult");
-            take?.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
             assert.deepEqual(h.geometryWrites, ["77,88,210,220"], "setters still execute when diagnostic throws");
         } finally {
             h.handle?.stop();
@@ -1015,8 +1014,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             const cap0 = h.calls.find((c) => c.method === "DescribeWorld");
             assert.ok(cap0 !== undefined);
             cap0.callback(h.nextReply(cap0.payload, { winRect: [10, 20, 200, 200] }));
-            const take0 = h.calls.find((c) => c.method === "TakeCommandResult");
-            take0?.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
             h.calls.length = 0;
             h.geometryWrites.length = 0;
 
@@ -1038,7 +1035,7 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             cap1.callback(h.nextReply(cap1.payload, { winRect: [30, 40, 220, 240] }));
             assert.ok(h.logs.includes(`omnitiler:world:trace ev=dev-hold-capture-ack state=held gen=gen-1 req=${req1} rev=2 obs=2`));
             assert.equal(h.geometryWrites.length, 0, "no setters run while ACK is held");
-            assert.equal(h.calls.some((c) => c.method === "TakeCommandResult"), false, "no Take runs while ACK is held");
+            assert.equal(h.calls.filter((c) => c.method === "DescribeWorld").length, 0, "held ACK keeps the wire parked");
 
             // Release the held ACK; reply processing completes.
             releaseAction.cb();
@@ -1061,8 +1058,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             const cap0 = h.calls.find((c) => c.method === "DescribeWorld");
             assert.ok(cap0 !== undefined);
             cap0.callback(h.nextReply(cap0.payload, { winRect: [10, 20, 200, 200] }));
-            const take0 = h.calls.find((c) => c.method === "TakeCommandResult");
-            take0?.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
             h.calls.length = 0;
             h.geometryWrites.length = 0;
             h.logs.length = 0;
@@ -1100,8 +1095,6 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
             assert.ok(boot2 !== undefined, "gen-2 bootstrap capture dispatched by settleHandshake");
             assert.equal((JSON.parse(boot2.payload) as { gen: string }).gen, "gen-2");
             boot2.callback(h.nextReply(boot2.payload, { winRect: [10, 20, 200, 200] }));
-            const takeBoot2 = h.calls.find((c) => c.method === "TakeCommandResult");
-            takeBoot2?.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-2" }));
             h.calls.length = 0;
             h.geometryWrites.length = 0;
             assert.ok(h.logs.includes("omnitiler:world:trace ev=dev-hold-capture-ack state=cleared reason=generation-reset"), "generation reset clears held ACK");

@@ -15,7 +15,7 @@ import { startWorldAdapterEntry, mintAdapterIncarnation } from "../src/world-ent
 import { captureWorldObservation } from "../src/world-observe";
 import { isSeparateWorkspaceMode } from "../src/workspace-native";
 import { createMiniBroker, DISABLED_PRESENTATION, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
-import { isCanonicalU64, isOpaqueId } from "../src/world-seq";
+import { isOpaqueId } from "../src/world-seq";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
 
 interface FakeDesktop {
@@ -74,6 +74,25 @@ interface CapturedCall {
     method: string;
     payload: string;
     callback: (reply: unknown) => void;
+}
+
+// Capture-local inline batch size keyed by the capture's source. The
+// scripted broker stamps exactly one outcome per inline command, so a
+// synthetic accept can bind positionally without every call site
+// repeating the batch length.
+const captureInlineCounts = new Map<string, number>();
+
+function noteCapturePayload(payload: string): void {
+    try {
+        const body = JSON.parse(payload) as Record<string, unknown>;
+        const source = body["source"];
+        if (typeof source === "string") {
+            const inline = body["inlineCommands"];
+            captureInlineCounts.set(source, Array.isArray(inline) ? inline.length : 0);
+        }
+    } catch (error) {
+        void error;
+    }
 }
 
 const desk = (id: string, name?: string): FakeDesktop => ({ id, name: name ?? id });
@@ -166,7 +185,7 @@ function fakeSignal(): FakeSignal {
     };
 }
 
-function makeHarness(mode: unknown = "per-output-local", gesture = false, defaultTiled: unknown = true, refillFn?: () => unknown, optionsValue?: unknown, perOutputSeam = true, entryFn: typeof startWorldAdapterEntry = startWorldAdapterEntry, throwOnProbeLog = false, floatIntentSeam = false, queueHold?: { value: boolean }, holdReads?: { value: boolean }, scopeClass?: string | readonly string[]): Harness {
+function makeHarness(mode: unknown = "per-output-local", gesture = false, defaultTiled: unknown = true, refillFn?: () => unknown, optionsValue?: unknown, perOutputSeam = true, entryFn: typeof startWorldAdapterEntry = startWorldAdapterEntry, throwOnProbeLog = false, floatIntentSeam = false, holdReads?: { value: boolean }, scopeClass?: string | readonly string[]): Harness {
     const world = makeWorld();
     const calls: CapturedCall[] = [];
     const timers: Array<{ delay: number; cb: () => void }> = [];
@@ -423,25 +442,9 @@ function makeHarness(mode: unknown = "per-output-local", gesture = false, defaul
                 }));
             } else if (method === "WriteFloatIntent" && floatIntentSeam) {
                 intentWriteFlights.push({ payload, callback });
-            } else if (method === "QueueWorldCommand") {
-                if (queueHold?.value === true) {
-                    return;
-                }
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"],
-                    globalCmd: String(calls.filter((q) => q.method === "QueueWorldCommand").length) }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }
+            }
+            if (method === "DescribeWorld") {
+                noteCapturePayload(payload);
             }
         },
         scheduleOnce: (delay, cb) => {
@@ -586,7 +589,7 @@ function discover(h: Harness, gen = "gen-1"): void {
     // Replying here leaves the flight idle for the test body.
     const auto = h.lastCall("DescribeWorld");
     const autoBody = JSON.parse(auto.payload);
-    assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+    assert.equal(autoBody["inlineCommands"], undefined, "bootstrap captures carry no inline batch");
     assert.equal((autoBody["report"] as Record<string, unknown>)["command"], undefined, "inner reports never carry a command");
     auto.callback(acceptedReply(gen, autoBody["source"] as string, autoBody["nativeInvalid"] as string, "0"));
 }
@@ -594,9 +597,14 @@ function discover(h: Harness, gen = "gen-1"): void {
 function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: string, extra: Record<string, unknown> = {}): string {
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
-    // capture source correlation and native watermark. This scripted
-    // harness advances broker obs and revision together; terminal results
-    // stay requester-only on the take lane.
+    // capture source correlation and native watermark. Positional inline
+    // outcomes bind one per command the capture carried; callers may bind
+    // typed result classes through `extra.inlineResults`.
+    const inlineCount = captureInlineCounts.get(source) ?? 0;
+    const inlineResults = extra["inlineResults"] ?? (inlineCount === 0 ? undefined : Array.from({ length: inlineCount }, () => ({
+        outcome: "ready",
+        result: null,
+    })));
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
         ready: true, consumed: false,
@@ -613,6 +621,7 @@ function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: 
         windows: [],
         transfers: [],
         dragPreview: null,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
         ...extra,
     });
     const parsed = parseWorldReply(text);
@@ -660,14 +669,44 @@ function acceptedSelectorReply(req: Record<string, unknown>, extra: Record<strin
     });
 }
 
-function queueOf(h: Harness): string {
-    return h.lastCall("QueueWorldCommand").payload;
+function inlineCommandsOf(h: Harness): Array<Record<string, unknown>> {
+    const body = requestOf(h);
+    const inline = body["inlineCommands"];
+    return Array.isArray(inline) ? inline as Array<Record<string, unknown>> : [];
 }
 
+// Legacy-shaped read of the newest capture-local inline head: production
+// carries no client/queue envelope, so only the command itself is real.
+function queueOf(h: Harness): string {
+    const inline = inlineCommandsOf(h);
+    assert.ok(inline.length > 0, "expected an inline command on the last capture");
+    return JSON.stringify({ command: inline[0] });
+}
+
+// Every distinct command observed on a sent capture, in send order. A
+// capture may carry a batch; a replay of the same source contributes no
+// second command (the bytes are the retry, not a new filing).
 function queueCalls(h: Harness): Array<Record<string, unknown>> {
-    return h.calls
-        .filter((c) => c.method === "QueueWorldCommand")
-        .map((c) => JSON.parse(c.payload) as Record<string, unknown>);
+    const seenSources = new Set<string>();
+    const out: Array<Record<string, unknown>> = [];
+    for (const call of h.calls) {
+        if (call.method !== "DescribeWorld") {
+            continue;
+        }
+        const body = JSON.parse(call.payload) as Record<string, unknown>;
+        const source = body["source"];
+        if (typeof source !== "string" || seenSources.has(source)) {
+            continue;
+        }
+        seenSources.add(source);
+        const inline = body["inlineCommands"];
+        if (Array.isArray(inline)) {
+            for (const command of inline) {
+                out.push({ command });
+            }
+        }
+    }
+    return out;
 }
 
 function expireDescribe(h: Harness): void {
@@ -731,7 +770,6 @@ describe("world entry discovery and observation", () => {
         assert.equal(first["minimized"], false);
         assert.ok(!("observedWs" in first) && !("fitExcluded" in first) && !("floating" in first), "no projected identity verdicts");
         const filed = JSON.parse(queueOf(h)) as Record<string, unknown>;
-        assert.ok(typeof filed["clientCmd"] === "string");
         assert.deepEqual((filed["command"] as Record<string, unknown>)["op"], "select-relative");
     });
 
@@ -808,7 +846,7 @@ describe("world entry discovery and observation", () => {
         assert.equal(h.world.geometryWrites.length, writes);
     });
 
-    it("queues directional input during flight without disturbing the head", () => {
+    it("parks directional input during flight without disturbing the head", () => {
         const h = makeHarness();
         discover(h);
         h.handle?.requestFocus("left");
@@ -818,9 +856,10 @@ describe("world entry discovery and observation", () => {
         assert.equal(describes.length, 2);
         const first = requestOf(h);
         const firstObs = first["nativeInvalid"] as string;
-        const headQ = JSON.parse(queueOf(h)) as Record<string, unknown>;
-        assert.notEqual(((headQ["command"] as Record<string, unknown>)["op"]), null);
-        const firstClientCmd = headQ["clientCmd"] as string;
+        const head = inlineCommandsOf(h);
+        assert.equal(head.length, 1, "the head press owns the only inline command");
+        assert.equal(head[0]!["op"], "focus-directional");
+        assert.equal(head[0]!["direction"], "left");
         // A second directional press queues WITHOUT advancing the
         // watermark: only native changes invalidate, so the head reply
         // still matches and applies.
@@ -831,14 +870,15 @@ describe("world entry discovery and observation", () => {
         assert.ok(!h.logs.some((l) => l.includes("stale")));
         // The queued press drains zero-delay after the acceptance.
         h.runTimers();
-        const queued = queueCalls(h);
-        const secondCmd = (queued[queued.length - 1]?.["command"] as Record<string, unknown>);
-        assert.deepEqual(secondCmd["op"], "focus-directional");
-        assert.deepEqual(secondCmd["direction"], "right");
+        const secondInline = inlineCommandsOf(h);
+        assert.equal(secondInline.length, 1, "the parked right press drains alone");
+        assert.equal(secondInline[0]!["op"], "focus-directional");
+        assert.equal(secondInline[0]!["direction"], "right");
         const second = requestOf(h);
         h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", second["source"] as string, second["nativeInvalid"] as string, "2"));
-        const seqs = queueCalls(h).map((req) => req["clientCmd"] as string);
-        assert.deepEqual(seqs, [firstClientCmd, seqs[1] as string]);
+        const directions = queueCalls(h)
+            .map((req) => (req["command"] as Record<string, unknown>)["direction"]);
+        assert.deepEqual(directions, ["left", "right"], "press order preserved, each filed exactly once");
     });
 
     it("suspends geometry under a gesture barrier but keeps observation flowing", () => {
@@ -937,15 +977,19 @@ describe("world entry discovery and observation", () => {
         h.handle?.requestWorkspaceRelative(1);
         h.runTimers();
         const callsBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
+        // The core refuses an unbound capture with the real shape: no
+        // serving generation, no adapter source, no native watermark.
         h.lastCall("DescribeWorld").callback(JSON.stringify({
             v: 4, outcome: "rejected", kind: "generation-mismatch", message: "stale", gen: "gen-2",
-            source: "", nativeInvalid: "0", clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
+            source: "", nativeInvalid: "0",
+            clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
         }));
         // A fresh discovery goes out; the dropped command is NOT redispatched
         // as a DescribeWorld (only the new DiscoverWorld handshake; the
         // revisioned settings snapshot shares the same method).
         assert.equal(handshakeCount(h), 2);
-        assert.equal(h.calls.filter((c) => c.method === "DescribeWorld").length, callsBefore);
+        assert.equal(h.calls.filter((c) => c.method === "DescribeWorld").length, callsBefore,
+            "the unbound refusal never replays the dead inline command");
         answerHandshake(h, "gen-2");
         answerSettings(h, "gen-2");
         // Settle the rebind-triggered observation report before commanding.
@@ -1710,18 +1754,18 @@ describe("world entry discovery and observation", () => {
 });
 
 describe("world entry rapid directional FIFO", () => {
-    // Producer-shaped helpers over the harness above: every discrete press
-    // dispatches in press order across debounce and flight boundaries.
-    const sentCmdSeqs = (h: Harness): string[] => queueCalls(h)
-        .map((req) => req["clientCmd"] as string);
+    // One capture-local inline flight at a time: the first idle press
+    // dispatches synchronously; later presses park and ride the next
+    // capture after the bound reply settles.
     const acceptLast = (h: Harness, gen: string, rev: string): void => {
         const req = requestOf(h);
         h.lastCall("DescribeWorld").callback(acceptedReply(gen, req["source"] as string, req["nativeInvalid"] as string, rev));
     };
+    const inlineOps = (h: Harness): string[] => inlineCommandsOf(h)
+        .map((cmd) => cmd["op"] as string);
 
     it("dispatches rapid left then right in order, preempting the native debounce with zero wait", () => {
-        const hold = { value: true };
-        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, hold);
+        const h = makeHarness();
         discover(h);
         const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
         // A native burst arms the debounce with no command in flight.
@@ -1736,46 +1780,36 @@ describe("world entry rapid directional FIFO", () => {
         // Both presses accepted: no busy refusal, no shortcut failure.
         assert.ok(!h.logs.some((l) => l.includes("command-busy")));
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")));
-        // The left cut preempts immediately. The outstanding Queue ACK
-        // prevents dispatch, so the unchanged right press can share it.
-        assert.equal(queueCalls(h).length, 1, "only one Queue in flight");
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            describesBefore,
-            "Describe waits for the pending Queue ACK",
-        );
-        const head = h.lastCall("QueueWorldCommand");
-        const body = JSON.parse(head.payload) as Record<string, unknown>;
-        hold.value = false;
-        head.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: body["gen"], client: body["client"],
-            clientCmd: body["clientCmd"], globalCmd: "1",
-        }));
-        assert.deepEqual(
-            queueCalls(h).map((req) => (req["command"] as Record<string, unknown>)["direction"]),
-            ["left", "right"],
-        );
-        // Only zero-delay timers may run; the native debounce must not
-        // carry the draining capture.
-        h.runTimers(0);
-        assert.ok(
-            h.timers.some((t) => t.delay === 120),
-            "native 120 ms timer still unfired when the command batch drains",
-        );
+        // The left press dispatches one capture immediately with exactly
+        // its own inline command; the right press parks.
         assert.equal(
             h.calls.filter((c) => c.method === "DescribeWorld").length,
             describesBefore + 1,
-            "exactly one fresh capture drains the batch with zero debounce wait",
+            "first press preempts the native debounce immediately",
         );
-        assert.equal(queueCalls(h).length, 2, "the drain files nothing further");
+        assert.deepEqual(inlineOps(h), ["focus-directional"]);
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        assert.ok(
+            h.timers.some((t) => t.delay === 120),
+            "native 120 ms timer still unfired when the command captures",
+        );
         acceptLast(h, "gen-1", "1");
-        // The accepted drain files nothing further: both intents rode the
-        // one batch with strictly increasing command sequences.
+        h.runTimers(0);
+        assert.equal(
+            h.calls.filter((c) => c.method === "DescribeWorld").length,
+            describesBefore + 2,
+            "the parked right press drains as one follow-up capture",
+        );
+        assert.deepEqual(inlineOps(h), ["focus-directional"]);
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        acceptLast(h, "gen-1", "2");
         h.runTimers();
-        const queued = queueCalls(h);
-        assert.equal(queued.length, 2);
-        assert.ok((queued[1]?.["clientCmd"] as string) > (queued[0]?.["clientCmd"] as string));
-        assert.equal(h.calls.filter((c) => c.method === "DescribeWorld").length, describesBefore + 1);
+        assert.equal(
+            h.calls.filter((c) => c.method === "DescribeWorld").length,
+            describesBefore + 2,
+            "the settled pair dispatches nothing further",
+        );
+        h.handle?.stop();
     });
 
     it("preserves repeated directional moves in order across successive flights", () => {
@@ -1786,24 +1820,20 @@ describe("world entry rapid directional FIFO", () => {
         // First press takes the idle fast path: filed at once, then
         // drained by its fresh capture.
         moveLeft();
-        const headQ = JSON.parse(queueOf(h)) as Record<string, unknown>;
-        assert.equal((headQ["command"] as Record<string, unknown>)["op"], "move-directional");
+        assert.deepEqual(inlineOps(h), ["move-directional"]);
         const describesAfterHead = h.calls.filter((c) => c.method === "DescribeWorld").length;
         // Two more presses park locally behind the flight. Only ready
-        // incorporation permits the pair to file and drain as one batch.
+        // incorporation permits the pair to drain as one batch.
         moveLeft();
         moveLeft();
         assert.ok(!h.logs.some((l) => l.includes("command-busy")));
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")));
-        assert.ok(!h.logs.some((l) => l.includes("stale")));
-        assert.equal(queueCalls(h).length, 1, "only the head files before incorporation");
         assert.equal(
             h.calls.filter((c) => c.method === "DescribeWorld").length,
             describesAfterHead,
             "parking behind the flight starts no second flight",
         );
-        const head = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", head["source"] as string, head["nativeInvalid"] as string, "1"));
+        acceptLast(h, "gen-1", "1");
         h.runTimers();
         // The two parked tails drain in exactly one follow-up capture.
         assert.equal(
@@ -1811,15 +1841,16 @@ describe("world entry rapid directional FIFO", () => {
             describesAfterHead + 1,
             "tails drain as one batch",
         );
-        assert.equal(queueCalls(h).length, 3, "both tails file after ready");
+        assert.deepEqual(inlineOps(h), ["move-directional", "move-directional"]);
         acceptLast(h, "gen-1", "2");
         h.runTimers();
-        assert.equal(queueCalls(h).length, 3);
-        // Every intent rode exactly once: strictly increasing command
-        // sequences, no replay, no coalescing.
-        const seqs = sentCmdSeqs(h);
-        assert.deepEqual(seqs, [...seqs].sort());
-        assert.equal(new Set(seqs).size, 3);
+        assert.equal(
+            h.calls.filter((c) => c.method === "DescribeWorld").length,
+            describesAfterHead + 1,
+            "every intent rode exactly once",
+        );
+        assert.equal(queueCalls(h).length, 3, "three presses, three inline command placements");
+        h.handle?.stop();
     });
 
     it("retries a busy shortcut cut with a fresh source before filing the tail, unsignalled", () => {
@@ -1830,10 +1861,12 @@ describe("world entry rapid directional FIFO", () => {
         assert.ok(left !== undefined && right !== undefined);
         left();
         const first = requestOf(h);
+        const firstInline = first["inlineCommands"] as ReadonlyArray<Record<string, unknown>>;
         right();
-        assert.equal(queueCalls(h).length, 1, "tail stays unfiled");
-        // Busy proves the frozen cut did not run. Retry that cut, not the
-        // Queue command or a capture carrying the tail.
+        assert.equal(inlineCommandsOf(h).length, 1, "tail stays parked");
+        // Busy proves the frozen cut did not run. Retry that cut with a
+        // fresh source, identical report and identical inline batch, never
+        // a capture carrying the tail.
         h.lastCall("DescribeWorld").callback(JSON.stringify({
             v: 4, outcome: "rejected", kind: "busy", message: "busy", gen: "gen-1",
             source: first["source"], nativeInvalid: first["nativeInvalid"], clock: "0",
@@ -1843,17 +1876,15 @@ describe("world entry rapid directional FIFO", () => {
         const retry = requestOf(h);
         assert.notEqual(retry["source"], first["source"]);
         assert.deepEqual(retry["report"], first["report"]);
+        assert.deepEqual(retry["inlineCommands"], firstInline);
         assert.equal(retry["nativeInvalid"], first["nativeInvalid"]);
-        assert.equal(queueCalls(h).length, 1, "retry doesn't file or refile commands");
         acceptLast(h, "gen-1", "1");
         h.runTimers();
-        assert.equal(queueCalls(h).length, 2, "tail files after ready");
-        assert.equal((queueCalls(h)[1]?.["command"] as Record<string, unknown>)["direction"], "right");
+        assert.deepEqual(inlineOps(h), ["focus-directional"]);
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
         assert.notEqual(requestOf(h)["source"], retry["source"]);
         acceptLast(h, "gen-1", "2");
-        const cmdSeqs = sentCmdSeqs(h);
-        assert.equal(new Set(cmdSeqs).size, cmdSeqs.length);
-        assert.equal(cmdSeqs.length, 2);
+        h.handle?.stop();
     });
 
     it("replays the timed-out shortcut cut before filing the tail, unsignalled", () => {
@@ -1864,62 +1895,72 @@ describe("world entry rapid directional FIFO", () => {
         assert.ok(left !== undefined && right !== undefined);
         left();
         const first = h.lastCall("DescribeWorld");
+        const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
         right();
-        assert.deepEqual(sentCmdSeqs(h), ["1"], "tail stays unfiled");
         expireDescribe(h);
         assert.ok(h.logs.some((l) => l.includes("timeout")));
         h.runTimers();
         const replay = h.lastCall("DescribeWorld");
         assert.notEqual(replay, first, "timeout schedules an exact replay");
         assert.equal(replay.payload, first.payload);
-        assert.deepEqual(sentCmdSeqs(h), ["1"], "no Queue replay and no tail filing");
+        assert.equal(
+            h.calls.filter((c) => c.method === "DescribeWorld").length,
+            describesBefore + 1,
+            "the parked tail never files through an ambiguous cut",
+        );
         acceptLast(h, "gen-1", "1");
         h.runTimers();
-        assert.deepEqual(sentCmdSeqs(h), ["1", "2"]);
-        assert.equal((queueCalls(h)[1]?.["command"] as Record<string, unknown>)["direction"], "right");
-        assert.notEqual(requestOf(h)["source"], (JSON.parse(first.payload) as Record<string, unknown>)["source"]);
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
         acceptLast(h, "gen-1", "2");
+        h.handle?.stop();
     });
 
-    it("drops queued directionals on generation mismatch with a diagnostic", () => {
+    it("drops parked directionals on generation mismatch with a diagnostic", () => {
         const h = makeHarness();
         discover(h);
         h.handle?.requestFocus("left");
         h.handle?.requestFocus("right");
         h.handle?.requestFocus("left");
-        assert.deepEqual(sentCmdSeqs(h), ["1", "2", "3"], "all unsealed requests file before generation loss");
+        assert.equal(inlineCommandsOf(h).length, 1, "the first press owns the only inline flight");
+        const beforeRefusal = h.calls.filter((c) => c.method === "DescribeWorld").length;
+        // Real unbound refusal: a capture that never bound to a serving
+        // generation has no source/watermark to echo.
         h.lastCall("DescribeWorld").callback(JSON.stringify({
             v: 4, outcome: "rejected", kind: "generation-mismatch", message: "stale", gen: "gen-2",
-            source: "", nativeInvalid: "0", clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
+            source: "", nativeInvalid: "0",
+            clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
         }));
-        assert.ok(h.logs.some((l) => l.includes("queue-dropped reason=generation-mismatch depth=2")));
+        assert.ok(h.logs.some((l) => l.includes("inline-dropped reason=generation-mismatch depth=3")),
+            "the dead-generation batch and both parked tails drop");
         assert.equal(handshakeCount(h), 2);
-        const cmdsBefore = sentCmdSeqs(h).length;
-        // Only the native debounce elapses here: expiring the fresh
-        // discovery round instead would wedge the rebind it is about to
-        // answer. The armed pre-mismatch debounce finds the discovery
-        // gate closed and dispatches nothing.
         h.runTimers();
+        assert.equal(
+            h.calls.filter((c) => c.method === "DescribeWorld").length,
+            beforeRefusal,
+            "no dead-generation capture replays into the discovery gate",
+        );
         // The discovery gate holds while unbound: nothing dispatches, and
         // no command ever replays.
-        assert.deepEqual(sentCmdSeqs(h).length, cmdsBefore);
         answerHandshake(h, "gen-2");
         answerSettings(h, "gen-2");
         {
             const auto = h.lastCall("DescribeWorld");
             const autoBody = JSON.parse(auto.payload);
+            assert.equal(autoBody["inlineCommands"], undefined, "rebind observation carries no stale batch");
             auto.callback(acceptedReply("gen-2", autoBody.source, autoBody.nativeInvalid, "0"));
         }
         // After rebinding, a fresh press flows; the dropped tails never do.
         h.handle?.requestFocus("right");
         const fresh = requestOf(h);
         assert.equal(fresh["gen"], "gen-2");
-        const freshQ = JSON.parse(queueOf(h)) as Record<string, unknown>;
-        assert.equal((freshQ["command"] as Record<string, unknown>)["direction"], "right");
-        // History includes the old filings, but neither tail replays.
-        const dirs = queueCalls(h)
-            .map((req) => (req["command"] as Record<string, unknown>)["direction"]);
-        assert.deepEqual(dirs, ["left", "right", "left", "right"]);
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        // History includes the pre-rotation head and the fresh press only:
+        // neither parked tail replays into the replacement namespace.
+        assert.deepEqual(
+            queueCalls(h).map((req) => (req["command"] as Record<string, unknown>)["direction"]),
+            ["left", "right"],
+        );
+        h.handle?.stop();
     });
 
     it("parks every press FIFO with no busy refusal, directional or not", () => {
@@ -1927,17 +1968,16 @@ describe("world entry rapid directional FIFO", () => {
         discover(h);
         const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
         h.handle?.requestFocus("left");
-        // Unsealed workspace select and resize file while the head flies.
-        h.handle?.requestWorkspaceRelative(1);
         assert.ok(!h.logs.some((l) => l.includes("command-busy")));
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")));
-        // A resize parks the same way.
+        // Unsealed workspace select and resize park behind the focus head.
+        h.handle?.requestWorkspaceRelative(1);
         h.handle?.requestResize("left", "outwards");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed action=resize")));
         assert.deepEqual(
-            queueCalls(h).map((req) => (req["command"] as Record<string, unknown>)["op"]),
-            ["focus-directional", "select-relative", "resize"],
-            "all three unsealed requests file upfront in press order",
+            inlineOps(h),
+            ["focus-directional"],
+            "only the owning head rides the first capture",
         );
         assert.equal(
             h.calls.filter((c) => c.method === "DescribeWorld").length,
@@ -1950,7 +1990,15 @@ describe("world entry rapid directional FIFO", () => {
             describesBefore + 2,
             "parked pair drains as one batch",
         );
-        assert.equal(queueCalls(h).length, 3, "the follow-up batch files nothing further");
+        assert.deepEqual(
+            inlineOps(h),
+            ["select-relative", "resize"],
+            "press order preserved in the follow-up batch",
+        );
+        acceptLast(h, "gen-1", "2");
+        h.runTimers();
+        assert.equal(queueCalls(h).length, 3, "three presses, no duplicate filing");
+        h.handle?.stop();
     });
 
     it("drops the queue on stop with no post-stop dispatch", () => {
@@ -2183,16 +2231,8 @@ describe("world entry all-mode native coverage", () => {
             adapter: "test-adapter",
             callDbus: (_service, _path, _iface, method, payload, callback) => {
                 calls.push({ method, payload, callback });
-                if (method === "QueueWorldCommand") {
-                    const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                    const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                    callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                        client: queueBody["client"], clientCmd: queueBody["clientCmd"],
-                        globalCmd: String(calls.filter((q) => q.method === "QueueWorldCommand").length) }));
-                } else if (method === "TakeCommandResult") {
-                    const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                    const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
+                if (method === "DescribeWorld") {
+                    noteCapturePayload(payload);
                 }
             },
             scheduleOnce: (delay, cb) => {
@@ -2802,16 +2842,7 @@ describe("world entry restart float-intent preservation", () => {
                 }
                 if (method === "DiscoverWorld" || method === "DescribeWorld") {
                     calls.push({ method, payload, callback });
-                    return;
-                }
-                if (method === "QueueWorldCommand") {
-                    calls.push({ method, payload, callback });
-                    callback(broker.answerQueue(payload));
-                    return;
-                }
-                if (method === "TakeCommandResult") {
-                    calls.push({ method, payload, callback });
-                    callback(broker.answerTake(payload));
+                    noteCapturePayload(payload);
                     return;
                 }
             },
@@ -3311,10 +3342,8 @@ describe("world entry script-restart sequence handover", () => {
                         return;
                     }
                     calls.push({ method, payload, callback });
-                    if (method === "QueueWorldCommand") {
-                        callback(broker.answerQueue(payload));
-                    } else if (method === "TakeCommandResult") {
-                        callback(broker.answerTake(payload));
+                    if (method === "DescribeWorld") {
+                        noteCapturePayload(payload);
                     }
                 },
                 scheduleOnce: (delay, cb) => {
@@ -3634,21 +3663,18 @@ describe("world entry script-restart sequence handover", () => {
             assert.equal(retiledA.reply["rev"], String(Number(lastRev) + 1), "rotated revision advances");
             lastRev = retiledA.reply["rev"] as string;
             assert.equal(p2.handle.getWorkspaceTilingSnapshot().tiled, true, "out-a scope retiled");
-            // The retile filed under the rotated generation, never the dead
-            // one: queue/take lanes rebind with the new world.
-            const filedQueue = [...p2.calls].reverse().find((c) => c.method === "QueueWorldCommand");
-            assert.ok(filedQueue !== undefined, "retile files a queue command");
-            assert.equal(
-                (JSON.parse(filedQueue.payload) as Record<string, unknown>)["gen"],
-                gen2,
-                "queue binds the rotated generation",
-            );
-            const filedTake = [...p2.calls].reverse().find((c) => c.method === "TakeCommandResult");
-            assert.ok(filedTake !== undefined, "retile collects its terminal result");
-            assert.equal(
-                (JSON.parse(filedTake.payload) as Record<string, unknown>)["gen"],
-                gen2,
-                "take binds the rotated generation",
+            // The retile rode the rotated capture itself, never the dead
+            // namespace: one inline command, its result bound right there.
+            const retileInline = retiledA.req["inlineCommands"] as Array<Record<string, unknown>>;
+            assert.equal(retiledA.req["gen"], gen2, "capture binds the rotated generation");
+            assert.equal(retileInline.length, 1, "retile rides one inline flight");
+            assert.equal(retileInline[0]!["op"], "toggle-workspace-tiling");
+            const retileResults = retiledA.reply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(retileResults.length, 1, "retile reply binds its capture-local result");
+            assert.equal(retileResults[0]!["outcome"], "ready");
+            assert.ok(
+                !p2.calls.some((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult"),
+                "rotated lifetime never touches queue/take lanes",
             );
             focus.screen = "out-b";
             focus.window = w2;
@@ -3820,30 +3846,10 @@ describe("world entry float-intent reconcile controls", () => {
                 }
                 if (method === "DiscoverWorld" || method === "DescribeWorld") {
                     calls.push({ method, payload, callback });
+                    noteCapturePayload(payload);
                     return;
                 }
-                if (method === "QueueWorldCommand") {
-                    calls.push({ method, payload, callback });
-                    const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                    const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                    callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                        client: queueBody["client"], clientCmd: queueBody["clientCmd"],
-                        globalCmd: String(calls.filter((q) => q.method === "QueueWorldCommand").length) }));
-                    return;
-                }
-                if (method === "TakeCommandResult") {
-                    calls.push({ method, payload, callback });
-                    const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                    const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                    const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                    if (stagedTake !== undefined) {
-                        delete (globalThis as Record<string, unknown>)["__takeResult"];
-                        callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                    } else {
-                        callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                    }
-                    return;
-                }
+
             },
             scheduleOnce: (delay, cb) => {
                 timers.push({ delay, cb });
@@ -3911,10 +3917,10 @@ describe("world entry float-intent reconcile controls", () => {
         const body = JSON.parse(req.payload);
         h.rev.count += 1;
         const { result, ...rest } = extra;
-        if (result !== undefined) {
-            (globalThis as Record<string, unknown>)["__takeResult"] = result;
-        }
-        req.callback(acceptedReply("gen-1", body.source, body.nativeInvalid, String(h.rev.count), rest));
+        req.callback(acceptedReply("gen-1", body.source, body.nativeInvalid, String(h.rev.count), {
+            ...rest,
+            ...(result === undefined ? {} : { inlineResults: [{ outcome: "ready", result }] }),
+        }));
     }
 
     const lastWrite = (h: FloatHarness): Record<string, unknown> =>
@@ -3992,6 +3998,8 @@ describe("world entry float-intent reconcile controls", () => {
         }
         h.live.splice(h.live.indexOf(h.w1), 1);
         acceptHead(h, { windows: [], intentDesired: [{ win: "win-a", data: null }] });
+        assert.ok(h.writes.length > 0,
+            `departure writes intent: calls=${h.calls.map((c) => c.method).join(",")}`);
         const done = lastWrite(h);
         assert.equal(done["v"], 2, `store write rides schema2: ${JSON.stringify(done).slice(0, 200)}`);
         const doneRecs = done["records"] as Array<{ win: string; data: string }>;
@@ -4799,16 +4807,7 @@ describe("world entry focus feedback production regression", () => {
                 }
                 if (method === "DiscoverWorld" || method === "DescribeWorld") {
                     calls.push({ method, payload, callback });
-                    return;
-                }
-                if (method === "QueueWorldCommand") {
-                    calls.push({ method, payload, callback });
-                    callback(broker.answerQueue(payload));
-                    return;
-                }
-                if (method === "TakeCommandResult") {
-                    calls.push({ method, payload, callback });
-                    callback(broker.answerTake(payload));
+                    noteCapturePayload(payload);
                     return;
                 }
             },
@@ -4912,15 +4911,17 @@ describe("world entry focus feedback production regression", () => {
             runTimers();
             await flushNextDescribe();
             // Production selection path: the entry files cmdSelectNumbered
-            // from this callback, never a test-built command.
+            // on the next Describe inline batch, never a test-built command.
             handle!.requestWorkspaceSelect(2);
             runTimers();
-            const selQueue = [...calls].reverse().find((c) => c.method === "QueueWorldCommand");
-            assert.ok(selQueue !== undefined, "select files a queue command");
-            const queuedCmd = JSON.parse(selQueue.payload) as Record<string, unknown>;
-            assert.equal((queuedCmd["command"] as Record<string, unknown>)["op"], "select-numbered");
-            runTimers();
+            const selectionAt = calls.findIndex((c, i) => i >= flushed && c.method === "DescribeWorld");
+            assert.ok(selectionAt >= 0, "select files a capture");
+            const selectionReq = JSON.parse(calls[selectionAt]!.payload) as Record<string, unknown>;
+            const selectionInline = (selectionReq["inlineCommands"] ?? []) as Array<Record<string, unknown>>;
+            assert.equal(selectionInline.length, 1, "select rides one inline command");
+            assert.equal(selectionInline[0]!["op"], "select-numbered");
             const select = await flushNextDescribe();
+            assert.equal(select.req["source"], selectionReq["source"], "the selection capture is the accepted one");
             const selectPayload = calls[flushed - 1]!.payload;
             // The focus grant actuates synchronously on accept: the native
             // foreground must name the selected home. Focus left the
@@ -5272,9 +5273,21 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
     };
     const parkedOps = (h: Harness): string[] => queueCalls(h)
         .map((req) => (req["command"] as Record<string, unknown>)["op"] as string);
+    const inlineOps = (h: Harness): string[] => inlineCommandsOf(h)
+        .map((cmd) => cmd["op"] as string);
+    const captureCount = (h: Harness): number =>
+        h.calls.filter((c) => c.method === "DescribeWorld").length;
     const acceptLast = (h: Harness, rev: string, extra: Record<string, unknown> = {}): void => {
         const req = requestOf(h);
         h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, rev, extra));
+    };
+    const rejectLast = (h: Harness, kind: string): void => {
+        const req = requestOf(h);
+        h.lastCall("DescribeWorld").callback(JSON.stringify({
+            v: 4, outcome: "rejected", kind, message: kind, gen: "gen-1",
+            source: req["source"], nativeInvalid: req["nativeInvalid"], clock: "1",
+            gestureAssoc: null, gestureSettledAssoc: null,
+        }));
     };
     const storedIntentReply = (payload: string): string => {
         const body = JSON.parse(payload) as Record<string, unknown>;
@@ -5298,20 +5311,31 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
         const h = makeHarness();
         discover(h);
         armDebounce(h);
-        const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
+        const describesBefore = captureCount(h);
         h.handle?.requestFocus("left");
+        // The first idle press owns the wire immediately with exactly its
+        // own inline command.
+        assert.equal(captureCount(h), describesBefore + 1, "head dispatches synchronously");
+        assert.deepEqual(inlineOps(h), ["focus-directional"], "head rides only its own command");
         h.handle?.requestToggleOrientation();
         h.handle?.requestWorkspaceRelative(1);
         assert.ok(!h.logs.some((l) => l.includes("command-busy")), "no busy refusal while parking the burst");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "no shortcut failure while parking the burst");
-        const queued = queueCalls(h);
-        assert.equal(queued.length, 3, "all three mixed presses park before the drain");
-        assert.deepEqual(parkedOps(h), ["focus-directional", "toggle-orientation", "select-relative"], "press order preserved");
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            describesBefore,
-            "parking files no capture of its own",
+        assert.equal(captureCount(h), describesBefore + 1, "later presses park behind the flight");
+        assert.deepEqual(inlineOps(h), ["focus-directional"], "parked tails never ride the live flight");
+        acceptLast(h, "1");
+        h.runTimers();
+        assert.equal(captureCount(h), describesBefore + 2, "one follow-up capture drains the parked pair");
+        assert.deepEqual(inlineOps(h), ["toggle-orientation", "select-relative"], "press order preserved");
+        acceptLast(h, "2");
+        h.runTimers();
+        assert.equal(captureCount(h), describesBefore + 2, "settled burst dispatches nothing further");
+        assert.deepEqual(
+            parkedOps(h),
+            ["focus-directional", "toggle-orientation", "select-relative"],
+            "every press rode exactly once",
         );
+        h.handle?.stop();
     });
 
     it("keeps the 120 ms debounce for native-only events with no commands", () => {
@@ -5343,7 +5367,7 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
         // unhydrated; the press parks without filing (gating preserved);
         // answering the read must drain on the zero-delay path.
         const hold = { value: true };
-        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, true, undefined, hold);
+        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, true, hold);
         answerHandshake(h);
         answerSettings(h);
         h.handle?.requestFocus("left");
@@ -5380,6 +5404,11 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
             "native 120 ms timer still unfired when the parked command drains",
         );
         assert.equal(queueCalls(h).length, 1, "parked command files exactly once after hydration");
+        assert.deepEqual(
+            inlineCommandsOf(h).map((cmd) => cmd["direction"]),
+            ["left"],
+            "the hydrated capture carries the parked inline command",
+        );
         assert.equal(
             h.calls.filter((c) => c.method === "DescribeWorld").length,
             1,
@@ -5392,87 +5421,72 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
         // Epoch proof: the test harness cancel is a noop, so the
         // cancelled native timer still sits in the queue and fires on a
         // full pump. The retired epoch must swallow it: no trailing
-        // commandless capture follows the zero-delay command drain.
+        // commandless capture follows the synchronous command drain.
         const h = makeHarness();
         discover(h);
         armDebounce(h);
-        const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
+        const describesBefore = captureCount(h);
         h.handle?.requestFocus("left");
-        assert.equal(queueCalls(h).length, 1, "press files");
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            describesBefore,
-            "parking files no capture of its own",
-        );
+        assert.deepEqual(inlineOps(h), ["focus-directional"], "press dispatches its inline flight");
+        assert.equal(captureCount(h), describesBefore + 1, "one capture for the press");
+        assert.ok(h.timers.some((t) => t.delay === 120), "preempted native timer remains queued");
+        // Zero-delay pumping cannot drain a second capture while the
+        // command flight owns the wire.
         h.runTimers(0);
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            describesBefore + 1,
-            "zero-delay drain carries the command",
-        );
-        // Full pump fires the stale preempted 120 ms timer: it must be a
-        // noop, never a second capture.
+        assert.equal(captureCount(h), describesBefore + 1, "zero-delay pump dispatches no trailing capture");
+        assert.ok(h.timers.some((t) => t.delay === 120), "the retired native timer is still queued");
+        // The flight owns the wire, so the stale timer can only no-op.
         h.runTimers();
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            describesBefore + 1,
-            "stale preempted debounce dispatches no trailing capture",
-        );
-        assert.equal(queueCalls(h).length, 1, "no replay from the stale timer");
+        assert.equal(captureCount(h), describesBefore + 1, "stale preempted debounce dispatches no trailing capture");
+        assert.equal(h.timers.some((t) => t.delay === 120), false, "the stale timer really fired");
+        assert.deepEqual(parkedOps(h), ["focus-directional"], "no replay from the stale timer");
         h.handle?.stop();
     });
 
-    it("files the whole parked batch before ONE fresh capture drains it", () => {
+    it("the parked remainder drains as ONE fresh capture after the bound reply", () => {
         const h = makeHarness();
         discover(h);
-        armDebounce(h);
-        const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
+        const describesBefore = captureCount(h);
         h.handle?.requestFocus("left");
         h.handle?.requestFocus("right");
         h.handle?.requestFocus("left");
-        // All three presses park behind the armed debounce, so the whole
-        // batch is filed before the single draining capture; the current
-        // one-head-per-capture path files only the head at dispatch.
-        assert.equal(queueCalls(h).length, 3, "whole batch filed before the capture");
-        // Preemption drains with zero debounce wait: only zero-delay
-        // timers fire, the armed 120 ms native timer never fires first.
-        h.runTimers(0);
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            describesBefore + 1,
-            "exactly one fresh capture drains the batch with zero debounce wait",
-        );
-        assert.equal(queueCalls(h).length, 3, "the drain files nothing further");
+        // Only the head rides the first capture; the two tails stay local
+        // until the broker binds the head.
+        assert.equal(captureCount(h), describesBefore + 1, "first press dispatches immediately");
+        assert.deepEqual(inlineOps(h), ["focus-directional"], "only the head rides the first capture");
+        assert.deepEqual(parkedOps(h), ["focus-directional"], "tails never file beside the head");
         acceptLast(h, "1");
         h.runTimers();
-        assert.equal(queueCalls(h).length, 3, "the accepted drain files nothing further");
+        assert.equal(captureCount(h), describesBefore + 2, "exactly one follow-up capture drains the remainder");
+        assert.deepEqual(
+            inlineCommandsOf(h).map((cmd) => cmd["direction"]),
+            ["right", "left"],
+            "press order preserved across flights",
+        );
+        acceptLast(h, "2");
+        h.runTimers();
+        assert.equal(captureCount(h), describesBefore + 2, "the accepted remainder files nothing further");
+        assert.deepEqual(parkedOps(h), ["focus-directional", "focus-directional", "focus-directional"]);
     });
 
     it("parks commands arriving during the capture for the next batch", () => {
         const h = makeHarness();
         discover(h);
-        armDebounce(h);
         h.handle?.requestFocus("left");
+        const flightDescribes = captureCount(h);
+        assert.deepEqual(inlineOps(h), ["focus-directional"], "head flight carries the first press");
+        // A press arriving while the flight owns the wire parks without
+        // starting a second flight or touching the live batch.
         h.handle?.requestFocus("right");
-        h.runTimers();
-        const flightDescribes = h.calls.filter((c) => c.method === "DescribeWorld").length;
-        // A press arriving while the drain flight owns the wire parks without
-        // starting a second flight.
-        h.handle?.requestFocus("left");
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            flightDescribes,
-            "no second flight while one owns the wire",
-        );
-        assert.deepEqual(queueCalls(h).map((req) => req["clientCmd"]), ["1", "2", "3"], "late unsealed request files for the next batch");
+        assert.equal(captureCount(h), flightDescribes, "no second flight while one owns the wire");
+        assert.deepEqual(inlineOps(h), ["focus-directional"], "late press never joins the bound batch");
         acceptLast(h, "1");
         h.runTimers();
-        assert.equal(queueCalls(h).length, 3, "the follow-up batch files nothing further");
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            flightDescribes + 1,
-            "next batch drains in exactly one follow-up capture",
-        );
+        assert.equal(captureCount(h), flightDescribes + 1, "next batch drains in exactly one follow-up capture");
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        acceptLast(h, "2");
+        h.runTimers();
+        assert.equal(captureCount(h), flightDescribes + 1, "no extra capture after the tail settles");
     });
 
     it("subjects implicit presses at core current focus", () => {
@@ -5578,7 +5592,7 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
     });
 
     it("treats scoped desktop foreground as empty directional focus subject via direct requestFocus", () => {
-        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, undefined, undefined, "Scoped");
+        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, undefined, "Scoped");
         discover(h);
         const desktopRef = {
             internalId: "desktop-1",
@@ -5612,7 +5626,7 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
     // Scoped refusal: foreign normal/dock/fullscreen under a scope filter
     // (activeWindowId null) still refuse; desktop is the only exception.
     it("still refuses scoped foreign focus via direct requestFocus", () => {
-        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, undefined, undefined, "Scoped");
+        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, undefined, "Scoped");
         discover(h);
         const foreign = {
             internalId: "foreign-1",
@@ -5651,7 +5665,7 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
             { internalId: "weird-4", resourceClass: "OtherScoped", desktopWindow: null },
         ];
         for (const ref of cases) {
-            const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, undefined, undefined, "Scoped");
+            const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, undefined, "Scoped");
             discover(h);
             h.world.activeWindow = ref as FakeWindow;
             try {
@@ -5816,168 +5830,805 @@ describe("world entry rapid batch (KDE FIFO + latest-world)", () => {
         assert.deepEqual(h.world.focused, ["win-a"], "issued writes stay spent");
     });
 
-    it("serializes filing: a newer press never submits while an older Queue ACK is outstanding", () => {
-        // The broker high-water refuses an older missing command once a
-        // later one is accepted, so the pump holds every newer press until
-        // the head is known filed (or permanently refused). A synchronously
-        // answered head still files the whole parked remainder before ONE
-        // capture (no per-command captures, no reentrant dispatch).
-        const hold = { value: true };
-        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, hold);
+
+    it("retries a busy capture with a fresh source and the identical inline batch", () => {
+        const h = makeHarness();
         discover(h);
-        const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
         h.handle?.requestFocus("left");
-        assert.equal(queueCalls(h).length, 1, "first press submits");
+        const first = requestOf(h);
+        const firstInline = first["inlineCommands"] as ReadonlyArray<Record<string, unknown>>;
         h.handle?.requestFocus("right");
-        h.handle?.requestFocus("left");
-        assert.equal(queueCalls(h).length, 1, "newer presses park without submitting while the older ACK is outstanding");
-        assert.ok(!h.logs.some((l) => l.includes("command-busy")), "no busy refusal while parking");
-        const head = h.calls.filter((c) => c.method === "QueueWorldCommand")[0] as CapturedCall;
-        const headBody = JSON.parse(head.payload) as Record<string, unknown>;
-        hold.value = false;
-        head.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: headBody["client"], clientCmd: headBody["clientCmd"], globalCmd: "1",
-        }));
+        // Busy proves the frozen cut did not run. The retry re-carries the
+        // same frozen report and the exact inline array under a fresh
+        // source; the parked tail never joins that retry.
+        rejectLast(h, "busy");
+        h.runTimers();
+        const retry = requestOf(h);
+        assert.notEqual(retry["source"], first["source"], "retry mints a fresh source");
+        assert.deepEqual(retry["report"], first["report"], "retry reuses the frozen report");
+        assert.deepEqual(retry["inlineCommands"], firstInline, "retry carries the exact inline batch");
+        assert.equal(retry["nativeInvalid"], first["nativeInvalid"], "retry keeps the native watermark");
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"], "tail never rides the retry");
+        acceptLast(h, "1");
+        h.runTimers();
         assert.deepEqual(
-            queueCalls(h).map((req) => req["clientCmd"]),
-            ["1", "2", "3"],
-            "head accept files the whole parked remainder in FIFO order",
+            inlineCommandsOf(h).map((cmd) => cmd["direction"]),
+            ["right"],
+            "the parked press settles on the next capture",
         );
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            describesBefore + 1,
-            "exactly one fresh capture drains the filed batch",
-        );
+        assert.notEqual(requestOf(h)["source"], retry["source"]);
+        acceptLast(h, "2");
         h.handle?.stop();
     });
 
-    it("a lost Queue ACK redelivers the exact bytes under the same identity with a newer press parked", () => {
-        // Transport ambiguity never mints a duplicate: the timed-out head
-        // redelivers byte-identical under its original clientCmd before the
-        // parked newer press files under its own identity.
-        const hold = { value: true };
-        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, hold);
-        discover(h);
-        h.handle?.requestFocus("left");
-        assert.equal(queueCalls(h).length, 1, "first press submits");
-        const firstPayload = h.lastCall("QueueWorldCommand").payload;
-        h.handle?.requestFocus("right");
-        assert.equal(queueCalls(h).length, 1, "newer press parks while the head ACK is outstanding");
-        const timeout = [...h.timers].reverse().find((t) => t.delay === 2000);
-        assert.ok(timeout !== undefined, "queue timeout armed");
-        h.timers.splice(h.timers.indexOf(timeout as { delay: number; cb: () => void }), 1);
-        (timeout as { cb: () => void }).cb();
-        assert.ok(!h.calls.some((c) => c.method === "TakeCommandResult"), "lost queue files no take");
-        // The next press pumps the lost head first (exact bytes), never the
-        // newer press out of order and never a new identity.
-        h.handle?.requestFocus("left");
-        const queues = h.calls.filter((c) => c.method === "QueueWorldCommand");
-        assert.equal(queues.length, 2, "exactly one redelivery, no duplicate numbering");
-        assert.equal((queues[1] as CapturedCall).payload, firstPayload, "redelivery is byte-identical under the same identity");
-        h.handle?.stop();
-    });
-
-    it("a nonpermanent queue refusal never retries inline", () => {
-        // A retained-position refusal recovers honestly on-next-event: no
-        // synchronous resubmit (a synchronously refusing broker would
-        // otherwise recurse unboundedly), exactly one scheduled dispatch.
-        const hold = { value: true };
-        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, hold);
-        discover(h);
-        h.handle?.requestFocus("left");
-        assert.equal(queueCalls(h).length, 1, "first press submits");
-        const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
-        const head = h.calls.filter((c) => c.method === "QueueWorldCommand")[0] as CapturedCall;
-        const headBody = JSON.parse(head.payload) as Record<string, unknown>;
-        head.callback(JSON.stringify({
-            v: 4, outcome: "rejected", kind: "busy", message: "busy",
-            gen: "gen-1", source: "", nativeInvalid: "0", clock: "1", gestureAssoc: null, gestureSettledAssoc: null,
-        }));
-        assert.equal(queueCalls(h).length, 1, "no inline resubmit after a nonpermanent refusal");
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            describesBefore,
-            "no inline capture after a nonpermanent refusal",
-        );
-        assert.ok(
-            h.logs.some((l) => l.startsWith("omnitiler:world:queue-rejected")),
-            "refusal logs its on-next-event recovery",
-        );
-        void headBody;
-        h.handle?.stop();
-    });
-
-    it("captures fresh after a Queue ACK with interleaved native invalidation", () => {
-        // Native input landing while a Queue ACK is outstanding is
-        // incorporated after the filings settle: the draining capture never
-        // sends the stale pre-gap observation.
-        const hold = { value: true };
-        const h = makeHarness("per-output-local", false, true, undefined, undefined, true, startWorldAdapterEntry, false, false, hold);
-        discover(h);
-        h.handle?.requestFocus("left");
-        assert.equal(queueCalls(h).length, 1, "command files");
-        const mark = requestOf(h)["nativeInvalid"] as string;
-        const sentBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
-        for (const handler of [...(h.signals.desktopsChanged as FakeSignal).handlers]) {
-            (handler as (...args: Array<unknown>) => void)();
-        }
-        const head = h.calls.filter((c) => c.method === "QueueWorldCommand")[0] as CapturedCall;
-        const headBody = JSON.parse(head.payload) as Record<string, unknown>;
-        hold.value = false;
-        head.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: headBody["client"], clientCmd: headBody["clientCmd"], globalCmd: "1",
-        }));
-        // The accept preempts the invalidation-armed debounce on the
-        // zero-delay drain (never a synchronous capture from inside the
-        // filing kick, and never a 120 ms wait behind the native burst).
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            sentBefore,
-            "queue accept files no capture of its own",
-        );
-        h.runTimers(0);
-        assert.equal(
-            h.calls.filter((c) => c.method === "DescribeWorld").length,
-            sentBefore + 1,
-            "gap invalidation drains exactly one fresh capture with zero debounce wait",
-        );
-        const sent = requestOf(h);
-        assert.notEqual(sent["nativeInvalid"], mark, "stale mark is never sent");
-        assert.ok(isCanonicalU64(sent["nativeInvalid"]), "fresh watermark is canonical");
-        h.handle?.stop();
-    });
-
-    it("collects pending requester results after exact replay and again on the next ready cut", () => {
+    it("replays the exact capture after a lost reply with a newer press parked", () => {
         const h = makeHarness();
         discover(h);
         const left = h.shortcuts.get("omnitiler-focus-left");
         const right = h.shortcuts.get("omnitiler-focus-right");
         assert.ok(left !== undefined && right !== undefined);
-        const identities = (method: string): unknown[] => h.calls
-            .filter((c) => c.method === method)
-            .map((c) => (JSON.parse(c.payload) as Record<string, unknown>)["clientCmd"]);
         left();
-        assert.deepEqual(identities("QueueWorldCommand"), ["1"]);
-        const capture = h.lastCall("DescribeWorld");
-        expireDescribe(h);
+        const first = h.lastCall("DescribeWorld");
+        const describesAfterHead = captureCount(h);
         right();
-        assert.deepEqual(identities("QueueWorldCommand"), ["1"], "newer press cannot file through an ambiguous cut");
-        assert.deepEqual(identities("TakeCommandResult"), [], "timeout itself incorporates nothing");
+        expireDescribe(h);
+        assert.ok(h.logs.some((l) => l.includes("timeout")));
         h.runTimers();
         const replay = h.lastCall("DescribeWorld");
-        assert.notEqual(replay, capture, "the follow-up is a new send");
-        assert.equal(replay.payload, capture.payload, "the follow-up replays the exact Describe");
+        assert.notEqual(replay, first, "timeout schedules an exact replay");
+        assert.equal(replay.payload, first.payload, "replay is the exact same envelope");
+        assert.equal(captureCount(h), describesAfterHead + 1, "newer press never files through the ambiguous cut");
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
         acceptLast(h, "1");
-        assert.deepEqual(identities("TakeCommandResult"), ["1"], "ready replay collects the original requester result");
-        // The mock Take replies pending. The next ready cut collects both
-        // outstanding identities without refiling the older command.
         h.runTimers();
-        assert.deepEqual(identities("QueueWorldCommand"), ["1", "2"]);
-        assert.notEqual(requestOf(h)["source"], (JSON.parse(capture.payload) as Record<string, unknown>)["source"]);
+        assert.deepEqual(
+            inlineCommandsOf(h).map((cmd) => cmd["direction"]),
+            ["right"],
+            "the parked press drains after the replay settles",
+        );
         acceptLast(h, "2");
-        assert.deepEqual(identities("TakeCommandResult"), ["1", "1", "2"]);
         h.handle?.stop();
     });
+
+    it("replays the exact capture after a malformed reply instead of re-executing", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        const first = h.lastCall("DescribeWorld");
+        const describesAfterHead = captureCount(h);
+        h.handle?.requestFocus("right");
+        h.lastCall("DescribeWorld").callback("not-a-world-reply");
+        assert.ok(h.logs.some((l) => l.includes("reply-malformed")));
+        h.runTimers();
+        const replay = h.lastCall("DescribeWorld");
+        assert.notEqual(replay, first, "malformed reply schedules an exact replay");
+        assert.equal(replay.payload, first.payload, "malformed bytes never mint a new batch");
+        assert.equal(captureCount(h), describesAfterHead + 1);
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        acceptLast(h, "1");
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        acceptLast(h, "2");
+        h.handle?.stop();
+    });
+
+    it("drops a snapshot-invalid batch narrowly and resumes with the parked press", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        h.handle?.requestFocus("right");
+        rejectLast(h, "snapshot-invalid");
+        assert.ok(h.logs.some((l) => l.includes("inline-dropped reason=rejected count=1")),
+            "definitive refusal drops only its batch");
+        h.runTimers();
+        assert.deepEqual(
+            inlineCommandsOf(h).map((cmd) => cmd["direction"]),
+            ["right"],
+            "only the refused batch drops; the parked press advances",
+        );
+        assert.deepEqual(parkedOps(h), ["focus-directional", "focus-directional"], "the dropped command never replays");
+        acceptLast(h, "1");
+        h.runTimers();
+        assert.equal(parkedOps(h).length, 2, "no replay after the narrow drop");
+        h.handle?.stop();
+    });
+
+    it("replays the accepted source before draining a gap-invalidated parked press", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        const mark = requestOf(h)["nativeInvalid"] as string;
+        const sentBefore = captureCount(h);
+        h.handle?.requestFocus("right");
+        for (const handler of [...(h.signals.desktopsChanged as FakeSignal).handlers]) {
+            (handler as (...args: Array<unknown>) => void)();
+        }
+        assert.equal(captureCount(h), sentBefore, "native gap never starts a second flight");
+        acceptLast(h, "1");
+        h.runTimers();
+        assert.equal(captureCount(h), sentBefore + 1, "exactly one fresh follow-up capture");
+        const sent = requestOf(h);
+        assert.notEqual(sent["nativeInvalid"], mark, "stale pre-gap mark is never sent");
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        acceptLast(h, "2");
+        h.handle?.stop();
+    });
+
+    it("spends an inline-free drain on queue-full and resumes the same inline batch", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        const firstInline = requestOf(h)["inlineCommands"];
+        h.handle?.requestFocus("right");
+        rejectLast(h, "queue-full");
+        h.runTimers();
+        // One inline-free observation drains the parked external FIFO.
+        assert.equal(requestOf(h)["inlineCommands"], undefined, "drain carries no inline work");
+        assert.equal(parkedOps(h).length, 1, "drain files no new command");
+        acceptLast(h, "1");
+        h.runTimers();
+        assert.deepEqual(requestOf(h)["inlineCommands"], firstInline, "the same frozen batch resumes");
+        acceptLast(h, "2");
+        h.runTimers();
+        assert.deepEqual(
+            inlineCommandsOf(h).map((cmd) => cmd["direction"]),
+            ["right"],
+            "the parked press settles after the resumed batch",
+        );
+        acceptLast(h, "3");
+        h.handle?.stop();
+    });
+});
+
+describe("world entry inline recovery regressions", () => {
+    // These cases pin the intended post-inline transport recovery behavior:
+    // one capture-local frozen batch, exact replay for ambiguous outcomes,
+    // bounded definitive retries, and generation continuity. They are the
+    // focused RED set against the first integrated controller.
+    const count = (h: Harness): number =>
+        h.calls.filter((c) => c.method === "DescribeWorld").length;
+    const ops = (h: Harness): string[] => inlineCommandsOf(h)
+        .map((cmd) => cmd["op"] as string);
+    const accept = (h: Harness, rev: string, extra: Record<string, unknown> = {}): void => {
+        const req = requestOf(h);
+        h.lastCall("DescribeWorld").callback(acceptedReply(
+            "gen-1", req["source"] as string, req["nativeInvalid"] as string, rev, extra,
+        ));
+    };
+    const rejectBound = (h: Harness, kind: string): void => {
+        const req = requestOf(h);
+        h.lastCall("DescribeWorld").callback(JSON.stringify({
+            v: 4, outcome: "rejected", kind, message: kind, gen: "gen-1",
+            source: req["source"], nativeInvalid: req["nativeInvalid"], clock: "1",
+            gestureAssoc: null, gestureSettledAssoc: null,
+        }));
+    };
+    const rejectUnbound = (h: Harness, kind: string): void => {
+        h.lastCall("DescribeWorld").callback(JSON.stringify({
+            v: 4, outcome: "rejected", kind, message: kind, gen: "gen-1",
+            source: "", nativeInvalid: "0", clock: "1",
+            gestureAssoc: null, gestureSettledAssoc: null,
+        }));
+    };
+    const preReady = (h: Harness): string => {
+        const req = requestOf(h);
+        const inline = (req["inlineCommands"] ?? []) as Array<unknown>;
+        return acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "0", {
+            ready: false,
+            ...(inline.length === 0 ? {} : { inlineResults: inline.map(() => ({ outcome: "not-run" })) }),
+        });
+    };
+    const armNative = (h: Harness): void => {
+        for (const handler of [...(h.signals.desktopsChanged as FakeSignal).handlers]) {
+            handler();
+        }
+    };
+    // Authoritative fake host rows: captureWorldObservation reads these
+    // native facts through the same fake getters a live KWin surface
+    // exposes, so the actual report (never a mocked size) crosses 4 MiB.
+    const fatWindow = (index: number, ws: FakeDesktop): FakeWindow => {
+        const ref = win(`pad-${index.toString().padStart(4, "0")}`, "out", ws);
+        const facts = ref as unknown as Record<string, unknown>;
+        const text = "p".repeat(4096);
+        facts["caption"] = text;
+        facts["resourceClass"] = text;
+        facts["desktopFileName"] = text;
+        facts["windowRole"] = text;
+        return ref;
+    };
+    const inflatePastWireCap = (h: Harness): void => {
+        for (let index = 0; index < 256; index += 1) {
+            h.world.wins.push(fatWindow(index, h.world.desktops[0] as FakeDesktop));
+        }
+    };
+    const oversizeDropCount = (h: Harness): number => {
+        let dropped = 0;
+        for (const line of h.logs) {
+            if (!line.includes("inline-dropped") || !line.includes("oversize")) {
+                continue;
+            }
+            dropped += Number(/count=(\d+)/.exec(line)?.[1] ?? 0);
+        }
+        return dropped;
+    };
+    const reportWindows = (h: Harness): Array<unknown> => {
+        const report = requestOf(h)["report"];
+        if (typeof report !== "object" || report === null || !("windows" in report)) {
+            throw new Error("capture carries a report with a window lane");
+        }
+        const windows = report["windows"];
+        if (!Array.isArray(windows)) {
+            throw new Error("report windows are an array");
+        }
+        return windows;
+    };
+    const reportHasPadWindow = (h: Harness): boolean => {
+        for (const row of reportWindows(h)) {
+            if (typeof row !== "object" || row === null || !("win" in row) || typeof row.win !== "string") {
+                continue;
+            }
+            if (row.win.startsWith("pad-")) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    it("a direct unregistered press retires the armed native debounce epoch", () => {
+        const h = makeHarness();
+        discover(h);
+        const before = count(h);
+        for (const handler of [...(h.signals.windowActivated as FakeSignal).handlers]) {
+            (handler as (...args: Array<unknown>) => void)();
+        }
+        assert.ok(h.timers.some((t) => t.delay === 120), "native burst arms its debounce");
+        h.handle?.requestFocus("left");
+        assert.equal(count(h), before + 1, "direct press dispatches immediately");
+        assert.deepEqual(ops(h), ["focus-directional"]);
+        assert.ok(h.timers.some((t) => t.delay === 120), "preempted debounce stays queued");
+        h.runTimers();
+        assert.equal(count(h), before + 1, "the retired epoch emits no trailing capture");
+        assert.equal(
+            h.calls.filter((c) => c.method === "DescribeWorld" && c.payload.includes("\"op\":\"focus-directional\""))
+                .length,
+            1,
+            "the direct press is filed exactly once",
+        );
+        h.handle?.stop();
+    });
+
+    it("withholds inline work from a pre-ready catchup capture until it settles", () => {
+        const h = makeHarness();
+        discover(h);
+        // A native-only capture is in flight when the press arrives; the
+        // press parks locally and cannot ride the commandless flight.
+        armNative(h);
+        h.runTimers();
+        const observation = requestOf(h);
+        assert.equal(observation["inlineCommands"], undefined, "observation flight carries no inline work");
+        const whileFlying = count(h);
+        h.handle?.requestFocus("left");
+        assert.equal(count(h), whileFlying, "press parks behind the observation flight");
+        // The observation accepted pre-ready: next dispatch is catchup-only
+        // even though a command is pending.
+        h.lastCall("DescribeWorld").callback(preReady(h));
+        h.runTimers();
+        const catchup = requestOf(h);
+        assert.equal(catchup["inlineCommands"], undefined, "catchup never carries parked inline work");
+        assert.equal(catchup["gen"], "gen-1", "catchup preserves the generation");
+        const afterCatchup = count(h);
+        // Only an accepted catchup opens the command lane.
+        accept(h, "1");
+        h.runTimers();
+        assert.equal(count(h), afterCatchup + 1, "the parked press drains after catchup acceptance");
+        assert.deepEqual(ops(h), ["focus-directional"]);
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        accept(h, "2");
+        h.handle?.stop();
+    });
+
+    for (const kind of ["busy", "unavailable"]) {
+        it(`bounds definitive ${kind} retries to two fresh-source replays before dropping`, () => {
+            const h = makeHarness();
+            discover(h);
+            h.handle?.requestFocus("left");
+            h.handle?.requestFocus("right");
+            const first = requestOf(h);
+            const firstInline = first["inlineCommands"];
+            let source = first["source"] as string;
+            for (let attempt = 1; attempt <= 2; attempt += 1) {
+                rejectBound(h, kind);
+                h.runTimers();
+                const retry = requestOf(h);
+                assert.notEqual(retry["source"], source, `retry ${attempt} mints a fresh source`);
+                assert.equal(retry["gen"], "gen-1", "retry keeps the serving generation");
+                assert.deepEqual(retry["report"], first["report"], `retry ${attempt} freezes the report`);
+                assert.deepEqual(retry["inlineCommands"], firstInline, `retry ${attempt} freezes the batch`);
+                assert.equal(retry["nativeInvalid"], first["nativeInvalid"], "retry keeps the watermark");
+                assert.ok(
+                    h.logs.some((l) => l.includes(`inline-definitive-retry attempt=${attempt}`)),
+                    `retry ${attempt} is logged`,
+                );
+                source = retry["source"] as string;
+            }
+            const exhaustedAt = count(h);
+            rejectBound(h, kind);
+            assert.equal(count(h), exhaustedAt, "the third refusal retries nothing");
+            assert.ok(
+                h.logs.some((l) => l.includes("inline-dropped reason=definitive-retry-exhausted count=1")),
+                "the unsealed head drops after two retries",
+            );
+            h.runTimers();
+            assert.deepEqual(ops(h), ["focus-directional"], "the parked tail advances");
+            assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+            assert.equal(handshakeCount(h), 1, "definitive retries never rotate the generation");
+            accept(h, "1");
+            h.handle?.stop();
+        });
+    }
+
+    it("retries a pre-ready inline batch twice then drops only that batch", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        h.handle?.requestFocus("right");
+        const first = requestOf(h);
+        let source = first["source"] as string;
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+            h.lastCall("DescribeWorld").callback(preReady(h));
+            h.runTimers();
+            const retry = requestOf(h);
+            assert.notEqual(retry["source"], source, `pre-ready retry ${attempt} mints a fresh source`);
+            assert.deepEqual(retry["report"], first["report"], "pre-ready retry freezes the report");
+            assert.deepEqual(retry["inlineCommands"], first["inlineCommands"], "pre-ready retry freezes the batch");
+            source = retry["source"] as string;
+        }
+        h.lastCall("DescribeWorld").callback(preReady(h));
+        assert.ok(h.logs.some((l) => l.includes("inline-dropped reason=definitive-retry-exhausted count=1")));
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        assert.equal(handshakeCount(h), 1, "pre-ready exhaustion never rotates");
+        accept(h, "1");
+        h.handle?.stop();
+    });
+
+    it("bounds malformed exact replays at three and then advances the parked tail", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        h.handle?.requestFocus("right");
+        const first = h.lastCall("DescribeWorld");
+        const firstPayload = first.payload;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+            const before = count(h);
+            h.lastCall("DescribeWorld").callback("not-a-world-reply");
+            h.runTimers();
+            assert.equal(count(h), before + 1, `malformed attempt ${attempt} replays once`);
+            assert.equal(h.lastCall("DescribeWorld").payload, firstPayload, "the replay is byte-identical");
+        }
+        h.lastCall("DescribeWorld").callback("not-a-world-reply");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-dropped reason=exact-replay-exhausted count=1")),
+            "the fourth malformed reply exhausts exact replay",
+        );
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        assert.equal(handshakeCount(h), 1);
+        accept(h, "1");
+        h.handle?.stop();
+    });
+
+    const mismatches = [
+        [{ outcome: "ready", result: null }, { outcome: "ready", result: null }],
+        [{ outcome: "not-run" }],
+    ];
+    for (const results of mismatches) {
+        it(`bounds exact replay for inconsistent inlineResults ${JSON.stringify(results)}`, () => {
+            const h = makeHarness();
+            discover(h);
+            h.handle?.requestFocus("left");
+            h.handle?.requestFocus("right");
+            const first = h.lastCall("DescribeWorld").payload;
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+                const before = count(h);
+                accept(h, "1", { inlineResults: results });
+                assert.equal(count(h), before, "the reply cannot synchronously send a new capture");
+                h.runTimers();
+                assert.equal(count(h), before + 1, `positional mismatch attempt ${attempt} replays once`);
+                assert.equal(h.lastCall("DescribeWorld").payload, first, "no new source can rerun the batch");
+            }
+            accept(h, "1", { inlineResults: results });
+            assert.ok(h.logs.some((l) => l.includes("inline-dropped reason=exact-replay-exhausted count=1")),
+                "the fourth inconsistent reply retires the exhausted replay");
+            h.runTimers();
+            assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+            assert.equal(handshakeCount(h), 1);
+            accept(h, "2");
+            h.handle?.stop();
+        });
+    }
+
+    it("releases a commandless bound rejection so the next press is not wedged", () => {
+        const h = makeHarness();
+        discover(h);
+        armNative(h);
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined);
+        rejectBound(h, "busy");
+        h.handle?.requestFocus("left");
+        h.runTimers();
+        // The rejection forced catchup-only: the press waits for that
+        // commandless capture instead of hanging behind a leaked flight.
+        assert.equal(requestOf(h)["inlineCommands"], undefined, "recovery catchup withholds the press");
+        accept(h, "1");
+        h.runTimers();
+        assert.deepEqual(ops(h), ["focus-directional"], "the press dispatches after catchup");
+        accept(h, "2");
+        h.handle?.stop();
+    });
+
+    it("releases a commandless mismatched rejection and resumes bounded work", () => {
+        const h = makeHarness();
+        discover(h);
+        armNative(h);
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined);
+        rejectUnbound(h, "busy");
+        h.handle?.requestFocus("left");
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined, "mismatched rejection cannot leak the flight");
+        accept(h, "1");
+        h.runTimers();
+        assert.deepEqual(ops(h), ["focus-directional"]);
+        assert.equal(handshakeCount(h), 1);
+        accept(h, "2");
+        h.handle?.stop();
+    });
+
+    it("keeps a during-drain press partitioned from the held queue-full segment", () => {
+        const h = makeHarness();
+        discover(h);
+        const before = count(h);
+        h.handle?.requestFocus("left");
+        const headSource = requestOf(h)["source"];
+        rejectBound(h, "queue-full");
+        h.runTimers();
+        assert.equal(count(h), before + 2, "the drain dispatches once");
+        assert.equal(requestOf(h)["inlineCommands"], undefined, "the drain is inline-free");
+        assert.notEqual(requestOf(h)["source"], headSource, "the drain owns a fresh source");
+        // A new press lands while the drain flight owns the wire.
+        h.handle?.requestFocus("right");
+        assert.equal(count(h), before + 2, "the press parks during the drain");
+        accept(h, "1");
+        h.runTimers();
+        assert.deepEqual(ops(h), ["focus-directional"], "the resumed unsealed batch stays separate");
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        assert.equal(requestOf(h)["gen"], "gen-1");
+        accept(h, "2");
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        accept(h, "3");
+        assert.equal(handshakeCount(h), 1, "queue-full drains preserve the generation");
+        h.handle?.stop();
+    });
+
+    it("survives a second queue-full without dropping the during-drain press", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        rejectBound(h, "queue-full");
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined);
+        h.handle?.requestFocus("right");
+        accept(h, "1");
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        // The resumed head is refused again: only that segment drops; the
+        // later press is not merged into it and never drops with it.
+        rejectBound(h, "queue-full");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-dropped reason=queue-full-second count=1")),
+            "the second refusal drops only the repeated segment",
+        );
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        assert.equal(requestOf(h)["gen"], "gen-1");
+        assert.equal(handshakeCount(h), 1, "a second queue-full never rediscoveries");
+        accept(h, "2");
+        h.handle?.stop();
+    });
+
+    it("retries a bound busy inline-free drain without wedging the sending phase", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        rejectBound(h, "queue-full");
+        h.runTimers();
+        const drain = requestOf(h);
+        assert.equal(drain["inlineCommands"], undefined);
+        rejectBound(h, "busy");
+        h.runTimers();
+        const retry = requestOf(h);
+        assert.equal(retry["inlineCommands"], undefined, "the drain retry stays inline-free");
+        assert.notEqual(retry["source"], drain["source"], "the drain retry mints a fresh source");
+        assert.deepEqual(retry["report"], drain["report"], "the drain report stays frozen");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-definitive-retry attempt=1")),
+            "the drain refusal enters the bounded definitive retry",
+        );
+        accept(h, "1");
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        accept(h, "2");
+        assert.equal(handshakeCount(h), 1);
+        h.handle?.stop();
+    });
+
+    it("bounds queue-full drain refusals and logs both refused attempts", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        rejectBound(h, "queue-full");
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined);
+        rejectBound(h, "queue-full");
+        assert.ok(h.logs.some((l) => l.includes("inline-drain-refused attempt=1")));
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined);
+        rejectBound(h, "queue-full");
+        assert.ok(h.logs.some((l) => l.includes("inline-drain-refused attempt=2")));
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined, "the second retry drain is inline-free");
+        rejectBound(h, "queue-full");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-drain-unapplied reason=drain-queue-full recovery=fresh-capture")),
+            "the exhausted drain resumes the held batch",
+        );
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        assert.equal(handshakeCount(h), 1);
+        accept(h, "1");
+        h.handle?.stop();
+    });
+
+    it("logs a non-generation drain rejection as unapplied and resumes the batch", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        rejectBound(h, "queue-full");
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined);
+        rejectBound(h, "snapshot-invalid");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-drain-unapplied reason=drain-rejected recovery=fresh-capture")),
+            "a definitive drain refusal is not a silent 120 ms spin",
+        );
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        assert.equal(handshakeCount(h), 1);
+        accept(h, "1");
+        h.handle?.stop();
+    });
+
+    it("reproves a sealed queue-full resume when continuity moved before the 0 ms retry", () => {
+        const h = makeHarness();
+        discover(h);
+        const left = h.shortcuts.get("omnitiler-focus-left");
+        const right = h.shortcuts.get("omnitiler-focus-right");
+        assert.ok(left !== undefined && right !== undefined);
+        left();
+        assert.deepEqual(ops(h), ["focus-directional"], "the original sealed head is sent");
+        rejectBound(h, "queue-full");
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined, "the sealed drain is inline-free");
+        // A later sealed press parks behind the held segment.
+        const beforeAccept = count(h);
+        right();
+        assert.equal(count(h), beforeAccept, "the later sealed press stays behind the drain");
+        accept(h, "1");
+        const afterAccept = count(h);
+        assert.equal(afterAccept, beforeAccept, "the accepted drain dispatches nothing synchronously");
+        // Continuity changes between the good apply and the zero-delay
+        // retry: the frozen press cut no longer proves.
+        for (const handler of [...(h.signals.desktopsChanged as FakeSignal).handlers]) {
+            handler();
+        }
+        h.runTimers();
+        assert.equal(count(h), afterAccept, "no sealed batch is silently retried after the cut moved");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-retry-unproven seal=")),
+            `the retry reproves and refuses the stale cut: count=${count(h)} logs=${h.logs.slice(-10).join(" | ")}`,
+        );
+        assert.ok(
+            h.logs.some((l) => l.includes("recovery=seal-reset")),
+            "an unprovable sealed cut requires a generation reset",
+        );
+        assert.equal(handshakeCount(h), 2, "the reset rediscovers");
+        h.handle?.stop();
+    });
+
+    it("releases an arbitrary unbound mismatch into bounded exact replay", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        h.handle?.requestFocus("right");
+        const first = h.lastCall("DescribeWorld");
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+            rejectUnbound(h, "busy");
+            h.runTimers();
+            assert.equal(h.lastCall("DescribeWorld").payload, first.payload,
+                `unbound attempt ${attempt} replays the exact capture`);
+            assert.ok(h.logs.some((l) => l.includes(`inline-exact-replay attempt=${attempt}`)));
+        }
+        rejectUnbound(h, "busy");
+        assert.ok(h.logs.some((l) => l.includes("inline-dropped reason=exact-replay-exhausted count=1")));
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        assert.equal(handshakeCount(h), 1, "unbound ambiguity never rediscoveries on its own");
+        accept(h, "1");
+        h.handle?.stop();
+    });
+
+    it("fails closed immediately on the real unbound auth refusal shape", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        h.handle?.requestFocus("right");
+        const first = h.lastCall("DescribeWorld");
+        rejectUnbound(h, "unauthorized");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-dropped reason=unbound-auth-rejection count=1")),
+            "the known auth shape is definitive and drops its batch",
+        );
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        assert.equal(
+            h.calls.filter((c) => c.method === "DescribeWorld" && c.payload === first.payload).length,
+            1,
+            "auth refusal never replays the refused batch",
+        );
+        assert.equal(handshakeCount(h), 1);
+        accept(h, "1");
+        h.handle?.stop();
+    });
+
+    it("does not reset the generation for an unsealed retry with a sealed tail pending", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        const right = h.shortcuts.get("omnitiler-focus-right");
+        assert.ok(right !== undefined);
+        right();
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+            rejectBound(h, "busy");
+            h.runTimers();
+            assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        }
+        rejectBound(h, "busy");
+        assert.ok(h.logs.some((l) => l.includes("inline-dropped reason=definitive-retry-exhausted count=1")));
+        assert.equal(handshakeCount(h), 1, "unsealed exhaustion never resets for the sealed tail");
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"]);
+        assert.equal(handshakeCount(h), 1, "the pending sealed tail dispatches without rediscovery");
+        accept(h, "1");
+        assert.equal(handshakeCount(h), 1);
+        h.handle?.stop();
+    });
+
+    it("drops one unsendable unsealed press and resumes its later sealed press at 0 ms", () => {
+        const h = makeHarness();
+        discover(h);
+        // Park an inline-free observation so both presses queue without a
+        // flight and the sealed press can freeze its small retained report.
+        armNative(h);
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined, "the observation carries no inline work");
+        h.handle?.requestFocus("right");
+        const left = h.shortcuts.get("omnitiler-focus-left");
+        assert.ok(left !== undefined, "registered sealed focus shortcut");
+        left();
+        const retainedWindows = reportWindows(h).length;
+        // Cross the actual 4 MiB wire gate only after the sealed press
+        // retained its report: no envelope for the unsealed head can fit.
+        inflatePastWireCap(h);
+        const before = count(h);
+        accept(h, "1");
+        // Only a real zero-delay drain may resume the preserved sealed
+        // press; the native 120 ms debounce is not acceptable.
+        h.runTimers(0);
+        assert.ok(h.logs.some((l) => l.includes("request-oversize")), "the actual 4 MiB gate fired");
+        assert.equal(oversizeDropCount(h), 1, "only the unsendable unsealed head drops");
+        assert.equal(count(h), before + 1, "the preserved sealed press resumes on the 0 ms lane");
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"]);
+        assert.equal(reportWindows(h).length, retainedWindows,
+            "the sealed press reuses its pre-inflation retained report");
+        assert.ok(!reportHasPadWindow(h), "no inflated row rides the resumed sealed capture");
+        assert.equal(handshakeCount(h), 1, "the oversize drop never rotates the generation");
+        // The accepted reply's ready inline results settle the preserved
+        // sealed press: core applied it, so nothing may refile or replay.
+        const settledAt = count(h);
+        const queued = queueCalls(h).length;
+        assert.equal(queued, 1, "only the preserved sealed press reached the wire");
+        accept(h, "2");
+        h.runTimers();
+        assert.equal(count(h), settledAt, "no capture follows the settled sealed press");
+        assert.equal(queueCalls(h).length, queued, "the dropped press never replays after settlement");
+        assert.equal(handshakeCount(h), 1, "settlement keeps the generation");
+        h.handle?.stop();
+    });
+
+    it("drops every unsendable multi-intent head and preserves a later sealed press", () => {
+        const h = makeHarness();
+        discover(h);
+        armNative(h);
+        h.runTimers();
+        h.handle?.requestFocus("left");
+        h.handle?.requestFocus("right");
+        const up = h.shortcuts.get("omnitiler-focus-up");
+        assert.ok(up !== undefined, "registered sealed focus shortcut");
+        up();
+        const retainedWindows = reportWindows(h).length;
+        inflatePastWireCap(h);
+        const before = count(h);
+        accept(h, "1");
+        // One zero-delay turn must cascade the bounded drops and the
+        // preserved sealed send; a 120 ms debounce cannot reach here.
+        h.runTimers(0);
+        const attempts = h.logs.filter((l) => l.includes("request-oversize")).length;
+        assert.ok(attempts >= 1 && attempts <= 2,
+            `the unsendable batch is bounded, not retried indefinitely (${attempts})`);
+        assert.equal(oversizeDropCount(h), 2, "both unsendable heads drop; the sealed tail is preserved");
+        assert.equal(count(h), before + 1, "the preserved sealed press dispatches after bounded zero-delay progress");
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["up"]);
+        assert.equal(reportWindows(h).length, retainedWindows,
+            "the sealed press reuses its pre-inflation retained report");
+        assert.ok(!reportHasPadWindow(h), "no inflated row rides the resumed sealed capture");
+        assert.equal(handshakeCount(h), 1, "bounded oversize progress never rotates the generation");
+        const settledAt = count(h);
+        const queued = queueCalls(h).length;
+        assert.equal(queued, 1, "only the preserved sealed press reached the wire");
+        // One ready acceptance settles the preserved sealed press; the two
+        // dropped unsealed heads may not resurface as a replay.
+        accept(h, "2");
+        h.runTimers();
+        assert.equal(count(h), settledAt, "no capture follows the settled sealed press");
+        assert.equal(queueCalls(h).length, queued, "the dropped heads never replay after settlement");
+        assert.equal(handshakeCount(h), 1, "settlement keeps the generation");
+        h.handle?.stop();
+    });
+
+    for (const kind of ["busy", "unavailable"]) {
+        it(`reproves a post-drain sealed retry before a fresh-source ${kind} send`, () => {
+            const h = makeHarness();
+            discover(h);
+            const left = h.shortcuts.get("omnitiler-focus-left");
+            assert.ok(left !== undefined);
+            left();
+            assert.deepEqual(ops(h), ["focus-directional"], "the original sealed head is sent");
+            rejectBound(h, "queue-full");
+            h.runTimers(0);
+            assert.equal(requestOf(h)["inlineCommands"], undefined, "the capacity drain is inline-free");
+            accept(h, "1");
+            h.runTimers(0);
+            assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"],
+                "the held press retries with its proven cut");
+            const firstRetry = h.calls.length;
+            rejectBound(h, kind);
+            // Continuity moves after the definitive not-run retry was armed
+            // but before the fresh-source send: the stale cut cannot prove.
+            armNative(h);
+            const before = count(h);
+            h.runTimers(0);
+            assert.equal(count(h), before, "the stale sealed cut is never resent");
+            assert.equal(
+                h.calls.slice(firstRetry).filter((call) => call.method === "DescribeWorld").length,
+                0,
+                "no fresh-source retry reaches the wire after continuity moved",
+            );
+            assert.ok(h.logs.some((l) => l.includes("recovery=seal-reset")),
+                `the unprovable post-drain cut resets: ${h.logs.slice(-8).join(" | ")}`);
+            assert.equal(handshakeCount(h), 2, "the existing irrecoverable-cut reset rediscovers");
+            h.handle?.stop();
+        });
+    }
 });

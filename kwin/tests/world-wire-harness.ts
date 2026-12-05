@@ -1,14 +1,18 @@
 // Strict v4 broker-transport shim for real-Engine integration tests.
 //
-// SINGLE-PARKED-COMMAND LIMITATION: this shim stamps at most one queued
-// command per capture and is NOT a model of production batch semantics.
-// Production (`WorldService` via `broker_world_eval`) drains ALL parked
-// commands FIFO in one capture. Any test exercising queued bursts or
-// multiple parked commands must drive the genuine retained broker
-// evaluator (see world-entry-fifo-engine.test.ts), never this shim.
-// `stampCapture` throws fail-fast when more than one command is parked,
-// so a burst silently modeled under old one-command-per-capture batching
-// becomes a hard RED instead of a false GREEN.
+// SINGLE-COMMAND LIMITATION: this shim executes at most one command per
+// capture, whether it arrives on the retained external queue lane
+// (`QueueWorldCommand`) or the KWin capture-local `inlineCommands` lane,
+// and is NOT a model of production batch semantics. Production
+// (`WorldService` via `broker_world_eval`) drains ALL parked FIFO commands
+// followed by the inline array in one capture. Any test exercising queued
+// bursts or multi-command inline batches must drive the genuine retained
+// broker evaluator (see world-entry-fifo-engine.test.ts), never this shim.
+// `stampCapture` throws fail-fast when a capture would carry more than one
+// command (a parked burst, a multi-entry inline array, or a queued head
+// plus an inline entry), so a burst silently modeled under old
+// one-command-per-capture batching becomes a hard RED instead of a false
+// GREEN.
 //
 // The production broker owns one sequencing namespace plus the bound
 // response correlation; `world_eval` is a retained strict `WorldEngine`
@@ -21,21 +25,28 @@
 //   adapter lifetime verbatim (never a broker incarnation) and mints the
 //   serving generation; settings never reset the lifetime.
 //   DescribeWorld carries the v4 capture envelope
-//   (`{v,adapter,gen,source,sourceSeq,nativeInvalid,report}`): captures
-//   stamp the broker-owned sequencing namespace (`adapter` is the envelope's
-//   own producer lifetime, `gen` the serving generation, `obs`/`reqSeq` fresh
-//   per-capture sequences, `req` the capture source, `cmdSeq`/`command` the
-//   at-most-one drained head, `monotonicMs` the advancing dispatch clock)
-//   around the raw inner report with at most one queued command drained, and
-//   capture replies bind the source correlation, the native watermark, and
+//   (`{v,adapter,gen,source,sourceSeq,nativeInvalid,report}` with optional
+//   `inlineCommands`): captures stamp the broker-owned sequencing namespace
+//   (`adapter` is the envelope's own producer lifetime, `gen` the serving
+//   generation, `obs`/`reqSeq` fresh per-capture sequences, `req` the
+//   capture source, `cmdSeq`/`command` the at-most-one command,
+//   `monotonicMs` the advancing dispatch clock) around the raw inner report.
+//   The single command is either the drained external queue head or the one
+//   inline entry; the test seam executes it through the evaluator's own
+//   single-report command lane because `world_eval` has no broker in front.
+//   Capture replies bind the source correlation, the native watermark, and
 //   the dispatch clock; terminal command outcomes come from the real
-//   issuing `handle_report` `Vec<BatchSettlement>` via the test-only
-//   `DescribeWorldWithSettlements` evaluator method and settle per-command
-//   for requester-only `TakeCommandResult` (never fabricated or inferred).
-//   Queue/take answers are per-command correlated (monotonic global
-//   seq, one terminal settlement per filed command): pending only while
-//   nothing drained or unsettled, ready (possibly null) or failed once
-//   settled, never a stale last result reused. `gestureAssoc` and
+//   issuing `handle_report` dispositions via the test-only
+//   `DescribeWorldWithSettlements` evaluator method. A capture that carried
+//   `inlineCommands` binds one positional `inlineResults` row from those
+//   genuine dispositions: ready with the real typed result (null included),
+//   failed with the closed core refusal kind, or not-run for a pre-ready
+//   bootstrap or missing disposition (never invented or inferred).
+//   Queue work keeps its requester-only `TakeCommandResult` settlement:
+//   queue/take answers are per-command correlated (monotonic global seq,
+//   one terminal settlement per filed command): pending only while nothing
+//   drained or unsettled, ready (possibly null) or failed once settled,
+//   never a stale last result reused. `gestureAssoc` and
 //   `gestureSettledAssoc` stay null here (the seam strips `nativeGesture`
 //   and carries no broker gesture map; never a fabricated binding).
 //
@@ -147,6 +158,27 @@ export function parseRawEvalWithSettlements(line: string): RawEvalReplyWithSettl
     };
 }
 
+// Parsed outer `inlineCommands` of one producer capture envelope: the exact
+// v4 command objects in input order (empty when the field is absent). Null
+// and non-array input throw instead of reading as empty, matching the
+// broker's strict outer-envelope shape at the test seam.
+export function inlineCommandsOf(envelopePayload: string): Array<Record<string, unknown>> {
+    const envelope = JSON.parse(envelopePayload) as Record<string, unknown>;
+    const inline = envelope["inlineCommands"];
+    if (inline === undefined) {
+        return [];
+    }
+    if (!Array.isArray(inline)) {
+        throw new Error(`expected inlineCommands array, got ${JSON.stringify(inline)}`);
+    }
+    return inline.map((entry) => {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+            throw new Error(`expected inline command object, got ${JSON.stringify(entry)}`);
+        }
+        return entry as Record<string, unknown>;
+    });
+}
+
 interface TerminalSettlement {
     client: unknown;
     clientCmd: unknown;
@@ -168,16 +200,22 @@ export interface MiniBroker {
     // Pass one engine handshake reply through verbatim (the producer
     // adapter lifetime echoes back untouched). Records the serving gen.
     bindDiscovery(engineBootstrapReply: string): string;
-    // Stamp one capture envelope into the exact strict v4 report the sole
-    // broker would dispatch: the envelope's own producer adapter and
-    // serving generation, fresh broker sequences, the capture source, and
-    // the single parked command (throws when more than one command is
-    // parked: batch semantics require the genuine broker evaluator),
-    // with the capture-only lanes stripped.
+    // Stamp one capture envelope into the strict v4 report the sole broker
+    // would dispatch: the envelope's own producer adapter and serving
+    // generation, fresh broker sequences, the capture source, and the
+    // single command (a queued FIFO head or the lone inline entry; throws
+    // when the capture would carry more than one command because batch
+    // semantics require the genuine broker evaluator), with the
+    // capture-only lanes stripped. A single inline entry is executed
+    // through the evaluator's report command lane and later bound back to
+    // inlineResults by bindReply.
     stampCapture(envelopePayload: string): string;
     // Bind one core reply for the actuator lane: source/watermark/clock
-    // (no fabricated result lane). Correlates real issuing BatchSettlements
-    // by cmdSeq for the requester-only take lane.
+    // (no fabricated result lane). Correlates real issuing dispositions
+    // by cmdSeq for the requester-only take lane, and binds one positional
+    // `inlineResults` row for a capture that carried inlineCommands (ready
+    // with the real result, failed with the real kind, or not-run for a
+    // pre-ready bootstrap). Rejections carry no inlineResults.
     bindReply(coreReplyJson: string, envelopePayload: string, settlements: ReadonlyArray<RawEvalSettlement>): string;
     // File one queued command (FIFO). Replies queued with a fresh
     // per-command global seq; a re-filed (client, clientCmd) pair is a
@@ -204,6 +242,11 @@ export function createMiniBroker(): MiniBroker {
     const drained: Array<{ client: unknown; clientCmd: unknown; globalCmd: string }> = [];
     const settlements: TerminalSettlement[] = [];
     const filedGlobal = new Map<string, string>();
+    // Capture-local inline work by capture source: the stamped command
+    // sequence (the evaluator report's command lane) and its positional
+    // count. Binds into the capture reply's inlineResults and is never a
+    // queue entry or take result.
+    const inlineFlights = new Map<string, { cmdSeq: string; count: number }>();
     let lastResult: unknown = null;
     const queueKey = (client: unknown, clientCmd: unknown): string => `${String(client)}\u0000${String(clientCmd)}`;
     return {
@@ -243,21 +286,55 @@ export function createMiniBroker(): MiniBroker {
             delete inner["nativeGesture"];
             delete inner["cursorWindow"];
             delete inner["nativeInvalidWitness"];
-            obs = increment(obs);
-            reqSeq = increment(reqSeq);
-            clock = increment(clock);
+            // Strict outer inline shape: absent means commandless, an empty
+            // array preserves the commandless capture, and the test seam
+            // supports exactly one executable entry.
+            const inlineField = envelope["inlineCommands"];
+            let inlineCommand: Record<string, unknown> | null = null;
+            if (inlineField !== undefined) {
+                if (!Array.isArray(inlineField)) {
+                    throw new Error(`expected inlineCommands array, got ${JSON.stringify(inlineField)}`);
+                }
+                if (inlineField.length > 1) {
+                    throw new Error(`mini-broker supports single-inline-command captures only: ${String(inlineField.length)} inline commands; use the genuine broker_world_eval WorldService route for batch semantics`);
+                }
+                if (inlineField.length === 1) {
+                    const entry = inlineField[0];
+                    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+                        throw new Error(`expected inline command object, got ${JSON.stringify(entry)}`);
+                    }
+                    inlineCommand = entry as Record<string, unknown>;
+                }
+            }
             if (queued.length > 1) {
                 throw new Error(`mini-broker supports single-parked-command captures only: ${String(queued.length)} commands parked; use the genuine broker_world_eval WorldService route for batch semantics`);
             }
-            const next = queued.length > 0 ? (queued.shift() as { client: unknown; clientCmd: unknown; command: unknown; globalCmd: string }) : null;
-            const command = next?.command ?? null;
+            if (inlineCommand !== null && queued.length > 0) {
+                throw new Error("mini-broker supports one command per capture only: a queued head plus an inline entry requires the genuine broker_world_eval WorldService route for batch semantics");
+            }
+            obs = increment(obs);
+            reqSeq = increment(reqSeq);
+            clock = increment(clock);
+            let command: unknown = null;
             let cmdSeqValue: string | null = null;
-            if (command !== null && command !== undefined) {
+            if (inlineCommand !== null) {
+                // The evaluator seam has no broker, so the lone inline entry
+                // rides its report command lane; bindReply moves the real
+                // disposition back to the positional inlineResults row.
                 cmdSeq = increment(cmdSeq);
                 cmdSeqValue = cmdSeq;
-                const entry = { client: next?.client ?? null, clientCmd: next?.clientCmd ?? null, globalCmd: next?.globalCmd ?? "0" };
-                drained.push(entry);
-                settlements.push({ ...entry, cmdSeq: cmdSeqValue, result: null, failedKind: null, settled: false, collected: false });
+                command = inlineCommand;
+                inlineFlights.set(String(envelope["source"]), { cmdSeq: cmdSeqValue, count: 1 });
+            } else {
+                const next = queued.length > 0 ? (queued.shift() as { client: unknown; clientCmd: unknown; command: unknown; globalCmd: string }) : null;
+                command = next?.command ?? null;
+                if (command !== null && command !== undefined) {
+                    cmdSeq = increment(cmdSeq);
+                    cmdSeqValue = cmdSeq;
+                    const entry = { client: next?.client ?? null, clientCmd: next?.clientCmd ?? null, globalCmd: next?.globalCmd ?? "0" };
+                    drained.push(entry);
+                    settlements.push({ ...entry, cmdSeq: cmdSeqValue, result: null, failedKind: null, settled: false, collected: false });
+                }
             }
             return JSON.stringify({
                 v: 4,
@@ -275,8 +352,8 @@ export function createMiniBroker(): MiniBroker {
         bindReply(coreReplyJson: string, envelopePayload: string, batchSettlements: ReadonlyArray<RawEvalSettlement>): string {
             const envelope = JSON.parse(envelopePayload) as Record<string, unknown>;
             const core = JSON.parse(coreReplyJson) as Record<string, unknown>;
-            for (const raw of batchSettlements) {
-                const s = validateSettlementRow(raw);
+            const parsedSettlements = batchSettlements.map(validateSettlementRow);
+            for (const s of parsedSettlements) {
                 lastResult = s.result;
                 const target = settlements.find((entry) => !entry.settled && entry.cmdSeq === s.seq);
                 if (target === undefined) {
@@ -292,6 +369,36 @@ export function createMiniBroker(): MiniBroker {
                 }
                 target.settled = true;
             }
+            const source = String(envelope["source"]);
+            const inline = inlineFlights.get(source);
+            let inlineResults: Array<Record<string, unknown>> | undefined;
+            if (inline !== undefined) {
+                inlineFlights.delete(source);
+                // A whole-capture rejection returns its bounded refusal
+                // shape without inlineResults, exactly like the broker.
+                if (core["outcome"] !== "rejected") {
+                    const rows: Array<Record<string, unknown>> = [];
+                    let seq = inline.cmdSeq;
+                    for (let index = 0; index < inline.count; index += 1) {
+                        // A pre-ready bootstrap executes and retains nothing;
+                        // a missing disposition is the broker's not-run class.
+                        const settlement = core["ready"] === true
+                            ? parsedSettlements.find((entry) => entry.seq === seq)
+                            : undefined;
+                        if (settlement === undefined) {
+                            rows.push({ outcome: "not-run" });
+                        } else if (settlement.result !== null &&
+                            (settlement.result as Record<string, unknown>)["op"] === "rejected") {
+                            const kind = (settlement.result as Record<string, unknown>)["kind"] as string;
+                            rows.push({ outcome: "failed", kind, message: kind });
+                        } else {
+                            rows.push({ outcome: "ready", result: settlement.result });
+                        }
+                        seq = increment(seq);
+                    }
+                    inlineResults = rows;
+                }
+            }
             clock = increment(clock);
             return JSON.stringify({
                 ...core,
@@ -300,6 +407,7 @@ export function createMiniBroker(): MiniBroker {
                 source: envelope["source"],
                 nativeInvalid: envelope["nativeInvalid"],
                 clock,
+                ...(inlineResults === undefined ? {} : { inlineResults }),
             });
         },
         answerQueue(queuePayload: string): string {

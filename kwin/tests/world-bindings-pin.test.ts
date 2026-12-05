@@ -71,21 +71,6 @@ describe("world binding retention flags", () => {
             adapter: "test-adapter",
             callDbus: (_s, _p, _i, method, payload, callback) => {
                 calls.push({ method, payload, callback });
-                if (method === "QueueWorldCommand") {
-                    const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                    const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                    callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                        client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-                } else if (method === "TakeCommandResult") {
-                    const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                    const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                    const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                    if (stagedTake !== undefined) {
-                        delete (globalThis as Record<string, unknown>)["__takeResult"];
-                        callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                    } else {
-                        callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                    }                }
             },
             scheduleOnce: (delay, cb) => {
                 timers.push({ delay, cb });
@@ -177,20 +162,26 @@ describe("world binding retention flags", () => {
                 t.cb();
             }
         }
-        const sentQ = [...calls].reverse().find((c) => c.method === "QueueWorldCommand");
-        assert.ok(sentQ !== undefined);
-        const qbody = JSON.parse((sentQ as { payload: string }).payload) as Record<string, unknown>;
-        const command = qbody["command"] as Record<string, unknown>;
+        // The direction-only send rides the capture's inline batch, not a
+        // separate queue request; the inner report stays commandless.
+        const sent = [...calls].reverse().find((c) => c.method === "DescribeWorld");
+        assert.ok(sent !== undefined);
+        const body = JSON.parse(sent.payload) as Record<string, unknown>;
+        const commands = body["inlineCommands"];
+        assert.ok(Array.isArray(commands) && commands.length === 1, "send rides one inline command");
+        const command = (commands as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
         assert.equal(command["op"], "send-directional");
         // Bindings never ride the wire (adapter-owned snapshot only): the
         // inner report carries views, never a bindings key. Direction-only
         // intents name no workspace, so nothing pins.
-        const sent = [...calls].reverse().find((c) => c.method === "DescribeWorld");
-        assert.ok(sent !== undefined);
-        const body = JSON.parse((sent as { payload: string }).payload) as Record<string, unknown>;
         const inner = body["report"] as Record<string, unknown>;
         assert.ok(!("bindings" in inner), "bindings never ride the wire");
         assert.ok(!("command" in inner), "captures stay commandless");
+        assert.equal(
+            calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length,
+            0,
+            "no local queue or take lane exists",
+        );
         const bindings: Array<Record<string, unknown>> = [];
         void bindings;
         for (const b of bindings) {

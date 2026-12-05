@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { awaitQueueCount, deskById, discover, lastDescribeReply, makeHarness, winById, type FakeDesktop } from "./world-producer-harness";
+import { awaitDispatch, deskById, discover, inlineCommandRecords, lastDescribeReply, makeHarness, winById, type FakeDesktop } from "./world-producer-harness";
 
 it("KWin flag off keeps the requested mode and executes a core-degraded shared selection", async () => {
     const options = Object.freeze({ perOutputVirtualDesktops: false });
@@ -30,7 +30,8 @@ it("KWin flag off keeps the requested mode and executes a core-degraded shared s
         assert.equal(targetRows[0]?.["id"], targetRows[1]?.["id"], "both outputs share one logical workspace");
 
         h.handle.requestWorkspaceSelect(2);
-        await awaitQueueCount(h, "select-numbered", 1);
+        await awaitDispatch(h);
+        assert.equal(inlineCommandRecords(h, "select-numbered").length, 1, "one inline numbered selection dispatched");
         await h.flush();
         await h.settle();
         assert.deepEqual(h.viewWrites, [], "the coupled per-output setter must not be called");

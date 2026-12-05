@@ -26,7 +26,7 @@ import { describe, it } from "node:test";
 
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
 import type { WorldRosterPlan } from "../src/world-report";
-import { createMiniBroker, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
+import { createMiniBroker, inlineCommandsOf, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -217,8 +217,7 @@ interface Harness {
     readonly calls: CapturedCall[];
     readonly answered: Set<number>;
     readonly replies: Map<number, string>;
-    readonly takeReplies: string[];
-    readonly drainCapture: Map<unknown, number>;
+    readonly stampedCommandSeq: Map<number, string>;
     readonly timers: Array<{ delayMs: number; callback: () => void; cancelled: boolean; fired: boolean }>;
     readonly logs: string[];
     readonly geometryWrites: string[];
@@ -236,7 +235,7 @@ interface Harness {
     flushAll: () => Promise<void>;
     settle: () => Promise<void>;
     settleRounds: (rounds: number) => Promise<void>;
-    commandPayloads: (op: string) => Array<{ index: number; body: Record<string, unknown> }>;
+    commandPayloads: (op: string) => Array<{ index: number; command: Record<string, unknown> }>;
     stop: () => Promise<void>;
 }
 
@@ -344,8 +343,7 @@ async function makeHarness(moverX: number, soloTop = false): Promise<Harness> {
         calls: [],
         answered: new Set<number>(),
         replies: new Map<number, string>(),
-        takeReplies: [],
-        drainCapture: new Map<unknown, number>(),
+        stampedCommandSeq: new Map<number, string>(),
         timers: [],
         logs: [],
         geometryWrites,
@@ -375,17 +373,16 @@ async function makeHarness(moverX: number, soloTop = false): Promise<Harness> {
         },
         flush: async () => {
             const index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
-            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush to the real Engine");
-            // Mini-broker stamping: the envelope becomes the exact core
-            // report the sole broker would dispatch (own namespace plus at
-            // most one queued command), and the core reply returns bound
-            // with a nulled terminal result.
+            assert.ok(index >= 0, "expected a pending DescribeWorld dispatch to flush to the real Engine");
+            // Mini-broker stamping: the envelope becomes the strict core
+            // report the sole broker would dispatch (own namespace plus the
+            // at-most-one command), and the core reply returns bound with
+            // positional inline outcomes for any capture-local batch.
             const envelope = (harness.calls[index] as CapturedCall).payload;
-            const drainedBefore = harness.broker.drained.length;
             const stamped = harness.broker.stampCapture(envelope);
-            if (harness.broker.drained.length > drainedBefore) {
-                const drained = harness.broker.drained[harness.broker.drained.length - 1] as { clientCmd: unknown };
-                harness.drainCapture.set(drained.clientCmd, index);
+            const stampedBody = JSON.parse(stamped) as Record<string, unknown>;
+            if (stampedBody["command"] !== null && typeof stampedBody["cmdSeq"] === "string") {
+                harness.stampedCommandSeq.set(index, stampedBody["cmdSeq"]);
             }
             const { reply: coreReply, settlements } = parseRawEvalWithSettlements(await harness.bridge.send("DescribeWorldWithSettlements", stamped));
             const reply = harness.broker.bindReply(coreReply, envelope, settlements);
@@ -423,22 +420,25 @@ async function makeHarness(moverX: number, soloTop = false): Promise<Harness> {
             }
             throw new Error("settle did not converge");
         },
-        commandPayloads: (op: string): Array<{ index: number; body: Record<string, unknown> }> => {
-            // v4 command lane: presses file QueueWorldCommand (the broker
-            // drains at most one per capture); DescribeWorld envelopes
-            // carry no inline command.
-            const out: Array<{ index: number; body: Record<string, unknown> }> = [];
+        commandPayloads: (op: string): Array<{ index: number; command: Record<string, unknown> }> => {
+            // Capture-local command lane: every press rides the next
+            // DescribeWorld envelope's inlineCommands array, so the call
+            // index is the draining capture.
+            const out: Array<{ index: number; command: Record<string, unknown> }> = [];
             harness.calls.forEach((call, index) => {
-                if (call.method !== "QueueWorldCommand") {
+                if (call.method !== "DescribeWorld") {
                     return;
                 }
+                let commands: Array<Record<string, unknown>>;
                 try {
-                    const body = JSON.parse(call.payload) as Record<string, unknown>;
-                    if ((body["command"] as Record<string, unknown> | null)?.["op"] === op) {
-                        out.push({ index, body });
-                    }
+                    commands = inlineCommandsOf(call.payload);
                 } catch {
                     return;
+                }
+                for (const command of commands) {
+                    if (command["op"] === op) {
+                        out.push({ index, command });
+                    }
                 }
             });
             return out;
@@ -575,19 +575,10 @@ async function makeHarness(moverX: number, soloTop = false): Promise<Harness> {
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback): void => {
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
-            const callIndex = harness.calls.length;
             harness.calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(harness.broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                const takeReply = harness.broker.answerTake(payload);
-                harness.replies.set(callIndex, takeReply);
-                harness.takeReplies.push(takeReply);
-                callback(takeReply);
-            }
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer = { delayMs, callback, cancelled: false, fired: false };
@@ -660,12 +651,21 @@ async function discover(h: Harness): Promise<string> {
     return gen;
 }
 
-function lastTakeResult(h: Harness): Record<string, unknown> {
-    const readys = h.takeReplies
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .filter((r) => r["outcome"] === "ready");
-    assert.ok(readys.length > 0, "at least one ready take result");
-    return (readys[readys.length - 1] as Record<string, unknown>)["result"] as Record<string, unknown>;
+function readyInlineResults(h: Harness): Array<Record<string, unknown>> {
+    const results: Array<Record<string, unknown>> = [];
+    for (const raw of h.replies.values()) {
+        const reply = JSON.parse(raw) as Record<string, unknown>;
+        const rows = reply["inlineResults"];
+        if (!Array.isArray(rows)) {
+            continue;
+        }
+        for (const row of rows as Array<Record<string, unknown>>) {
+            if (row["outcome"] === "ready" && row["result"] !== null && typeof row["result"] === "object") {
+                results.push(row["result"] as Record<string, unknown>);
+            }
+        }
+    }
+    return results;
 }
 
 function frameOf(win: FakeWindow): { x: number; y: number; w: number; h: number } {
@@ -817,15 +817,16 @@ describe("world split-edge selection through the production entry (real Engine)"
             await h.settle();
             const moves = h.commandPayloads("move-directional");
             assert.equal(moves.length, 1, "exactly one direction-only move dispatch, never replayed");
-            const cmd = (moves[0] as { body: Record<string, unknown> }).body["command"] as Record<string, unknown>;
+            const move = moves[0];
+            assert.ok(move !== undefined);
+            const cmd = move.command;
             assert.equal(cmd["op"], "move-directional");
             assert.equal(cmd["direction"], "down");
             assert.deepEqual(Object.keys(cmd).sort(), ["direction", "op", "sameAxis", "win"], "command carries no endpoint or cross flag");
-            // v4: the filed move drains through a capture; the draining
-            // capture's bound reply carries the plan.
-            const captureIndex = h.drainCapture.get((moves[0] as { body: Record<string, unknown> }).body["clientCmd"]);
-            assert.ok(captureIndex !== undefined, "the core drained the move");
-            const reply = JSON.parse(h.replies.get(captureIndex as number) as string) as Record<string, unknown>;
+            // The capture-local move rides its own capture, whose bound
+            // reply carries the plan and positional inline outcome.
+            const captureIndex = move.index;
+            const reply = JSON.parse(h.replies.get(captureIndex) as string) as Record<string, unknown>;
             assert.notEqual(reply["outcome"], "rejected", `real Engine plans the cross, got ${JSON.stringify(reply).slice(0, 160)}`);
             // The real Engine selects the mover-ranked target and retains
             // one identity-pinned window transfer (existing send
@@ -883,13 +884,14 @@ describe("world split-edge selection through the production entry (real Engine)"
             await h.settle();
             const sends = h.commandPayloads("send-directional");
             assert.equal(sends.length, 1, "exactly one direction-only send dispatch, never replayed");
-            const cmd = sends[0]?.body["command"] as Record<string, unknown>;
+            const send = sends[0];
+            assert.ok(send !== undefined);
+            const cmd = send.command;
             assert.equal(cmd["follow"], true);
             assert.equal(cmd["direction"], "down");
             assert.deepEqual(Object.keys(cmd).sort(), ["direction", "follow", "op", "win"], "send carries no endpoint");
-            const captureIndex = h.drainCapture.get((sends[0] as { body: Record<string, unknown> }).body["clientCmd"]);
-            assert.ok(captureIndex !== undefined, "the core drained the send");
-            const reply = JSON.parse(h.replies.get(captureIndex as number) as string) as Record<string, unknown>;
+            const captureIndex = send.index;
+            const reply = JSON.parse(h.replies.get(captureIndex) as string) as Record<string, unknown>;
             assert.notEqual(reply["outcome"], "rejected", "real Engine plans the send");
             assert.equal((reply["transfers"] as Array<Record<string, unknown>>).find((row) => row["win"] === "w-move")?.["ws"],
                 baseline.targetLogical, "send targets the destination's logical current");
@@ -954,15 +956,24 @@ describe("world split-edge selection through the production entry (real Engine)"
             await h.settle();
             const migrates = h.commandPayloads("migrate-directional");
             assert.equal(migrates.length, 1, "exactly one direction-only migrate dispatch, never replayed");
-            const cmd = migrates[0]?.body["command"] as Record<string, unknown>;
+            const migrate = migrates[0];
+            assert.ok(migrate !== undefined);
+            const cmd = migrate.command;
             // v4: direction only; legacy from/ws keys refuse as unknown fields.
             assert.deepEqual(Object.keys(cmd).sort(), ["direction", "op"], "migrate names direction only, never the target");
             assert.equal(cmd["direction"], "down");
-            const captureIndex = h.drainCapture.get((migrates[0] as { body: Record<string, unknown> }).body["clientCmd"]);
-            assert.ok(captureIndex !== undefined, "the core drained the migrate");
-            // v4: terminal results ride the take lane (requester-only), never
-            // the capture reply.
-            const result = lastTakeResult(h);
+            const captureIndex = migrate.index;
+            // The terminal result settles positionally on the issuing
+            // capture reply; inline work has no take lane.
+            const issuingRaw = h.replies.get(captureIndex);
+            assert.ok(issuingRaw !== undefined);
+            const issuing = JSON.parse(issuingRaw) as Record<string, unknown>;
+            assert.notEqual(issuing["outcome"], "rejected");
+            assert.ok(issuing["rosterPlan"], "the issuing reply authorizes a shared-roster plan");
+            const issuingOutcomes = issuing["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(issuingOutcomes.length, 1, "the issuing capture settles exactly one inline position");
+            assert.equal(issuingOutcomes[0]?.["outcome"], "ready", "the migration outcome is ready, never failed");
+            const result = issuingOutcomes[0]?.["result"] as Record<string, unknown>;
             assert.equal(result["op"], "migrate-workspace", "real Engine resolves the migration");
             assert.equal(result["targetOut"], "out-bottom-right", "largest edge wins independent of the mover");
             assert.equal(result["sourceOut"], "out-top", "source names the active output");
@@ -974,22 +985,16 @@ describe("world split-edge selection through the production entry (real Engine)"
                 ["w-move", "w-stay"],
                 "the whole workspace migrates together",
             );
-            const queued = h.broker.drained.filter((entry) => entry.clientCmd === migrates[0]?.body["clientCmd"]);
-            assert.equal(queued.length, 1, "the broker drains the originating command once");
-            const readyTakes = h.takeReplies.map((raw) => JSON.parse(raw) as Record<string, unknown>)
-                .filter((take) => take["outcome"] === "ready");
-            assert.deepEqual(readyTakes.map((take) => take["globalCmd"]), [queued[0]?.globalCmd],
-                "only the issuing command produces a terminal take");
-            const issuingRaw = h.replies.get(captureIndex);
-            assert.ok(issuingRaw !== undefined);
-            const issuing = JSON.parse(issuingRaw) as Record<string, unknown>;
-            assert.notEqual(issuing["outcome"], "rejected");
-            assert.ok(issuing["rosterPlan"], "the issuing reply authorizes a shared-roster plan");
+            const issuingCommandSeq = h.stampedCommandSeq.get(captureIndex);
+            assert.ok(issuingCommandSeq !== undefined, "the inline command carries the executed sequence");
+            const readyResults = readyInlineResults(h);
+            assert.deepEqual(readyResults.map((row) => row["op"]), ["migrate-workspace"],
+                "only the issuing command produces a terminal result");
             const transfers = issuing["transfers"] as Array<Record<string, unknown>>;
             const migrations = transfers.filter((t) => t["kind"] === "migration");
             assert.equal(migrations.length, 1, "the command retains exactly one workspace migration");
             const migration = migrations[0];
-            assert.equal(migration?.["cmdSeq"], queued[0]?.globalCmd, "migration retains the issuing command sequence");
+            assert.equal(migration?.["cmdSeq"], issuingCommandSeq, "migration retains the issuing command sequence");
             assert.equal(migration?.["out"], "out-bottom-right");
             assert.equal(migration?.["ws"], migratedLogical);
 
@@ -1024,7 +1029,7 @@ describe("world split-edge selection through the production entry (real Engine)"
             const refills = transfers.filter((t) => t["kind"] === "view" && t["parent"] === migration?.["op"]);
             assert.equal(refills.length, 1, "the issuing reply retains exactly one paired refill");
             const refill = refills[0];
-            assert.equal(refill?.["cmdSeq"], queued[0]?.globalCmd, "refill has the same command provenance");
+            assert.equal(refill?.["cmdSeq"], issuingCommandSeq, "refill has the same command provenance");
             assert.equal(refill?.["out"], "out-top");
             const refillLogical = refill?.["ws"] as string;
             assert.ok(refillLogical && refillLogical !== migratedLogical, "refill excludes the migrated logical");
@@ -1056,8 +1061,7 @@ describe("world split-edge selection through the production entry (real Engine)"
             assert.deepEqual(writeCounts(), writes, "a fresh settled observation does not replay native writes");
             assert.deepEqual(nativeOrder(), order, "settled observation does not mutate the roster");
             assert.equal(h.commandPayloads("migrate-directional").length, 1, "no migrate replay after settlement");
-            assert.equal(h.takeReplies.map((raw) => JSON.parse(raw) as Record<string, unknown>)
-                .filter((take) => take["outcome"] === "ready").length, 1, "no terminal take replay after settlement");
+            assert.equal(readyInlineResults(h).length, 1, "no terminal inline outcome replay after settlement");
         } finally {
             await h.stop();
         }
@@ -1077,32 +1081,22 @@ describe("world split-edge selection through the production entry (real Engine)"
             await h.settle();
             const focuses = h.commandPayloads("focus-directional");
             assert.equal(focuses.length, 1, "exactly one direction-only focus dispatch");
-            const focusCapture = h.drainCapture.get((focuses[0] as { body: Record<string, unknown> }).body["clientCmd"]);
-            assert.ok(focusCapture !== undefined, "the core drained the focus");
-            const focusReply = JSON.parse(h.replies.get(focusCapture as number) as string) as Record<string, unknown>;
+            const focus = focuses[0];
+            assert.ok(focus !== undefined);
+            const focusCapture = focus.index;
+            const focusReply = JSON.parse(h.replies.get(focusCapture) as string) as Record<string, unknown>;
             // v4 semantic refusal: the capture reply stays accepted with the
-            // command unconsumed; the typed refusal rides the requester-only
-            // take lane (plus the broker record), never top-level
+            // command unconsumed; the typed refusal rides the capture-local
+            // positional outcome (plus the broker record), never top-level
             // outcome/kind keys.
             assert.equal(focusReply["consumed"], false, "refused focus consumes no command");
             assert.equal("result" in focusReply, false, "actuator-lane result stays omitted");
             assert.deepEqual(h.broker.lastResult, { op: "rejected", kind: "operation-refused" }, "core records the typed semantic refusal");
-            const focusBody = (focuses[0] as { body: Record<string, unknown> }).body;
-            const focusTakes = h.calls
-                .map((call, index) => ({ call, index }))
-                .filter(({ call }) => {
-                    if (call.method !== "TakeCommandResult") {
-                        return false;
-                    }
-                    const req = JSON.parse(call.payload) as Record<string, unknown>;
-                    return req["client"] === focusBody["client"] && req["clientCmd"] === focusBody["clientCmd"];
-                })
-                .map(({ index }) => JSON.parse(h.replies.get(index) as string) as Record<string, unknown>)
-                .filter((r) => r["outcome"] !== "pending");
-            assert.equal(focusTakes.length, 1, "exactly one terminal take reply for the refused focus command");
-            const focusTake = focusTakes[0] as Record<string, unknown>;
-            assert.equal(focusTake["outcome"], "failed", "correlated take lane settles failed");
-            assert.equal(focusTake["kind"], "operation-refused", "refusal kind stays the closed token");
+            const focusOutcomes = focusReply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(focusOutcomes.length, 1, "exactly one positional outcome for the refused focus command");
+            assert.equal(focusOutcomes[0]?.["outcome"], "failed", "the focus inline outcome settles failed");
+            assert.equal(focusOutcomes[0]?.["kind"], "operation-refused", "refusal kind stays the closed token");
+            assert.equal(focusOutcomes[0]?.["message"], "operation-refused", "refusal message mirrors the closed kind");
             const active = h.workspace["activeWindow"] as FakeWindow;
             assert.equal(active.output.name, "out-top", "focus never leaves the source output");
             assert.equal(h.outputWrites.length - baseline.outputWrites, 0, "focus writes no output transfer");
@@ -1121,9 +1115,10 @@ describe("world split-edge selection through the production entry (real Engine)"
             await h.settle();
             assert.equal(h.commandPayloads("move-directional").length, 1, "move dispatches once after the catchup");
             assert.equal(h.mover.output.name, "out-top", "two-tile move stays local on the same edge");
-            const localCapture = h.drainCapture.get(((h.commandPayloads("move-directional")[0] as { body: Record<string, unknown> }).body)["clientCmd"]);
-            assert.ok(localCapture !== undefined, "the core drained the local move");
-            const localReply = JSON.parse(h.replies.get(localCapture as number) as string) as Record<string, unknown>;
+            const localMove = h.commandPayloads("move-directional")[0];
+            assert.ok(localMove !== undefined);
+            const localCapture = localMove.index;
+            const localReply = JSON.parse(h.replies.get(localCapture) as string) as Record<string, unknown>;
             assert.equal((localReply["transfers"] as Array<unknown>).length, 0, "local R1-R3 move retains no transfer");
             // v4: the executed local move carries an explicit follow-focus
             // grant for the mover (already focused) on the retained
@@ -1155,9 +1150,9 @@ describe("world split-edge selection through the production entry (real Engine)"
             assert.equal(h.commandPayloads("send-directional").length, 1, "send dispatched once");
             assert.equal(h.pendingTransfers.length, 1, "native transfer initiated exactly once");
             assert.equal(h.mover.output.name, "out-top", "output still lagging");
-            const sendCapture = h.drainCapture.get(h.commandPayloads("send-directional")[0]?.body["clientCmd"]);
+            const sendCapture = h.commandPayloads("send-directional")[0];
             assert.ok(sendCapture !== undefined, "the deferred send drained");
-            const sendReply = JSON.parse(h.replies.get(sendCapture) as string) as Record<string, unknown>;
+            const sendReply = JSON.parse(h.replies.get(sendCapture.index) as string) as Record<string, unknown>;
             assert.equal((sendReply["transfers"] as Array<Record<string, unknown>>).find((row) => row["win"] === "w-move")?.["ws"],
                 baseline.targetLogical, "the deferred send pins the target logical even before output arrival");
             assert.deepEqual(
@@ -1209,9 +1204,9 @@ describe("world split-edge selection through the production entry (real Engine)"
             assert.equal(h.commandPayloads("move-directional").length, 1, "move dispatched once");
             assert.equal(h.pendingTransfers.length, 1, "native transfer initiated exactly once");
             assert.equal(h.mover.output.name, "out-top", "output still lagging");
-            const moveCapture = h.drainCapture.get(h.commandPayloads("move-directional")[0]?.body["clientCmd"]);
+            const moveCapture = h.commandPayloads("move-directional")[0];
             assert.ok(moveCapture !== undefined, "the deferred move drained");
-            const moveReply = JSON.parse(h.replies.get(moveCapture) as string) as Record<string, unknown>;
+            const moveReply = JSON.parse(h.replies.get(moveCapture.index) as string) as Record<string, unknown>;
             assert.equal((moveReply["transfers"] as Array<Record<string, unknown>>).find((row) => row["win"] === "w-move")?.["ws"],
                 baseline.targetLogical, "the deferred move pins the target logical even before output arrival");
             assert.deepEqual(
@@ -1294,8 +1289,10 @@ describe("world split-edge selection through the production entry (real Engine)"
             await h.flushAll();
             const moves = h.commandPayloads("move-directional");
             assert.equal(moves.length, 1, "refused command still dispatches once for the core verdict");
-            const refusedCapture = h.drainCapture.get((moves[0] as { body: Record<string, unknown> }).body["clientCmd"]);
-            assert.ok(refusedCapture !== undefined, "the core drained the refused move");
+            const refusedMove = moves[0];
+            assert.ok(refusedMove !== undefined, "the refused move has its capture");
+            const refusedReply = h.replies.get(refusedMove.index);
+            assert.ok(refusedReply !== undefined, "the core answered the refused move capture");
             assert.equal(h.mover.output.name, "out-top", "no output transfer on refusal");
             for (const win of h.wins) {
                 assert.deepEqual({ ...win.frameGeometry }, framesBefore.get(win.internalId), `no geometry write on ${win.internalId}`);

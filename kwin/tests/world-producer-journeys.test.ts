@@ -8,7 +8,7 @@
 // preimage seam (`withNativePreimage`, default off): real core replies drive
 // every expectation through `appliedMatchesReply`, never assumed geometry. Covers: newcomer admission reflow onto a tiled row, close
 // survivor reflow, float on/off with retained placement round-trip,
-// maximize on/off through the native setter with exact takes and drain
+// maximize on/off through the native setter with exact inline outcomes and drain
 // targets, fullscreen on/off with the exitable native flag, stacked
 // fullscreen-over-maximize with maximize retained beneath on exit, unfloat
 // onto fresh admission after a sibling close, sticky on/off through the
@@ -33,7 +33,7 @@
 // additionally opts into the opaque-intent seam (`withIntentStore`,
 // production `floatIntent: true`) with harness-retained snapshots so the
 // restart sees the records the first run wrote, as the Planner service
-// persists them in production. Core replies, the take lane and
+// persists them in production. Core replies, inline outcomes and
 // the native setters stay genuine. Included in `npm test`.
 
 import assert from "node:assert/strict";
@@ -42,18 +42,20 @@ import { describe, it } from "node:test";
 import {
     appliedMatchesReply,
     appliedMatchesReplyNormalized,
+    awaitDescribeFrom,
     awaitDispatch,
-    awaitQueueCount,
     describeCount,
     describeEnvelopeAt,
     deskById,
     discover,
     frameOf,
+    inlineCommandRecords,
+    inlineOutcomes,
+    inlineReadys,
     lastDescribeReply,
     makeHarness,
     normalizedFrameOf,
     replyFrames,
-    takeReadys,
     truthfulClientFor,
     winById,
     type FakeDesktop,
@@ -160,10 +162,6 @@ function attachWindow(
     return win;
 }
 
-function takeAll(h: Harness): Array<Record<string, unknown>> {
-    return h.takeReplies.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-}
-
 // Native-state row lookup on a DescribeWorld reply: each window row carries
 // at most one row per state property (`maximized`, `fullscreen`).
 function stateRow(reply: Record<string, unknown>, win: string, property: string): Record<string, unknown> {
@@ -253,31 +251,34 @@ describe("world genuine-producer admission, close, float and refusal journeys", 
             await h.settle();
             const tiledBefore = new Map(h.wins.map((w) => [w.internalId, { ...frameOf(w) }]));
             const writesBeforeFloat = h.geometryWrites.length;
-            // Float-on through the production callback. The queue filing
-            // settles first; only then does the batch capture dispatch (same
-            // pump as the fifo engine tests: settle alone never suffices).
+            // Float-on through the production callback: the press parks in
+            // the entry, then its capture dispatches with the inline command.
             h.handle.requestFloat();
-            await awaitQueueCount(h, "toggle-float", 1);
-            const filed = h.commandPayloads("toggle-float");
-            assert.equal(filed.length, 1, "float files exactly once");
+            await awaitDispatch(h);
+            const filed = inlineCommandRecords(h, "toggle-float");
+            assert.equal(filed.length, 1, "float sends exactly one inline command");
             assert.deepEqual(
-                (filed[0]?.body["command"] as Record<string, unknown>)["win"],
+                (filed[0]?.command as Record<string, unknown>)["win"],
                 { currentFocus: true },
                 "float keeps the explicit execution-time marker",
             );
             // Float-on carries no intent-time rect. With no retained placement,
             // core uses the tiled subject's execution-time observed frame.
             assert.equal(
-                (filed[0]?.body["command"] as Record<string, unknown>)["rect"],
+                (filed[0]?.command as Record<string, unknown>)["rect"],
                 null,
                 "float-on carries no rect",
             );
             await h.flush();
             h.runTimers();
             await h.settle();
-            const floatTakes = takeReadys(h);
-            assert.equal(floatTakes.length, 1, "float settles its own take");
-            assert.equal(floatTakes[0]?.["globalCmd"], "1", "float take rides sequence 1");
+            const floatTakes = inlineReadys(h);
+            assert.equal(floatTakes.length, 1, "float settles its own inline outcome");
+            assert.deepEqual(
+                [floatTakes[0]?.["capture"], floatTakes[0]?.["position"]],
+                [filed[0]?.index, filed[0]?.position],
+                "float outcome is positional on the capture that carried the command",
+            );
             const floatResult = floatTakes[0]?.["result"] as Record<string, unknown>;
             assert.equal(floatResult["op"], "toggle-float", "float take carries the toggle result");
             const floatReply = lastDescribeReply(h);
@@ -303,20 +304,24 @@ describe("world genuine-producer admission, close, float and refusal journeys", 
             // live float frame, and the member re-tiles per the real reply.
             h.activeRef = winById(h, "win-a");
             h.handle.requestFloat();
-            await awaitQueueCount(h, "toggle-float", 2);
-            const filed2 = h.commandPayloads("toggle-float");
-            assert.equal(filed2.length, 2, "unfloat files exactly once more");
+            await awaitDispatch(h);
+            const filed2 = inlineCommandRecords(h, "toggle-float");
+            assert.equal(filed2.length, 2, "unfloat sends exactly one more inline command");
             assert.deepEqual(
-                (filed2[1]?.body["command"] as Record<string, unknown>)["rect"],
+                (filed2[1]?.command as Record<string, unknown>)["rect"],
                 [floatFrame.x, floatFrame.y, floatFrame.w, floatFrame.h],
                 "unfloat carries the live float frame",
             );
             await h.flush();
             h.runTimers();
             await h.settle();
-            const allTakes = takeReadys(h);
-            assert.equal(allTakes.length, 2, "both legs settle their own takes");
-            assert.deepEqual(allTakes.map((t) => t["globalCmd"]), ["1", "2"], "takes ride fresh sequences 1/2");
+            const allTakes = inlineReadys(h);
+            assert.equal(allTakes.length, 2, "both legs settle their own inline outcomes");
+            assert.deepEqual(
+                allTakes.map((t) => [t["capture"], t["position"]]),
+                filed2.map((f) => [f.index, f.position]),
+                "each outcome is positional on the capture that carried its command",
+            );
             const unfloatReply = lastDescribeReply(h);
             const unfloatRows = unfloatReply["windows"] as Array<Record<string, unknown>>;
             assert.ok(unfloatRows.every((w) => w["floating"] === false), "unfloat returns the member to tile");
@@ -338,11 +343,11 @@ describe("world genuine-producer admission, close, float and refusal journeys", 
             const nativeBefore = h.wins.map((w) => ({ ...frameOf(w) }));
             const n0 = describeCount(h);
             h.handle.requestMove("left");
-            await awaitQueueCount(h, "move-directional", 1);
-            const moves = h.commandPayloads("move-directional");
-            assert.equal(moves.length, 1, "singleton move files");
+            await awaitDispatch(h);
+            const moves = inlineCommandRecords(h, "move-directional");
+            assert.equal(moves.length, 1, "singleton move sends one inline command");
             assert.deepEqual(
-                (moves[0]?.body["command"] as Record<string, unknown>)["win"],
+                (moves[0]?.command as Record<string, unknown>)["win"],
                 { currentFocus: true },
                 "move keeps the explicit execution-time marker",
             );
@@ -354,12 +359,15 @@ describe("world genuine-producer admission, close, float and refusal journeys", 
             // The cheapest determinate refusal: a singleton tiled member has
             // no neighbor (directional.rs SingleRootLeaf), the session
             // refuses PlannerNoop (session/ops/move.rs), and the real core
-            // reports failed/operation-refused on the take lane (never the
-            // keyboard-resize internal `unchanged`): natives untouched.
-            const takes = takeAll(h);
-            assert.equal(takes.length, 1, "refusal settles exactly one terminal");
-            assert.equal(takes[0]?.["outcome"], "failed", "singleton move settles failed, never ready");
-            assert.equal(takes[0]?.["kind"], "operation-refused", "real core reports operation-refused");
+            // reports failed/operation-refused positionally on the capture
+            // (never the keyboard-resize internal `unchanged`): natives
+            // untouched.
+            const outcomes = inlineOutcomes(h);
+            assert.equal(outcomes.length, 1, "refusal settles exactly one positional outcome");
+            assert.equal(outcomes[0]?.capture, moves[0]?.index, "refusal rides the capture that carried the command");
+            assert.equal(outcomes[0]?.position, moves[0]?.position, "refusal position matches the command position");
+            assert.equal(outcomes[0]?.outcome, "failed", "singleton move settles failed, never ready");
+            assert.equal(outcomes[0]?.kind, "operation-refused", "real core reports operation-refused");
             assert.deepEqual(
                 h.wins.map((w) => ({ ...frameOf(w) })),
                 nativeBefore,
@@ -400,7 +408,7 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
     // `fullScreen` / `onAllDesktops` native setters, so the harness opts into the
     // adapter-side preimage seam (`withNativePreimage`): synchronous
     // empty-seed / stored acks with v1 exact keys, mirroring the
-    // fullscreen-float-toggle fixture. Core replies, the take lane and the
+    // fullscreen-float-toggle fixture. Core replies, inline outcomes and the
     // native setters stay genuine. The drain capture (the DescribeWorld that
     // drains the filed batch) is the authoritative observation of a settled
     // state target: its row reads `{auth:"controlled", reason:""}`.
@@ -421,11 +429,11 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             const framesBefore = replyFrames(lastDescribeReply(h));
             // Max-on leg through the production callback.
             h.handle.requestMaximize();
-            await awaitQueueCount(h, "toggle-maximize", 1);
-            const filed = h.commandPayloads("toggle-maximize");
-            assert.equal(filed.length, 1, "maximize files exactly once");
+            await awaitDispatch(h);
+            const filed = inlineCommandRecords(h, "toggle-maximize");
+            assert.equal(filed.length, 1, "maximize sends exactly one inline command");
             assert.deepEqual(
-                (filed[0]?.body["command"] as Record<string, unknown>)["win"],
+                (filed[0]?.command as Record<string, unknown>)["win"],
                 { currentFocus: true },
                 "maximize keeps the explicit execution-time marker",
             );
@@ -441,9 +449,13 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             assert.deepEqual(replyFrames(drain).get("win-b"), framesBefore.get("win-b"), "maximize-on keeps the survivor frame");
             h.runTimers();
             await h.settle();
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 1, "maximize settles its own take");
-            assert.equal(takes[0]?.["globalCmd"], "1", "maximize take rides sequence 1");
+            const takes = inlineReadys(h);
+            assert.equal(takes.length, 1, "maximize settles its own inline outcome");
+            assert.deepEqual(
+                [takes[0]?.["capture"], takes[0]?.["position"]],
+                [filed[0]?.index, filed[0]?.position],
+                "maximize outcome is positional on the capture that carried the command",
+            );
             assert.deepEqual(
                 takes[0]?.["result"],
                 { op: "maximize", win: "win-a", maximized: true, clearFullscreen: false, wasMaximized: false },
@@ -461,8 +473,9 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             // Max-off leg: a later press (after the apply flight settles;
             // pressing mid-flight fences `world-apply-in-flight`).
             h.handle.requestMaximize();
-            await awaitQueueCount(h, "toggle-maximize", 2);
-            assert.equal(h.commandPayloads("toggle-maximize").length, 2, "maximize-off files exactly once more");
+            await awaitDispatch(h);
+            const filed2 = inlineCommandRecords(h, "toggle-maximize");
+            assert.equal(filed2.length, 2, "maximize-off sends exactly one more inline command");
             const drainIndex2 = await h.flush();
             const drain2 = JSON.parse(h.replies.get(drainIndex2) as string) as Record<string, unknown>;
             assert.deepEqual(
@@ -473,9 +486,13 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             appliedMatchesReply(h, drain2);
             h.runTimers();
             await h.settle();
-            const takes2 = takeReadys(h);
-            assert.equal(takes2.length, 2, "both legs settle their own takes");
-            assert.deepEqual(takes2.map((t) => t["globalCmd"]), ["1", "2"], "takes ride fresh sequences 1/2");
+            const takes2 = inlineReadys(h);
+            assert.equal(takes2.length, 2, "both legs settle their own inline outcomes");
+            assert.deepEqual(
+                takes2.map((t) => [t["capture"], t["position"]]),
+                filed2.map((f) => [f.index, f.position]),
+                "each maximize outcome is positional on the capture that carried its command",
+            );
             assert.deepEqual(
                 takes2[1]?.["result"],
                 { op: "maximize", win: "win-a", maximized: false, clearFullscreen: false, wasMaximized: true },
@@ -508,11 +525,11 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             const geoBefore = h.geometryWrites.length;
             // Fullscreen-on leg through the production callback.
             h.handle.requestFullscreen();
-            await awaitQueueCount(h, "toggle-fullscreen", 1);
-            const filed = h.commandPayloads("toggle-fullscreen");
-            assert.equal(filed.length, 1, "fullscreen files exactly once");
+            await awaitDispatch(h);
+            const filed = inlineCommandRecords(h, "toggle-fullscreen");
+            assert.equal(filed.length, 1, "fullscreen sends exactly one inline command");
             assert.deepEqual(
-                (filed[0]?.body["command"] as Record<string, unknown>)["win"],
+                (filed[0]?.command as Record<string, unknown>)["win"],
                 { currentFocus: true },
                 "fullscreen keeps the explicit execution-time marker",
             );
@@ -526,12 +543,16 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             appliedMatchesReply(h, drain);
             h.runTimers();
             await h.settle();
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 1, "fullscreen settles its own take");
-            assert.equal(takes[0]?.["globalCmd"], "1", "fullscreen take rides sequence 1");
-            // Fullscreen takes resolve a null result (the snapshot IS the
+            const takes = inlineReadys(h);
+            assert.equal(takes.length, 1, "fullscreen settles its own inline outcome");
+            assert.deepEqual(
+                [takes[0]?.["capture"], takes[0]?.["position"]],
+                [filed[0]?.index, filed[0]?.position],
+                "fullscreen outcome is positional on the capture that carried the command",
+            );
+            // Fullscreen outcomes resolve a null result (the snapshot IS the
             // result); there is no shaped toggle result as maximize carries.
-            assert.equal(takes[0]?.["result"], null, "fullscreen take resolves a null result");
+            assert.equal(takes[0]?.["result"], null, "fullscreen outcome resolves a null result");
             assert.equal(winById(h, "win-a").fullScreen, true, "fullscreen-on sets the native flag");
             assert.equal(h.geometryWrites.length, geoBefore, "fullscreen-on pauses geometry writes to the subject");
             assert.deepEqual(
@@ -542,8 +563,9 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             appliedMatchesReply(h, lastDescribeReply(h));
             // Fullscreen-off leg exits through the exitable native flag.
             h.handle.requestFullscreen();
-            await awaitQueueCount(h, "toggle-fullscreen", 2);
-            assert.equal(h.commandPayloads("toggle-fullscreen").length, 2, "fullscreen-off files exactly once more");
+            await awaitDispatch(h);
+            const filed2 = inlineCommandRecords(h, "toggle-fullscreen");
+            assert.equal(filed2.length, 2, "fullscreen-off sends exactly one more inline command");
             const drainIndex2 = await h.flush();
             const drain2 = JSON.parse(h.replies.get(drainIndex2) as string) as Record<string, unknown>;
             assert.deepEqual(
@@ -554,10 +576,14 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             appliedMatchesReply(h, drain2);
             h.runTimers();
             await h.settle();
-            const takes2 = takeReadys(h);
-            assert.equal(takes2.length, 2, "both legs settle their own takes");
-            assert.deepEqual(takes2.map((t) => t["globalCmd"]), ["1", "2"], "takes ride fresh sequences 1/2");
-            assert.equal(takes2[1]?.["result"], null, "fullscreen-off take resolves null");
+            const takes2 = inlineReadys(h);
+            assert.equal(takes2.length, 2, "both legs settle their own inline outcomes");
+            assert.deepEqual(
+                takes2.map((t) => [t["capture"], t["position"]]),
+                filed2.map((f) => [f.index, f.position]),
+                "each fullscreen outcome is positional on the capture that carried its command",
+            );
+            assert.equal(takes2[1]?.["result"], null, "fullscreen-off outcome resolves null");
             assert.equal(winById(h, "win-a").fullScreen, false, "fullscreen-off clears the native flag");
             assert.deepEqual(replyFrames(lastDescribeReply(h)).get("win-a"), framesBefore.get("win-a"), "exit restores the exact tiled frame");
             assert.deepEqual(replyFrames(lastDescribeReply(h)).get("win-b"), framesBefore.get("win-b"), "exit keeps the survivor frame");
@@ -575,7 +601,7 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             const allocBefore = replyFrames(lastDescribeReply(h));
             // Maximize-on leg first.
             h.handle.requestMaximize();
-            await awaitQueueCount(h, "toggle-maximize", 1);
+            await awaitDispatch(h);
             await h.flush();
             h.runTimers();
             await h.settle();
@@ -585,7 +611,7 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             // overlay), so no further native maximize write lands.
             const writesAfterMax = [...h.nativeStateWrites];
             h.handle.requestFullscreen();
-            await awaitQueueCount(h, "toggle-fullscreen", 1);
+            await awaitDispatch(h);
             const fsIndex = await h.flush();
             const fsDrain = JSON.parse(h.replies.get(fsIndex) as string) as Record<string, unknown>;
             assert.deepEqual(
@@ -601,14 +627,22 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             appliedMatchesReply(h, fsDrain);
             h.runTimers();
             await h.settle();
-            assert.deepEqual(takeReadys(h).map((t) => t["globalCmd"]), ["1", "2"], "both commands settle their own takes");
+            const maxCmd = inlineCommandRecords(h, "toggle-maximize");
+            const fsCmd = inlineCommandRecords(h, "toggle-fullscreen");
+            assert.equal(maxCmd.length, 1, "maximize sent one inline command");
+            assert.equal(fsCmd.length, 1, "fullscreen sent one inline command");
+            assert.deepEqual(
+                inlineReadys(h).map((t) => [t["capture"], t["position"]]),
+                [[maxCmd[0]?.index, maxCmd[0]?.position], [fsCmd[0]?.index, fsCmd[0]?.position]],
+                "both commands settle positionally on their own captures",
+            );
             assert.equal(winById(h, "win-a").fullScreen, true, "fullscreen-on sets the native flag");
             assert.equal(winById(h, "win-a").maximizeMode, 3, "fullscreen entry keeps maximizeMode 3");
             assert.deepEqual(h.nativeStateWrites, writesAfterMax, "fullscreen entry issues no unmaximize");
             // Fullscreen-off retains the maximize overlay beneath: no extra
             // maximize write, mode stays 3, allocation frames restored.
             h.handle.requestFullscreen();
-            await awaitQueueCount(h, "toggle-fullscreen", 2);
+            await awaitDispatch(h);
             const offIndex = await h.flush();
             const offDrain = JSON.parse(h.replies.get(offIndex) as string) as Record<string, unknown>;
             assert.deepEqual(
@@ -624,8 +658,18 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             appliedMatchesReply(h, offDrain);
             h.runTimers();
             await h.settle();
-            assert.deepEqual(takeReadys(h).map((t) => t["globalCmd"]), ["1", "2", "3"], "all three commands settle their own takes");
-            assert.equal(takeReadys(h)[2]?.["result"], null, "fullscreen-off take resolves null");
+            const fsCommands = inlineCommandRecords(h, "toggle-fullscreen");
+            assert.equal(fsCommands.length, 2, "fullscreen sent two inline commands");
+            assert.deepEqual(
+                inlineReadys(h).map((t) => [t["capture"], t["position"]]),
+                [
+                    [maxCmd[0]?.index, maxCmd[0]?.position],
+                    [fsCommands[0]?.index, fsCommands[0]?.position],
+                    [fsCommands[1]?.index, fsCommands[1]?.position],
+                ],
+                "all three commands settle positionally on their own captures",
+            );
+            assert.equal(inlineReadys(h)[2]?.["result"], null, "fullscreen-off outcome resolves null");
             assert.equal(winById(h, "win-a").fullScreen, false, "fullscreen-off clears the native flag");
             assert.equal(winById(h, "win-a").maximizeMode, 3, "fullscreen exit retains maximizeMode 3");
             assert.deepEqual(h.nativeStateWrites, writesAfterMax, "fullscreen exit issues no extra maximize write");
@@ -646,7 +690,7 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             // Float win-a, then close win-c: the tiled survivors refill the
             // row while win-a keeps its retained float placement.
             h.handle.requestFloat();
-            await awaitQueueCount(h, "toggle-float", 1);
+            await awaitDispatch(h);
             await h.flush();
             h.runTimers();
             await h.settle();
@@ -663,14 +707,14 @@ describe("world genuine-producer maximize and fullscreen journeys", () => {
             // slot once that slot no longer exists on the live roster.
             h.activeRef = winById(h, "win-a");
             h.handle.requestFloat();
-            await awaitQueueCount(h, "toggle-float", 2);
-            const filed = h.commandPayloads("toggle-float");
+            await awaitDispatch(h);
+            const filed = inlineCommandRecords(h, "toggle-float");
             assert.equal(filed.length, 2, "unfloat files exactly once more");
             const unfloatIndex = await h.flush();
             const unfloatDrain = JSON.parse(h.replies.get(unfloatIndex) as string) as Record<string, unknown>;
             h.runTimers();
             await h.settle();
-            const allTakes = takeReadys(h);
+            const allTakes = inlineReadys(h);
             assert.equal(allTakes.length, 2, "both legs settle their own takes");
             const unfloatReply = lastDescribeReply(h);
             const unfloatRows = unfloatReply["windows"] as Array<Record<string, unknown>>;
@@ -697,7 +741,7 @@ describe("world genuine-producer sticky journeys", () => {
     // `Window::setOnAllDesktops`). Tiled-origin sticky floats first
     // (window-state decision), so the subject leaves the row and the
     // survivor refills; sticky-off is fresh ordinary admission per
-    // REQ-FLT-01, never old-slot restoration. Takes resolve a null result
+    // REQ-FLT-01, never old-slot restoration. Inline outcomes resolve a null result
     // (core `command_result` is None for native sticky transitions; only
     // the state target carries the verdict). Drain-capture assertion rule
     // from the maximize/fullscreen legs above applies unchanged.
@@ -709,11 +753,11 @@ describe("world genuine-producer sticky journeys", () => {
             const framesBefore = replyFrames(lastDescribeReply(h));
             // Sticky-on through the production callback.
             h.handle.requestSticky();
-            await awaitQueueCount(h, "toggle-sticky", 1);
-            const filed = h.commandPayloads("toggle-sticky");
-            assert.equal(filed.length, 1, "sticky files exactly once");
+            await awaitDispatch(h);
+            const filed = inlineCommandRecords(h, "toggle-sticky");
+            assert.equal(filed.length, 1, "sticky sends exactly one inline command");
             assert.deepEqual(
-                (filed[0]?.body["command"] as Record<string, unknown>)["win"],
+                (filed[0]?.command as Record<string, unknown>)["win"],
                 { currentFocus: true },
                 "sticky keeps the explicit execution-time marker",
             );
@@ -730,10 +774,14 @@ describe("world genuine-producer sticky journeys", () => {
             assert.equal(stickyRows.find((w) => w["win"] === "win-b")?.["floating"], false, "survivor stays tiled");
             h.runTimers();
             await h.settle();
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 1, "sticky settles its own take");
-            assert.equal(takes[0]?.["globalCmd"], "1", "sticky take rides sequence 1");
-            assert.equal(takes[0]?.["result"], null, "sticky take resolves a null result");
+            const takes = inlineReadys(h);
+            assert.equal(takes.length, 1, "sticky settles its own inline outcome");
+            assert.deepEqual(
+                [takes[0]?.["capture"], takes[0]?.["position"]],
+                [filed[0]?.index, filed[0]?.position],
+                "sticky outcome is positional on the capture that carried the command",
+            );
+            assert.equal(takes[0]?.["result"], null, "sticky outcome resolves a null result");
             assert.deepEqual(h.nativeStateWrites, ["win-a@onAllDesktops:true"], "sticky-on writes onAllDesktops(true) once");
             assert.equal(winById(h, "win-a").onAllDesktops, true, "sticky-on sets the native flag");
             assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), [], "sticky-on empties the native desktop list");
@@ -752,8 +800,9 @@ describe("world genuine-producer sticky journeys", () => {
             assert.deepEqual(frameOf(winById(h, "win-b")), { x: 8, y: 8, w: 1904, h: 384 }, "lone survivor refills the full row");
             // Sticky-off leg returns the subject to tile via fresh admission.
             h.handle.requestSticky();
-            await awaitQueueCount(h, "toggle-sticky", 2);
-            assert.equal(h.commandPayloads("toggle-sticky").length, 2, "sticky-off files exactly once more");
+            await awaitDispatch(h);
+            const filed2 = inlineCommandRecords(h, "toggle-sticky");
+            assert.equal(filed2.length, 2, "sticky-off sends exactly one more inline command");
             const drainIndex2 = await h.flush();
             const drain2 = JSON.parse(h.replies.get(drainIndex2) as string) as Record<string, unknown>;
             assert.deepEqual(
@@ -764,10 +813,14 @@ describe("world genuine-producer sticky journeys", () => {
             appliedMatchesReply(h, drain2);
             h.runTimers();
             await h.settle();
-            const takes2 = takeReadys(h);
-            assert.equal(takes2.length, 2, "both legs settle their own takes");
-            assert.deepEqual(takes2.map((t) => t["globalCmd"]), ["1", "2"], "takes ride fresh sequences 1/2");
-            assert.ok(takes2.every((t) => t["result"] === null), "takes resolve null results");
+            const takes2 = inlineReadys(h);
+            assert.equal(takes2.length, 2, "both legs settle their own inline outcomes");
+            assert.deepEqual(
+                takes2.map((t) => [t["capture"], t["position"]]),
+                filed2.map((f) => [f.index, f.position]),
+                "each sticky outcome is positional on the capture that carried its command",
+            );
+            assert.ok(takes2.every((t) => t["result"] === null), "outcomes resolve null results");
             assert.deepEqual(
                 h.nativeStateWrites,
                 ["win-a@onAllDesktops:true", "win-a@onAllDesktops:false"],
@@ -808,19 +861,24 @@ describe("world genuine-producer sticky journeys", () => {
             await h.settle();
             const framesBefore = replyFrames(lastDescribeReply(h));
             h.handle.requestSticky();
-            await awaitQueueCount(h, "toggle-sticky", 1);
+            await awaitDispatch(h);
+            const firstSticky = inlineCommandRecords(h, "toggle-sticky");
             await h.flush();
             h.runTimers();
             await h.settle();
             assert.equal(winById(h, "win-a").onAllDesktops, true, "sticky-on sets the native flag");
-            assert.equal(takeReadys(h).length, 1, "sticky-on settles its own take");
+            assert.deepEqual(
+                [inlineReadys(h)[0]?.["capture"], inlineReadys(h)[0]?.["position"]],
+                [firstSticky[0]?.index, firstSticky[0]?.position],
+                "sticky-on outcome is positional on its capture",
+            );
             // The durability lanes carry the run across the restart: one
             // opaque intent row (sticky save) plus native preimage
             // originals, exactly what production persists Planner-side.
             assert.equal(h.intentRetained.length, 1, "sticky-on persists one opaque intent row");
             assert.equal(h.intentRetained[0]?.win, "win-a", "intent row names the subject");
             assert.ok(h.preimageRetained.length > 0, "sticky-on persists native preimage originals");
-            const takesBefore = takeReadys(h).length;
+            const takesBefore = inlineReadys(h).length;
             // Orderly stop then a fresh entry on the SAME fake surface and
             // bridge: the broker resets core on the new handshake (same as
             // a fresh broker process), so only native facts plus the
@@ -848,11 +906,12 @@ describe("world genuine-producer sticky journeys", () => {
                 { auth: "hold", cmdSeq: null, property: "sticky", reason: "unreadable", value: true },
                 "revived capture restores the sticky target as parked Hold",
             );
-            assert.equal(takeReadys(h).length, takesBefore, "restart mints no takes without a new command");
+            assert.equal(inlineReadys(h).length, takesBefore, "restart mints no takes without a new command");
             // Sticky-off after restart honors the saved tiled prior: fresh
             // admission onto the two base allocations in either order.
             h.handle.requestSticky();
-            await awaitQueueCount(h, "toggle-sticky", 2);
+            await awaitDispatch(h);
+            const offCommands = inlineCommandRecords(h, "toggle-sticky");
             const offIndex = await h.flush();
             const offDrain = JSON.parse(h.replies.get(offIndex) as string) as Record<string, unknown>;
             assert.deepEqual(
@@ -863,9 +922,14 @@ describe("world genuine-producer sticky journeys", () => {
             appliedMatchesReply(h, offDrain);
             h.runTimers();
             await h.settle();
-            const takesAfter = takeReadys(h).slice(takesBefore);
-            assert.equal(takesAfter.length, 1, "sticky-off settles its own take");
-            assert.equal(takesAfter[0]?.["result"], null, "sticky-off take resolves a null result");
+            const takesAfter = inlineReadys(h).slice(takesBefore);
+            assert.equal(takesAfter.length, 1, "sticky-off settles its own inline outcome");
+            assert.deepEqual(
+                [takesAfter[0]?.["capture"], takesAfter[0]?.["position"]],
+                [offCommands[1]?.index, offCommands[1]?.position],
+                "sticky-off outcome is positional on the capture that carried the command",
+            );
+            assert.equal(takesAfter[0]?.["result"], null, "sticky-off outcome resolves a null result");
             assert.equal(winById(h, "win-a").onAllDesktops, false, "sticky-off clears the native flag");
             assert.deepEqual(
                 winById(h, "win-a").desktops.map((d) => d.id),
@@ -889,8 +953,8 @@ describe("world genuine-producer workspace selection journeys", () => {
     // surface comes from the harness `desktops` option (default stays one
     // native); windows re-home through the live `desktops` setter before
     // discovery. Pump order per leg is the fifo-established
-    // `awaitQueueCount` -> `flush`/`awaitDispatch` -> `runTimers` ->
-    // `settle`; expectations come from the selection contract
+    // `awaitDispatch` -> `flush`/`runTimers` -> `settle`; expectations come
+    // from the selection contract
     // (`crates/tiler-core/src/world_selection.rs`, `selection_terminal`),
     // the focusless-completion decision and the v4-phase2 selection
     // evidence, never from first-run output.
@@ -925,11 +989,11 @@ describe("world genuine-producer workspace selection journeys", () => {
             // cell in native order; the command stays neutral (`out: null`)
             // for cursor-first output resolution.
             h.handle.requestWorkspaceSelect(2);
-            await awaitQueueCount(h, "select-numbered", 1);
-            const filed = h.commandPayloads("select-numbered");
-            assert.equal(filed.length, 1, "selection files exactly once");
+            await awaitDispatch(h);
+            const filed = inlineCommandRecords(h, "select-numbered");
+            assert.equal(filed.length, 1, "selection sends exactly one inline command");
             assert.deepEqual(
-                filed[0]?.body["command"],
+                filed[0]?.command,
                 { op: "select-numbered", out: null, index: 2 },
                 "selection carries the neutral cursor-first numbered command",
             );
@@ -956,10 +1020,14 @@ describe("world genuine-producer workspace selection journeys", () => {
             await h.settle();
             assert.deepEqual(h.viewWrites, ["out->ws2"], "native current moves to the target exactly once");
             assert.equal(nativeCurrent(h), "ws2", "native current reads back the target");
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 1, "selection settles its own take");
-            assert.equal(takes[0]?.["globalCmd"], "1", "take rides sequence 1");
-            assert.equal(takes[0]?.["result"], null, "take resolves null: queue/take is report-result delivery, not a switch receipt");
+            const takes = inlineReadys(h);
+            assert.equal(takes.length, 1, "selection settles its own inline outcome");
+            assert.deepEqual(
+                [takes[0]?.["capture"], takes[0]?.["position"]],
+                [filed[0]?.index, filed[0]?.position],
+                "selection outcome is positional on the capture that carried the command",
+            );
+            assert.equal(takes[0]?.["result"], null, "selection outcome resolves null: the capture publication is delivery, not a switch receipt");
             const reply = lastDescribeReply(h);
             assert.equal("result" in reply, false, "actuator lane never carries the selection terminal");
             // No shown/arrival witness: the own selector echo is not new
@@ -1006,11 +1074,11 @@ describe("world genuine-producer workspace selection journeys", () => {
             await discover(h);
             await h.settle();
             h.handle.requestWorkspaceSelect(2);
-            await awaitQueueCount(h, "select-numbered", 1);
-            const filed = h.commandPayloads("select-numbered");
-            assert.equal(filed.length, 1, "selection files exactly once");
+            await awaitDispatch(h);
+            const filed = inlineCommandRecords(h, "select-numbered");
+            assert.equal(filed.length, 1, "selection sends exactly one inline command");
             assert.deepEqual(
-                filed[0]?.body["command"],
+                filed[0]?.command,
                 { op: "select-numbered", out: null, index: 2 },
                 "selection carries the neutral cursor-first numbered command",
             );
@@ -1019,10 +1087,14 @@ describe("world genuine-producer workspace selection journeys", () => {
             await h.settle();
             assert.deepEqual(h.viewWrites, ["out->ws2"], "native current moves to the empty target exactly once");
             assert.equal(nativeCurrent(h), "ws2", "native current reads back the empty target");
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 1, "selection settles its own take");
-            assert.equal(takes[0]?.["globalCmd"], "1", "take rides sequence 1");
-            assert.equal(takes[0]?.["result"], null, "take resolves null: queue/take is report-result delivery, not a switch receipt");
+            const takes = inlineReadys(h);
+            assert.equal(takes.length, 1, "selection settles its own inline outcome");
+            assert.deepEqual(
+                [takes[0]?.["capture"], takes[0]?.["position"]],
+                [filed[0]?.index, filed[0]?.position],
+                "selection outcome is positional on the capture that carried the command",
+            );
+            assert.equal(takes[0]?.["result"], null, "selection outcome resolves null: the capture publication is delivery, not a switch receipt");
             const reply = lastDescribeReply(h);
             assert.equal("result" in reply, false, "actuator lane never carries the selection terminal");
             // Focusless completion (workspaces decision): no required focus
@@ -1064,15 +1136,29 @@ describe("world genuine-producer workspace selection journeys", () => {
         try {
             await discover(h);
             await h.settle();
-            // Both presses file before any capture dispatches (filing is
-            // synchronous; the dispatch gate waits for every parked filing
-            // to settle), so one capture drains both commands in order and
-            // the second select supersedes the first open binding.
+            // Stage the rapid pair behind a normal commandless observation:
+            // while that predecessor owns the wire both presses park without
+            // arming a timer, so one later capture carries both inline
+            // commands in press order and the second select supersedes the
+            // first open binding.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the predecessor is a normal commandless observation");
+            const n0 = describeCount(h);
             h.handle.requestWorkspaceSelect(2);
-            await awaitQueueCount(h, "select-numbered", 1);
             h.handle.requestWorkspaceSelect(1);
-            await awaitQueueCount(h, "select-numbered", 2);
-            assert.equal(h.commandPayloads("select-numbered").length, 2, "both presses file through the production route");
+            assert.equal(describeCount(h), n0, "both presses stay parked behind the commandless flight");
+            assert.equal(inlineCommandRecords(h, "select-numbered").length, 0,
+                "no selection reached the wire before the predecessor settles");
+            await h.flushAt(commandless);
+            const dispatch = await awaitDescribeFrom(h, commandless + 1);
+            assert.equal(describeCount(h), n0 + 1, "one capture carries the whole rapid batch");
+            const filed = inlineCommandRecords(h, "select-numbered");
+            assert.equal(filed.length, 2, "both presses ride the production inline route");
+            assert.deepEqual(filed.map((f) => f.index), [dispatch, dispatch], "both commands ride the one draining capture");
+            assert.deepEqual(filed.map((f) => f.position), [0, 1], "commands retain press order on the capture");
+            assert.deepEqual(filed.map((f) => f.command["index"]), [2, 1], "the second select supersedes the first");
             await h.flush();
             h.runTimers();
             await h.settle();
@@ -1082,10 +1168,14 @@ describe("world genuine-producer workspace selection journeys", () => {
             // with a net-no-op view no native write lands at all.
             assert.deepEqual(h.viewWrites, [], "superseded selection issues no native view write");
             assert.equal(nativeCurrent(h), "ws1", "native current never leaves the origin");
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 2, "both commands settle their own takes");
-            assert.deepEqual(takes.map((t) => t["globalCmd"]), ["1", "2"], "takes ride fresh sequences 1/2");
-            assert.ok(takes.every((t) => t["result"] === null), "takes resolve null, never a switch receipt");
+            const takes = inlineReadys(h);
+            assert.equal(takes.length, 2, "both commands settle their own inline outcomes");
+            assert.deepEqual(
+                takes.map((t) => [t["capture"], t["position"]]),
+                filed.map((f) => [f.index, f.position]),
+                "both outcomes are positional on the one capture that carried the commands",
+            );
+            assert.ok(takes.every((t) => t["result"] === null), "outcomes resolve null, never a switch receipt");
             const reply = lastDescribeReply(h);
             assert.equal("result" in reply, false, "actuator lane never carries a terminal");
             assert.deepEqual(reply["switchSettled"], [], "superseded open parent emits no terminal");

@@ -1,23 +1,21 @@
-// Production entry consumption of correlated Rust results: the accepted
-// capture plus the requester-only take lane drive the actual entry request
-// path. Take-lane terminal results never paint (requester-only, not
-// renderer authority): a drag-preview result with no gesture paints
-// nothing and a preview result with a live gesture paints nothing through
-// the take lane either. Painting belongs to the read-only presentation
-// subscriber (Stage 5): the broker ReadWorldPresentation projection paints
-// accepted core shapes (border, underlay, drop preview) through the
-// native effect, with generation, request, and transport fencing. A
-// migration result moves every member and follows the views without
-// repeats.
+// Production entry consumption of correlated Rust results through the
+// capture-local inline lane: positional `inlineResults` settle the one
+// inline command batch bound to the accepted capture. Command results
+// never paint (the requester-only take lane is retired): painting belongs
+// to the read-only presentation subscriber (Stage 5), whose
+// ReadWorldPresentation projection paints accepted core shapes (border,
+// underlay, drop preview) through the native effect with generation,
+// request, and transport fencing. A typed roster plan moves every member
+// and follows the views without repeats; an inline migration result alone
+// grants no native authority.
 //
 // Synthetic strict-v4 receipts; scripted obs/rev are independent of nativeInvalid.
-// A valid drag-preview result replaces the retired active-group take shape.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { startWorldAdapterEntry } from "../src/world-entry";
+import { startWorldAdapterEntry, type WorldEntryHandle } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply, type WorldRosterPlan } from "../src/world-report";
-import { DISABLED_PRESENTATION } from "./world-wire-harness";
+import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 interface FakeDesktop {
     id: string;
@@ -84,8 +82,10 @@ function makeWindow(id: string, out: { name: string }, ws: FakeDesktop): FakeWin
     return win;
 }
 
+type TestCommand = "previous" | "float" | "migrate" | false;
+
 interface Harness {
-    handle: ReturnType<typeof startWorldAdapterEntry>;
+    handle: WorldEntryHandle | null;
     calls: Array<{ method: string; payload: string; callback: (reply: unknown) => void }>;
     timers: Array<{ delay: number; cb: () => void }>;
     renders: Array<{ method: string; args: ReadonlyArray<unknown> }>;
@@ -93,7 +93,7 @@ interface Harness {
     currents: Map<string, string>;
     viewWrites: string[];
     runTimers: () => void;
-    replyNext: (mutate?: (body: Record<string, unknown>) => void, fileCommand?: boolean) => void;
+    replyNext: (mutate?: (body: Record<string, unknown>) => void, command?: TestCommand) => void;
 }
 
 function setup(wins: FakeWindow[], currents: Map<string, string>, floatIntent = false): Harness {
@@ -168,21 +168,7 @@ function setup(wins: FakeWindow[], currents: Map<string, string>, floatIntent = 
                 callback(JSON.stringify({
                     v: 2, correlation_id: writeBody["correlation_id"], outcome: "stored", stored: records.length,
                 }));
-            } else if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }            }
+            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -227,21 +213,30 @@ function setup(wins: FakeWindow[], currents: Map<string, string>, floatIntent = 
             }
         }
     };
-    const replyNext = (mutate?: (body: Record<string, unknown>) => void, fileCommand = true): void => {
-        // File a benign command so the drained capture collects its
-        // terminal result requester-only via TakeCommandResult, then flush
-        // the debounce so the queue files and the fresh capture dispatches.
-        if (fileCommand) {
+    const replyNext = (mutate?: (body: Record<string, unknown>) => void, command: TestCommand = "previous"): void => {
+        // File one command: the first idle press dispatches the capture
+        // synchronously with its inline batch; later presses park.
+        if (command === "previous") {
             handle?.requestWorkspacePrevious();
+        } else if (command === "float") {
+            handle?.requestFloat();
+        } else if (command === "migrate") {
+            handle?.requestWorkspaceMigrate("right");
         }
         runTimers();
         const last = [...calls].reverse().find((c) => c.method === "DescribeWorld");
         assert.ok(last !== undefined);
-        const envelope = JSON.parse((last as { payload: string }).payload) as Record<string, unknown>;
-        takeRev.n += 1;
+        const envelope = JSON.parse(last.payload) as Record<string, unknown>;
+        const inline = envelope["inlineCommands"];
+        assert.ok(inline === undefined || Array.isArray(inline), "capture inline batch is positional");
+        const commands: ReadonlyArray<unknown> = Array.isArray(inline) ? inline : [];
+        if (command !== false) {
+            assert.ok(commands.length >= 1, "the filed command rides the capture-local inline batch");
+        }
+        replyRev.n += 1;
         const accept: Record<string, unknown> = {
             v: 4, adapter: "test-adapter", gen: "gen-1",
-            req: envelope["source"], obs: String(takeRev.n), rev: String(takeRev.n),
+            req: envelope["source"], obs: String(replyRev.n), rev: String(replyRev.n),
             ready: true, consumed: false,
             source: envelope["source"], nativeInvalid: envelope["nativeInvalid"], clock: "1",
             gestureSettled: null, gestureAssoc: null, gestureSettledAssoc: null,
@@ -256,20 +251,18 @@ function setup(wins: FakeWindow[], currents: Map<string, string>, floatIntent = 
             windows: [tiledRow("win-a"), tiledRow("win-b")],
             transfers: [], dragPreview: null,
         };
+        // Positional binding: one outcome per inline command. Tests that
+        // need typed results replace this default in `mutate`.
+        if (commands.length > 0) {
+            accept["inlineResults"] = commands.map(() => ({ outcome: "ready", result: null }));
+        }
         if (mutate !== undefined) {
             mutate(accept);
-        }
-        // The terminal result rides the take lane, never the capture.
-        // A mutate callback may stage one per reply via `takeResult`;
-        // otherwise a previously staged result stands.
-        if ("takeResult" in accept) {
-            (globalThis as Record<string, unknown>)["__takeResult"] = accept["takeResult"];
-            delete accept["takeResult"];
         }
         const text = JSON.stringify(accept);
         const parsed = parseWorldReply(text);
         assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
-        (last as { callback: (reply: unknown) => void }).callback(text);
+        last.callback(text);
     };
     return { handle, calls, timers, renders, sentToOutput, currents, viewWrites, runTimers, replyNext };
 }
@@ -385,70 +378,42 @@ function gestureBody(over: Record<string, unknown>): Record<string, unknown> {
     };
 }
 
-// Take-revision counter: every staged accept must advance the revision or
-// the freshness gate holds it as stale.
-const takeRev = { n: 10 };
+// Reply-revision counter: every accepted capture must advance the revision
+// or the freshness gate holds it as stale.
+const replyRev = { n: 10 };
 
-const TAKE_RESULTS: Record<string, Record<string, unknown>> = {
-    "migrate": {
-        "op": "migrate-workspace",
-        "direction": "right",
-        "sourceOut": "out-a",
-        "sourceWs": "ws-1",
-        "targetOut": "out-b",
-        "targetWs": "ws-1",
-        "members": [
-            "win-a", "win-c"
-        ],
-        "floats": 0
-    },
-    // The retired active-group take shape has no v4 contract: the
-    // take-lane-never-paints invariant stages a valid drag-preview
-    // result instead (requester-only, never renderer authority).
-    "preview": {
-        "op": "drag-preview",
-        "rev": "1",
-        "domainOut": "out",
-        "domainWs": "ws",
-        "sourceOut": "out",
-        "sourceWs": "ws",
-        "rect": [
-            4,
-            4,
-            392,
-            592
-        ],
-        "hover": {
-            "domainOut": "out",
-            "domainWs": "ws",
-            "leaf": "leaf-win-a",
-            "win": "win-a",
-            "rev": "1",
-            "prior": null,
-            "priorOut": "out",
-            "priorWs": "ws"
-        },
-        "win": "win-b"
-    }
+// One valid v4 migrate-workspace terminal, bound positionally to the
+// inline migration command that produced it.
+const MIGRATE_RESULT: Record<string, unknown> = {
+    op: "migrate-workspace",
+    direction: "right",
+    sourceOut: "out-a",
+    sourceWs: "ws-1",
+    targetOut: "out-b",
+    targetWs: "ws-1",
+    members: ["win-a", "win-c"],
+    floats: 0,
 };
 
-function stageTake(name: string): void {
-    (globalThis as Record<string, unknown>)["__takeResult"] = TAKE_RESULTS[name];
-}
-
 describe("world command result entry", () => {
-    it("renders nothing for a preview result with no gesture in flight", () => {
+    it("renders nothing for a command result with no gesture in flight", () => {
         const out = { name: "out" };
         const ws = { id: "ws" };
         const h = setup([makeWindow("win-a", out, ws), makeWindow("win-b", out, ws)], new Map([["out", "ws"]]));
         discover(h);
-        stageTake("preview");
-        h.replyNext();
+        h.replyNext((accept) => {
+            accept["inlineResults"] = [{
+                outcome: "ready",
+                result: { op: "toggle-float", win: "win-a", rect: [4, 4, 392, 592] },
+            }];
+        }, "float");
         assert.ok(!h.renders.some((r) => r.method === "SetDragTargetPreview"), "no gesture means no overlay");
+        assert.ok(!h.calls.some((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult"),
+            "no local queue or take lane exists");
         h.handle?.stop();
     });
 
-    it("paints accepted core shapes through the subscriber, never take results", () => {
+    it("paints accepted core shapes through the subscriber, never command results", () => {
         (globalThis as Record<string, unknown>)["__logs"] = [];
         const out = { name: "out" };
         const ws = { id: "ws" };
@@ -460,7 +425,6 @@ describe("world command result entry", () => {
         answerEffectFacts(h);
         acceptAppearanceSettings(h);
         answerGesture(h, gestureBody({}));
-        stageTake("preview");
         h.replyNext((accept) => {
             accept["gestureAssoc"] = { instance: "gesture-1", serial: "1", coreId: "1" };
         });
@@ -538,15 +502,15 @@ describe("world command result entry", () => {
         // fences it too.
         assert.equal(payload["coveredInstance"], "effect-1");
         assert.equal(payload["coveredInvalid"], "0");
-        // The staged take-lane preview result never paints beside the
-        // subscriber: no legacy forwarding methods survive.
+        // The inline command result never paints beside the subscriber:
+        // no legacy forwarding methods survive.
         assert.ok(!h.renders.some((r) => r.method === "SetGroupHighlight"), "no legacy group forwarding");
         assert.ok(!h.renders.some((r) => r.method === "ClearGroupHighlight"), "no legacy group clear");
         assert.ok(!h.renders.some((r) => r.method === "SetDragTargetPreview"), "no legacy drag overlay");
         h.handle?.stop();
     });
 
-    it("migrates every member and follows both views once under the typed roster plan, not the take result", () => {
+    it("migrates every member and follows both views once under the typed roster plan, not the inline terminal", () => {
         const outA = { name: "out-a" };
         const outB = { name: "out-b" };
         const wa1 = { id: "wa1" };
@@ -554,7 +518,6 @@ describe("world command result entry", () => {
         const wins = [makeWindow("win-a", outA, wa1), makeWindow("win-b", outB, wb1), makeWindow("win-c", outA, wa1)];
         const h = setup(wins, new Map([["out-a", "wa1"], ["out-b", "wb1"]]));
         discover(h);
-        stageTake("migrate");
         const desired = (accept: Record<string, unknown>): void => {
             accept["workspaces"] = [
                 { id: "ws-1", out: "out-b", bind: "wa1", scope: { kind: "workspace", out: "out-b", ws: "ws-1" }, order: 0, mode: "tiled", exist: true, hold: "" },
@@ -572,12 +535,16 @@ describe("world command result entry", () => {
                 { scope: { kind: "workspace", out: "out-b", ws: "ws-1" }, auth: "controlled", reason: "" },
             ];
         };
-        h.replyNext(desired);
-        assert.ok(h.calls.some((c) => c.method === "TakeCommandResult"), "requester-only migration result was collected");
-        assert.deepEqual(h.sentToOutput, [], "terminal result grants no native member authority");
-        assert.deepEqual(h.viewWrites, [], "terminal result grants no native view authority");
+        h.replyNext((accept) => {
+            desired(accept);
+            accept["inlineResults"] = [{ outcome: "ready", result: MIGRATE_RESULT }];
+        }, "migrate");
+        assert.ok(!h.calls.some((c) => c.method === "TakeCommandResult" || c.method === "QueueWorldCommand"),
+            "the migrated terminal arrives on the inline lane, never a local take/queue");
+        assert.deepEqual(h.sentToOutput, [], "an inline terminal grants no native member authority");
+        assert.deepEqual(h.viewWrites, [], "an inline terminal grants no native view authority");
 
-        const rev = String(takeRev.n + 1);
+        const rev = String(replyRev.n + 1);
         const waSlot = { kind: "existing", native: "wa1" } as const;
         const wbSlot = { kind: "existing", native: "wb1" } as const;
         const plan: WorldRosterPlan = {
@@ -661,43 +628,45 @@ describe("world command result entry", () => {
         // core intentWrite persists the opaque float membership.
         const { x, y, width, height } = wins[0]!.frameGeometry;
         const floatFrame: [number, number, number, number] = [x, y, width, height];
-        (globalThis as Record<string, unknown>)["__takeResult"] = { op: "toggle-float", win: "win-a", rect: floatFrame };
         h.replyNext((accept) => {
+            accept["inlineResults"] = [{
+                outcome: "ready",
+                result: { op: "toggle-float", win: "win-a", rect: floatFrame },
+            }];
             accept["windows"] = [
                 { ...tiledRow("win-a", floatFrame), alloc: null, frame_auth: "untouched", member_auth: "untouched", floating: true },
                 tiledRow("win-b"),
             ];
             accept["intentDesired"] = [{ win: "win-a", data: "{\"v\":1,\"float\":true,\"stickyPrior\":null}" }];
-        });
+        }, "float");
         const floatWrites = h.calls.filter((c) => c.method === "WriteFloatIntent");
         assert.ok(floatWrites.length >= 1, "float decision persists");
         const floatBody = JSON.parse(
             (floatWrites[floatWrites.length - 1] as { payload: string }).payload,
         ) as Record<string, unknown>;
         assert.deepEqual(floatBody["records"], [{ win: "win-a", data: "{\"v\":1,\"float\":true,\"stickyPrior\":null}" }]);
-        // Unfloat through the production shortcut: the command carries the
-        // live frame, and the accepted result (no placement rect) records
-        // the explicit tile override. Ordinary keyboard windowed intents
-        // file win:{currentFocus:true} resolved at core execution time
-        // (docs/decisions/commands.md#kde-rapid-input); terminal results
-        // and intent writes keep explicit ids.
+        // Unfloat through the production shortcut: the command rides the
+        // capture-local inline batch with the live frame, and the accepted
+        // result (no placement rect) records the explicit tile override.
+        // Ordinary keyboard windowed intents file win:{currentFocus:true}
+        // resolved at core execution time (docs/decisions/commands.md#kde-rapid-input);
+        // terminal results and intent writes keep explicit ids.
         h.handle?.requestFloat();
         h.runTimers();
-        const sent = [...h.calls].reverse().find((c) => c.method === "QueueWorldCommand");
-        assert.ok(sent !== undefined);
-        const cmd = (JSON.parse((sent as { payload: string }).payload) as Record<string, unknown>)["command"] as Record<string, unknown>;
-        assert.deepEqual(cmd, { op: "toggle-float", win: { currentFocus: true }, rect: floatFrame });
         const capture = [...h.calls].reverse().find((c) => c.method === "DescribeWorld");
         assert.ok(capture !== undefined);
-        const envelope = JSON.parse((capture as { payload: string }).payload) as Record<string, unknown>;
-        takeRev.n += 1;
+        const envelope = JSON.parse(capture.payload) as Record<string, unknown>;
+        const inline = inlineCommandsOf(capture.payload);
+        assert.equal(inline.length, 1, "unfloat rides one inline command");
+        assert.deepEqual(inline[0], { op: "toggle-float", win: { currentFocus: true }, rect: floatFrame });
+        replyRev.n += 1;
         // A real unfloat reply re-admits the window tiled: the float
         // exception is gone, so membership leaves the float set while
         // the tile override records. The successful terminal omits
         // noSpace (never false).
         const unfloat: Record<string, unknown> = {
             v: 4, adapter: "test-adapter", gen: "gen-1",
-            req: envelope["source"], obs: String(takeRev.n), rev: String(takeRev.n),
+            req: envelope["source"], obs: String(replyRev.n), rev: String(replyRev.n),
             ready: true, consumed: false,
             source: envelope["source"], nativeInvalid: envelope["nativeInvalid"], clock: "1",
             gestureSettled: null, gestureAssoc: null, gestureSettledAssoc: null,
@@ -715,12 +684,12 @@ describe("world command result entry", () => {
                 tiledRow("win-b"),
             ],
             transfers: [], dragPreview: null,
+            inlineResults: [{ outcome: "ready", result: { op: "toggle-float", win: "win-a", rect: null } }],
         };
         const unfloatText = JSON.stringify(unfloat);
         const unfloatParsed = parseWorldReply(unfloatText);
         assert.ok(unfloatParsed !== null && isCoreWorldReply(unfloatParsed), "authored accept binds strict v4");
-        (globalThis as Record<string, unknown>)["__takeResult"] = { op: "toggle-float", win: "win-a", rect: null };
-        (capture as unknown as { callback: (reply: unknown) => void }).callback(unfloatText);
+        capture.callback(unfloatText);
 
         const intentCalls = h.calls.filter((c) => c.method === "WriteFloatIntent");
         assert.ok(intentCalls.length >= 2, "settled changes persist");

@@ -11,7 +11,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
-import { DISABLED_PRESENTATION } from "./world-wire-harness";
+import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 const WS_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const WS_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
@@ -47,6 +47,9 @@ function makeHarness(mode: ClearMode) {
     let gesture = false;
     const geometryWrites: string[] = [];
     const calls: Array<{ method: string; payload: string; callback: (reply: unknown) => void }> = [];
+    // Positional inline settlement: every command capture records its
+    // requested arity so the bound accept can close exactly those slots.
+    const pendingInline = new Map<string, Array<Record<string, unknown>>>();
     const timers: Array<{ delay: number; cb: () => void }> = [];
     const logs: string[] = [];
     type Handler = (payload?: unknown) => void;
@@ -160,21 +163,13 @@ function makeHarness(mode: ClearMode) {
         adapter: "test-adapter",
         callDbus: (_s, _p, _i, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }            }
+            if (method === "DescribeWorld") {
+                const body = JSON.parse(payload) as Record<string, unknown>;
+                const inline = body["inlineCommands"];
+                if (Array.isArray(inline) && inline.length > 0) {
+                    pendingInline.set(body["source"] as string, inline.map(() => ({ outcome: "ready", result: null })));
+                }
+            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -215,11 +210,12 @@ function makeHarness(mode: ClearMode) {
         // output): the producer adapter lifetime, the serving generation,
         // the capture source correlation and native watermark. This
         // scripted harness advances broker obs and revision together.
-        // Terminal results ride the take lane requester-only, never the
-        // capture reply.
+        // Command outcomes settle positionally in this bound reply.
         const { result, ...snapshot } = extra;
-        if (result !== undefined) {
-            (globalThis as Record<string, unknown>)["__takeResult"] = result;
+        const inlineResults = pendingInline.get(source);
+        pendingInline.delete(source);
+        if (inlineResults !== undefined && result !== undefined) {
+            inlineResults[0] = { outcome: "ready", result };
         }
         const text = JSON.stringify({
             v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
@@ -236,6 +232,7 @@ function makeHarness(mode: ClearMode) {
             scopes: [{ scope: { kind: "workspace", out: OUT, ws: WS_A }, auth: "controlled", reason: "" }],
             workspaces: [], outputs: [], windows: [], transfers: [], dragPreview: null,
             ...snapshot,
+            ...(inlineResults === undefined ? {} : { inlineResults }),
         });
         const parsed = parseWorldReply(text);
         assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -284,7 +281,7 @@ function makeHarness(mode: ClearMode) {
         // Replying here leaves the flight idle for the test body.
         const auto = lastCall("DescribeWorld");
         const autoBody = JSON.parse(auto.payload);
-        assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+        assert.equal(autoBody["inlineCommands"], undefined, "the idle capture carries no inline batch");
         auto.callback(accepted(gen, autoBody.source, autoBody.nativeInvalid, "0"));
     };
     const winRow = (
@@ -360,20 +357,17 @@ function makeHarness(mode: ClearMode) {
         setGesture: (value: boolean) => {
             gesture = value;
         },
-        commandOf: (payload: string): Record<string, unknown> | null => {
-            const parsed = JSON.parse(payload) as Record<string, unknown>;
-            const cmd = parsed["command"] as Record<string, unknown> | undefined;
-            return cmd ?? null;
-        },
+        commandOf: (payload: string): Record<string, unknown> | null =>
+            inlineCommandsOf(payload)[0] ?? null,
     };
 }
 
 describe("world B9 deferred maximized unfloat", () => {
     const toggleCount = (h: ReturnType<typeof makeHarness>): number =>
         h.calls
-            .filter((c) => c.method === "QueueWorldCommand")
-            .map((c) => h.commandOf(c.payload))
-            .filter((cmdVal) => cmdVal !== null && (cmdVal["op"] as unknown) === "toggle-float")
+            .filter((c) => c.method === "DescribeWorld")
+            .flatMap((c) => inlineCommandsOf(c.payload))
+            .filter((cmd) => (cmd["op"] as unknown) === "toggle-float")
             .length;
 
     const boundaryReply = (h: ReturnType<typeof makeHarness>, rev: string): void => {
@@ -396,18 +390,17 @@ describe("world B9 deferred maximized unfloat", () => {
         // Same-stack: the clear issued and armed, but no toggle-float
         // command rides the current stack.
         assert.ok(h.logs.some((l) => l.includes("float-unfloat-maximize-clear") && l.includes("outcome=issued")));
-        const syncCalls = h.calls.filter((c) => c.method === "QueueWorldCommand");
+        const syncCalls = h.calls.filter((c) => c.method === "DescribeWorld");
         const syncCommands = syncCalls
-            .map((c) => h.commandOf(c.payload))
-            .filter((cmd) => cmd !== null && (cmd["op"] as unknown) === "toggle-float");
+            .flatMap((c) => inlineCommandsOf(c.payload))
+            .filter((cmd) => (cmd["op"] as unknown) === "toggle-float");
         assert.equal(syncCommands.length, 1, "only the seed float command exists synchronously");
         assert.ok(!h.logs.some((l) => l.includes("outcome=observed-cleared")), "no same-stack admission");
         // Next report observes the cleared mode and admits exactly once.
         boundaryReply(h, "2");
         h.runTimers();
         h.runTimers();
-        const admittedQ = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        const cmd = admittedQ["command"] as Record<string, unknown>;
+        const cmd = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         assert.deepEqual(cmd, { op: "toggle-float", win: WIN_A, rect: [...FLOAT_A] });
         assert.ok(h.logs.some((l) => l.includes("outcome=observed-cleared")), "deferred admission after observed clear");
         assert.equal(toggleCount(h), 2, "seed float plus exactly one deferred unfloat command");
@@ -430,8 +423,7 @@ describe("world B9 deferred maximized unfloat", () => {
         h.settleAsync();
         h.handle.requestFloat();
         h.runTimers();
-        const retryQ = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        const retryCmd = retryQ["command"] as Record<string, unknown>;
+        const retryCmd = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;
         // The retry is an ordinary later press: implicit marker resolved
         // at execution (docs/decisions/commands.md#kde-rapid-input).
         assert.deepEqual(retryCmd, { op: "toggle-float", win: { currentFocus: true }, rect: [...FLOAT_A] });
@@ -531,8 +523,7 @@ describe("world B9 deferred maximized unfloat", () => {
         h.runTimers();
         const call = h.lastCall("DescribeWorld");
         const body = JSON.parse(call.payload) as Record<string, unknown>;
-        const resizeQ = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        const cmd = resizeQ["command"] as Record<string, unknown>;
+        const cmd = h.commandOf(call.payload) as Record<string, unknown>;
         assert.equal(cmd["op"], "resize");
         call.callback(h.accepted("gen-1", body["source"] as string, body["nativeInvalid"] as string, "2", {
             windows: [h.winRow(WIN_A, FLOAT_A, "untouched"), h.winRow(WIN_B, TILE_B, "controlled")],
@@ -550,12 +541,14 @@ describe("world B9 deferred maximized unfloat", () => {
         h.handle.requestFloat();
         h.runTimers();
         const call = h.lastCall("DescribeWorld");
+        const callBody = JSON.parse(call.payload) as Record<string, unknown>;
         // Poison generation: the attempt terminates, discovery rebinds,
-        // and no toggle-float rides any generation.
+        // and no toggle-float rides any generation. Echo the bound source
+        // and watermark so the refusal is attributable to this capture.
         call.callback(JSON.stringify({
             v: 4, outcome: "rejected", kind: "generation-mismatch", message: "poison", gen: "gen-2",
-            source: "",
-            nativeInvalid: "0",
+            source: callBody["source"],
+            nativeInvalid: callBody["nativeInvalid"],
             clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
         }));
         assert.ok(h.logs.some((l) => l.includes("generation-mismatch")));
@@ -638,8 +631,7 @@ describe("world B9 deferred maximized unfloat", () => {
         h.runTimers();
         const call = h.lastCall("DescribeWorld");
         JSON.parse(call.payload);
-        const immQ = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        const cmd = immQ["command"] as Record<string, unknown>;
+        const cmd = h.commandOf(call.payload) as Record<string, unknown>;
         // Ordinary immediate unfloat: implicit marker resolved at execution
         // (docs/decisions/commands.md#kde-rapid-input).
         assert.deepEqual(cmd, { op: "toggle-float", win: { currentFocus: true }, rect: [...FLOAT_A] });

@@ -130,21 +130,6 @@ function makeHarness() {
         adapter: "test-adapter",
         callDbus: (_s, _p, _i, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -174,7 +159,13 @@ function makeHarness() {
         assert.ok(found !== undefined, `expected ${method}`);
         return found as { method: string; payload: string; callback: (reply: unknown) => void };
     };
-    const accepted = (gen: string, source: string, nativeInvalid: string, rev: string): string => {
+    const accepted = (gen: string, source: string, nativeInvalid: string, rev: string, inlineCommands: unknown = undefined): string => {
+        // Positional inline settlement: a capture carrying N commands is
+        // answered with exactly N closed ready rows; commandless captures
+        // omit the sibling entirely.
+        const inlineResults = Array.isArray(inlineCommands)
+            ? inlineCommands.map(() => ({ outcome: "ready", result: null }))
+            : [];
         const text = JSON.stringify({
             v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
             ready: true, consumed: false,
@@ -189,6 +180,7 @@ function makeHarness() {
             presentation: DISABLED_PRESENTATION,
             scopes: [{ scope: { kind: "workspace", out: OUT, ws: WS_A }, auth: "controlled", reason: "" }],
             workspaces: [], outputs: [], windows: [], transfers: [], dragPreview: null,
+            ...(inlineResults.length > 0 ? { inlineResults } : {}),
         });
         const parsed = parseWorldReply(text);
         assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -277,7 +269,7 @@ describe("world close braced qml regression", () => {
         const inner = req["report"] as Record<string, unknown>;
         let wins = inner["windows"] as Array<Record<string, unknown>>;
         assert.ok(wins.some((w) => w["win"] === WIN_C), "added generic window observes as bare id");
-        h.lastCall("DescribeWorld").callback(h.accepted("gen-1", req["source"] as string, "1", "1"));
+        h.lastCall("DescribeWorld").callback(h.accepted("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", req["inlineCommands"]));
         // Minimize WIN_A but keep it live: it must never read as closed.
         h.setLive([
             { braced: `{${WIN_A}}`, ws: WS_A, minimized: true },
@@ -320,14 +312,14 @@ describe("world close braced qml regression", () => {
         // Unknown-ref removal erases nothing: the retained close survives.
         // (Do not ack yet; the flight is still open so queue the event and
         // check after the ack round-trip below retains-then-clears.)
-        h.lastCall("DescribeWorld").callback(h.accepted("gen-1", req["source"] as string, "1", "2"));
+        h.lastCall("DescribeWorld").callback(h.accepted("gen-1", req["source"] as string, req["nativeInvalid"] as string, "2", req["inlineCommands"]));
         // After ack the close clears on the next report.
         (h.handle as NonNullable<typeof h.handle>).requestWorkspaceRelative(1);
         h.runTimers();
         const after = h.requestPayload();
         const afterClosed = (after["report"] as Record<string, unknown>)["closed"] as Array<string>;
         assert.deepEqual(afterClosed, [], "acked close clears");
-        h.lastCall("DescribeWorld").callback(h.accepted("gen-1", after["source"] as string, "1", "3"));
+        h.lastCall("DescribeWorld").callback(h.accepted("gen-1", after["source"] as string, after["nativeInvalid"] as string, "3", after["inlineCommands"]));
         // Unknown-ref removal with no live difference fabricates nothing.
         h.fire("windowRemoved", {});
         (h.handle as NonNullable<typeof h.handle>).requestWorkspaceRelative(1);

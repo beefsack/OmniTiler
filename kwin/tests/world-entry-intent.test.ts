@@ -9,7 +9,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { startWorldAdapterEntry } from "../src/world-entry";
+import { startWorldAdapterEntry, type WorldEntryHandle } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
@@ -86,6 +86,22 @@ interface Timer {
     delay: number;
     cb: () => void;
     cancelled: boolean;
+}
+
+interface Flow {
+    handle: WorldEntryHandle;
+    calls: Call[];
+    timers: Timer[];
+    logs: string[];
+    pump: (maxDelay: number) => void;
+    lastCall: (method: string, type?: string) => Call;
+    hasCall: (method: string) => boolean;
+    writeCount: () => number;
+    readCount: () => number;
+    appliedCount: () => number;
+    geometryOf: (id: string) => unknown;
+    setGap: (v: number) => void;
+    fireConfigChanged: () => void;
 }
 
 const DATA_A = "{\"v\":1,\"float\":true}";
@@ -208,10 +224,8 @@ function startFlow(bus?: {
         assert.ok(configHandler !== null, "expected configChanged signal wiring");
         (configHandler as () => void)();
     };
-    return { handle: handle as NonNullable<typeof handle>, calls, timers, logs, pump, lastCall, hasCall, writeCount, readCount, appliedCount, geometryOf, setGap, fireConfigChanged };
+    return { handle, calls, timers, logs, pump, lastCall, hasCall, writeCount, readCount, appliedCount, geometryOf, setGap, fireConfigChanged };
 }
-
-type Flow = ReturnType<typeof startFlow>;
 
 function answerHandshake(flow: Flow, gen = "gen-1"): void {
     const disc = flow.lastCall("DiscoverWorld", "handshake");
@@ -252,6 +266,12 @@ function buildAccept(
     intentDesired: ReadonlyArray<Record<string, unknown>>,
     rev = "1",
 ): string {
+    const inline = envelope["inlineCommands"];
+    const commands = Array.isArray(inline) ? inline : [];
+    const inlineResults = commands.length === 0 ? undefined : commands.map(() => ({
+        outcome: "ready",
+        result: null,
+    }));
     return JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: envelope["source"], obs: "1", rev,
         ready: true, consumed: false,
@@ -268,6 +288,19 @@ function buildAccept(
         presentation: DISABLED_PRESENTATION,
         switchSettled: [], diagnostics: [],
         source: envelope["source"], nativeInvalid: envelope["nativeInvalid"], clock: "7",
+        ...(inlineResults === undefined ? {} : { inlineResults }),
+    });
+}
+
+function inlineCommands(envelope: Record<string, unknown>): Array<Record<string, unknown>> {
+    const inline = envelope["inlineCommands"];
+    if (inline === undefined) {
+        return [];
+    }
+    assert.ok(Array.isArray(inline), "inlineCommands is an array");
+    return inline.map((entry) => {
+        assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry), "inline command is an object");
+        return entry as Record<string, unknown>;
     });
 }
 
@@ -288,32 +321,6 @@ function acceptCapture(
 
 function answerWrite(flow: Flow, reply: string): void {
     flow.lastCall("WriteFloatIntent").callback(reply);
-}
-
-function answerQueue(flow: Flow, gen: string): void {
-    const queued = flow.calls.filter((c) => c.method === "QueueWorldCommand").pop();
-    assert.ok(queued !== undefined, "expected queue filing before second capture");
-    const body = JSON.parse((queued as Call).payload) as Record<string, unknown>;
-    (queued as Call).callback(JSON.stringify({
-        v: 4, outcome: "queued", gen,
-        client: body["client"], clientCmd: body["clientCmd"], globalCmd: "1",
-    }));
-}
-
-// Drain every outstanding take request with pending: sequential collection
-// sends one request per undecided identity, so a single answer only
-// releases the next one. Already-answered callbacks are never re-fired.
-function answerAllTakesPending(flow: Flow, gen: string): void {
-    const answered = new Set<Call>();
-    for (let i = 0; i < 8; i += 1) {
-        const takes = flow.calls.filter((c) => c.method === "TakeCommandResult") as Call[];
-        const fresh = [...takes].reverse().find((c) => !answered.has(c));
-        if (fresh === undefined) {
-            return;
-        }
-        answered.add(fresh);
-        fresh.callback(JSON.stringify({ v: 4, outcome: "pending", gen }));
-    }
 }
 
 function writeCorrelation(flow: Flow): string {
@@ -344,15 +351,20 @@ function innerIntentRecords(flow: Flow): unknown {
     return (body["report"] as Record<string, unknown>)["intentRecords"];
 }
 
-// Drive a second accepted capture through a real queued command: the serial
-// snapshot path files, dispatches, and accepts capture #2.
-function driveSecondCapture(flow: Flow, gen: string): Record<string, unknown> {
+// Drive a second accepted capture through a real command: the command rides
+// the capture-local inline batch, so the serial snapshot dispatch and accept
+// path is exercised without any requester lane.
+function driveSecondCapture(flow: Flow): Record<string, unknown> {
     flow.handle.requestFocus("left");
     flow.pump(120);
-    answerQueue(flow, gen);
-    flow.pump(120);
     assert.ok(flow.calls.filter((c) => c.method === "DescribeWorld").length >= 2, "expected second capture");
-    return JSON.parse(flow.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+    const body = JSON.parse(flow.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+    assert.deepEqual(
+        inlineCommands(body).map((command) => command["op"]),
+        ["focus-directional"],
+        "the command rides the second capture inline",
+    );
+    return body;
 }
 
 describe("world entry retained intent desire", () => {
@@ -546,11 +558,10 @@ describe("world entry retained intent desire", () => {
         // The next accepted reply carries the unchanged full projection
         // (core retains the target): it drives the covering write and
         // withholds native effects until the stored success.
-        const second = driveSecondCapture(flow, "gen-1");
+        const second = driveSecondCapture(flow);
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", second, [
             { win: "win-a", data: DATA_B },
         ], "2"));
-        answerAllTakesPending(flow, "gen-1");
         assert.equal(flow.writeCount(), 2);
         assert.equal(flow.appliedCount(), appliedBefore);
         assert.equal(JSON.stringify(flow.geometryOf("win-a")), geometryBefore);
@@ -573,11 +584,10 @@ describe("world entry retained intent desire", () => {
         ], "1"));
         assert.equal(flow.writeCount(), 1);
         // Newer accepted reply lands while the first persist is still owed.
-        const second = driveSecondCapture(flow, "gen-1");
+        const second = driveSecondCapture(flow);
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", second, [
             { win: "win-a", data: DATA_A },
         ], "2"));
-        answerAllTakesPending(flow, "gen-1");
         // Succeeding the older covering write must not apply: rev 1 is
         // superseded by accepted rev 2, and the completion converges the
         // latest target instead of resuming the old reply.
@@ -609,12 +619,11 @@ describe("world entry retained intent desire", () => {
         ], "1"));
         assert.equal(flow.writeCount(), 1);
         // Newer desired lands mid-flight, then the old storage call succeeds.
-        const second = driveSecondCapture(flow, "gen-1");
+        const second = driveSecondCapture(flow);
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", second, [
             { win: "win-a", data: DATA_A },
             { win: "win-c", data: DATA_B },
         ], "2"));
-        answerAllTakesPending(flow, "gen-1");
         answerWrite(flow, storedWriteReply(flow, 1));
         // Old reply never resumes: the completion serialized then converged
         // the latest target with a second covering write.
@@ -641,11 +650,10 @@ describe("world entry retained intent desire", () => {
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", envelope, [
             { win: "win-a", data: DATA_B },
         ], "1"));
-        const second = driveSecondCapture(flow, "gen-1");
+        const second = driveSecondCapture(flow);
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", second, [
             { win: "win-a", data: DATA_A },
         ], "2"));
-        answerAllTakesPending(flow, "gen-1");
         assert.equal(flow.writeCount(), 1);
         answerWrite(flow, JSON.stringify({
             v: 2, correlation_id: writeCorrelation(flow), outcome: "rejected", reason: "unavailable",
@@ -654,11 +662,10 @@ describe("world entry retained intent desire", () => {
         assert.equal(flow.writeCount(), 1);
         assert.equal(flow.appliedCount(), appliedBefore);
         // A later accepted reply carrying the latest projection recovers.
-        const third = driveSecondCapture(flow, "gen-1");
+        const third = driveSecondCapture(flow);
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", third, [
             { win: "win-a", data: DATA_A },
         ], "3"));
-        answerAllTakesPending(flow, "gen-1");
         assert.equal(flow.writeCount(), 2);
         answerWrite(flow, storedWriteReply(flow, 1));
         assert.equal(flow.appliedCount(), appliedBefore + 1);
@@ -678,7 +685,7 @@ describe("world entry retained intent desire", () => {
         assert.equal(flow.writeCount(), 1);
         const appliedAfterFirst = flow.appliedCount();
         // A same-rev duplicate is stale: no desired update, no new write, no apply.
-        const second = driveSecondCapture(flow, "gen-1");
+        const second = driveSecondCapture(flow);
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", second, [
             { win: "win-a", data: DATA_A },
         ], "1"));
@@ -701,14 +708,21 @@ describe("world entry retained intent desire", () => {
         ], "1"));
         assert.equal(flow.hasCall("WriteFloatIntent"), false);
         assert.equal(flow.appliedCount(), appliedBefore);
+        // The stale accept leaves an observation-only catchup owed: drain
+        // it with a bound-generation commandless reply so the next capture
+        // can carry the real command inline.
+        flow.pump(120);
+        const catchup = JSON.parse(flow.lastCall("DescribeWorld").payload) as Record<string, unknown>;
+        assert.deepEqual(inlineCommands(catchup), [], "stale accept leaves a commandless catchup");
+        flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", catchup, [], "1"));
+        assert.equal(flow.appliedCount(), appliedBefore + 1);
         // The bound generation still applies its own reply normally.
-        const second = driveSecondCapture(flow, "gen-1");
+        const second = driveSecondCapture(flow);
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", second, [
             { win: "win-a", data: DATA_B },
-        ], "1"));
-        answerAllTakesPending(flow, "gen-1");
+        ], "2"));
         assert.equal(flow.hasCall("WriteFloatIntent"), true);
-        assert.equal(flow.appliedCount(), appliedBefore + 1);
+        assert.equal(flow.appliedCount(), appliedBefore + 2);
         flow.handle.stop();
     });
 
@@ -730,7 +744,7 @@ describe("world entry retained intent desire", () => {
         assert.equal(flow.appliedCount(), appliedBefore + 1);
         // Request the command before pumping native follow-up timers. If a
         // commandless observation goes out first, filing waits for its reply.
-        const second = driveSecondCapture(flow, "gen-1");
+        const second = driveSecondCapture(flow);
         assert.notEqual(second["source"], envelope["source"]);
         const report = second["report"] as Record<string, unknown>;
         assert.deepEqual(report["intentRecords"], [], "follow-up no longer live-joins the cleared row");
@@ -739,7 +753,6 @@ describe("world entry retained intent desire", () => {
         flow.lastCall("DescribeWorld").callback(acceptCapture("gen-1", second, [
             { win: "win-a", data: null },
         ], "2"));
-        answerAllTakesPending(flow, "gen-1");
         assert.equal(flow.writeCount(), writesBefore);
         assert.equal(flow.appliedCount(), appliedBefore + 2);
         flow.handle.stop();

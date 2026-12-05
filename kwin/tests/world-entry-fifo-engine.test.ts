@@ -1,23 +1,24 @@
 // Rapid directional FIFO through the production entry against the real
 // production broker (via the test-only `broker_world_eval` example: the true
-// `WorldService` route serving discovery, queue, capture-batch drain, take,
-// and presentation reads in one retained process; only D-Bus and signals are
-// stubbed, with queue/take bound under a constant test sender). Proves
-// integrated native effects under genuine batch semantics: every press files
-// FIFO, one fresh capture incorporates native evidence once and drains ALL
-// parked commands in order against post-prior core state, returning one final
-// publication; per-command settlements ride the take lane. Intermediate
-// native focus/geometry never occur (core collapses superseded unissued
-// focus; the adapter applies only the latest publication), and a sent command
-// never replays. Sequential settled presses still drain one per capture;
-// rapid bursts drain together. Window-targeting commands file the explicit
-// execution-time marker win:{currentFocus:true} (docs/decisions/commands.md
-// #kde-rapid-input); reply placements are read from actual Engine replies
-// before choosing directions, never assumed from native rect order. A queued
-// native-signal invalidation still withholds the stale batch's real setters
-// (filings awaited first), and a timed-out sealed capture drains its batch
-// by replaying exact bytes on the next event, never via an inline retry.
-// Included in `npm test`.
+// `WorldService` route serving discovery, captures with capture-local inline
+// commands, external queue/take, and presentation reads in one retained
+// process; only D-Bus and signals are stubbed). Proves integrated native
+// effects under genuine inline semantics: a free-wire press dispatches one
+// fresh capture immediately and executes its `inlineCommands` in order, while
+// presses arriving during that flight park and ride the next capture. Tests
+// that need the original one-batch rapid pair stage a normal commandless
+// observation first, so both presses drain together and publish only the
+// latest native state. Each command settles exactly once at its
+// capture/position identity in `inlineResults`; a sent command never replays.
+// Every reply applies latest-only, so a separate earlier capture actuates
+// exactly once and a drained batch never emits intermediate native writes.
+// Window-targeting commands carry the explicit execution-time marker
+// win:{currentFocus:true} (docs/decisions/commands.md #kde-rapid-input);
+// reply placements are read from actual Engine replies before choosing
+// directions, never assumed from native rect order. A native-signal
+// invalidation still withholds a stale capture's real setters, and a
+// timed-out sealed capture recovers by replaying exact bytes on the next
+// event, never via an inline retry. Included in `npm test`.
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -28,17 +29,19 @@ import {
     appliedMatchesReply,
     awaitDescribeFrom,
     awaitDispatch,
-    awaitQueueCount,
     describeCount,
     describeEnvelopeAt,
     deskById,
     discover,
     flushReads,
     frameOf,
+    inlineCommandRecords,
+    inlineOutcomes,
+    inlineOutcomesAt,
+    inlineReadys,
     lastDescribeReply,
     makeHarness,
     replyFrames,
-    takeReadys,
     winById,
     type FakeDesktop,
     type FakeWindow,
@@ -68,11 +71,39 @@ function assertFloats(reply: Record<string, unknown>, expected: Record<string, b
 }
 
 function floatSubjects(h: Harness): unknown[] {
-    return takeReadys(h).flatMap((take) => {
-        const result = take["result"] as Record<string, unknown> | null;
+    return inlineReadys(h).flatMap((settled) => {
+        const result = settled.result;
         return result?.["op"] === "toggle-float" ? [result["win"]] : [];
     });
 }
+
+// Commands keyed by the broker source that first carried them: an exact
+// ambiguous replay repeats the same source bytes and is one sent command,
+// never a second execution. Used where a test deliberately replays a
+// capture (timeout recovery), so replay duplicates cannot mask a real
+// re-send.
+function distinctInlineCommands(h: Harness, op: string): Array<{
+    readonly index: number;
+    readonly position: number;
+    readonly command: Record<string, unknown>;
+}> {
+    const seen = new Set<string>();
+    return inlineCommandRecords(h, op).filter(({ index, position }) => {
+        const source = describeEnvelopeAt(h, index)["source"];
+        const key = `${String(source)}:${position}`;
+        if (seen.has(key)) {
+            return false;
+        }
+        seen.add(key);
+        return true;
+    });
+}
+
+// Call indices include discovery; describe counts include only captures.
+function describeOrdinal(h: Harness, callIndex: number): number {
+    return h.calls.slice(0, callIndex + 1).filter((call) => call.method === "DescribeWorld").length - 1;
+}
+
 describe("world entry rapid directional FIFO against the real Engine", () => {
     it("applies rapid left then right focus with exact native effects in order", async () => {
         const h = await makeHarness("win-a", ["win-a", "win-b", "win-c"]);
@@ -86,55 +117,65 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 (frames.get("win-c")?.x ?? 0) < (frames.get("win-a")?.x ?? 0),
                 "engine settles positional row B,C,A",
             );
-            // Setup consumes command sequence 1: single press left from
-            // win-a lands middle win-c.
+            // Setup: a single press left from win-a lands middle win-c and
+            // settles at capture position 0.
             h.handle.requestFocus("left");
-            await h.flush();
+            const setupIndex = await h.flush();
             h.runTimers();
             await h.settle();
             assert.deepEqual(h.focused, ["win-c"], "setup press focuses middle win-c");
-            assert.equal(takeReadys(h).length, 1, "setup settles its own take");
-            assert.equal(takeReadys(h)[0]?.["globalCmd"], "1", "setup holds sequence 1, never reused");
+            assert.deepEqual(
+                inlineOutcomesAt(h, setupIndex).map(({ position, outcome, result }) => [position, outcome, result]),
+                [[0, "ready", null]],
+                "setup settles its own positional inline result",
+            );
             frames = replyFrames(lastDescribeReply(h));
             assert.ok(
                 (frames.get("win-b")?.x ?? 0) < (frames.get("win-c")?.x ?? 0) &&
                 (frames.get("win-c")?.x ?? 0) < (frames.get("win-a")?.x ?? 0),
                 "settled reply still places win-c between win-b and win-a",
             );
-            // Both rapid presses file before either filing settles; the
-            // explicit marker rides unchanged (core resolves at execution
-            // with same-batch focus advance).
+            // Stage the baseline pair behind a normal outstanding commandless
+            // observation: both presses park, so one draining capture owns
+            // the whole same-cut batch and the original single-publication
+            // outcome (no intermediate native focus) is preserved.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the staged predecessor is a normal commandless observation");
+            const focusedBefore = [...h.focused];
+            h.geometryWrites.length = 0;
             h.handle.requestFocus("left");
             h.handle.requestFocus("right");
             assert.ok(!h.logs.some((l) => l.includes("command-busy")));
             assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")));
-            // One capture drains the whole parked batch: the dispatch gate
-            // fires only after real filings settle. n0 is read BEFORE the
-            // filing wait: the batch dispatch itself lands during those
-            // yields, so reading after would swallow it (actual==n0).
             const n0 = describeCount(h);
-            await awaitQueueCount(h, "focus-directional", 3);
-            let moves = h.commandPayloads("focus-directional");
-            assert.equal(moves.length, 3, "setup plus both rapid presses file");
-            for (const q of moves) {
+            assert.equal(n0, describeOrdinal(h, commandless) + 1, "both presses stay parked behind the commandless flight");
+            let moves = inlineCommandRecords(h, "focus-directional");
+            assert.equal(moves.length, 1, "only setup reached the wire before the predecessor settles");
+            await h.flushAt(commandless);
+            assert.deepEqual(h.focused, focusedBefore, "the commandless predecessor applies no focus");
+            assert.deepEqual(h.geometryWrites, [], "the commandless predecessor writes no geometry");
+            const batchIndex = await awaitDescribeFrom(h, commandless + 1);
+            assert.equal(describeCount(h), n0 + 1, "one capture drains the whole parked pair");
+            moves = inlineCommandRecords(h, "focus-directional");
+            assert.equal(moves.length, 3, "setup plus both rapid presses reached the wire");
+            assert.deepEqual(
+                moves.map(({ index, position }) => [index, position]),
+                [[setupIndex, 0], [batchIndex, 0], [batchIndex, 1]],
+                "setup owns its capture; both rapid presses share one capture/position pair",
+            );
+            for (const move of moves) {
                 assert.deepEqual(
-                    (q.body["command"] as Record<string, unknown>)["win"],
+                    move.command["win"],
                     { currentFocus: true },
-                    "rapid press keeps the explicit execution-time marker",
+                    "press keeps the explicit execution-time marker",
                 );
             }
-            // One capture drains the whole parked batch: the dispatch gate
-            // fires only after real filings settle.
-            const batchIndex = await awaitDispatch(h);
-            assert.equal(describeCount(h), n0 + 1, "one capture drains the whole parked batch");
-            assert.deepEqual(h.focused, ["win-c"], "no intermediate native focus before the batch lands");
+            assert.deepEqual(h.focused, focusedBefore, "no intermediate native focus before the batch lands");
             const batchReply = JSON.parse(h.replies.get(await h.flushAt(batchIndex)) as string) as Record<string, unknown>;
             assert.notEqual(batchReply["outcome"], "rejected", "real Engine drains the batch");
             assert.equal("result" in batchReply, false, "actuator lane never carries terminal results");
-            // Final-only publication: core collapses the superseded head
-            // focus unissued, so only the return to origin publishes.
-            // Focus left the effects lane: the grant rides the retained
-            // latest-only focusRequest (v4), never a focus effect row.
             assert.equal("effects" in batchReply, false, "retired effects key omitted on the v4 wire");
             const batchFocus = batchReply["focusRequest"] as Record<string, unknown> | null;
             assert.ok(batchFocus !== null, `final publication carries the collapsed focus grant, got ${JSON.stringify(batchReply["focusRequest"])}`);
@@ -145,20 +186,22 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             assert.ok(!h.focused.includes("win-b"), "intermediate neighbor never actuates natively");
             assert.equal((h.activeRef as FakeWindow).internalId, "win-c");
             appliedMatchesReply(h, batchReply);
-            // Every action settles its own take FIFO under fresh sequences.
-            const batchTakes = takeReadys(h);
-            assert.equal(batchTakes.length, 3, "every batch action settles its own take");
             assert.deepEqual(
-                batchTakes.slice(1).map((t) => t["globalCmd"]),
-                ["2", "3"],
-                "batch takes ride fresh sequences 2/3, never reused 1",
+                inlineOutcomesAt(h, batchIndex).map(({ position, outcome, result }) => [position, outcome, result]),
+                [[0, "ready", null], [1, "ready", null]],
+                "both batch actions settle separate exact positions in one capture",
+            );
+            assert.deepEqual(
+                inlineOutcomes(h).map(({ capture, position, outcome }) => [capture, position, outcome]),
+                [[setupIndex, 0, "ready"], [batchIndex, 0, "ready"], [batchIndex, 1, "ready"]],
+                "setup then both rapid presses settle FIFO by capture and position",
             );
             // No replay, no coalescing: late duplicate input changes nothing.
             h.fire("windowActivated");
             h.fire("windowActivated");
             await h.settle();
-            assert.equal(h.commandPayloads("focus-directional").length, 3, "no command replay after settlement");
-            assert.ok(!h.focused.includes("win-b"), "no duplicate native focus writes");
+            assert.equal(inlineCommandRecords(h, "focus-directional").length, 3, "no command replay after settlement");
+            assert.deepEqual(h.focused, focusedBefore, "no duplicate native focus writes");
         } finally {
             await h.stop();
         }
@@ -175,39 +218,37 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 "engine settles positional row B,C,A",
             );
             h.handle.requestFocus("left");
-            await h.flush();
+            const setupIndex = await h.flush();
             h.runTimers();
             await h.settle();
             assert.deepEqual(h.focused, ["win-c"], "setup press focuses middle win-c");
-            // A native burst arms the observation debounce with no command
-            // in flight; both rapid presses queue behind it in order. The
-            // filed batch preempts the armed debounce on the zero-delay
-            // path (never a 120 ms wait, never a commandless capture while
-            // filings are outstanding): one capture still drains the whole
-            // batch.
+            // A native burst stages a normal commandless observation. Both
+            // rapid presses park behind it and drain together, restoring the
+            // original one-capture/no-intermediate outcome while proving the
+            // pair preempts any trailing debounce capture.
             h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the burst predecessor is a normal commandless observation");
+            const focusedBefore = [...h.focused];
+            h.geometryWrites.length = 0;
             h.handle.requestFocus("left");
             h.handle.requestFocus("right");
             assert.ok(!h.logs.some((l) => l.includes("command-busy")));
             assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")));
             const n0 = describeCount(h);
-            await awaitQueueCount(h, "focus-directional", 3);
-            const moves = h.commandPayloads("focus-directional");
-            assert.equal(moves.length, 3, "setup plus both rapid presses file");
-            for (const q of moves) {
-                assert.deepEqual(
-                    (q.body["command"] as Record<string, unknown>)["win"],
-                    { currentFocus: true },
-                    "rapid press keeps the explicit execution-time marker",
-                );
-            }
-            const batchIndex = await awaitDispatch(h);
-            assert.equal(describeCount(h), n0 + 1, "preempted pair still drains in one capture, never a commandless trailing capture");
-            assert.deepEqual(h.focused, ["win-c"], "no intermediate native focus before the batch lands");
+            assert.equal(n0, describeOrdinal(h, commandless) + 1, "both presses stay parked behind the burst observation");
+            assert.equal(inlineCommandRecords(h, "focus-directional").length, 1,
+                "only setup reached the wire before the burst observation settles");
+            await h.flushAt(commandless);
+            assert.deepEqual(h.focused, focusedBefore, "the commandless predecessor applies no focus");
+            assert.deepEqual(h.geometryWrites, [], "the commandless predecessor writes no geometry");
+            const batchIndex = await awaitDescribeFrom(h, commandless + 1);
+            assert.equal(describeCount(h), n0 + 1, "the pair drains in one capture, never a commandless trailing capture");
+            assert.equal(inlineCommandRecords(h, "focus-directional").length, 3,
+                "setup plus both rapid presses reached the wire");
             const batchReply = JSON.parse(h.replies.get(await h.flushAt(batchIndex)) as string) as Record<string, unknown>;
             assert.notEqual(batchReply["outcome"], "rejected", "real Engine drains the debounced batch");
-            // Focus left the effects lane: the grant rides the retained
-            // latest-only focusRequest (v4), never a focus effect row.
             assert.equal("effects" in batchReply, false, "retired effects key omitted on the v4 wire");
             const batchFocus = batchReply["focusRequest"] as Record<string, unknown> | null;
             assert.ok(batchFocus !== null, `debounced pair carries the collapsed focus grant, got ${JSON.stringify(batchReply["focusRequest"])}`);
@@ -223,12 +264,15 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 (frames.get("win-b")?.x ?? 0) < (frames.get("win-c")?.x ?? 0),
                 "batch reply keeps the settled placement",
             );
-            const batchTakes = takeReadys(h);
-            assert.equal(batchTakes.length, 3, "every batch action settles its own take");
             assert.deepEqual(
-                batchTakes.slice(1).map((t) => t["globalCmd"]),
-                ["2", "3"],
-                "batch takes ride fresh sequences 2/3, never reused 1",
+                inlineOutcomesAt(h, batchIndex).map(({ position, outcome }) => [position, outcome]),
+                [[0, "ready"], [1, "ready"]],
+                "both pressed actions settle separate positions in the one batch",
+            );
+            assert.deepEqual(
+                inlineOutcomes(h).map(({ capture, position, outcome }) => [capture, position, outcome]),
+                [[setupIndex, 0, "ready"], [batchIndex, 0, "ready"], [batchIndex, 1, "ready"]],
+                "setup then both pressed actions settle exactly once FIFO",
             );
             assert.deepEqual(h.focused.filter((f) => f === "win-b"), [], "debounced pair lands neighbor never, origin finally");
         } finally {
@@ -248,35 +292,43 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 "engine settles B left of focused win-a",
             );
             const nativeBefore = h.wins.map((w) => ({ ...frameOf(w) }));
-            // Rapid out-and-back pair: one capture drains both moves in
-            // order against post-prior core state, returning one net-zero
-            // publication. Both presses file the explicit marker.
+            // Stage the out-and-back pair behind a normal commandless
+            // observation so both moves drain in one capture and the original
+            // single-publication/net-zero outcome is preserved.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the staged predecessor is a normal commandless observation");
+            h.geometryWrites.length = 0;
             h.handle.requestMove("left");
             h.handle.requestMove("right");
             assert.ok(!h.logs.some((l) => l.includes("command-busy")));
             const n0 = describeCount(h);
-            await awaitQueueCount(h, "move-directional", 2);
-            let moves = h.commandPayloads("move-directional");
-            assert.equal(moves.length, 2, "both rapid moves file");
-            for (const q of moves) {
-                assert.deepEqual(
-                    (q.body["command"] as Record<string, unknown>)["win"],
-                    { currentFocus: true },
-                    "rapid move keeps the explicit execution-time marker",
-                );
-                assert.ok(
-                    (q.body["command"] as Record<string, unknown>)["direction"] === "left" ||
-                    (q.body["command"] as Record<string, unknown>)["direction"] === "right",
-                );
-            }
-            const batchIndex = await awaitDispatch(h);
+            assert.equal(n0, describeOrdinal(h, commandless) + 1, "both moves stay parked behind the commandless flight");
+            assert.equal(inlineCommandRecords(h, "move-directional").length, 0,
+                "neither parked move reached the wire before the predecessor settles");
+            await h.flushAt(commandless);
+            assert.deepEqual(h.wins.map((w) => ({ ...frameOf(w) })), nativeBefore,
+                "the commandless predecessor changes no geometry");
+            assert.deepEqual(h.geometryWrites, [], "the commandless predecessor writes no geometry");
+            const batchIndex = await awaitDescribeFrom(h, commandless + 1);
             assert.equal(describeCount(h), n0 + 1, "one capture drains the whole move batch");
+            const moves = inlineCommandRecords(h, "move-directional");
+            assert.equal(moves.length, 2, "both rapid moves reached the wire in one batch");
+            assert.deepEqual(moves.map(({ index, position }) => [index, position]),
+                [[batchIndex, 0], [batchIndex, 1]],
+                "both moves share one capture with ordered positions");
+            for (const move of moves) {
+                assert.deepEqual(move.command["win"], { currentFocus: true },
+                    "rapid move keeps the explicit execution-time marker");
+                assert.ok(move.command["direction"] === "left" || move.command["direction"] === "right");
+            }
             const batchReply = JSON.parse(h.replies.get(await h.flushAt(batchIndex)) as string) as Record<string, unknown>;
             assert.notEqual(batchReply["outcome"], "rejected", "real Engine drains the move batch");
             assert.equal("result" in batchReply, false, "actuator lane never carries terminal results");
-            // Net-zero round trip: the pair swaps out and back, so the
-            // final publication matches the pre-batch frames exactly, and
-            // the native setters match the final publication.
+            // Net-zero round trip: the pair swaps out and back, so the final
+            // publication matches the pre-batch frames exactly and the
+            // native setters match the final publication.
             appliedMatchesReply(h, batchReply);
             assert.deepEqual(
                 h.wins.map((w) => ({ ...frameOf(w) })),
@@ -287,22 +339,16 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             assert.deepEqual(frames.get("win-a"), {
                 x: nativeBefore[0]?.x, y: nativeBefore[0]?.y, w: nativeBefore[0]?.w, h: nativeBefore[0]?.h,
             });
-            // Every action settles its own take FIFO under fresh sequences.
-            const batchTakes = takeReadys(h);
-            assert.equal(batchTakes.length, 2, "every batch move settles its own take");
             assert.deepEqual(
-                batchTakes.map((t) => t["globalCmd"]),
-                ["1", "2"],
-                "move takes ride fresh sequences 1/2",
+                inlineOutcomesAt(h, batchIndex).map(({ position, outcome }) => [position, outcome]),
+                [[0, "ready"], [1, "ready"]],
+                "both batch moves settle exact separate positions in one capture",
             );
             // Follow-focus on the mover is genuine production behavior for
             // tiled moves (tiler-core world_directional.rs
             // `tiled_move_keeps_focus_on_mover_through_one_effect`): the
-            // out-and-back batch re-affirms focus on the mover through the
-            // retained latest-only focusRequest, never touching the
-            // neighbor. Focus left the effects lane (v4), so the grant
-            // rides focusRequest; the mover is already focused, so the
-            // already-target native fallback satisfies with zero setters.
+            // collapsed batch re-affirms focus on the mover through the
+            // retained latest-only focusRequest, never touching the neighbor.
             assert.equal("effects" in batchReply, false, "retired effects key omitted on the v4 wire");
             const moveFocus = batchReply["focusRequest"] as Record<string, unknown> | null;
             assert.ok(moveFocus !== null, `move batch carries the mover follow-focus grant, got ${JSON.stringify(batchReply["focusRequest"])}`);
@@ -315,7 +361,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             // Late duplicate input replays nothing.
             h.fire("windowActivated");
             await h.settle();
-            assert.equal(h.commandPayloads("move-directional").length, 2, "no command replay after settlement");
+            assert.equal(inlineCommandRecords(h, "move-directional").length, 2, "no command replay after settlement");
             assert.deepEqual(
                 h.wins.map((w) => ({ ...frameOf(w) })),
                 nativeBefore,
@@ -340,42 +386,48 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 (frames.get("win-b")?.x ?? 0) < (frames.get("win-a")?.x ?? 0),
                 "engine settles B left of focused win-a",
             );
+            // Stage both presses behind a normal commandless observation so
+            // the mixed pair drains in one capture. Core still advances focus
+            // then executes the move from the settled subject; native focus
+            // lands once, only with the single publication.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the staged predecessor is a normal commandless observation");
+            h.geometryWrites.length = 0;
             h.handle.requestFocus("left");
             h.handle.requestMove("right");
             assert.ok(!h.logs.some((l) => l.includes("command-busy")));
             assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")));
             const n0 = describeCount(h);
-            await awaitQueueCount(h, "move-directional", 1);
-            const focuses = h.commandPayloads("focus-directional");
-            const moves = h.commandPayloads("move-directional");
-            assert.equal(focuses.length, 1, "focus press files");
-            assert.equal(moves.length, 1, "move press files behind it");
-            assert.deepEqual(
-                (focuses[0]?.body["command"] as Record<string, unknown>)["win"],
-                { currentFocus: true },
-                "focus keeps the explicit execution-time marker",
-            );
-            assert.deepEqual(
-                (moves[0]?.body["command"] as Record<string, unknown>)["win"],
-                { currentFocus: true },
-                "queued move keeps the explicit execution-time marker (no press-time rebind)",
-            );
-            assert.deepEqual(
-                (moves[0]?.body["command"] as Record<string, unknown>)["direction"],
-                "right",
-                "queued move keeps its pressed direction",
-            );
-            // One capture drains the mixed batch in order.
-            const batchIndex = await awaitDispatch(h);
+            assert.equal(n0, describeOrdinal(h, commandless) + 1, "both mixed presses stay parked behind the commandless flight");
+            assert.equal(inlineCommandRecords(h, "focus-directional").length, 0);
+            assert.equal(inlineCommandRecords(h, "move-directional").length, 0);
+            await h.flushAt(commandless);
+            assert.deepEqual(h.focused, [], "the commandless predecessor applies no focus");
+            assert.deepEqual(h.geometryWrites, [], "the commandless predecessor writes no geometry");
+            const batchIndex = await awaitDescribeFrom(h, commandless + 1);
             assert.equal(describeCount(h), n0 + 1, "one capture drains the mixed batch");
+            const focuses = inlineCommandRecords(h, "focus-directional");
+            const moves = inlineCommandRecords(h, "move-directional");
+            assert.equal(focuses.length, 1, "focus press reached the wire");
+            assert.equal(moves.length, 1, "move press rides the same mixed capture");
+            assert.deepEqual(
+                [focuses[0]?.index, focuses[0]?.position, moves[0]?.index, moves[0]?.position],
+                [batchIndex, 0, batchIndex, 1],
+                "focus then move keep their press order inside one capture",
+            );
+            assert.deepEqual(focuses[0]?.command["win"], { currentFocus: true },
+                "focus keeps the explicit execution-time marker");
+            assert.deepEqual(moves[0]?.command["win"], { currentFocus: true },
+                "queued move keeps the explicit execution-time marker (no press-time rebind)");
+            assert.deepEqual(moves[0]?.command["direction"], "right", "queued move keeps its pressed direction");
             assert.deepEqual(h.focused, [], "no intermediate native focus before the batch lands");
-            const batchReply = JSON.parse(h.replies.get(await h.flushAt(batchIndex)) as string) as Record<string, unknown>;
-            assert.notEqual(batchReply["outcome"], "rejected", "real Engine drains the mixed batch");
             // From stale win-a (right edge) right would be a boundary noop
             // while from settled win-b it swaps: the applied swap proves
-            // same-batch resolution to the settled focus.
-            // Focus left the effects lane: the grant rides the retained
-            // latest-only focusRequest (v4), never a focus effect row.
+            // same-batch resolution to the focus advanced by the batch.
+            const batchReply = JSON.parse(h.replies.get(await h.flushAt(batchIndex)) as string) as Record<string, unknown>;
+            assert.notEqual(batchReply["outcome"], "rejected", "real Engine drains the mixed batch");
             assert.equal("effects" in batchReply, false, "retired effects key omitted on the v4 wire");
             const mixedFocus = batchReply["focusRequest"] as Record<string, unknown> | null;
             assert.ok(mixedFocus !== null, `batch carries the settled focus grant, got ${JSON.stringify(batchReply["focusRequest"])}`);
@@ -388,18 +440,16 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             assert.equal((h.activeRef as FakeWindow).internalId, "win-b", "mover stays focused");
             assert.ok(!h.logs.some((l) => l.includes("focus-mismatch")));
             assert.ok(!h.logs.some((l) => l.includes("command-dropped reason=move-")));
-            const batchTakes = takeReadys(h);
-            assert.equal(batchTakes.length, 2, "every batch action settles its own take");
             assert.deepEqual(
-                batchTakes.map((t) => t["globalCmd"]),
-                ["1", "2"],
-                "mixed takes ride fresh sequences 1/2",
+                inlineOutcomesAt(h, batchIndex).map(({ position, outcome }) => [position, outcome]),
+                [[0, "ready"], [1, "ready"]],
+                "both mixed actions settle exact separate positions in one capture",
             );
             // No replay after settlement.
             h.fire("windowActivated");
             await h.settle();
-            assert.equal(h.commandPayloads("focus-directional").length, 1, "no focus replay after settlement");
-            assert.equal(h.commandPayloads("move-directional").length, 1, "no move replay after settlement");
+            assert.equal(inlineCommandRecords(h, "focus-directional").length, 1, "no focus replay after settlement");
+            assert.equal(inlineCommandRecords(h, "move-directional").length, 1, "no move replay after settlement");
         } finally {
             await h.stop();
         }
@@ -419,22 +469,33 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 "engine settles positional row B,C,A",
             );
             h.handle.requestFocus("left");
-            await h.flush();
+            const setupIndex = await h.flush();
             h.runTimers();
             await h.settle();
             assert.deepEqual(h.focused, ["win-c"], "setup press focuses middle win-c");
-            // Rapid out-and-back from win-c. The filings are awaited first:
-            // only after the batch capture is genuinely dispatched (which
-            // the dispatch gate allows solely once every parked Queue filing
-            // settles) does genuine native input land under the flight. A
-            // synchronously-fired invalidation would merely join the fresh
-            // observation instead of superseding it.
+            // Stage the out-and-back pair behind a normal commandless
+            // observation so both presses share one capture. Native input
+            // lands only after that batch is genuinely dispatched, so the
+            // superseded batch still settles both positions server-side but
+            // applies no intermediate native focus.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the staged predecessor is a normal commandless observation");
+            const focusedBefore = [...h.focused];
             h.handle.requestFocus("left");
             h.handle.requestFocus("right");
             const n0 = describeCount(h);
-            const batchIndex = await awaitDispatch(h);
+            assert.equal(n0, describeOrdinal(h, commandless) + 1, "both presses stay parked behind the commandless flight");
+            assert.equal(inlineCommandRecords(h, "focus-directional").length, 1,
+                "only setup reached the wire before the predecessor settles");
+            await h.flushAt(commandless);
+            assert.deepEqual(h.focused, focusedBefore, "the commandless predecessor applies no focus");
+            const batchIndex = await awaitDescribeFrom(h, commandless + 1);
             assert.equal(describeCount(h), n0 + 1, "one capture carries the whole batch");
-            assert.ok(!h.logs.some((l) => l.includes("queue-timeout")), "real filings beat the queue timeouts");
+            assert.equal(inlineCommandRecords(h, "focus-directional").length, 3,
+                "setup plus both rapid presses share the batch");
+            assert.ok(!h.logs.some((l) => l.includes("queue-timeout")), "inline producer never arms queue timeouts");
             h.fire("windowActivated");
             const writesBefore = h.focused.length;
             await h.flushAt(batchIndex);
@@ -443,20 +504,20 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             assert.ok(h.logs.some((l) => l.includes("stale reason=superseded-during-flight")));
             assert.equal(h.focused.length, writesBefore, "superseded batch applies no native focus");
             assert.ok(!h.focused.includes("win-b"), "superseded intermediate never actuates");
-            // The drained batch already executed server-side: the take lane
-            // collects both terminals, and the follow-up catchup observes
-            // the newer watermark into final native/core agreement.
+            assert.deepEqual(
+                inlineOutcomesAt(h, batchIndex).map(({ position, outcome }) => [position, outcome]),
+                [[0, "ready"], [1, "ready"]],
+                "the superseded batch still settles both executed positions server-side",
+            );
+            assert.deepEqual(
+                inlineOutcomes(h).map(({ capture, position, outcome }) => [capture, position, outcome]),
+                [[setupIndex, 0, "ready"], [batchIndex, 0, "ready"], [batchIndex, 1, "ready"]],
+                "setup and both superseded presses still settle exactly once",
+            );
             h.runTimers();
             await h.settle();
-            const batchTakes = takeReadys(h);
-            assert.equal(batchTakes.length, 3, "every batch action settles its own take despite supersession");
-            assert.deepEqual(
-                batchTakes.slice(1).map((t) => t["globalCmd"]),
-                ["2", "3"],
-                "superseded takes ride fresh sequences 2/3, never reused 1",
-            );
             appliedMatchesReply(h, lastDescribeReply(h));
-            assert.equal(h.commandPayloads("focus-directional").length, 3, "superseded batch never replays its commands");
+            assert.equal(inlineCommandRecords(h, "focus-directional").length, 3, "superseded batch never replays its commands");
             assert.equal((h.activeRef as FakeWindow).internalId, "win-c", "native focus converges with the final agreement");
         } finally {
             await h.stop();
@@ -467,8 +528,6 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
         const h = await makeHarness("win-a", ["win-a", "win-b"]);
         try {
             await discover(h);
-            const mark = h.timers.length;
-            const beforeCapture = describeCount(h);
             // Read the actual Engine placement: B settles left of focused
             // win-a, so the first move-left swaps and the repeat meets the
             // settled boundary.
@@ -478,17 +537,28 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 "engine settles B left of focused win-a",
             );
             const nativeBefore = h.wins.map((w) => ({ ...frameOf(w) }));
-            // Same applicable direction twice, before either ACK: one cut.
+            // Stage the same-cut pair behind a normal commandless observation:
+            // both moves share one sealed capture, so timeout/replay owns the
+            // whole batch and neither press is split into a later command
+            // capture.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the staged predecessor is a normal commandless observation");
             press(h, "Meta+Shift+H");
             press(h, "Meta+Shift+H");
-            // The first dispatched capture must already own the entire
-            // same-cut batch, regardless of how long its Queue ACKs took.
-            const headIndex = await awaitDispatch(h);
-            assert.equal(h.commandPayloads("move-directional").length, 2,
-                "both moves file before the sealed capture dispatches");
-            // Expiring only the capture must not touch either filing.
-            assert.ok(!h.logs.some((l) => l.includes("queue-timeout")), "real filings beat the queue timeouts");
-            assert.ok(!h.answered.has(headIndex), "batch capture still in flight, no synthetic reply");
+            const mark = h.timers.length;
+            assert.equal(inlineCommandRecords(h, "move-directional").length, 0,
+                "both presses stay parked behind the commandless flight");
+            await h.flushAt(commandless);
+            const headIndex = await awaitDescribeFrom(h, commandless + 1);
+            const headDescribeCount = describeCount(h);
+            assert.equal(headDescribeCount, describeOrdinal(h, commandless) + 2,
+                "the pair dispatches one sealed capture");
+            assert.equal(inlineCommandRecords(h, "move-directional").length, 2,
+                "both moves ride the sealed capture at positions 0 and 1");
+            assert.ok(!h.logs.some((l) => l.includes("queue-timeout")), "inline producer never arms queue timeouts");
+            assert.ok(!h.answered.has(headIndex), "capture still in flight, no synthetic reply");
             for (let round = 0; round < 6; round += 1) {
                 if (h.logs.some((l) => l.includes("omnitiler:world:timeout recovery=on-next-event"))) {
                     break;
@@ -496,8 +566,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 h.fireNextTimer(2000, mark);
             }
             assert.ok(h.logs.some((l) => l.includes("omnitiler:world:timeout recovery=on-next-event")), "capture flight expires");
-            assert.ok(!h.logs.some((l) => l.includes("queue-timeout")), "only the capture expires, never a queue");
-            assert.equal(describeCount(h), beforeCapture + 1, "timeout does not retry inline");
+            assert.equal(describeCount(h), headDescribeCount, "timeout does not retry inline");
             // Model a dropped delivery: do not forward the expired attempt.
             // A native signal wakes the producer but cannot replace its cut.
             h.answered.add(headIndex);
@@ -505,40 +574,33 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             const catchIndex = await awaitDescribeFrom(h, headIndex + 1);
             assert.equal(h.calls[catchIndex]?.payload, h.calls[headIndex]?.payload, "exact source and sealed bytes");
             const catchReply = JSON.parse(h.replies.get(await h.flushAt(catchIndex)) as string) as Record<string, unknown>;
-            assert.equal(catchReply["outcome"] ?? "accepted", "accepted", "catchup drains the filed batch");
+            assert.equal(catchReply["outcome"] ?? "accepted", "accepted", "catchup drains the sealed capture");
             assert.equal("result" in catchReply, false, "actuator lane never carries the terminal result");
-            assert.deepEqual(h.wins.map((w) => frameOf(w)), nativeBefore, "stale replay does not apply");
-            // The filed batch settles on the take lane per command: the head
-            // move swaps (move ops carry no separate result - the snapshot
-            // IS the result - so its ready take resolves null), while the
-            // repeat meets the settled boundary. After the swap win-a sits
-            // at the left edge with no left neighbor, so the planner
-            // reports a Boundary noop (directional.rs NoopReason::Boundary),
-            // the session refuses PlannerNoop (session/ops/move.rs), and
-            // the batch settlement normalizes that unknown wire token to
-            // the expected `operation-refused` terminal
-            // (world_run_v4.rs settle path via CommandRejectKind::parse
-            // fallback; world_report.rs). A refused tail is a legitimate
-            // edge terminal by the existing contract, not a dropped action:
-            // both commands drain exactly once, in FIFO order.
-            const batchTakes = h.takeReplies.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-            const firstByCmd = new Map<string, Record<string, unknown>>();
-            for (const take of batchTakes) {
-                const cmd = take["globalCmd"] as string;
-                if (!firstByCmd.has(cmd)) {
-                    firstByCmd.set(cmd, take);
-                }
-            }
-            assert.deepEqual([...firstByCmd.keys()], ["1", "2"], "both filed commands settle FIFO exactly once");
-            const headTake = firstByCmd.get("1") as Record<string, unknown>;
-            const tailTake = firstByCmd.get("2") as Record<string, unknown>;
-            assert.equal(headTake["outcome"], "ready", "head move swaps and settles ready");
-            assert.equal(headTake["result"], null, "drained move resolves a null take result");
-            assert.equal(tailTake["outcome"], "failed", "boundary repeat settles failed, never dropped");
-            assert.equal(tailTake["kind"], "operation-refused", "boundary noop normalizes to the expected refusal kind");
-            // A repeated Describe transport attempt never repeats commands.
-            const globalCmds = batchTakes.map((t) => t["globalCmd"] as string);
-            assert.equal(new Set(globalCmds).size, globalCmds.length, "sent commands never replay");
+            assert.deepEqual(h.wins.map((w) => ({ ...frameOf(w) })), nativeBefore,
+                "stale replay does not apply");
+            // Both positions settle from the one replayed batch. The head
+            // move swaps; the repeat meets the moved boundary. After the swap
+            // win-a is at the left edge with no left neighbor, so the planner
+            // reports Boundary (directional.rs NoopReason::Boundary), the
+            // session refuses PlannerNoop (session/ops/move.rs), and the
+            // settlement normalizes the unknown token to `operation-refused`
+            // (world_run_v4.rs via CommandRejectKind::parse; world_report.rs).
+            assert.deepEqual(
+                inlineOutcomesAt(h, catchIndex).map(({ position, outcome, result, kind }) => [position, outcome, result, kind]),
+                [[0, "ready", null, null], [1, "failed", null, "operation-refused"]],
+                "both sealed positions settle exactly once in the replay",
+            );
+            // Commands never replay: the exact ambiguous replay repeats the
+            // same source bytes. Key by source+position, not call index.
+            const identities = distinctInlineCommands(h, "move-directional")
+                .map(({ index, position }) => `${String(describeEnvelopeAt(h, index)["source"])}:${position}`);
+            assert.equal(identities.length, 2, "two presses, two sent commands");
+            assert.deepEqual(
+                distinctInlineCommands(h, "move-directional").map(({ position }) => position),
+                [0, 1],
+                "both presses keep their ordered positions in the sealed batch",
+            );
+            assert.ok(!h.replies.has(headIndex), "expired capture never evaluated by the broker");
             await h.settle();
             const converged = lastDescribeReply(h);
             appliedMatchesReply(h, converged);
@@ -556,25 +618,13 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 framesAfterCatchup,
                 "settlement keeps the drained frames",
             );
-            assert.equal(h.commandPayloads("move-directional").length, 2, "no command replay after settlement");
-            // A remembered take may legitimately reread an already-settled
-            // ready (take-lane memory, not a re-execution), so settlement
-            // proof is per-identity, not a global uniqueness count: every
-            // take names a drained command, first settlements stay FIFO,
-            // and no identity ever settles a conflicting outcome.
-            const settledTakes = h.takeReplies.map((raw) => JSON.parse(raw) as Record<string, unknown>);
-            const settledFirst = new Map<string, Record<string, unknown>>();
-            for (const take of settledTakes) {
-                const cmd = take["globalCmd"] as string;
-                assert.ok(cmd === "1" || cmd === "2", `take names a drained command, got ${cmd}`);
-                if (!settledFirst.has(cmd)) {
-                    settledFirst.set(cmd, take);
-                } else {
-                    assert.equal(take["outcome"], (settledFirst.get(cmd) as Record<string, unknown>)["outcome"], `reread agrees with the first settlement for ${cmd}`);
-                }
-            }
-            assert.deepEqual([...settledFirst.keys()], ["1", "2"], "both terminal identities settle FIFO exactly once");
-            assert.ok(!h.replies.has(headIndex), "expired capture never evaluated by the broker");
+            assert.equal(distinctInlineCommands(h, "move-directional").length, 2,
+                "no command replay after settlement");
+            assert.deepEqual(
+                inlineOutcomes(h).map(({ capture, position, outcome }) => [capture, position, outcome]),
+                [[catchIndex, 0, "ready"], [catchIndex, 1, "failed"]],
+                "the replayed batch settles FIFO by position, exactly once",
+            );
         } finally {
             await h.stop();
         }
@@ -594,11 +644,11 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 h.wins.map((win) => [win.internalId, frameOf(win).w]),
             );
             // Press 0 through the production callback: the direct v4
-            // resize files on the queue lane and the real Engine plans it.
+            // resize rides the capture-local inline lane and the real Engine plans it.
             let before = widths();
             h.handle.requestResize("left", "outwards");
             h.runTimers();
-            assert.equal(h.commandPayloads("resize").length, 1, "first press files the direct resize");
+            assert.equal(inlineCommandRecords(h, "resize").length, 1, "first press files the direct resize");
             const headIndex = await h.flush();
             const headReply = JSON.parse(h.replies.get(headIndex) as string) as Record<string, unknown>;
             assert.notEqual(headReply["outcome"], "rejected", "real Engine decodes the direct resize");
@@ -614,7 +664,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             before = widths();
             h.handle.requestResize("left", "outwards");
             h.runTimers();
-            assert.equal(h.commandPayloads("resize").length, 2, "second press files the direct resize again");
+            assert.equal(inlineCommandRecords(h, "resize").length, 2, "second press files the direct resize again");
             const tailIndex = await h.flush();
             const tailReply = JSON.parse(h.replies.get(tailIndex) as string) as Record<string, unknown>;
             assert.notEqual(tailReply["outcome"], "rejected", "real Engine decodes the repeated resize");
@@ -630,7 +680,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             before = widths();
             h.handle.requestToggleOrientation();
             h.runTimers();
-            assert.equal(h.commandPayloads("toggle-orientation").length, 1, "orientation files the direct toggle");
+            assert.equal(inlineCommandRecords(h, "toggle-orientation").length, 1, "orientation files the direct toggle");
             const orientIndex = await h.flush();
             const orientReply = JSON.parse(h.replies.get(orientIndex) as string) as Record<string, unknown>;
             assert.notEqual(orientReply["outcome"], "rejected", "real Engine decodes the direct toggle");
@@ -654,15 +704,22 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             // held unanswered, so every capture so far is unproven.
             assert.ok(h.reads.length >= 1, "bind seeds a presentation read");
             assert.equal(h.effectCalls.length, 1, "one held effect-facts waiter");
-            // Rapid batch: two presses drain in one genuine capture, and
-            // both commands settle on the take lane.
+            // Rapid presses: the first dispatches immediately and the
+            // second parks behind it; both settle their own positional
+            // inline results through the real Engine.
             h.handle.requestFocus("left");
             h.handle.requestFocus("right");
-            await awaitQueueCount(h, "focus-directional", 2);
-            const batchIndex = await awaitDispatch(h);
+            const firstIndex = await awaitDispatch(h);
+            await h.flushAt(firstIndex);
+            const batchIndex = await awaitDescribeFrom(h, firstIndex + 1);
             const batchReply = JSON.parse(h.replies.get(await h.flushAt(batchIndex)) as string) as Record<string, unknown>;
-            assert.notEqual(batchReply["outcome"], "rejected", "real Engine drains the batch");
-            assert.deepEqual(takeReadys(h).map((t) => t["globalCmd"]), ["1", "2"], "both batch commands settle FIFO");
+            assert.notEqual(batchReply["outcome"], "rejected", "real Engine drains the rapid presses");
+            assert.deepEqual(
+                [...inlineOutcomesAt(h, firstIndex), ...inlineOutcomesAt(h, batchIndex)]
+                    .map(({ capture, position, outcome }) => [capture, position, outcome]),
+                [[firstIndex, 0, "ready"], [batchIndex, 0, "ready"]],
+                "both rapid presses settle FIFO by capture and position",
+            );
             // The overlapping publication dirtied the bind read. Serve the
             // pending reads from the retained broker: the cache holds the
             // batch projection with no covering witness.
@@ -760,39 +817,31 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
         }
     });
 
-    it("seals the admitted D press before T activates under the Queue ACK", async () => {
+    it("seals the immediate float press before a later activation can join its capture", async () => {
         const h = await makeHarness("win-b", ["win-a", "win-b"]);
         try {
             await discover(h);
             const initial = lastDescribeReply(h);
             assertFloats(initial, { "win-a": false, "win-b": false });
             const n0 = describeCount(h);
-            // Hold only delivery: the broker really admits the command before T.
-            const held: Array<{ reply: string; callback: (reply: unknown) => void }> = [];
-            h.deliverQueueAck = (reply, callback) => {
-                held.push({ reply, callback });
-            };
+            // The press dispatches its capture synchronously on the free
+            // wire: the cut is frozen before the later native activation.
             activate(h, "win-a");
             press(h, "Meta+G");
-            await awaitQueueCount(h, "toggle-float", 1);
-            assert.equal(h.commandPayloads("toggle-float").length, 1);
-            for (let round = 0; held.length === 0 && round < 200; round += 1) {
-                await new Promise<void>((resolve) => setTimeout(resolve, 0));
-            }
-            const ack = held.shift();
-            assert.ok(ack, "the real broker acknowledged admission");
-            assert.equal(JSON.parse(ack.reply)["outcome"], "queued");
-            h.deliverQueueAck = (reply, callback) => callback(reply);
-            activate(h, "win-b");
-            h.runTimers();
-            assert.equal(describeCount(h), n0, "no capture drains before Queue ACK");
-            ack.callback(ack.reply);
             const index = await awaitDispatch(h);
+            assert.equal(describeCount(h), n0 + 1, "the press owns its dispatched capture immediately");
+            assert.equal(inlineCommandRecords(h, "toggle-float").length, 1);
             const report = reportAt(h, index);
             assert.equal(report["focused"], "win-a");
             assert.deepEqual(report["focusChanges"], {
                 after: initial["rev"], events: [{ kind: "foreground", win: "win-a" }],
             });
+            // A later activation cannot retarget the sealed capture: it
+            // only dirties native work for the catchup.
+            activate(h, "win-b");
+            h.runTimers();
+            assert.equal(describeCount(h), n0 + 1, "no second capture opens while the sealed flight is in flight");
+            assert.equal(reportAt(h, index)["focused"], "win-a", "the sealed cut still reports the press-time focus");
             h.geometryWrites.length = 0;
             await h.flushAt(index);
             const drained = lastDescribeReply(h);
@@ -854,7 +903,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 press(h, "Meta+G");
 
                 const first = await awaitDispatch(h);
-                assert.equal(h.commandPayloads("toggle-float").length, 1, "boundary splits Queue filing");
+                assert.equal(inlineCommandRecords(h, "toggle-float").length, 1, "boundary splits capture filing");
                 const firstReport = reportAt(h, first);
                 assert.equal(firstReport["focused"], "win-a");
                 assert.deepEqual(firstReport["focusChanges"], {
@@ -905,7 +954,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             press(h, "Meta+G");
             Object.defineProperty(h.workspace, "activeWindow", active);
             assert.ok(reentered, "the real registered callback read the torn subject");
-            assert.equal(h.commandPayloads("toggle-float").length, 0);
+            assert.equal(inlineCommandRecords(h, "toggle-float").length, 0);
             press(h, "Meta+G");
             const index = await awaitDispatch(h);
             const report = reportAt(h, index);
@@ -916,7 +965,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             await h.flushAt(index);
             await h.settle();
             const settled = lastDescribeReply(h);
-            assert.equal(h.commandPayloads("toggle-float").length, 1);
+            assert.equal(inlineCommandRecords(h, "toggle-float").length, 1);
             assert.deepEqual(floatSubjects(h), ["win-b"]);
             assertFloats(settled, { "win-a": false, "win-b": true });
             appliedMatchesReply(h, settled);
@@ -946,7 +995,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             const priorReply = lastDescribeReply(h);
             assert.deepEqual(floatSubjects(h), [], "the parked predecessor cannot drain the D or T press");
             const first = await awaitDescribeFrom(h, predecessor + 1);
-            assert.equal(h.commandPayloads("toggle-float").length, 1);
+            assert.equal(inlineCommandRecords(h, "toggle-float").length, 1);
             const firstReport = reportAt(h, first);
             assert.equal(firstReport["focused"], "win-a");
             assert.deepEqual(firstReport["focusChanges"], { after: priorReply["rev"], events: null });
@@ -1035,7 +1084,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                     firstEvents.push({ kind: "foreground", win: "win-c" });
                 }
                 assert.deepEqual(firstReport["focusChanges"], { after: issued["rev"], events: firstEvents });
-                assert.equal(h.commandPayloads("toggle-float").length, 1,
+                assert.equal(inlineCommandRecords(h, "toggle-float").length, 1,
                     "the later shortcut cannot file before the first cut incorporates");
                 h.geometryWrites.length = 0;
                 await h.flushAt(first);
@@ -1084,7 +1133,6 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 const initial = lastDescribeReply(h);
                 const frames = replyFrames(initial);
                 assert.ok(frames.get("win-b")!.x < frames.get("win-a")!.x);
-                const n0 = describeCount(h);
                 // Model a delayed native focus setter. Do not emit an
                 // activation or mutate the foreground between the cuts.
                 const active = Object.getOwnPropertyDescriptor(h.workspace, "activeWindow");
@@ -1104,34 +1152,76 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                     },
                 });
                 press(h, "Meta+H");
-                const focusFlight = forcedFlight ? await awaitDispatch(h) : null;
+                const focusFlight = await awaitDispatch(h);
                 assert.equal(h.activeRef?.internalId, "win-a");
                 if (nested) {
                     assert.ok(reentered, "the nested shortcut ran in the outer focus callback");
+                } else if (forcedFlight) {
+                    // Settle the focus capture first: the float press then
+                    // owns a fresh immediate capture.
+                    await h.flushAt(focusFlight);
+                    press(h, "Meta+G");
                 } else {
+                    // Press while the focus capture flies: the float parks
+                    // and releases into the next capture.
                     press(h, "Meta+G");
                 }
                 let predecessor = initial;
-                if (focusFlight !== null) {
-                    await h.flushAt(focusFlight);
+                if (!nested) {
+                    if (!forcedFlight) {
+                        await h.flushAt(focusFlight);
+                    }
                     predecessor = lastDescribeReply(h);
                     assert.equal((predecessor["focusRequest"] as Record<string, unknown>)["target"], "win-b");
                     assertFloats(predecessor, { "win-a": false, "win-b": false });
                     assert.deepEqual(floatSubjects(h), []);
                     assert.equal(h.activeRef?.internalId, "win-a");
                 }
-                const floatFlight = await awaitDispatch(h);
+                let floatFlight = await awaitDispatch(h);
+                if (nested) {
+                    assert.equal(floatFlight, focusFlight, "nested float rides the focus capture");
+                } else {
+                    assert.ok(floatFlight > focusFlight, "parked or fresh float owns its own capture");
+                    // A settled focus can release an observation-only
+                    // catchup before the parked float dispatches. Drain any
+                    // such predecessor, then bind the assertions to the
+                    // capture that actually carries the float command.
+                    for (let round = 0; round < 3; round += 1) {
+                        if (inlineCommandRecords(h, "toggle-float")
+                            .some(({ index }) => index === floatFlight)) {
+                            break;
+                        }
+                        await h.flushAt(floatFlight);
+                        predecessor = lastDescribeReply(h);
+                        h.runTimers();
+                        const command = inlineCommandRecords(h, "toggle-float")
+                            .find(({ index }) => index > focusFlight);
+                        assert.ok(command, "the parked float dispatched after the catchup");
+                        floatFlight = command.index;
+                    }
+                }
                 const cut = reportAt(h, floatFlight);
                 assert.equal(cut["focused"], "win-a");
                 assert.deepEqual(cut["focusChanges"], { after: predecessor["rev"], events: [] });
-                assert.equal(describeCount(h), n0 + (forcedFlight ? 2 : 1));
                 await h.flushAt(floatFlight);
                 const drained = lastDescribeReply(h);
                 assert.equal(BigInt(drained["rev"] as string), BigInt(predecessor["rev"] as string) + 1n);
-                assert.equal(h.commandPayloads("toggle-float").length, 1, "float belongs to the dispatched cut");
-                assert.ok(h.commandPayloads("focus-directional")[0]!.index < h.commandPayloads("toggle-float")[0]!.index,
-                    "focus files before float, even when float reenters its getter");
-                assert.deepEqual(takeReadys(h).map((take) => take["globalCmd"]), ["1", "2"]);
+                const floatCommands = inlineCommandRecords(h, "toggle-float");
+                assert.equal(floatCommands.length, 1, "float is captured exactly once");
+                const focusCommand = inlineCommandRecords(h, "focus-directional")[0]!;
+                const floatCommand = floatCommands[0]!;
+                assert.ok(
+                    focusCommand.index < floatCommand.index ||
+                    (focusCommand.index === floatCommand.index && focusCommand.position < floatCommand.position),
+                    "focus causally precedes float in capture and position order",
+                );
+                assert.deepEqual(
+                    inlineOutcomes(h).map(({ capture, position, outcome }) => [capture, position, outcome]),
+                    nested
+                        ? [[focusFlight, 0, "ready"], [focusFlight, 1, "ready"]]
+                        : [[focusFlight, 0, "ready"], [floatFlight, 0, "ready"]],
+                    "focus and float settle their positional results in order",
+                );
                 assert.deepEqual(floatSubjects(h), ["win-b"]);
                 assertFloats(drained, { "win-a": false, "win-b": true });
                 Object.defineProperty(h.workspace, "activeWindow", active);
@@ -1146,7 +1236,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
         });
     }
 
-    it("queues two rapid float presses while pending, executing float then unfloat FIFO with latest-only apply", async () => {
+    it("executes two rapid float presses as one ordered inline batch, ending tiled", async () => {
         const h = await makeHarness("win-a", ["win-a", "win-b"]);
         try {
             await discover(h);
@@ -1154,9 +1244,15 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             const frameABefore = initialFrames.get("win-a");
             const frameBBefore = initialFrames.get("win-b");
             assert.ok(frameABefore !== undefined && frameBBefore !== undefined);
+            // Stage the rapid pair behind a normal commandless observation:
+            // both float presses park, drain together, and the original
+            // latest-only native outcome (zero intermediate geometry writes)
+            // is preserved.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the staged predecessor is a normal commandless observation");
             h.geometryWrites.length = 0;
-
-            const n0 = describeCount(h);
             press(h, "Meta+G");
             press(h, "Meta+G");
 
@@ -1164,48 +1260,53 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             assert.ok(!h.logs.some((l) => l.includes("command-busy")), "no command-busy refusal");
             assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "no shortcut failure");
 
-            const batchIndex = await awaitDispatch(h);
-            const payloads = h.commandPayloads("toggle-float");
-            assert.equal(payloads.length, 2, "both rapid float presses file FIFO");
-            for (const q of payloads) {
-                assert.deepEqual(
-                    (q.body["command"] as Record<string, unknown>)["win"],
-                    { currentFocus: true },
-                    "toggle-float files explicit execution-time currentFocus marker",
-                );
-                assert.equal((q.body["command"] as Record<string, unknown>)["rect"], null);
-            }
-
+            const n0 = describeCount(h);
+            assert.equal(n0, describeOrdinal(h, commandless) + 1, "both float presses stay parked behind the commandless flight");
+            assert.equal(inlineCommandRecords(h, "toggle-float").length, 0,
+                "neither rapid float reached the wire before the predecessor settles");
+            await h.flushAt(commandless);
+            assert.deepEqual(h.geometryWrites, [], "the commandless predecessor writes no geometry");
+            const batchIndex = await awaitDescribeFrom(h, commandless + 1);
             assert.equal(describeCount(h), n0 + 1, "one capture drains both parked float presses");
+            const payloads = inlineCommandRecords(h, "toggle-float");
+            assert.equal(payloads.length, 2, "both rapid float presses reached the wire FIFO");
+            assert.deepEqual(payloads.map(({ index, position }) => [index, position]),
+                [[batchIndex, 0], [batchIndex, 1]], "both toggles share the disambiguation capture");
+            for (const entry of payloads) {
+                assert.deepEqual(entry.command["win"], { currentFocus: true },
+                    "toggle-float carries explicit execution-time currentFocus marker");
+                assert.equal(entry.command["rect"], null, "implicit toggle never carries a press-time frame");
+            }
             const batchReply = JSON.parse(h.replies.get(await h.flushAt(batchIndex)) as string) as Record<string, unknown>;
             assert.notEqual(batchReply["outcome"], "rejected", "real Engine drains the float batch");
             appliedMatchesReply(h, batchReply);
 
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 2, "both float presses settle FIFO on the take lane");
-            assert.deepEqual(takes.map((t) => t["globalCmd"]), ["1", "2"]);
             assert.deepEqual(
-                takes.map((t) => (t["result"] as Record<string, unknown>)["op"]),
+                inlineOutcomesAt(h, batchIndex).map(({ position, outcome, result }) => [position, outcome, result?.["win"]]),
+                [[0, "ready", "win-a"], [1, "ready", "win-a"]],
+                "both float presses settle their own positional result in order",
+            );
+            assert.deepEqual(
+                inlineReadys(h).map((settled) => settled.result?.["op"]),
                 ["toggle-float", "toggle-float"],
+                "each settlement carries the core toggle result",
             );
-            assert.deepEqual(
-                takes.map((t) => (t["result"] as Record<string, unknown>)["win"]),
-                ["win-a", "win-a"],
-            );
+            assert.deepEqual(floatSubjects(h), ["win-a", "win-a"]);
 
-            // Final publication returns win-a to tiled: no intermediate float frame written.
+            // Final publication returns win-a to tiled: the pair is one
+            // latest-only state and writes no intermediate float frame.
             const winRows = (batchReply["windows"] as Record<string, unknown>[]) ?? [];
             const rowA = winRows.find((r) => r["win"] === "win-a");
             assert.ok(rowA !== undefined && rowA["floating"] === false, "float then unfloat leaves win-a tiled");
-            assert.deepEqual(frameOf(winById(h, "win-a")), frameABefore, "win-a ends at tiled frame without intermediate float writes");
-            assert.deepEqual(frameOf(winById(h, "win-b")), frameBBefore, "win-b ends at tiled frame without intermediate reflow writes");
-            assert.deepEqual(h.geometryWrites, [], "exact latest-only setter history: zero intermediate geometry writes");
+            assert.deepEqual(frameOf(winById(h, "win-a")), frameABefore, "win-a ends at its tiled frame");
+            assert.deepEqual(frameOf(winById(h, "win-b")), frameBBefore, "win-b ends at its tiled frame");
+            assert.deepEqual(h.geometryWrites, [], "zero intermediate float/reflow geometry writes");
         } finally {
             await h.stop();
         }
     });
 
-    it("queues two rapid float presses while capture is in-flight against execution-time currentFocus", async () => {
+    it("queues two rapid float presses behind a commandless flight against execution-time currentFocus", async () => {
         const h = await makeHarness("win-a", ["win-a", "win-b", "win-c"]);
         try {
             await discover(h);
@@ -1216,12 +1317,22 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
                 "engine settles positional row B,C,A",
             );
 
-            // Dispatch a focus-left capture so a DescribeWorld flight is in-flight.
+            // Dispatch a focus-left capture so core focus settles on win-c.
             h.handle.requestFocus("left");
-            await awaitQueueCount(h, "focus-directional", 1);
             const focusFlightIndex = await awaitDispatch(h);
+            const focusReply = JSON.parse(h.replies.get(await h.flushAt(focusFlightIndex)) as string) as Record<string, unknown>;
+            assert.notEqual(focusReply["outcome"], "rejected");
+            appliedMatchesReply(h, focusReply);
+            assert.deepEqual(h.focused, ["win-c"], "focus flight settles on win-c");
 
-            // While the first capture is in-flight, press Meta+G twice rapidly.
+            // Stage a normal commandless observation, then press Meta+G
+            // twice while it is in-flight: both floats park and drain as one
+            // capture against the settled execution-time focus.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the staged predecessor is a normal commandless observation");
+            h.geometryWrites.length = 0;
             h.handle.requestFloat();
             h.handle.requestFloat();
 
@@ -1229,40 +1340,42 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             assert.ok(!h.logs.some((l) => l.includes("command-busy")), "no command-busy refusal");
             assert.ok(!h.logs.some((l) => l.includes("shortcut-failed")), "no shortcut failure");
 
-            // Answer the in-flight focus capture (shifts core focus to win-c);
-            // the parked second float press files once the capture settles and
-            // both drain together in the follow-up capture.
-            const focusReply = JSON.parse(h.replies.get(await h.flushAt(focusFlightIndex)) as string) as Record<string, unknown>;
-            assert.notEqual(focusReply["outcome"], "rejected");
-            appliedMatchesReply(h, focusReply);
-            assert.deepEqual(h.focused, ["win-c"], "focus flight settles on win-c");
-
-            await awaitQueueCount(h, "toggle-float", 2);
-            const floatPayloads = h.commandPayloads("toggle-float");
-            assert.equal(floatPayloads.length, 2, "both float presses queued while capture was in-flight");
-            for (const q of floatPayloads) {
+            assert.equal(inlineCommandRecords(h, "toggle-float").length, 0,
+                "both float presses stay parked behind the commandless flight");
+            await h.flushAt(commandless);
+            assert.deepEqual([...h.geometryWrites], [], "the commandless predecessor writes no geometry");
+            const beforeBatch = new Map(h.wins.map((win) => [win.internalId, { ...frameOf(win) }]));
+            const floatBatchIndex = await awaitDescribeFrom(h, commandless + 1);
+            const floatPayloads = inlineCommandRecords(h, "toggle-float");
+            assert.equal(floatPayloads.length, 2, "both float presses reached the follow-up batch");
+            assert.deepEqual(floatPayloads.map(({ index, position }) => [index, position]),
+                [[floatBatchIndex, 0], [floatBatchIndex, 1]], "both toggles share the disambiguation capture");
+            for (const entry of floatPayloads) {
                 assert.deepEqual(
-                    (q.body["command"] as Record<string, unknown>)["win"],
+                    entry.command["win"],
                     { currentFocus: true },
-                    "in-flight float press files explicit currentFocus marker",
+                    "in-flight float press carries explicit currentFocus marker",
                 );
+                assert.equal(entry.command["rect"], null, "implicit toggle never carries a press-time frame");
             }
 
             // One follow-up capture drains both parked float commands against execution-time currentFocus (win-c).
-            const floatBatchIndex = await awaitDispatch(h);
             const floatBatchReply = JSON.parse(h.replies.get(await h.flushAt(floatBatchIndex)) as string) as Record<string, unknown>;
             assert.notEqual(floatBatchReply["outcome"], "rejected", "real Engine drains the parked float batch");
             appliedMatchesReply(h, floatBatchReply);
 
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 3, "focus + both float presses settle FIFO");
-            assert.deepEqual(takes.map((t) => t["globalCmd"]), ["1", "2", "3"]);
+            const outcomes = inlineOutcomes(h);
+            assert.equal(outcomes.length, 3, "focus + both float presses settle FIFO");
             assert.deepEqual(
-                takes.slice(1).map((t) => (t["result"] as Record<string, unknown>)["op"]),
+                outcomes.map(({ capture, position, outcome }) => [capture, position, outcome]),
+                [[focusFlightIndex, 0, "ready"], [floatBatchIndex, 0, "ready"], [floatBatchIndex, 1, "ready"]],
+            );
+            assert.deepEqual(
+                outcomes.slice(1).map((settled) => settled.result?.["op"]),
                 ["toggle-float", "toggle-float"],
             );
             assert.deepEqual(
-                takes.slice(1).map((t) => (t["result"] as Record<string, unknown>)["win"]),
+                outcomes.slice(1).map((settled) => settled.result?.["win"]),
                 ["win-c", "win-c"],
                 "both float commands resolve to execution-time currentFocus win-c, not press-time win-a",
             );
@@ -1270,6 +1383,14 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             const winRows = (floatBatchReply["windows"] as Record<string, unknown>[]) ?? [];
             const rowC = winRows.find((r) => r["win"] === "win-c");
             assert.ok(rowC !== undefined && rowC["floating"] === false, "float then unfloat leaves win-c tiled");
+            // Only windows whose final frame differs receive a setter, and
+            // each receives it once: no intermediate float-on/reflow frame.
+            const written = h.geometryWrites.map((row) => row.slice(0, row.indexOf("@"))).sort();
+            const changed = h.wins
+                .filter((win) => JSON.stringify(frameOf(win)) !== JSON.stringify(beforeBatch.get(win.internalId)))
+                .map((win) => win.internalId)
+                .sort();
+            assert.deepEqual(written, changed, "the float pair writes only each final changed frame");
         } finally {
             await h.stop();
         }
@@ -1310,9 +1431,8 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             h.geometryWrites.length = 0;
             h.focused.length = 0;
 
-            // Queue focus-left (shifts execution-time focus from win-a to win-b).
+            // Press focus-left and dispatch its capture (shifts execution-time focus from win-a to win-b).
             press(h, "Meta+H");
-            await awaitQueueCount(h, "focus-directional", 1);
             const focusFlightIndex = await awaitDispatch(h);
 
             // Press float while focus-left is in-flight (press-time active is win-a at [1400, 77, 333, 222]).
@@ -1322,14 +1442,14 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             assert.deepEqual(h.focused, ["win-b"], "focus shifts from win-a to win-b");
 
             const floatFlightIndex = await awaitDispatch(h);
-            const floatPayloads = h.commandPayloads("toggle-float");
+            const floatPayloads = inlineCommandRecords(h, "toggle-float");
             assert.equal(floatPayloads.length, 5);
             assert.deepEqual(
-                (floatPayloads[4]?.body["command"] as Record<string, unknown>)["win"],
+                floatPayloads[4]?.command["win"],
                 { currentFocus: true },
             );
             assert.equal(
-                (floatPayloads[4]?.body["command"] as Record<string, unknown>)["rect"],
+                floatPayloads[4]?.command["rect"],
                 null,
                 "press-time floating frame of win-a must not attach to execution-time subject win-b",
             );
@@ -1342,9 +1462,9 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             const floatReply = JSON.parse(h.replies.get(await h.flushAt(floatFlightIndex)) as string) as Record<string, unknown>;
             assert.notEqual(floatReply["outcome"], "rejected");
 
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 6);
-            const floatResult = takes[5]?.["result"] as Record<string, unknown>;
+            const settledBefore = inlineOutcomes(h);
+            assert.equal(settledBefore.length, 6);
+            const floatResult = settledBefore[5]?.result as Record<string, unknown>;
             assert.equal(floatResult["op"], "toggle-float");
             assert.equal(floatResult["win"], "win-b");
             assertFloats(floatReply, { "win-a": true, "win-b": false });
@@ -1379,13 +1499,11 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             // Float and maximize win-a on out-right; win-b sits on out-left so
             // focus("left") genuinely crosses outputs from floating-maximized win-a.
             h.handle.requestFloat();
-            await awaitQueueCount(h, "toggle-float", 1);
             await h.flushAt(await awaitDispatch(h));
             h.runTimers();
             await h.settle();
 
             h.handle.requestMaximize();
-            await awaitQueueCount(h, "toggle-maximize", 1);
             const maxFlightIndex = await awaitDispatch(h);
             const maxReply = JSON.parse(h.replies.get(await h.flushAt(maxFlightIndex)) as string) as Record<string, unknown>;
             assert.notEqual(maxReply["outcome"], "rejected");
@@ -1396,10 +1514,9 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             h.focused.length = 0;
 
             h.handle.requestFocus("left");
-            await awaitQueueCount(h, "focus-directional", 1);
             const focusFlightIndex = await awaitDispatch(h);
 
-            // Press float while focus-left is in-flight: must queue for win-b, never clear win-a's maximize!
+            // Press float while focus-left is in-flight: must park for win-b, never clear win-a's maximize!
             h.handle.requestFloat();
             assert.equal(winById(h, "win-a").maximizeMode, 3, "must not eagerly clear maximize on press-time win-a");
             assert.ok(
@@ -1411,14 +1528,13 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             assert.notEqual(focusReply["outcome"], "rejected");
             assert.deepEqual(h.focused, ["win-b"]);
 
-            await awaitQueueCount(h, "toggle-float", 2);
             const floatFlightIndex = await awaitDispatch(h);
             const floatReply = JSON.parse(h.replies.get(await h.flushAt(floatFlightIndex)) as string) as Record<string, unknown>;
             assert.notEqual(floatReply["outcome"], "rejected");
 
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 4);
-            assert.equal((takes[3]?.["result"] as Record<string, unknown>)["win"], "win-b");
+            const outcomes = inlineOutcomes(h);
+            assert.equal(outcomes.length, 4);
+            assert.equal(outcomes[3]?.result?.["win"], "win-b");
             assert.equal(winById(h, "win-a").maximizeMode, 3, "win-a maximize state stays untouched");
             assert.ok(
                 !h.nativeStateWrites.some((w) => w.startsWith("win-a@setMaximize:")),
@@ -1434,7 +1550,7 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
         try {
             await discover(h);
             h.handle.requestFloat();
-            await h.flush();
+            const startIndex = await h.flush();
             h.runTimers();
             await h.settle();
 
@@ -1442,33 +1558,51 @@ describe("world entry rapid directional FIFO against the real Engine", () => {
             winById(h, "win-a").frameGeometry = { x: 111, y: 77, width: 333, height: 222 };
             h.geometryWrites.length = 0;
 
-            // Rapid double toggle: unfloat (captures moved rect) -> re-float (restores moved rect).
+            // Stage the double toggle behind a normal commandless
+            // observation so both presses drain as one batch. The unfloat
+            // captures the moved floating rect; the repeat re-floats the
+            // implicit tiled subject. Only the latest publication applies,
+            // so the pair writes no intermediate geometry.
+            h.fire("windowActivated");
+            const commandless = await awaitDispatch(h);
+            assert.equal(describeEnvelopeAt(h, commandless)["inlineCommands"], undefined,
+                "the staged predecessor is a normal commandless observation");
             press(h, "Meta+G");
             press(h, "Meta+G");
 
-            const batchIndex = await awaitDispatch(h);
-            const payloads = h.commandPayloads("toggle-float");
-            assert.equal(payloads.length, 3);
-            for (const q of payloads.slice(1)) {
-                assert.equal((q.body["command"] as Record<string, unknown>)["rect"], null,
-                    "the moved frame belongs in the native cut, not either implicit Queue command");
-            }
-
+            const n0 = describeCount(h);
+            assert.equal(n0, describeOrdinal(h, commandless) + 1, "both toggles stay parked behind the commandless flight");
+            assert.equal(inlineCommandRecords(h, "toggle-float").length, 1,
+                "only setup reached the wire before the predecessor settles");
+            await h.flushAt(commandless);
+            const batchIndex = await awaitDescribeFrom(h, commandless + 1);
+            assert.equal(describeCount(h), n0 + 1, "one capture drains the double toggle");
+            const payloads = inlineCommandRecords(h, "toggle-float");
+            assert.equal(payloads.length, 3, "setup plus both rapid toggles reached the wire");
+            assert.deepEqual(
+                payloads.slice(1).map(({ index, position, command }) => [index, position, command["rect"]]),
+                [[batchIndex, 0, null], [batchIndex, 1, null]],
+                "the moved frame belongs in the native cut, not either implicit toggle",
+            );
             const cutWindows = reportAt(h, batchIndex)["windows"] as Array<Record<string, unknown>>;
-            assert.deepEqual(cutWindows.find((row) => row["win"] === "win-a")?.["rect"], [111, 77, 333, 222]);
+            assert.deepEqual(cutWindows.find((row) => row["win"] === "win-a")?.["rect"],
+                [111, 77, 333, 222], "the capture carries the still-floating moved frame");
             const batchReply = JSON.parse(h.replies.get(await h.flushAt(batchIndex)) as string) as Record<string, unknown>;
             assert.notEqual(batchReply["outcome"], "rejected");
             appliedMatchesReply(h, batchReply);
 
-            const takes = takeReadys(h);
-            assert.equal(takes.length, 3);
-            assert.deepEqual(takes.slice(1).map((t) => t["globalCmd"]), ["2", "3"]);
+            const outcomes = inlineOutcomes(h);
+            assert.equal(outcomes.length, 3);
             assert.deepEqual(floatSubjects(h), ["win-a", "win-a", "win-a"]);
+            assert.deepEqual(
+                outcomes.map(({ capture, position, outcome }) => [capture, position, outcome]),
+                [[startIndex, 0, "ready"], [batchIndex, 0, "ready"], [batchIndex, 1, "ready"]],
+            );
             const winRows = (batchReply["windows"] as Record<string, unknown>[]) ?? [];
             const rowA = winRows.find((r) => r["win"] === "win-a");
             assert.ok(rowA !== undefined && rowA["floating"] === true, "double toggle from floating leaves win-a floating");
             assert.deepEqual(rowA["frame"], [111, 77, 333, 222], "retained moved placement survives double toggle");
-            assert.deepEqual(h.geometryWrites, [], "zero intermediate tile/reflow geometry writes");
+            assert.deepEqual(h.geometryWrites, [], "the double toggle writes no intermediate geometry");
         } finally {
             await h.stop();
         }

@@ -600,20 +600,21 @@ describe("entry connection sequencing (K1a)", () => {
         const retryBody = JSON.parse((sends[1] as Call).payload) as Record<string, unknown>;
         assert.equal(retryBody["type"], "settings");
         assert.equal(retryBody["rev"], firstRev, "equal content retains the revision");
-        // Accepting the retry authorizes dispatch, which files the queued
-        // focus press via QueueWorldCommand; answering it filed lets the
-        // draining capture (the first report) follow.
+        // Accepting the retry authorizes dispatch, which carries the parked
+        // focus press as one capture-local inline command on the first
+        // report; no queue lane exists on this route.
         (sends[1] as Call).callback(
             settingsAccept("test-adapter", GEN, retryBody["req"] as string, retryBody["rev"] as string),
         );
-        const queueCall = flow.calls.filter((c) => c.method === "QueueWorldCommand").pop() as Call | undefined;
-        assert.ok(queueCall !== undefined, "queued press files after accepted retry");
-        const queueBody = JSON.parse(queueCall.payload) as Record<string, unknown>;
-        queueCall.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: GEN,
-            client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1",
-        }));
-        assert.ok(flow.calls.some((c) => c.method === "DescribeWorld"), "report after accepted retry");
+        const reportCall = flow.calls.filter((c) => c.method === "DescribeWorld").pop() as Call | undefined;
+        assert.ok(reportCall !== undefined, "report dispatches after accepted retry");
+        const reportBody = JSON.parse(reportCall.payload) as Record<string, unknown>;
+        const inline = reportBody["inlineCommands"] as Array<Record<string, unknown>>;
+        assert.ok(Array.isArray(inline) && inline.length === 1, "parked focus press rides one inline command");
+        assert.equal(inline[0]?.["op"], "focus-directional", "inline command is the focus-directional press");
+        assert.deepEqual(inline[0]?.["win"], { currentFocus: true },
+            "inline focus names the live foreground by the closed current-focus marker");
+        assert.equal(inline[0]?.["direction"], "left", "inline focus keeps the pressed direction");
         flow.handle.stop();
     });
 

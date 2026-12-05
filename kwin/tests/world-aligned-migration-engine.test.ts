@@ -19,7 +19,7 @@ import { describe, it } from "node:test";
 
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
 import { parseWorldReply, type WorldReply, type WorldRosterPlan } from "../src/world-report";
-import { createMiniBroker, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
+import { createMiniBroker, inlineCommandsOf, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -212,7 +212,6 @@ interface Harness {
     readonly calls: CapturedCall[];
     readonly answered: Set<number>;
     readonly replies: Map<number, string>;
-    readonly takeReplies: string[];
     readonly timers: Timer[];
     readonly logs: string[];
     readonly membershipWrites: string[];
@@ -332,7 +331,6 @@ async function makeHarness(): Promise<Harness> {
         calls: [],
         answered: new Set<number>(),
         replies: new Map<number, string>(),
-        takeReplies: [],
         timers: [],
         logs: [],
         membershipWrites: [],
@@ -361,15 +359,15 @@ async function makeHarness(): Promise<Harness> {
         },
         flush: async () => {
             const index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
-            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush to the real Engine");
+            assert.ok(index >= 0, "expected a pending DescribeWorld dispatch to flush to the real Engine");
             assert.ok(
                 (harness.calls[index] as CapturedCall | undefined)?.method === "DescribeWorld",
                 "expected the targeted DescribeWorld dispatch to be unanswered",
             );
-            // Mini-broker stamping: the envelope becomes the exact core
-            // report the sole broker would dispatch (own namespace plus at
-            // most one queued command), and the core reply returns bound
-            // with a nulled terminal result.
+            // Mini-broker stamping: the envelope becomes the strict core
+            // report the sole broker would dispatch (own namespace plus the
+            // at-most-one command), and the core reply returns bound with
+            // positional inline outcomes for any capture-local batch.
             const envelope = (harness.calls[index] as CapturedCall).payload;
             const stamped = harness.broker.stampCapture(envelope);
             const { reply: coreReply, settlements } = parseRawEvalWithSettlements(await harness.bridge.send("DescribeWorldWithSettlements", stamped));
@@ -527,17 +525,10 @@ async function makeHarness(): Promise<Harness> {
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback): void => {
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
             harness.calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(harness.broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                const takeReply = harness.broker.answerTake(payload);
-                harness.takeReplies.push(takeReply);
-                callback(takeReply);
-            }
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer: Timer = { delayMs, callback, cancelled: false, fired: false };
@@ -606,12 +597,22 @@ async function discover(h: Harness): Promise<string> {
     return gen;
 }
 
-function lastTakeResult(h: Harness): Record<string, unknown> {
-    const readys = h.takeReplies
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .filter((r) => r["outcome"] === "ready");
-    assert.ok(readys.length > 0, "at least one ready take result");
-    return (readys[readys.length - 1] as Record<string, unknown>)["result"] as Record<string, unknown>;
+function lastInlineResult(h: Harness): Record<string, unknown> {
+    let found: Record<string, unknown> | null = null;
+    for (const raw of h.replies.values()) {
+        const reply = JSON.parse(raw) as Record<string, unknown>;
+        const rows = reply["inlineResults"];
+        if (!Array.isArray(rows)) {
+            continue;
+        }
+        for (const row of rows as Array<Record<string, unknown>>) {
+            if (row["outcome"] === "ready" && row["result"] !== null && typeof row["result"] === "object") {
+                found = row["result"] as Record<string, unknown>;
+            }
+        }
+    }
+    assert.ok(found !== null, "at least one ready inline result");
+    return found;
 }
 
 function publication(h: Harness, index = Math.max(...h.replies.keys())): WorldReply {
@@ -630,8 +631,19 @@ function nativeFor(plan: WorldRosterPlan, out: string, logical: string): string 
     return slot.native;
 }
 
-function queueCount(h: Harness): number {
-    return h.calls.filter((call) => call.method === "QueueWorldCommand").length;
+function inlineCount(h: Harness, op: string): number {
+    let count = 0;
+    for (const call of h.calls) {
+        if (call.method !== "DescribeWorld") {
+            continue;
+        }
+        for (const command of inlineCommandsOf(call.payload)) {
+            if (command["op"] === op) {
+                count += 1;
+            }
+        }
+    }
+    return count;
 }
 
 async function startMigration(h: Harness, direction: "left" | "right", delayedOutputs: readonly string[] = []) {
@@ -664,7 +676,9 @@ async function startMigration(h: Harness, direction: "left" | "right", delayedOu
     h.runTimers();
     const drain = await h.flush();
     const reply = publication(h, drain);
-    assert.equal("result" in JSON.parse(h.replies.get(drain) ?? ""), false, "terminal result is on the take lane");
+    assert.equal("result" in JSON.parse(h.replies.get(drain) ?? ""), false, "no top-level result lane; inline outcomes ride the bound reply");
+    assert.equal(reply.inlineResults?.length, 1, "the migration capture settles its one inline position");
+    assert.equal(reply.inlineResults?.[0]?.outcome, "ready", "the migration inline outcome is ready");
     const plan = reply.rosterPlan;
     assert.ok(plan, "migration publishes typed roster authority");
     assert.deepEqual(plan.baseline.order, nativeOrder);
@@ -743,7 +757,7 @@ async function assertSettlement(h: Harness, move: Migration): Promise<void> {
     assert.deepEqual(h.desktops.map((desk) => desk.id), roster, "settled replay cannot mutate the roster");
     assert.deepEqual([h.outputWrites.length, h.membershipWrites.length, h.viewWrites.length], counts,
         "a fresh settled publication cannot replay native setters");
-    assert.equal(queueCount(h), 1, "one directional migration command, never replayed");
+    assert.equal(inlineCount(h, "migrate-directional"), 1, "one directional migration command, never replayed");
     assert.ok(!h.logs.some((line) => line.includes("command-busy")), "no busy refills");
 }
 
@@ -797,7 +811,7 @@ describe("world migration engine", () => {
         try {
             const move = await startMigration(h, "right");
             await assertSettlement(h, move);
-            const result = lastTakeResult(h);
+            const result = lastInlineResult(h);
             assert.equal(result["op"], "migrate-workspace");
             assert.equal(result["sourceOut"], move.source);
             assert.equal(result["targetOut"], move.target);

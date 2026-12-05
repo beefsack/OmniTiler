@@ -115,21 +115,6 @@ function makeHarness(wins: FakeWindow[], screens: Array<{ name: string; geometry
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -234,17 +219,24 @@ function discover(h: Harness, gen = "gen-1"): void {
     h.runTimers();
     const auto = [...h.calls].reverse().find((c) => c.method === "DescribeWorld");
     assert.ok(auto !== undefined, "expected DescribeWorld after settings accept");
-    const autoBody = JSON.parse((auto as CapturedCall).payload) as Record<string, unknown>;
-    assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+    const autoBody = JSON.parse(auto.payload) as Record<string, unknown>;
+    assert.equal(autoBody["inlineCommands"], undefined, "the idle capture carries no inline batch");
     (auto as CapturedCall).callback(acceptedAutoReply(gen, autoBody["source"] as string, autoBody["nativeInvalid"] as string, "1"));
 }
 
 function lastCommand(h: Harness): Record<string, unknown> | null {
-    const found = [...h.calls].reverse().find((c) => c.method === "QueueWorldCommand");
+    // The producer dispatches its command on the capture envelope's inline
+    // batch; the inner report stays commandless.
+    const found = [...h.calls].reverse().find((c) => c.method === "DescribeWorld");
     if (found === undefined) {
         return null;
     }
-    return (JSON.parse(found.payload) as { command: Record<string, unknown> }).command;
+    const body = JSON.parse(found.payload) as Record<string, unknown>;
+    const commands = body["inlineCommands"];
+    if (!Array.isArray(commands) || commands.length === 0) {
+        return null;
+    }
+    return commands[0] as Record<string, unknown>;
 }
 
 describe("world directional intent (core-owned crossing)", () => {
@@ -413,21 +405,6 @@ describe("world directional intent (core-owned crossing)", () => {
             adapter: "test-adapter",
             callDbus: (_service, _path, _iface, method, payload, callback) => {
                 calls.push({ method, payload, callback });
-                if (method === "QueueWorldCommand") {
-                    const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                    const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                    callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                        client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-                } else if (method === "TakeCommandResult") {
-                    const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                    const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                    const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                    if (stagedTake !== undefined) {
-                        delete (globalThis as Record<string, unknown>)["__takeResult"];
-                        callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                    } else {
-                        callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                    }                }
             },
             scheduleOnce: (delay, cb) => {
                 timers.push({ delay, cb });

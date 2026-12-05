@@ -1,10 +1,11 @@
 // Scope authorization at the ordinary-press ingress: with a non-empty
 // scope class, an ordinary press whose live subject is foreign must
-// never file a QueueWorldCommand. Every current press seam derives its
-// subject from the foreign-filtered active-window gate, so this locks
-// the end-to-end refusal; the central submitCommand original-target
-// check behind it is defense-in-depth for any future explicit-target
-// caller (the implicit-focus marker must never launder a foreign id).
+// never ride a capture's inline command batch. Every current press seam
+// derives its subject from the foreign-filtered active-window gate, so
+// this locks the end-to-end refusal; the central submitCommand
+// original-target check behind it is defense-in-depth for any future
+// explicit-target caller (the implicit-focus marker must never launder a
+// foreign id).
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
@@ -111,16 +112,6 @@ function makeScopedHarness(foreign: FakeWindow, domestic: FakeWindow): Harness {
         scopeClass: "OmniTilerTestWindow",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -220,14 +211,33 @@ function discover(h: Harness, gen = "gen-1"): void {
     (auto as CapturedCall).callback(acceptedAutoReply(gen, autoBody["source"] as string, autoBody["nativeInvalid"] as string, "1"));
 }
 
-function queueCommands(h: Harness): Array<Record<string, unknown>> {
-    return h.calls
-        .filter((c) => c.method === "QueueWorldCommand")
-        .map((c) => (JSON.parse(c.payload) as { command: Record<string, unknown> }).command);
+function inlineCommands(h: Harness): Array<Record<string, unknown>> {
+    assert.equal(
+        h.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length,
+        0,
+        "no local queue or take lane exists",
+    );
+    const commands: Array<Record<string, unknown>> = [];
+    for (const call of h.calls) {
+        if (call.method !== "DescribeWorld") {
+            continue;
+        }
+        const body = JSON.parse(call.payload) as Record<string, unknown>;
+        const inline = body["inlineCommands"];
+        if (inline === undefined) {
+            continue;
+        }
+        assert.ok(Array.isArray(inline), "inlineCommands is an array");
+        for (const entry of inline) {
+            assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry), "inline command is an object");
+            commands.push(entry as Record<string, unknown>);
+        }
+    }
+    return commands;
 }
 
 describe("world scope command ingress", () => {
-    it("files nothing for ordinary presses under a foreign focus", () => {
+    it("sends nothing for ordinary presses under a foreign focus", () => {
         const ws = desk("ws-a");
         const foreign = tiledWin("win-foreign", "firefox", "out-a", ws, 0);
         const domestic = tiledWin("win-domestic", "OmniTilerTestWindow", "out-a", ws, 210);
@@ -244,11 +254,11 @@ describe("world scope command ingress", () => {
         h.shortcuts.get("omnitiler-toggle-maximize")?.();
         h.shortcuts.get("omnitiler-focus-right")?.();
         h.runTimers();
-        assert.deepEqual(queueCommands(h), [], "no foreign press target rides the wire");
+        assert.deepEqual(inlineCommands(h), [], "no foreign press target rides the wire");
         h.handle?.stop();
     });
 
-    it("still files the implicit marker for an in-scope press", () => {
+    it("still sends the implicit marker for an in-scope press", () => {
         const ws = desk("ws-a");
         const foreign = tiledWin("win-foreign", "firefox", "out-a", ws, 0);
         const domestic = tiledWin("win-domestic", "OmniTilerTestWindow", "out-a", ws, 210);
@@ -257,13 +267,13 @@ describe("world scope command ingress", () => {
         h.setActive(domestic);
         h.handle?.requestSticky();
         h.runTimers();
-        const filed = queueCommands(h);
-        assert.equal(filed.length, 1, "one in-scope press files");
+        const filed = inlineCommands(h);
+        assert.equal(filed.length, 1, "one in-scope press sends one inline command");
         assert.deepEqual(filed[0], { op: "toggle-sticky", win: { currentFocus: true } });
         h.handle?.stop();
     });
 
-    it("files the explicit empty marker for directional focus with a genuine null foreground through the registered shortcut", () => {
+    it("sends the explicit empty marker for directional focus with a genuine null foreground through the registered shortcut", () => {
         const ws = desk("ws-a");
         const foreign = tiledWin("win-foreign", "firefox", "out-a", ws, 0);
         const domestic = tiledWin("win-domestic", "OmniTilerTestWindow", "out-a", ws, 210);
@@ -272,9 +282,9 @@ describe("world scope command ingress", () => {
         h.setActive(null);
         h.shortcuts.get("omnitiler-focus-left")?.();
         h.runTimers();
-        assert.deepEqual(queueCommands(h), [
+        assert.deepEqual(inlineCommands(h), [
             { op: "focus-directional", win: "", direction: "left" },
-        ], "genuine nofocus files the explicit empty win through production entry");
+        ], "genuine nofocus sends the explicit empty win through production entry");
         h.handle?.stop();
     });
 });

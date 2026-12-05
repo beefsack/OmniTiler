@@ -131,16 +131,8 @@ describe("Unit 5 close-token retirement", () => {
             h.replies.set(flightAIdx, checkedReplyA);
             flightACall.callback(checkedReplyA);
 
-            // Answer any TakeCommandResult from A's skipped reply.
-            for (let i = 0; i < h.calls.length; i += 1) {
-                if (!h.answered.has(i) && h.calls[i]!.method === "TakeCommandResult") {
-                    const takeCall = h.calls[i]!;
-                    const takeReply = await h.bridge.send("TakeCommandResult", takeCall.payload);
-                    h.answered.add(i);
-                    h.replies.set(i, takeReply);
-                    takeCall.callback(takeReply);
-                }
-            }
+            // A's skipped reply settles no command; inline outcomes, if
+            // any, ride A's own envelope and never a separate take lane.
 
             assert.equal(h.geometryWrites.length, 0, "zero geometry writes from skipped reply A");
             assert.equal(h.focused.length, 0, "zero focus writes from skipped reply A");
@@ -158,15 +150,6 @@ describe("Unit 5 close-token retirement", () => {
             h.answered.add(flightBIdx);
             h.replies.set(flightBIdx, checkedReplyB);
             flightBCall.callback(checkedReplyB);
-            for (let i = 0; i < h.calls.length; i += 1) {
-                if (!h.answered.has(i) && h.calls[i]!.method === "TakeCommandResult") {
-                    const takeCall = h.calls[i]!;
-                    const takeReply = await h.bridge.send("TakeCommandResult", takeCall.payload);
-                    h.answered.add(i);
-                    h.replies.set(i, takeReply);
-                    takeCall.callback(takeReply);
-                }
-            }
             assert.ok(h.geometryWrites.length > 0, "later reflow executes after B settles");
         } finally {
             h.handle.stop();

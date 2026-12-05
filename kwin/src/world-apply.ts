@@ -95,8 +95,8 @@ export interface ApplyEnv {
     // native input landing mid-apply stops remaining unsafe writes. Never
     // the broker-owned obs.
     dispatchWatermark: string;
-    // Terminal result for the filed command that this capture drained
-    // (requester-only via TakeCommandResult, never the capture lane):
+    // Terminal positional result for the inline intent this capture
+    // carried (same-reply inlineResults, never a separate take lane):
     // migration source provenance when it names this transfer's
     // target, else the paired refill child or observed homing decides.
     // Never member authority: the desired rows homed at the target decide

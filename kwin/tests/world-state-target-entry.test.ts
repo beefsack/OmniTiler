@@ -4,7 +4,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { startWorldAdapterEntry } from "../src/world-entry";
+import { startWorldAdapterEntry, type WorldEntryHandle } from "../src/world-entry";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
 import { NATIVE_PREIMAGE_VERSION } from "../src/world-native-preimage";
@@ -46,7 +46,15 @@ function makeWin(id: string, ws: FakeDesktop, out = "out", cls = "allowed"): Fak
     return w;
 }
 
-function fakeSignal(): { handlers: Array<(...a: Array<unknown>) => void>; signal: { connect: (h: (...a: Array<unknown>) => void) => void; disconnect: (h: (...a: Array<unknown>) => void) => void } } {
+interface FakeSignal {
+    handlers: Array<(...a: Array<unknown>) => void>;
+    signal: {
+        connect: (h: (...a: Array<unknown>) => void) => void;
+        disconnect: (h: (...a: Array<unknown>) => void) => void;
+    };
+}
+
+function fakeSignal(): FakeSignal {
     const handlers: Array<(...a: Array<unknown>) => void> = [];
     return { handlers, signal: { connect: (h) => { handlers.push(h); }, disconnect: (h) => { const i = handlers.indexOf(h); if (i >= 0) handlers.splice(i, 1); } } };
 }
@@ -54,8 +62,8 @@ function fakeSignal(): { handlers: Array<(...a: Array<unknown>) => void>; signal
 interface Harness {
     world: { screens: Array<{ name: string; geometry: { x: number; y: number; width: number; height: number } }>; desktops: FakeDesktop[]; wins: FakeWindow[]; activeScreen: { name: string }; activeWindow: FakeWindow | null; currentDesktop: FakeDesktop };
     calls: CapturedCall[]; timers: Array<{ delay: number; cb: () => void }>; logs: string[];
-    shortcuts: Map<string, () => void>; signals: Record<string, ReturnType<typeof fakeSignal>>;
-    handle: ReturnType<typeof startWorldAdapterEntry>;
+    shortcuts: Map<string, () => void>; signals: Record<string, FakeSignal>;
+    handle: WorldEntryHandle;
     seedRecords: Array<Record<string, unknown>>;
     runTimers: (maxDelay?: number) => void;
     lastCall: (method: string) => CapturedCall;
@@ -76,7 +84,7 @@ function makeHarness(opts: { scopeClass?: string | readonly string[]; seedRecord
     const timers: Array<{ delay: number; cb: () => void }> = [];
     const logs: string[] = [];
     const shortcuts = new Map<string, () => void>();
-    const signals: Record<string, ReturnType<typeof fakeSignal>> = {
+    const signals: Record<string, FakeSignal> = {
         windowAdded: fakeSignal(), windowRemoved: fakeSignal(), windowActivated: fakeSignal(),
         desktopsChanged: fakeSignal(), screensChanged: fakeSignal(),
         currentDesktopChanged: fakeSignal(), activeScreenChanged: fakeSignal(),
@@ -115,16 +123,7 @@ function makeHarness(opts: { scopeClass?: string | readonly string[]; seedRecord
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             const call: CapturedCall = { method, payload, callback, answered: false };
             calls.push(call);
-            if (method === "QueueWorldCommand") {
-                const body = JSON.parse(payload) as Record<string, unknown>;
-                const gen = typeof body["gen"] === "string" ? (body["gen"] as string) : "gen-1";
-                call.answered = true;
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen, client: body["client"], clientCmd: body["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const body = JSON.parse(payload) as Record<string, unknown>;
-                call.answered = true;
-                callback(JSON.stringify({ v: 4, outcome: "pending", gen: typeof body["gen"] === "string" ? body["gen"] : "gen-1" }));
-            } else if (method === "ReadNativePreimage" && autoSeed) {
+            if (method === "ReadNativePreimage" && autoSeed) {
                 const corr = (JSON.parse(payload) as Record<string, unknown>)["correlation_id"] as string;
                 call.answered = true;
                 callback(JSON.stringify({ v: NATIVE_PREIMAGE_VERSION, correlation_id: corr, outcome: "ok", records: seedRecords, stored: seedRecords.length, returned: seedRecords.length }));
@@ -179,22 +178,43 @@ function discover(h: Harness, gen = "gen-1"): void {
     h.runTimers();
     const auto = h.lastCall("DescribeWorld");
     const body = JSON.parse(auto.payload);
-    auto.callback(acceptedReply(gen, body["source"] as string, body["nativeInvalid"] as string, "0"));
+    auto.callback(acceptedReply(gen, body, "0"));
 }
-function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: string, extra: Record<string, unknown> = {}): string {
+function acceptedReply(gen: string, envelope: Record<string, unknown>, rev: string, extra: Record<string, unknown> = {}): string {
+    const source = envelope["source"];
+    assert.equal(typeof source, "string", "capture source is a string");
+    const inline = envelope["inlineCommands"];
+    const commands = Array.isArray(inline) ? inline : [];
+    const inlineResults = commands.length === 0 ? undefined : commands.map(() => ({
+        outcome: "ready",
+        result: null,
+    }));
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
-        ready: true, consumed: false, source, nativeInvalid, clock: "1",
+        ready: true, consumed: false, source, nativeInvalid: envelope["nativeInvalid"], clock: "1",
         gestureSettled: null, gestureAssoc: null, gestureSettledAssoc: null, operationSettled: [], nativeCreations: [],
         warpRequest: null, intentDesired: [], switchSettled: [], diagnostics: [],
         presentation: DISABLED_PRESENTATION,
         scopes: [{ scope: { kind: "workspace", out: "out", ws: "ws1" }, auth: "controlled", reason: "" }],
         workspaces: [], outputs: [], windows: [], transfers: [], focusRequest: null, dragPreview: null,
         ...extra,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
     return text;
+}
+
+function inlineCommands(envelope: Record<string, unknown>): Array<Record<string, unknown>> {
+    const inline = envelope["inlineCommands"];
+    if (inline === undefined) {
+        return [];
+    }
+    assert.ok(Array.isArray(inline), "inlineCommands is an array");
+    return inline.map((entry) => {
+        assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry), "inline command is an object");
+        return entry as Record<string, unknown>;
+    });
 }
 function winRow(win: string, over: Record<string, unknown> = {}): Record<string, unknown> {
     return {
@@ -254,7 +274,7 @@ describe("world state-target entry (production wiring)", () => {
         // This reply both completes recovery (fresh facts match the
         // original 0) and carries a same-slot Controlled maximize=true.
         // The executor must not arm while the clear ack is pending.
-        (h.lastCall("DescribeWorld")).callback(acceptedReply("gen-1", fresh["source"] as string, fresh["nativeInvalid"] as string, "1", {
+        (h.lastCall("DescribeWorld")).callback(acceptedReply("gen-1", fresh, "1", {
             windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "7")] })],
         }));
         // The clear flush is pending; the racy Controlled must not have
@@ -271,7 +291,7 @@ describe("world state-target entry (production wiring)", () => {
         // The followup carries the waiting Controlled; answer it and the
         // setter runs exactly once.
         const follow = requestOf(h);
-        (h.lastCall("DescribeWorld")).callback(acceptedReply("gen-1", follow["source"] as string, follow["nativeInvalid"] as string, "2", {
+        (h.lastCall("DescribeWorld")).callback(acceptedReply("gen-1", follow, "2", {
             windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "7")] })],
         }));
         while (pendingWrites(h) > 0) answerOldestWrite(h, "stored");
@@ -290,7 +310,7 @@ describe("world state-target entry (production wiring)", () => {
         h.handle?.requestWorkspaceRelative(1);
         h.runTimers();
         const req = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-a", { state: [st("fullscreen", true, "controlled", "", null)] })],
         }));
         // Persist-before-write: one flush owed, setter held until the ack.
@@ -321,7 +341,7 @@ describe("world state-target entry (production wiring)", () => {
         h.runTimers();
         const req = requestOf(h);
         const writesBefore = h.calls.filter((c) => c.method === "WriteNativePreimage").length;
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-a", {
                 state: [
                     st("fullscreen", true, "hold", "minimized", null),
@@ -348,7 +368,7 @@ describe("world state-target entry (production wiring)", () => {
         h.runTimers();
         const req = requestOf(h);
         // Ordinary controlled geometry still applies with the store down.
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-a", {
                 alloc: [10, 10, 300, 300], frame: [10, 10, 300, 300],
                 frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
@@ -363,14 +383,14 @@ describe("world state-target entry (production wiring)", () => {
         h.handle?.requestWorkspaceRelative(-1);
         h.runTimers();
         const req2 = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req2["source"] as string, req2["nativeInvalid"] as string, "2", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req2, "2", {
             windows: [winRow("win-a", { state: [st("fullscreen", true)] })],
         }));
         assert.equal(target.fullScreen, false);
         h.handle?.stop();
     });
 
-    it("shortcuts enqueue sticky/fullscreen with zero direct setters", () => {
+    it("shortcuts carry sticky/fullscreen inline with zero direct setters", () => {
         const h = makeHarness();
         discover(h);
         const live = h.world.wins.find((w) => w.internalId === "win-a") as unknown as Record<string, unknown>;
@@ -379,17 +399,17 @@ describe("world state-target entry (production wiring)", () => {
         assert.ok(sticky !== undefined && fs !== undefined);
         sticky();
         h.runTimers();
-        const filed = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        // Ordinary keyboard intents resolve implicit at core current focus
-        // (docs/decisions/commands.md#kde-rapid-input).
-        assert.deepEqual(filed["command"], { op: "toggle-sticky", win: { currentFocus: true } });
-        assert.equal(live["onAllDesktops"], false);
         const req = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1"));
+        // Ordinary keyboard intents resolve implicit at core current focus
+        // (docs/decisions/commands.md#kde-rapid-input) and ride the capture
+        // inline, never a separate requester lane.
+        assert.deepEqual(inlineCommands(req), [{ op: "toggle-sticky", win: { currentFocus: true } }]);
+        assert.equal(live["onAllDesktops"], false);
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1"));
         fs();
         h.runTimers();
-        const filed2 = JSON.parse(h.lastCall("QueueWorldCommand").payload) as Record<string, unknown>;
-        assert.deepEqual(filed2["command"], { op: "toggle-fullscreen", win: { currentFocus: true } });
+        const req2 = requestOf(h);
+        assert.deepEqual(inlineCommands(req2), [{ op: "toggle-fullscreen", win: { currentFocus: true } }]);
         assert.equal(live["fullScreen"], false);
         h.handle?.stop();
     });
@@ -402,7 +422,7 @@ describe("world state-target entry (production wiring)", () => {
         h.runTimers();
         const req = requestOf(h);
         // Ordinary float row: converges intent, never a keepAbove write.
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-a", { floating: true, frame_auth: "untouched", frame_hold: "" })],
         }));
         assert.equal(live.keepAbove, false);
@@ -411,7 +431,7 @@ describe("world state-target entry (production wiring)", () => {
         h.handle?.requestWorkspaceRelative(-1);
         h.runTimers();
         const req2 = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req2["source"] as string, req2["nativeInvalid"] as string, "2", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req2, "2", {
             windows: [winRow("win-a", { state: [st("above", true, "controlled", "", "9")] })],
         }));
         answerOldestWrite(h, "stored");
@@ -420,7 +440,7 @@ describe("world state-target entry (production wiring)", () => {
         h.handle?.requestWorkspaceRelative(1);
         h.runTimers();
         const req3 = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req3["source"] as string, req3["nativeInvalid"] as string, "3", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req3, "3", {
             windows: [winRow("win-a", { state: [st("above", true, "controlled", "", "9")] })],
         }));
         h.runTimers();
@@ -438,7 +458,7 @@ describe("world state-target entry (production wiring)", () => {
             h.runTimers();
             const req = requestOf(h);
             const writesBefore = h.calls.filter((c) => c.method === "WriteNativePreimage").length;
-            h.lastCall("DescribeWorld").callback(acceptedReply("gen-2", req["source"] as string, req["nativeInvalid"] as string, "1", {
+            h.lastCall("DescribeWorld").callback(acceptedReply("gen-2", req, "1", {
                 windows: [winRow("win-a", { state: [st("fullscreen", true)] })],
             }));
             h.runTimers();
@@ -454,7 +474,7 @@ describe("world state-target entry (production wiring)", () => {
             h.runTimers();
             const req = requestOf(h);
             const writesBefore = h.calls.filter((c) => c.method === "WriteNativePreimage").length;
-            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
                 windows: [
                     winRow("win-ghost", { state: [st("fullscreen", true)] }),
                     winRow("win-a", { state: [st("fullscreen", true, "hold", "minimized", null)] }),
@@ -488,7 +508,7 @@ describe("world state-target entry (production wiring)", () => {
         const wins = inner["windows"] as Array<Record<string, unknown>>;
         assert.ok(wins.every((w) => w["win"] !== "win-f"), "foreign never rides the report");
         const writesBefore = h.calls.filter((c) => c.method === "WriteNativePreimage").length;
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-f", { state: [st("maximized", true)] })],
         }));
         h.runTimers();
@@ -514,7 +534,7 @@ describe("world state-target entry (production wiring)", () => {
             h.runTimers();
             const req = requestOf(h);
             const writesBefore = h.calls.filter((c) => c.method === "WriteNativePreimage").length;
-            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
                 windows: [winRow("win-dup", { state: [st("fullscreen", true)] })],
             }));
             h.runTimers();
@@ -540,7 +560,7 @@ describe("world state-target entry (production wiring)", () => {
         h.runTimers();
         const fresh = requestOf(h);
         // Fresh matching capture with no core target: completes the clear.
-        (h.lastCall("DescribeWorld")).callback(acceptedReply("gen-1", fresh["source"] as string, fresh["nativeInvalid"] as string, "1"));
+        (h.lastCall("DescribeWorld")).callback(acceptedReply("gen-1", fresh, "1"));
         assert.ok(pendingWrites(h) >= 1, "matching fresh owes the durable clear");
         const describesBefore = h.calls.filter((c) => c.method === "DescribeWorld").length;
         while (pendingWrites(h) > 0) answerOldestWrite(h, "stored");
@@ -548,7 +568,7 @@ describe("world state-target entry (production wiring)", () => {
         assert.ok(h.calls.filter((c) => c.method === "DescribeWorld").length > describesBefore, "durable clear schedules its own followup");
         // Only now does the core target run.
         const follow = requestOf(h);
-        (h.lastCall("DescribeWorld")).callback(acceptedReply("gen-1", follow["source"] as string, follow["nativeInvalid"] as string, "2", {
+        (h.lastCall("DescribeWorld")).callback(acceptedReply("gen-1", follow, "2", {
             windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "11")] })],
         }));
         while (pendingWrites(h) > 0) answerOldestWrite(h, "stored");
@@ -579,7 +599,7 @@ describe("world state-target entry (production wiring)", () => {
         const wins = inner["windows"] as Array<Record<string, unknown>>;
         assert.ok(wins.every((w) => w["win"] !== "win-f"), "foreign never rides the scoped report");
         assert.equal(inner["complete"], true, "scoped report stays complete without the foreign window");
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-a")],
         }));
         h.runTimers();
@@ -592,7 +612,7 @@ describe("world state-target entry (production wiring)", () => {
         h.handle?.requestWorkspaceRelative(-1);
         h.runTimers();
         const reqArm = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", reqArm["source"] as string, reqArm["nativeInvalid"] as string, "2", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", reqArm, "2", {
             windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "31")] })],
         }));
         while (pendingWrites(h) > 0) answerOldestWrite(h, "stored");
@@ -623,7 +643,7 @@ describe("world state-target entry (production wiring)", () => {
         const req = requestOf(h);
         const inner = reportOf(h) as Record<string, unknown>;
         assert.equal(inner["complete"], true, "scoped report stays complete with foreign duplicates excluded");
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-a")],
         }));
         h.runTimers();
@@ -635,7 +655,7 @@ describe("world state-target entry (production wiring)", () => {
         h.handle?.requestWorkspaceRelative(-1);
         h.runTimers();
         const reqArm = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", reqArm["source"] as string, reqArm["nativeInvalid"] as string, "2", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", reqArm, "2", {
             windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "32")] })],
         }));
         while (pendingWrites(h) > 0) answerOldestWrite(h, "stored");
@@ -664,7 +684,7 @@ describe("world state-target entry (production wiring)", () => {
             h.handle?.requestWorkspaceRelative(1);
             h.runTimers();
             const req = requestOf(h);
-            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
                 windows: [winRow("win-a")],
             }));
             h.runTimers();
@@ -673,7 +693,7 @@ describe("world state-target entry (production wiring)", () => {
             h.handle?.requestWorkspaceRelative(-1);
             h.runTimers();
             const reqArm = requestOf(h);
-            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", reqArm["source"] as string, reqArm["nativeInvalid"] as string, "2", {
+            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", reqArm, "2", {
                 windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "33")] })],
             }));
             while (pendingWrites(h) > 0) answerOldestWrite(h, "stored");
@@ -709,7 +729,7 @@ describe("world state-target entry (production wiring)", () => {
             const inner = reportOf(h) as Record<string, unknown>;
             const wins = inner["windows"] as Array<Record<string, unknown>>;
             assert.ok(wins.every((w) => w["win"] !== "win-f"), "foreign with unreadable class stays out of the scoped report");
-            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
                 windows: [winRow("win-a")],
             }));
             h.runTimers();
@@ -718,7 +738,7 @@ describe("world state-target entry (production wiring)", () => {
             h.handle?.requestWorkspaceRelative(-1);
             h.runTimers();
             const reqArm = requestOf(h);
-            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", reqArm["source"] as string, reqArm["nativeInvalid"] as string, "2", {
+            h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", reqArm, "2", {
                 windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "34")] })],
             }));
             while (pendingWrites(h) > 0) answerOldestWrite(h, "stored");
@@ -742,7 +762,7 @@ describe("world state-target entry (production wiring)", () => {
         h.handle?.requestWorkspaceRelative(1);
         h.runTimers();
         const req = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "21")] })],
         }));
         while (pendingWrites(h) > 0) answerOldestWrite(h, "stored");
@@ -756,7 +776,7 @@ describe("world state-target entry (production wiring)", () => {
         const req2 = requestOf(h);
         const inner2 = reportOf(h) as Record<string, unknown>;
         assert.equal(inner2["complete"], true, "fresh complete after the close");
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req2["source"] as string, req2["nativeInvalid"] as string, "2", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req2, "2", {
             windows: [],
         }));
         h.runTimers();
@@ -775,7 +795,7 @@ describe("world state-target entry (production wiring)", () => {
         h2.handle?.requestWorkspaceRelative(1);
         h2.runTimers();
         const r1 = requestOf(h2);
-        h2.lastCall("DescribeWorld").callback(acceptedReply("gen-1", r1["source"] as string, r1["nativeInvalid"] as string, "1", {
+        h2.lastCall("DescribeWorld").callback(acceptedReply("gen-1", r1, "1", {
             windows: [winRow("win-a", { state: [st("maximized", true, "controlled", "", "22")] })],
         }));
         while (pendingWrites(h2) > 0) answerOldestWrite(h2, "stored");
@@ -791,7 +811,7 @@ describe("world state-target entry (production wiring)", () => {
         const r2 = requestOf(h2);
         const innerH = reportOf(h2) as Record<string, unknown>;
         assert.equal(innerH["complete"], false, "held fresh over-retains");
-        h2.lastCall("DescribeWorld").callback(acceptedReply("gen-1", r2["source"] as string, r2["nativeInvalid"] as string, "2", {
+        h2.lastCall("DescribeWorld").callback(acceptedReply("gen-1", r2, "2", {
             windows: [],
         }));
         h2.runTimers();
@@ -813,7 +833,7 @@ describe("world state-target entry (production wiring)", () => {
         h.handle?.requestWorkspaceRelative(1);
         h.runTimers();
         const req = requestOf(h);
-        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, "1", {
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req, "1", {
             windows: [winRow("win-a", { state: [st("above", true, "controlled", "", null)] })],
         }));
         assert.equal(pendingWrites(h), 1);

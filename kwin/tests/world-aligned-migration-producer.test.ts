@@ -1,7 +1,7 @@
 // Producer-shaped whole-workspace migration end to end through
 // the production entry against the real broker (via the test-only
 // `broker_world_eval` example: the true `WorldService` route serving
-// discovery, queue, capture-batch drain, take, and presentation reads
+// discovery and capture-batch drain with positional inline outcomes
 // in one retained process) with a faithful native
 // surface shaped like the pinned KWin semantics: two offset unequal
 // outputs (out-left 1000x800 at 0,0 plus out-right 900x700 at 1000,50),
@@ -33,6 +33,12 @@ import { describe, it } from "node:test";
 
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
 import { parseWorldReply, type WorldReply, type WorldRosterPlan, type WorldRosterSlot } from "../src/world-report";
+import {
+    inlineCommandRecords,
+    inlineOutcomesAt,
+    type InlineCommand,
+    type InlineOutcome,
+} from "./world-producer-harness";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -216,35 +222,20 @@ interface Timer {
 }
 
 
-function readyTakeCount(h: Harness): number {
-    return h.takeReplies
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .filter((r) => r["outcome"] === "ready").length;
+function readyOutcomeAt(h: Harness, capture: number, tag: string): InlineOutcome {
+    const readys = inlineOutcomesAt(h, capture).filter((outcome) => outcome.outcome === "ready");
+    assert.ok(readys.length === 1, `expected one ready inline outcome on capture ${capture} (${tag})`);
+    return readys[0] as InlineOutcome;
 }
 
-async function nextTakeResult(h: Harness, known: number, tag: string): Promise<Record<string, unknown>> {
-    // The take lane is async through the real broker (like production
-    // D-Bus): after a drain the entry collects the terminal over
-    // subsequent yields. Wait boundedly for a NEW ready take beyond
-    // `known` and return its result; the op asserts below keep their
-    // exact messages.
-    for (let round = 0; round < 300; round += 1) {
-        h.runTimers();
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        const readys = h.takeReplies
-            .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-            .filter((r) => r["outcome"] === "ready");
-        if (readys.length > known) {
-            return (readys[readys.length - 1] as Record<string, unknown>)["result"] as Record<string, unknown>;
-        }
-    }
-    assert.ok(false, `expected the drained command to settle a new ready take (${tag})`);
-    throw new Error("unreachable");
+function readyResultAt(h: Harness, capture: number, tag: string): Record<string, unknown> {
+    const result = readyOutcomeAt(h, capture, tag).result;
+    assert.ok(result !== null && typeof result === "object", `ready inline outcome carries a result (${tag})`);
+    return result as Record<string, unknown>;
 }
 
 interface Harness {
     readonly bridge: WorldBridge;
-    readonly takeReplies: string[];
     readonly wins: FakeWindow[];
     readonly desktops: FakeDesktop[];
     readonly screens: Array<{ name: string; geometry: Record<string, number> }>;
@@ -348,7 +339,6 @@ async function makeProducerHarness(): Promise<Harness> {
     }
     const harness: Harness = {
         bridge: WorldBridge.start(),
-        takeReplies: [],
         wins,
         desktops,
         screens,
@@ -394,10 +384,10 @@ async function makeProducerHarness(): Promise<Harness> {
         },
         flush: async () => {
             // The broker transport is async (process lines, like D-Bus):
-            // a press files its Queue first and the entry dispatches the
-            // DescribeWorld only once the filing answer returns. Yield to
-            // transport I/O and pump due production timers boundedly so
-            // the dispatch lands before giving up.
+            // a press parks in the entry and the debounce dispatches its
+            // DescribeWorld with the inline batch. Yield to transport I/O
+            // and pump due production timers boundedly so the dispatch lands
+            // before giving up.
             let index = -1;
             for (let round = 0; round < 200; round += 1) {
                 index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
@@ -407,41 +397,33 @@ async function makeProducerHarness(): Promise<Harness> {
                 harness.runTimers();
                 await new Promise<void>((resolve) => setTimeout(resolve, 0));
             }
-            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush through the production broker");
+            assert.ok(index >= 0, "expected a dispatched DescribeWorld to flush through the production broker");
             // Production broker drain: the envelope runs end to end through
             // the real `WorldService` (one fresh capture incorporates native
-            // evidence once and drains ALL parked commands FIFO in core,
-            // returning one final full publication with the terminal result
-            // nulled for the take lane). No test-side stamping, sequencing,
-            // or reply binding: the broker owns all of it.
+            // evidence once, drains parked external work and the capture's
+            // own inline batch in order, returning one final full
+            // publication with positional `inlineResults`). No test-side
+            // stamping, sequencing, or reply binding: the broker owns all
+            // of it.
             const envelope = (harness.calls[index] as CapturedCall).payload;
             const reply = await harness.bridge.send("DescribeWorld", envelope);
             harness.answered.add(index);
             harness.replies.set(index, reply);
             (harness.calls[index] as CapturedCall).callback(reply);
-            // Pump to quiescence: post-accept native apply waits for the
-            // async per-command take collection (production D-Bus is async
-            // the same way), so yield to transport I/O and due timers until
-            // no new lane call appears and every take is answered.
-            // Follow-up DescribeWorld dispatches stay recorded but unflushed
-            // for the caller to drive.
+            // Pump to quiescence: post-accept native apply runs
+            // synchronously, then may schedule a follow-up commandless
+            // observation. Follow-up DescribeWorld dispatches stay recorded
+            // but unflushed for the caller to drive.
             let calm = 0;
             let lastCalls = -1;
-            let lastTakes = -1;
             for (let round = 0; round < 300 && calm < 3; round += 1) {
                 harness.runTimers();
                 await new Promise<void>((resolve) => setTimeout(resolve, 0));
-                const takeCalls = harness.calls.filter((call) => call.method === "TakeCommandResult").length;
-                if (
-                    harness.calls.length === lastCalls &&
-                    harness.takeReplies.length === lastTakes &&
-                    takeCalls <= harness.takeReplies.length
-                ) {
+                if (harness.calls.length === lastCalls) {
                     calm += 1;
                 } else {
                     calm = 0;
                     lastCalls = harness.calls.length;
-                    lastTakes = harness.takeReplies.length;
                 }
             }
             return index;
@@ -452,8 +434,8 @@ async function makeProducerHarness(): Promise<Harness> {
                 await new Promise<void>((resolve) => setTimeout(resolve, 0));
                 const next = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
                 if (next < 0) {
-                    // Quiescence recheck: an async take settling may dispatch
-                    // a follow-up observation after one more yield.
+                    // Quiescence recheck: a post-apply follow-up observation
+                    // may dispatch after one more yield.
                     await new Promise<void>((resolve) => setTimeout(resolve, 0));
                     harness.runTimers();
                     const retry = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
@@ -666,30 +648,16 @@ async function makeProducerHarness(): Promise<Harness> {
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback): void => {
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
             harness.calls.push({ method, payload, callback });
-            // Queue/take run through the real broker (ordered process
-            // lines, so the broker sees Queue before a later DescribeWorld
-            // exactly in call order). Replies arrive asynchronously; the
-            // entry already treats delayed queue/take answers as honest
-            // on-next-event recovery, and a dead bridge leaves pending
-            // filings to the entry's own timeouts.
-            if (method === "QueueWorldCommand") {
-                harness.bridge.send("QueueWorldCommand", payload).then(
-                    (queueReply) => callback(queueReply),
-                    () => undefined,
-                );
-            } else if (method === "TakeCommandResult") {
-                harness.bridge.send("TakeCommandResult", payload).then(
-                    (takeReply) => {
-                        harness.takeReplies.push(takeReply);
-                        callback(takeReply);
-                    },
-                    () => undefined,
-                );
-            }
+            // Discovery and captures run through the real broker (ordered
+            // process lines). Local shortcut work rides the DescribeWorld
+            // envelope's `inlineCommands`; the broker settles it positionally
+            // in the same reply's `inlineResults`. Replies arrive
+            // asynchronously; a dead bridge leaves pending flights to the
+            // entry's own timeouts.
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer: Timer = { delayMs, callback, cancelled: false, fired: false };
@@ -731,7 +699,8 @@ async function discover(h: Harness): Promise<string> {
     const gen = hsReply["gen"] as string;
     // The production broker binds the producer adapter lifetime verbatim
     // (never a broker incarnation) and mints the serving generation it
-    // stamps on every later queue/capture/take binding: pass through.
+    // stamps on every later capture binding and inline outcome: pass
+    // through.
     (h.calls[hsIndex] as CapturedCall).callback(hsReplyText);
     const setIndex = h.calls.findIndex((call, at) => at > hsIndex && call.method === "DiscoverWorld");
     assert.ok(setIndex >= 0, "revisioned settings follow the handshake");
@@ -770,23 +739,10 @@ function payloadOf(h: Harness, index: number): Record<string, unknown> {
     return JSON.parse((h.calls[index] as CapturedCall).payload) as Record<string, unknown>;
 }
 
-function migrateCommands(h: Harness): Array<{ index: number; body: Record<string, unknown> }> {
-    // v2 command lane: presses file QueueWorldCommand (the broker drains
-    // at most one per capture); DescribeWorld envelopes carry no command.
-    return h.calls
-        .map((call, index) => ({ call, index }))
-        .filter(({ call }) => {
-            if (call.method !== "QueueWorldCommand") {
-                return false;
-            }
-            try {
-                const body = JSON.parse(call.payload) as Record<string, unknown>;
-                return (body["command"] as Record<string, unknown> | null)?.["op"] === "migrate-directional";
-            } catch {
-                return false;
-            }
-        })
-        .map(({ call, index }) => ({ index, body: JSON.parse(call.payload) as Record<string, unknown> }));
+function migrateCommands(h: Harness): InlineCommand[] {
+    // Capture-local command lane: presses ride the draining DescribeWorld
+    // envelope's `inlineCommands`, positionally settled by its reply.
+    return inlineCommandRecords(h, "migrate-directional");
 }
 
 function debugState(h: Harness, tag: string): string {
@@ -830,20 +786,39 @@ function writeOffsets(h: Harness) {
     };
 }
 
-async function startMigration(h: Harness, direction: "left" | "right", logical: string) {
+interface MigrationMove {
+    readonly before: { output: number; membership: number; view: number; echo: number; frame: number };
+    readonly drain: number;
+    readonly result: Record<string, unknown>;
+    readonly source: string;
+    readonly target: string;
+    readonly logical: string;
+    readonly refill: WorldReply["transfers"][number];
+    readonly plan: WorldRosterPlan;
+}
+
+async function startMigration(h: Harness, direction: "left" | "right", logical: string): Promise<MigrationMove> {
     const [source, target] = direction === "left" ? [RIGHT, LEFT] : [LEFT, RIGHT];
     assert.equal(shownLogical(h, source), logical);
     assert.equal(h.activeScreen.name, source);
     const before = writeOffsets(h);
     const commandCount = migrateCommands(h).length;
     const baseline = h.desktops.map((desktop) => desktop.id);
-    const takes = readyTakeCount(h);
     h.handle.requestWorkspaceMigrate(direction);
     const drain = await h.flush();
     const command = migrateCommands(h)[commandCount];
-    assert.ok(command && command.index < drain, "command files before the genuine drain");
+    assert.ok(command && command.index === drain, "migrate command rides the drained capture");
     assert.equal(migrateCommands(h).length, commandCount + 1);
-    assert.equal("result" in JSON.parse(h.replies.get(drain) ?? ""), false, "terminal result stays on the take lane");
+    const wire = JSON.parse(h.replies.get(drain) ?? "") as Record<string, unknown>;
+    assert.equal("result" in wire, false, "terminal result never rides the top level");
+    const outcomes = inlineOutcomesAt(h, drain);
+    assert.equal(outcomes.length, 1, "the capture settles exactly its one inline command");
+    assert.equal(outcomes[0]?.position, command.position, "outcome position matches the command position");
+    const result = readyResultAt(h, drain, `${source}->${target}`);
+    assert.equal(result["op"], "migrate-workspace");
+    assert.equal(result["sourceOut"], source);
+    assert.equal(result["targetOut"], target);
+    assert.equal(result["targetWs"], logical, "the same logical identity rides the move");
     const reply = publication(h, drain);
     const plan = reply.rosterPlan;
     assert.ok(plan, "migration has typed native plan authority");
@@ -856,20 +831,16 @@ async function startMigration(h: Harness, direction: "left" | "right", logical: 
     assert.ok(refill, "explicit paired refill retained");
     assert.equal(refill.out, source);
     assert.notEqual(refill.ws, logical);
-    return { before, takes, source, target, logical, refill, plan };
+    return { before, drain, result, source, target, logical, refill, plan };
 }
 
-async function settleMigration(h: Harness, move: Awaited<ReturnType<typeof startMigration>>, members: readonly string[], floats: number) {
+async function settleMigration(h: Harness, move: MigrationMove, members: readonly string[], floats: number) {
     const { before, source, target, plan, logical, refill } = move;
     await h.settle();
     const settled = publication(h);
     assert.equal(settled.rosterPlan?.op, undefined, debugState(h, "Exact readbacks must adopt the plan"));
     assert.deepEqual(settled.transfers, []);
-    const result = await nextTakeResult(h, move.takes, `${source}->${target}`);
-    assert.equal(result["op"], "migrate-workspace");
-    assert.equal(result["sourceOut"], source);
-    assert.equal(result["targetOut"], target);
-    assert.equal(result["targetWs"], logical, "the same logical identity rides the move");
+    const result = move.result;
     assert.ok(Array.isArray(result["members"]));
     assert.deepEqual([...result["members"]].sort(), [...members].sort());
     assert.equal(result["floats"], floats);
@@ -952,8 +923,11 @@ async function setupOccupiedSource(h: Harness): Promise<string> {
     assert.deepEqual(publication(h).transfers, []);
     h.handle.requestWorkspaceSelect(1);
     await h.settle();
-    assert.equal(h.calls.filter((call) => call.method === "QueueWorldCommand"
-        && JSON.parse(call.payload).command?.op === "select-numbered").length, 1);
+    const selects = inlineCommandRecords(h, "select-numbered");
+    assert.equal(selects.length, 1, "selection sends exactly one inline command");
+    assert.equal(inlineOutcomesAt(h, selects[0]?.index as number).length, 1, "selection settles positionally on its capture");
+    assert.equal(inlineOutcomesAt(h, selects[0]?.index as number)[0]?.position, selects[0]?.position, "outcome position matches command position");
+    readyOutcomeAt(h, selects[0]?.index as number, "select-numbered");
     assert.equal(h.currents.get(RIGHT), h.currents.get(LEFT), debugState(h, "Both outputs must show the first slot"));
     return shownLogical(h, RIGHT);
 }
@@ -969,8 +943,11 @@ describe("world migration producer", () => {
             h.activeRef = winC;
             h.handle.requestFloat();
             await h.settle();
-            assert.equal(h.calls.filter((call) => call.method === "QueueWorldCommand"
-                && JSON.parse(call.payload).command?.op === "toggle-float").length, 1);
+            const floats = inlineCommandRecords(h, "toggle-float");
+            assert.equal(floats.length, 1, "float sends exactly one inline command");
+            assert.equal(inlineOutcomesAt(h, floats[0]?.index as number).length, 1, "float settles positionally on its capture");
+            assert.equal(inlineOutcomesAt(h, floats[0]?.index as number)[0]?.position, floats[0]?.position, "outcome position matches command position");
+            readyOutcomeAt(h, floats[0]?.index as number, "toggle-float");
             assert.equal(publication(h).windows.find((row) => row.win === "win-c")?.floating, true);
             h.activeRef = winA;
             h.fire("windowActivated", winA);

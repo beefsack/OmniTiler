@@ -28,7 +28,7 @@ import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
-import { createMiniBroker, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
+import { createMiniBroker, inlineCommandsOf, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -214,8 +214,6 @@ interface Harness {
     readonly calls: CapturedCall[];
     readonly answered: Set<number>;
     readonly replies: Map<number, string>;
-    readonly takeReplies: string[];
-    readonly drainCapture: Map<unknown, number>;
     readonly timers: Array<{ delayMs: number; callback: () => void; cancelled: boolean; fired: boolean }>;
     readonly logs: string[];
     readonly geometryWrites: string[];
@@ -231,7 +229,7 @@ interface Harness {
     flush: () => Promise<number>;
     flushAll: () => Promise<void>;
     settle: () => Promise<void>;
-    commandPayloads: (op: string) => Array<{ index: number; body: Record<string, unknown> }>;
+    commandPayloads: (op: string) => Array<{ index: number; command: Record<string, unknown> }>;
     stop: () => Promise<void>;
 }
 
@@ -339,8 +337,6 @@ async function makeHarness(): Promise<Harness> {
         calls: [],
         answered: new Set<number>(),
         replies: new Map<number, string>(),
-        takeReplies: [],
-        drainCapture: new Map<unknown, number>(),
         timers: [],
         logs: [],
         geometryWrites,
@@ -369,18 +365,13 @@ async function makeHarness(): Promise<Harness> {
         },
         flush: async () => {
             const index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
-            assert.ok(index >= 0, "expected a queued DescribeWorld dispatch to flush to the real Engine");
-            // Mini-broker stamping: the envelope becomes the exact core
-            // report the sole broker would dispatch (own namespace plus at
-            // most one queued command), and the core reply returns bound
-            // with a nulled terminal result.
+            assert.ok(index >= 0, "expected a pending DescribeWorld dispatch to flush to the real Engine");
+            // Mini-broker stamping: the envelope becomes the strict core
+            // report the sole broker would dispatch (own namespace plus the
+            // at-most-one command), and the core reply returns bound with
+            // positional inline outcomes for any capture-local batch.
             const envelope = (harness.calls[index] as CapturedCall).payload;
-            const drainedBefore = harness.broker.drained.length;
             const stamped = harness.broker.stampCapture(envelope);
-            if (harness.broker.drained.length > drainedBefore) {
-                const drained = harness.broker.drained[harness.broker.drained.length - 1] as { clientCmd: unknown };
-                harness.drainCapture.set(drained.clientCmd, index);
-            }
             const { reply: coreReply, settlements } = parseRawEvalWithSettlements(await harness.bridge.send("DescribeWorldWithSettlements", stamped));
             const reply = harness.broker.bindReply(coreReply, envelope, settlements);
             harness.answered.add(index);
@@ -413,22 +404,25 @@ async function makeHarness(): Promise<Harness> {
             }
             throw new Error("settle did not converge");
         },
-        commandPayloads: (op: string): Array<{ index: number; body: Record<string, unknown> }> => {
-            // v2 command lane: presses file QueueWorldCommand (the broker
-            // drains at most one per capture); DescribeWorld envelopes
-            // carry no inline command.
-            const out: Array<{ index: number; body: Record<string, unknown> }> = [];
+        commandPayloads: (op: string): Array<{ index: number; command: Record<string, unknown> }> => {
+            // Capture-local command lane: every press rides the next
+            // DescribeWorld envelope's inlineCommands array, so the call
+            // index is the draining capture.
+            const out: Array<{ index: number; command: Record<string, unknown> }> = [];
             harness.calls.forEach((call, index) => {
-                if (call.method !== "QueueWorldCommand") {
+                if (call.method !== "DescribeWorld") {
                     return;
                 }
+                let commands: Array<Record<string, unknown>>;
                 try {
-                    const body = JSON.parse(call.payload) as Record<string, unknown>;
-                    if ((body["command"] as Record<string, unknown> | null)?.["op"] === op) {
-                        out.push({ index, body });
-                    }
+                    commands = inlineCommandsOf(call.payload);
                 } catch {
                     return;
+                }
+                for (const command of commands) {
+                    if (command["op"] === op) {
+                        out.push({ index, command });
+                    }
                 }
             });
             return out;
@@ -592,17 +586,10 @@ async function makeHarness(): Promise<Harness> {
         owner: "owner-a",
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback): void => {
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
             harness.calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(harness.broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                const takeReply = harness.broker.answerTake(payload);
-                harness.takeReplies.push(takeReply);
-                callback(takeReply);
-            }
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer = { delayMs, callback, cancelled: false, fired: false };
@@ -785,19 +772,18 @@ describe("world unequal-height occupied-target R4 through the production entry (
                 await h.settle();
                 const moves = h.commandPayloads("move-directional").slice(movesAtStartup);
                 assert.equal(moves.length, leg + 1, `exactly one new move dispatch on leg ${leg}`);
-                const move = moves[leg]?.body;
+                const move = moves[leg];
                 assert.ok(move !== undefined);
-                const command = move["command"] as Record<string, unknown>;
+                const command = move.command;
                 assert.deepEqual(command["win"], { currentFocus: true }, `leg ${leg} commands through native current focus`);
-                assert.equal(command["direction"], direction, `leg ${leg} queues the outward direction`);
-                // v2: filed moves drain FIFO through captures; the draining
-                // capture's bound reply carries the plan (never the queue
-                // call, which carries no reply).
-                const captureIndex = h.drainCapture.get(move["clientCmd"]);
-                assert.ok(captureIndex !== undefined, `the core drained every move through leg ${leg}`);
-                const request = JSON.parse(h.calls[captureIndex as number]?.payload ?? "{}") as { report?: { focused?: string } };
-                assert.equal(request.report?.focused, "w-move", `leg ${leg} drains against the focused mover`);
-                const reply = JSON.parse(h.replies.get(captureIndex as number) as string) as Record<string, unknown>;
+                assert.equal(command["direction"], direction, `leg ${leg} carries the outward direction`);
+                // The capture-local command rides its own capture, whose
+                // bound reply carries the plan and positional outcome.
+                const captureIndex = move.index;
+                const requestBody = JSON.parse(h.calls[captureIndex]?.payload ?? "{}") as Record<string, unknown>;
+                const requestReport = requestBody["report"] as Record<string, unknown>;
+                assert.equal(requestReport["focused"], "w-move", `leg ${leg} captures against the focused mover`);
+                const reply = JSON.parse(h.replies.get(captureIndex) as string) as Record<string, unknown>;
                 assert.notEqual(reply["outcome"], "rejected", `real Engine plans R4 leg ${leg}, got ${JSON.stringify(reply).slice(0, 200)}`);
                 const transfers = reply["transfers"] as Array<Record<string, unknown>>;
                 assert.equal(transfers.length, 1, `leg ${leg} retains exactly one transfer`);

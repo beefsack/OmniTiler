@@ -941,6 +941,10 @@ export async function recordStage5V4Chain(options: Stage5V4RecordOptions): Promi
             if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "ReadWorldPresentation") {
                 throw new Error(`unsupported callDbus method ${method}`);
             }
+            if (method === "DescribeWorld" &&
+                (JSON.parse(payload) as Record<string, unknown>)["inlineCommands"] !== undefined) {
+                throw new Error("inlineCommands are unsupported on the observation-only record route");
+            }
             calls.push({ method, payload, callback, answered: false });
         },
         effectCallDbus: (_service, _path, _iface, method, payload, callback): void => {

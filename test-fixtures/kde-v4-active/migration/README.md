@@ -8,11 +8,12 @@ family: two outputs (`out-a`/`out-b`), one native desktop each
 No conversion from any older wire version: every reply below is a fresh
 genuine engine product for the recorded report bytes, bound by the
 test-only `MiniBroker` transport shim
-(`kwin/tests/world-wire-harness.ts`). Produced by the bounded recorder
-module `kwin/tests/world-migration-record.ts` (standalone CLI
-`kwin/tests/world-migration-record-cli.ts`; production
-`startWorldAdapterEntry` + genuine `world_eval` + `createMiniBroker`)
-through the production `requestWorkspaceMigrate("right")` route.
+(`kwin/tests/world-wire-harness.ts`). This retained recording predates the
+KWin inline shortcut transport. The current standalone
+`kwin/tests/world-migration-record-cli.ts` drives the same producer route
+through `startWorldAdapterEntry` and the real `broker_world_eval`, recording
+the command-bearing envelope and its own positional result in a fresh output
+directory. Leave the checked-in historical bytes below unchanged.
 
 Retained input sequence (mirrors the historical README):
 

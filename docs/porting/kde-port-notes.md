@@ -507,6 +507,21 @@ all-mode and actual page-opening checks remain TBD; see the
   [Decision and remaining neutrality concerns](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#decisions-and-core-neutrality-concerns)
   cover incompatible linked native ordering and empty-creation correlation.
 
+## Inline shortcut transport (v4)
+
+KWin sends ordered shortcut commands in `DescribeWorld.inlineCommands` and
+uses the positional outcomes from that same reply. External clients retain
+the requester-only Queue/Take API. A capacity drain carries no inline
+commands; the held shortcut cut is proved after drain application and again
+before each new send. A bootstrap reply does not release the hold.
+
+In an isolated ten-press toggle-maximize comparison, command-bearing calls
+went from Queue/Describe/Take to Describe alone. The median KWin trace time
+from command filing to correlated post-apply subject was 8.0 ms before and
+6.5 ms after (p90: 9 ms and 8 ms; ranges: 7-9 ms and 6-17 ms). All ten
+native readbacks matched on both legs. This is not a physical-key or
+frame-presentation measurement.
+
 ## Build, check and gate commands
 
 - Linux shell: `devenv shell` (system deps come from `devenv.nix`

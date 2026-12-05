@@ -202,12 +202,8 @@ export interface Harness {
     readonly calls: CapturedCall[];
     readonly answered: Set<number>;
     readonly replies: Map<number, string>;
-    readonly takeReplies: string[];
     readonly waits: CapturedCall[];
     readonly shortcuts: Map<string, () => void>;
-    // Optional transport gate: broker admission is real even while the
-    // test holds delivery of its Queue ACK to the producer.
-    deliverQueueAck: (reply: string, callback: CapturedCall["callback"]) => void;
     // Presentation lane (recorded only, never auto-answered: the
     // production subscriber stays in flight until a test forwards a read
     // to the real broker, exactly like discover() does for DiscoverWorld).
@@ -263,7 +259,6 @@ export interface Harness {
     flushAt: (index: number) => Promise<number>;
     flushAll: () => Promise<void>;
     settle: () => Promise<void>;
-    commandPayloads: (op: string) => Array<{ index: number; body: Record<string, unknown> }>;
     stop: () => Promise<void>;
 }
 
@@ -283,6 +278,114 @@ export function truthfulClientFor(f: { x: number; y: number; width: number; heig
     const x = f.x + Math.min(DECOR.left, Math.max(0, f.width - w));
     const y = f.y + Math.min(DECOR.top, Math.max(0, f.height - h));
     return { x, y, width: w, height: h };
+}
+
+// Capture-local inline batch: the production entry sends local shortcut
+// work on each DescribeWorld envelope's `inlineCommands` array and settles
+// it from the same reply's positional `inlineResults`. These helpers read
+// the genuine wire bytes; no queue entry, take lane, or command sequence is
+// synthesized on the KWin-local route.
+export interface InlineCommand {
+    readonly index: number;
+    readonly position: number;
+    readonly command: Record<string, unknown>;
+}
+
+export interface InlineOutcome {
+    readonly capture: number;
+    readonly position: number;
+    readonly outcome: string;
+    readonly result: Record<string, unknown> | null;
+    readonly kind: string | null;
+    readonly message: string | null;
+}
+
+// Minimal wire surface shared by the production harness and the local
+// producer harnesses: recorded calls plus answered replies in call order.
+export interface InlineWire {
+    readonly calls: ReadonlyArray<{ readonly method: string; readonly payload: string }>;
+    readonly replies: ReadonlyMap<number, string>;
+}
+
+// Parsed `inlineCommands` of one dispatched capture envelope in input
+// order. A commandless capture omits the field and yields []; a malformed
+// field fails loudly instead of reading as empty.
+export function inlineCommandsAt(h: InlineWire, index: number): Array<Record<string, unknown>> {
+    const call = h.calls[index];
+    assert.ok(call !== undefined && call.method === "DescribeWorld", "expected a DescribeWorld envelope at the index");
+    const raw = (JSON.parse(call.payload) as Record<string, unknown>)["inlineCommands"];
+    if (raw === undefined) {
+        return [];
+    }
+    assert.ok(Array.isArray(raw), `capture ${index} inlineCommands is an array`);
+    return (raw as unknown[]).map((entry, position) => {
+        assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry),
+            `capture ${index} position ${position} is a command object`);
+        return entry as Record<string, unknown>;
+    });
+}
+
+// Every capture-local command that rode the wire, capture order then
+// position. `op` narrows to one command verb.
+export function inlineCommandRecords(h: InlineWire, op?: string): InlineCommand[] {
+    const out: InlineCommand[] = [];
+    h.calls.forEach((call, index) => {
+        if (call.method !== "DescribeWorld") {
+            return;
+        }
+        inlineCommandsAt(h, index).forEach((command, position) => {
+            if (op === undefined || command["op"] === op) {
+                out.push({ index, position, command });
+            }
+        });
+    });
+    return out;
+}
+
+// Positional outcomes of one answered capture. A commandless capture
+// omits `inlineResults` and yields []; malformed rows fail loudly.
+export function inlineOutcomesAt(h: InlineWire, index: number): InlineOutcome[] {
+    const raw = h.replies.get(index);
+    assert.ok(raw !== undefined, `capture ${index} has an answered reply`);
+    const rows = (JSON.parse(raw) as Record<string, unknown>)["inlineResults"];
+    if (rows === undefined) {
+        return [];
+    }
+    assert.ok(Array.isArray(rows), `capture ${index} inlineResults is an array`);
+    return (rows as unknown[]).map((entry, position) => {
+        assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry),
+            `capture ${index} position ${position} is an inline outcome object`);
+        const row = entry as Record<string, unknown>;
+        assert.equal(typeof row["outcome"], "string", `capture ${index} position ${position} names an outcome`);
+        const result = row["result"];
+        assert.ok(result === undefined || result === null || (typeof result === "object" && !Array.isArray(result)),
+            `capture ${index} position ${position} carries a typed result or null`);
+        return {
+            capture: index,
+            position,
+            outcome: row["outcome"] as string,
+            result: (result as Record<string, unknown> | undefined) ?? null,
+            kind: typeof row["kind"] === "string" ? row["kind"] as string : null,
+            message: typeof row["message"] === "string" ? row["message"] as string : null,
+        };
+    });
+}
+
+// Every positional outcome from every answered capture, capture order then
+// position. This is the inline replacement for the old take-lane record.
+export function inlineOutcomes(h: InlineWire): InlineOutcome[] {
+    const indices = [...h.replies.keys()]
+        .filter((at) => (h.calls[at] as CapturedCall | undefined)?.method === "DescribeWorld")
+        .sort((a, b) => a - b);
+    return indices.flatMap((index) => inlineOutcomesAt(h, index));
+}
+
+export function inlineReadys(h: InlineWire): InlineOutcome[] {
+    return inlineOutcomes(h).filter((outcome) => outcome.outcome === "ready");
+}
+
+export function inlineCommandTotal(h: InlineWire): number {
+    return inlineCommandRecords(h).length;
 }
 
 export async function makeHarness(focusId: string, ids: string[], opts?: { withEffectFacts?: boolean; withNativePreimage?: boolean; withIntentStore?: boolean; withNativeCreation?: boolean; withWait?: boolean; desktops?: string[]; fractionalScale?: number; outputs?: FakeOutputSpec[]; homes?: Record<string, string>; currents?: Record<string, string>; scopeClass?: string; devSettingsJson?: string; options?: unknown; sharedNativeRoster?: false }): Promise<Harness> {
@@ -430,9 +533,7 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
         calls: [],
         answered: new Set<number>(),
         replies: new Map<number, string>(),
-        takeReplies: [],
         shortcuts: new Map(),
-        deliverQueueAck: (reply, callback) => callback(reply),
         waits: [],
         reads: [],
         readReplies: [],
@@ -482,11 +583,11 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
         },
         flush: async () => {
             // The broker transport is async (process lines, like D-Bus):
-            // a press files its Queue first and the entry dispatches the
-            // DescribeWorld only once the filing answer returns. Yield to
-            // transport I/O and pump due production timers boundedly
-            // (debounce/drain only; timeouts stay armed) so the dispatch
-            // lands before giving up.
+            // a press parks in the entry and the debounce dispatches its
+            // DescribeWorld with the inline batch. Yield to transport I/O
+            // and pump due production timers boundedly (debounce/drain
+            // only; timeouts stay armed) so the dispatch lands before
+            // giving up.
             for (let round = 0; round < 200; round += 1) {
                 const index = harness.calls.findIndex((call, at) => call.method === "DescribeWorld" && !harness.answered.has(at));
                 if (index >= 0) {
@@ -495,7 +596,7 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
                 harness.runTimers();
                 await new Promise<void>((resolve) => setTimeout(resolve, 0));
             }
-            assert.ok(false, "expected a queued DescribeWorld dispatch to flush through the production broker");
+            assert.ok(false, "expected a dispatched DescribeWorld to flush through the production broker");
             throw new Error("unreachable");
         },
         flushAt: async (index: number): Promise<number> => {
@@ -505,38 +606,31 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
             );
             // Production broker drain: the envelope runs end to end through
             // the real `WorldService` (one fresh capture incorporates native
-            // evidence once and drains ALL parked commands FIFO in core,
-            // returning one final full publication with the terminal result
-            // nulled for the take lane). No test-side stamping, sequencing,
-            // or reply binding: the broker owns all of it.
+            // evidence once, drains parked external work and the capture's
+            // own inline batch in order, returning one final full
+            // publication with positional `inlineResults`). No test-side
+            // stamping, sequencing, or reply binding: the broker owns all
+            // of it.
             const envelope = (harness.calls[index] as CapturedCall).payload;
             const reply = await harness.bridge.send("DescribeWorld", envelope);
             harness.answered.add(index);
             harness.replies.set(index, reply);
             (harness.calls[index] as CapturedCall).callback(reply);
-            // Pump to quiescence: post-accept native apply waits for the
-            // async per-command take collection (production D-Bus is async
-            // the same way; the old sync fake resolved takes inline), so
-            // yield to transport I/O and due timers until no new lane call
-            // appears and every take is answered. Follow-up DescribeWorld
-            // dispatches stay recorded but unflushed for the test to drive.
+            // Pump to quiescence: post-accept native apply runs
+            // synchronously, then may schedule a follow-up commandless
+            // observation. Yield to transport I/O and due timers until no
+            // new lane call appears. Follow-up DescribeWorld dispatches
+            // stay recorded but unflushed for the test to drive.
             let calm = 0;
             let lastCalls = -1;
-            let lastTakes = -1;
             for (let round = 0; round < 300 && calm < 3; round += 1) {
                 harness.runTimers();
                 await new Promise<void>((resolve) => setTimeout(resolve, 0));
-                const takeCalls = harness.calls.filter((call) => call.method === "TakeCommandResult").length;
-                if (
-                    harness.calls.length === lastCalls &&
-                    harness.takeReplies.length === lastTakes &&
-                    takeCalls <= harness.takeReplies.length
-                ) {
+                if (harness.calls.length === lastCalls) {
                     calm += 1;
                 } else {
                     calm = 0;
                     lastCalls = harness.calls.length;
-                    lastTakes = harness.takeReplies.length;
                 }
             }
             return index;
@@ -563,26 +657,6 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
                 }
             }
             throw new Error("settle did not converge");
-        },
-        commandPayloads: (op: string): Array<{ index: number; body: Record<string, unknown> }> => {
-            // v4 command lane: presses file QueueWorldCommand (the broker
-            // drains the whole parked FIFO batch in the next fresh capture);
-            // DescribeWorld envelopes carry no inline command.
-            const out: Array<{ index: number; body: Record<string, unknown> }> = [];
-            harness.calls.forEach((call, index) => {
-                if (call.method !== "QueueWorldCommand") {
-                    return;
-                }
-                try {
-                    const body = JSON.parse(call.payload) as Record<string, unknown>;
-                    if ((body["command"] as Record<string, unknown> | null)?.["op"] === op) {
-                        out.push({ index, body });
-                    }
-                } catch {
-                    return;
-                }
-            });
-            return out;
         },
         stop: async (): Promise<void> => {
             try {
@@ -907,7 +981,7 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
                 // crates/tiler-broker/src/native_preimage_store.rs. The
                 // retained broker example serves no preimage lane, so the
                 // harness answers this adapter-side seam locally; core
-                // replies, take lane and native setters stay genuine. Reads
+                // replies, inline outcomes and native setters stay genuine. Reads
                 // serve the snapshot retained across an orderly in-place
                 // restart (mirroring server-side persistence); writes
                 // replace it. Without a restart the retained snapshot stays
@@ -949,7 +1023,7 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
                 // (no recording, no answer). Synchronous acks with v2 exact
                 // keys per kwin/src/world-intent-store.ts; the retained
                 // snapshot mirrors Planner server-side persistence across
-                // an orderly restart. Core replies, take lane and native
+                // an orderly restart. Core replies, inline outcomes and native
                 // setters stay genuine: only the opaque bytes round-trip.
                 if (opts?.withIntentStore !== true) {
                     return;
@@ -978,30 +1052,16 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
                 harness.waits.push({ method, payload, callback });
                 return;
             }
-            if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+            if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                 return;
             }
+            // Production entry transport is discovery plus captures; local
+            // shortcut work rides each capture's `inlineCommands` field and
+            // settles from the same reply's `inlineResults`. There is no
+            // adapter-side queue/take lane to fake here: external callers
+            // still drive QueueWorldCommand/TakeCommandResult directly
+            // through `bridge.send`, exactly like another D-Bus client.
             harness.calls.push({ method, payload, callback });
-            // Queue/take run through the real broker (ordered process
-            // lines, so the broker sees Queue before a later DescribeWorld
-            // exactly in call order). Replies arrive asynchronously; the
-            // entry already treats delayed queue/take answers as honest
-            // on-next-event recovery, and a dead bridge leaves pending
-            // filings to the entry's own timeouts.
-            if (method === "QueueWorldCommand") {
-                harness.bridge.send("QueueWorldCommand", payload).then(
-                    (queueReply) => harness.deliverQueueAck(queueReply, callback),
-                    () => undefined,
-                );
-            } else if (method === "TakeCommandResult") {
-                harness.bridge.send("TakeCommandResult", payload).then(
-                    (takeReply) => {
-                        harness.takeReplies.push(takeReply);
-                        callback(takeReply);
-                    },
-                    () => undefined,
-                );
-            }
         },
         scheduleOnce: (delayMs, callback): (() => void) => {
             const timer: Timer = { delayMs, callback, cancelled: false, fired: false };
@@ -1065,7 +1125,7 @@ export async function discover(h: Harness, from = 0): Promise<string> {
     const gen = hsReply["gen"] as string;
     // The production broker binds the producer adapter lifetime verbatim
     // (never a broker incarnation) and mints the serving generation it
-    // stamps on every later queue/capture/take binding: pass through.
+    // stamps on every later capture binding and inline outcome: pass through.
     (h.calls[hsIndex] as CapturedCall).callback(hsReplyText);
     const setIndex = h.calls.findIndex((call, at) => at > hsIndex && call.method === "DiscoverWorld");
     assert.ok(setIndex >= 0, "revisioned settings follow the handshake");
@@ -1187,11 +1247,11 @@ function appliedMatchesReplyInner(h: Harness, reply: Record<string, unknown>, no
     }
 }
 
-// Batch-era observation helpers: one fresh capture incorporates native
-// once and drains the whole parked FIFO batch, returning one final
-// publication; per-command settlements ride the take lane. These helpers
-// read actual Engine placements and lane identities instead of assuming
-// press-time native order or reusing command sequence 1.
+// Capture-era observation helpers: one fresh capture incorporates native
+// once, drains parked external work plus the capture-local inline batch,
+// and returns one final publication with positional outcomes. These helpers
+// read actual Engine placements and capture/position identities instead of
+// assuming press-time native order or a command sequence.
 export function describeCount(h: Harness): number {
     return h.calls.filter((call) => call.method === "DescribeWorld").length;
 }
@@ -1211,12 +1271,6 @@ export function replyFrames(reply: Record<string, unknown>): Map<string, { x: nu
         }
     }
     return out;
-}
-
-export function takeReadys(h: Harness): Array<Record<string, unknown>> {
-    return h.takeReplies
-        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
-        .filter((r) => r["outcome"] === "ready");
 }
 
 export async function flushReads(h: Harness): Promise<string[]> {
@@ -1266,25 +1320,10 @@ export async function awaitDescribeFrom(h: Harness, from: number): Promise<numbe
     throw new Error("unreachable");
 }
 
-export async function awaitQueueCount(h: Harness, op: string, expected: number): Promise<void> {
-    // Queue filings are async through the real broker (ordered process
-    // lines, like production D-Bus): a rapid second press stays parked in
-    // the entry until the first filing settles, so yield boundedly for
-    // every filing before counting. The count asserts below keep their
-    // exact messages; this only settles transport timing.
-    for (let round = 0; round < 200; round += 1) {
-        if (h.commandPayloads(op).length >= expected) {
-            return;
-        }
-        h.runTimers();
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    }
-}
-
 export async function awaitDispatch(h: Harness): Promise<number> {
     // Bounded wait for the parked batch to dispatch its single capture:
-    // the dispatch gate fires only after every parked Queue filing settles,
-    // so a dispatched capture proves real filing (never a sync assumption).
+    // inline work is sent only with the capture envelope, so a dispatched
+    // capture is the only visible request form.
     for (let round = 0; round < 200; round += 1) {
         const index = h.calls.findIndex((call, at) => call.method === "DescribeWorld" && !h.answered.has(at));
         if (index >= 0) {

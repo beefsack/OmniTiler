@@ -1,22 +1,42 @@
-// Stale queue/take lane regression (strict v4, sole broker): a delayed
-// old-generation QueueWorldCommand/TakeCommandResult reply after a
-// lifetime rotation must no-op. It never files, never drains, never clears
-// newer undecided state, and never applies stale actuation or terminal
-// results. Offline only: scripted in-memory transport, no D-Bus, no KWin.
+// Stale capture-outcome regression (strict v4, sole broker): a delayed
+// old-generation DescribeWorld reply after a lifetime rotation must no-op.
+// It never actuates, never clears or settles the newer flight, and never
+// wedges later captures. Local command production rides the capture-local
+// inline lane, so the stale payload under test is a bound ready reply with
+// positional inlineResults rather than the retired requester lanes. The
+// wait lane's generation-mismatch keeps the authentic broker refusal shape
+// (`source:""`, `nativeInvalid:"0"`). Offline only: scripted in-memory
+// transport, no D-Bus, no KWin.
+//
+// The external QueueWorldCommand/TakeCommandResult requester namespace is
+// unchanged for other senders: stale-generation refusal, the clean restart
+// of the per-client command namespace, and non-collection of the new
+// namespace's work stay covered by named Rust broker tests
+// (tiler-broker/src/world_broker/command_tests.rs
+// `stale_queue_and_take_refuse_before_touching_state` and the stale queue/
+// take flow in tiler-broker/tests/world_service_flow.rs).
 //
 // STRICT V4 SYNTHETIC replies (hand-authored inline, never real-core
 // output): the handshake/settings bootstrap binds the producer adapter
 // lifetime, captures echo source correlation with an independent broker
-// obs, and the terminal result rides TakeCommandResult requester-only.
+// obs, and inline outcomes are positional siblings of the capture reply.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { startWorldAdapterEntry } from "../src/world-entry";
+import { startWorldAdapterEntry, type WorldEntryHandle } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 interface FakeDesktop {
     id: string;
+}
+
+interface Flow {
+    handle: WorldEntryHandle;
+    calls: Call[];
+    timers: unknown[];
+    world: { geometryWrites: string[] };
+    logs: string[];
 }
 
 const desk = (id: string): FakeDesktop => ({ id });
@@ -138,7 +158,7 @@ function lastCall(calls: Call[], method: string): Call {
     return call as Call;
 }
 
-function runTimers(flow: ReturnType<typeof startFlow>): void {
+function runTimers(flow: Flow): void {
     for (let i = 0; i < flow.timers.length; i += 1) {
         const t = flow.timers[i] as { delay: number; cb: () => void };
         if (t.delay <= 120) {
@@ -149,7 +169,7 @@ function runTimers(flow: ReturnType<typeof startFlow>): void {
     }
 }
 
-function answerHandshake(flow: ReturnType<typeof startFlow>, gen: string): void {
+function answerHandshake(flow: Flow, gen: string): void {
     const disc = [...flow.calls].reverse().find((c) => {
         if (c.method !== "DiscoverWorld") {
             return false;
@@ -168,7 +188,7 @@ function answerHandshake(flow: ReturnType<typeof startFlow>, gen: string): void 
     }));
 }
 
-function answerSettings(flow: ReturnType<typeof startFlow>, gen: string): void {
+function answerSettings(flow: Flow, gen: string): void {
     const found = [...flow.calls].reverse().find((c) => {
         if (c.method !== "DiscoverWorld") {
             return false;
@@ -192,12 +212,17 @@ function acceptCapture(
     envelope: Record<string, unknown>,
     rev: string,
     frame: [number, number, number, number] = [10, 10, 300, 300],
+    results: Array<Record<string, unknown> | null> = [],
 ): string {
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
-    // capture source correlation and native watermark. Scripted broker obs
-    // advances with rev; the terminal result stays null (requester-only
-    // via take).
+    // capture source correlation and native watermark. Positional inline
+    // outcomes name the exact command batch the envelope carried.
+    const commands = inlineCommands(envelope);
+    const inlineResults = commands.length === 0 ? undefined : commands.map((_, index) => ({
+        outcome: "ready",
+        result: results[index] ?? null,
+    }));
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: envelope["source"], obs: rev, rev,
         ready: true, consumed: false,
@@ -209,6 +234,7 @@ function acceptCapture(
         intentDesired: [], switchSettled: [], diagnostics: [],
         presentation: DISABLED_PRESENTATION,
         source: envelope["source"], nativeInvalid: envelope["nativeInvalid"], clock: "7",
+        ...(inlineResults === undefined ? {} : { inlineResults }),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -223,7 +249,7 @@ function generationMismatch(gen: string): string {
     });
 }
 
-function discoverFlow(flow: ReturnType<typeof startFlow>, gen: string): void {
+function discoverFlow(flow: Flow, gen: string): void {
     // Genuine v4 connection bootstrap: the handshake reply echoes the
     // producer adapter lifetime and mints the serving generation; the
     // revisioned settings snapshot must read accepted before the first
@@ -233,171 +259,148 @@ function discoverFlow(flow: ReturnType<typeof startFlow>, gen: string): void {
     runTimers(flow);
 }
 
-function queueOk(flow: ReturnType<typeof startFlow>, gen: string, globalCmd: string): Call {
-    const queue = lastCall(flow.calls, "QueueWorldCommand");
-    const filed = JSON.parse(queue.payload) as Record<string, unknown>;
-    assert.equal(filed["gen"], gen, "queue binds the serving generation");
-    queue.callback(JSON.stringify({
-        v: 4, outcome: "queued", gen,
-        client: filed["client"], clientCmd: filed["clientCmd"], globalCmd,
-    }));
-    return queue;
-}
-
-function acceptDrain(flow: ReturnType<typeof startFlow>, gen: string, rev: string): Call {
-    const drained = lastCall(flow.calls, "DescribeWorld");
-    const body = JSON.parse(drained.payload) as Record<string, unknown>;
-    assert.equal(body["gen"], gen, "drain binds the serving generation");
-    assert.equal(body["command"], undefined, "captures never carry an inline command");
-    drained.callback(acceptCapture(gen, body, rev));
-    return drained;
-}
-
-function takeReady(flow: ReturnType<typeof startFlow>, gen: string, globalCmd: string): Call {
-    const take = lastCall(flow.calls, "TakeCommandResult");
-    const body = JSON.parse(take.payload) as Record<string, unknown>;
-    assert.equal(body["gen"], gen, "take binds the serving generation");
-    take.callback(JSON.stringify({ v: 4, outcome: "ready", gen, globalCmd, result: null }));
-    return take;
-}
-
-describe("stale queue/take lanes after a lifetime rotation", () => {
-    it("a delayed old-generation queue reply never files, drains, or clears newer state", () => {
-        const flow = startFlow();
-        discoverFlow(flow, "gen-1");
-        const auto = lastCall(flow.calls, "DescribeWorld");
-        auto.callback(acceptCapture("gen-1", JSON.parse(auto.payload) as Record<string, unknown>, "1"));
-        // Two commands park while the first queue reply is held: Q1 stays
-        // held past the rotation below. FIFO filing serializes: the second
-        // press parks without submitting while Q1's ACK is unresolved (the
-        // broker high-water refuses an older missing command once a later
-        // one is accepted), so only one Queue call flies.
-        flow.handle.requestWorkspaceMove(0, false);
-        runTimers(flow);
-        const q1 = lastCall(flow.calls, "QueueWorldCommand");
-        assert.equal((JSON.parse(q1.payload) as Record<string, unknown>)["gen"], "gen-1");
-        const q1client = (JSON.parse(q1.payload) as Record<string, unknown>)["clientCmd"];
-        flow.handle.requestWorkspaceMove(0, false);
-        runTimers(flow);
-        assert.equal(
-            flow.calls.filter((c) => c.method === "QueueWorldCommand").length,
-            1,
-            "second press parks without submitting while the first ACK is outstanding",
-        );
-        // Q1 races the rotation: the serving world is already gen-2.
-        q1.callback(generationMismatch("gen-2"));
-        // The dead generation drops and the entry re-discovers.
-        const rediscover = lastCall(flow.calls, "DiscoverWorld");
-        assert.notEqual(rediscover, undefined);
-        discoverFlow(flow, "gen-2");
-        const auto2 = lastCall(flow.calls, "DescribeWorld");
-        const auto2body = JSON.parse(auto2.payload) as Record<string, unknown>;
-        assert.equal(auto2body["gen"], "gen-2", "post-rotation capture binds the new generation");
-        auto2.callback(acceptCapture("gen-2", auto2body, "1"));
-        // A fresh command files under the new generation and settles.
-        flow.handle.requestWorkspaceMove(0, false);
-        runTimers(flow);
-        const q3 = lastCall(flow.calls, "QueueWorldCommand");
-        const q3body = JSON.parse(q3.payload) as Record<string, unknown>;
-        assert.equal(q3body["gen"], "gen-2");
-        assert.equal(q3body["clientCmd"], "1", "queue-client namespace restarts on rotation");
-        queueOk(flow, "gen-2", "1");
-        acceptDrain(flow, "gen-2", "2");
-        takeReady(flow, "gen-2", "1");
-        const describes = flow.calls.filter((c) => c.method === "DescribeWorld").length;
-        const writes = flow.world.geometryWrites.length;
-        // The delayed Q1 success (gen-1) arrives after the reset: no-op.
-        // The mismatch already settled Q1, so the transport duplicate is
-        // swallowed by the settled guard; it never drains, never clears
-        // newer undecided state, never wedges, emits no new queue, capture,
-        // or take.
-        const queuesBefore = flow.calls.filter((c) => c.method === "QueueWorldCommand").length;
-        const takesBefore = flow.calls.filter((c) => c.method === "TakeCommandResult").length;
-        q1.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: (JSON.parse(q1.payload) as Record<string, unknown>)["client"],
-            clientCmd: q1client, globalCmd: "9",
-        }));
-        assert.equal(
-            flow.calls.filter((c) => c.method === "DescribeWorld").length,
-            describes,
-            "stale queue reply drains nothing",
-        );
-        assert.equal(flow.world.geometryWrites.length, writes, "stale queue reply applies nothing");
-        assert.equal(
-            flow.calls.filter((c) => c.method === "QueueWorldCommand").length,
-            queuesBefore,
-            "stale queue reply files nothing",
-        );
-        assert.equal(
-            flow.calls.filter((c) => c.method === "TakeCommandResult").length,
-            takesBefore,
-            "stale queue reply collects nothing",
-        );
-        // The stream continues: the next command files under the new
-        // generation with the next client id.
-        flow.handle.requestWorkspaceMove(0, false);
-        runTimers(flow);
-        const q4 = lastCall(flow.calls, "QueueWorldCommand");
-        const q4body = JSON.parse(q4.payload) as Record<string, unknown>;
-        assert.equal(q4body["gen"], "gen-2");
-        assert.equal(q4body["clientCmd"], "2", "newer undecided state survived the stale reply");
-        flow.handle.stop();
+function inlineCommands(envelope: Record<string, unknown>): Array<Record<string, unknown>> {
+    const inline = envelope["inlineCommands"];
+    if (inline === undefined) {
+        return [];
+    }
+    assert.ok(Array.isArray(inline), "inlineCommands is an array");
+    return inline.map((entry) => {
+        assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry), "inline command is an object");
+        return entry as Record<string, unknown>;
     });
+}
 
-    it("a delayed old-generation take reply never applies stale actuation", () => {
+function settleAutoCapture(flow: Flow, gen: string, rev: string): Call {
+    const auto = lastCall(flow.calls, "DescribeWorld");
+    const body = JSON.parse(auto.payload) as Record<string, unknown>;
+    assert.equal(body["gen"], gen, "bootstrap capture binds the serving generation");
+    assert.deepEqual(inlineCommands(body), [], "bootstrap observation is commandless");
+    auto.callback(acceptCapture(gen, body, rev));
+    return auto;
+}
+
+function rotateViaWait(flow: Flow, gen: string): void {
+    // The independent bound wait is the lifetime-rotation witness: its
+    // generation-mismatch frees the parked batch, clears the transport
+    // binding, and re-enters discovery. The refusal carries the authentic
+    // broker shape (empty source, nativeInvalid "0").
+    const wait = lastCall(flow.calls, "WaitWorldWake");
+    wait.callback(generationMismatch(gen));
+    discoverFlow(flow, gen);
+    settleAutoCapture(flow, gen, "1");
+}
+
+describe("stale capture outcomes after a lifetime rotation", () => {
+    it("a delayed old-generation capture never actuates, clears the newer flight, or wedges the stream", () => {
         const flow = startFlow();
         discoverFlow(flow, "gen-1");
-        const auto = lastCall(flow.calls, "DescribeWorld");
-        auto.callback(acceptCapture("gen-1", JSON.parse(auto.payload) as Record<string, unknown>, "1"));
-        // First command drains and its take stays held past the rotation.
+        settleAutoCapture(flow, "gen-1", "1");
+        // The first command rides one capture-local inline batch; its bound
+        // reply is held past the rotation.
         flow.handle.requestWorkspaceMove(0, false);
         runTimers(flow);
-        queueOk(flow, "gen-1", "1");
-        const drain1 = lastCall(flow.calls, "DescribeWorld");
-        const drain1body = JSON.parse(drain1.payload) as Record<string, unknown>;
-        drain1.callback(acceptCapture("gen-1", drain1body, "2"));
-        const t1 = lastCall(flow.calls, "TakeCommandResult");
-        // Second command drains; its take races the rotation.
-        flow.handle.requestWorkspaceMove(0, false);
-        runTimers(flow);
-        queueOk(flow, "gen-1", "2");
-        acceptDrain(flow, "gen-1", "3");
-        const t2 = lastCall(flow.calls, "TakeCommandResult");
-        t2.callback(generationMismatch("gen-2"));
-        discoverFlow(flow, "gen-2");
-        // The rotated world settles a distinct frame so any stale apply is
-        // visible as a geometry write.
-        const auto2 = lastCall(flow.calls, "DescribeWorld");
-        const auto2body = JSON.parse(auto2.payload) as Record<string, unknown>;
-        auto2.callback(acceptCapture("gen-2", auto2body, "1", [50, 50, 300, 300]));
+        const flight1 = lastCall(flow.calls, "DescribeWorld");
+        const flight1body = JSON.parse(flight1.payload) as Record<string, unknown>;
+        assert.equal(flight1body["gen"], "gen-1");
+        const first = inlineCommands(flight1body);
+        assert.equal(first.length, 1, "the held command rides its capture inline");
+        assert.equal(first[0]?.["op"], "send-numbered");
+        // A newer world generation supersedes it; the rotated world settles
+        // a distinct frame so any stale apply becomes a visible write.
+        rotateViaWait(flow, "gen-2");
         const writes = flow.world.geometryWrites.length;
         assert.ok(writes > 0, "rotated world actuated its own frame");
+        // A newer flight exists and must survive the delayed old reply.
+        flow.handle.requestWorkspaceMove(0, false);
+        runTimers(flow);
+        const flight2 = lastCall(flow.calls, "DescribeWorld");
+        const flight2body = JSON.parse(flight2.payload) as Record<string, unknown>;
+        assert.equal(flight2body["gen"], "gen-2", "newer flight binds the new generation");
+        const second = inlineCommands(flight2body);
+        assert.equal(second.length, 1, "newer command rides its own capture inline");
+        assert.notEqual(flight2body["source"], flight1body["source"], "newer flight carries a fresh source");
         const describes = flow.calls.filter((c) => c.method === "DescribeWorld").length;
         const applied = flow.logs.filter((l) => l.startsWith("omnitiler:world:applied")).length;
-        // The delayed T1 terminal result (gen-1) arrives after the reset:
-        // it never applies stale actuation and never wedges the stream.
-        t1.callback(JSON.stringify({ v: 4, outcome: "ready", gen: "gen-1", globalCmd: "1", result: null }));
-        assert.equal(flow.world.geometryWrites.length, writes, "stale take reply applies nothing");
+        // The delayed gen-1 success arrives after the reset. Its exact
+        // positional outcomes prove the old batch was admitted, but the
+        // binding is gone: it never actuates, never clears the newer
+        // flight, and never wedges the stream.
+        flight1.callback(acceptCapture("gen-1", flight1body, "2", [10, 10, 300, 300], [null]));
+        assert.equal(flow.world.geometryWrites.length, writes, "stale capture applies nothing");
         assert.equal(
             flow.calls.filter((c) => c.method === "DescribeWorld").length,
             describes,
-            "stale take reply dispatches nothing",
+            "stale capture dispatches nothing",
         );
         assert.equal(
             flow.logs.filter((l) => l.startsWith("omnitiler:world:applied")).length,
             applied,
-            "stale take reply runs no post-accept apply",
+            "stale capture runs no post-accept apply",
         );
-        assert.ok(
-            flow.logs.some((l) => l.startsWith("omnitiler:world:take-stale")),
-            "stale take reply logs its no-op",
-        );
-        // The stream continues under the new generation.
+        // The newer flight still settles: the stale callback did not clear
+        // its binding.
+        flight2.callback(acceptCapture("gen-2", flight2body, "2"));
+        assert.ok(flow.logs.some((l) => l.includes("omnitiler:world:applied rev=2")), "newer flight settles");
+        // The stream continues: the next command dispatches and settles.
         flow.handle.requestWorkspaceMove(0, false);
         runTimers(flow);
-        const q3 = lastCall(flow.calls, "QueueWorldCommand");
-        assert.equal((JSON.parse(q3.payload) as Record<string, unknown>)["gen"], "gen-2");
+        const later = lastCall(flow.calls, "DescribeWorld");
+        const laterBody = JSON.parse(later.payload) as Record<string, unknown>;
+        assert.equal(laterBody["gen"], "gen-2");
+        assert.equal(inlineCommands(laterBody)[0]?.["op"], "send-numbered");
+        assert.deepEqual(flow.logs.flatMap((line) => {
+            const match = /^omnitiler:world:trace ev=cmd op=send-numbered clientCmd=(\d+) /.exec(line);
+            return match === null ? [] : [match[1]];
+        }), ["1", "1", "2"], "local attribution restarts on rotation and then advances despite the stale reply");
+        assert.equal(flow.calls.some((call) =>
+            call.method === "QueueWorldCommand" || call.method === "TakeCommandResult"), false,
+        "generation recovery never routes local commands through the external lanes");
+        later.callback(acceptCapture("gen-2", laterBody, "3"));
+        assert.ok(flow.logs.some((l) => l.includes("omnitiler:world:applied rev=3")), "stream never wedges");
+        flow.handle.stop();
+    });
+
+    it("a delayed old-generation ready callback after rotation applies nothing and a later capture settles", () => {
+        const flow = startFlow();
+        discoverFlow(flow, "gen-1");
+        settleAutoCapture(flow, "gen-1", "1");
+        // One command flight is held while the lifetime rotates to gen-2 and
+        // the rotated world settles a distinct frame.
+        flow.handle.requestWorkspaceMove(0, false);
+        runTimers(flow);
+        const held = lastCall(flow.calls, "DescribeWorld");
+        const heldBody = JSON.parse(held.payload) as Record<string, unknown>;
+        assert.equal(heldBody["gen"], "gen-1");
+        assert.equal(inlineCommands(heldBody).length, 1, "the held command rides its capture inline");
+        rotateViaWait(flow, "gen-2");
+        const writes = flow.world.geometryWrites.length;
+        assert.ok(writes > 0, "rotated world actuated its own frame");
+        const describes = flow.calls.filter((c) => c.method === "DescribeWorld").length;
+        const applied = flow.logs.filter((l) => l.startsWith("omnitiler:world:applied")).length;
+        // The old ready callback arrives with positional outcomes after the
+        // reset: no actuation, no dispatch, no apply, no wedge.
+        held.callback(acceptCapture("gen-1", heldBody, "2", [10, 10, 300, 300], [null]));
+        assert.equal(flow.world.geometryWrites.length, writes, "stale ready callback applies nothing");
+        assert.equal(
+            flow.calls.filter((c) => c.method === "DescribeWorld").length,
+            describes,
+            "stale ready callback dispatches nothing",
+        );
+        assert.equal(
+            flow.logs.filter((l) => l.startsWith("omnitiler:world:applied")).length,
+            applied,
+            "stale ready callback runs no post-accept apply",
+        );
+        // A later command dispatches under the new generation and settles.
+        flow.handle.requestWorkspaceMove(0, false);
+        runTimers(flow);
+        const later = lastCall(flow.calls, "DescribeWorld");
+        const laterBody = JSON.parse(later.payload) as Record<string, unknown>;
+        assert.equal(laterBody["gen"], "gen-2");
+        assert.equal(inlineCommands(laterBody).length, 1, "later command rides its capture inline");
+        later.callback(acceptCapture("gen-2", laterBody, "2"));
+        assert.ok(flow.logs.some((l) => l.includes("omnitiler:world:applied rev=2")), "later capture settles");
         flow.handle.stop();
     });
 });

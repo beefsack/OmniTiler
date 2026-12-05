@@ -9,13 +9,13 @@
 // mints the serving generation, the revisioned settings snapshot must read
 // accepted before the first report flies, captures echo source correlation
 // with scripted obs/rev advancing together (separate from nativeInvalid),
-// and terminal results stay requester-only on the take lane.
+// and command terminals bind positionally as capture-local inline outcomes.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { isCoreWorldReply, isWorldWaitReply, parseWorldReply } from "../src/world-report";
-import { DISABLED_PRESENTATION } from "./world-wire-harness";
+import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 interface FakeDesktop {
     id: string;
@@ -254,13 +254,20 @@ function acceptCapture(
     gen: string,
     envelope: Record<string, unknown>,
     rev: string,
+    results: Array<Record<string, unknown> | null> = [],
 ): string {
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
     // capture source correlation, the native watermark, and scripted
-    // obs/rev advancing together (separate from nativeInvalid); the
-    // terminal result stays null (the take lane serves it
-    // requester-only).
+    // obs/rev advancing together (separate from nativeInvalid). Every
+    // inline command receives its positional outcome (ready/null unless
+    // the caller binds a typed terminal).
+    const rawInline = envelope["inlineCommands"];
+    const inline: ReadonlyArray<unknown> = Array.isArray(rawInline) ? rawInline : [];
+    const inlineResults = inline.length === 0 ? undefined : inline.map((_, index) => ({
+        outcome: "ready",
+        result: results[index] ?? null,
+    }));
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: envelope["source"], obs: rev, rev,
         ready: true, consumed: false,
@@ -275,6 +282,7 @@ function acceptCapture(
         workspaces: [], outputs: [],
         windows: [windowRow([10, 10, 300, 300])],
         transfers: [], dragPreview: null,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -397,23 +405,25 @@ describe("external-command wait wake delivery", () => {
         flow.handle.stop();
     });
 
-    it("a rejected no-drain capture wakes nothing and never hot-loops", () => {
+    it("a rejected command capture drops its inline batch and never hot-loops", () => {
         const flow = startFlow();
         const wait = settleIdle(flow, "gen-1");
-        // A fresh observation rejects without draining: the parked waiter
-        // must not fire (no epoch advance in the fake server either), and
-        // the rejection recovers on the next event only, never a retry.
+        // A bound rejection refuses the whole inline flight: the parked
+        // waiter must not fire (no epoch advance in the fake server
+        // either), and the dropped batch recovers on the next event only,
+        // never a retry.
         flow.handle.requestFocus("left");
         runShortTimers(flow);
-        const queued = lastCall(flow.calls, "QueueWorldCommand");
-        queued.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: (JSON.parse(queued.payload) as Record<string, unknown>)["client"],
-            clientCmd: (JSON.parse(queued.payload) as Record<string, unknown>)["clientCmd"],
-            globalCmd: "1",
-        }));
         const flight = lastCall(flow.calls, "DescribeWorld");
         const body = JSON.parse(flight.payload) as Record<string, unknown>;
+        const inline = inlineCommandsOf(flight.payload);
+        assert.equal(inline.length, 1, "the press rides one inline flight");
+        assert.equal(inline[0]?.["op"], "focus-directional");
+        assert.equal(
+            flow.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length,
+            0,
+            "no local queue or take lane exists",
+        );
         flight.callback(captureRejection("gen-1", body));
         const describes = countCalls(flow.calls, "DescribeWorld");
         runShortTimers(flow);
@@ -430,9 +440,12 @@ describe("external-command wait wake delivery", () => {
             "0",
         );
         // The terminal settle still advanced the server epoch behind the
-        // rejection, so a wake for the remaining work drains normally.
+        // rejection, so a wake for the remaining work drains normally and
+        // proves the refused command was dropped, not replayed.
         wait.callback(wakeReply("gen-1", "1"));
         assert.equal(countCalls(flow.calls, "DescribeWorld"), describes + 1);
+        const drain = lastCall(flow.calls, "DescribeWorld");
+        assert.deepEqual(inlineCommandsOf(drain.payload), [], "recovery retries no command");
         flow.handle.stop();
     });
 
@@ -512,15 +525,9 @@ describe("external-command wait wake delivery", () => {
         // Start a local command so a capture flight owns the wire.
         flow.handle.requestFocus("left");
         runShortTimers(flow);
-        const queued = lastCall(flow.calls, "QueueWorldCommand");
-        queued.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: (JSON.parse(queued.payload) as Record<string, unknown>)["client"],
-            clientCmd: (JSON.parse(queued.payload) as Record<string, unknown>)["clientCmd"],
-            globalCmd: "1",
-        }));
         const flight = lastCall(flow.calls, "DescribeWorld");
         assert.ok(flight !== undefined);
+        assert.equal(inlineCommandsOf(flight.payload).length, 1, "the press rides the flight's inline batch");
         const describes = countCalls(flow.calls, "DescribeWorld");
         // Foreign work wakes while the flight is outstanding: owed, not lost.
         const wait = lastCall(flow.calls, "WaitWorldWake");
@@ -530,12 +537,15 @@ describe("external-command wait wake delivery", () => {
             describes,
             "no second flight while one owns the wire",
         );
-        // The flight settles (take collects pending, then the post-accept
-        // tail drains the owed wake on the debounce).
+        // The flight settles with its bound inline outcome, then the
+        // post-accept tail drains the owed wake on the debounce.
         const body = JSON.parse(flight.payload) as Record<string, unknown>;
         flight.callback(acceptCapture("gen-1", body, "2"));
-        const take = lastCall(flow.calls, "TakeCommandResult");
-        take.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
+        assert.equal(
+            flow.calls.filter((c) => c.method === "TakeCommandResult").length,
+            0,
+            "the inline lane settles without a local take",
+        );
         runShortTimers(flow);
         assert.equal(
             countCalls(flow.calls, "DescribeWorld"),
@@ -643,23 +653,18 @@ describe("external-command wait wake delivery", () => {
         );
         flow.handle.requestFocus("left");
         runShortTimers(flow);
-        const queued = lastCall(flow.calls, "QueueWorldCommand");
-        assert.equal((JSON.parse(queued.payload) as Record<string, unknown>)["gen"], "gen-1");
-        queued.callback(JSON.stringify({
-            v: 4, outcome: "queued", gen: "gen-1",
-            client: (JSON.parse(queued.payload) as Record<string, unknown>)["client"],
-            clientCmd: (JSON.parse(queued.payload) as Record<string, unknown>)["clientCmd"],
-            globalCmd: "7",
-        }));
-        // The filed head drains into exactly one fresh capture: the queue
-        // callback sends it synchronously on the fileQueue path, and the
-        // accepted drain files its take synchronously the same way.
+        // The press dispatches exactly one fresh capture with its inline
+        // batch; the accepted capture settles the terminal positionally.
         const flight = lastCall(flow.calls, "DescribeWorld");
         assert.equal((JSON.parse(flight.payload) as Record<string, unknown>)["gen"], "gen-1");
         const flightBody = JSON.parse(flight.payload) as Record<string, unknown>;
+        assert.equal(inlineCommandsOf(flight.payload).length, 1);
+        assert.equal(
+            flow.calls.filter((c) => c.method === "QueueWorldCommand" || c.method === "TakeCommandResult").length,
+            0,
+            "the held wait never reintroduces the local queue/take lane",
+        );
         flight.callback(acceptCapture("gen-1", flightBody, "2"));
-        const take = lastCall(flow.calls, "TakeCommandResult");
-        take.callback(JSON.stringify({ v: 4, outcome: "pending", gen: "gen-1" }));
         assert.ok(
             flow.logs.some((l) => l.startsWith("omnitiler:world:applied rev=2")),
             "filed command drains and applies under the held wait",

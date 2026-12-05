@@ -1,9 +1,10 @@
 // Stale-reply liveness through the production world entry (mocked transport,
-// mock-time queue): a consumed flight rejected for freshness/correlation
-// must release exactly its flight token so one observation-only catchup
-// redispatches (no wedge, no command replay), and later commands apply.
-// State-only tests cannot observe this: the wedge is the entry holding the
-// consumed flight record while its callback already settled.
+// mock-time capture lane): a consumed flight rejected for
+// freshness/correlation must release exactly its flight token so one
+// bounded recovery redispatch resolves it (no wedge, no duplicate intent),
+// and later commands apply. State-only tests cannot observe this: the wedge
+// is the entry holding the consumed flight record while its callback already
+// settled.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -195,21 +196,6 @@ function makeHarness(): Harness {
         adapter: "test-adapter",
         callDbus: (_service, _path, _iface, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-                }            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -306,18 +292,40 @@ function discover(h: Harness, gen = "gen-1"): void {
     const auto = lastDescribe(h);
     // Exact v4 capture envelope (world-report.ts buildCaptureEnvelope,
     // sent at world-entry.ts dispatch): v/adapter/gen/source/sourceSeq/
-    // nativeInvalid/report, never an inline command lane.
+    // nativeInvalid/report, with no inline batch on an idle observation.
     assert.deepEqual([...Object.keys(auto.payload)].sort(), ["adapter","gen","nativeInvalid","report","source","sourceSeq","v"].sort());
+    assert.equal(auto.payload["inlineCommands"], undefined, "the idle capture carries no inline batch");
     assert.ok(!("command" in (auto.payload["report"] as Record<string, unknown>)), "inner reports never carry a command");
     auto.callback(acceptedReply(gen, auto.payload, "1"));
+}
+
+// Parsed outer inline batch of one producer capture: the exact commands the
+// entry dispatched in that capture (empty when the field is absent).
+function inlineBatch(dispatched: Record<string, unknown>): Array<Record<string, unknown>> {
+    const inline = dispatched["inlineCommands"];
+    if (inline === undefined) {
+        return [];
+    }
+    assert.ok(Array.isArray(inline), "inlineCommands is an array");
+    return inline as Array<Record<string, unknown>>;
+}
+
+// Positional inline settlement: a capture carrying N commands is answered
+// with exactly N closed ready rows; commandless captures omit the sibling.
+function inlineSettlements(dispatched: Record<string, unknown>): Array<Record<string, unknown>> | undefined {
+    const commands = inlineBatch(dispatched);
+    return commands.length === 0
+        ? undefined
+        : commands.map(() => ({ outcome: "ready", result: null }));
 }
 
 function acceptedReply(gen: string, dispatched: Record<string, unknown>, rev: string, extra: Record<string, unknown> = {}): string {
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
     // capture source correlation and native watermark. This scripted
-    // harness advances broker obs together with rev; terminal results stay
-    // requester-only on the take lane.
+    // harness advances broker obs together with rev; command captures
+    // settle their exact inline batch positionally on this same reply.
+    const inlineResults = inlineSettlements(dispatched);
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: dispatched["source"], obs: rev, rev,
         ready: true, consumed: false,
@@ -335,6 +343,7 @@ function acceptedReply(gen: string, dispatched: Record<string, unknown>, rev: st
         outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
         windows: [], transfers: [], dragPreview: null,
         ...extra,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -346,7 +355,9 @@ function acceptedReply(gen: string, dispatched: Record<string, unknown>, rev: st
 function staleReply(gen: string, dispatched: Record<string, unknown>, rev: string, overrides: Record<string, unknown> = {}): string {
     // Genuine v4 18-key window row plus the retained write tokens; the
     // effect names its automatic cause with a null seq. Scripted broker
-    // obs advances with rev here.
+    // obs advances with rev here. The exact dispatched batch still settles
+    // positionally: without it the bound reply would prove nothing.
+    const inlineResults = inlineSettlements(dispatched);
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: dispatched["source"], obs: rev, rev,
         ready: true, consumed: false,
@@ -376,6 +387,7 @@ function staleReply(gen: string, dispatched: Record<string, unknown>, rev: strin
         transfers: [{ op: "op-9", kind: "view", win: "", out: "out", ws: "wl-1", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
         focusRequest: { id: "focus-9", target: "win-a", rev, cause: "automatic-admission", out: "out", ws: "wl-1", cmdSeq: null, afterShown: null },
         ...overrides,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored stale binds strict v4");
@@ -407,8 +419,11 @@ describe("world stale-reply catchup liveness", () => {
         h.handle?.requestWorkspaceRelative(1);
         h.runDueTimers();
         const flight = lastDescribe(h);
-        const filed = JSON.parse([...h.calls].reverse().find((c) => c.method === "QueueWorldCommand")!.payload) as Record<string, unknown>;
-        assert.deepEqual((filed["command"] as Record<string, unknown>)["op"], "select-relative");
+        assert.deepEqual(
+            inlineBatch(flight.payload).map((command) => command["op"]),
+            ["select-relative"],
+            "the command rides one capture-local inline batch",
+        );
         // Native event advances the watermark past the flight watermark.
         fireNativeEvent(h);
         // Superseded reply: exact req/adapter/gen, newer rev, with
@@ -422,42 +437,51 @@ describe("world stale-reply catchup liveness", () => {
         h.runDueTimers();
         assert.equal(describeCount(h), before + 1, "one catchup dispatch, no wedge");
         const catchup = lastDescribe(h);
-        assert.ok(!("command" in (catchup.payload["report"] as Record<string, unknown>)), "catchup is observation-only: the dropped command never replays");
+        assert.equal(catchup.payload["inlineCommands"], undefined, "catchup is observation-only: the dropped command never replays");
         // Accepted ack: rev must advance past the superseded 9.
         catchup.callback(acceptedReply("gen-1", catchup.payload, "10"));
         assert.ok(h.logs.some((l) => l.includes("omnitiler:world:applied rev=10")));
         // A later explicit command dispatches and applies normally.
         h.handle?.requestWorkspaceRelative(1);
         h.runDueTimers();
-        const laterFiled = JSON.parse([...h.calls].reverse().find((c) => c.method === "QueueWorldCommand")!.payload) as Record<string, unknown>;
-        assert.deepEqual((laterFiled["command"] as Record<string, unknown>)["op"], "select-relative");
         const later = lastDescribe(h);
+        assert.deepEqual(
+            inlineBatch(later.payload).map((command) => command["op"]),
+            ["select-relative"],
+            "the later command rides its own capture-local inline batch",
+        );
         later.callback(acceptedReply("gen-1", later.payload, "11"));
         assert.ok(h.logs.some((l) => l.includes("omnitiler:world:applied rev=11")));
     });
 
-    it("wrong-req replies apply nothing and ack nothing but still redispatch observation-only", () => {
+    it("wrong-req replies apply nothing and ack nothing and exact-replay the bound capture once", () => {
         const h = makeHarness();
         discover(h);
         h.handle?.requestWorkspaceRelative(1);
         h.runDueTimers();
         const flight = lastDescribe(h);
         // Delayed arbitrary reply on the consumed callback: same gen,
-        // high rev, but the wrong req/source. Must not ack rev 9.
+        // high rev, but the wrong req/source. Must not ack rev 9 and must
+        // not infer any outcome for the bound command batch.
         flight.callback(JSON.stringify({ ...(JSON.parse(staleReply("gen-1", flight.payload, "9")) as Record<string, unknown>), req: "req-999", source: "req-999" }));
-        assert.ok(h.logs.some((l) => l.includes("stale reason=stale-req")));
+        assert.ok(h.logs.some((l) => l.includes("inline-exact-replay")), "bound mismatch replays the exact capture");
         assert.deepEqual(settersFired(h), [], "wrong-req reply performs zero native setters");
         const before = describeCount(h);
         h.runDueTimers();
-        assert.equal(describeCount(h), before + 1, "wrong-req consumes its flight yet redispatches: no wedge");
-        const catchup = lastDescribe(h);
-        assert.ok(!("command" in (catchup.payload["report"] as Record<string, unknown>)));
+        assert.equal(describeCount(h), before + 1, "wrong-req consumes its flight yet exact-replays once: no wedge");
+        const replay = lastDescribe(h);
+        assert.deepEqual(replay.payload, flight.payload, "the exact same capture envelope is replayed");
+        assert.deepEqual(
+            inlineBatch(replay.payload).map((command) => command["op"]),
+            ["select-relative"],
+            "the replayed command is never a second intent",
+        );
         // The high rev was never acked: a lower rev still applies.
-        catchup.callback(acceptedReply("gen-1", catchup.payload, "2"));
+        replay.callback(acceptedReply("gen-1", replay.payload, "2"));
         assert.ok(h.logs.some((l) => l.includes("omnitiler:world:applied rev=2")), "unacked wrong rev does not poison ordering");
     });
 
-    it("wrong-adapter replies apply nothing and ack nothing but still redispatch observation-only", () => {
+    it("wrong-adapter observation replies apply nothing and ack nothing but still redispatch observation-only", () => {
         const h = makeHarness();
         discover(h);
         fireNativeEvent(h);
@@ -469,8 +493,8 @@ describe("world stale-reply catchup liveness", () => {
         const before = describeCount(h);
         h.runDueTimers();
         assert.equal(describeCount(h), before + 1, "foreign reply consumes its flight yet redispatches: no wedge");
-        assert.ok(!("command" in (lastDescribe(h).payload["report"] as Record<string, unknown>)));
         const catchup = lastDescribe(h);
+        assert.equal(catchup.payload["inlineCommands"], undefined, "the commandless observation carries no inline batch");
         catchup.callback(acceptedReply("gen-1", catchup.payload, "2"));
         assert.ok(h.logs.some((l) => l.includes("omnitiler:world:applied rev=2")));
     });
@@ -494,7 +518,7 @@ describe("world stale-reply catchup liveness", () => {
         fireNativeEvent(h);
         h.runDueTimers();
         assert.equal(describeCount(h), clean + 1, "stale-rev releases the consumed flight");
-        assert.ok(!("command" in (lastDescribe(h).payload["report"] as Record<string, unknown>)));
+        assert.equal(lastDescribe(h).payload["inlineCommands"], undefined, "the fresh observation carries no inline batch");
     });
 
     it("pins the Meta+Y toggle to a toggle-workspace-tiling submission", () => {
@@ -502,9 +526,9 @@ describe("world stale-reply catchup liveness", () => {
         discover(h);
         h.handle?.requestWorkspaceTilingToggle();
         h.runDueTimers();
-        const filed = JSON.parse([...h.calls].reverse().find((c) => c.method === "QueueWorldCommand")!.payload) as Record<string, unknown>;
-        assert.deepEqual(filed["command"], {
+        const filed = inlineBatch(lastDescribe(h).payload);
+        assert.deepEqual(filed, [{
             op: "toggle-workspace-tiling", out: "out", ws: "ws1",
-        });
+        }]);
     });
 });

@@ -207,6 +207,17 @@ export type WorldReplyResult =
         sourceOut: string; sourceWs: string; targetOut: string; targetWs: string;
         members: string[]; floats: number;
     };
+// One positional capture-local inline command outcome (broker
+// world_reply_write::BrokerInlineResult): `ready` carries the same closed
+// command result as the take lane (null means the snapshot alone is the
+// outcome), `failed` carries the core rejection kind as both kind and
+// message, and `not-run` is a valid pre-ready bootstrap or unexecuted entry.
+// There is no top-level result lane; cross-row operation correlation and
+// ready/pre-ready admission stay controller policy.
+export type WorldInlineResult =
+    | { outcome: "ready"; result: WorldReplyResult | null }
+    | { outcome: "failed"; kind: string; message: string }
+    | { outcome: "not-run" };
 export type WorldFocusCause =
     | "explicit-command" | "automatic-admission" | "focus-follows-cursor" | "positive-close";
 // One frozen afterShown member row: the required window lifetime, its
@@ -681,6 +692,10 @@ export interface WorldReply {
     source: string;
     nativeInvalid: string;
     clock: string;
+    // Capture-local positional outcomes, present only when the request
+    // carried a nonempty bounded inlineCommands array. Omitted (never
+    // null or empty) on commandless captures and on discovery replies.
+    inlineResults?: WorldInlineResult[];
 }
 export interface WorldRejection {
     outcome: "rejected";
@@ -795,6 +810,11 @@ const MAX_REPLY_OPERATIONS = 1024;
 const MAX_REPLY_NATIVE_CREATIONS = 256;
 const MAX_REPLY_SWITCH_EVENTS = 1024;
 const MAX_REPLY_DIAGNOSTICS = 10000;
+// Capture-local inline batch bound (broker MAX_PENDING_COMMANDS): the
+// request refuses when the parked FIFO plus inline array exceeds 128, so a
+// committed bound reply lane never exceeds it. The parser also refuses an
+// empty lane, since the field is emitted only for nonempty inline work.
+export const MAX_INLINE_COMMANDS = 128;
 const MAX_STATE_TARGETS_PER_WINDOW = 4;
 export const MAX_ROSTER_NATIVE = 25;
 const MAX_ROSTER_STEPS = MAX_ROSTER_NATIVE * 2 + MAX_REPLY_WINDOWS + MAX_REPLY_OUTPUTS;
@@ -2177,8 +2197,22 @@ function parseWarpRequest(value: unknown): WorldWarpRequest | null {
 
 function parseCoreReply(r: Record<string, unknown>, allowUnbound: boolean): WorldReply | null {
     const hasRoster = Object.prototype.hasOwnProperty.call(r, "rosterPlan");
-    const want = allowUnbound ? CORE_REPLY_KEYS : hasRoster ? ROSTER_REPLY_KEYS : BOUND_REPLY_KEYS;
+    const hasInline = Object.prototype.hasOwnProperty.call(r, "inlineResults");
+    // Capture-only broker lane: discovery never carries it. Both ready
+    // and pre-ready bound captures can carry a nonempty positional batch.
+    if (hasInline && allowUnbound) {
+        return null;
+    }
+    const base = allowUnbound ? CORE_REPLY_KEYS : hasRoster ? ROSTER_REPLY_KEYS : BOUND_REPLY_KEYS;
+    const want = hasInline ? [...base, "inlineResults"] : base;
     if (!hasExactKeys(r, want)) {
+        return null;
+    }
+    const inlineRaw = r["inlineResults"];
+    if (
+        hasInline &&
+        (!Array.isArray(inlineRaw) || inlineRaw.length < 1 || inlineRaw.length > MAX_INLINE_COMMANDS)
+    ) {
         return null;
     }
     const str = (k: string): string | null => (typeof r[k] === "string" ? (r[k] as string) : null);
@@ -2291,6 +2325,12 @@ function parseCoreReply(r: Record<string, unknown>, allowUnbound: boolean): Worl
         unique(switchSettled, (s) => s.out, "duplicate-switch");
         // Diagnostics are independent evidence rows: no dedup.
         const diagnostics: WorldReplyDiagnostic[] = diagRaw.map(parseDiagnosticRow);
+        // Capture-local positional outcomes: the same closed command-result
+        // decoder as the external take lane. Cross-row operation correlation
+        // and ready/pre-ready admission stay controller policy.
+        const inlineResults = hasInline
+            ? (inlineRaw as ReadonlyArray<unknown>).map(parseInlineResult)
+            : undefined;
         // Required nullable retained focus request: null carries
         // no focus intent; a row carries the opaque identity, frozen target
         // and domain, immutable issuing revision, closed cause, originating
@@ -2378,6 +2418,7 @@ function parseCoreReply(r: Record<string, unknown>, allowUnbound: boolean): Worl
             gestureSettled, gestureAssoc, gestureSettledAssoc, operationSettled, nativeCreations, warpRequest, intentDesired, presentation,
             switchSettled, diagnostics,
             source, nativeInvalid, clock,
+            ...(inlineResults === undefined ? {} : { inlineResults }),
             ...(rosterPlan === undefined ? {} : { rosterPlan }),
         };
     } catch (error) {
@@ -2923,6 +2964,42 @@ function parseResult(value: unknown): WorldReplyResult | null {
     };
 }
 
+// Strict capture-local positional outcome (broker
+// world_reply_write::write_inline_result): one closed row per input position.
+// `ready` carries exactly outcome+result with the same closed command-result
+// decoder as the take lane (null means the snapshot alone is the outcome);
+// `failed` carries string kind+message; `not-run` carries only its outcome.
+// Unknown keys or outcomes refuse the whole reply.
+function parseInlineResult(value: unknown): WorldInlineResult {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new Error("inline-result");
+    }
+    const o = value as Record<string, unknown>;
+    const outcome = o["outcome"];
+    if (outcome === "ready") {
+        if (!hasExactKeys(o, ["outcome", "result"])) {
+            throw new Error("inline-result-ready-keys");
+        }
+        return { outcome: "ready", result: parseResult(o["result"]) };
+    }
+    if (outcome === "failed") {
+        if (!hasExactKeys(o, ["outcome", "kind", "message"])) {
+            throw new Error("inline-result-failed-keys");
+        }
+        if (typeof o["kind"] !== "string" || typeof o["message"] !== "string") {
+            throw new Error("inline-result-failed");
+        }
+        return { outcome: "failed", kind: o["kind"] as string, message: o["message"] as string };
+    }
+    if (outcome === "not-run") {
+        if (!hasExactKeys(o, ["outcome"])) {
+            throw new Error("inline-result-not-run-keys");
+        }
+        return { outcome: "not-run" };
+    }
+    throw new Error("inline-result-outcome");
+}
+
 export function isWorldRejection(
     value: WorldReply | WorldRejection | WorldQueueReply | WorldTakeReply | WorldPresentationReply | WorldWaitReply | null,
 ): value is WorldRejection {
@@ -2989,6 +3066,10 @@ export function buildDiscoveryRequest(adapter: string, req: string): string {
     return `{"v":${WORLD_CONTRACT_VERSION},"adapter":${JSON.stringify(adapter)},"req":${JSON.stringify(req)}}`;
 }
 
+// Strict capture envelope builder. `inlineCommandsJson` is the
+// caller-serialized raw v4 command array; when provided it rides as the
+// trailing `inlineCommands` field after `report`. Absent (undefined or
+// null) omits the field and retains the pre-inline envelope bytes exactly.
 export function buildCaptureEnvelope(
     adapter: string,
     gen: string,
@@ -2996,9 +3077,13 @@ export function buildCaptureEnvelope(
     sourceSeq: string,
     nativeInvalid: string,
     innerReportJson: string,
+    inlineCommandsJson?: string | null,
 ): string {
+    const inline = inlineCommandsJson === undefined || inlineCommandsJson === null
+        ? ""
+        : `,"inlineCommands":${inlineCommandsJson}`;
     return `{"v":${WORLD_CONTRACT_VERSION},"adapter":${JSON.stringify(adapter)},"gen":${JSON.stringify(gen)},` +
-        `"source":${JSON.stringify(source)},"sourceSeq":${JSON.stringify(sourceSeq)},"nativeInvalid":${JSON.stringify(nativeInvalid)},"report":${innerReportJson}}`;
+        `"source":${JSON.stringify(source)},"sourceSeq":${JSON.stringify(sourceSeq)},"nativeInvalid":${JSON.stringify(nativeInvalid)},"report":${innerReportJson}${inline}}`;
 }
 
 export function buildQueueRequest(client: string, gen: string, clientCmd: string, command: WorldCommand): string {

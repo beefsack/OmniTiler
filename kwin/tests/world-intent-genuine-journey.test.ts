@@ -1,8 +1,8 @@
 // Genuine retained intent journey at the KDE adapter boundary: the
 // production `startWorldAdapterEntry` drives the real core through the
-// test-only `world_eval` engine and the `MiniBroker` transport shim (no
-// hand-built replies anywhere on this path). A production `requestFloat`
-// press files a real `toggle-float`, the draining capture publishes the
+// production broker `broker_world_eval` route (no hand-built replies
+// anywhere on this path). A production `requestFloat` press rides a real
+// `toggle-float` inline in the capture, the bound reply publishes the
 // genuine retained `intentDesired` save, the entry withholds every native
 // apply until the exact durable write completes, later identical
 // publications owe zero further writes, and the latest reply still carries
@@ -18,7 +18,6 @@ import { dirname, join, resolve } from "node:path";
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
 import { createWorldIntentStore } from "../src/world-intent-store";
-import { createMiniBroker, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -44,7 +43,7 @@ class WorldBridge {
         this.proc = proc;
         const stdout = proc.stdout;
         if (stdout === null || stdout === undefined) {
-            throw new Error("world_eval stdout unavailable");
+            throw new Error("broker_world_eval stdout unavailable");
         }
         createInterface({ input: stdout }).on("line", (line: string) => {
             this.waiters.shift()?.resolve(line);
@@ -58,7 +57,7 @@ class WorldBridge {
         proc.on("close", (code, signal) => {
             this.failAll(
                 new Error(
-                    `world_eval exited with code ${String(code)} signal=${String(signal)} stderr=${this.stderrTail.slice(-2000)}`,
+                    `broker_world_eval exited with code ${String(code)} signal=${String(signal)} stderr=${this.stderrTail.slice(-2000)}`,
                 ),
             );
         });
@@ -75,7 +74,7 @@ class WorldBridge {
 
     static start(): WorldBridge {
         return new WorldBridge(
-            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-protocol", "--example", "world_eval"], {
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
                 cwd: repoRoot(),
                 stdio: ["pipe", "pipe", "pipe"],
             }),
@@ -87,7 +86,7 @@ class WorldBridge {
             return Promise.reject(new Error(this.dead));
         }
         if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-            return Promise.reject(new Error("world_eval process already exited"));
+            return Promise.reject(new Error("broker_world_eval process already exited"));
         }
         const line = JSON.stringify({ method, body: payload });
         return new Promise<string>((resolve, reject) => {
@@ -280,7 +279,6 @@ interface Call {
 
 interface Harness {
     bridge: WorldBridge;
-    broker: MiniBroker;
     calls: Call[];
     timers: Array<{ delay: number; callback: () => void }>;
     logs: string[];
@@ -289,7 +287,7 @@ interface Harness {
     replies: string[];
     handle: NonNullable<ReturnType<typeof startWorldAdapterEntry>>;
     runTimers: () => void;
-    flushOne: () => Promise<{ bound: string; drained: boolean }>;
+    flushOne: () => Promise<{ bound: string }>;
     observeAgain: () => Promise<string>;
     appliedCount: () => number;
     stop: () => Promise<void>;
@@ -299,7 +297,6 @@ async function makeHarness(): Promise<Harness> {
     const { surface, geometryWrites, fireFrameChanged } = makeSurface();
     void geometryWrites;
     const bridge = WorldBridge.start();
-    const broker = createMiniBroker();
     const calls: Call[] = [];
     const timers: Array<{ delay: number; callback: () => void }> = [];
     const logs: string[] = [];
@@ -344,11 +341,6 @@ async function makeHarness(): Promise<Harness> {
                 return;
             }
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                callback(broker.answerQueue(payload));
-            } else if (method === "TakeCommandResult") {
-                callback(broker.answerTake(payload));
-            }
         },
         scheduleOnce: (delay, callback) => {
             timers.push({ delay, callback });
@@ -364,24 +356,21 @@ async function makeHarness(): Promise<Harness> {
         floatIntent: true as const,
     });
     assert.ok(handle !== null, "world production entry starts on the fake surface");
-    const flushOne = async (): Promise<{ bound: string; drained: boolean }> => {
+    const flushOne = async (): Promise<{ bound: string }> => {
         runTimers();
         const next = calls.find((call) => call.method === "DescribeWorld" && !call.done);
         assert.ok(next !== undefined, "expected a queued DescribeWorld dispatch to flush");
         next.done = true;
-        const drainedBefore = broker.drained.length;
-        const stamped = broker.stampCapture(next.payload);
-        const { reply: raw, settlements } = parseRawEvalWithSettlements(await bridge.send("DescribeWorldWithSettlements", stamped));
+        const bound = await bridge.send("DescribeWorld", next.payload);
         assert.equal(
-            (JSON.parse(raw) as Record<string, unknown>)["outcome"] ?? "accepted",
+            (JSON.parse(bound) as Record<string, unknown>)["outcome"] ?? "accepted",
             "accepted",
-            `engine accepts the capture: ${raw.slice(0, 300)}`,
+            `broker accepts the capture: ${bound.slice(0, 300)}`,
         );
-        const bound = broker.bindReply(raw, next.payload, settlements);
         replies.push(bound);
         next.callback(bound);
         runTimers();
-        return { bound, drained: broker.drained.length > drainedBefore };
+        return { bound };
     };
     const observeAgain = async (): Promise<string> => {
         // Genuine unchanged re-observation while a persist flies (or after
@@ -392,7 +381,6 @@ async function makeHarness(): Promise<Harness> {
     };
     return {
         bridge,
-        broker,
         calls,
         timers,
         logs,
@@ -433,7 +421,7 @@ describe("world genuine retained intent journey", () => {
                 "handshake-reply",
                 "engine answers the handshake",
             );
-            handshake.callback(h.broker.bindDiscovery(handshakeReply));
+            handshake.callback(handshakeReply);
             const settings = h.calls.find((call, index) => call.method === "DiscoverWorld" && index > 0);
             assert.ok(settings !== undefined, "settings follow the handshake");
             const settingsReply = await h.bridge.send("DiscoverWorld", settings.payload);
@@ -472,29 +460,17 @@ describe("world genuine retained intent journey", () => {
             );
             const appliedBefore = h.appliedCount();
             assert.equal(h.writes.length, 0, "seed owes no durable write");
-            // Production float press files a real toggle-float through the
-            // broker queue; the draining capture carries the genuine save.
+            // Production float press rides one real toggle-float inline in
+            // the next capture; the bound reply carries the genuine save.
             h.handle.requestFloat();
             h.runTimers();
-            const queued = h.calls.filter((call) => call.method === "QueueWorldCommand");
-            assert.equal(queued.length, 1, "float files exactly one queue command");
-            assert.equal(
-                ((JSON.parse(queued[0]?.payload as string) as Record<string, unknown>)["command"] as Record<string, unknown>)["op"],
-                "toggle-float",
-                "queued op is toggle-float",
-            );
-            // The draining capture carries the genuine save: flush through
-            // any stale pre-queue observation until the broker drains the
-            // filed toggle-float.
-            let drainBound = "";
-            for (let round = 0; round < 8; round += 1) {
-                const flushed = await h.flushOne();
-                if (flushed.drained) {
-                    drainBound = flushed.bound;
-                    break;
-                }
-            }
-            assert.ok(drainBound !== "", "a capture drains the filed toggle-float");
+            const press = h.calls.find((call) => call.method === "DescribeWorld" && !call.done);
+            assert.ok(press !== undefined, "float dispatches a capture");
+            const pressInline = (JSON.parse(press.payload) as Record<string, unknown>)["inlineCommands"];
+            assert.ok(Array.isArray(pressInline) && pressInline.length === 1, "float rides exactly one inline command");
+            assert.equal((pressInline[0] as Record<string, unknown>)["op"], "toggle-float", "inline op is toggle-float");
+            const drainBound = (await h.flushOne()).bound;
+            assert.notEqual(drainBound, "", "a capture drains the inline toggle-float");
             const drainDesired = intentDesiredOf(drainBound);
             assert.equal(drainDesired.length, 1, "drain publishes exactly one retained row");
             assert.equal(drainDesired[0]?.win, "win-a", "save targets the pressed window");
@@ -560,7 +536,7 @@ describe("world genuine retained intent journey", () => {
             const handshake = h.calls.find((call) => call.method === "DiscoverWorld");
             assert.ok(handshake !== undefined, "entry discovers on start");
             const handshakeReply = await h.bridge.send("DiscoverWorld", handshake.payload);
-            handshake.callback(h.broker.bindDiscovery(handshakeReply));
+            handshake.callback(handshakeReply);
             const settings = h.calls.find((call, index) => call.method === "DiscoverWorld" && index > 0);
             assert.ok(settings !== undefined, "settings follow the handshake");
             const settingsReply = await h.bridge.send("DiscoverWorld", settings.payload);
@@ -579,20 +555,17 @@ describe("world genuine retained intent journey", () => {
                 h.calls.find((call) => call.method === "DescribeWorld" && !call.done) === undefined,
                 "no capture in flight at the float press",
             );
-            // Production float press through the broker queue; the raw
-            // engine handles the original production captured report plus
+            // Production float press rides the toggle-float inline; the raw
+            // broker handles the original production captured report plus
             // the later commandless observations (no fabricated bytes).
             h.handle.requestFloat();
             h.runTimers();
-            let issuing = "";
-            for (let round = 0; round < 8; round += 1) {
-                const flushed = await h.flushOne();
-                if (flushed.drained) {
-                    issuing = flushed.bound;
-                    break;
-                }
-            }
-            assert.ok(issuing !== "", "a capture drains the filed toggle-float");
+            const press = h.calls.find((call) => call.method === "DescribeWorld" && !call.done);
+            assert.ok(press !== undefined, "float dispatches a capture");
+            const pressInline = (JSON.parse(press.payload) as Record<string, unknown>)["inlineCommands"];
+            assert.ok(Array.isArray(pressInline) && pressInline.length === 1, "float rides exactly one inline command");
+            const issuing = (await h.flushOne()).bound;
+            assert.notEqual(issuing, "", "a capture drains the inline toggle-float");
             const issuingDesired = intentDesiredOf(issuing);
             assert.equal(issuingDesired.length, 1, "issuing publication carries the retained save");
             assert.ok(

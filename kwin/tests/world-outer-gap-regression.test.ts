@@ -14,7 +14,6 @@ import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
 import { parseWorldReply, isCoreWorldReply } from "../src/world-report";
-import { createMiniBroker, parseRawEvalWithSettlements } from "./world-wire-harness";
 
 const WS = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const WIN_A = "11111111-1111-1111-1111-111111111111";
@@ -53,7 +52,7 @@ class WorldBridge {
         this.proc = proc;
         const stdout = proc.stdout;
         if (stdout === null || stdout === undefined) {
-            throw new Error("world_eval stdout unavailable");
+            throw new Error("broker_world_eval stdout unavailable");
         }
         createInterface({ input: stdout }).on("line", (line: string) => {
             this.waiters.shift()?.resolve(line);
@@ -65,7 +64,7 @@ class WorldBridge {
             this.failAll(error instanceof Error ? error : new Error(String(error)));
         });
         proc.on("close", (code, signal) => {
-            this.failAll(new Error(`world_eval exited with code ${String(code)} signal=${String(signal)} stderr=${this.stderrTail.slice(-2000)}`));
+            this.failAll(new Error(`broker_world_eval exited with code ${String(code)} signal=${String(signal)} stderr=${this.stderrTail.slice(-2000)}`));
         });
     }
 
@@ -80,7 +79,7 @@ class WorldBridge {
 
     static start(): WorldBridge {
         return new WorldBridge(
-            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-protocol", "--example", "world_eval"], {
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
                 cwd: repoRoot(),
                 stdio: ["pipe", "pipe", "pipe"],
             }),
@@ -92,7 +91,7 @@ class WorldBridge {
             return Promise.reject(new Error(this.dead));
         }
         if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-            return Promise.reject(new Error("world_eval process already exited"));
+            return Promise.reject(new Error("broker_world_eval process already exited"));
         }
         const line = JSON.stringify({ method, body: payload });
         return new Promise<string>((resolve, reject) => {
@@ -147,7 +146,6 @@ function clientFor(f: { x: number; y: number; width: number; height: number }): 
 describe("world outer-gap regression", () => {
     it("settings gap 8 outer 12 insets all four edges with no replay", { timeout: 240000 }, async () => {
         const bridge = WorldBridge.start();
-        const broker = createMiniBroker();
         const live = new Map<string, { x: number; y: number; width: number; height: number }>([
             [`{${WIN_A}}`, { x: 0, y: 0, width: 400, height: 600 }],
             [`{${WIN_B}}`, { x: 400, y: 0, width: 400, height: 600 }],
@@ -241,15 +239,10 @@ describe("world outer-gap regression", () => {
             owner: "owner-a",
             adapter: "test-adapter",
             callDbus: (_service, _path, _iface, method, payload, callback): void => {
-                if (method !== "DiscoverWorld" && method !== "DescribeWorld" && method !== "QueueWorldCommand" && method !== "TakeCommandResult") {
+                if (method !== "DiscoverWorld" && method !== "DescribeWorld") {
                     return;
                 }
                 calls.push({ method, payload, callback });
-                if (method === "QueueWorldCommand") {
-                    callback(broker.answerQueue(payload));
-                } else if (method === "TakeCommandResult") {
-                    callback(broker.answerTake(payload));
-                }
             },
             scheduleOnce: (delayMs, callback): (() => void) => {
                 const timer = { delayMs, callback, cancelled: false, fired: false };
@@ -281,10 +274,8 @@ describe("world outer-gap regression", () => {
             const index = calls.findIndex((call, at) => call.method === "DescribeWorld" && !answered.has(at));
             assert.ok(index >= 0, "expected a queued DescribeWorld dispatch");
             const envelope = (calls[index] as CapturedCall).payload;
-            const stamped = broker.stampCapture(envelope);
-            const { reply: raw, settlements } = parseRawEvalWithSettlements(await bridge.send("DescribeWorldWithSettlements", stamped));
-            assert.notEqual((JSON.parse(raw) as Record<string, unknown>)["outcome"], "rejected", `real strict engine accepts the genuine producer capture, got ${raw.slice(0, 400)}`);
-            const bound = broker.bindReply(raw, envelope, settlements);
+            const bound = await bridge.send("DescribeWorld", envelope);
+            assert.notEqual((JSON.parse(bound) as Record<string, unknown>)["outcome"], "rejected", `real strict engine accepts the genuine producer capture, got ${bound.slice(0, 400)}`);
             answered.add(index);
             replies.set(index, bound);
             (calls[index] as CapturedCall).callback(bound);
@@ -331,7 +322,7 @@ describe("world outer-gap regression", () => {
             assert.equal(hsReply["req"], hsBody["req"], "handshake echoes the request correlation");
             assert.ok(typeof hsReply["gen"] === "string" && (hsReply["gen"] as string) !== "");
             const gen = hsReply["gen"] as string;
-            (calls[hsIndex] as CapturedCall).callback(broker.bindDiscovery(hsReplyText));
+            (calls[hsIndex] as CapturedCall).callback(hsReplyText);
             const setIndex = calls.findIndex((call, at) => at > hsIndex && call.method === "DiscoverWorld");
             assert.ok(setIndex >= 0, "revisioned settings follow the handshake");
             const setBody = JSON.parse((calls[setIndex] as CapturedCall).payload) as Record<string, unknown>;

@@ -2,7 +2,9 @@
 // handshake/settings and DescribeWorld payloads must equal the checked-in
 // artifacts under test-fixtures/kde-v4-active/bytes, and the recorded
 // Observe reply must strict-parse and apply through the production entry
-// via the genuine Rust engine (world_eval).
+// via the genuine Rust engine (world_eval). Command captures compare the
+// established outer bytes and the complete inlineCommands batch separately,
+// so the historical fixtures stay authoritative for every other byte.
 // UPDATE_KDE_V4_BYTE_FIXTURES=1 writes ONLY the named new files below;
 // normal runs assert exactly. The historical test-fixtures/kde-v4/bytes
 // family is preserved untouched. Legacy test-fixtures/world-wire artifacts
@@ -377,6 +379,25 @@ function maskSource(actual: string): string {
     return out;
 }
 
+// Golden captures keep their established outer bytes while the optional
+// inline lane is asserted exactly and separately. Removal is textual (never
+// JSON re-serialization) so every other byte remains under the fixture gate.
+function splitInlineCommands(actual: string): { outer: string; commands: unknown[] } {
+    const body = JSON.parse(actual) as Record<string, unknown>;
+    const commands = body["inlineCommands"];
+    assert.ok(Array.isArray(commands), "command capture carries inlineCommands");
+    const field = `"inlineCommands":${JSON.stringify(commands)}`;
+    let outer: string;
+    if (actual.includes(`,${field}`)) {
+        outer = actual.replace(`,${field}`, "");
+    } else {
+        assert.ok(actual.includes(`${field},`), "inlineCommands is a complete outer field");
+        outer = actual.replace(`${field},`, "");
+    }
+    assert.ok(!outer.includes(field), "inlineCommands is removed exactly once");
+    return { outer, commands };
+}
+
 function repoRoot(): string {
     let dir = resolve(process.cwd());
     for (let depth = 0; depth < 4; depth += 1) {
@@ -586,37 +607,32 @@ describe("world shared byte fixtures", () => {
             // True native-shaped apply: the ordinary eligible client takes
             // actual geometry writes (the applied log alone never proves it).
             assert.ok(world.geometryWrites.some((w) => w.startsWith("win-a@")), `ordinary client takes geometry writes, got ${JSON.stringify(world.geometryWrites.slice(0, 4))}`);
-            // A directed send is direction-only (core resolves the target):
-            // no endpoint is named on any lane. The queue files first; the
-            // draining capture is sampled only after the real broker ack, so
-            // the fixture never replays the already-settled capture.
+            // A directed send names only the core-resolved focus marker and
+            // direction; core resolves the subject window and target output
+            // (no endpoint or literal native id on the wire). The command
+            // rides this capture's inline batch, so the same capture both
+            // observes and actuates.
             flow.handle.requestSendToOutput("right", false);
             runTimers(flow);
-            const sendQueueCall = [...flow.calls].reverse().find((c) => c.method === "QueueWorldCommand");
-            assert.ok(sendQueueCall !== undefined, "send files a queue command");
-            const sendQueued = JSON.parse((sendQueueCall as { payload: string }).payload) as Record<string, unknown>;
-            const sendCmd = sendQueued["command"] as Record<string, unknown>;
-            assert.equal(sendCmd["op"], "send-directional");
-            assert.equal(sendCmd["direction"], "right");
-            assert.equal(sendCmd["follow"], false);
-            const sendQueueReply = broker.answerQueue((sendQueueCall as { payload: string }).payload);
-            assert.equal((JSON.parse(sendQueueReply) as Record<string, unknown>)["outcome"], "queued", "real broker files the send");
-            (sendQueueCall as { callback: (reply: unknown) => void }).callback(sendQueueReply);
-            runTimers(flow);
             const sendPayload = lastPayload(flow, "DescribeWorld");
-            assert.notEqual(sendPayload, observePayload, "draining capture is new, never the settled capture");
-            checkOrWrite("report-send.json", maskSource(sendPayload));
+            assert.notEqual(sendPayload, observePayload, "send capture is new, never the settled capture");
+            const sendSplit = splitInlineCommands(sendPayload);
+            checkOrWrite("report-send.json", maskSource(sendSplit.outer));
+            assert.deepEqual(sendSplit.commands, [{ op: "send-directional", win: { currentFocus: true }, direction: "right", follow: false }], "send rides exactly one complete inline command");
             const sendBody = JSON.parse(sendPayload) as Record<string, unknown>;
-            assert.ok(!("command" in (sendBody["report"] as Record<string, unknown>)), "drained capture stays commandless");
-            const sendDrainedBefore = broker.drained.length;
+            assert.ok(!("command" in (sendBody["report"] as Record<string, unknown>)), "send capture report stays commandless");
             const sendStamped = broker.stampCapture(sendPayload);
-            assert.equal(broker.drained.length, sendDrainedBefore + 1, "real queue drains exactly once");
-            assert.equal((broker.drained[broker.drained.length - 1] as { globalCmd: string }).globalCmd, (JSON.parse(sendQueueReply) as Record<string, unknown>)["globalCmd"], "drain binds the filed command");
             const { reply: sendRaw, settlements: sendSettlements } = parseRawEvalWithSettlements(await bridge.send("DescribeWorldWithSettlements", sendStamped));
-            assert.notEqual((JSON.parse(sendRaw) as Record<string, unknown>)["outcome"], "rejected", "genuine engine accepts the draining capture");
+            assert.notEqual((JSON.parse(sendRaw) as Record<string, unknown>)["outcome"], "rejected", "genuine engine accepts the inline send capture");
             const sendBound = broker.bindReply(sendRaw, sendPayload, sendSettlements);
+            const sendReply = JSON.parse(sendBound) as Record<string, unknown>;
+            const sendOutcomes = sendReply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.ok(Array.isArray(sendOutcomes), "send reply carries positional outcomes");
+            assert.equal(sendOutcomes.length, 1, "send reply settles its one inline position");
+            assert.equal(sendOutcomes[0]?.["outcome"], "ready", "genuine send outcome is ready");
+            assert.ok("result" in (sendOutcomes[0] as Record<string, unknown>), "ready outcome carries its result slot");
             const sendParsed = parseWorldReply(sendBound);
-            assert.ok(sendParsed !== null && isCoreWorldReply(sendParsed), "draining reply parses");
+            assert.ok(sendParsed !== null && isCoreWorldReply(sendParsed), "inline send reply parses");
             replyCall(flow, "DescribeWorld")(sendBound);
             flow.handle.stop();
         } finally {
@@ -664,28 +680,23 @@ describe("world shared byte fixtures", () => {
             flow.handle.requestWorkspaceSelect(2);
             runTimers(flow);
             assert.ok(!flow.logs.some((l) => l.includes("shortcut-failed")), "select dispatched with its command");
-            const selQueueCall = [...flow.calls].reverse().find((c) => c.method === "QueueWorldCommand");
-            assert.ok(selQueueCall !== undefined, "select files a queue command");
-            const selectQueued = JSON.parse((selQueueCall as { payload: string }).payload) as Record<string, unknown>;
-            const cmd = selectQueued["command"] as Record<string, unknown>;
-            assert.equal(cmd["op"], "select-numbered");
-            assert.equal(cmd["index"], 2);
-            assert.equal(cmd["out"], null);
-            const selQueueReply = broker.answerQueue((selQueueCall as { payload: string }).payload);
-            assert.equal((JSON.parse(selQueueReply) as Record<string, unknown>)["outcome"], "queued", "real broker files the select");
-            (selQueueCall as { callback: (reply: unknown) => void }).callback(selQueueReply);
-            runTimers(flow);
             const selectPayload = lastPayload(flow, "DescribeWorld");
-            assert.notEqual(selectPayload, observePayload, "select drains a fresh capture, never a replay");
-            checkOrWrite("report-size-hints-select.json", maskSource(selectPayload));
-            const selDrainedBefore = broker.drained.length;
+            assert.notEqual(selectPayload, observePayload, "select capture is new, never a replay");
+            const selectSplit = splitInlineCommands(selectPayload);
+            checkOrWrite("report-size-hints-select.json", maskSource(selectSplit.outer));
+            assert.deepEqual(selectSplit.commands, [{ op: "select-numbered", index: 2, out: null }], "select rides exactly one complete inline command");
             const selStamped = broker.stampCapture(selectPayload);
-            assert.equal(broker.drained.length, selDrainedBefore + 1, "real select drains exactly once");
             const { reply: selRaw, settlements: selSettlements } = parseRawEvalWithSettlements(await bridge.send("DescribeWorldWithSettlements", selStamped));
-            assert.notEqual((JSON.parse(selRaw) as Record<string, unknown>)["outcome"], "rejected", "genuine engine accepts the select drain");
+            assert.notEqual((JSON.parse(selRaw) as Record<string, unknown>)["outcome"], "rejected", "genuine engine accepts the inline select capture");
             const selBound = broker.bindReply(selRaw, selectPayload, selSettlements);
+            const selReply = JSON.parse(selBound) as Record<string, unknown>;
+            const selOutcomes = selReply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.ok(Array.isArray(selOutcomes), "select reply carries positional outcomes");
+            assert.equal(selOutcomes.length, 1, "select reply settles its one inline position");
+            assert.equal(selOutcomes[0]?.["outcome"], "ready", "genuine select outcome is ready");
+            assert.ok("result" in (selOutcomes[0] as Record<string, unknown>), "ready outcome carries its result slot");
             const selParsed = parseWorldReply(selBound);
-            assert.ok(selParsed !== null && isCoreWorldReply(selParsed), "select drain parses");
+            assert.ok(selParsed !== null && isCoreWorldReply(selParsed), "inline select reply parses");
             replyCall(flow, "DescribeWorld")(selBound);
             flow.handle.stop();
         } finally {

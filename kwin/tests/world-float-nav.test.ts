@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
-import { DISABLED_PRESENTATION } from "./world-wire-harness";
+import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 // Opaque v2 intent record bytes: the exact core-minted schema1 float bytes
 // established in world-entry.test.ts (proven by the service roundtrip plus
@@ -110,6 +110,13 @@ interface Harness {
     runTimers: () => void;
 }
 
+// Scripted captures carry at most one inline command in this family. Their
+// source records the requested arity so the authored bound accept closes
+// exactly those positional slots; a second simultaneous command is a test
+// harness bug, never silently folded into a parallel command lane.
+const pendingInline = new Map<string, Array<Record<string, unknown>>>();
+let stagedInlineFailure: { kind: string; message: string } | undefined;
+
 function makeHarness(
     wins: FakeWindow[],
     screens: Harness["world"]["screens"],
@@ -196,26 +203,12 @@ function makeHarness(
                 callback(JSON.stringify({ v: 2, correlation_id: corr, outcome: "stored", stored }));
                 return;
             }
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"], globalCmd: "1" }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                const failed = (globalThis as Record<string, unknown>)["__takeFailed"] as { kind: string; message: string } | undefined;
-                if (failed !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeFailed"];
-                    callback(JSON.stringify({ v: 4, outcome: "failed", gen: takeGen, globalCmd: "1", kind: failed.kind, message: failed.message }));
-                    return;
-                }
-                const stagedTake = (globalThis as Record<string, unknown>)["__takeResult"] as Record<string, unknown> | undefined;
-                if (stagedTake !== undefined) {
-                    delete (globalThis as Record<string, unknown>)["__takeResult"];
-                    callback(JSON.stringify({ v: 4, outcome: "ready", gen: takeGen, globalCmd: "1", result: stagedTake }));
-                } else {
-                    callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
+            if (method === "DescribeWorld") {
+                const body = JSON.parse(payload) as Record<string, unknown>;
+                const inline = inlineCommandsOf(payload);
+                assert.ok(inline.length <= 1, "scripted captures carry at most one inline command");
+                if (inline.length === 1) {
+                    pendingInline.set(body["source"] as string, [{ outcome: "ready", result: null }]);
                 }
             }
         },
@@ -296,8 +289,15 @@ function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: 
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
     // capture source correlation and native watermark. This scripted
-    // harness advances broker obs and revision together; terminal results
-    // stay requester-only on the take lane.
+    // harness advances broker obs and revision together; command outcomes
+    // settle positionally inside this bound reply.
+    const inlineResults = pendingInline.get(source);
+    pendingInline.delete(source);
+    if (inlineResults !== undefined && stagedInlineFailure !== undefined) {
+        assert.equal(inlineResults.length, 1, "a staged failure targets exactly one inline position");
+        inlineResults[0] = { outcome: "failed", kind: stagedInlineFailure.kind, message: stagedInlineFailure.message };
+        stagedInlineFailure = undefined;
+    }
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
         ready: true, consumed: false,
@@ -315,6 +315,7 @@ function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: 
         transfers: [],
         dragPreview: null,
         ...extra,
+        ...(inlineResults === undefined ? {} : { inlineResults }),
     });
     const parsed = parseWorldReply(text);
     assert.ok(parsed !== null && isCoreWorldReply(parsed), "authored accept binds strict v4");
@@ -339,18 +340,21 @@ function discover(h: Harness, gen = "gen-1"): void {
     }
     // Settle the discovery-triggered observation report first: the entry
     // auto-dispatches one observation-only DescribeWorld on bind, and a
-    // command issued while it is in flight queues in FIFO order behind it.
+    // command issued while it is in flight appends to the next inline
+    // dispatch.
     // Replying here leaves the flight idle for the test body.
     const auto = [...h.calls].reverse().find((c) => c.method === "DescribeWorld");
     assert.ok(auto !== undefined, "expected DescribeWorld");
     const autoBody = JSON.parse(auto.payload);
-    assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+    assert.equal(autoBody["inlineCommands"], undefined, "discovery observation carries no inline command");
     assert.equal((autoBody["report"] as Record<string, unknown>)["command"], undefined, "inner reports never carry a command");
     auto.callback(acceptedReply(gen, autoBody.source, autoBody.nativeInvalid, "0"));
 }
 
-function queuePayloads(h: Harness): Array<Record<string, unknown>> {
-    return h.calls.filter((c) => c.method === "QueueWorldCommand").map((c) => JSON.parse(c.payload) as Record<string, unknown>);
+function inlinePayloads(h: Harness): Array<Record<string, unknown>> {
+    return h.calls
+        .filter((c) => c.method === "DescribeWorld")
+        .flatMap((c) => inlineCommandsOf(c.payload));
 }
 
 describe("command-only directional intents for float subjects", () => {
@@ -365,9 +369,7 @@ describe("command-only directional intents for float subjects", () => {
         assert.deepEqual(h.world.focused, [], "float focus never writes natively");
         assert.deepEqual(h.world.geometryWrites, []);
         h.runTimers();
-        const focusOps = queuePayloads(h)
-            .map((p) => p["command"] as Record<string, unknown> | null)
-            .filter((c) => c !== null && c["op"] === "focus-directional");
+        const focusOps = inlinePayloads(h).filter((c) => c["op"] === "focus-directional");
         assert.ok(focusOps.length >= 1);
         const inner = focusOps[focusOps.length - 1] as Record<string, unknown>;
         // Ordinary keyboard intents resolve implicit at core current focus
@@ -389,9 +391,7 @@ describe("command-only directional intents for float subjects", () => {
         cb();
         assert.deepEqual(h.world.focused, [], "shortcut focus never writes natively");
         h.runTimers();
-        const focusOps = queuePayloads(h)
-            .map((p) => p["command"] as Record<string, unknown> | null)
-            .filter((c) => c !== null && c["op"] === "focus-directional");
+        const focusOps = inlinePayloads(h).filter((c) => c["op"] === "focus-directional");
         assert.ok(focusOps.length >= 1);
     });
 
@@ -405,9 +405,7 @@ describe("command-only directional intents for float subjects", () => {
         assert.deepEqual(h.world.geometryWrites, [], "float moves never write geometry natively");
         assert.deepEqual(h.world.focused, [], "float moves never write focus natively");
         h.runTimers();
-        const moveOps = queuePayloads(h)
-            .map((p) => p["command"] as Record<string, unknown> | null)
-            .filter((c) => c !== null && c["op"] === "move-directional");
+        const moveOps = inlinePayloads(h).filter((c) => c["op"] === "move-directional");
         assert.ok(moveOps.length >= 1);
         const inner = moveOps[moveOps.length - 1] as Record<string, unknown>;
         // Ordinary keyboard intents resolve implicit at core current focus
@@ -429,14 +427,14 @@ describe("command-only directional intents for float subjects", () => {
         // Genuine nofocus files the explicit empty marker (never the
         // implicit marker, never a refusal); foreign-scope refusal below
         // still files nothing (docs/decisions/commands.md#kde-rapid-input).
-        const nofocusOps = queuePayloads(h).map((p) => p["command"] as Record<string, unknown>);
+        const nofocusOps = inlinePayloads(h);
         assert.equal(nofocusOps.length, 1, "genuine nofocus files the empty-marker command");
         assert.equal(nofocusOps[0]?.["op"], "focus-directional");
         assert.equal(nofocusOps[0]?.["win"], "");
         assert.ok(!h.logs.some((l) => l.includes("shortcut-failed action=focus")));
     });
 
-    it("queues directional presses in order behind flight instead of refusing as busy", () => {
+    it("orders directional presses inline behind flight instead of refusing as busy", () => {
         const ws = desk("ws-a");
         const wins = [stickyWin("win-f", "out-a", ws, 500)];
         const screens = [{ name: "out-a", geometry: { x: 0, y: 0, width: 800, height: 600 } }];
@@ -448,9 +446,9 @@ describe("command-only directional intents for float subjects", () => {
         // the flight: no busy refusal, no native writes. No timer flush
         // here: flushing the debounce first would file a commandless
         // observe and strand the head flight.
-        let ops = queuePayloads(h).map((p) => (p["command"] as Record<string, unknown>)["op"]);
+        let ops = inlinePayloads(h).map((p) => p["op"]);
         assert.ok(ops.includes("focus-directional"), `head files first, got ${JSON.stringify(ops)}`);
-        assert.ok(!h.logs.some((l) => l.includes("command-busy")), "directionals queue, never refuse as busy");
+        assert.ok(!h.logs.some((l) => l.includes("command-busy")), "directionals wait inline, never refuse as busy");
         assert.deepEqual(h.world.geometryWrites, []);
         assert.deepEqual(h.world.focused, []);
         // Settle the head flight; the tail then files in order.
@@ -459,7 +457,7 @@ describe("command-only directional intents for float subjects", () => {
         const headBody = JSON.parse(head.payload) as Record<string, unknown>;
         head.callback(acceptedReply("gen-1", headBody["source"] as string, headBody["nativeInvalid"] as string, "2"));
         h.runTimers();
-        ops = queuePayloads(h).map((p) => (p["command"] as Record<string, unknown>)["op"]);
+        ops = inlinePayloads(h).map((p) => p["op"]);
         assert.ok(ops.includes("focus-directional") && ops.includes("move-directional"), `FIFO drains both, got ${JSON.stringify(ops)}`);
     });
 
@@ -472,7 +470,7 @@ describe("command-only directional intents for float subjects", () => {
         // refuses before the wire with native state untouched.
         h.handle?.requestMove("right");
         h.runTimers();
-        assert.equal(queuePayloads(h).length, 0);
+        assert.equal(inlinePayloads(h).length, 0);
         assert.deepEqual(h.world.geometryWrites, []);
         assert.deepEqual(h.world.focused, []);
         assert.ok(h.logs.some((l) => l.includes("command-refused")));
@@ -486,9 +484,7 @@ describe("command-only directional intents for float subjects", () => {
         discover(h);
         h.handle?.requestWorkspaceRelative(1);
         h.runTimers();
-        const selectOps = queuePayloads(h)
-            .map((p) => p["command"] as Record<string, unknown> | null)
-            .filter((c) => c !== null && c["op"] === "select-relative");
+        const selectOps = inlinePayloads(h).filter((c) => c["op"] === "select-relative");
         assert.ok(selectOps.length >= 1);
         assert.equal((selectOps[selectOps.length - 1] as Record<string, unknown>)["out"], null);
     });
@@ -530,7 +526,7 @@ describe("command-only directional intents for float subjects", () => {
         const headBody = JSON.parse(head.payload) as Record<string, unknown>;
         head.callback(acceptedReply("gen-1", headBody["source"] as string, headBody["nativeInvalid"] as string, "2"));
         h.runTimers();
-        const ops = queuePayloads(h).map((p) => p["command"] as Record<string, unknown>);
+        const ops = inlinePayloads(h);
         // Ordinary keyboard intents resolve implicit at core current focus
         // (docs/decisions/commands.md#kde-rapid-input).
         assert.ok(ops.some((c) => c["op"] === "focus-directional" && typeof c["win"] === "object" && c["direction"] === "right"));
@@ -558,32 +554,32 @@ describe("command-only directional intents for float subjects", () => {
             h.runTimers();
         };
         const lastCommand = (seen: number): Record<string, unknown> => {
-            const payloads = queuePayloads(h);
-            assert.ok(payloads.length > seen, `command filed, got ${JSON.stringify(payloads.map((p) => p["command"]))}`);
-            return payloads[seen]?.["command"] as Record<string, unknown>;
+            const payloads = inlinePayloads(h);
+            assert.ok(payloads.length > seen, `command filed, got ${JSON.stringify(payloads)}`);
+            return payloads[seen] as Record<string, unknown>;
         };
-        let seen = queuePayloads(h).length;
+        let seen = inlinePayloads(h).length;
         let acceptRev = 1;
         h.handle?.requestWorkspaceSelect(0);
         h.runTimers();
         assert.deepEqual(lastCommand(seen), { op: "select-trailing", out: null });
         acceptLast();
-        seen = queuePayloads(h).length;
+        seen = inlinePayloads(h).length;
         h.handle?.requestWorkspaceSelect(3);
         h.runTimers();
         assert.deepEqual(lastCommand(seen), { op: "select-numbered", out: null, index: 3 });
         acceptLast();
-        seen = queuePayloads(h).length;
+        seen = inlinePayloads(h).length;
         h.handle?.requestWorkspacePrevious();
         h.runTimers();
         assert.deepEqual(lastCommand(seen), { op: "select-previous", out: null });
         acceptLast();
-        seen = queuePayloads(h).length;
+        seen = inlinePayloads(h).length;
         h.handle?.requestWorkspaceRelative(-1);
         h.runTimers();
         assert.deepEqual(lastCommand(seen), { op: "select-relative", out: null, delta: -1 });
         acceptLast();
-        seen = queuePayloads(h).length;
+        seen = inlinePayloads(h).length;
         h.handle?.requestWorkspaceRelativeMove(1, true);
         h.runTimers();
         // Windowed send intents are ordinary keyboard intents: implicit
@@ -597,7 +593,7 @@ describe("command-only directional intents for float subjects", () => {
             follow: true,
         });
         acceptLast();
-        seen = queuePayloads(h).length;
+        seen = inlinePayloads(h).length;
         (h.handle as unknown as { requestWorkspaceMove: (index: number, follow: boolean) => void }).requestWorkspaceMove(0, false);
         h.runTimers();
         assert.deepEqual(lastCommand(seen), {
@@ -622,7 +618,7 @@ describe("command-only directional intents for float subjects", () => {
         h.handle?.requestFocus("right");
         h.handle?.requestMove("right");
         h.runTimers();
-        assert.equal(queuePayloads(h).length, 0, "foreign subject files nothing");
+        assert.equal(inlinePayloads(h).length, 0, "foreign subject files nothing");
         assert.ok(h.logs.some((l) => l.includes("shortcut-failed action=focus")));
         assert.ok(h.logs.some((l) => l.includes("shortcut-failed action=move")));
         assert.deepEqual(h.world.geometryWrites, []);
@@ -635,14 +631,14 @@ describe("command-only directional intents for float subjects", () => {
         const screens = [{ name: "out-a", geometry: { x: 0, y: 0, width: 800, height: 600 } }];
         const h = makeHarness(wins, screens, [ws], new Map([["out-a", ws]]));
         discover(h);
-        (globalThis as Record<string, unknown>)["__takeFailed"] = { kind: "refused-target", message: "core-refused" };
+        stagedInlineFailure = { kind: "refused-target", message: "core-refused" };
         h.handle?.requestFocus("right");
-        assert.ok(queuePayloads(h).some(
-            (p) => (p["command"] as Record<string, unknown>)["op"] === "focus-directional",
-        ), "command files before the core refuses it");
+        assert.ok(inlinePayloads(h).some(
+            (p) => p["op"] === "focus-directional",
+        ), "command rides the capture inline before the core refuses it");
         // Accept the command-carrying flight itself (no timer flush first:
-        // the debounce would file a commandless observe and strand it),
-        // so the entry collects the staged terminal core refusal.
+        // the debounce would file a commandless observe and strand it), so
+        // the bound reply carries the staged positional refusal.
         const flight = [...h.calls].reverse().find((c) => c.method === "DescribeWorld");
         assert.ok(flight !== undefined);
         const body = JSON.parse(flight.payload) as Record<string, unknown>;

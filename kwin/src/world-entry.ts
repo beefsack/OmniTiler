@@ -1,13 +1,11 @@
 // World production entry (strict v4): the single active KDE policy path
-// over the sole broker
-// (DiscoverWorld/DescribeWorld/QueueWorldCommand/TakeCommandResult). The
-// broker owns ALL sequencing (obs/reqSeq/cmdSeq) and its clock: this
-// adapter owns only two transport fences - the per-capture source
-// correlation and the local native-invalidation watermark - plus the
-// queue-client command counter. Every user command files via
-// QueueWorldCommand, drains into the next fresh capture, and collects its
-// terminal result via TakeCommandResult (the capture reply result lane is
-// always null). The legacy plan route and the v1 direct report route are
+// over the sole broker (DiscoverWorld/DescribeWorld). The broker owns ALL
+// sequencing (obs/reqSeq/cmdSeq) and its clock: this adapter owns the
+// per-capture source correlation, the local native-invalidation watermark,
+// and local shortcut command identities. KWin shortcut commands ride the
+// next capture's positional `inlineCommands` array and settle from the
+// same reply's `inlineResults`; the external queue/take lanes remain for
+// other senders. The legacy plan route and the v1 direct report route are
 // removed; Planner is the SOLE workspace policy: every
 // selection/send/migration shortcut builds a world command; this module
 // never decides trailing reuse/creation, history, hotplug mapping, or
@@ -88,6 +86,12 @@ interface TraceObservation {
     minimized: ReadonlyArray<TraceObservedWindow>;
 }
 
+type InlineSettlement = {
+    clientCmd: string;
+    result: WorldReplyResult | null;
+    failedKind: string | null;
+};
+
 interface WorldTraceProbe {
     noteFocusScope(exit: FocusScopeTrace): void;
     noteFocusActivation(branch: "own" | "unproved", scope: "view" | "focus" | undefined, serial: number, argc: number, win: string | null): void;
@@ -113,7 +117,7 @@ interface WorldTraceProbe {
         flight: CaptureFlight,
         parsed: WorldReply,
         fresh: WorldObservation,
-        takePairs: ReadonlyArray<{ clientCmd: string; result: WorldReplyResult | null }>,
+        takePairs: ReadonlyArray<InlineSettlement>,
     ): void;
     setGeometryFor(
         fresh: WorldObservation,
@@ -204,9 +208,8 @@ import {
     utf8ByteLength,
 } from "./world-seq";
 import {
+    MAX_INLINE_COMMANDS,
     buildCaptureEnvelope,
-    buildQueueRequest,
-    buildTakeRequest,
     buildWaitRequest,
     freezeWorldReportV4InnerJson,
     incorporatedReportRows,
@@ -231,18 +234,16 @@ import {
     cmdToggleWorkspaceTiling,
     implicitSource,
     isCoreWorldReply,
-    isWorldQueueReply,
     isWorldRejection,
     isWorldWaitReply,
     parseWorldReply,
     type WorldCommand,
-    type WorldQueueReply,
     type WorldReply,
+    type WorldRejection,
     type WorldFocusFeedback,
     type WorldViewAttempt,
     type WorldVisibilitySample,
     type WorldReplyResult,
-    type WorldTakeReply,
     type WorldWaitReply,
 } from "./world-report";
 import { captureWorldObservation, type PresentationSnapshot, type WorldObservation } from "./world-observe";
@@ -258,7 +259,7 @@ import {
     parseNativeGesture,
     type NativeGestureSnapshot,
 } from "./world-gesture";
-import { WorldAdapterState, type CaptureFlight, type QueuedIntent as QueueEntry } from "./world-state";
+import { WorldAdapterState, type CaptureFlight } from "./world-state";
 import { applyWorldReply, type AwaitingCrossingArrival } from "./world-apply";
 import { decodeList } from "./qml-list";
 import { normalizeNativeId } from "./native-id";
@@ -290,8 +291,6 @@ export const WORLD_DBUS_OBJECT = "/com/omnitiler/Planner";
 export const WORLD_DBUS_INTERFACE = "com.omnitiler.Planner1";
 export const WORLD_DISCOVERY_METHOD = "DiscoverWorld";
 export const WORLD_DESCRIBE_METHOD = "DescribeWorld";
-export const WORLD_QUEUE_METHOD = "QueueWorldCommand";
-export const WORLD_TAKE_METHOD = "TakeCommandResult";
 export const WORLD_TIMEOUT_MS = 2000;
 export const WORLD_DEBOUNCE_MS = 120;
 export const WORLD_WAIT_METHOD = "WaitWorldWake";
@@ -562,15 +561,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // outstanding: the generation it would carry is known-stale (rebind
     // window) or absent (startup, already gated by boundGen).
     let discoverOutstanding = false;
-    // FIFO of user intents awaiting capture, in press order. Queue ACKs
-    // mark entries filed; only a secured capture flight removes them.
-    // Lost ACKs redeliver the same bytes/id, never a new execution identity.
-    // Drag-verdict and B9-continuation traffic parks the same queue
-    // through submitCommandInner under separate fail-fast single-flight
-    // validation (a queued intent or a capture flight in progress
-    // refuses as busy).
-    // keepSubject is LOCAL routing only (float-origin fallback keeps its
-    // press-time subject); it never rides the wire.
+    // FIFO of local shortcut intents awaiting (or riding) one capture, in
+    // press order. There is no locally filed queue envelope: every entry
+    // rides the next capture's positional `inlineCommands` array and
+    // settles from the same reply's `inlineResults`. Drag-verdict and
+    // B9-continuation traffic parks here through submitCommandInner under
+    // the same fail-fast single-flight validation (a pending intent or a
+    // capture flight refuses as busy). keepSubject is LOCAL routing only
+    // (float-origin fallback keeps its press-time subject); it never rides
+    // the wire.
     type Seal = {
         guard: number;
         watermark: string;
@@ -585,22 +584,76 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         trace: TraceObservation | null;
         bytes: number;
         started: boolean;
-        emptyFullDrained: boolean;
+        // One inline-free drain was already spent proving no admission on a
+        // full broker queue; a second refusal drops this segment instead of
+        // ping-ponging. proofOwed is separate: every fresh send after the
+        // drain must reprove the cut until the seal's work is settled.
+        // Exact byte retransmission is not a fresh send.
+        fullDrained: boolean;
+        proofOwed: boolean;
     };
-    type QueuedIntent = QueueEntry & { seal?: Seal };
+    type InlineIntent = {
+        command: WorldCommand;
+        keepSubject: boolean;
+        clientCmd: string;
+        gen: string;
+        seal?: Seal;
+        // True while this intent belongs to an outstanding capture (or its
+        // exact/definitive replay); only retirement or a definitive refusal
+        // clears it.
+        sent: boolean;
+        // One inline-free drain was already spent on a full broker queue for
+        // this unsealed identity; a second refusal drops the batch.
+        fullDrained?: boolean;
+    };
+    // One immutable capture batch: the exact inner report bytes and inline
+    // array bytes are retained separately so a definitive not-run rebuild
+    // never slices serialized JSON, while an ambiguous delivery replays the
+    // exact envelope. A non-null drain marks the one inline-free capacity
+    // observation owed after `queue-full`.
+    type FlightBatch = {
+        intents: InlineIntent[];
+        seal: Seal | null;
+        inner: string;
+        inline: string | null;
+        drain: DrainState | null;
+        // Bounded definitive rebuilds (busy/unavailable/pre-ready all-not-run).
+        definitiveAttempts: number;
+    };
+    type DrainState = {
+        intents: InlineIntent[];
+        seal: Seal | null;
+        // owed: drain not yet sent; sending: a drain flight owns the wire;
+        // apply: the drain reply was accepted and its apply/durability
+        // resolution owns the resume.
+        phase: "owed" | "sending" | "apply";
+        attempts: number;
+        // A pre-ready or locally unsendable drain waits for newer native evidence.
+        blockedAt: string | null;
+        // Current capture source carrying the drain (for batch cleanup).
+        flightSource: string | null;
+    };
     let subjectSignalsCovered = true;
     let subjectGuard = 0;
     let signalDepth = 0;
     let ownScopeDepth = 0;
     let registeredPress: { guard: number; gen: string | null; clientCmd?: string | null } | null = null;
-    let ownedSeal: Seal | null = null;
-    let captureReplay: { envelope: string; flight: CaptureFlight; headOp: string | null; exact: boolean } | null = null;
+    let captureReplay: {
+        envelope: string; flight: CaptureFlight; headOp: string | null;
+        exact: boolean; attempts: number;
+    } | null = null;
     let sealResetRequired = false;
     let rendererSealFence: { guard: number; watermark: string; torn: boolean } | null = null;
     const rendererSealCurrent = (): boolean => rendererSealFence === null ||
         (!rendererSealFence.torn && rendererSealFence.guard === subjectGuard && rendererSealFence.watermark === state.currentInvalid);
-    let sealQueueFull = false;
-    const pendingQueue: QueuedIntent[] = [];
+    const pendingInline: InlineIntent[] = [];
+    // An inline-free observation capture owed after `queue-full` proved no
+    // admission of one held batch. The sealed press-cut proof stays owed
+    // until the drain applies (or its durability hold resolves); a skipped
+    // drain fails the sealed cuts closed instead of retrying them.
+    let queueFullDrain: DrainState | null = null;
+    const MAX_INLINE_DEFINITIVE_RETRIES = 2;
+    const MAX_INLINE_EXACT_REPLAYS = 3;
     let discCounter = 0;
     let sourceCounter = 0;
     // Per-producer-lifetime monotonic capture sequence (canonical decimal
@@ -609,15 +662,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // floor refuses rewound sequences); only a fresh producer lifetime
     // (fresh entry) restarts it.
     let sourceSeq = "0";
-    // Last queue-client commands whose terminal results are still
-    // uncollected (transport-failed takes retry after the next accept).
-    // Keyed by clientCmd; the server settles exactly once and re-serves
-    // while remembered, so retries never re-execute.
-    const undecidedClientCmds = new Set<string>();
-    // Batch clientCmds per capture source (avoids world-state flight
-    // changes): set at sendCapture (clientCmd=first for CaptureFlight
-    // compat), read+deleted at take time. Replay flights default [].
-    const flightBatches = new Map<string, string[]>();
+    // Exact capture batches keyed by their flight source: intents, the
+    // frozen seal (if any), the immutable raw chunks, and the drain marker.
+    // Set only when a capture carries local work; consumed on acceptance or
+    // a definitive refusal, and never retained across a terminal path.
+    const flightBatches = new Map<string, FlightBatch>();
     // Adapter-owned logical<->native mapping snapshot for report bindings,
     // converged from accepted replies (Planner-owned) plus pending tokens.
     // Keyed per (output, native): the separate grid carries a
@@ -1314,7 +1363,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             flight: CaptureFlight,
             parsed: WorldReply,
             fresh: WorldObservation,
-            takePairs: ReadonlyArray<{ clientCmd: string; result: WorldReplyResult | null }>,
+            takePairs: ReadonlyArray<InlineSettlement>,
         ): void => {
             // Receipt/plan/transfer evidence for every accepted apply,
             // including commandless flights (the subject path below exits
@@ -1323,23 +1372,22 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             const src = traceDiagId(flight.source);
             const cmds = traceFlightCmds.get(flight.source) ??
                 (flight.clientCmd !== null ? [flight.clientCmd] : []);
-            // Exact per-command take association by clientCmd (the take
-            // lane collects one result per clientCmd identity). Implicit
-            // subjects resolve ONLY through their own pair's result -
-            // never by same-op order across commands.
-            const takeByCmd = new Map<string, WorldReplyResult | null>();
+            // Map each positional outcome back to its local press id.
+            // An implicit subject resolves only from its own result.
+            const takeByCmd = new Map<string, InlineSettlement>();
             for (const pair of takePairs) {
-                takeByCmd.set(pair.clientCmd, pair.result);
+                takeByCmd.set(pair.clientCmd, pair);
             }
             const subjects: Array<{ op: string; clientCmd: string; win: string; basis: string }> = [];
-            const unassigned: Array<{ op: string; clientCmd: string; result: WorldReplyResult | null }> = [];
+            const unassigned: Array<{ op: string; clientCmd: string; settlement: InlineSettlement | undefined }> = [];
             const pressCandidates: Array<{ op: string; clientCmd: string; win: string }> = [];
             for (const cmd of cmds.slice(0, 16)) {
                 const sub = traceCmdSubjects.get(cmd);
                 if (sub === undefined) {
                     continue;
                 }
-                const result = takeByCmd.get(cmd) ?? null;
+                const settlement = takeByCmd.get(cmd);
+                const result = settlement?.result ?? null;
                 const takeWin = result !== null && typeof result === "object" &&
                     typeof (result as unknown as Record<string, unknown>)["win"] === "string" ?
                     (result as unknown as Record<string, unknown>)["win"] as string : null;
@@ -1369,7 +1417,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 // window. Keep the marker evidence plus the press-window
                 // plan/fact pair on an explicitly press-basis row - never a
                 // guessed take/submitted resolution.
-                unassigned.push({ op: sub.op, clientCmd: cmd, result });
+                unassigned.push({ op: sub.op, clientCmd: cmd, settlement });
                 if (unassigned.length >= 8) {
                     break;
                 }
@@ -1396,9 +1444,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // (pending, or the op/rect/noSpace/kind/outcome/cause the lane
             // actually held, including rejections).
             for (const marker of unassigned) {
-                const res = marker.result;
+                const res = marker.settlement?.result ?? null;
+                const failed = marker.settlement?.failedKind ?? null;
                 let takeEvidence = "-";
-                if (res !== null && typeof res === "object") {
+                if (failed !== null) {
+                    takeEvidence = `rejected@${traceDiagOp(failed)}`;
+                } else if (res !== null && typeof res === "object") {
                     const rec = res as unknown as Record<string, unknown>;
                     takeEvidence = traceDiagOp(rec["op"]);
                     if (typeof rec["rect"] !== "undefined") {
@@ -1419,7 +1470,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 } else {
                     takeEvidence = "pending";
                 }
-                const evidence = res !== null && typeof res === "object" ?
+                const evidence = failed !== null ? "rejected" : res !== null && typeof res === "object" ?
                     traceDiagOp((res as unknown as Record<string, unknown>)["op"]) : "pending";
                 log(`omnitiler:world:trace ev=marker-unassigned src=${src} op=${marker.op} ` +
                     `clientCmd=${traceDiagId(marker.clientCmd)} result=${evidence} take=${takeEvidence} t=${Date.now()}`);
@@ -1493,8 +1544,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 // present.
                 let take = "-";
                 {
-                    const res = takeByCmd.get(subject.clientCmd) ?? null;
-                    if (res !== null && typeof res === "object") {
+                    const settlement = takeByCmd.get(subject.clientCmd);
+                    const res = settlement?.result ?? null;
+                    const failed = settlement?.failedKind ?? null;
+                    if (failed !== null) {
+                        take = `rejected@${traceDiagOp(failed)}`;
+                    } else if (res !== null && typeof res === "object") {
                         const rec = res as unknown as Record<string, unknown>;
                         take = traceDiagOp(rec["op"]);
                         if (typeof rec["rect"] !== "undefined") {
@@ -2446,8 +2501,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         flight: CaptureFlight;
         resume: () => void;
     } | null = null;
-    let devHoldNextQueueAck = false;
-    let devHeldQueueAck: { entry: QueuedIntent; resume: () => void } | null = null;
     const diagOpaqueId = (value: unknown): string => (
         isOpaqueId(value) ? value as string : "-"
     );
@@ -2472,11 +2525,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (devHeldCaptureAck !== null) {
                 devHeldCaptureAck = null;
                 log(`omnitiler:world:trace ev=dev-hold-capture-ack state=cleared reason=${reason}`);
-            }
-            if (devHoldNextQueueAck || devHeldQueueAck !== null) {
-                devHoldNextQueueAck = false;
-                devHeldQueueAck = null;
-                log(`omnitiler:world:trace ev=dev-hold-queue-ack state=cleared reason=${reason}`);
             }
         }
     };
@@ -2648,7 +2696,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     };
 
     const readyCrossing = (): CrossingArrival | undefined => {
-        if (ownedSeal !== null || pendingQueue[0]?.seal !== undefined) return undefined;
+        if (pendingInline.length > 0) return undefined;
         let ready: CrossingArrival | undefined;
         for (const [win, arrival] of crossingArrivals) {
             if (arrival.readyRef === null) continue;
@@ -2745,6 +2793,16 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             void dispatch(false);
         });
     };
+    const cancelScheduledDrain = (): void => {
+        if (drainTimerCancel === null) return;
+        const cancel = drainTimerCancel;
+        drainTimerCancel = null;
+        try {
+            cancel();
+        } catch (error) {
+            void error;
+        }
+    };
     // One bounded catchup drain after a terminal failure that consumed a
     // command-carrying flight with queued tails still waiting. The next
     // dispatch files the next batch (or observes commandless when the queue
@@ -2753,7 +2811,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // tails preempt an armed native debounce like every other command
     // drain, so a burst racing the failure adds no 120 ms wait.
     const drainAfterFailure = (consumed: boolean): void => {
-        if (consumed && pendingQueue.length > 0) {
+        if (consumed && pendingInline.length > 0) {
             scheduleDrain();
         }
     };
@@ -2872,7 +2930,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         // Retention sees every unsent queued intent (union, press order
         // irrelevant): direction-only commands name no workspace, sends
         // and migrations name their workspace refs.
-        activeCommands: () => state.observationOnlyCatchup ? [] : pendingQueue.map((q) => q.command),
+        activeCommands: () => state.observationOnlyCatchup ? [] : pendingInline.map((q) => q.command),
     });
 
     const liveRefById = (id: string): object | null => {
@@ -3178,7 +3236,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (homingSuppressDepth <= 0) {
                 homingSuppressDepth = 0;
                 homingSuppressRef = null;
-                if (pendingQueue.length > 0) scheduleDrain();
+                if (pendingInline.length > 0) scheduleDrain();
             }
         }
         return result;
@@ -3342,7 +3400,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
 
     const finishOwnScope = (): void => {
         ownScopeDepth -= 1;
-        if (ownScopeDepth === 0 && pendingQueue.length > 0) {
+        if (ownScopeDepth === 0 && pendingInline.length > 0) {
             cancelScheduledDispatch();
             scheduleDrain();
         }
@@ -3386,9 +3444,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // in progress refuses as busy with one bounded line (the caller fails
     // closed and retries after the flight settles). Settled by-id
     // continuations plus drag-verdict and B9-continuation traffic route
-    // here with explicit identity (never the implicit marker). Filing
-    // (QueueWorldCommand) plus the draining capture happen on the
-    // dispatch path; entries drain at capture, never replay.
+    // here with explicit identity (never the implicit marker). Dispatch
+    // sends the intent in the next capture.
     const submitCommandInner = (command: WorldCommand, label: string, keepSubject = false): boolean => {
         if (stopped) {
             return false;
@@ -3402,9 +3459,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             log(`omnitiler:world:command-refused op=${token((command as { op?: unknown }).op)} reason=scope-class`);
             return false;
         }
-        if (pendingQueue.length > 0 || state.inFlight !== null || captureReplay !== null ||
-            ownedSeal !== null || ownScopeDepth !== 0 || homingSuppressDepth !== 0 ||
-            registeredPress !== null || sealResetRequired) {
+        if (pendingInline.length > 0 || state.inFlight !== null || captureReplay !== null || queueFullDrain !== null ||
+            ownScopeDepth !== 0 || homingSuppressDepth !== 0 || registeredPress !== null || sealResetRequired) {
             // Distinct commands never silently coalesce: fail fast as busy.
             log(`omnitiler:world:command-busy op=${token((command as { op?: unknown }).op)}`);
             return false;
@@ -3418,15 +3474,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             log(`omnitiler:world:command-refused op=${token((command as { op?: unknown }).op)} reason=cmd-exhausted`);
             return false;
         }
-        const payload = buildQueueRequest(state.client, gen, clientCmd, command);
-        if (utf8ByteLength(payload) > WORLD_MAX_REQUEST_BYTES) {
+        if (utf8ByteLength(JSON.stringify([command])) > WORLD_MAX_REQUEST_BYTES) {
             log("omnitiler:world:request-oversize recovery=on-next-event");
             state.noteRejectedOrTransportError();
             killPending("rejected");
-            drainAfterFailure(false);
             return false;
         }
-        pendingQueue.push({ command, keepSubject, clientCmd, payload, gen, filed: false, filing: false });
+        pendingInline.push({ command, keepSubject, clientCmd, gen, sent: false });
         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
             const innerRec = command as unknown as Record<string, unknown>;
             const innerWin = innerRec["win"];
@@ -3442,9 +3496,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             });
         }
         log(`omnitiler:world:command op=${token((command as { op?: unknown }).op)} label=${token(label)} nwinv=${state.currentInvalid}`);
-        // Settled-continuation commands preempt an armed native debounce
-        // the same way filed FIFO commands do: the busy refusal above is
-        // unchanged, only the 120 ms wait is removed.
+        // Settled-continuation commands preempt an armed native debounce:
+        // the busy refusal above is unchanged, only the 120 ms wait is gone.
         cancelScheduledDispatch();
         void dispatch(false);
         return true;
@@ -3485,7 +3538,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         (registeredPress.guard === subjectGuard && registeredPress.gen === state.boundGen && signalDepth === 0);
     const runRegisteredPress = (callback: () => void): void => {
         const previous = registeredPress;
-        const depth = pendingQueue.length;
+        const depth = pendingInline.length;
         registeredPress = { guard: subjectGuard, gen: state.boundGen };
         // Reserve the older press's FIFO position before a nested
         // callback can mint its own command identity.
@@ -3496,7 +3549,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             callback();
         } finally {
             registeredPress = previous;
-            if (previous === null && pendingQueue.length > depth && ownScopeDepth === 0 && homingSuppressDepth === 0) {
+            if (previous === null && pendingInline.length > depth && ownScopeDepth === 0 && homingSuppressDepth === 0) {
                 cancelScheduledDispatch();
                 dispatch(false);
             }
@@ -3548,19 +3601,23 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             log(`omnitiler:world:command-refused op=${token((command as { op?: unknown }).op)} reason=cmd-exhausted`);
             return false;
         }
-        const payload = buildQueueRequest(state.client, gen, clientCmd, converted);
-        if (utf8ByteLength(payload) > WORLD_MAX_REQUEST_BYTES) {
+        if (pendingInline.length >= MAX_INLINE_COMMANDS) {
+            log(`omnitiler:world:command-refused op=${token((command as { op?: unknown }).op)} reason=inline-cap`);
+            return false;
+        }
+        if (utf8ByteLength(JSON.stringify([converted])) > WORLD_MAX_REQUEST_BYTES) {
             log("omnitiler:world:request-oversize recovery=on-next-event");
             state.noteRejectedOrTransportError();
             killPending("rejected");
-            drainAfterFailure(false);
             return false;
         }
-        const entry: QueuedIntent = { command: converted, keepSubject, clientCmd, payload, gen, filed: false, filing: false,
-            ...(seal === undefined ? {} : { seal }) };
-        let position = pendingQueue.length;
-        while (position > 0 && compareU64(pendingQueue[position - 1]!.clientCmd, clientCmd) > 0) position -= 1;
-        pendingQueue.splice(position, 0, entry);
+        const entry: InlineIntent = {
+            command: converted, keepSubject, clientCmd, gen, sent: false,
+            ...(seal === undefined ? {} : { seal }),
+        };
+        let position = pendingInline.length;
+        while (position > 0 && compareU64(pendingInline[position - 1]!.clientCmd, clientCmd) > 0) position -= 1;
+        pendingInline.splice(position, 0, entry);
         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
             const convertedRec = converted as unknown as Record<string, unknown>;
             const convertedWin = convertedRec["win"];
@@ -3577,10 +3634,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 rect: (converted as { rect?: unknown }).rect,
             });
         }
-        log(`omnitiler:world:command op=${token((command as { op?: unknown }).op)} label=${token(label)} nwinv=${state.currentInvalid} depth=${pendingQueue.length}`);
+        log(`omnitiler:world:command op=${token((command as { op?: unknown }).op)} label=${token(label)} nwinv=${state.currentInvalid} depth=${pendingInline.length}`);
         if (registeredPress === null) {
-            pumpQueueFiling();
-            if (captureReplay !== null) scheduleDrain();
+            // Direct settled submission preempts the observation debounce;
+            // registered presses dispatch once when the outermost press ends.
+            cancelScheduledDispatch();
+            void dispatch(false);
         }
         return true;
     };
@@ -3676,7 +3735,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // native 120 ms wait); nothing parked keeps native pacing.
             onHydrated: () => {
                 if (!stopped) {
-                    if (pendingQueue.length > 0) {
+                    if (pendingInline.length > 0) {
                         scheduleDrain();
                     } else {
                         scheduleDispatch();
@@ -3729,7 +3788,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // native 120 ms wait); nothing parked keeps native pacing.
             onHydrated: () => {
                 if (!stopped) {
-                    if (pendingQueue.length > 0) {
+                    if (pendingInline.length > 0) {
                         scheduleDrain();
                     } else {
                         scheduleDispatch();
@@ -4651,27 +4710,27 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
     };
 
-    // Dead-generation intent drop: queued intents belong to the superseded
-    // generation and drop with one diagnostic; the filed-but-unacked
-    // identity and the undecided take clear with them, never reminted
+    // Dead-generation intent drop: pending inline intents, the held
+    // capacity-drain segment, and every flight batch belong to the
+    // superseded generation and drop with one diagnostic, never reminted
     // into the replacement namespace. The presentation paint belongs to
     // the dead generation too: unbind the subscriber now (immediate hide,
     // in-flight reads fenced off) so no stale paint survives into the
     // replacement; the successful rediscovery re-seeds it. Callers
     // rediscover (or continue, for discovery itself).
     const dropDeadGenerationIntents = (): void => {
-        const dropped = pendingQueue.length;
-        pendingQueue.length = 0;
-        undecidedClientCmds.clear();
+        const dropped = pendingInline.length + (queueFullDrain?.intents.length ?? 0);
+        pendingInline.length = 0;
+        queueFullDrain = null;
+        cancelScheduledDrain();
         flightBatches.clear();
-        ownedSeal = null;
         captureReplay = null;
-        sealQueueFull = false;
+        intentPendingApply = null;
         sealResetRequired = false;
         rendererSealFence = null;
         subjectGuard += 1;
         if (dropped > 0) {
-            log(`omnitiler:world:queue-dropped reason=generation-mismatch depth=${dropped}`);
+            log(`omnitiler:world:inline-dropped reason=generation-mismatch depth=${dropped}`);
         }
         try {
             presentationSubscriber.notifyGeneration(null);
@@ -5772,207 +5831,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         return armed !== null && armed.instance === matched.instance && armed.serial === matched.serial;
     };
 
-    // Terminal take collection for one filed queue-client command. The
-    // capture reply never carries the result (requester-only even when the
-    // actuator is the issuer): ready carries the core result (possibly null
-    // when the snapshot alone is the outcome), failed carries the explicit
-    // rejection kind/message. Pending keeps the clientCmd undecided and
-    // retries after the next accept; duplicate means bounded eviction (never
-    // re-executes). Transport loss keeps the clientCmd undecided: the
-    // settlement is re-readable server-side while remembered, so a lost take
-    // reply never loses the outcome and retries never re-execute.
-    const takeResultFor = (clientCmd: string | null, done: (result: WorldReplyResult | null) => void): void => {
-        if (clientCmd === null) {
-            done(null);
-            return;
-        }
-        // The take binds the serving generation captured at send: a delayed
-        // reply from a superseded generation can never settle (or clear) a
-        // newer flight's outcome.
-        const takeGen = state.boundGen;
-        if (takeGen === null) {
-            done(null);
-            return;
-        }
-        const payload = buildTakeRequest(state.client, takeGen, clientCmd);
-        if (utf8ByteLength(payload) > WORLD_MAX_REQUEST_BYTES) {
-            log("omnitiler:world:take-oversize recovery=on-next-event");
-            done(null);
-            return;
-        }
-        let settled = false;
-        const timeoutCancel = scheduleOnce(WORLD_TIMEOUT_MS, () => {
-            if (!settled) {
-                settled = true;
-                log("omnitiler:world:take-timeout recovery=on-next-event");
-                done(null);
-            }
-        });
-        try {
-            (callDbus as NonNullable<WorldEntryOverrides["callDbus"]>)(
-                WORLD_DBUS_SERVICE, WORLD_DBUS_OBJECT, WORLD_DBUS_INTERFACE,
-                WORLD_TAKE_METHOD, payload, (reply: unknown) => {
-                    if (settled) {
-                        return;
-                    }
-                    settled = true;
-                    timeoutCancel();
-                    if (typeof reply !== "string") {
-                        log("omnitiler:world:take-transport recovery=on-next-event");
-                        done(null);
-                        return;
-                    }
-                    if (utf8ByteLength(reply) > WORLD_MAX_REPLY_BYTES) {
-                        log("omnitiler:world:take-oversize recovery=on-next-event");
-                        done(null);
-                        return;
-                    }
-                    const parsed = parseWorldReply(reply);
-                    if (parsed === null) {
-                        if (isGenerationMismatch(reply)) {
-                            if (state.boundGen === takeGen) {
-                                dropDeadGenerationIntents();
-                                killPending("generation-mismatch");
-                                waitHoldForDiscovery = true;
-                                wakePendingCapture = false;
-                                log("omnitiler:world:generation-mismatch recovery=rediscover");
-                                discover();
-                            } else {
-                                log("omnitiler:world:take-stale recovery=on-next-event");
-                            }
-                            done(null);
-                            return;
-                        }
-                        log("omnitiler:world:take-malformed recovery=on-next-event");
-                        done(null);
-                        return;
-                    }
-                    if (isWorldRejection(parsed)) {
-                        log(`omnitiler:world:take-rejected kind=${token(parsed.kind)} msg=${token(parsed.message)} recovery=on-next-event`);
-                        if (parsed.kind === "generation-mismatch") {
-                            // Our take raced a lifetime rotation. When we
-                            // have not rotated yet the dead generation
-                            // drops (never reminted) and we re-discover;
-                            // a delayed callback after our own reset is a
-                            // no-op that never clears newer undecided state.
-                            if (state.boundGen === takeGen) {
-                                dropDeadGenerationIntents();
-                                killPending("generation-mismatch");
-                                waitHoldForDiscovery = true;
-                                wakePendingCapture = false;
-                                log("omnitiler:world:generation-mismatch recovery=rediscover");
-                                discover();
-                            } else {
-                                log("omnitiler:world:take-stale recovery=on-next-event");
-                            }
-                            done(null);
-                            return;
-                        }
-                        if (parsed.gen !== takeGen || parsed.gen !== state.boundGen) {
-                            log("omnitiler:world:take-stale recovery=on-next-event");
-                            done(null);
-                            return;
-                        }
-                        if (parsed.kind === "unknown-command") {
-                            undecidedClientCmds.delete(clientCmd);
-                        }
-                        done(null);
-                        return;
-                    }
-                    if (isWorldQueueReply(parsed)) {
-                        log("omnitiler:world:take-malformed recovery=on-next-event");
-                        done(null);
-                        return;
-                    }
-                    // Generation gate before accepting any terminal result:
-                    // a stale reply from a superseded generation is a no-op
-                    // that never clears newer undecided state.
-                    const takeReplyGen = (parsed as { gen?: unknown }).gen;
-                    if (takeReplyGen !== takeGen || takeReplyGen !== state.boundGen) {
-                        log("omnitiler:world:take-stale recovery=on-next-event");
-                        done(null);
-                        return;
-                    }
-                    const outcome = (parsed as { outcome?: unknown }).outcome;
-                    if (outcome === "pending") {
-                        done(null);
-                        return;
-                    }
-                    if (outcome === "ready") {
-                        const take = parsed as Extract<WorldTakeReply, { outcome: "ready" }>;
-                        undecidedClientCmds.delete(clientCmd);
-                        state.lastTakeResult = take.result;
-                        if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1" && devFixtureControlsEnabled) {
-                            const subject = take.result !== null && "win" in take.result ? take.result.win : null;
-                            log(`omnitiler:world:trace ev=fixture-take-ready gen=${diagOpaqueId(takeGen)} ` +
-                                `clientCmd=${diagOpaqueId(clientCmd)} subject=${diagOpaqueId(subject)}`);
-                        }
-                        done(take.result);
-                        return;
-                    }
-                    if (outcome === "failed") {
-                        const take = parsed as Extract<WorldTakeReply, { outcome: "failed" }>;
-                        log(`omnitiler:world:command-failed kind=${token(take.kind)} msg=${token(take.message)} recovery=on-next-event`);
-                        undecidedClientCmds.delete(clientCmd);
-                        state.lastTakeResult = null;
-                        done(null);
-                        return;
-                    }
-                    if (outcome === "duplicate") {
-                        log("omnitiler:world:take-duplicate recovery=on-next-event");
-                        undecidedClientCmds.delete(clientCmd);
-                        done(null);
-                        return;
-                    }
-                    log("omnitiler:world:take-malformed recovery=on-next-event");
-                    done(null);
-                },
-            );
-        } catch (error) {
-            void error;
-            timeoutCancel();
-            log("omnitiler:world:take-transport recovery=on-next-event");
-            done(null);
-        }
-    };
-
-    // Batch take collection: every listed per-command settlement is
-    // collected in clientCmd order through the existing single take lane.
-    // Close/attempt ACK stays distinct from native apply (see
-    // postAcceptCapture); takes here only resolve requester outcomes.
-    const takeResultsFor = (clientCmds: string[], done: (results: Array<WorldReplyResult | null>) => void): void => {
-        const results: Array<WorldReplyResult | null> = [];
-        const step = (index: number): void => {
-            if (index >= clientCmds.length) {
-                done(results);
-                return;
-            }
-            takeResultFor(clientCmds[index] as string, (result) => {
-                results.push(result);
-                step(index + 1);
-            });
-        };
-        step(0);
-    };
-
-    // Undecided-wide take collection: every outstanding per-command
-    // settlement is collected in clientCmd order after each accept,
-    // including commandless captures (a rejected/timeout capture never
-    // requeues its sent commands, but their identities stay undecided for
-    // a later accept to collect). Pending/transport/timeout takes keep
-    // their identity for a future round; only terminal take outcomes
-    // (ready/failed/duplicate/unknown-command, settled inside takeResultFor)
-    // clear it. Takes only resolve requester outcomes, never re-execute.
-    // Pairs carry the serving identity so the apply lane can route exactly
-    // its own flight's results while every outstanding identity is still
-    // collected (never forgotten, never re-executed).
-    const takeResultsForUndecided = (done: (pairs: Array<{ clientCmd: string; result: WorldReplyResult | null }>) => void): void => {
-        const snapshot = [...undecidedClientCmds];
-        takeResultsFor(snapshot, (results) => {
-            done(snapshot.map((clientCmd, index) => ({ clientCmd, result: results[index] as WorldReplyResult | null })));
-        });
-    };
-
     // Terminal drop diagnostic: `drop-settled` per proven settlement,
     // `drop-observed` on the next two accepted captures (diagnostic
     // coverage of the two report boundaries, not a settling guarantee).
@@ -6062,6 +5920,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         readonly watermark: string;
         readonly rev: string;
         readonly settingsRev: string | null;
+        readonly drain: DrainState | null;
     }
     let intentPendingApply: IntentPendingApply | null = null;
     // Freshness gate for the dependent native write: revalidate the exact
@@ -6079,8 +5938,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                 worldTraceProbes.get(state)?.noteIntentGateSkipped(next, "generation-mismatch");
             }
-            log("omnitiler:world:take-stale recovery=catchup");
-            if (state.dirty || pendingQueue.length > 0) {
+            log("omnitiler:world:stale reason=intent-gate-generation recovery=catchup");
+            if (pendingInline.length > 0) {
+                scheduleDrain();
+            } else if (state.dirty) {
                 scheduleDispatch();
             }
             wakeFollowup();
@@ -6120,7 +5981,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             } catch (error) {
                 void error;
             }
-            if (state.dirty || pendingQueue.length > 0) {
+            if (pendingInline.length > 0) {
+                scheduleDrain();
+            } else if (state.dirty) {
                 scheduleDispatch();
             }
             wakeFollowup();
@@ -6136,7 +5999,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             } catch (error) {
                 void error;
             }
-            if (state.dirty || pendingQueue.length > 0) {
+            if (pendingInline.length > 0) {
+                scheduleDrain();
+            } else if (state.dirty) {
                 scheduleDispatch();
             }
             wakeFollowup();
@@ -6144,13 +6009,31 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         return true;
     };
+    // A drain resolution must survive exactly as long as the held apply it
+    // anchored; replacing or dropping that apply abandons the drain first.
+    const holdIntentApply = (next: IntentPendingApply | null): void => {
+        const held = intentPendingApply;
+        if (held !== null && held.drain !== null && (next === null || next.drain !== held.drain)) {
+            resolveDrainUnapplied(held.drain, "intent-hold-replaced");
+        }
+        intentPendingApply = next;
+    };
+    const resumeIntentApply = (): void => {
+        const next = intentPendingApply;
+        if (next === null) return;
+        // Move the hold to the apply path. This is not an abandonment:
+        // the drain remains owned until apply or the freshness gate resolves.
+        intentPendingApply = null;
+        if (gateIntentApply(next)) next.run();
+        else if (next.drain !== null) resolveDrainUnapplied(next.drain, "intent-gate");
+    };
     const startIntentWrite = (): void => {
         if (intentWriteBusy || stopped) {
             if (stopped) {
                 if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                     worldTraceProbes.get(state)?.noteIntentCleared(intentPendingApply, "intent-hold", "stopped");
                 }
-                intentPendingApply = null;
+                holdIntentApply(null);
             }
             return;
         }
@@ -6164,7 +6047,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                     worldTraceProbes.get(state)?.noteIntentCleared(intentPendingApply, "intent-hold", "stopped");
                 }
-                intentPendingApply = null;
+                holdIntentApply(null);
                 return;
             }
             if (!ok) {
@@ -6176,7 +6059,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     worldTraceProbes.get(state)?.noteIntentCleared(intentPendingApply, "intent-persist", "intent-write-failed");
                 }
                 log("omnitiler:world:intent-write-failed recovery=on-next-accept");
-                intentPendingApply = null;
+                holdIntentApply(null);
                 return;
             }
             if (intentStore.needsWrite()) {
@@ -6185,22 +6068,17 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 startIntentWrite();
                 return;
             }
-            const next = intentPendingApply;
-            intentPendingApply = null;
-            if (next !== null && gateIntentApply(next)) {
-                next.run();
-            }
+            resumeIntentApply();
         });
     };
-    // Post-accept capture handling with the requester-only terminal result:
-    // binding convergence, close/float convergence, safe actuation,
-    // native toggles, and drain scheduling. Runs after the
-    // take collects (chained, never raced).
+    // Bind outcomes already included in the accepted publication before
+    // convergence, native actuation and drain scheduling.
     const postAcceptCapture = (
         parsed: WorldReply,
         flight: CaptureFlight,
         takeResults: Array<WorldReplyResult | null>,
-        takePairs: Array<{ clientCmd: string; result: WorldReplyResult | null }>,
+        takePairs: ReadonlyArray<InlineSettlement>,
+        drain: DrainState | null,
     ): void => {
                     // Single publication take for the apply lane: the first
                     // migrate-workspace result, else the first non-null, else
@@ -6222,11 +6100,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         }
                     }
                     const runApply = (): void => {
-                    if (stopped || state.boundGen !== parsed.gen) return;
+                    if (stopped || state.boundGen !== parsed.gen) {
+                        if (drain !== null) resolveDrainUnapplied(drain, "runapply-generation");
+                        return;
+                    }
                     const nativePerOutput = boundNativePerOutput;
                     if (flight.subjectGuard !== null && flight.subjectGuard !== subjectGuard) {
                         state.dirty = true;
-                        if (pendingQueue.length > 0) scheduleDrain(); else scheduleDispatch();
+                        if (drain !== null) resolveDrainUnapplied(drain, "runapply-seal-moved");
+                        if (pendingInline.length > 0) scheduleDrain(); else scheduleDispatch();
                         return;
                     }
                     // Startup native recovery: restore durable originals once
@@ -6422,12 +6304,14 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     let fresh = capture();
                     if (fresh === null) {
                         log("omnitiler:world:observe-invalid recovery=on-next-event");
+                        if (drain !== null) resolveDrainUnapplied(drain, "apply-fresh-invalid");
                         return;
                     }
                     if (flight.subjectGuard !== null && (flight.subjectGuard !== subjectGuard ||
                         flight.watermark !== state.currentInvalid)) {
                         state.dirty = true;
-                        if (pendingQueue.length > 0) scheduleDrain(); else scheduleDispatch();
+                        if (drain !== null) resolveDrainUnapplied(drain, "apply-superseded");
+                        if (pendingInline.length > 0) scheduleDrain(); else scheduleDispatch();
                         return;
                     }
                     // Fresh readback for startup recovery: actual later
@@ -6871,7 +6755,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             : withFocusSuppression(ref, target.win, target.out, target.ws, target.view,
                                 () => applyHostBase.focusWindow(ref)),
                     });
-                    if (stopped || state.boundGen !== parsed.gen) return;
+                    if (stopped || state.boundGen !== parsed.gen) {
+                        if (drain !== null) resolveDrainUnapplied(drain, "runapply-after-apply");
+                        return;
+                    }
                     // Core StateTarget actuation (atomic migration): the
                     // accepted reply's controlled state rows arm/store/flush
                     // through the preimage executor (persist-before-write,
@@ -6937,13 +6824,17 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             void error;
                         }
                     }
+                    // The drain reply's snapshot and setters are now applied:
+                    // reprove every held press cut against the post-drain
+                    // subject before allowing the held segment to resume.
+                    if (drain !== null) resolveDrainApplied(drain);
                     // Dirty work coalesces to the newest full report on the
-                    // native debounce; queued directionals drain zero-delay
+                    // native debounce; held inline work drains zero-delay
                     // instead (sync effects already ran, so the next-tick
                     // capture is fresh). An owed wake drains even from a
                     // clean accept with an empty local queue: the work is
                     // foreign (another sender queued it).
-                    if (pendingQueue.length > 0) {
+                    if (pendingInline.length > 0) {
                         scheduleDrain();
                     } else if (state.dirty) {
                         scheduleDispatch();
@@ -6958,6 +6849,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     // runApply run only after durable equality plus the
                     // freshness recheck. Equality means zero disk writes.
                     if (parsed.gen !== state.boundGen) {
+                        if (drain !== null) resolveDrainUnapplied(drain, "post-accept-generation");
                         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                             worldTraceProbes.get(state)?.noteReplySkipped("post-accept", parsed.gen, parsed.req, parsed.rev, parsed.obs, "generation-mismatch");
                         }
@@ -6971,12 +6863,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         // replies. Failure waits for the next accept.
                         const nextApply: IntentPendingApply = {
                             run: runApply, gen: parsed.gen, watermark: flight.watermark,
-                            rev: parsed.rev, settingsRev: settingsAcceptedRev,
+                            rev: parsed.rev, settingsRev: settingsAcceptedRev, drain,
                         };
                         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                             worldTraceProbes.get(state)?.noteIntentHeld(nextApply, intentPendingApply, parsed);
                         }
-                        intentPendingApply = nextApply;
+                        holdIntentApply(nextApply);
                         startIntentWrite();
                         return;
                     }
@@ -6987,29 +6879,23 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         // write; the completion runs the newest held reply.
                         const nextApply: IntentPendingApply = {
                             run: runApply, gen: parsed.gen, watermark: flight.watermark,
-                            rev: parsed.rev, settingsRev: settingsAcceptedRev,
+                            rev: parsed.rev, settingsRev: settingsAcceptedRev, drain,
                         };
                         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                             worldTraceProbes.get(state)?.noteIntentHeld(nextApply, intentPendingApply, parsed);
                         }
-                        intentPendingApply = nextApply;
+                        holdIntentApply(nextApply);
                         return;
                     }
                     const nextApply: IntentPendingApply = {
                         run: runApply, gen: parsed.gen, watermark: flight.watermark,
-                        rev: parsed.rev, settingsRev: settingsAcceptedRev,
+                        rev: parsed.rev, settingsRev: settingsAcceptedRev, drain,
                     };
                     if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                         worldTraceProbes.get(state)?.noteIntentHeld(nextApply, intentPendingApply, parsed);
                     }
-                    intentPendingApply = nextApply;
-                    {
-                        const next = intentPendingApply;
-                        intentPendingApply = null;
-                        if (gateIntentApply(next)) {
-                            next.run();
-                        }
-                    }
+                    holdIntentApply(nextApply);
+                    resumeIntentApply();
     };
 
     // Bounded same-envelope terminal capture retry (finding A): a
@@ -7147,7 +7033,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     const sealRegisteredPress = (expected: string | undefined): Seal | undefined => {
         const gen = state.boundGen;
         if (gen === null || !pressIsCurrent()) return undefined;
-        const tail = pendingQueue[pendingQueue.length - 1]?.seal;
+        const tail = pendingInline[pendingInline.length - 1]?.seal;
         if (tail !== undefined && !tail.started && !tail.torn && tail.guard === subjectGuard &&
             subjectSignalsCovered && !tail.prefix.interrupted &&
             (expected === undefined || expected === tail.foreground) &&
@@ -7171,7 +7057,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         if (bytes > WORLD_MAX_REQUEST_BYTES) return undefined;
         const subject = subjectSignalsCovered ? sealSubject(observation) : null;
         const retainedBytes = bytes + (subject === null ? 0 : utf8ByteLength(subject));
-        const queuedSeals = new Set(pendingQueue.map((entry) => entry.seal));
+        const queuedSeals = new Set(pendingInline.map((entry) => entry.seal));
         let total = retainedBytes;
         for (const queued of queuedSeals) total += queued?.bytes ?? 0;
         if (total > 4 * WORLD_MAX_REQUEST_BYTES) return undefined;
@@ -7191,68 +7077,137 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             };
         }
         return {
-            guard, watermark, prefix, ...frozen, bytes: retainedBytes, started: false, emptyFullDrained: false,
+            guard, watermark, prefix, ...frozen, bytes: retainedBytes, started: false, fullDrained: false,
+            proofOwed: false,
             closed: closeTracker.freezeToken(gen, "", observation.closed),
             gesture: terminalOf(observation), foreground: observation.focusedGlobal, trace,
             subject, torn: observation.localInvalidWatermark === null,
         };
     };
 
+    const retireIntents = (intents: ReadonlyArray<InlineIntent>): void => {
+        for (const intent of intents) {
+            const index = pendingInline.indexOf(intent);
+            if (index >= 0) pendingInline.splice(index, 1);
+        }
+    };
+
+    const dropIntents = (intents: ReadonlyArray<InlineIntent>, reason: string): void => {
+        if (intents.length === 0) return;
+        for (const intent of intents) {
+            const index = pendingInline.indexOf(intent);
+            if (index >= 0) pendingInline.splice(index, 1);
+        }
+        log(`omnitiler:world:inline-dropped reason=${reason} count=${intents.length} first=${intents[0]?.clientCmd ?? ""}`);
+    };
+
+    const dropSealIntents = (seal: Seal, reason: string): void => {
+        let count = 0;
+        for (let index = pendingInline.length - 1; index >= 0; index -= 1) {
+            if (pendingInline[index]?.seal === seal) {
+                pendingInline.splice(index, 1);
+                count += 1;
+            }
+        }
+        if (count > 0) log(`omnitiler:world:inline-dropped reason=${reason} seal=${seal.foreground} count=${count}`);
+    };
+
     const sendCapture = (
         observation: WorldObservation | null, focusChangesCut: FocusChangesCut, headOp: string | null,
-        clientCmds: string[], seal?: Seal, prefixLength = 0, crossing?: CrossingArrival,
+        batch: InlineIntent[], seal: Seal | null = null, crossing?: CrossingArrival,
+        drain: DrainState | null = null,
     ): boolean => {
-        if (state.boundGen === null || ownScopeDepth !== 0 || homingSuppressDepth !== 0 || registeredPress !== null) return false;
+        if (state.boundGen === null || state.inFlight !== null || ownScopeDepth !== 0 ||
+            homingSuppressDepth !== 0 || registeredPress !== null) return false;
         const frozen = seal ?? (observation === null ? null : freezeReport(observation));
         const inner = frozen?.report.encode(focusChangesCut.interval) ?? null;
         if (inner === null || frozen === null) {
             log("omnitiler:world:report-invalid op=observe reason=encode-failed");
-            if (seal !== undefined) { resetIrrecoverableSeal(); return false; }
-            state.noteRejectedOrTransportError();
-            killPending("rejected");
-            drainAfterFailure(clientCmds.length > 0);
+            if (seal !== null) {
+                dropSealIntents(seal, "report-invalid");
+            } else if (drain !== null) {
+                drain.blockedAt = state.currentInvalid;
+                return false;
+            }
+            if (pendingInline.length > 0) scheduleDispatch();
             return false;
         }
         const source = mintSource();
         const seq = mintSourceSeq();
         if (seq === null) {
             log("omnitiler:world:command-refused op=observe reason=seq-exhausted");
-            if (seal !== undefined) resetIrrecoverableSeal();
+            if (seal !== null) resetIrrecoverableSeal();
+            else if (drain !== null) resolveDrainUnapplied(drain, "seq-exhausted");
             return false;
         }
         const boundGen = state.boundGen;
         if (boundGen === null) {
+            if (drain !== null) drain.phase = "owed";
             return false;
         }
-        const watermark = seal?.watermark ?? state.currentInvalid;
-        const envelope = buildCaptureEnvelope(adapter, boundGen, source, seq, watermark, inner);
+        // A capacity proof licenses a new broker binding, not a new
+        // press report. The broker has already seen the drain's watermark.
+        const watermark = seal === null || seal.proofOwed ? state.currentInvalid : seal.watermark;
+        let inline = batch.length > 0 ? JSON.stringify(batch.map((entry) => entry.command)) : null;
+        let envelope = buildCaptureEnvelope(
+            adapter, boundGen, source, seq, watermark, inner, inline ?? undefined);
         if (utf8ByteLength(envelope) > WORLD_MAX_REQUEST_BYTES) {
-            // Narrow overflow recovery: the previewed batch is NOT consumed
-            // (never replayed once sent, but unsent here); it stays parked
-            // with the observation dirty for a smaller scope on the next
-            // event.
-            log("omnitiler:world:request-oversize recovery=on-next-event");
-            if (seal !== undefined) { resetIrrecoverableSeal(); return false; }
-            state.noteRejectedOrTransportError();
-            killPending("rejected");
-            drainAfterFailure(clientCmds.length > 0);
-            return false;
+            const inlineFits = (count: number): boolean => utf8ByteLength(buildCaptureEnvelope(
+                adapter, boundGen, source, seq, watermark, inner,
+                count === 0 ? undefined : JSON.stringify(batch.slice(0, count).map((entry) => entry.command)),
+            )) <= WORLD_MAX_REQUEST_BYTES;
+            if (seal !== null || batch.length <= 1) {
+                log("omnitiler:world:request-oversize recovery=on-next-event");
+                if (seal !== null) { resetIrrecoverableSeal(); return false; }
+                if (drain !== null) { drain.blockedAt = state.currentInvalid; return false; }
+                dropIntents(batch, "oversize");
+                state.dirty = true;
+                if (pendingInline.length > 0) scheduleDrain();
+                return false;
+            }
+            let low = 0;
+            let high = batch.length - 1;
+            while (low < high) {
+                const mid = Math.ceil((low + high) / 2);
+                if (inlineFits(mid)) low = mid;
+                else high = mid - 1;
+            }
+            if (low === 0) {
+                log("omnitiler:world:request-oversize recovery=on-next-event");
+                dropIntents(batch.slice(0, 1), "oversize");
+                state.dirty = true;
+                if (pendingInline.length > 0) scheduleDrain();
+                return false;
+            }
+            batch.length = low;
+            inline = JSON.stringify(batch.map((entry) => entry.command));
+            envelope = buildCaptureEnvelope(adapter, boundGen, source, seq, watermark, inner, inline);
+            log(`omnitiler:world:request-oversize split=${batch.length} deferred=${pendingInline.length - batch.length}`);
         }
-        const clientCmd = clientCmds.length > 0 ? (clientCmds[0] as string) : null;
-        const closedToken = seal === undefined
+        const closedToken = seal === null
             ? closeTracker.freezeToken(boundGen, source, observation?.closed ?? [])
             : { ...seal.closed, source };
-        const flight = state.beginCapture(source, clientCmd, closedToken, focusChangesCut,
+        const flight = state.beginCapture(source, batch[0]?.clientCmd ?? null, closedToken, focusChangesCut,
             watermark, frozen.delivered, seal?.guard ?? null);
         if (flight === null) {
+            if (drain !== null) drain.phase = "owed";
             return false;
         }
-        if (seal?.torn === true) flight.torn = true;
-        if (seal !== undefined) seal.started = true;
-        if (seal === undefined && prefixLength > 0) pendingQueue.splice(0, prefixLength);
-        flightBatches.set(source, [...clientCmds]);
+        // A rebinding does not make historical native facts safe to apply.
+        if (seal !== null && (seal.torn || watermark !== seal.watermark)) flight.torn = true;
+        if (seal !== null) seal.started = true;
+        for (const intent of batch) intent.sent = true;
+        if (batch.length > 0 || drain !== null) {
+            flightBatches.set(source, {
+                intents: [...batch], seal, inner, inline, drain, definitiveAttempts: 0,
+            });
+        }
+        if (drain !== null) {
+            drain.phase = "sending";
+            drain.flightSource = source;
+        }
         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
-            worldTraceProbes.get(state)?.noteTraceSent(source, clientCmds);
+            worldTraceProbes.get(state)?.noteTraceSent(source, batch.map((entry) => entry.clientCmd));
         }
         const traceObservation = observation ?? seal?.trace ?? null;
         if (
@@ -7283,7 +7238,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         // A timer hint alone is not evidence that the flight observed arrival.
         // Carry the proof only on the fresh, commandless observation that did.
-        const observedCrossing = crossing !== undefined && clientCmds.length === 0 && !gestureActive() &&
+        const observedCrossing = crossing !== undefined && batch.length === 0 && drain === null && !gestureActive() &&
             flight.gesture === null && observation !== null && observation.localInvalidWatermark === watermark &&
             observation.domains.some(domain => domain.windows.some(win =>
                 win.win === crossing.win && win.out === crossing.out && win.nativeWs === crossing.native))
@@ -7335,9 +7290,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             terminalCaptureRetry = null;
             return;
         }
-        if (state.inFlight !== null || ownedSeal !== null || sealResetRequired ||
+        if (state.inFlight !== null || sealResetRequired ||
             ownScopeDepth !== 0 || registeredPress !== null ||
-            pendingQueue.some((entry) => entry.filing || entry.seal !== undefined)) {
+            pendingInline.length > 0) {
             // Wire busy: re-arm the same cadence (count unchanged, at most
             // one timer) so the exact envelope is never silently dropped.
             // A newer fresh reply resolving this source still cancels below.
@@ -7520,34 +7475,276 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         discover();
     };
 
+    const resolveDrainUnapplied = (drain: DrainState, reason: string): void => {
+        if (queueFullDrain !== drain) return;
+        queueFullDrain = null;
+        cancelScheduledDrain();
+        if (drain.flightSource !== null) flightBatches.delete(drain.flightSource);
+        drain.flightSource = null;
+        if (stopped) return;
+        if (drain.seal !== null) {
+            // The accepted drain's state-changing write did not land, so the
+            // pre-drain subject no longer proves the held sealed cut.
+            log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=seal-reset`);
+            resetIrrecoverableSeal();
+            return;
+        }
+        for (const intent of drain.intents) intent.sent = false;
+        log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=fresh-capture intents=${drain.intents.length}`);
+        state.dirty = true;
+        if (pendingInline.length > 0) scheduleDrain();
+    };
+
+    const resolveDrainApplied = (drain: DrainState): void => {
+        if (queueFullDrain !== drain) return;
+        queueFullDrain = null;
+        cancelScheduledDrain();
+        if (drain.flightSource !== null) flightBatches.delete(drain.flightSource);
+        drain.flightSource = null;
+        const seals: Seal[] = [];
+        for (const entry of pendingInline) {
+            if (entry.seal !== undefined && !seals.includes(entry.seal)) seals.push(entry.seal);
+        }
+        for (const seal of seals) {
+            if (!proveCapacityTail(seal)) {
+                if (seal === drain.seal) {
+                    // The refused press cut itself can no longer be proven:
+                    // irrecoverable un-admitted sealed work, generation reset.
+                    log(`omnitiler:world:inline-drain-unproven seal=${seal.foreground} recovery=seal-reset`);
+                    resetIrrecoverableSeal();
+                    return;
+                }
+                // A later unsent seal's own cut is unproven; drop only it.
+                dropSealIntents(seal, "drain-tail-unproven");
+                continue;
+            }
+            seal.proofOwed = true;
+            log(`omnitiler:world:inline-drain-applied seal=${seal.foreground} proof=first-subject-unchanged`);
+        }
+        if (drain.seal !== null) drain.seal.fullDrained = true;
+        for (const intent of drain.intents) {
+            intent.fullDrained = true;
+            intent.sent = false;
+        }
+        state.dirty = true;
+        if (pendingInline.length > 0) scheduleDrain();
+    };
+
+    const failInlineBatch = (batch: FlightBatch, reason: string): void => {
+        if (batch.drain !== null) {
+            resolveDrainUnapplied(batch.drain, reason);
+            return;
+        }
+        if (batch.seal !== null) {
+            log(`omnitiler:world:inline-batch-failed reason=${reason} recovery=seal-reset`);
+            resetIrrecoverableSeal();
+            return;
+        }
+        // An unsealed batch's failure never poisons a later sealed press:
+        // retire only this batch and leave later intents to their own proof.
+        dropIntents(batch.intents, reason);
+        if (pendingInline.length > 0) scheduleDrain();
+    };
+
     const parkAmbiguousCapture = (envelope: string, flight: CaptureFlight, headOp: string | null): boolean => {
         if (state.inFlight !== flight) return true;
-        captureReplay = { envelope, flight, headOp, exact: true };
-        if (ownedSeal === null && !pendingQueue.some((entry) => entry.seal !== undefined)) return false;
+        const batch = flightBatches.get(flight.source);
+        if (batch === undefined && !pendingInline.some((entry) => entry.seal !== undefined)) return false;
+        const attempts = (captureReplay?.flight.source === flight.source ? captureReplay.attempts : 0) + 1;
+        if (attempts > MAX_INLINE_EXACT_REPLAYS) {
+            captureReplay = null;
+            state.releaseFlight(flight.source);
+            if (batch !== undefined) {
+                flightBatches.delete(flight.source);
+                failInlineBatch(batch, "exact-replay-exhausted");
+            } else {
+                log("omnitiler:world:inline-replay-exhausted recovery=seal-reset");
+                resetIrrecoverableSeal();
+            }
+            if (!sealResetRequired && pendingInline.length > 0) scheduleDrain();
+            return true;
+        }
+        captureReplay = { envelope, flight, headOp, exact: true, attempts };
         state.releaseFlight(flight.source);
-        scheduleDispatch();
+        log(`omnitiler:world:inline-exact-replay attempt=${attempts} src=${token(flight.source)}`);
+        scheduleDrain();
         return true;
     };
 
-    const retryNotRun = (envelope: string, flight: CaptureFlight, headOp: string | null): void => {
+    const retryDefinitive = (flight: CaptureFlight, batch: FlightBatch, headOp: string | null): boolean => {
+        if (state.inFlight !== flight) return false;
         const gen = state.boundGen;
         const seq = mintSourceSeq();
-        if (gen === null || seq === null) { resetIrrecoverableSeal(); return; }
-        const source = mintSource();
-        // Envelopes we build always place the complete raw report last.
-        const reportKey = ',"report":';
-        const inner = envelope.slice(envelope.indexOf(reportKey) + reportKey.length, -1);
-        const next = buildCaptureEnvelope(adapter, gen, source, seq, flight.watermark, inner);
-        if (utf8ByteLength(next) > WORLD_MAX_REQUEST_BYTES) { resetIrrecoverableSeal(); return; }
-        const commands = flightBatches.get(flight.source);
+        if (gen !== null && seq !== null && batch.definitiveAttempts < MAX_INLINE_DEFINITIVE_RETRIES) {
+            const source = mintSource();
+            const next = buildCaptureEnvelope(adapter, gen, source, seq, flight.watermark, batch.inner, batch.inline ?? undefined);
+            if (utf8ByteLength(next) <= WORLD_MAX_REQUEST_BYTES) {
+                batch.definitiveAttempts += 1;
+                flightBatches.delete(flight.source);
+                flightBatches.set(source, batch);
+                if (batch.drain !== null) batch.drain.flightSource = source;
+                log(`omnitiler:world:inline-definitive-retry attempt=${batch.definitiveAttempts} src=${token(source)}`);
+                captureReplay = {
+                    envelope: next, headOp, exact: false, attempts: 0,
+                    flight: { ...flight, source, closedToken: flight.closedToken === null ? null : { ...flight.closedToken, source } },
+                };
+                state.releaseFlight(flight.source);
+                scheduleDrain();
+                return true;
+            }
+        }
         flightBatches.delete(flight.source);
-        if (commands !== undefined) flightBatches.set(source, commands);
-        captureReplay = {
-            envelope: next, headOp, exact: false,
-            flight: { ...flight, source, closedToken: flight.closedToken === null ? null : { ...flight.closedToken, source } },
-        };
         state.releaseFlight(flight.source);
-        scheduleDispatch();
+        captureReplay = null;
+        failInlineBatch(batch, "definitive-retry-exhausted");
+        return true;
+    };
+
+    // Rejections are definitive only when bound to this exact capture
+    // (source, watermark, generation). A whole-capture refusal never ran or
+    // parked any inline entry; an unbound refusal proves nothing about the
+    // batch and never licenses settlement inference.
+    const handleRejection = (
+        rejection: WorldRejection, flight: CaptureFlight, envelope: string, headOp: string | null,
+    ): boolean => {
+        const batch = flightBatches.get(flight.source);
+        const bound = rejection.source === flight.source && rejection.nativeInvalid === flight.watermark &&
+            rejection.gen === state.boundGen;
+        if (rejection.kind === "generation-mismatch") {
+            lastResolvedCaptureSource = flight.source;
+            dropDeadGenerationIntents();
+            log("omnitiler:world:generation-mismatch recovery=rediscover");
+            state.inFlight = null;
+            killPending("generation-mismatch");
+            waitHoldForDiscovery = true;
+            wakePendingCapture = false;
+            discover();
+            return true;
+        }
+        if (!bound) {
+            const authDefinitive = rejection.kind === "unauthorized" || rejection.kind === "not-kwin-owner" ||
+                rejection.kind === "namespace-unavailable";
+            if (batch !== undefined && !authDefinitive) {
+                // An unbound/mismatched refusal proves nothing about inline
+                // outcomes: replay the exact bytes under a strict rebind,
+                // bounded by the shared replay budget.
+                if (parkAmbiguousCapture(envelope, flight, headOp)) return true;
+                flightBatches.delete(flight.source);
+                state.releaseFlight(flight.source);
+                return true;
+            }
+            if (batch !== undefined) {
+                flightBatches.delete(flight.source);
+                state.releaseFlight(flight.source);
+                captureReplay = null;
+                failInlineBatch(batch, "unbound-auth-rejection");
+                return true;
+            }
+            // A mismatched commandless refusal proves nothing about any
+            // unsent inline tail: release and retry that work, never reset.
+            // The envelope carries no inline outcomes, so it is not replayed
+            // here; terminal evidence uses its own bounded redelivery.
+            state.releaseFlight(flight.source);
+            captureReplay = null;
+            log(`omnitiler:world:rejected-unbound kind=${token(rejection.kind)} recovery=inline-retry`);
+            state.noteRejectedOrTransportError();
+            killPending("rejected");
+            drainAfterFailure(flight.clientCmd !== null);
+            maybeRetryTerminalCapture(envelope, flight);
+            if (pendingInline.length > 0) scheduleDrain();
+            wakeFollowup();
+            return true;
+        }
+        lastResolvedCaptureSource = flight.source;
+        captureReplay = null;
+        if (batch === undefined) {
+            // Observation-only capture: no inline settlement to infer.
+            state.releaseFlight(flight.source);
+            log(`omnitiler:world:rejected kind=${token(rejection.kind)} msg=${token(rejection.message)} recovery=on-next-event`);
+            state.noteRejectedOrTransportError();
+            killPending(rejection.kind === "busy" || rejection.kind === "unavailable" ? "busy" : "rejected");
+            drainAfterFailure(flight.clientCmd !== null);
+            if (pendingInline.length > 0) scheduleDrain();
+            wakeFollowup();
+            return true;
+        }
+        if (rejection.kind === "queue-full") {
+            if (batch.drain !== null) {
+                // The inline-free drain itself was refused: bounded retry,
+                // then fail the sealed cut closed rather than looping.
+                flightBatches.delete(flight.source);
+                state.releaseFlight(flight.source);
+                if (batch.drain.attempts < MAX_INLINE_DEFINITIVE_RETRIES) {
+                    batch.drain.attempts += 1;
+                    batch.drain.phase = "owed";
+                    batch.drain.flightSource = null;
+                    log(`omnitiler:world:inline-drain-refused attempt=${batch.drain.attempts}`);
+                    scheduleDrain();
+                } else {
+                    resolveDrainUnapplied(batch.drain, "drain-queue-full");
+                }
+                return true;
+            }
+            const alreadyDrained = batch.seal?.fullDrained === true ||
+                batch.intents.every((intent) => intent.fullDrained === true);
+            flightBatches.delete(flight.source);
+            state.releaseFlight(flight.source);
+            if (alreadyDrained) {
+                // One drain per held segment. A second refusal is definitive:
+                // drop the segment, never drain or reset again.
+                if (batch.seal !== null) dropSealIntents(batch.seal, "queue-full-second");
+                else dropIntents(batch.intents, "queue-full-second");
+                if (pendingInline.length > 0) scheduleDrain();
+                return true;
+            }
+            if (batch.seal !== null) {
+                batch.seal.fullDrained = true;
+                batch.seal.proofOwed = true;
+            }
+            for (const intent of batch.intents) {
+                intent.fullDrained = true;
+                intent.sent = false;
+            }
+            queueFullDrain = {
+                intents: [...batch.intents], seal: batch.seal, phase: "owed", attempts: 0,
+                blockedAt: null, flightSource: null,
+            };
+            log(`omnitiler:world:inline-queue-full drain=owed held=${batch.intents.length}`);
+            scheduleDrain();
+            return true;
+        }
+        if (rejection.kind === "busy" || rejection.kind === "unavailable") {
+            if (retryDefinitive(flight, batch, headOp)) return true;
+            return true;
+        }
+        if (rejection.kind === "unauthorized" || rejection.kind === "not-kwin-owner" ||
+            rejection.kind === "namespace-unavailable") {
+            flightBatches.delete(flight.source);
+            state.releaseFlight(flight.source);
+            log(`omnitiler:world:rejected-auth kind=${token(rejection.kind)} recovery=fail-closed`);
+            failInlineBatch(batch, `rejected-${rejection.kind}`);
+            return true;
+        }
+        // Any other refusal is definitive no-admit for this exact batch:
+        // drop it (sealed cuts included) without rotating the generation.
+        flightBatches.delete(flight.source);
+        state.releaseFlight(flight.source);
+        log(`omnitiler:world:rejected kind=${token(rejection.kind)} msg=${token(rejection.message)} recovery=inline-drop`);
+        if (batch.drain !== null) {
+            resolveDrainUnapplied(batch.drain, "drain-rejected");
+        } else if (batch.seal !== null) {
+            if (rejection.kind === "source-reused") {
+                log("omnitiler:world:sealed-source-reused recovery=seal-reset");
+                resetIrrecoverableSeal();
+                return true;
+            }
+            dropSealIntents(batch.seal, "rejected");
+            scheduleDrain();
+        } else {
+            dropIntents(batch.intents, "rejected");
+            if (pendingInline.length > 0) scheduleDrain();
+        }
+        return true;
     };
 
     // Transmit one capture envelope with its bound flight: timeout plus the
@@ -7651,66 +7848,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     // timeout for a resolved source never re-arms. Wrong-lane
                     // and binding-mismatch replies below resolve nothing.
                     if (isWorldRejection(parsed)) {
-                        if ((ownedSeal !== null || pendingQueue.some((entry) => entry.seal !== undefined)) &&
-                            (parsed.source !== flight.source || parsed.nativeInvalid !== flight.watermark ||
-                                (parsed.kind !== "generation-mismatch" && parsed.gen !== state.boundGen))) {
-                            parkAmbiguousCapture(envelope, flight, headOp);
-                            return;
-                        }
-                        // An in-band rejection is a definitive broker verdict
-                        // for this source: the capture was refused (never
-                        // processed), so a fresh re-carry can still settle
-                        // the terminal event-driven. The replay obligation
-                        // for this source resolves with the verdict.
-                        lastResolvedCaptureSource = flight.source;
-                        if (parsed.kind === "generation-mismatch") {
-                            // Poison/restart: queued intents belong to the
-                            // dead generation and drop with one diagnostic;
-                            // the filed head is never replayed. Re-discover
-                            // (fresh handshake); recovery then waits for the
-                            // next native event or press, never a retry.
-                            dropDeadGenerationIntents();
-                            log("omnitiler:world:generation-mismatch recovery=rediscover");
-                            state.inFlight = null;
-                            killPending("generation-mismatch");
-                            waitHoldForDiscovery = true;
-                            wakePendingCapture = false;
-                            discover();
-                            return;
-                        }
-                        if (parsed.kind === "busy" || parsed.kind === "unavailable") {
-                            if (ownedSeal !== null || pendingQueue.some((entry) => entry.seal !== undefined)) {
-                                retryNotRun(envelope, flight, headOp);
-                                return;
-                            }
-                            state.noteRejectedOrTransportError();
-                            killPending("busy");
-                            drainAfterFailure(flight.clientCmd !== null);
-                            wakeFollowup();
-                            return;
-                        }
-                        log(`omnitiler:world:rejected kind=${token(parsed.kind)} msg=${token(parsed.message)} recovery=on-next-event`);
-                        if (ownedSeal !== null || pendingQueue.some((entry) => entry.seal !== undefined)) {
-                            // Take can recover requester results, but neither
-                            // reconstructs a report revision nor cancels pending work.
-                            takeResultsForUndecided(() => {});
-                            if (ownedSeal === null && flight.clientCmd === null) {
-                                for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
-                                    if (pendingQueue[i]?.seal !== undefined) pendingQueue.splice(i, 1);
-                                }
-                                log("omnitiler:world:command-dropped reason=unrecoverable-predecessor");
-                                captureReplay = null;
-                                state.noteRejectedOrTransportError();
-                                scheduleDrain();
-                                return;
-                            }
-                            resetIrrecoverableSeal();
-                            return;
-                        }
-                        state.noteRejectedOrTransportError();
-                        killPending("rejected");
-                        drainAfterFailure(flight.clientCmd !== null);
-                        wakeFollowup();
+                        handleRejection(parsed, flight, envelope, headOp);
                         return;
                     }
                     if (!isCoreWorldReply(parsed)) {
@@ -7739,23 +7877,133 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     // tracking across generation rebinds.
                     const processCoreReply = (): void => {
                     if (state.inFlight !== flight) return;
-                    if (ownedSeal !== null || pendingQueue.some((entry) => entry.seal !== undefined)) {
+                    const batch = flightBatches.get(flight.source);
+                    let exactOutcomes = false;
+                    if (batch !== undefined) {
                         if (parsed.gen !== state.boundGen || parsed.adapter !== state.adapter ||
                             parsed.source !== flight.source || parsed.req !== flight.source ||
                             parsed.nativeInvalid !== flight.watermark) {
                             parkAmbiguousCapture(envelope, flight, headOp);
                             return;
                         }
+                        const results = parsed.inlineResults;
+                        exactOutcomes = batch.intents.length === 0
+                            ? results === undefined
+                            : results !== undefined && results.length === batch.intents.length &&
+                                !results.some((result) => result.outcome === "not-run");
                         if (!parsed.ready) {
-                            retryNotRun(envelope, flight, headOp);
+                            // A pre-ready bootstrap executes and parks nothing:
+                            // every inline entry is exactly not-run, so the
+                            // exact bytes may be re-sent under a new source.
+                            const allNotRun = batch.intents.length > 0 && results !== undefined &&
+                                results.length === batch.intents.length &&
+                                results.every((result) => result.outcome === "not-run");
+                            if (allNotRun) {
+                                retryDefinitive(flight, batch, headOp);
+                                return;
+                            }
+                            if (batch.intents.length > 0) {
+                                // A pre-ready shape mismatch may still have
+                                // been admitted: replay the exact bytes under
+                                // the shared bounded budget before failing.
+                                if (parkAmbiguousCapture(envelope, flight, headOp)) return;
+                                flightBatches.delete(flight.source);
+                                state.releaseFlight(flight.source);
+                                captureReplay = null;
+                                failInlineBatch(batch, "pre-ready-inline-mismatch");
+                                return;
+                            }
+                        } else if (!exactOutcomes) {
+                            // Wrong count/shape or a not-run outcome can be
+                            // post-admission; exact replay is bounded and
+                            // preserves the wire/metadata before fail-closed.
+                            if (parkAmbiguousCapture(envelope, flight, headOp)) return;
+                            flightBatches.delete(flight.source);
+                            state.releaseFlight(flight.source);
+                            captureReplay = null;
+                            failInlineBatch(batch, "inline-results-mismatch");
                             return;
                         }
+                    } else if (parsed.inlineResults !== undefined) {
+                        // Commandless capture carrying positional outcomes:
+                        // a mismatched inline reply proves nothing about the
+                        // unsent tail, so bound the exact replay before any
+                        // settlement inference.
+                        if (parkAmbiguousCapture(envelope, flight, headOp)) return;
+                        state.releaseFlight(flight.source);
+                        captureReplay = null;
+                        log("omnitiler:world:inline-results-unexpected recovery=on-next-event");
+                        state.noteRejectedOrTransportError();
+                        if (pendingInline.length > 0) scheduleDrain();
+                        wakeFollowup();
+                        return;
                     }
                     const verdict = state.acceptReply(parsed, flight.source, flight.watermark);
                     if (!verdict.applied) {
-                        if (ownedSeal !== null) {
-                            resetIrrecoverableSeal();
+                        if (batch?.drain != null && exactOutcomes && verdict.reason === "not-ready") {
+                            // The broker cached a bootstrap, not a drain apply.
+                            // Keep the held cuts and wait for fresh evidence;
+                            // replaying this source cannot advance readiness.
+                            lastResolvedCaptureSource = flight.source;
+                            captureReplay = null;
+                            flightBatches.delete(flight.source);
+                            state.releaseFlight(flight.source);
+                            batch.drain.phase = "owed";
+                            batch.drain.flightSource = null;
+                            batch.drain.blockedAt = flight.watermark;
+                            log("omnitiler:world:inline-drain-pre-ready recovery=on-next-event");
+                            if (state.currentInvalid !== flight.watermark) scheduleDrain();
                             return;
+                        }
+                        const matchingAdmitted = batch !== undefined && exactOutcomes &&
+                            (verdict.reason === "stale-rev" || verdict.reason === "watermark-mismatch");
+                        if (matchingAdmitted) {
+                            // The snapshot is stale, but the exact inline
+                            // outcomes prove this batch was admitted: retire
+                            // it without rerun or generation reset.
+                            captureReplay = null;
+                            flightBatches.delete(flight.source);
+                            if (batch.drain !== null) {
+                                resolveDrainUnapplied(batch.drain, verdict.reason);
+                            } else {
+                                retireIntents(batch.intents);
+                                log(`omnitiler:world:inline-admitted-stale reason=${token(verdict.reason)} count=${batch.intents.length}`);
+                            }
+                            if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
+                                worldTraceProbes.get(state)?.noteReplySkipped("accept", parsed.gen, parsed.req, parsed.rev, parsed.obs, verdict.reason);
+                            }
+                            const discharged = tryDischargeTerminalSettlement(parsed, flight);
+                            state.releaseFlight(flight.source);
+                            resolveTerminalRetryAfterReply(discharged, envelope, flight);
+                            if (pendingInline.length > 0) {
+                                scheduleDrain();
+                            } else if (state.dirty) {
+                                scheduleDispatch();
+                            }
+                            wakeFollowup();
+                            return;
+                        }
+                        if (batch !== undefined) {
+                            // No matching admission evidence: the reply may
+                            // still be a post-admission duplicate or shape
+                            // mismatch. Bound the exact replay before any
+                            // contingent settlement.
+                            if (parkAmbiguousCapture(envelope, flight, headOp)) return;
+                            captureReplay = null;
+                            flightBatches.delete(flight.source);
+                            if (batch.drain !== null) {
+                                resolveDrainUnapplied(batch.drain, "accept-not-applied");
+                            } else if (batch.seal !== null) {
+                                resetIrrecoverableSeal();
+                                return;
+                            } else {
+                                dropIntents(batch.intents, "accept-not-applied");
+                            }
+                        } else {
+                            // A commandless stale reply proves nothing about
+                            // any unsent sealed tail: release without reset.
+                            state.releaseFlight(flight.source);
+                            captureReplay = null;
                         }
                         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                             worldTraceProbes.get(state)?.noteReplySkipped("accept", parsed.gen, parsed.req, parsed.rev, parsed.obs, verdict.reason);
@@ -7768,22 +8016,47 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         // replay obligation; otherwise the oldest exact
                         // envelope persists on its bounded cadence.
                         const discharged = tryDischargeTerminalSettlement(parsed, flight);
-                        // The filed head is never replayed. Consume exactly
-                        // the flight this callback owns: the stale record
-                        // otherwise wedges every later dispatch
+                        // Consume exactly the flight this callback owns: the
+                        // stale record otherwise wedges every later dispatch
                         // (single-flight busy forever) even though its
-                        // timeout already settled. Dirty closes and the
-                        // unsent queued remainder are retained; the
-                        // redispatch below drains the queue after it.
+                        // timeout already settled. Unsent work is retained.
                         state.releaseFlight(flight.source);
                         resolveTerminalRetryAfterReply(discharged, envelope, flight);
-                        if (state.dirty || pendingQueue.length > 0) {
+                        if (pendingInline.length > 0) {
+                            scheduleDrain();
+                        } else if (state.dirty) {
                             scheduleDispatch();
                         }
                         wakeFollowup();
                         return;
                     }
                     captureReplay = null;
+                    const acceptedPairs: InlineSettlement[] =
+                        batch === undefined || batch.intents.length === 0
+                            ? []
+                            : batch.intents.map((intent, index) => {
+                                const outcome = parsed.inlineResults?.[index];
+                                if (outcome?.outcome === "failed") {
+                                    log(`omnitiler:world:command-failed kind=${token(outcome.kind)} msg=${token(outcome.message)} recovery=on-next-event`);
+                                }
+                                return {
+                                    clientCmd: intent.clientCmd,
+                                    result: outcome?.outcome === "ready" ? outcome.result : null,
+                                    failedKind: outcome?.outcome === "failed" ? outcome.kind : null,
+                                };
+                            });
+                    const takeResults = acceptedPairs.map((pair) => pair.result);
+                    if (batch !== undefined) {
+                        flightBatches.delete(flight.source);
+                        if (batch.drain !== null) {
+                            // The drain was accepted; its apply/durability
+                            // resolution owns the held segment's resume.
+                            batch.drain.phase = "apply";
+                        } else {
+                            retireIntents(batch.intents);
+                            log(`omnitiler:world:inline-accepted count=${batch.intents.length}`);
+                        }
+                    }
                     if (flight.subjectGuard === null && state.currentInvalid === flight.watermark) rendererSealFence = null;
                     for (const [win, arrival] of crossingArrivals) {
                         const rosterOwns = arrival.ws === "" && parsed.rosterPlan?.members.some((step) =>
@@ -7794,21 +8067,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             crossingArrivals.delete(win);
                         }
                     }
-                    if (ownedSeal !== null) {
-                        const incorporated = ownedSeal;
-                        let count = 0;
-                        while (pendingQueue[count]?.seal === incorporated && pendingQueue[count]?.filed) count += 1;
-                        pendingQueue.splice(0, count);
-                        if (sealQueueFull && pendingQueue[0]?.seal === incorporated && !proveCapacityTail(incorporated)) {
-                            if (parsed.gen !== state.boundGen || stopped) return;
-                            while (pendingQueue[0]?.seal === incorporated) pendingQueue.shift();
-                            log("omnitiler:world:command-dropped reason=queue-full-discontinuous-cut");
-                        }
-                        sealQueueFull = false;
-                        ownedSeal = null;
-                    }
-                    // Retire exact frozen close evidence before Take or
-                    // apply, even when freshness suppresses setters.
+                    // Retire exact frozen close evidence before apply, even
+                    // when freshness suppresses setters.
                     if (flight.closedToken !== null) {
                         const retiredClosed = closeTracker.retireToken(
                             flight.closedToken,
@@ -7828,14 +8088,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             );
                         }
                     }
-                    const parkedSeals = new Set(pendingQueue.map((entry) => entry.seal));
-                    parkedSeals.delete(undefined);
+                    const parkedSeals = new Set<Seal>();
+                    for (const entry of pendingInline) {
+                        if (entry.seal !== undefined) parkedSeals.add(entry.seal);
+                    }
                     if (parkedSeals.size > 0) {
                         const closed = flight.closedToken?.closed ?? [];
                         const incorporated = incorporatedReportRows(closed, flight.delivered);
                         const closedIds = new Set(closed);
                         for (const seal of parkedSeals) {
-                            if (seal === undefined) continue;
                             seal.report.subtract(incorporated);
                             seal.delivered = subtractIncorporatedAttempts(seal.delivered, incorporated);
                             if (closedIds.size > 0) {
@@ -7873,14 +8134,14 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 `rev=${diagOpaqueId(parsed.rev)} obs=${diagOpaqueId(parsed.obs)} ` +
                                 `intentRows=${parsed.intentDesired.length}`,
                             );
+                            if (batch?.drain != null) resolveDrainUnapplied(batch.drain, "dev-skip-world-reply");
                         }
-                        takeResultsForUndecided(() => {
-                            flightBatches.delete(flight.source);
-                            if (state.dirty || pendingQueue.length > 0) {
-                                scheduleDispatch();
-                            }
-                            wakeFollowup();
-                        });
+                        if (pendingInline.length > 0) {
+                            scheduleDrain();
+                        } else if (state.dirty) {
+                            scheduleDispatch();
+                        }
+                        wakeFollowup();
                         return;
                     }
                     const devSkipPreviewReply = !supersededDuringFlight &&
@@ -7899,6 +8160,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 worldTraceProbes.get(state)?.noteReplySkipped("flight", parsed.gen, parsed.req, parsed.rev, parsed.obs, "superseded-during-flight");
                             }
                             log("omnitiler:world:stale reason=superseded-during-flight recovery=catchup");
+                            if (batch?.drain != null) resolveDrainUnapplied(batch.drain, "superseded-during-flight");
                         } else if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                             devSkipNextPreviewReply = false;
                             worldTraceProbes.get(state)?.noteReplySkipped("dev-skip", parsed.gen, parsed.req, parsed.rev, parsed.obs, "dev-skip-preview-reply");
@@ -7925,13 +8187,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                                     worldTraceProbes.get(state)?.noteIntentCleared(intentPendingApply, "intent-hold", "dropped-by-superseded-reply");
                                 }
-                                intentPendingApply = null;
+                                holdIntentApply(null);
                                 startIntentWrite();
                             } else if (intentWriteBusy) {
                                 if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                                     worldTraceProbes.get(state)?.noteIntentCleared(intentPendingApply, "intent-hold", "dropped-by-superseded-reply");
                                 }
-                                intentPendingApply = null;
+                                holdIntentApply(null);
                             }
                         }
                         // Active-drag preview continuity: a superseded
@@ -7956,7 +8218,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 state.lastReply === parsed && state.boundGen === parsed.gen &&
                                 state.dirty && state.inFlight === null && !discoverOutstanding && !sealResetRequired &&
                                 ownScopeDepth === 0 && homingSuppressDepth === 0 && signalDepth === 0 &&
-                                registeredPress === null && ownedSeal === null && pendingQueue.length === 0 &&
+                                registeredPress === null && pendingInline.length === 0 &&
                                 drainTimerCancel === null && gestureTerminalPending === null && !gestureActive() &&
                                 provesCrossingArrival(arrivalRef, observedCrossing);
                             // Replace the native debounce once. The replacement
@@ -7966,40 +8228,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 scheduleDispatch(ready);
                             }
                         }
-                        takeResultsForUndecided(() => {
-                            flightBatches.delete(flight.source);
-                            if (state.dirty || pendingQueue.length > 0) {
-                                scheduleDispatch();
-                            }
-                            wakeFollowup();
-                        });
+                        if (pendingInline.length > 0) {
+                            scheduleDrain();
+                        } else if (state.dirty) {
+                            scheduleDispatch();
+                        }
+                        wakeFollowup();
                         return;
                     }
-                    takeResultsForUndecided((pairs) => {
-                        const flightCmds = flightBatches.get(flight.source) ?? (flight.clientCmd !== null ? [flight.clientCmd] : []);
-                        const flightSet = new Set(flightCmds);
-                        const flightPairs = pairs.filter((pair) => flightSet.has(pair.clientCmd));
-                        const takeResults = flightPairs.map((pair) => pair.result);
-                        flightBatches.delete(flight.source);
-                        if (parsed.gen !== state.boundGen) {
-                            // The take outlived its generation (a delayed
-                            // reply after rotation): never apply stale
-                            // actuation or terminal results. The undecided
-                            // and result updates already no-op inside the
-                            // take lane; the stream continues from the
-                            // current generation.
-                            if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
-                                worldTraceProbes.get(state)?.noteReplySkipped("take", parsed.gen, parsed.req, parsed.rev, parsed.obs, "generation-mismatch");
-                            }
-                            log("omnitiler:world:take-stale recovery=catchup");
-                            if (state.dirty || pendingQueue.length > 0) {
-                                scheduleDispatch();
-                            }
-                            wakeFollowup();
-                            return;
-                        }
-                        postAcceptCapture(parsed, flight, takeResults, flightPairs);
-                    });
+                    postAcceptCapture(parsed, flight, takeResults, acceptedPairs, batch?.drain ?? null);
                     };
                     if (
                         typeof __OMNITILER_TRACE__ === "string" &&
@@ -8040,332 +8277,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
     };
 
-    // One queue filing per parked entry: ships the press-time
-    // QueueWorldCommand bytes, then the draining capture incorporates
-    // native once for the whole batch. Queue only parks+wakes: filing
-    // never captures, never publishes alone. Per-entry filed/filing flags
-    // replace the old single unacked slot: FIFO byte redelivery is never
-    // reordered by delayed ACKs, exact per-entry identity is preserved,
-    // and commands arriving during capture park the next batch instead of
-    // stranding. The single kick site lives in every settle branch below.
-    // Reentrancy fence: dispatch captures only after all filings settle,
-    // and a synchronous Queue ACK during the file pump must not reenter
-    // dispatch (the outer dispatch owns the single fresh capture). While
-    // set, kicks park as a scheduled dispatch instead of running inline.
+    // Reentrancy fence: dispatch captures only after inline work settles,
+    // and a nested scheduling callback must not start a second capture
+    // while the outer dispatch owns the turn.
     let dispatchActive = false;
-    const kickAfterFile = (): void => {
-        if (dispatchActive) {
-            return;
-        }
-        if (state.inFlight === null && !state.observationOnlyCatchup) {
-            if (drainTimerCancel !== null) {
-                // A zero-delay drain already owns the next dispatch: the
-                // settled filing joins its batch, never a second capture.
-                return;
-            }
-            if (debounceArmed) {
-                // A filed command preempts the armed native debounce: the
-                // 120 ms timer is cancelled and the filing drains on the
-                // zero-delay path (same-turn filings still batch there),
-                // so commands interleave with native bursts with no wait.
-                // Ordering is unchanged: a filing still in flight owns the
-                // kick (dispatch returns without capturing) and an
-                // in-flight capture still fences dispatch below.
-                cancelScheduledDispatch();
-                scheduleDrain();
-            } else {
-                void dispatch(false);
-            }
-        } else {
-            scheduleDispatch();
-        }
-    };
-    // Deferred kick for retained-position failures (nonpermanent refusal,
-    // transport, oversize, malformed, timeout): recovery is honestly
-    // on-next-event, never an immediate inline retry (a synchronously
-    // refusing broker would otherwise recurse unboundedly). Success and
-    // permanent-drop progress keep the immediate kick above.
-    const kickDeferred = (): void => {
-        if (dispatchActive) {
-            return;
-        }
-        scheduleDispatch();
-    };
-    // FIFO filing pump: at most one QueueWorldCommand outstanding. Sends
-    // the earliest unfiled entry only when no filing is in flight; a
-    // synchronously refusing entry defers (no inline loop) while a filed
-    // or permanently dropped head advances to the next. Returns true while
-    // a filing owns the wire.
-    const pumpQueueFiling = (): boolean => {
-        while (true) {
-            if (stopped || state.boundGen === null || discoverOutstanding || sealResetRequired ||
-                registeredPress !== null || ownScopeDepth !== 0 || homingSuppressDepth !== 0 || signalDepth !== 0 ||
-                captureReplay !== null || sealQueueFull) {
-                return false;
-            }
-            if (pendingQueue.some((entry) => entry.filing)) {
-                return true;
-            }
-            const seal = pendingQueue[0]?.seal;
-            if (state.inFlight !== null && (seal !== undefined ||
-                state.inFlight.subjectGuard !== null || pendingQueue.some((entry) => entry.seal !== undefined))) return false;
-            let head: QueuedIntent | undefined;
-            for (const entry of pendingQueue) {
-                if (entry.seal !== seal) break;
-                if (!entry.filed) { head = entry; break; }
-            }
-            if (head === undefined) {
-                return false;
-            }
-            if (ownedSeal !== null && head.seal !== ownedSeal) return false;
-            fileSend(head);
-            if (head.filing) {
-                return true;
-            }
-            if (!pendingQueue.includes(head)) {
-                continue;
-            }
-            if (!head.filed) {
-                return false;
-            }
-        }
-    };
-    const fileSend = (entry: QueuedIntent): void => {
-        if (stopped || state.boundGen === null || discoverOutstanding) {
-            return;
-        }
-        if (entry.filed || entry.filing) {
-            return;
-        }
-        if (entry.gen !== state.boundGen) {
-            return;
-        }
-        // Filing waits behind the same gates as the draining capture: the
-        // accepted initial settings snapshot and the hydrated intent store.
-        // The entry stays parked (unfiled) and the kick below drives the
-        // gated dispatch, which files it once the gates pass. Filing before
-        // accepted settings would strand the entry when no queue answer can
-        // arrive yet.
-        if (settingsAcceptedGen !== state.boundGen || !intentStore.isHydrated(state.boundGen)) {
-            kickAfterFile();
-            return;
-        }
-        if (entry.seal !== undefined) {
-            ownedSeal = entry.seal;
-        }
-        entry.filing = true;
-        const clientCmd = entry.clientCmd;
-        const queuePayload = entry.payload;
-        const filedGen = entry.gen;
-        const headOp = (entry.command as { op?: unknown }).op;
-        let qsettled = false;
-        const qtimeoutCancel = scheduleOnce(WORLD_TIMEOUT_MS, () => {
-            if (!qsettled) {
-                qsettled = true;
-                // A rotation already dropped this entry: the timeout owns
-                // nothing newer (no kill, no kick, no log beyond stale).
-                if (entry.gen !== state.boundGen || !pendingQueue.includes(entry)) {
-                    entry.filing = false;
-                    log("omnitiler:world:queue-stale recovery=on-next-event");
-                    return;
-                }
-                entry.filing = false;
-                entry.filed = false;
-                log("omnitiler:world:queue-timeout recovery=on-next-event");
-                state.noteRejectedOrTransportError();
-                killPending("timeout");
-                drainAfterFailure(false);
-                // Lost ACK: the exact bytes/id redeliver on the next event
-                // (the pump resends this same entry), never a new identity
-                // and never an immediate inline retry.
-                kickDeferred();
-                wakeFollowup();
-            }
-        });
-        log(`omnitiler:world:queue clientCmd=${token(clientCmd)} op=${token(headOp)}`);
-        try {
-            (callDbus as NonNullable<WorldEntryOverrides["callDbus"]>)(
-                WORLD_DBUS_SERVICE, WORLD_DBUS_OBJECT, WORLD_DBUS_INTERFACE,
-                WORLD_QUEUE_METHOD, queuePayload, (reply: unknown) => {
-                    if (qsettled) {
-                        return;
-                    }
-                    qsettled = true;
-                    qtimeoutCancel();
-                    if (stopped || entry.gen !== state.boundGen || !pendingQueue.includes(entry)) {
-                        entry.filing = false;
-                        log("omnitiler:world:queue-stale recovery=on-next-event");
-                        return;
-                    }
-                    if (typeof reply !== "string") {
-                        if (entry.gen !== state.boundGen || !pendingQueue.includes(entry)) {
-                            entry.filing = false;
-                            log("omnitiler:world:queue-stale recovery=on-next-event");
-                            return;
-                        }
-                        entry.filing = false;
-                        entry.filed = false;
-                        log("omnitiler:world:queue-transport recovery=on-next-event");
-                        state.noteRejectedOrTransportError();
-                        killPending("transport");
-                        drainAfterFailure(false);
-                        kickDeferred();
-                        wakeFollowup();
-                        return;
-                    }
-                    if (utf8ByteLength(reply) > WORLD_MAX_REPLY_BYTES) {
-                        if (entry.gen !== state.boundGen || !pendingQueue.includes(entry)) {
-                            entry.filing = false;
-                            log("omnitiler:world:queue-stale recovery=on-next-event");
-                            return;
-                        }
-                        entry.filing = false;
-                        entry.filed = false;
-                        log("omnitiler:world:queue-oversize recovery=on-next-event");
-                        state.noteRejectedOrTransportError();
-                        killPending("rejected");
-                        drainAfterFailure(false);
-                        kickDeferred();
-                        wakeFollowup();
-                        return;
-                    }
-                    const parsed = parseWorldReply(reply);
-                    if (parsed === null || (!isWorldQueueReply(parsed) && !isWorldRejection(parsed))) {
-                        if (entry.gen !== state.boundGen || !pendingQueue.includes(entry)) {
-                            entry.filing = false;
-                            log("omnitiler:world:queue-stale recovery=on-next-event");
-                            return;
-                        }
-                        entry.filing = false;
-                        entry.filed = false;
-                        log("omnitiler:world:queue-malformed recovery=on-next-event");
-                        state.noteRejectedOrTransportError();
-                        killPending("rejected");
-                        drainAfterFailure(false);
-                        kickDeferred();
-                        wakeFollowup();
-                        return;
-                    }
-                    if (parsed !== null && isWorldRejection(parsed)) {
-                        if (parsed.kind === "generation-mismatch") {
-                            entry.filing = false;
-                            if (state.boundGen === filedGen) {
-                                dropDeadGenerationIntents();
-                                killPending("generation-mismatch");
-                                waitHoldForDiscovery = true;
-                                wakePendingCapture = false;
-                                log("omnitiler:world:generation-mismatch recovery=rediscover");
-                                discover();
-                            } else {
-                                log("omnitiler:world:queue-stale recovery=on-next-event");
-                            }
-                            return;
-                        }
-                        if (parsed.gen !== filedGen || parsed.gen !== state.boundGen) {
-                            entry.filing = false;
-                            log("omnitiler:world:queue-stale recovery=on-next-event");
-                            return;
-                        }
-                        if (entry.seal !== undefined && parsed.kind === "queue-full") {
-                            entry.filing = false;
-                            const seal = entry.seal;
-                            const hasFiledPrefix = pendingQueue[0]?.seal === seal && pendingQueue[0]?.filed === true;
-                            if (!hasFiledPrefix && seal.emptyFullDrained) {
-                                while (pendingQueue[0]?.seal === seal) pendingQueue.shift();
-                                ownedSeal = null;
-                                log("omnitiler:world:command-dropped reason=queue-full");
-                                if (pendingQueue.length > 0) scheduleDrain();
-                                return;
-                            }
-                            if (!hasFiledPrefix) seal.emptyFullDrained = true;
-                            sealQueueFull = true;
-                            kickAfterFile();
-                            return;
-                        }
-                        // In-band refusal proves the command never filed.
-                        // A shape refusal is permanent: drop this entry
-                        // narrowly so later commands can proceed instead of
-                        // requeueing poison forever. Any other refusal
-                        // retains position (never a replay, the server holds
-                        // nothing) for later redelivery. Never a retry loop.
-                        if (parsed.kind === "snapshot-invalid" && parsed.message === "command-invalid") {
-                            entry.filing = false;
-                            const at = pendingQueue.indexOf(entry);
-                            if (at >= 0) {
-                                pendingQueue.splice(at, 1);
-                            }
-                            if (ownedSeal !== null && pendingQueue[0]?.seal !== ownedSeal) ownedSeal = null;
-                            undecidedClientCmds.delete(clientCmd);
-                            log(`omnitiler:world:command-dropped kind=${token(parsed.kind)} msg=${token(parsed.message)} recovery=on-next-event`);
-                            state.noteRejectedOrTransportError();
-                            killPending("rejected");
-                            kickAfterFile();
-                            wakeFollowup();
-                            return;
-                        }
-                        entry.filing = false;
-                        entry.filed = false;
-                        log(`omnitiler:world:queue-rejected kind=${token(parsed.kind)} msg=${token(parsed.message)} recovery=on-next-event`);
-                        state.noteRejectedOrTransportError();
-                        killPending("rejected");
-                        kickDeferred();
-                        wakeFollowup();
-                        return;
-                    }
-                    // Filed (or duplicate of an already-filed command, which
-                    // never re-executes): the reply must bind the filed
-                    // generation and exact per-entry identity, or a delayed
-                    // callback never touches newer queue state. Queued
-                    // commands arriving during capture park the next batch;
-                    // only the dispatch path drains.
-                    if (
-                        (parsed as WorldQueueReply).gen !== filedGen ||
-                        (parsed as WorldQueueReply).gen !== state.boundGen ||
-                        (parsed as WorldQueueReply).client !== state.client ||
-                        (parsed as WorldQueueReply).clientCmd !== clientCmd
-                    ) {
-                        // Delayed or old-generation callback: never touches
-                        // newer queue state (no kick, no kill, no undecided).
-                        if (!pendingQueue.includes(entry)) {
-                            log("omnitiler:world:queue-stale recovery=on-next-event");
-                            return;
-                        }
-                        entry.filing = false;
-                        entry.filed = false;
-                        log("omnitiler:world:queue-stale recovery=on-next-event");
-                        if (entry.seal !== undefined) kickDeferred();
-                        return;
-                    }
-                    const acceptQueueAck = (): void => {
-                        entry.filing = false;
-                        entry.filed = true;
-                        undecidedClientCmds.add(clientCmd);
-                        kickAfterFile();
-                    };
-                    if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1" &&
-                        devFixtureControlsEnabled && devHoldNextQueueAck) {
-                        devHoldNextQueueAck = false;
-                        devHeldQueueAck = { entry, resume: acceptQueueAck };
-                        log(`omnitiler:world:trace ev=dev-hold-queue-ack state=held gen=${diagOpaqueId(filedGen)} clientCmd=${diagOpaqueId(clientCmd)}`);
-                        return;
-                    }
-                    acceptQueueAck();
-                },
-            );
-        } catch (error) {
-            void error;
-            qtimeoutCancel();
-            entry.filing = false;
-            entry.filed = false;
-            log("omnitiler:world:queue-transport recovery=on-next-event");
-            state.noteRejectedOrTransportError();
-            killPending("transport");
-            drainAfterFailure(false);
-            kickDeferred();
-            wakeFollowup();
-        }
-    };
-
     const dispatch = (isCatchup: boolean, crossing?: CrossingArrival): void => {
         void isCatchup;
         if (stopped || state.boundGen === null || discoverOutstanding) {
@@ -8422,23 +8337,69 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         } catch (error) {
             void error;
         }
-        const hasSeal = pendingQueue.some((entry) => entry.seal !== undefined);
+        const hasSeal = pendingInline.some((entry) => entry.seal !== undefined);
+        // Exact/definitive replay owns the wire before any fresh drain or
+        // batch: parkAmbiguousCapture/retryDefinitive already released the
+        // flight, and a drain left in `sending` must not fence its retry.
         if (captureReplay !== null) {
             const saved = captureReplay;
-            if (ownedSeal !== null || hasSeal) {
+            const replayBatch = flightBatches.get(saved.flight.source);
+            if (saved.exact ? (replayBatch !== undefined || hasSeal) : replayBatch !== undefined) {
+                // Exact replay re-sends identical admitted-check bytes and
+                // must not reprove. A definitive retry also reuses the
+                // frozen cut for ordinary bound busy/not-run; only a seal
+                // carrying active capacity proof debt is reproved here.
+                if (!saved.exact && replayBatch !== undefined && replayBatch.drain === null &&
+                    replayBatch.seal !== null && replayBatch.seal.proofOwed) {
+                    if (!proveCapacityTail(replayBatch.seal)) {
+                        captureReplay = null;
+                        flightBatches.delete(saved.flight.source);
+                        failInlineBatch(replayBatch, "replay-proof-unproven");
+                        return;
+                    }
+                    log(`omnitiler:world:inline-retry-proven seal=${replayBatch.seal.foreground}`);
+                }
                 const original = saved.flight;
                 const replay = state.beginReplayCapture(original.source, original.watermark, original.clientCmd,
                     original.closedToken, original.focusChangesCut, original.delivered, original.subjectGuard);
                 if (replay !== null) {
                     replay.gesture = original.gesture;
                     if (original.torn === true) replay.torn = true;
-                    transmitCapture(saved.envelope, replay, saved.headOp, saved.exact ? null : ownedSeal?.trace ?? null, saved.exact);
+                    transmitCapture(saved.envelope, replay, saved.headOp,
+                        saved.exact ? null : replayBatch?.seal?.trace ?? null, saved.exact);
                 }
                 return;
             }
             captureReplay = null;
         }
-        if (state.observationOnlyCatchup && ownedSeal === null && !hasSeal) {
+        const drain = queueFullDrain;
+        if (drain !== null) {
+            if (drain.phase === "owed") {
+                if (drain.blockedAt === state.currentInvalid) return;
+                const focusStart = state.focusChanges.mark();
+                presentationDispatchReady = false;
+                const drainObservation = captureForDispatch();
+                if (drainObservation === null) {
+                    log("omnitiler:world:observe-invalid recovery=on-next-event");
+                    return;
+                }
+                sendCapture(drainObservation, state.focusChanges.freeze(drainObservation, focusStart),
+                    null, [], null, crossing, drain);
+                return;
+            }
+            if (drain.phase === "sending" && state.inFlight === null) {
+                // No flight, replay or apply owns this drain. Retire it
+                // rather than mint another unproved drain capture.
+                resolveDrainUnapplied(drain, "drain-orphan");
+            }
+            // sending: the drain flight owns the wire until a replay or the
+            // matching reply resolves it; apply: the accepted reply's
+            // apply/durability resolution owns the resume.
+            return;
+        }
+        if (state.observationOnlyCatchup) {
+            // Catchup withholds every inline entry: positional outcomes from
+            // a commandless capture would be malformed.
             const focusStart = state.focusChanges.mark();
             presentationDispatchReady = false;
             const catchupObservation = captureForDispatch();
@@ -8446,23 +8407,41 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 log("omnitiler:world:observe-invalid recovery=on-next-event");
                 return;
             }
-            sendCapture(catchupObservation, state.focusChanges.freeze(catchupObservation, focusStart), null, [], undefined, 0, crossing);
+            sendCapture(catchupObservation, state.focusChanges.freeze(catchupObservation, focusStart), null, [], null, crossing);
             return;
         }
-        pumpQueueFiling();
-        if (state.inFlight !== null || discoverOutstanding || sealResetRequired) return;
-        const seal = ownedSeal ?? pendingQueue[0]?.seal;
-        const preview: QueuedIntent[] = [];
-        for (const entry of pendingQueue) {
-            if (entry.seal !== seal) break;
-            if (entry.filing || (!entry.filed && !sealQueueFull)) return;
-            if (!entry.filed) break;
-            preview.push(entry);
-        }
-        const clientCmds = preview.map((entry) => entry.clientCmd);
-        const headOp = preview[0]?.command.op ?? null;
-        if (seal !== undefined) {
-            sendCapture(null, state.focusChanges.cut(seal.prefix), headOp, clientCmds, seal);
+        const head = pendingInline[0];
+        if (head?.seal !== undefined) {
+            // Consecutive unsent presses sharing one seal ride together up
+            // to the broker's inline cap; later seals wait for their turn.
+            const seal = head.seal;
+            if (seal.proofOwed) {
+                // The first proof only opens the retry window; any signal
+                // between it and this send voids the cut. Reproving here
+                // (never on exact byte retransmission) is mandatory.
+                if (!proveCapacityTail(seal)) {
+                    if (seal.fullDrained) {
+                        log(`omnitiler:world:inline-retry-unproven seal=${seal.foreground} recovery=seal-reset`);
+                        resetIrrecoverableSeal();
+                    } else {
+                        dropSealIntents(seal, "retry-proof-unproven");
+                        if (pendingInline.length > 0) scheduleDrain();
+                    }
+                    return;
+                }
+                log(`omnitiler:world:inline-retry-proven seal=${seal.foreground}`);
+            }
+            const batch: InlineIntent[] = [];
+            for (const entry of pendingInline) {
+                if (entry.seal !== seal || entry.sent) break;
+                batch.push(entry);
+                if (batch.length >= MAX_INLINE_COMMANDS) break;
+            }
+            if (batch.length === 0) {
+                log("omnitiler:world:inline-batch-empty recovery=on-next-event");
+                return;
+            }
+            sendCapture(null, state.focusChanges.cut(seal.prefix), batch[0]?.command.op ?? null, batch, seal);
             return;
         }
         const focusStart = state.focusChanges.mark();
@@ -8472,12 +8451,19 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             log("omnitiler:world:observe-invalid recovery=on-next-event");
             return;
         }
-        if (preview.length === 0 && pendingQueue.length > 0) {
-            scheduleDrain();
-            return;
+        // Only an exactly contiguous unsent unsealed head rides this fresh
+        // observation, and only intents sharing its capacity-drain status:
+        // a post-drain u2 never merges into a still-held u1.
+        const drainedHead = head?.fullDrained === true;
+        const batch: InlineIntent[] = [];
+        for (const entry of pendingInline) {
+            if (entry.seal !== undefined || entry.sent ||
+                (entry.fullDrained === true) !== drainedHead) break;
+            batch.push(entry);
+            if (batch.length >= MAX_INLINE_COMMANDS) break;
         }
         const focusCut = state.focusChanges.freeze(observation, focusStart);
-        sendCapture(observation, focusCut, headOp, clientCmds, undefined, preview.length, crossing);
+        sendCapture(observation, focusCut, batch[0]?.command.op ?? null, batch, null, crossing);
         } finally {
             dispatchActive = false;
         }
@@ -8831,7 +8817,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 const arrival = win == null ? undefined : crossingArrivals.get(win);
                 if (arrival?.readyRef === null && !gestureActive() && provesCrossingArrival(ref, arrival)) {
                     arrival.readyRef = ref;
-                    if (ownedSeal === null && pendingQueue[0]?.seal === undefined) cancelScheduledDispatch();
+                    if (pendingInline.length === 0) cancelScheduledDispatch();
                 }
             }
             onNativeInvalidation();
@@ -9221,8 +9207,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             state.invalidate();
         },
         scheduleDispatch,
-        isWorldBusy: () => state.inFlight !== null || pendingQueue.length > 0 ||
-            captureReplay !== null || ownedSeal !== null || ownScopeDepth !== 0 || sealResetRequired,
+        isWorldBusy: () => state.inFlight !== null || pendingInline.length > 0 ||
+            captureReplay !== null || queueFullDrain !== null || ownScopeDepth !== 0 || sealResetRequired,
         pressIsCurrent,
         useSealedFloat: () => registeredPress !== null,
         isFloating: (win) => floatingIds.has(win),
@@ -9320,24 +9306,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 }
                 devSkipNextWorldReply = true;
                 log(`omnitiler:world:trace ev=dev-skip-world-reply state=armed gen=${diagOpaqueId(state.boundGen)}`);
-            });
-            tryRegisterDev("omnitiler-dev-hold-next-queue-ack", "Dev: Hold next queue ACK", () => {
-                if (stopped || devHeldQueueAck !== null) return;
-                devHoldNextQueueAck = true;
-                log(`omnitiler:world:trace ev=dev-hold-queue-ack state=armed gen=${diagOpaqueId(state.boundGen)}`);
-            });
-            tryRegisterDev("omnitiler-dev-release-queue-ack", "Dev: Release held queue ACK", () => {
-                if (stopped) return;
-                const held = devHeldQueueAck;
-                devHeldQueueAck = null;
-                if (held === null) {
-                    log(`omnitiler:world:trace ev=dev-hold-queue-ack state=release-empty gen=${diagOpaqueId(state.boundGen)}`);
-                    return;
-                }
-                const valid = held.entry.gen === state.boundGen && held.entry.filing && pendingQueue.includes(held.entry);
-                log(`omnitiler:world:trace ev=dev-hold-queue-ack state=${valid ? "released" : "release-stale"} ` +
-                    `gen=${diagOpaqueId(held.entry.gen)} clientCmd=${diagOpaqueId(held.entry.clientCmd)}`);
-                if (valid) held.resume();
             });
             tryRegisterDev("omnitiler-dev-hold-next-capture-ack", "Dev: Hold next capture ACK", () => {
                 if (stopped) {
@@ -9484,26 +9452,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 worldTraceProbes.get(state)?.stop();
                 worldTraceProbes.delete(state);
             }
-            // Teardown drops unsent queued intents: no post-stop dispatch
-            // may carry them, and later presses refuse on `stopped`.
-            pendingQueue.length = 0;
-            undecidedClientCmds.clear();
+            // Teardown drops unsent inline intents and any held drain: no
+            // post-stop dispatch may carry them, and later presses refuse
+            // on `stopped`.
+            pendingInline.length = 0;
+            queueFullDrain = null;
             flightBatches.clear();
-            ownedSeal = null;
+            intentPendingApply = null;
             captureReplay = null;
-            if (drainTimerCancel !== null) {
-                try {
-                    drainTimerCancel();
-                } catch (error) {
-                    void error;
-                }
-                drainTimerCancel = null;
-            }
-            try {
-                native.cancelPendingUnfloat();
-            } catch (error) {
-                void error;
-            }
+            cancelScheduledDrain();
             if (dispatchTimerCancel !== null) {
                 try {
                     dispatchTimerCancel();
@@ -9511,6 +9468,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     void error;
                 }
                 dispatchTimerCancel = null;
+            }
+            try {
+                native.cancelPendingUnfloat();
+            } catch (error) {
+                void error;
             }
             detachCursorMotion();
             for (const detach of detaches.splice(0)) {

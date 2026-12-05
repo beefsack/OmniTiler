@@ -8,9 +8,9 @@
 // STRICT V4 SYNTHETIC replies (hand-authored inline for mechanical apply
 // only and validated below through the real parseWorldReply; these bytes
 // are not real-core output): the handshake/settings bootstrap binds the
-// producer adapter lifetime, captures echo source correlation with an
-// independent broker obs, and the terminal result rides TakeCommandResult
-// requester-only.
+// producer adapter lifetime and captures echo source correlation with an
+// independent broker obs. These legs issue no commands, so captures carry
+// no inline batch and the reply needs no positional outcomes.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -148,18 +148,6 @@ function runTimers(timers: Array<{ delay: number; cb: () => void }>): void {
     }
 }
 
-// Terminal take collection: pending while no command drained (the capture
-// reply result lane stays null, requester-only via take).
-function answerTake(calls: Call[]): void {
-    const take = [...calls].reverse().find((c) => c.method === "TakeCommandResult");
-    if (take === undefined) {
-        return;
-    }
-    const takeBody = JSON.parse((take as Call).payload) as Record<string, unknown>;
-    const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-    (take as Call).callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-}
-
 function fusedWs(id: string, order: number): Record<string, unknown> {
     return { id, out: "out-1", bind: id, scope: { kind: "output", out: "out-1" }, order, mode: "tiled", exist: true, hold: "" };
 }
@@ -167,9 +155,8 @@ function fusedWs(id: string, order: number): Record<string, unknown> {
 function acceptedReply(gen: string, source: string, nativeInvalid: string, rev: string, extra: Record<string, unknown> = {}): string {
     // STRICT V4 SYNTHETIC accept (hand-authored inline, never real-core
     // output): the producer adapter lifetime, the serving generation, the
-    // capture source correlation, the native watermark, and an
-    // independent broker obs; the terminal result stays null (the take
-    // lane serves it requester-only).
+    // capture source correlation, the native watermark, and an independent
+    // broker obs.
     const text = JSON.stringify({
         v: 4, adapter: "test-adapter", gen, req: source, obs: rev, rev,
         ready: true, consumed: false,
@@ -231,17 +218,6 @@ function start(surface: object) {
         adapter: "test-adapter",
         callDbus: (_s, _p, _i, method, payload, callback) => {
             calls.push({ method, payload, callback });
-            if (method === "QueueWorldCommand") {
-                const queueBody = JSON.parse(payload) as Record<string, unknown>;
-                const queueGen = typeof queueBody["gen"] === "string" ? (queueBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "queued", gen: queueGen,
-                    client: queueBody["client"], clientCmd: queueBody["clientCmd"],
-                    globalCmd: String(calls.filter((q) => q.method === "QueueWorldCommand").length) }));
-            } else if (method === "TakeCommandResult") {
-                const takeBody = JSON.parse(payload) as Record<string, unknown>;
-                const takeGen = typeof takeBody["gen"] === "string" ? (takeBody["gen"] as string) : "gen-1";
-                callback(JSON.stringify({ v: 4, outcome: "pending", gen: takeGen }));
-            }
         },
         scheduleOnce: (delay, cb) => {
             timers.push({ delay, cb });
@@ -263,7 +239,7 @@ function start(surface: object) {
     const auto = calls.filter((c) => c.method === "DescribeWorld").pop();
     assert.ok(auto !== undefined, "expected DescribeWorld after settings accept");
     const autoBody = JSON.parse((auto as Call).payload) as Record<string, unknown>;
-    assert.equal(autoBody["command"], undefined, "captures never carry an inline command");
+    assert.equal(autoBody["inlineCommands"], undefined, "the idle capture carries no inline batch");
     assert.equal((autoBody["report"] as Record<string, unknown>)["command"], undefined, "inner reports never carry a command");
     return { handle: handle as NonNullable<typeof handle>, calls, timers, auto: auto as Call };
 }
@@ -306,7 +282,7 @@ describe("world overlay safety", () => {
 
     it("refuses geometry when fullscreen flips between observation and actuation", () => {
         const { surface, world } = makeSurface();
-        const { handle, calls, auto } = start(surface);
+        const { handle, auto } = start(surface);
         const body = JSON.parse(auto.payload) as Record<string, unknown>;
         // Native flip after the observation was captured, before the reply
         // applies: the setter must fail closed.
@@ -314,7 +290,6 @@ describe("world overlay safety", () => {
         auto.callback(acceptedReply("gen-1", body["source"] as string, body["nativeInvalid"] as string, "1", {
             windows: [winRow("win-tiled", "ws-1", [10, 10, 300, 300])],
         }));
-        answerTake(calls);
         assert.equal(world.geometryWrites.length, 0, "flipped overlay takes no frame write");
         handle.stop();
     });
@@ -596,12 +571,11 @@ describe("world overlay safety", () => {
     it("still applies automatic focus onto a tiled row", () => {
         const { surface, world } = makeSurface();
         world.activeWindow = world.wins[1] as unknown;
-        const { handle, calls, auto } = start(surface);
+        const { handle, auto } = start(surface);
         const body = JSON.parse(auto.payload) as Record<string, unknown>;
         auto.callback(acceptedReply("gen-1", body["source"] as string, body["nativeInvalid"] as string, "1", {
             focusRequest: focusReqRow("focus-2", "win-tiled"),
         }));
-        answerTake(calls);
         assert.equal(
             ((world.activeWindow as unknown as { internalId: string }).internalId),
             "win-tiled",

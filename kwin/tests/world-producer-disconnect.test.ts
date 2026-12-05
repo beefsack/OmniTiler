@@ -26,11 +26,13 @@ import { describe, it } from "node:test";
 import {
     appliedMatchesReply,
     deskById,
+    inlineCommandRecords,
+    inlineCommandTotal,
     discover,
     frameOf,
+    inlineReadys,
     lastDescribeReply,
     makeHarness,
-    takeReadys,
     winById,
     type Harness,
 } from "./world-producer-harness";
@@ -196,8 +198,8 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             // Presentation set exact: the pager carries the full roster.
             assert.deepEqual(pagerWins(reply), ["win-a", "win-b", "win-c", "win-d"], "pager carries the full roster");
             // Displacement uses the native apply lane, never the command lane.
-            assert.equal(h.calls.filter((call) => call.method === "QueueWorldCommand").length, 0, "displacement files no command");
-            assert.equal(takeReadys(h).length, 0, "displacement settles no takes");
+            assert.equal(inlineCommandTotal(h), 0, "displacement sends no inline command");
+            assert.equal(inlineReadys(h).length, 0, "displacement settles no inline outcomes");
             assert.equal("result" in reply, false, "actuator lane omits result");
             // Settled quiescence leaks nothing: no in-flight transfer and no
             // outstanding creation desire ride the publication.
@@ -237,8 +239,8 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             assert.equal(h.focused.length, focusedBefore, "no focus replay on settled observation");
             assert.deepEqual((h.workspace["desktops"] as Array<{ id: string }>).map((d) => d.id), order,
                 "no roster mutation on settled observation");
-            assert.equal(h.calls.filter((call) => call.method === "QueueWorldCommand").length, 0);
-            assert.equal(takeReadys(h).length, 0);
+            assert.equal(inlineCommandTotal(h), 0, "displacement sends no inline command");
+            assert.equal(inlineReadys(h).length, 0);
         } finally {
             await h.stop();
         }
@@ -343,9 +345,9 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             assert.ok(outputs.some((o) => o["out"] === "out-right2"), "returned output publishes a row");
             // Presentation set exact: the pager carries the full roster.
             assert.deepEqual(pagerWins(reply), ["win-a", "win-b", "win-c", "win-d"], "pager carries the full roster");
-            // Commandless return: no queue filing, no take, null result.
-            assert.equal(h.calls.filter((call) => call.method === "QueueWorldCommand").length, 0, "return files no command");
-            assert.equal(takeReadys(h).length, 0, "return settles no takes");
+            // Commandless return: no inline command, no outcome, null result.
+            assert.equal(inlineCommandTotal(h), 0, "return sends no inline command");
+            assert.equal(inlineReadys(h).length, 0, "return settles no inline outcomes");
             assert.equal("result" in reply, false, "actuator lane omits result");
             // The adapter drives exactly the home move and nothing else:
             // one cross-output send per displaced window, no echo re-home,
@@ -507,19 +509,20 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             assert.equal(typeof second, "string", "reshaped ring holds a second real cell");
             h.activeScreen = { name: "out-left" };
             h.handle.requestWorkspaceSelect(2);
-            // The drain dispatch gates on the async Queue filing ack, which
-            // quiescent settle() never waits for: flush() bounds that wait,
-            // then settle() quiesces the follow-up round-trips.
+            // The numbered select parks until its capture dispatches with
+            // the inline command; flush() bounds the debounce, then
+            // settle() quiesces the applied follow-up.
             await h.flush();
             h.runTimers();
             await h.settle();
-            assert.equal(h.commandPayloads("select-numbered").length, 1, "selection files exactly once");
+            const selectCommands = inlineCommandRecords(h, "select-numbered");
+            assert.equal(selectCommands.length, 1, "selection sends exactly one inline command");
             const currentFor = h.workspace["currentDesktopForScreen"] as (screen: { name: string }) => { id: string };
             const selected = lastDescribeReply(h);
             const selectedOutput = (selected["outputs"] as Array<Record<string, unknown>>)
                 .find((row) => row["out"] === "out-left");
             assert.equal(selectedOutput?.["view"], second, `numbered selection shows the original second logical cell: ${JSON.stringify({
-                plan: selected["rosterPlan"], transfers: selected["transfers"], take: takeReadys(h), writes: h.viewWrites,
+                plan: selected["rosterPlan"], transfers: selected["transfers"], take: inlineReadys(h), writes: h.viewWrites,
                 activity: h.logs.slice(-20),
             })}`);
             const selectedSlot = (selected["workspaces"] as Array<Record<string, unknown>>)
@@ -530,9 +533,14 @@ describe("world genuine-producer output disconnect and return journeys", () => {
                 selectedSlot,
                 "numbered select lands on the live ring's second cell",
             );
-            const selectTakes = takeReadys(h);
-            assert.equal(selectTakes.length, 1, "selection settles its own take");
-            assert.equal(selectTakes[0]?.["globalCmd"], "1", "selection take rides sequence 1");
+            const selectTakes = inlineReadys(h);
+            assert.equal(selectTakes.length, 1, "selection settles its own inline outcome");
+            assert.deepEqual(
+                [selectTakes[0]?.["capture"], selectTakes[0]?.["position"]],
+                [selectCommands[0]?.index, selectCommands[0]?.position],
+                "selection outcome is positional on the capture that carried the command",
+            );
+            assert.equal(selectCommands[0]?.position, 0, "selection is the first inline command in its capture");
             appliedMatchesReply(h, lastDescribeReply(h));
             // L2 focus: the user selects T3. Native activation through the
             // supported workspace signal, read back below.
@@ -547,11 +555,17 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             await h.flush();
             h.runTimers();
             await h.settle();
-            assert.equal(h.commandPayloads("send-numbered").length, 1, "send files exactly once");
-            const sendTakes = takeReadys(h);
-            assert.equal(sendTakes.length, 2, "send settles its own take after the selection take");
-            assert.equal(sendTakes[1]?.["globalCmd"], "2", "send take rides sequence 2");
-            assert.equal(sendTakes[1]?.["result"], null, "send take resolves null");
+            const sendCommands = inlineCommandRecords(h, "send-numbered");
+            assert.equal(sendCommands.length, 1, "send sends exactly one inline command");
+            const sendTakes = inlineReadys(h);
+            assert.equal(sendTakes.length, 2, "send settles its own inline outcome after the selection outcome");
+            assert.deepEqual(
+                [sendTakes[1]?.["capture"], sendTakes[1]?.["position"]],
+                [sendCommands[0]?.index, sendCommands[0]?.position],
+                "send outcome is positional on the capture that carried the command",
+            );
+            assert.equal(sendCommands[0]?.position, 0, "send is the first inline command in its capture");
+            assert.equal(sendTakes[1]?.["result"], null, "send outcome resolves null");
             const destination = rowByWin(removedReply, "win-a")["ws"];
             const sentReply = lastDescribeReply(h);
             const destinationSlot = (sentReply["workspaces"] as Array<Record<string, unknown>>)
