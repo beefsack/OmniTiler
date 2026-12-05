@@ -656,13 +656,12 @@ enum WaitRead {
 /// `transport::read_bounded_line` loops on `fill_buf` with whatever timeout
 /// the socket currently carries, so a peer trickling one byte at a time
 /// without a newline resets the per-syscall timeout forever and defeats an
-/// outer deadline. This reader instead recomputes the remaining duration from
-/// the absolute deadline before each blocking `read` and applies it as the
-/// socket read timeout, then blocks. No sleep/poll loop: each iteration
-/// either returns a complete frame or blocks in exactly one `read` with the
-/// remaining duration. Buffered partial bytes and the 1 MiB frame cap are
-/// preserved with the same semantics as the transport reader (the cap covers
-/// the frame including its newline; oversize callers must close).
+/// outer deadline. This reader instead recomputes the remaining duration
+/// before each read. On macOS it blocks on socket readability, including
+/// peer closure; elsewhere on Unix it applies a per-read socket timeout.
+/// Buffered partial bytes and the 1 MiB frame cap are preserved with the
+/// same semantics as the transport reader (the cap covers the frame
+/// including its newline; oversize callers must close).
 #[cfg(unix)]
 struct DeadlineReader {
     stream: std::os::unix::net::UnixStream,
@@ -710,6 +709,25 @@ impl DeadlineReader {
             if remaining.is_zero() {
                 return WaitRead::Timeout;
             }
+            #[cfg(target_os = "macos")]
+            {
+                use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                // Darwin rejects setting SO_RCVTIMEO after peer shutdown,
+                // even when the socket still holds the peer's final reply.
+                // Wait for data or hangup without changing socket options.
+                // Darwin's poll accepts a signed millisecond count.
+                let remaining = remaining.min(std::time::Duration::from_millis(i32::MAX as u64));
+                let timeout = Timespec::try_from(remaining).expect("bounded poll timeout");
+                let mut fds = [PollFd::new(&self.stream, PollFlags::IN)];
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                    Ok(_) => {}
+                    Err(e) => {
+                        return WaitRead::Err(crate::transport::FrameError::Io(e.to_string()));
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Err(e) = self.stream.set_read_timeout(Some(remaining)) {
                 return WaitRead::Err(crate::transport::FrameError::Io(e.to_string()));
             }
@@ -817,16 +835,12 @@ fn write_line_deadline(
 /// expected ids, then consume replies/events until the latest observations
 /// match or one absolute deadline expires.
 ///
-/// No polling: the deadline is a single monotonic `Instant` for the whole
-/// wait. Reads go through a deadline-aware reader that recomputes the
-/// remaining duration before each blocking `read`, so a chatty stream of
-/// partial frames, coalesced lines, or unrelated events cannot reset the
-/// deadline; each iteration either returns a complete frame or blocks once
-/// with the remaining duration. Writes go through a deadline-aware inner
-/// write loop that re-applies the remaining duration before each partial
-/// `write`, so a slow-draining peer cannot reset the deadline either. The
-/// deadline exists because hosts may clamp/ignore requests or withhold
-/// state, so scripts must not hang.
+/// The deadline is a single monotonic `Instant` for the whole wait. Reads
+/// block on socket data with the remaining duration, so partial frames,
+/// coalesced lines, and unrelated events cannot reset the deadline. Writes
+/// go through a deadline-aware loop that re-applies the remaining duration
+/// before each partial write, so a slow-draining peer cannot reset it either.
+/// The deadline exists because hosts may clamp or withhold state.
 #[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 pub fn send_wait(
@@ -1492,6 +1506,20 @@ mod tests {
         let client = crate::transport::connect(&socket).expect("connect");
         let accepted = server.join().expect("accept thread");
         (client, accepted, dir, socket)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_drains_reply_after_peer_close() {
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let reply = r#"{"v":1,"request_id":"last","ok":true}"#;
+        crate::transport::write_line(&mut server, reply).expect("write final reply");
+        drop(server);
+
+        let mut reader = DeadlineReader::new(client);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(matches!(reader.read_frame(deadline), WaitRead::Line(line) if line == reply));
+        assert!(matches!(reader.read_frame(deadline), WaitRead::Eof));
     }
 
     /// Event-before-reply over a real socket: the mock server emits the

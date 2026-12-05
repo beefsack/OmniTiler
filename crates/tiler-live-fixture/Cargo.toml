@@ -34,6 +34,7 @@ rustix = { version = "1", default-features = true, features = ["process"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
+rustix = { version = "1", features = ["event"] }
 
 # Windows transport and the single approved Windows FFI root
 # (src/pipe_win.rs): popular maintained tokio pipe API plus the reviewed
