@@ -586,10 +586,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         started: boolean;
         // One inline-free drain was already spent proving no admission on a
         // full broker queue; a second refusal drops this segment instead of
-        // ping-ponging. proofOwed is separate: every fresh send after a
-        // capacity drain or an ordinary catchup that advanced the broker
-        // watermark floor must reprove the cut until the seal's work is
-        // settled. Exact byte retransmission is not a fresh send.
+        // ping-ponging. proofOwed is separate: every fresh send after any
+        // accepted capture that advanced the broker watermark floor must
+        // reprove the cut until the seal's work is settled. Exact byte
+        // retransmission is not a fresh send.
         fullDrained: boolean;
         proofOwed: boolean;
     };
@@ -4720,7 +4720,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // replacement; the successful rediscovery re-seeds it. Callers
     // rediscover (or continue, for discovery itself).
     const dropDeadGenerationIntents = (): void => {
-        const dropped = pendingInline.length + (queueFullDrain?.intents.length ?? 0);
+        // The held drain intents already belong to pendingInline.
+        const dropped = pendingInline.length;
         pendingInline.length = 0;
         queueFullDrain = null;
         cancelScheduledDrain();
@@ -7003,8 +7004,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     };
 
     // A held sealed cut may be resent only after a new complete observation
-    // proves this exact subject/selector roster: a capacity-drain continuation
-    // and an ordinary catchup that advanced the broker floor share that rule.
+    // proves this exact subject/selector roster; any accepted capture that
+    // advanced the broker floor voids the frozen cut under that rule.
     const sealSubject = (observation: WorldObservation): string | null => {
         if (observation.localInvalidWatermark === null || !observation.complete || !observation.foregroundKnown ||
             observation.topology.some((view) => !view.complete)) return null;
@@ -7019,8 +7020,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
 
     // Prove the press-time subject/selector cut still matches a fresh
     // complete observation before a fresh send at the current fence. Any
-    // capacity drain or ordinary catchup that advanced the broker's native
-    // watermark floor voids the frozen cut's original binding.
+    // accepted capture that advanced the broker's native watermark floor
+    // voids the frozen cut's original binding.
     const proveSealContinuity = (seal: Seal): boolean => {
         if (seal.subject === null || !subjectSignalsCovered || seal.prefix.interrupted || subjectGuard !== seal.guard ||
             state.focusChanges.mark() !== seal.prefix.through) return false;
@@ -7118,6 +7119,21 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         if (count > 0) log(`omnitiler:world:inline-dropped reason=${reason} seal=${seal.foreground} count=${count}`);
     };
 
+    // A sealed cut the broker provably never admitted drops alone, never
+    // rotating the generation. Every later held seal's frozen cut was formed
+    // behind the dropped one, so it owes a fresh subject proof before send.
+    const oweHeldSealProofs = (): void => {
+        for (const entry of pendingInline) {
+            if (entry.seal !== undefined) entry.seal.proofOwed = true;
+        }
+    };
+
+    const dropSealAlone = (seal: Seal, reason: string): void => {
+        dropSealIntents(seal, reason);
+        oweHeldSealProofs();
+        if (pendingInline.length > 0) scheduleDrain();
+    };
+
     const sendCapture = (
         observation: WorldObservation | null, focusChangesCut: FocusChangesCut, headOp: string | null,
         batch: InlineIntent[], seal: Seal | null = null, crossing?: CrossingArrival,
@@ -7130,8 +7146,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         if (inner === null || frozen === null) {
             log("omnitiler:world:report-invalid op=observe reason=encode-failed");
             if (seal !== null) {
-                dropSealIntents(seal, "report-invalid");
-            } else if (drain !== null) {
+                dropSealAlone(seal, "report-invalid");
+                return false;
+            }
+            if (drain !== null) {
                 drain.blockedAt = state.currentInvalid;
                 return false;
             }
@@ -7142,7 +7160,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const seq = mintSourceSeq();
         if (seq === null) {
             log("omnitiler:world:command-refused op=observe reason=seq-exhausted");
-            if (seal !== null) resetIrrecoverableSeal();
+            if (seal !== null) dropSealAlone(seal, "seq-exhausted");
             else if (drain !== null) resolveDrainUnapplied(drain, "seq-exhausted");
             return false;
         }
@@ -7152,7 +7170,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             return false;
         }
         // A continuity proof licenses a new broker binding, not a new
-        // press report. The broker has already seen the drain or catchup
+        // press report. The broker has already seen the accepted capture
         // watermark that voided the frozen cut.
         const watermark = seal === null || seal.proofOwed ? state.currentInvalid : seal.watermark;
         let inline = batch.length > 0 ? JSON.stringify(batch.map((entry) => entry.command)) : null;
@@ -7165,7 +7183,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             )) <= WORLD_MAX_REQUEST_BYTES;
             if (seal !== null || batch.length <= 1) {
                 log("omnitiler:world:request-oversize recovery=on-next-event");
-                if (seal !== null) { resetIrrecoverableSeal(); return false; }
+                if (seal !== null) { dropSealAlone(seal, "oversize"); return false; }
                 if (drain !== null) { drain.blockedAt = state.currentInvalid; return false; }
                 dropIntents(batch, "oversize");
                 state.dirty = true;
@@ -7194,19 +7212,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const closedToken = seal === null
             ? closeTracker.freezeToken(boundGen, source, observation?.closed ?? [])
             : { ...seal.closed, source };
-        // beginCapture clears the observation-only marker. Remember the
-        // ordinary catchup on its flight so a ready acceptance can correlate
-        // the broker watermark floor it advances; capacity drains and inline
-        // sends are never ordinary catchups.
-        const ordinaryCatchup = seal === null && batch.length === 0 && drain === null &&
-            state.observationOnlyCatchup;
         const flight = state.beginCapture(source, batch[0]?.clientCmd ?? null, closedToken, focusChangesCut,
             watermark, frozen.delivered, seal?.guard ?? null);
         if (flight === null) {
             if (drain !== null) drain.phase = "owed";
             return false;
         }
-        if (ordinaryCatchup) flight.ordinaryCatchup = true;
         // A rebinding does not make historical native facts safe to apply.
         if (seal !== null && (seal.torn || watermark !== seal.watermark)) flight.torn = true;
         if (seal !== null) seal.started = true;
@@ -7497,10 +7508,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         drain.flightSource = null;
         if (stopped) return;
         if (drain.seal !== null) {
-            // The accepted drain's state-changing write did not land, so the
-            // pre-drain subject no longer proves the held sealed cut.
-            log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=seal-reset`);
-            resetIrrecoverableSeal();
+            // The refused press cut was never admitted: queue-full refused
+            // the whole capture and this drain never applied it. The held
+            // cut drops alone; later cuts owe a fresh proof before send.
+            log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=seal-drop`);
+            dropSealAlone(drain.seal, `drain-unapplied-${reason}`);
             return;
         }
         for (const intent of drain.intents) intent.sent = false;
@@ -7522,14 +7534,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         for (const seal of seals) {
             if (!proveSealContinuity(seal)) {
                 if (seal === drain.seal) {
-                    // The refused press cut itself can no longer be proven:
-                    // irrecoverable un-admitted sealed work, generation reset.
-                    log(`omnitiler:world:inline-drain-unproven seal=${seal.foreground} recovery=seal-reset`);
-                    resetIrrecoverableSeal();
-                    return;
+                    // The refused press cut can no longer be proven, but the
+                    // broker definitively refused its capture: drop it alone
+                    // and keep checking every later held cut.
+                    log(`omnitiler:world:inline-drain-unproven seal=${seal.foreground} recovery=seal-drop`);
+                    dropSealAlone(seal, "drain-unproven");
+                    continue;
                 }
                 // A later unsent seal's own cut is unproven; drop only it.
-                dropSealIntents(seal, "drain-tail-unproven");
+                dropSealAlone(seal, "drain-tail-unproven");
                 continue;
             }
             seal.proofOwed = true;
@@ -7544,20 +7557,34 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         if (pendingInline.length > 0) scheduleDrain();
     };
 
-    const failInlineBatch = (batch: FlightBatch, reason: string): void => {
+    const dropInlineBatch = (batch: FlightBatch, reason: string): void => {
         if (batch.drain !== null) {
             resolveDrainUnapplied(batch.drain, reason);
             return;
         }
         if (batch.seal !== null) {
-            log(`omnitiler:world:inline-batch-failed reason=${reason} recovery=seal-reset`);
-            resetIrrecoverableSeal();
+            log(`omnitiler:world:inline-batch-failed reason=${reason} recovery=seal-drop`);
+            dropSealAlone(batch.seal, reason);
             return;
         }
         // An unsealed batch's failure never poisons a later sealed press:
         // retire only this batch and leave later intents to their own proof.
         dropIntents(batch.intents, reason);
         if (pendingInline.length > 0) scheduleDrain();
+    };
+
+    const failAmbiguousInlineBatch = (batch: FlightBatch, reason: string): void => {
+        const seal = batch.seal ?? batch.drain?.seal ?? null;
+        if (seal !== null) {
+            // A sealed context may already have had broker actions filed:
+            // keep the generation reset.
+            log(`omnitiler:world:inline-batch-failed reason=${reason} recovery=seal-reset`);
+            resetIrrecoverableSeal();
+            return;
+        }
+        // An unsealed ambiguity never poisons a later sealed press: retire
+        // only this batch (or drain) and leave later intents to their proof.
+        dropInlineBatch(batch, reason);
     };
 
     const parkAmbiguousCapture = (envelope: string, flight: CaptureFlight, headOp: string | null): boolean => {
@@ -7570,7 +7597,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             state.releaseFlight(flight.source);
             if (batch !== undefined) {
                 flightBatches.delete(flight.source);
-                failInlineBatch(batch, "exact-replay-exhausted");
+                failAmbiguousInlineBatch(batch, "exact-replay-exhausted");
             } else {
                 log("omnitiler:world:inline-replay-exhausted recovery=seal-reset");
                 resetIrrecoverableSeal();
@@ -7587,6 +7614,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
 
     const retryDefinitive = (flight: CaptureFlight, batch: FlightBatch, headOp: string | null): boolean => {
         if (state.inFlight !== flight) return false;
+        // Every caller reached here on a bound definitive not-run response
+        // for this attempt (busy, unavailable or pre-ready all-not-run).
         const gen = state.boundGen;
         const seq = mintSourceSeq();
         if (gen !== null && seq !== null && batch.definitiveAttempts < MAX_INLINE_DEFINITIVE_RETRIES) {
@@ -7610,7 +7639,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         flightBatches.delete(flight.source);
         state.releaseFlight(flight.source);
         captureReplay = null;
-        failInlineBatch(batch, "definitive-retry-exhausted");
+        dropInlineBatch(batch, "definitive-retry-exhausted");
         return true;
     };
 
@@ -7624,6 +7653,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const batch = flightBatches.get(flight.source);
         const bound = rejection.source === flight.source && rejection.nativeInvalid === flight.watermark &&
             rejection.gen === state.boundGen;
+        // An auth refusal is definitive on a fresh attempt (the planner
+        // produces it before dispatch), but an exact replay of an older
+        // attempt may already have been admitted.
+        const exactReplayAmbiguity = captureReplay !== null && captureReplay.exact &&
+            captureReplay.flight.source === flight.source;
+        const settleAuth = (target: FlightBatch, reason: string): void => {
+            if (exactReplayAmbiguity) failAmbiguousInlineBatch(target, `${reason}-ambiguous`);
+            else dropInlineBatch(target, reason);
+        };
         if (rejection.kind === "generation-mismatch") {
             lastResolvedCaptureSource = flight.source;
             dropDeadGenerationIntents();
@@ -7642,16 +7680,14 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 // An unbound/mismatched refusal proves nothing about inline
                 // outcomes: replay the exact bytes under a strict rebind,
                 // bounded by the shared replay budget.
-                if (parkAmbiguousCapture(envelope, flight, headOp)) return true;
-                flightBatches.delete(flight.source);
-                state.releaseFlight(flight.source);
+                parkAmbiguousCapture(envelope, flight, headOp);
                 return true;
             }
             if (batch !== undefined) {
                 flightBatches.delete(flight.source);
                 state.releaseFlight(flight.source);
                 captureReplay = null;
-                failInlineBatch(batch, "unbound-auth-rejection");
+                settleAuth(batch, "unbound-auth-rejection");
                 return true;
             }
             // A mismatched commandless refusal proves nothing about any
@@ -7706,8 +7742,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (alreadyDrained) {
                 // One drain per held segment. A second refusal is definitive:
                 // drop the segment, never drain or reset again.
-                if (batch.seal !== null) dropSealIntents(batch.seal, "queue-full-second");
-                else dropIntents(batch.intents, "queue-full-second");
+                if (batch.seal !== null) {
+                    dropSealAlone(batch.seal, "queue-full-second");
+                    return true;
+                }
+                dropIntents(batch.intents, "queue-full-second");
                 if (pendingInline.length > 0) scheduleDrain();
                 return true;
             }
@@ -7735,25 +7774,35 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             rejection.kind === "namespace-unavailable") {
             flightBatches.delete(flight.source);
             state.releaseFlight(flight.source);
-            log(`omnitiler:world:rejected-auth kind=${token(rejection.kind)} recovery=fail-closed`);
-            failInlineBatch(batch, `rejected-${rejection.kind}`);
+            log(`omnitiler:world:rejected-auth kind=${token(rejection.kind)} ` +
+                `recovery=${exactReplayAmbiguity ? "seal-reset" : "fail-closed"}`);
+            settleAuth(batch, `rejected-${rejection.kind}`);
             return true;
         }
         // Any other refusal is definitive no-admit for this exact batch:
         // drop it (sealed cuts included) without rotating the generation.
         flightBatches.delete(flight.source);
         state.releaseFlight(flight.source);
+        if (exactReplayAmbiguity &&
+            (rejection.kind === "stale-source" || rejection.kind === "stale-watermark")) {
+            // The broker forgot the source before this exact replay, so the
+            // older attempt is still possibly admitted.
+            failAmbiguousInlineBatch(batch, `rejected-${rejection.kind}-after-eviction`);
+            return true;
+        }
+        const effectiveSeal = batch.seal ?? batch.drain?.seal ?? null;
+        if (rejection.kind === "source-reused" && effectiveSeal !== null) {
+            // A reused source may already have had broker actions filed:
+            // this sealed context is not provably un-admitted.
+            log("omnitiler:world:sealed-source-reused recovery=seal-reset");
+            resetIrrecoverableSeal();
+            return true;
+        }
         log(`omnitiler:world:rejected kind=${token(rejection.kind)} msg=${token(rejection.message)} recovery=inline-drop`);
         if (batch.drain !== null) {
             resolveDrainUnapplied(batch.drain, "drain-rejected");
         } else if (batch.seal !== null) {
-            if (rejection.kind === "source-reused") {
-                log("omnitiler:world:sealed-source-reused recovery=seal-reset");
-                resetIrrecoverableSeal();
-                return true;
-            }
-            dropSealIntents(batch.seal, "rejected");
-            scheduleDrain();
+            dropSealAlone(batch.seal, "rejected");
         } else {
             dropIntents(batch.intents, "rejected");
             if (pendingInline.length > 0) scheduleDrain();
@@ -7920,22 +7969,14 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 // A pre-ready shape mismatch may still have
                                 // been admitted: replay the exact bytes under
                                 // the shared bounded budget before failing.
-                                if (parkAmbiguousCapture(envelope, flight, headOp)) return;
-                                flightBatches.delete(flight.source);
-                                state.releaseFlight(flight.source);
-                                captureReplay = null;
-                                failInlineBatch(batch, "pre-ready-inline-mismatch");
+                                parkAmbiguousCapture(envelope, flight, headOp);
                                 return;
                             }
                         } else if (!exactOutcomes) {
                             // Wrong count/shape or a not-run outcome can be
                             // post-admission; exact replay is bounded and
                             // preserves the wire/metadata before fail-closed.
-                            if (parkAmbiguousCapture(envelope, flight, headOp)) return;
-                            flightBatches.delete(flight.source);
-                            state.releaseFlight(flight.source);
-                            captureReplay = null;
-                            failInlineBatch(batch, "inline-results-mismatch");
+                            parkAmbiguousCapture(envelope, flight, headOp);
                             return;
                         }
                     } else if (parsed.inlineResults !== undefined) {
@@ -7998,27 +8039,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             return;
                         }
                         if (batch !== undefined) {
-                            // No matching admission evidence: the reply may
-                            // still be a post-admission duplicate or shape
-                            // mismatch. Bound the exact replay before any
-                            // contingent settlement.
-                            if (parkAmbiguousCapture(envelope, flight, headOp)) return;
-                            captureReplay = null;
-                            flightBatches.delete(flight.source);
-                            if (batch.drain !== null) {
-                                resolveDrainUnapplied(batch.drain, "accept-not-applied");
-                            } else if (batch.seal !== null) {
-                                resetIrrecoverableSeal();
-                                return;
-                            } else {
-                                dropIntents(batch.intents, "accept-not-applied");
-                            }
-                        } else {
-                            // A commandless stale reply proves nothing about
-                            // any unsent sealed tail: release without reset.
-                            state.releaseFlight(flight.source);
-                            captureReplay = null;
+                            // A batch-bearing ambiguity must reach exact
+                            // replay; park owns its bounded outcome.
+                            parkAmbiguousCapture(envelope, flight, headOp);
+                            return;
                         }
+                        // A commandless stale reply proves nothing about any
+                        // unsent sealed tail: release without reset.
+                        state.releaseFlight(flight.source);
+                        captureReplay = null;
                         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                             worldTraceProbes.get(state)?.noteReplySkipped("accept", parsed.gen, parsed.req, parsed.rev, parsed.obs, verdict.reason);
                         }
@@ -8117,18 +8146,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 seal.closed = { ...seal.closed, closed: seal.closed.closed.filter((id) => !closedIds.has(id)) };
                             }
                             if (seal.trace !== null) seal.trace.closed = seal.closed.closed;
-                        }
-                        if (flight.ordinaryCatchup === true) {
-                            // This applied commandless catchup advanced the
-                            // broker's per-adapter native watermark floor to
-                            // the watermark it carried. A held press frozen
-                            // below that floor would be refused as stale on
-                            // its fresh send, so arm the same continuity proof
-                            // a capacity-drain resume arms. Pre-ready replies
-                            // never reach this applied path.
-                            for (const seal of parkedSeals) {
-                                if (compareU64(flight.watermark, seal.watermark) > 0) seal.proofOwed = true;
-                            }
+                            // Any ready acceptance binds the broker's watermark floor.
+                            // Reprove older held cuts before a fresh send.
+                            if (compareU64(flight.watermark, seal.watermark) > 0) seal.proofOwed = true;
                         }
                         scheduleDrain();
                     }
@@ -8200,6 +8220,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                     `rect=${skippedPreview.rect.join(",")} win=${diagOpaqueId(skippedPreview.win)}`,
                                 );
                             }
+                            if (batch?.drain != null) resolveDrainUnapplied(batch.drain, "dev-skip-preview-reply");
                         }
                         // Retained desire durability: an accepted but
                         // superseded reply still replaces the latest desired
@@ -8380,7 +8401,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     if (!proveSealContinuity(replayBatch.seal)) {
                         captureReplay = null;
                         flightBatches.delete(saved.flight.source);
-                        failInlineBatch(replayBatch, "replay-proof-unproven");
+                        dropInlineBatch(replayBatch, "replay-proof-unproven");
                         return;
                     }
                     log(`omnitiler:world:inline-retry-proven seal=${replayBatch.seal.foreground}`);
@@ -8391,10 +8412,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 if (replay !== null) {
                     replay.gesture = original.gesture;
                     if (original.torn === true) replay.torn = true;
-                    // A parked ordinary catchup keeps its correlation across
-                    // the exact byte replay: its acceptance can still advance
-                    // the broker floor above a held seal's frozen watermark.
-                    if (original.ordinaryCatchup === true) replay.ordinaryCatchup = true;
                     transmitCapture(saved.envelope, replay, saved.headOp,
                         saved.exact ? null : replayBatch?.seal?.trace ?? null, saved.exact);
                 }
@@ -8450,13 +8467,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 // between it and this send voids the cut. Reproving here
                 // (never on exact byte retransmission) is mandatory.
                 if (!proveSealContinuity(seal)) {
-                    if (seal.fullDrained) {
-                        log(`omnitiler:world:inline-retry-unproven seal=${seal.foreground} recovery=seal-reset`);
-                        resetIrrecoverableSeal();
-                    } else {
-                        dropSealIntents(seal, "retry-proof-unproven");
-                        if (pendingInline.length > 0) scheduleDrain();
-                    }
+                    // This cut's fresh send was never admitted (the held
+                    // segment came from a definitive refusal or an unsent
+                    // catchup-parked press): drop it alone, keep the
+                    // generation, and let later seals reprove in turn.
+                    log(`omnitiler:world:inline-retry-unproven seal=${seal.foreground} recovery=seal-drop`);
+                    dropSealAlone(seal, "retry-proof-unproven");
                     return;
                 }
                 log(`omnitiler:world:inline-retry-proven seal=${seal.foreground}`);

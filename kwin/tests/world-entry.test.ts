@@ -6312,6 +6312,29 @@ describe("world entry inline recovery regressions", () => {
         h.handle?.stop();
     });
 
+    it("drops unique pending entries including the held drain head on generation mismatch", () => {
+        const h = makeHarness();
+        discover(h);
+        h.handle?.requestFocus("left");
+        rejectBound(h, "queue-full");
+        h.runTimers();
+        assert.equal(requestOf(h)["inlineCommands"], undefined, "the held head drains inline-free");
+        const dispatched = count(h);
+        h.handle?.requestFocus("right");
+        assert.equal(count(h), dispatched, "the parked tail waits behind the drain");
+        h.lastCall("WaitWorldWake").callback(JSON.stringify({
+            v: 4, outcome: "rejected", kind: "generation-mismatch", message: "stale",
+            gen: "gen-2", source: "", nativeInvalid: "0", clock: "1",
+            gestureAssoc: null, gestureSettledAssoc: null,
+        }));
+        assert.deepEqual(
+            h.logs.filter((l) => l.includes("inline-dropped reason=generation-mismatch")),
+            ["omnitiler:world:inline-dropped reason=generation-mismatch depth=2"],
+            "the held drain head and the parked tail count once each",
+        );
+        h.handle?.stop();
+    });
+
     it("survives a second queue-full without dropping the during-drain press", () => {
         const h = makeHarness();
         discover(h);
@@ -6410,7 +6433,7 @@ describe("world entry inline recovery regressions", () => {
         h.handle?.stop();
     });
 
-    it("reproves a sealed queue-full resume when continuity moved before the 0 ms retry", () => {
+    it("drops each unprovable held cut alone when continuity moved before the 0 ms retry", () => {
         const h = makeHarness();
         discover(h);
         const left = h.shortcuts.get("omnitiler-focus-left");
@@ -6427,6 +6450,7 @@ describe("world entry inline recovery regressions", () => {
         assert.equal(count(h), beforeAccept, "the later sealed press stays behind the drain");
         accept(h, "1");
         const afterAccept = count(h);
+        const afterAcceptCalls = h.calls.length;
         assert.equal(afterAccept, beforeAccept, "the accepted drain dispatches nothing synchronously");
         // Continuity changes between the good apply and the zero-delay
         // retry: the frozen press cut no longer proves.
@@ -6434,16 +6458,25 @@ describe("world entry inline recovery regressions", () => {
             handler();
         }
         h.runTimers();
-        assert.equal(count(h), afterAccept, "no sealed batch is silently retried after the cut moved");
+        assert.deepEqual(h.calls.slice(afterAcceptCalls).flatMap((call, offset) =>
+            call.method === "DescribeWorld" &&
+            (JSON.parse(call.payload) as Record<string, unknown>)["inlineCommands"] !== undefined
+                ? [afterAcceptCalls + offset] : []),
+        [], "no sealed batch is silently retried after the cut moved");
         assert.ok(
             h.logs.some((l) => l.includes("inline-retry-unproven seal=")),
             `the retry reproves and refuses the stale cut: count=${count(h)} logs=${h.logs.slice(-10).join(" | ")}`,
         );
-        assert.ok(
-            h.logs.some((l) => l.includes("recovery=seal-reset")),
-            "an unprovable sealed cut requires a generation reset",
+        assert.equal(
+            h.logs.filter((l) => l.includes("inline-dropped reason=retry-proof-unproven")).length,
+            2,
+            "each unprovable held cut drops alone",
         );
-        assert.equal(handshakeCount(h), 2, "the reset rediscovers");
+        assert.ok(
+            h.logs.some((l) => l.includes("recovery=seal-drop")),
+            "an unprovable sealed cut drops without rotating the generation",
+        );
+        assert.equal(handshakeCount(h), 1, "dropping the stale cuts keeps the generation");
         h.handle?.stop();
     });
 
@@ -6512,6 +6545,158 @@ describe("world entry inline recovery regressions", () => {
         assert.equal(handshakeCount(h), 1, "the pending sealed tail dispatches without rediscovery");
         accept(h, "1");
         assert.equal(handshakeCount(h), 1);
+        h.handle?.stop();
+    });
+
+    it("drops a definitively exhausted sealed head alone and proves the later sealed tail once", () => {
+        const h = makeHarness();
+        discover(h);
+        const left = h.shortcuts.get("omnitiler-focus-left");
+        const right = h.shortcuts.get("omnitiler-focus-right");
+        assert.ok(left !== undefined && right !== undefined);
+        left();
+        assert.deepEqual(ops(h), ["focus-directional"], "the original sealed head is sent");
+        right();
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+            rejectBound(h, "busy");
+            h.runTimers();
+            assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["left"],
+                `definitive sealed retry ${attempt} stays frozen`);
+        }
+        rejectBound(h, "busy");
+        assert.ok(h.logs.some((l) => l.includes("inline-batch-failed reason=definitive-retry-exhausted recovery=seal-drop")),
+            "the exhausted head is a definitive no-admit");
+        assert.equal(handshakeCount(h), 1, "definitive sealed exhaustion never rotates");
+        h.runTimers();
+        assert.deepEqual(inlineCommandsOf(h).map((cmd) => cmd["direction"]), ["right"],
+            "the later sealed tail reproves and sends alone");
+        assert.ok(h.logs.some((l) => l.includes("inline-retry-proven seal=")),
+            "the tail proves its own cut before the fresh send");
+        assert.equal(handshakeCount(h), 1, "the tail executes in the same generation");
+        accept(h, "1");
+        h.handle?.stop();
+    });
+
+    it("drops a fresh bound auth-rejected sealed cut without rotating", () => {
+        const h = makeHarness();
+        discover(h);
+        const left = h.shortcuts.get("omnitiler-focus-left");
+        assert.ok(left !== undefined);
+        left();
+        rejectBound(h, "unauthorized");
+        assert.ok(h.logs.some((l) => l.includes("inline-batch-failed reason=rejected-unauthorized recovery=seal-drop")),
+            "a bound fresh auth refusal proves no admission");
+        assert.ok(h.logs.some((l) => l.includes("inline-dropped reason=rejected-unauthorized seal=")),
+            "the sealed cut drops alone");
+        assert.equal(handshakeCount(h), 1, "the fresh auth refusal never rotates the generation");
+        h.runTimers();
+        assert.equal(handshakeCount(h), 1);
+        h.handle?.stop();
+    });
+
+    it("drops a fresh unbound auth-rejected sealed cut without rotating", () => {
+        const h = makeHarness();
+        discover(h);
+        const left = h.shortcuts.get("omnitiler-focus-left");
+        assert.ok(left !== undefined);
+        left();
+        rejectUnbound(h, "unauthorized");
+        assert.ok(h.logs.some((l) => l.includes("inline-batch-failed reason=unbound-auth-rejection recovery=seal-drop")),
+            "a fresh unbound auth refusal proves no admission");
+        assert.ok(h.logs.some((l) => l.includes("inline-dropped reason=unbound-auth-rejection seal=")),
+            "the sealed cut drops alone");
+        assert.equal(handshakeCount(h), 1, "the fresh unbound auth refusal never rotates the generation");
+        h.runTimers();
+        assert.equal(handshakeCount(h), 1);
+        h.handle?.stop();
+    });
+
+    for (const kind of ["stale-source", "stale-watermark"] as const) {
+        it(`resets a sealed exact replay refused as ${kind} after source eviction`, () => {
+            const h = makeHarness();
+            discover(h);
+            const left = h.shortcuts.get("omnitiler-focus-left");
+            assert.ok(left !== undefined);
+            left();
+            rejectUnbound(h, "busy");
+            h.runTimers();
+            assert.ok(h.logs.some((l) => l.includes("inline-exact-replay attempt=1")));
+            rejectBound(h, kind);
+            assert.ok(h.logs.some((l) =>
+                l.includes(`inline-batch-failed reason=rejected-${kind}-after-eviction recovery=seal-reset`)),
+            "an evicted source cannot prove the older exact attempt was never admitted");
+            assert.equal(handshakeCount(h), 2, "the possibly admitted sealed context rediscoveries");
+            h.handle?.stop();
+        });
+    }
+
+    it("resets on ambiguous sealed exact exhaustion and never resends it fresh", () => {
+        const h = makeHarness();
+        discover(h);
+        const left = h.shortcuts.get("omnitiler-focus-left");
+        assert.ok(left !== undefined);
+        left();
+        const first = h.lastCall("DescribeWorld").payload;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+            h.lastCall("DescribeWorld").callback("not-a-world-reply");
+            h.runTimers();
+            assert.equal(h.lastCall("DescribeWorld").payload, first,
+                `ambiguous attempt ${attempt} replays the exact sealed envelope`);
+        }
+        h.lastCall("DescribeWorld").callback("not-a-world-reply");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-batch-failed reason=exact-replay-exhausted recovery=seal-reset")),
+            "an ambiguous sealed exhaustion keeps the generation reset",
+        );
+        assert.ok(h.logs.some((l) => l.includes("seal-irrecoverable recovery=rediscover")));
+        assert.equal(handshakeCount(h), 2, "the ambiguous sealed control rediscovers");
+        const resetHandshake = h.calls.findIndex((call, index) =>
+            index > 0 && call.method === "DiscoverWorld" && JSON.parse(call.payload)["type"] === "handshake");
+        assert.ok(resetHandshake >= 0, "the reset starts a distinct handshake");
+        assert.deepEqual(
+            h.calls.flatMap((call, index) =>
+                index > resetHandshake && call.method === "DescribeWorld" &&
+                JSON.parse(call.payload)["inlineCommands"] !== undefined ? [index] : []),
+            [],
+            "the ambiguous sealed capture is never resent fresh",
+        );
+        h.handle?.stop();
+    });
+
+    it("resets when a bound auth refusal follows an older ambiguous exact attempt", () => {
+        const h = makeHarness();
+        discover(h);
+        const left = h.shortcuts.get("omnitiler-focus-left");
+        assert.ok(left !== undefined);
+        left();
+        h.lastCall("DescribeWorld").callback("not-a-world-reply");
+        h.runTimers();
+        assert.ok(h.logs.some((l) => l.includes("inline-exact-replay attempt=1")));
+        rejectBound(h, "unauthorized");
+        assert.ok(
+            h.logs.some((l) => l.includes("inline-batch-failed reason=rejected-unauthorized-ambiguous recovery=seal-reset")),
+            "a bound auth refusal cannot rule out the older admission",
+        );
+        assert.equal(handshakeCount(h), 2, "the older ambiguity keeps the generation reset");
+        h.handle?.stop();
+    });
+
+    it("resets when an unbound auth refusal follows an older ambiguous exact attempt", () => {
+        const h = makeHarness();
+        discover(h);
+        const left = h.shortcuts.get("omnitiler-focus-left");
+        assert.ok(left !== undefined);
+        left();
+        h.lastCall("DescribeWorld").callback("not-a-world-reply");
+        h.runTimers();
+        assert.ok(h.logs.some((l) => l.includes("inline-exact-replay attempt=1")));
+        rejectUnbound(h, "unauthorized");
+        assert.ok(
+            h.logs.some((l) =>
+                l.includes("inline-batch-failed reason=unbound-auth-rejection-ambiguous recovery=seal-reset")),
+            "an unbound auth refusal cannot rule out the older admission",
+        );
+        assert.equal(handshakeCount(h), 2, "the older ambiguity keeps the generation reset");
         h.handle?.stop();
     });
 
@@ -6625,9 +6810,9 @@ describe("world entry inline recovery regressions", () => {
                 0,
                 "no fresh-source retry reaches the wire after continuity moved",
             );
-            assert.ok(h.logs.some((l) => l.includes("recovery=seal-reset")),
-                `the unprovable post-drain cut resets: ${h.logs.slice(-8).join(" | ")}`);
-            assert.equal(handshakeCount(h), 2, "the existing irrecoverable-cut reset rediscovers");
+            assert.ok(h.logs.some((l) => l.includes("inline-batch-failed reason=replay-proof-unproven recovery=seal-drop")),
+                `the unprovable post-drain cut drops alone: ${h.logs.slice(-8).join(" | ")}`);
+            assert.equal(handshakeCount(h), 1, "definitive not-run proof failure keeps the generation");
             h.handle?.stop();
         });
     }

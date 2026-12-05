@@ -676,6 +676,84 @@ describe("dev fixture-only deterministic omission and preview-reply skip", () =>
         }
     });
 
+    it("abandons an in-flight inline-free queue-full drain when the preview skip is consumed", () => {
+        const h = makeHarness("OmniTilerTestWindow");
+        try {
+            h.settleHandshake("gen-1");
+            h.runTimers();
+            const skipAction = h.shortcuts.get("omnitiler-dev-skip-next-preview-reply");
+            assert.ok(skipAction !== undefined);
+
+            const initDesc = h.calls.find((c) => c.method === "DescribeWorld");
+            assert.ok(initDesc !== undefined);
+            initDesc.callback(h.nextReply(initDesc.payload));
+            h.calls.length = 0;
+
+            // Refuse an unsealed press so drain cleanup should release it for a fresh capture.
+            skipAction.cb();
+            h.handle?.requestFocus("left");
+            h.runTimers();
+            const refused = h.calls.find((c) => c.method === "DescribeWorld");
+            assert.ok(refused !== undefined);
+            const refusedBody = JSON.parse(refused.payload) as {
+                source: string;
+                nativeInvalid: string;
+                inlineCommands?: ReadonlyArray<Record<string, unknown>>;
+            };
+            assert.equal(refusedBody.inlineCommands?.length, 1, "the refused press is the only inline head");
+            assert.equal(refusedBody.inlineCommands?.[0]?.["direction"], "left");
+            h.calls.length = 0;
+            refused.callback(JSON.stringify({
+                v: 4, outcome: "rejected", kind: "queue-full", message: "queue-full", gen: "gen-1",
+                source: refusedBody.source, nativeInvalid: refusedBody.nativeInvalid, clock: "1",
+                gestureAssoc: null, gestureSettledAssoc: null,
+            }));
+            h.runTimers();
+            const drain = h.calls.find((c) => c.method === "DescribeWorld");
+            assert.ok(drain !== undefined, "queue-full dispatches the inline-free drain");
+            const drainBody = JSON.parse(drain.payload) as { source: string; inlineCommands?: unknown };
+            assert.equal(drainBody.inlineCommands, undefined, "the drain carries no inline work");
+
+            drain.callback(h.nextReply(drain.payload, {
+                dragPreview: {
+                    id: "1", rev: "3", domainOut: "out", domainWs: "ws1",
+                    sourceOut: "out", sourceWs: "ws1", rect: [40, 50, 300, 400],
+                    hover: null, win: "win-a",
+                },
+                winRect: [99, 99, 200, 200],
+            }));
+            assert.ok(
+                h.logs.includes("omnitiler:world:inline-drain-unapplied reason=dev-skip-preview-reply recovery=fresh-capture intents=1"),
+                "the skipped drain resolves unapplied with the dev-skip reason",
+            );
+            assert.equal(
+                h.logs.some((l) => l.includes("inline-drain-unapplied reason=dev-skip-preview-reply recovery=seal-reset")),
+                false,
+                "an unsealed refused head never enters sealed recovery",
+            );
+            assert.ok(
+                h.logs.includes(
+                    `omnitiler:world:trace ev=dev-skip-preview-reply state=consumed gen=gen-1 req=${drainBody.source} ` +
+                    `rev=2 obs=2 previewId=1 previewRev=3 rect=40,50,300,400 win=win-a`,
+                ),
+                "the drain reply consumes the preview skip",
+            );
+
+            h.calls.length = 0;
+            h.runTimers();
+            const resumed = h.calls.find((c) => c.method === "DescribeWorld");
+            assert.ok(resumed !== undefined, "the abandoned drain releases the wire");
+            const resumedBody = JSON.parse(resumed.payload) as {
+                inlineCommands?: ReadonlyArray<Record<string, unknown>>;
+            };
+            assert.equal(resumedBody.inlineCommands?.length, 1);
+            assert.equal(resumedBody.inlineCommands?.[0]?.["op"], "focus-directional");
+            assert.equal(resumedBody.inlineCommands?.[0]?.["direction"], "left");
+        } finally {
+            h.handle?.stop();
+        }
+    });
+
     it("omits one fresh nonsuperseded accepted world reply before intent incorporation and native apply, and persists on later commandless projection", () => {
         const h = makeHarness("OmniTilerTestWindow", { floatIntent: true });
         try {

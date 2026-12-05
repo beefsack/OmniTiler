@@ -646,32 +646,15 @@ describe("sealed shortcut delivery through the real broker", () => {
                 deliverDescribe(h, first, JSON.stringify({ ...template, gen, kind, message: kind }));
                 assert.equal(replyAt(h, first)["source"], "", "the refusal is unbound");
 
-                // The binding-mismatched sealed refusal may recover by exact
-                // replay or by a generation rediscovery. Both are permitted;
-                // both must release the flight.
-                let recovery: { kind: "capture"; index: number } | { kind: "discovery" };
-                for (let round = 0; ; round += 1) {
-                    assert.ok(round < 200, "the unbound refusal left no recovery");
-                    const discovery = h.calls.findIndex((call, at) =>
-                        at >= first + 1 && call.method === "DiscoverWorld" && !h.answered.has(at));
-                    if (discovery >= 0) {
-                        recovery = { kind: "discovery" };
-                        break;
-                    }
-                    const capture = h.calls.findIndex((call, at) =>
-                        at >= first + 1 && call.method === "DescribeWorld" && !h.answered.has(at));
-                    if (capture >= 0) {
-                        recovery = { kind: "capture", index: capture };
-                        break;
-                    }
-                    h.runTimers();
-                    await setImmediate();
-                }
-                if (recovery.kind === "discovery") {
-                    await discover(h, first + 1);
-                } else {
-                    await h.flushAt(recovery.index);
-                }
+                // A fresh unbound auth refusal is definitive: the planner
+                // rejected it before dispatch, so it drops the sealed cut
+                // without replay or rediscovery.
+                assert.ok(h.logs.some((line) =>
+                    line.includes("inline-batch-failed reason=unbound-auth-rejection recovery=seal-drop")),
+                "the fresh unbound refusal drops the sealed cut alone");
+                assert.equal(h.calls.slice(first + 1).some((call) =>
+                    call.method === "DescribeWorld" || call.method === "DiscoverWorld"), false,
+                "the definitive refusal neither replays nor rediscoveries");
 
                 // A new press after the unbound rejection is the liveness
                 // probe: a leaked inFlight would fence every later capture.

@@ -77,11 +77,6 @@ export interface PendingCreationReceipt {
 export interface CaptureFlight {
     source: string;
     watermark: string;
-    // True only for the commandless ordinary (non-drain) observation-only
-    // catchup. Its ready acceptance advances the broker's per-adapter native
-    // watermark floor to `watermark`; held sealed cuts frozen below that
-    // floor must reprove continuity before their next fresh send.
-    ordinaryCatchup?: true;
     subjectGuard: number | null;
     torn?: true;
     clientCmd: string | null;
