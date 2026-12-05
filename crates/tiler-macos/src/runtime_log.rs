@@ -9,7 +9,8 @@
 //! the same lock that allocates the correlation sequence, so sink order
 //! matches ring order. A slow or broken sink only fills the bounded queue
 //! (counted drops) and can only stall the dedicated logger thread, which
-//! lives under the same global stop deadline as every other owner.
+//! blocks on its channel and exits once shutdown has closed the last
+//! sender and drained the records queued before it.
 //!
 //! Events carry app/generation/reference/command identity plus a monotonic
 //! timestamp and the ring correlation sequence. Kinds and outcomes are
@@ -18,10 +19,8 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
     mpsc::{Receiver, SyncSender, sync_channel},
 };
-use std::time::Duration;
 
 /// One structured normal log event. Plain data only; no user content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +38,8 @@ pub struct LogEvent {
 }
 
 /// Normal-log sink seam. Called only from the dedicated logger thread, so
-/// a blocking `write` can only stall that thread (bounded by the global
-/// stop deadline), never the engine/input/app owners.
+/// a blocking `write` can only stall that thread (bounded by the shutdown
+/// join deadline), never the engine/input/app owners.
 pub trait LogSink: Send + Sync {
     fn write(&self, event: &LogEvent);
     fn name(&self) -> &'static str {
@@ -465,58 +464,38 @@ pub const fn completion_detail(kind: &'static str) -> &'static str {
 
 /// Default bounded sink queue depth.
 pub const LOG_SINK_CAP: usize = 256;
-/// Logger thread poll slice: bounds stop latency, never gates correctness.
-const LOGGER_SLICE: Duration = Duration::from_millis(20);
 
 /// Logger thread exit. A panic propagates (dirty via join accounting); a
 /// returned exit is always clean — the dirt lives in counted drops, never
 /// in a silent loss.
 pub(crate) use crate::runtime_lifecycle::LoggerExit;
 
-/// Spawn the dedicated logger owner. Returns the non-blocking sender (used
-/// via `try_send` only), the stop flag, and the thread handle. The thread
-/// never touches shared runtime state.
+/// Spawn the dedicated logger owner. Returns the sole non-blocking sender
+/// (used via `try_send` only) and the thread handle. The thread never
+/// touches shared runtime state and wakes only for queued records; dropping
+/// that sender closes the channel, after which it drains and exits.
 pub(crate) fn spawn_logger(
     sink: Arc<dyn LogSink>,
     capacity: usize,
-) -> (
-    SyncSender<LogEvent>,
-    Arc<AtomicBool>,
-    std::thread::JoinHandle<LoggerExit>,
-) {
+) -> (SyncSender<LogEvent>, std::thread::JoinHandle<LoggerExit>) {
     let capacity = capacity.max(1);
     let (tx, rx): (SyncSender<LogEvent>, Receiver<LogEvent>) = sync_channel(capacity);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = Arc::clone(&stop);
     let handle = std::thread::Builder::new()
         .name("phase1-logger".to_owned())
-        .spawn(move || logger_main(rx, sink, stop_thread))
+        .spawn(move || logger_main(rx, sink))
         .expect("logger thread spawn");
-    (tx, stop, handle)
+    (tx, handle)
 }
 
-fn logger_main(
-    rx: Receiver<LogEvent>,
-    sink: Arc<dyn LogSink>,
-    stop: Arc<AtomicBool>,
-) -> LoggerExit {
-    loop {
-        match rx.recv_timeout(LOGGER_SLICE) {
-            Ok(event) => sink.write(&event),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if stop.load(Ordering::SeqCst) {
-                    // Stop asked: drain what is already queued without
-                    // blocking, then exit. The global shutdown deadline
-                    // bounds a slow sink (the join retains this handle on
-                    // timeout); drops were already counted at send time.
-                    while let Ok(event) = rx.try_recv() {
-                        sink.write(&event);
-                    }
-                    break;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        }
+fn logger_main(rx: Receiver<LogEvent>, sink: Arc<dyn LogSink>) -> LoggerExit {
+    // Block on the receiver: no idle poll, no stop flag. Once the last
+    // sender drops, `recv` yields every already-queued record in order and
+    // then reports disconnect, so the drain and exit are the same walk.
+    // A slow sink only delays this final drain; shutdown retains the handle
+    // as a zombie when its bound expires, and drops were counted at send
+    // time.
+    while let Ok(event) = rx.recv() {
+        sink.write(&event);
     }
     LoggerExit::Done
 }
@@ -525,6 +504,7 @@ fn logger_main(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     struct CollectSink {
         events: Mutex<Vec<LogEvent>>,
@@ -753,14 +733,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn logger_delivers_without_blocking_sender() {
-        let sink = Arc::new(CollectSink {
-            events: Mutex::new(Vec::new()),
-        });
-        let (tx, stop, handle) = spawn_logger(sink.clone(), 8);
-        let event = LogEvent {
-            seq: 1,
+    /// Sink that signals each write so a test can rendezvous on delivery
+    /// instead of polling. The unbounded signal send never blocks the
+    /// logger (the sink under test is not the slow-sink case).
+    struct NotifySink {
+        events: Mutex<Vec<LogEvent>>,
+        written: std::sync::mpsc::Sender<()>,
+    }
+
+    impl LogSink for NotifySink {
+        fn write(&self, event: &LogEvent) {
+            self.events.lock().expect("mutex").push(event.clone());
+            let _ = self.written.send(());
+        }
+    }
+
+    fn test_event(seq: u64) -> LogEvent {
+        LogEvent {
+            seq,
             timestamp_ms: 7,
             pid: 9,
             generation: 1,
@@ -768,21 +758,56 @@ mod tests {
             kind: "observation",
             outcome: "applied",
             count: 1,
-        };
-        assert!(tx.try_send(event.clone()).is_ok());
-        // Deterministic rendezvous: poll the collected sink, deadline only
-        // bounds the wait.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if !sink.events.lock().expect("mutex").is_empty() {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "logger never wrote");
-            std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Join without letting a stuck logger hang the suite: the deadline is
+    /// a test guard only, never a production timeout.
+    fn join_bounded(handle: std::thread::JoinHandle<LoggerExit>) -> LoggerExit {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(handle.join());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("logger exits after the last sender drops")
+            .expect("logger join")
+    }
+
+    #[test]
+    fn logger_delivers_while_sender_remains_open() {
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let sink = Arc::new(NotifySink {
+            events: Mutex::new(Vec::new()),
+            written: written_tx,
+        });
+        let (tx, handle) = spawn_logger(sink.clone(), 8);
+        let event = test_event(1);
+        assert!(tx.try_send(event.clone()).is_ok());
+        // The sender stays open while delivery is observed: the logger must
+        // wake for the record alone, with no stop signal or poll slice.
+        written_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("logger writes while the sender stays open");
         assert_eq!(sink.events.lock().expect("mutex")[0], event);
-        stop.store(true, Ordering::SeqCst);
+        // Closing is dropping the sole sender, exactly like shutdown.
         drop(tx);
-        assert!(matches!(handle.join().expect("join"), LoggerExit::Done));
+        assert!(matches!(join_bounded(handle), LoggerExit::Done));
+    }
+
+    #[test]
+    fn logger_drains_queued_records_and_exits_on_disconnect() {
+        let sink = Arc::new(CollectSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let (tx, handle) = spawn_logger(sink.clone(), 8);
+        let events: Vec<LogEvent> = (1..=8).map(test_event).collect();
+        for event in &events {
+            tx.try_send(event.clone()).expect("bounded queue accepts");
+        }
+        drop(tx);
+        assert!(matches!(join_bounded(handle), LoggerExit::Done));
+        // Disconnect drains the whole buffer, in order, before exit.
+        assert_eq!(*sink.events.lock().expect("mutex"), events);
     }
 }

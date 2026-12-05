@@ -3896,7 +3896,6 @@ mod send_join_tests {
             admission_closed: false,
             stop_engine: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stop_input: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            stop_logger: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_tx: None,
             diagnostics: crate::runtime_types::RuntimeDiagnostics::default(),
             log: std::collections::VecDeque::new(),

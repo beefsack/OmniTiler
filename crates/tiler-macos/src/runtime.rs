@@ -298,8 +298,7 @@ impl Runtime {
         if let Err(reason) = config.validate() {
             // No threads exist yet: build a detached handle-shaped failure
             // without owners so the caller still gets a uniform type.
-            let (log_tx, stop_logger, logger_handle) =
-                spawn_logger(sink, config.log_queue_depth.max(1));
+            let (log_tx, logger_handle) = spawn_logger(sink, config.log_queue_depth.max(1));
             let shared = Arc::new(Mutex::new(Shared {
                 config: config.clone(),
                 handles_live: 1,
@@ -335,7 +334,6 @@ impl Runtime {
                 admission_closed: true,
                 stop_engine: Arc::new(AtomicBool::new(true)),
                 stop_input: Arc::new(AtomicBool::new(true)),
-                stop_logger,
                 log_tx: Some(log_tx),
                 diagnostics: RuntimeDiagnostics::default(),
                 log: VecDeque::new(),
@@ -369,8 +367,7 @@ impl Runtime {
             });
         }
         let ready_bound = config.startup_ready_timeout;
-        let (log_tx, stop_logger, logger_handle) =
-            spawn_logger(Arc::clone(&sink), config.log_queue_depth);
+        let (log_tx, logger_handle) = spawn_logger(Arc::clone(&sink), config.log_queue_depth);
         let shared = Arc::new(Mutex::new(Shared {
             config: config.clone(),
             handles_live: 1,
@@ -406,7 +403,6 @@ impl Runtime {
             admission_closed: false,
             stop_engine: Arc::new(AtomicBool::new(false)),
             stop_input: Arc::new(AtomicBool::new(false)),
-            stop_logger,
             log_tx: Some(log_tx),
             diagnostics: RuntimeDiagnostics::default(),
             log: VecDeque::new(),
@@ -588,12 +584,13 @@ impl Runtime {
 }
 
 /// Bounded cleanup for a runtime that never became reachable: close
-/// admission, signal every owner (including the logger, last), unpark the
-/// input thread, close the inbox, then join only threads proven exited.
-/// Anything still blocking stays stop-signalled and retained in
-/// `zombies` for [`RuntimeHandle::reap`]. Returns the honest cleanup
-/// report (dirty on any panic, retained handle, unclean teardown, or
-/// unexpected EOS — never a pretend clean).
+/// admission, signal every owner, unpark the input thread, close the inbox,
+/// then close the log channel last so teardown records still land, then
+/// join only threads proven exited. Anything still blocking stays
+/// stop-signalled (or, for the logger, drain-then-disconnect) and
+/// retained in `zombies` for [`RuntimeHandle::reap`]. Returns the honest
+/// cleanup report (dirty on any panic, retained handle, unclean teardown,
+/// or unexpected EOS — never a pretend clean).
 fn cleanup_failed_start(
     shared: &Arc<Mutex<Shared>>,
     inbox: &Arc<Inbox>,
@@ -601,12 +598,12 @@ fn cleanup_failed_start(
 ) -> ShutdownReport {
     let start = Instant::now();
     emit(shared, 0, 0, 0, "startup", "cleaning", 0);
-    let (stop_logger, input_thread) = {
+    let input_thread = {
         let mut guard = lock_shared(shared);
         guard.admission_closed = true;
         guard.stop_engine.store(true, Ordering::SeqCst);
         guard.stop_input.store(true, Ordering::SeqCst);
-        (guard.stop_logger.clone(), guard.input_thread.clone())
+        guard.input_thread.clone()
     };
     if let Some(thread) = input_thread {
         thread.unpark();
@@ -626,9 +623,11 @@ fn cleanup_failed_start(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    // The logger stays alive for the teardown logs, then stops under the
-    // same bound.
-    stop_logger.store(true, Ordering::SeqCst);
+    // The logger stays alive for the teardown logs; closing the sole
+    // sender now disconnects it, and it drains those records under the same
+    // bound.
+    let log_tx = lock_shared(shared).log_tx.take();
+    drop(log_tx);
     let logger_done_at = Instant::now() + Duration::from_millis(200).min(bound);
     while Instant::now() < logger_done_at {
         let done = lock_shared(shared)
@@ -2141,9 +2140,10 @@ impl RuntimeHandle {
     }
 
     /// Stop everything under one global deadline: close admission,
-    /// invalidate queued work (including queued focus), signal every owner
-    /// (logger last, so teardown logs still land), then join only threads
-    /// proven exited. A panic, a missed deadline, a returned unclean
+    /// invalidate queued work (including queued focus), signal every owner,
+    /// close the log channel last (so teardown logs still land before the
+    /// logger drains and disconnects), then join only threads proven
+    /// exited. A panic, a missed deadline, a returned unclean
     /// teardown, or an unexpected EOS is dirty, never clean — and so is any
     /// previously reaped panic/unclean or any retained preexisting zombie.
     /// Timed-out handles are retained for [`RuntimeHandle::reap`] and block
@@ -2209,7 +2209,8 @@ impl RuntimeHandle {
         // Bounded wait for actual exits; 1 ms slices only bound join
         // latency, they do not gate correctness. Exit is observed on the
         // handles directly, never under the shared lock. The logger is
-        // excluded here: it stops after the rest so teardown logs land.
+        // excluded here: its channel closes after the rest so teardown logs
+        // land first.
         let deadline_at = start + deadline;
         loop {
             let done = {
@@ -2229,11 +2230,11 @@ impl RuntimeHandle {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        // Stop the logger now that teardown logs are queued; it drains under
-        // the remaining deadline.
-        lock_shared(&self.shared)
-            .stop_logger
-            .store(true, Ordering::SeqCst);
+        // Close the log channel now that teardown logs are queued; the
+        // logger drains the buffered records and exits on disconnect under
+        // the remaining deadline. Later ring-only records are not sent.
+        let log_tx = lock_shared(&self.shared).log_tx.take();
+        drop(log_tx);
         let logger_grace = deadline_at.saturating_duration_since(Instant::now());
         let logger_wait = logger_grace.min(Duration::from_millis(200));
         let logger_until = Instant::now() + logger_wait;
@@ -2345,10 +2346,11 @@ impl RuntimeHandle {
 }
 
 /// Dropping the final owning handle never leaves owners running forever:
-/// it signals every stop flag — engine, input, logger, AND each app worker
-/// (whose stop flag plus frame-slot stop wakes a worker parked in its
-/// multiplex wait) — unparks the input thread, and wakes the inbox without
-/// blocking or joining. Dropping a borrowed clone is a no-op: per-leg
+/// it signals every stop flag — engine, input, AND each app worker (whose
+/// stop flag plus frame-slot stop wakes a worker parked in its multiplex
+/// wait) — closes the log channel so the logger drains queued records and
+/// exits, unparks the input thread, and wakes the inbox without blocking
+/// or joining. Dropping a borrowed clone is a no-op: per-leg
 /// effect backends must never stop the live engine when their factory or
 /// backend drops. A forgotten or failed-start handle therefore still tears
 /// down once its last owner is gone; [`RuntimeHandle::shutdown`] remains
@@ -2371,8 +2373,8 @@ impl Drop for RuntimeHandle {
             }
             guard.handles_live = 0;
         }
-        let (input_thread, stop_logger) = match self.shared.lock() {
-            Ok(guard) => {
+        let (input_thread, log_tx) = match self.shared.lock() {
+            Ok(mut guard) => {
                 guard.stop_engine.store(true, Ordering::SeqCst);
                 guard.stop_input.store(true, Ordering::SeqCst);
                 // Signal every app worker and wake its frame slot: without
@@ -2385,10 +2387,10 @@ impl Drop for RuntimeHandle {
                     record.focus.stop();
                     record.membership.stop();
                 }
-                (guard.input_thread.clone(), Some(guard.stop_logger.clone()))
+                (guard.input_thread.clone(), guard.log_tx.take())
             }
             Err(poison) => {
-                let guard = poison.into_inner();
+                let mut guard = poison.into_inner();
                 guard.stop_engine.store(true, Ordering::SeqCst);
                 guard.stop_input.store(true, Ordering::SeqCst);
                 for record in guard.apps.values() {
@@ -2397,12 +2399,12 @@ impl Drop for RuntimeHandle {
                     record.focus.stop();
                     record.membership.stop();
                 }
-                (guard.input_thread.clone(), Some(guard.stop_logger.clone()))
+                (guard.input_thread.clone(), guard.log_tx.take())
             }
         };
-        if let Some(stop) = stop_logger {
-            stop.store(true, Ordering::SeqCst);
-        }
+        // Disconnect the logger so it drains and exits; dropping a clone of
+        // a borrowed handle never reaches here.
+        drop(log_tx);
         if let Some(thread) = input_thread {
             thread.unpark();
         }

@@ -4638,7 +4638,6 @@ mod trailing_join_tests {
             admission_closed: false,
             stop_engine: Arc::new(AtomicBool::new(false)),
             stop_input: Arc::new(AtomicBool::new(false)),
-            stop_logger: Arc::new(AtomicBool::new(false)),
             log_tx: None,
             diagnostics: crate::runtime_types::RuntimeDiagnostics::default(),
             log: std::collections::VecDeque::new(),
@@ -5833,7 +5832,7 @@ mod trailing_join_tests {
         let sink = Arc::new(SettleSink {
             events: Mutex::new(Vec::new()),
         });
-        let (tx, stop_logger, logger_handle) = crate::runtime_log::spawn_logger(
+        let (tx, logger_handle) = crate::runtime_log::spawn_logger(
             Arc::clone(&sink) as Arc<dyn crate::runtime_log::LogSink>,
             256,
         );
@@ -5869,7 +5868,6 @@ mod trailing_join_tests {
             "typed result stages"
         );
         lock_shared(&shared).log_tx = None;
-        stop_logger.store(true, std::sync::atomic::Ordering::SeqCst);
         logger_handle.join().expect("logger joins");
         let events = sink.events.lock().expect("sink").clone();
         let mut settle = events.iter().filter_map(|event| {
@@ -15221,7 +15219,6 @@ mod drag_gesture_handoff_tests {
             admission_closed: false,
             stop_engine: Arc::new(AtomicBool::new(false)),
             stop_input: Arc::new(AtomicBool::new(false)),
-            stop_logger: Arc::new(AtomicBool::new(false)),
             log_tx: None,
             diagnostics: crate::runtime_types::RuntimeDiagnostics::default(),
             log: std::collections::VecDeque::new(),
@@ -15285,7 +15282,7 @@ mod drag_gesture_handoff_tests {
         let sink = Arc::new(CollectSink {
             events: Mutex::new(Vec::new()),
         });
-        let (tx, stop_logger, logger_handle) = crate::runtime_log::spawn_logger(
+        let (tx, logger_handle) = crate::runtime_log::spawn_logger(
             Arc::clone(&sink) as Arc<dyn crate::runtime_log::LogSink>,
             256,
         );
@@ -15418,7 +15415,6 @@ mod drag_gesture_handoff_tests {
             520,
         );
         lock_shared(&shared).log_tx = None;
-        stop_logger.store(true, std::sync::atomic::Ordering::SeqCst);
         logger_handle.join().expect("logger joins");
         let events = sink.events.lock().expect("sink").clone();
         assert!(

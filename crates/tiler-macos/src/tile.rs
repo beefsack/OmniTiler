@@ -5293,7 +5293,6 @@ mod native {
                 admission_closed: false,
                 stop_engine: Arc::new(AtomicBool::new(false)),
                 stop_input: Arc::new(AtomicBool::new(false)),
-                stop_logger: Arc::new(AtomicBool::new(false)),
                 log_tx: None,
                 diagnostics: crate::runtime_types::RuntimeDiagnostics::default(),
                 log: VecDeque::new(),

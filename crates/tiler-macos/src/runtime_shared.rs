@@ -462,7 +462,8 @@ pub(crate) struct Shared {
     pub(crate) admission_closed: bool,
     pub(crate) stop_engine: Arc<AtomicBool>,
     pub(crate) stop_input: Arc<AtomicBool>,
-    pub(crate) stop_logger: Arc<AtomicBool>,
+    /// Sole normal-log sender: `try_send` only. Closing it (take-and-drop)
+    /// disconnects the logger, which then drains and exits.
     pub(crate) log_tx: Option<std::sync::mpsc::SyncSender<LogEvent>>,
     pub(crate) diagnostics: RuntimeDiagnostics,
     pub(crate) log: VecDeque<LifecycleLogEntry>,
@@ -675,9 +676,10 @@ impl Shared {
     /// under the SAME lock. Sequence allocation, ring order, and channel
     /// enqueue order are therefore identical, so the sink observes the same
     /// monotonic correlation sequence as the ring. The enqueue is a single
-    /// `try_send` does not wait for queue space or sink I/O: a full or gone
-    /// queue drops the async copy counted. Only the dedicated logger thread
-    /// calls the sink's `write`. The ring entry is always kept. See [`emit`].
+    /// `try_send` that does not wait for queue space or sink I/O: a full
+    /// queue, a disconnected receiver, or an already-closed sender drops the
+    /// async copy counted. Only the dedicated logger thread calls the sink's
+    /// `write`. The ring entry is always kept. See [`emit`].
     pub(crate) fn log(
         &mut self,
         pid: u32,
@@ -714,9 +716,15 @@ impl Shared {
             outcome,
             count,
         };
-        if let Some(tx) = self.log_tx.clone()
-            && tx.try_send(event).is_err()
-        {
+        let dropped = match self.log_tx.as_ref() {
+            // Borrowed, never cloned: the sender must not outlive a
+            // take-and-drop close.
+            Some(tx) => tx.try_send(event).is_err(),
+            // Closed by shutdown: late records are ring-only even while
+            // the logger is still draining previously accepted records.
+            None => true,
+        };
+        if dropped {
             self.diagnostics.logger_dropped += 1;
         }
         self.notify_test_waiters();
