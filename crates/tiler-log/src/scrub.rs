@@ -1046,12 +1046,15 @@ pub fn kde_script_message_allowed(message: &str) -> bool {
 /// Membership test for one KDE metadata/process/message triple. Time windows
 /// and line caps are applied by the exporter before calling this predicate.
 /// `js` is shared by every KWin script and QML, so only an exact Wayland
-/// KWin process name and a literal OmniTiler prefix qualify those rows.
+/// KWin process name (`kwin_wayland`, or `.kwin_wayland-w` for the
+/// Nix-wrapped binary) and a literal OmniTiler prefix qualify those rows.
 #[must_use]
 pub fn kde_journal_record_allowed(category: &str, comm: &str, message: &str) -> bool {
     kde_category_allowed(category)
         || (category == "kwin_scripting" && kde_script_message_allowed(message))
-        || (category == "js" && comm == "kwin_wayland" && message.starts_with("omnitiler:"))
+        || (category == "js"
+            && matches!(comm, "kwin_wayland" | ".kwin_wayland-w")
+            && message.starts_with("omnitiler:"))
 }
 
 /// True only for the exact approved GNOME Shell unit.
@@ -1880,16 +1883,21 @@ mod tests {
     }
 
     #[test]
-    fn kde_js_journal_rows_require_the_exact_wayland_comm_and_literal_prefix() {
+    fn kde_js_journal_rows_require_a_wayland_kwin_comm_and_literal_prefix() {
         assert!(kde_journal_record_allowed(
             "js",
             "kwin_wayland",
             "omnitiler:world:ready ev=ready"
         ));
-        assert!(!kde_journal_record_allowed(
+        assert!(kde_journal_record_allowed(
             "js",
             ".kwin_wayland-w",
-            "omnitiler:world:ready ev=wrapper"
+            "omnitiler:world:ready ev=wrapped"
+        ));
+        assert!(!kde_journal_record_allowed(
+            "js",
+            ".kwin_wayland_w",
+            "omnitiler:world:ready ev=launcher"
         ));
         assert!(!kde_journal_record_allowed(
             "js",

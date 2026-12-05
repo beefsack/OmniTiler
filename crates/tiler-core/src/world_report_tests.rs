@@ -1187,6 +1187,27 @@ fn effect_cause_wire_tokens_round_trip_closed() {
 }
 
 #[test]
+fn hold_reason_all_lists_every_variant() {
+    // Exhaustive match: a new variant fails to compile here; list it in
+    // this match and in `HoldReason::ALL` together.
+    let listed = |reason: HoldReason| match reason {
+        HoldReason::Unreadable
+        | HoldReason::IncompleteInventory
+        | HoldReason::GestureBarrier
+        | HoldReason::RefusedTarget
+        | HoldReason::AmbiguousCreation
+        | HoldReason::OccupiedRemoval
+        | HoldReason::ConstraintClamp
+        | HoldReason::Minimized => reason,
+    };
+    let tokens: std::collections::BTreeSet<&str> = HoldReason::ALL
+        .into_iter()
+        .map(|reason| listed(reason).as_str())
+        .collect();
+    assert_eq!(tokens.len(), HoldReason::ALL.len(), "duplicate ALL entry");
+}
+
+#[test]
 fn explicit_focus_correlation_is_typed_never_id_spelling() {
     // Opaque ids stay unconstrained: an explicit effect with a non-`fx-`
     // id still matches its command sequence, while a misleading `fx-`

@@ -515,10 +515,10 @@ fn collect_journal(kind: DesktopKind) -> Option<Vec<JournalRecord>> {
     command.args(JOURNAL_LOOKBACK_ARGS);
     match kind {
         DesktopKind::Kde => {
-            // KWin owns the native-effect and script diagnostics. The exact
-            // Wayland comm is the only process admitted for shared `js` rows;
-            // the wrapper form is the comm value journald records for Nix's
-            // wrapped KWin and stays for the native categories. The
+            // KWin owns the native-effect and script diagnostics. Shared `js`
+            // rows are admitted only from the Wayland comms: `kwin_wayland`
+            // and `.kwin_wayland-w`, the comm journald records for Nix's
+            // wrapped KWin. `kwin_x11` stays for the native categories. The
             // `omnitiler.*` category prefix has no journalctl match
             // expression, so the process filter bounds ingestion and the
             // exact category allowlist plus 2,000-record cap are applied after
@@ -762,7 +762,7 @@ mod tests {
                 1_800_000_000_000_001,
                 "js",
                 Some(".kwin_wayland-w"),
-                "omnitiler:world:ready ev=omitted-wrapper",
+                "omnitiler:world:ready ev=wrapped",
             ),
             journal_row(
                 1_800_000_000_000_002,
@@ -843,6 +843,11 @@ mod tests {
                     "omnitiler:world:ready ev=ready",
                     Some("js"),
                     Some("kwin_wayland"),
+                ),
+                (
+                    "omnitiler:world:ready ev=wrapped",
+                    Some("js"),
+                    Some(".kwin_wayland-w"),
                 ),
                 (
                     "omnitiler:world:ready ev=scripting",

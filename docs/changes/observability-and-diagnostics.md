@@ -335,9 +335,10 @@ matched URLs and home paths consume the rest of that value, including spaces.
      category) plus `QT_CATEGORY=kwin_scripting` lines whose message starts
      with `omnitiler:` or mentions `omnitiler-kwin`, capped at the last 15 min
      / 2,000 lines. `QT_CATEGORY=js` is shared by all KWin scripts and QML, so
-     those rows are admitted only with `_COMM=kwin_wayland` and a message that
-     starts with `omnitiler:`. All admitted rows use the same strict field
-     allowlist and scrubber.
+     those rows are admitted only with `_COMM=kwin_wayland` (or
+     `.kwin_wayland-w` for the Nix-wrapped binary) and a message that starts
+     with `omnitiler:`. All admitted rows use the same strict field allowlist
+     and scrubber.
    - **GNOME**: `org.gnome.Shell@wayland.service` lines matching `[omnitiler]`,
      capped at the last 15 min / 2,000 lines, then passed through `Scrubber`.
    - The CLI omits journal capture if `journalctl` fails or exceeds its

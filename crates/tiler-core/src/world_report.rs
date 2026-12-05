@@ -257,6 +257,21 @@ pub enum HoldReason {
 }
 
 impl HoldReason {
+    /// Every variant, for consumers that validate wire tokens against the
+    /// closed set. `hold_reason_all_lists_every_variant` matches
+    /// exhaustively, so a new variant fails to compile there until it is
+    /// listed here too.
+    pub const ALL: [Self; 8] = [
+        Self::Unreadable,
+        Self::IncompleteInventory,
+        Self::GestureBarrier,
+        Self::RefusedTarget,
+        Self::AmbiguousCreation,
+        Self::OccupiedRemoval,
+        Self::ConstraintClamp,
+        Self::Minimized,
+    ];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

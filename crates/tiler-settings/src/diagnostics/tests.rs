@@ -356,7 +356,7 @@ fn kde_js_journal_rows_require_wayland_comm_prefix_and_safe_fields() {
             category: Some("js".to_owned()),
             unit: None,
             comm: Some(".kwin_wayland-w".to_owned()),
-            message: "omnitiler:world:ready ev=omitted-wrapper".to_owned(),
+            message: "omnitiler:world:ready ev=kept-wrapped".to_owned(),
         },
         JournalRecord {
             timestamp_unix_seconds: now - 7,
@@ -404,17 +404,16 @@ fn kde_js_journal_rows_require_wayland_comm_prefix_and_safe_fields() {
     let built = build_archive(&request).expect("archive");
     let journal = read_entry(&built.bytes, JOURNAL_ENTRY);
     let lines: Vec<&str> = journal.lines().collect();
-    assert_eq!(lines.len(), 3, "journal: {journal}");
+    assert_eq!(lines.len(), 4, "journal: {journal}");
     let js_line = lines
         .iter()
-        .find(|line| line.contains(" | js | "))
+        .find(|line| line.contains(" | js | ev=ready"))
         .expect("js line");
     assert!(
         js_line.contains(" | js | ev=ready op=paint reason=<HOME-PATH> app=app-"),
         "js line: {js_line}"
     );
     for leaked in [
-        "omitted-wrapper",
         "omitted-x11",
         "omitted-missing",
         "omitted-foreign",
@@ -429,6 +428,7 @@ fn kde_js_journal_rows_require_wayland_comm_prefix_and_safe_fields() {
     ] {
         assert!(!journal.contains(leaked), "leaked {leaked}");
     }
+    assert!(journal.contains(" | js | ev=kept-wrapped"));
     assert!(journal.contains(" | kwin_scripting | ev=kept-scripting"));
     assert!(journal.contains(" | omnitiler.activeborder | op=kept-category"));
 }

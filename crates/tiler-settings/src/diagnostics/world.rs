@@ -134,29 +134,17 @@ fn valid_app_text(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Core's closed token set. The token strings come from
-/// `tiler_core::world_report::HoldReason::as_str`; `tiler-core` exposes no
-/// `ALL` constant, so the variants are listed here explicitly.
-const HOLD_REASONS: [HoldReason; 8] = [
-    HoldReason::Unreadable,
-    HoldReason::IncompleteInventory,
-    HoldReason::GestureBarrier,
-    HoldReason::RefusedTarget,
-    HoldReason::AmbiguousCreation,
-    HoldReason::OccupiedRemoval,
-    HoldReason::ConstraintClamp,
-    HoldReason::Minimized,
-];
-
 fn valid_hold_reason(value: &str) -> bool {
-    HOLD_REASONS.iter().any(|reason| reason.as_str() == value)
+    HoldReason::ALL
+        .iter()
+        .any(|reason| reason.as_str() == value)
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{HOLD_REASONS, project_world_summary, valid_hold_reason};
+    use super::{HoldReason, project_world_summary, valid_hold_reason};
 
     fn base_summary() -> Value {
         json!({
@@ -212,7 +200,7 @@ mod tests {
 
     #[test]
     fn every_core_hold_reason_token_is_accepted() {
-        for reason in HOLD_REASONS {
+        for reason in HoldReason::ALL {
             let mut summary = base_summary();
             summary["windows"][0]["hold_or_refusal_reason"] = json!(reason.as_str());
             assert!(

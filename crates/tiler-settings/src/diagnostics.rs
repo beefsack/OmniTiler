@@ -21,7 +21,7 @@
 //! remain the primary privacy boundary. Journal rows are reduced to a closed
 //! structural field allowlist: prose, unknown fields, and title-like fields
 //! are discarded before the line is scrubbed and re-encoded. Only exact KDE
-//! categories, the exact Wayland `kwin_wayland` comm for literal
+//! categories, the exact Wayland KWin comms for literal
 //! `omnitiler:`-prefixed `js` rows, and the exact GNOME unit plus OmniTiler
 //! message markers pass section 3.3 rule 7 in the first place.
 //!
