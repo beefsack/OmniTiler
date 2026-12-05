@@ -53,6 +53,7 @@ something looks subtle or surprising.
 - **Narrowest-scope isolation:** Bad or conflicting rows hold/refuse only the affected row, window, command, or domain - never reject a whole report for one bad row.
 - **Bounded state & anti-oscillation:** Verify bounds and cleanup on maps, predecessor lists, and retry budgets; verify transient observation gaps (unreadable hints, missing work area) do not silently reset burst/clamp guards or wedge future recovery; never replay refused explicit user intent on recovery edges.
 - **No timing guesses:** Reject settle sleeps or timing-based causality; require host events or causal readback proofs.
+- **Fallback gate & cancel parity:** Zero-post fallback routes triggered by a primary refusal must preserve every safety gate (Secure Input, lock screen, fixture/scope fences) and cancellation check of the primary route, rather than routing a generic `Refused` catch-all into a secondary actuator with narrower internal gates.
 
 ### C. Gaming Compatibility (`absolute`) & 10-Point Jank-Free Playbook (`docs/principles.md#gaming-compatibility`, `#efficiency`)
 - **Fullscreen protection:** Exclusive and borderless fullscreen windows receive zero unasked tiling, resizing, refocusing, borders, underlays, or panels; explicit user chords still reach core.
