@@ -2,9 +2,10 @@
 name: omnitiler-review
 description: >-
   Project-specific read-only implementation and governance review for OmniTiler.
-  Use when reviewing commits, in-flight changes, remediations, or tentative
-  decisions against OmniTiler's Vision, Principles, v4 world contract, gaming
-  safety guarantees, jank-free playbook, and repository record rules.
+  Use when reviewing commits, in-flight changes, remediations, or decisions
+  (made, deferred, tentative, or open) against OmniTiler's Vision, Principles,
+  v4 world contract, gaming safety guarantees, jank-free playbook, and
+  repository record rules.
 ---
 
 # OmniTiler Implementation Review
@@ -89,12 +90,18 @@ something looks subtle or surprising.
 - **Backlog hygiene:** `docs/backlog.md` holds pending work only (one line per item, accurate host-environment tags).
 - **New workspace crates:** Verify notice-enabled targets and non-product roles are declared in `[package.metadata.omnitiler]` per [third-party notices](../../../docs/decisions/development.md#third-party-notices).
 
-## 3. Decision & Question Triage
+## 3. Decision Review & Recommendations
 
-When an implementer submits tentative decisions, wire changes, or open questions:
-1. Evaluate each item against `docs/principles.md#priorities`, `VISION.md`, and the actual code diff.
-2. Surface each decision with a concise engineering recommendation and rationale so the user can settle it directly.
-3. Never ratify product policy, contract changes, or active-decision edits on the user's behalf.
+Review every decision in scope of the report or diff - made/ratified,
+deferred/scheduled, tentative, and open (including wire or contract changes):
+1. Evaluate each decision against `VISION.md`, `docs/principles.md#priorities`,
+   existing records, and the actual code diff.
+2. Provide explicit feedback and a concise engineering recommendation with
+   rationale for every decision across all statuses - confirming sound made
+   decisions or flagging revisit triggers/blind spots, and recommending concrete
+   next steps for deferred, tentative, and open decisions.
+3. Never ratify product policy, contract changes, or active-decision edits on
+   the user's behalf.
 
 ## 4. Review Output Structure
 
@@ -104,7 +111,7 @@ Format the review cleanly for direct handoff:
 3. **Blocking Findings:** Group into committed code bugs, in-flight WIP issues, and repo-record/governance violations. Include clickable `file://` links with line numbers, root cause, and concrete fix direction.
 4. **Non-Blocking Notes:** Concise items with file links and line numbers.
 5. **Per-Commit Verdict Table:** Commit hash, scope, and `PASS` / `PASS WITH NOTES` / `ISSUE`.
-6. **Decision Recommendations (if applicable):** Table mapping each open question or tentative decision to a recommendation and reason, pending user confirmation.
+6. **Decision Review & Recommendations:** Table covering every decision in scope (made/ratified, deferred/scheduled, tentative, and open) with its status, feedback, recommendation, and rationale (any change or ratification remains pending user approval).
 
 ## 5. Skill & Guidance Maintenance
 
