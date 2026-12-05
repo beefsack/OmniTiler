@@ -38,6 +38,7 @@ const JOURNAL_MAX_RECORDS: usize = 2000;
 /// Same 2 s budget as the D-Bus summary call.
 #[cfg(target_os = "linux")]
 const JOURNALCTL_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
 const OS_RELEASE_MAX_CHARS: usize = 200;
 
 /// Selected desktop plus whether the desktop token was actually observed.
