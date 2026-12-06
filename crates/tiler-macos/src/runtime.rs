@@ -1081,6 +1081,7 @@ impl RuntimeHandle {
     }
 
     /// Current native-context publication identity, if any.
+    #[cfg(target_os = "macos")]
     #[must_use]
     pub(crate) fn native_publication(&self) -> Option<crate::runtime_types::NativePublication> {
         lock_shared(&self.shared).native_publication
@@ -1096,6 +1097,7 @@ impl RuntimeHandle {
     /// invalidation clock). Returns the fresh publication when a deferred
     /// receipt made it necessary, and queues the same scope-limited
     /// reconcile after releasing the publication lock.
+    #[cfg(target_os = "macos")]
     pub(crate) fn refresh_publication_read(
         &self,
         read_started: u64,
