@@ -593,6 +593,7 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
             w: w.w,
             h: w.h,
         };
+        let presentation_fullscreen = w.fullscreen || raw.fullscreen.unwrap_or(false);
         // Grounded unknown-home rows: output via geometry,
         // native workspace unknown (never guessed), truthful
         // fullscreen, null maximized/sticky per contract.
@@ -601,7 +602,7 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
             window: WindowId(id),
             output: Some(output),
             rect: Some(rect),
-            fullscreen: Some(w.fullscreen),
+            fullscreen: Some(presentation_fullscreen),
             maximized: None,
             sticky: None,
             minimized: Some(false),
@@ -836,6 +837,61 @@ mod tests {
         BTreeMap<DomainKey, HoldReason>,
     );
 
+    /// Same assembly as [`assemble`], but drives the producer's derived
+    /// borderless presentation: the observed window keeps raw AX fullscreen
+    /// false while the single presentation projection
+    /// (`WindowRawFacts.fullscreen`) and the focused presentation ingress
+    /// carry `presentation_fullscreen`. `chord_held` opens the underlay lane
+    /// so fullscreen suppression is observable beyond the border.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_derived_focus(
+        ctx: &NativeContext,
+        members: &BTreeMap<DomainKey, Vec<(u32, ObservedWindow)>>,
+        memory: &LifetimeMemory,
+        focused: &str,
+        presentation_fullscreen: bool,
+        chord_held: bool,
+        obs: u64,
+        req: u64,
+    ) -> WorldReportV4 {
+        let owned_id = format!("req-{req}");
+        let unreadable = BTreeMap::new();
+        let mut input = ReportInput::new(
+            INCARNATION,
+            GENERATION,
+            ctx,
+            obs,
+            req,
+            &owned_id,
+            members,
+            memory,
+            &[],
+            &unreadable,
+            &[],
+            focused,
+            false,
+        );
+        let mut raw = realistic_raw_for(members);
+        if let Some(facts) = raw.get_mut(focused) {
+            facts.fullscreen = Some(presentation_fullscreen);
+        }
+        input.raw = &raw;
+        let mut presentation = build_presentation_ingress(
+            focused,
+            members,
+            &[],
+            &[],
+            presentation_fullscreen,
+            &eligible(),
+            &style(),
+        );
+        presentation.chord_held = chord_held;
+        input.presentation = presentation;
+        let report = build_report(&mut input);
+        assert_eq!(report.request_id, owned_id);
+        report
+    }
+
     fn empty_maps() -> EmptyReportMaps {
         (BTreeMap::new(), Vec::new(), BTreeMap::new())
     }
@@ -879,6 +935,7 @@ mod tests {
                             tiler_core::world_report::ActivationPolicy::Regular,
                         ),
                         host_hidden: Some(false),
+                        fullscreen: None,
                     },
                 );
             }
@@ -3341,6 +3398,162 @@ mod tests {
         assert!(
             !desired.floating && desired.allocation.is_some(),
             "plain exit tiles with a reserved slot"
+        );
+    }
+
+    #[test]
+    fn derived_borderless_fullscreen_holds_slotless_without_presentation_and_delivers_command() {
+        use tiler_core::world_presentation::{GroupHideReason, PresentationUnderlay};
+        use tiler_core::world_report::{
+            BorderHideReasonV4, CommandDisposition, CommandRejectKind, CommandResult,
+        };
+
+        let ctx = two_display_ctx();
+        let d1 = key("macos-display-1", "space-11");
+        let (mut members, _, _) = empty_maps();
+        // Exact full-display raw AX frame (what the producer's derived rule
+        // matches), but observed raw fullscreen stays false: only the
+        // presentation projection is true.
+        let mut cover = observed(4, 0, 0, 1440, 900);
+        cover.fullscreen = false;
+        members.insert(d1.clone(), vec![(1001, cover)]);
+        let report =
+            assemble_derived_focus(&ctx, &members, &empty_memory(), "1001_4", true, true, 1, 1);
+        assert_eq!(validate_report_v4_reason(&report), None);
+        let fact = report
+            .windows
+            .iter()
+            .find(|w| w.window.0 == "1001_4")
+            .expect("live row");
+        assert_eq!(
+            fact.fullscreen,
+            Some(true),
+            "presentation projection carries the derived fullscreen"
+        );
+        let mut engine = production_engine();
+        let reply = accepted(&report, &mut engine);
+        assert!(reply.ready);
+        let desired = desire(&reply, "1001_4").expect("held row");
+        assert!(desired.floating, "derived fullscreen holds as exception");
+        assert!(
+            desired.allocation.is_none()
+                && desired.effective_frame.is_none()
+                && desired.frame_operation.is_none(),
+            "protected fullscreen takes no slot and authorizes no frame write"
+        );
+        assert!(
+            !reply.presentation.border.visible,
+            "no border on a protected fullscreen surface"
+        );
+        // The focused-fullscreen WindowFact suspends its output first, so
+        // the publish lane's truthful priority is `Suspended` (the
+        // fullscreen-specific branch is asserted below without a
+        // suspension verdict shadowing it).
+        assert_eq!(
+            reply.presentation.border.reason,
+            Some(BorderHideReasonV4::Suspended),
+            "derived fullscreen reaches the presentation suspension lane"
+        );
+        match reply.presentation.underlay {
+            PresentationUnderlay::Hidden { reason, .. } => assert_eq!(
+                reason,
+                GroupHideReason::Suspended,
+                "underlay suppression follows the suspended output"
+            ),
+            other => panic!("no overlay underlay on a protected fullscreen surface: {other:?}"),
+        }
+        // Same valid ingress, no suspension verdict (focus unknown): the
+        // derived presentation flag alone must select the fullscreen
+        // branch for both border and underlay.
+        let mut probe = report.clone();
+        probe.focused_global.clear();
+        probe.foreground_known = false;
+        assert_eq!(validate_report_v4_reason(&probe), None);
+        let probe_reply = accepted(&probe, &mut production_engine());
+        assert_eq!(probe_reply.presentation.suspended_output, None);
+        assert_eq!(
+            probe_reply.presentation.border.reason,
+            Some(BorderHideReasonV4::Fullscreen),
+            "the suppression must name fullscreen, not an empty-foreground default"
+        );
+        match probe_reply.presentation.underlay {
+            PresentationUnderlay::Hidden { reason, .. } => assert_eq!(
+                reason,
+                GroupHideReason::Fullscreen,
+                "underlay suppression names fullscreen"
+            ),
+            other => panic!("no overlay underlay on a protected fullscreen surface: {other:?}"),
+        }
+
+        // An explicit command still reaches the core while the presentation
+        // fact keeps the window held; the fullscreen subject refuses the
+        // unsupported maximize without any frame write, and nothing is
+        // swallowed by the protection.
+        let memory = LifetimeMemory::from_reply(&reply);
+        let mut second =
+            assemble_derived_focus(&ctx, &members, &memory, "1001_4", true, true, 2, 2);
+        second.command_seq = Some(2);
+        second.command = Some(maximize_command("1001_4"));
+        assert_eq!(validate_report_v4_reason(&second), None);
+        let transition =
+            tiler_protocol::world_admission::handle_report_checked(&mut engine, &second, &[]);
+        assert!(
+            matches!(
+                transition.dispositions.first().map(|row| &row.disposition),
+                Some(CommandDisposition::Executed(Some(
+                    CommandResult::Rejected {
+                        kind: CommandRejectKind::StateUnsupported
+                    }
+                )))
+            ),
+            "protected fullscreen command reaches core, got {:?}",
+            transition.dispositions
+        );
+        let reply = match transition.outcome {
+            WorldOutcome::Accepted(reply) => reply,
+            other => panic!("expected accepted refusal reply, got {other:?}"),
+        };
+        assert!(
+            desire(&reply, "1001_4")
+                .is_none_or(|row| row.effective_frame.is_none() && row.frame_operation.is_none()),
+            "refused protected command writes no frame"
+        );
+
+        // Fresh shrunken re-admission: the cover loses its presentation
+        // fullscreen fact and geometry. The same lifetime must leave the
+        // exception and take a normal slot with frame machinery, not stay
+        // held.
+        let mut shrunk = observed(4, 100, 100, 640, 480);
+        shrunk.fullscreen = false;
+        let mut shrunk_members = empty_maps().0;
+        shrunk_members.insert(d1, vec![(1001, shrunk)]);
+        let memory = LifetimeMemory::from_reply(&reply);
+        let third =
+            assemble_derived_focus(&ctx, &shrunk_members, &memory, "1001_4", false, false, 3, 3);
+        assert_eq!(validate_report_v4_reason(&third), None);
+        let fact = third
+            .windows
+            .iter()
+            .find(|w| w.window.0 == "1001_4")
+            .expect("live row");
+        assert_eq!(fact.fullscreen, Some(false));
+        let reply = accepted(&third, &mut engine);
+        let desired = desire(&reply, "1001_4").expect("re-admitted row");
+        assert!(
+            !desired.floating,
+            "ordinary re-admission leaves the fullscreen exception"
+        );
+        assert!(
+            desired.allocation.is_some(),
+            "ordinary re-admission takes a layout slot"
+        );
+        assert!(
+            desired.effective_frame.is_some(),
+            "ordinary re-admission restores the frame target"
+        );
+        assert!(
+            desired.frame_operation.is_none(),
+            "ordinary tiled rows carry no retained float operation"
         );
     }
 

@@ -32,9 +32,21 @@ use tiler_core::size_hints::WindowSizeHints;
 
 use crate::classifier::{ActivationPolicy, AppFacts, AxFacts, CgFacts};
 use crate::ffi::{
-    AxElement, ax_bool_attribute, ax_fullscreen_state, ax_get_frame, ax_is_size_settable,
-    ax_min_size, ax_set_messaging_timeout, ax_string_attribute, ax_window_id, cg_window_list_basic,
+    AxAttributePresence, AxElement, ax_attribute_presence, ax_bool_attribute, ax_fullscreen_state,
+    ax_get_frame, ax_is_size_settable, ax_min_size, ax_set_messaging_timeout, ax_string_attribute,
+    ax_window_id, cg_window_list_basic,
 };
+
+/// Caption controls a standard titled window exposes and a borderless
+/// full-display surface does not. Probed ONLY after a window positively
+/// matches the full-display candidate rule, and the probe stops at the
+/// first positively read control.
+pub(crate) const CAPTION_CONTROL_ATTRIBUTES: [&str; 4] = [
+    "AXCloseButton",
+    "AXZoomButton",
+    "AXMinimizeButton",
+    "AXFullScreenButton",
+];
 
 /// Typed AX/CG facts for one window. `None` is honest unknown (unreadable or
 /// unsupported attribute), never a claim about the window. No titles, no
@@ -47,7 +59,9 @@ pub struct NativeWindowFacts {
     /// `AXSubrole` (e.g. `AXStandardWindow`, `AXDialog`).
     pub subrole: Option<String>,
     /// Fullscreen state (`AXFullScreen`, rift-spelled `AXFullscreen`
-    /// fallback). Required for classification.
+    /// fallback). Required for classification. This is the RAW AX fact and
+    /// stays the only authority for native Space membership, detached
+    /// fullscreen surfaces, and native exit lanes.
     pub fullscreen: Option<bool>,
     /// `AXMinimized`. Required for classification.
     pub minimized: Option<bool>,
@@ -83,6 +97,136 @@ pub(crate) fn is_nonstandard_auxiliary(role: Option<&str>, subrole: Option<&str>
         && subrole == Some(crate::classifier::SUBROLE_UNKNOWN)
 }
 
+/// Exact full-display match: the AX outer frame rounded 1:1 to whole logical
+/// points (the existing v2 cutover convention,
+/// [`crate::topology::PointsRect::to_rect`]) equals one full display frame.
+/// The comparison is against the FULL display rect (menu bar included), never
+/// the work area, and never the CG frame (CG corroborates identity only).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn frame_matches_full_display(
+    frame: &crate::ffi::AxFrame,
+    full_display_frames: &[tiler_core::geometry::Rect],
+) -> bool {
+    frame_matches_any_full_display(frame, full_display_frames.iter().copied())
+}
+
+/// Lazy [`frame_matches_full_display`] for callers holding display domains:
+/// the rounded frame is compared while iterating, never copied into a
+/// temporary collection.
+#[must_use]
+pub(crate) fn frame_matches_any_full_display(
+    frame: &crate::ffi::AxFrame,
+    full_display_frames: impl IntoIterator<Item = tiler_core::geometry::Rect>,
+) -> bool {
+    let rounded = crate::topology::PointsRect {
+        x: frame.x,
+        y: frame.y,
+        w: frame.w,
+        h: frame.h,
+    }
+    .to_rect();
+    rounded.is_some_and(|rect| full_display_frames.into_iter().any(|frame| frame == rect))
+}
+
+/// Positive raw/fullscreen + CG-join + geometry leg. Split from the Space
+/// leg so live callers compare the frame exactly once.
+pub(crate) fn borderless_identity_geometry_match(
+    raw_fullscreen: Option<bool>,
+    cg_joined: bool,
+    frame_matched: bool,
+) -> bool {
+    raw_fullscreen == Some(false) && cg_joined && frame_matched
+}
+
+/// Snapshot-side home evidence for the derived borderless rule, taken from
+/// the SAME single membership read published in `ScopedWindowMeta` plus the
+/// retained user-domain rows from that topology revision (each domain's own
+/// type read already proved the Space user, or recorded the type gap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BorderlessHome {
+    /// Exactly one Space homed by retained readable user domains and no
+    /// matching unreadable-type row: an exact readable user home.
+    User,
+    /// Empty membership (unknown home) or a matching type-gap domain.
+    /// This never claims derived protection or pays the caption probe: the
+    /// raw fact stays false/unasserted, and the existing missing-membership
+    /// hold plus the pre-write exact-membership fence do the protection.
+    Unknown,
+    /// Multi-Space, or a single Space no retained user domain homes
+    /// (non-user or outside the retainable topology).
+    Elsewhere,
+}
+
+/// Classify the snapshot's one membership read against retained domains.
+/// Empty membership is unknown home (never an error), and a type-gap
+/// domain keeps uncertainty: neither invents User authority nor a
+/// positive non-user clear.
+#[must_use]
+pub(crate) fn borderless_home(
+    spaces: &[u64],
+    domains: impl IntoIterator<Item = (u64, bool)>,
+) -> BorderlessHome {
+    let [space] = spaces else {
+        return if spaces.is_empty() {
+            BorderlessHome::Unknown
+        } else {
+            BorderlessHome::Elsewhere
+        };
+    };
+    let mut matched = false;
+    let mut unreadable = false;
+    for (domain_space, readable) in domains {
+        if domain_space == *space {
+            matched = true;
+            unreadable |= !readable;
+        }
+    }
+    match (matched, unreadable) {
+        (false, _) => BorderlessHome::Elsewhere,
+        (true, false) => BorderlessHome::User,
+        (true, true) => BorderlessHome::Unknown,
+    }
+}
+
+/// Derived borderless-fullscreen protection from the snapshot's single
+/// membership read. The cheap local legs gate everything: raw AX fullscreen
+/// explicitly false, the CG identity join, and the exact rounded full-display
+/// AX frame (menu bar included, never the work area or CG geometry). Only an
+/// exact readable user home pays the caption probe. An absent or
+/// indeterminate caption read protects; a known present control, an
+/// unknown home, or a positively elsewhere/non-user home leaves the raw
+/// fact false/unasserted (existing membership holds and the pre-write
+/// exact-membership fence protect without guessing authority). Never feeds
+/// native Space membership or native exit authority.
+pub(crate) fn borderless_fullscreen_protected(
+    raw_fullscreen: Option<bool>,
+    cg_joined: bool,
+    frame_matched: bool,
+    home: BorderlessHome,
+    caption_present: impl FnOnce() -> Option<bool>,
+) -> bool {
+    if !borderless_identity_geometry_match(raw_fullscreen, cg_joined, frame_matched) {
+        return false;
+    }
+    match home {
+        BorderlessHome::User => caption_present() != Some(true),
+        BorderlessHome::Unknown | BorderlessHome::Elsewhere => false,
+    }
+}
+
+/// Live caption probe on the joined window element: stop at the first
+/// positively read control; absence/indeterminacy never stops the scan (a
+/// later present control still clears). Any positively read caption control
+/// clears protection; all-absent/all-unknown protects. Shared by the
+/// snapshot read and the pre-write fence, never collecting the results.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn live_caption_controls_present(window: &AxElement) -> bool {
+    CAPTION_CONTROL_ATTRIBUTES
+        .iter()
+        .any(|name| ax_attribute_presence(window, name) == AxAttributePresence::Present)
+}
+
 impl NativeWindowFacts {
     /// Positively read non-standard auxiliary (see
     /// [`is_nonstandard_auxiliary`]): never a snapshot member, never an
@@ -109,6 +253,10 @@ impl NativeWindowFacts {
         Some(AxFacts {
             role: self.role.clone(),
             subrole: self.subrole.clone(),
+            // Raw AX fullscreen only. The derived borderless protection is
+            // snapshot-side presentation evidence derived from the published
+            // membership read; it never rides these raw classifier facts or
+            // native Space/exit authority.
             fullscreen: self.fullscreen?,
             minimized: self.minimized?,
             modal: self.modal.unwrap_or(modal_fallback),
@@ -441,8 +589,10 @@ pub fn read_app_window_facts(pid: u32) -> Result<NativeReadOutcome, String> {
 }
 
 /// Owner-thread retaining read: the EXACT `AxElement` handles enumerated
-/// and read in this same genuine snapshot alongside their plain facts.
-/// Returns `(outcome, retained)` where `retained` holds one handle per
+/// and read in this same genuine snapshot alongside their plain facts. The
+/// handles feed the snapshot-side caption probe (and anchor admission), so
+/// the derived borderless rule pays no second enumeration. Returns
+/// `(outcome, retained)` where `retained` holds one handle per
 /// successfully read member wid (first handle wins on duplicate wids;
 /// failed legs retain nothing; a non-standard auxiliary retains nothing —
 /// it is never a capture subject). Handles stay on the calling owner thread
@@ -599,11 +749,12 @@ pub fn read_app_window_facts_with_cg_retaining(
                 continue;
             }
         };
+        let raw_fullscreen = ax_fullscreen_state(&window).ok();
         out.push(NativeWindowFacts {
             wid,
             role,
             subrole,
-            fullscreen: ax_fullscreen_state(&window).ok(),
+            fullscreen: raw_fullscreen,
             minimized: ax_bool_attribute(&window, "AXMinimized").ok(),
             modal: ax_bool_attribute(&window, "AXModal").ok(),
             size_settable: ax_is_size_settable(&window).ok(),
@@ -941,5 +1092,208 @@ mod tests {
         // readers fail with named causes, never empty claims.
         assert!(read_app_window_facts(4242).is_err());
         assert!(read_app_facts(4242).is_err());
+    }
+
+    fn display_rect(x: i32, y: i32, w: i32, h: i32) -> tiler_core::geometry::Rect {
+        tiler_core::geometry::Rect { x, y, w, h }
+    }
+
+    fn ax_frame(x: f64, y: f64, w: f64, h: f64) -> crate::ffi::AxFrame {
+        crate::ffi::AxFrame { x, y, w, h }
+    }
+
+    #[test]
+    fn borderless_frame_match_rounds_v2_whole_points_against_full_display() {
+        use crate::ffi::AxFrame;
+        let display = [display_rect(0, 0, 1920, 1080)];
+        assert!(frame_matches_full_display(
+            &AxFrame {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            &display
+        ));
+        // Menu-bar-inclusive full display, never the 25px-shorter work area.
+        assert!(!frame_matches_full_display(
+            &ax_frame(0.0, 25.0, 1920.0, 1055.0),
+            &display
+        ));
+        // Fractional edges round independently to nearest whole point:
+        // 0.4 down and 0.6 up still converge on the exact display frame.
+        assert!(frame_matches_full_display(
+            &ax_frame(0.4, 0.4, 1919.6, 1079.6),
+            &display
+        ));
+        let shifted = [display_rect(1, 1, 1920, 1080)];
+        assert!(frame_matches_full_display(
+            &ax_frame(0.6, 0.6, 1920.4, 1080.4),
+            &shifted
+        ));
+        // A near miss never rounds into the full display.
+        assert!(!frame_matches_full_display(
+            &ax_frame(0.4, 0.4, 1919.4, 1079.4),
+            &display
+        ));
+        // Negative display origins compare exactly, never by absolute value.
+        let left = [display_rect(-1920, 0, 1920, 1080)];
+        assert!(frame_matches_full_display(
+            &ax_frame(-1919.6, 0.4, 1919.6, 1079.6),
+            &left
+        ));
+        assert!(!frame_matches_full_display(
+            &ax_frame(0.0, 0.0, 1920.0, 1080.0),
+            &left
+        ));
+    }
+
+    #[test]
+    fn borderless_home_is_three_way_and_empty_membership_never_panics() {
+        let readable = [(11u64, true)];
+        // An empty list is documented unknown home (never an index panic)
+        // and makes no derived claim: the existing membership fence holds.
+        assert_eq!(borderless_home(&[], readable), BorderlessHome::Unknown);
+        assert_eq!(borderless_home(&[11], readable), BorderlessHome::User);
+        // A homed-but-unreadable Space type is uncertainty, not clear.
+        assert_eq!(
+            borderless_home(&[11], [(11, false)]),
+            BorderlessHome::Unknown
+        );
+        assert_eq!(
+            borderless_home(&[11], [(12, true)]),
+            BorderlessHome::Elsewhere
+        );
+        assert_eq!(
+            borderless_home(&[11, 12], readable),
+            BorderlessHome::Elsewhere
+        );
+        // Shared-display duplicate rows: readable duplicates stay user; a
+        // type-gap duplicate keeps uncertainty.
+        assert_eq!(
+            borderless_home(&[11], [(11, true), (11, true)]),
+            BorderlessHome::User
+        );
+        assert_eq!(
+            borderless_home(&[11], [(11, true), (11, false)]),
+            BorderlessHome::Unknown
+        );
+
+        // Local legs gate every verdict; unknown membership on a matched
+        // full-display frame never claims derived protection (the pre-write
+        // fence holds) and pays no caption read.
+        assert!(!borderless_fullscreen_protected(
+            Some(false),
+            true,
+            true,
+            BorderlessHome::Unknown,
+            || panic!("no caption read without an exact user home")
+        ));
+        assert!(!borderless_fullscreen_protected(
+            Some(false),
+            true,
+            false,
+            BorderlessHome::User,
+            || panic!("no caption read without a frame match")
+        ));
+        assert!(!borderless_fullscreen_protected(
+            Some(false),
+            false,
+            true,
+            BorderlessHome::User,
+            || panic!("no caption read without the CG identity join")
+        ));
+        assert!(!borderless_fullscreen_protected(
+            Some(true),
+            true,
+            true,
+            BorderlessHome::User,
+            || panic!("native fullscreen never derives protection")
+        ));
+        assert!(!borderless_fullscreen_protected(
+            None,
+            true,
+            true,
+            BorderlessHome::User,
+            || panic!("unknown raw fullscreen never derives protection")
+        ));
+    }
+
+    #[test]
+    fn borderless_caption_probe_is_paid_only_for_an_exact_readable_user_home() {
+        use std::cell::Cell;
+        let probes = Cell::new(0);
+        let probe = |present: Option<bool>| {
+            probes.set(probes.get() + 1);
+            present
+        };
+        // Local mismatch, unknown home, and positively elsewhere all skip
+        // the probe entirely and never claim derived protection.
+        assert!(!borderless_fullscreen_protected(
+            Some(true),
+            true,
+            true,
+            BorderlessHome::User,
+            || probe(Some(false))
+        ));
+        assert!(!borderless_fullscreen_protected(
+            Some(false),
+            true,
+            true,
+            BorderlessHome::Unknown,
+            || probe(Some(true))
+        ));
+        assert!(!borderless_fullscreen_protected(
+            Some(false),
+            true,
+            true,
+            BorderlessHome::Elsewhere,
+            || probe(Some(true))
+        ));
+        assert_eq!(probes.get(), 0);
+        // Exact readable user home: absent protects, present clears, and a
+        // missing probe protects (never clears on read uncertainty).
+        assert!(borderless_fullscreen_protected(
+            Some(false),
+            true,
+            true,
+            BorderlessHome::User,
+            || probe(Some(false))
+        ));
+        assert!(!borderless_fullscreen_protected(
+            Some(false),
+            true,
+            true,
+            BorderlessHome::User,
+            || probe(Some(true))
+        ));
+        assert!(borderless_fullscreen_protected(
+            Some(false),
+            true,
+            true,
+            BorderlessHome::User,
+            || probe(None)
+        ));
+        assert_eq!(probes.get(), 3);
+    }
+
+    #[test]
+    fn raw_classifier_facts_keep_raw_fullscreen_not_derived_presentation() {
+        let mut facts = full_facts();
+        assert!(
+            !facts
+                .to_ax_facts(false)
+                .expect("complete facts map")
+                .fullscreen,
+            "raw false never reads as derived fullscreen here"
+        );
+        facts.fullscreen = Some(true);
+        assert!(
+            facts
+                .to_ax_facts(false)
+                .expect("complete facts map")
+                .fullscreen,
+            "native fullscreen stays truthful on the raw leg"
+        );
     }
 }

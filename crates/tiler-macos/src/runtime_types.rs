@@ -613,8 +613,10 @@ pub struct ScopedWindowMeta {
 /// policy echoes, never inferred from legacy classification: `role` is the
 /// raw `AXRole`, `modal` the raw `AXModal`, `resizable` the raw `AXSize`
 /// settability, `layer` the raw `kCGWindowLayer`, `app_id` the owner bundle
-/// ID, `activation_policy` the neutral core policy (`None` when unreadable).
-/// Absent map entries and `None` fields both mean unknown (never a default).
+/// ID, `activation_policy` the neutral core policy (`None` when unreadable),
+/// and `fullscreen` the documented presentation projection (raw native
+/// fullscreen OR derived borderless protection). Absent map entries and
+/// `None` fields both mean unknown (never a default).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WindowRawFacts {
     pub role: Option<String>,
@@ -625,6 +627,11 @@ pub struct WindowRawFacts {
     pub app_id: Option<String>,
     pub activation_policy: Option<tiler_core::world_report::ActivationPolicy>,
     pub host_hidden: Option<bool>,
+    /// Presentation fullscreen fact (raw native fullscreen OR derived
+    /// borderless full-display protection), carried for the one existing
+    /// `WindowFact.fullscreen` projection. Never native Space/exit
+    /// authority: those lanes read the raw AX fact separately.
+    pub fullscreen: Option<bool>,
 }
 
 /// Neutral native window-type normalization (factual vocabulary only, never

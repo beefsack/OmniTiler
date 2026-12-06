@@ -1370,6 +1370,7 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
             app_id: Some("com.example.app".to_owned()),
             activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
             host_hidden: Some(false),
+            fullscreen: None,
         },
     )]);
     let owned_first = "req-1".to_owned();
@@ -2772,6 +2773,61 @@ fn presentation_suspends_for_unhomed_native_fullscreen_focus() {
 
     let mut session = cursor_session();
     let report = next_report(&mut session, &retained, 1);
+    assert!(matches!(
+        &report.presentation,
+        tiler_core::world_report::PresentationRowV4::Valid(ingress)
+            if ingress.foreground_fullscreen == Some(true)
+    ));
+    assert_eq!(
+        accepted_reply(&mut session, &report)
+            .presentation
+            .suspended_output,
+        Some(domain_key().output)
+    );
+}
+
+#[test]
+fn presentation_suspends_for_derived_borderless_focus() {
+    // Raw AX fullscreen stays false; only the retained presentation meta
+    // carries the derived borderless protection. The focused-fullscreen
+    // projection must consume the meta leg, never the raw observed bit.
+    let (pid, wid) = (1001, 1);
+    let mut retained = retained_with_tiled(
+        pid,
+        wid,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1440,
+            h: 900,
+        },
+    );
+    let focused = WindowId(window_id(pid, wid));
+    retained.observed_focus = Some(focused.clone());
+    retained.observed_focus_known = true;
+    let app = retained.apps.get_mut(&pid).unwrap();
+    let entry = app.roster.get_mut(&wid).unwrap();
+    assert_eq!(
+        entry.spaces,
+        vec![11],
+        "a derived cover keeps its positive User membership"
+    );
+    entry.fullscreen_meta = true;
+    entry.observed.as_mut().unwrap().fullscreen = false;
+    assert!(
+        !entry.observed.as_ref().unwrap().fullscreen,
+        "raw AX fullscreen stays false (derived-only shape)"
+    );
+
+    let mut session = cursor_session();
+    let report = next_report(&mut session, &retained, 1);
+    assert!(
+        report
+            .windows
+            .iter()
+            .any(|window| window.window == focused && window.fullscreen == Some(true)),
+        "the presentation projection carries the derived protection"
+    );
     assert!(matches!(
         &report.presentation,
         tiler_core::world_report::PresentationRowV4::Valid(ingress)

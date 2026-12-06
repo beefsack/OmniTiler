@@ -1395,6 +1395,7 @@ fn repro_raw_for(
                     app_id: Some("com.example.app".to_owned()),
                     activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
                     host_hidden: Some(false),
+                    fullscreen: None,
                 },
             );
         }

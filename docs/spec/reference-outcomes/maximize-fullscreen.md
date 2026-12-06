@@ -318,6 +318,7 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
   paths). `S(S-pan-axfs)` + `S(S-pan-model)`.
 - Then Ours KDE: does not infer fullscreen from size, so no maximize-clear but ordinary tiling is possible; Actual game presentation mode is not established by either shape; `D(D-min-games)`
 - Then Ours Windows: captionless monitor containment classifies fullscreen; Actual game presentation mode is not established by either shape; `D(D-min-games)`
+- Then Ours macOS: on a User Space, compare first admission of a captionless full-display cover with a titled window zoomed only to the work area. Protect the cover without a tile write; tile the titled control. If the cover then shrinks, it becomes eligible for ordinary tiling ([borderless fullscreen decision](../../decisions/macos.md#borderless-fullscreen-detection)).
 - Variant hook: V-FS-SLOT.
 
 ## New scenarios (GWT; fixtures/actions/discriminators per the approved expansion record)

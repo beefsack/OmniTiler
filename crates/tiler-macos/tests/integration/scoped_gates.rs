@@ -346,6 +346,26 @@ fn other_space_membership_writes_nothing() {
     );
     assert!(matches!(completion, AxCompletion::FencedNoCall { .. }));
     assert!(setter.sets.is_empty(), "other-Space windows take no writes");
+    // Empty membership (unknown home) likewise refuses before any write:
+    // no derived fullscreen claim is needed for the pre-write hold.
+    gates.membership = Ok(Vec::new());
+    let mut setter = FakeSetter::ok();
+    let (completion, _) = apply_scoped_frame(
+        &scope,
+        &identity,
+        &gates,
+        &mut setter,
+        4242,
+        7,
+        &frame(),
+        9,
+        0,
+    );
+    assert!(matches!(completion, AxCompletion::FencedNoCall { .. }));
+    assert!(
+        setter.sets.is_empty(),
+        "unknown-home windows take no writes"
+    );
     // Sticky multi-Space likewise refuses.
     gates.membership = Ok(vec![11, 12]);
     let mut setter = FakeSetter::ok();
@@ -720,8 +740,19 @@ fn build_scoped_snapshot_maps_complete_reads_with_membership() {
         8 => Ok(vec![21]),
         _ => Ok(vec![]),
     };
-    let snapshot = build_scoped_snapshot(4242, 9, &outcome, &app, &spaces_of, Some(7), true, false)
-        .expect("complete read maps");
+    let snapshot = build_scoped_snapshot(
+        4242,
+        9,
+        &outcome,
+        &app,
+        &spaces_of,
+        &[],
+        &|_| Some(false),
+        Some(7),
+        true,
+        false,
+    )
+    .expect("complete read maps");
     assert_eq!(snapshot.revision, 9);
     assert_eq!(snapshot.windows.len(), 2);
     assert_eq!(snapshot.meta.len(), 2);
@@ -783,6 +814,8 @@ fn build_scoped_snapshot_refuses_unhomed_and_incomplete_reads() {
             &outcome,
             &app,
             &|_| Err("sls down".to_owned()),
+            &[],
+            &|_| Some(false),
             None,
             false,
             false
@@ -810,6 +843,8 @@ fn build_scoped_snapshot_refuses_unhomed_and_incomplete_reads() {
             &outcome,
             &app,
             &|_| Ok(vec![11]),
+            &[],
+            &|_| Some(false),
             None,
             false,
             false

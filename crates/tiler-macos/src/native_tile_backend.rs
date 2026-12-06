@@ -122,6 +122,12 @@ pub trait TileGates {
     /// very next leg. Cleared cell refuses outright.
     fn topology_revision(&self) -> Result<u64, String>;
     /// Fullscreen/minimized/hidden recheck immediately before effects.
+    /// Precondition: called only immediately after a successful
+    /// `current_user_space` in the same fence pass (which proved the exact
+    /// singleton, current, user-typed Space membership) and after
+    /// `cg_owner`. Implementations may consume that proof as their
+    /// documented precondition instead of repeating SLS membership/type
+    /// reads; they must still re-read the fresh AX show state.
     fn show_state(&self, wid: u32) -> Result<WindowShowState, String>;
     /// Worker-liveness fence rechecked between setter legs: a set worker
     /// stop flag or a superseding desired set withholds the remaining legs
@@ -300,6 +306,10 @@ pub fn fence_scoped_effect(
     expect_revision: u64,
 ) -> Result<u64, String> {
     let current = fence_membership(scope, identity, gates, pid, wid, expect_revision)?;
+    // `fence_membership` just proved the exact current user-Space
+    // membership and CG join; `show_state` consumes that proof and re-reads
+    // only the fresh AX show state (and, for a raw-false candidate, the
+    // fresh frame/caption probe).
     let state = gates.show_state(wid)?;
     if state.minimized {
         return Err("minimized: withholding geometry write".to_owned());
@@ -937,8 +947,14 @@ pub(crate) fn classify_retained_membership(
 /// allowed to refuse the snapshot). Only
 /// genuinely incomplete captures refuse whole, own-process rows omit, and
 /// minimized/hidden-app rows omit into the retained minimized path.
-/// `focused_wid` plus `focus_cg_owned` ride for the worker-stamped evidence
-/// gate.
+/// `spaces_of` is read ONCE per live window and published in
+/// [`ScopedWindowMeta::spaces`]; the derived borderless rule consumes that
+/// SAME evidence against the retained `domains` (full display rects plus
+/// readable user-Space rows), so the candidate and the published membership
+/// can never disagree. `caption_present` probes the exact retained element;
+/// it is paid only for an exact rounded full-display candidate on an exact
+/// readable user home. `focused_wid` plus `focus_cg_owned` ride for the
+/// worker-stamped evidence gate.
 #[allow(clippy::too_many_arguments)]
 pub fn build_scoped_snapshot(
     pid: u32,
@@ -946,6 +962,8 @@ pub fn build_scoped_snapshot(
     outcome: &NativeReadOutcome,
     app_facts: &NativeAppFacts,
     spaces_of: &dyn Fn(u32) -> Result<Vec<u64>, String>,
+    domains: &[crate::runtime_types::NativeDomain],
+    caption_present: &dyn Fn(u32) -> Option<bool>,
     focused_wid: Option<u32>,
     focus_cg_owned: bool,
     _modal_fallback: bool,
@@ -1029,7 +1047,7 @@ pub fn build_scoped_snapshot(
                 // reuses the last-known retained home downstream, never a
                 // fresh guess from this snapshot.
                 spaces: Vec::new(),
-                fullscreen: facts.fullscreen.unwrap_or(false),
+                fullscreen: facts.fullscreen == Some(true),
                 minimized: true,
                 hidden: app_facts.hidden,
                 role: facts.role.clone(),
@@ -1050,7 +1068,7 @@ pub fn build_scoped_snapshot(
             meta.push(ScopedWindowMeta {
                 wid: facts.wid,
                 spaces: Vec::new(),
-                fullscreen: facts.fullscreen.unwrap_or(false),
+                fullscreen: facts.fullscreen == Some(true),
                 minimized: false,
                 hidden: true,
                 role: facts.role.clone(),
@@ -1074,6 +1092,9 @@ pub fn build_scoped_snapshot(
             // derives float from window type / modal / transient). Always
             // neutral false, never a classifier echo.
             floating: false,
+            // RAW AX fullscreen only: derived borderless protection rides
+            // the meta/raw presentation leg (never native Space or exit
+            // authority).
             fullscreen: facts.fullscreen.unwrap_or(false),
             hints: facts.size_hints(),
         };
@@ -1089,10 +1110,31 @@ pub fn build_scoped_snapshot(
                 observed.wid
             )
         })?;
+        // Derived borderless protection shares this ONE membership read
+        // with the published meta row. Local legs (raw false, CG identity
+        // join, exact full-display AX frame) gate the caption probe; only an
+        // exact readable user home pays it. Unknown membership never claims
+        // derived protection: the raw fact stays false and the existing
+        // membership holds plus the pre-write exact-membership fence guard
+        // the window without guessing authority.
+        let home = crate::native_facts::borderless_home(
+            &spaces,
+            domains.iter().map(|domain| (domain.space, domain.readable)),
+        );
+        let borderless = crate::native_facts::borderless_fullscreen_protected(
+            facts.fullscreen,
+            facts.cg_layer.is_some() && facts.cg_onscreen.is_some(),
+            crate::native_facts::frame_matches_any_full_display(
+                &frame,
+                domains.iter().map(|domain| domain.bounds),
+            ),
+            home,
+            || caption_present(observed.wid),
+        );
         meta.push(ScopedWindowMeta {
             wid: observed.wid,
             spaces,
-            fullscreen: facts.fullscreen.unwrap_or(false),
+            fullscreen: facts.fullscreen == Some(true) || borderless,
             minimized: facts.minimized.unwrap_or(false),
             hidden: app_facts.hidden,
             // Raw neutral facts for core classification (never policy
@@ -1974,7 +2016,8 @@ mod native {
             // per-read legs): an incomplete read never publishes as a
             // complete replacement (which would invent destruction). The
             // retaining read returns the EXACT handles from this same
-            // enumeration for anchor admission below (no second join).
+            // enumeration for the snapshot caption probe and anchor
+            // admission below (no second join).
             let (outcome, retained) = read_app_window_facts_retaining(self.pid)?;
             // Owner-thread app facts: the same `NSRunningApplication`
             // model reads as the main-thread supplier (justified
@@ -2021,13 +2064,26 @@ mod native {
                 }
                 None => (None, false),
             };
+            // One membership read per live window, shared by the published
+            // meta row and the derived borderless rule. The caption probe
+            // reuses the EXACT retained handles from the same enumeration
+            // and is paid only for an exact full-display candidate on an
+            // exact readable user home.
             let spaces_of = |wid: u32| crate::ffi::sls_spaces_for_window(wid);
+            let caption_present = |wid: u32| {
+                retained
+                    .iter()
+                    .find(|(retained_wid, _)| *retained_wid == wid)
+                    .map(|(_, window)| crate::native_facts::live_caption_controls_present(window))
+            };
             let mut snapshot = build_scoped_snapshot(
                 self.pid,
                 ctx.revision,
                 &outcome,
                 &app_facts,
                 &spaces_of,
+                &ctx.domains,
+                &caption_present,
                 focused_wid,
                 focus_cg_owned,
                 false,
@@ -2787,6 +2843,34 @@ mod native {
                 )
             })
         }
+
+        /// Fresh borderless full-display protection for the exact joined
+        /// window. This consumes the evidence the SAME fence just proved:
+        /// `cg_owner` validated the CG join and `current_user_space`
+        /// validated the exact singleton user-typed current-Space membership
+        /// (documented `show_state` precondition), so no SLS membership/type
+        /// read is repeated. Only the fresh AX frame is re-read, and only an
+        /// exact rounded full-display match pays the lazy caption probe. A
+        /// fresh frame mismatch clears; absent (`kAXErrorNoValue`) and
+        /// indeterminate caption reads protect.
+        fn borderless_fullscreen_fresh(&self, window: &AxElement) -> Result<bool, String> {
+            let frame = ax_get_frame(window)
+                .map_err(|_| "frame unreadable; refusing borderless check".to_owned())?;
+            let ctx = self.live_context()?;
+            if !crate::native_facts::borderless_identity_geometry_match(
+                Some(false),
+                true,
+                crate::native_facts::frame_matches_any_full_display(
+                    &frame,
+                    ctx.domains.iter().map(|domain| domain.bounds),
+                ),
+            ) {
+                return Ok(false);
+            }
+            // Lazy caption probe: stops at the first present control, never
+            // collects presence rows.
+            Ok(!crate::native_facts::live_caption_controls_present(window))
+        }
     }
 
     impl TileGates for NativeGates {
@@ -2932,6 +3016,13 @@ mod native {
             Ok(self.live_context()?.revision)
         }
 
+        /// Precondition: called only immediately after
+        /// [`Self::current_user_space`] returned successfully in the SAME
+        /// fence pass, which proved the window's exact singleton membership,
+        /// the current display row, and its live user type; the caller's
+        /// `cg_owner` leg proved the CG identity join. The derived
+        /// borderless recheck therefore consumes that proof and re-reads
+        /// only the fresh AX frame and caption probe.
         fn show_state(&self, wid: u32) -> Result<WindowShowState, String> {
             if wid != self.wid {
                 return Err("fence target mismatch; refusing".to_owned());
@@ -2945,8 +3036,20 @@ mod native {
             let minimized = crate::ffi::ax_bool_attribute(&window, "AXMinimized")
                 .map_err(|_| "minimized unreadable; refusing".to_owned())?;
             let hidden = crate::ffi::app_hidden_for_pid(self.pid as i32).unwrap_or(true);
+            // The fence refuses minimized/hidden/native-fullscreen windows
+            // regardless of derived evidence, so skip the extra frame and
+            // caption work for them. Only a plain raw-false window can be a
+            // derived cover worth revalidating.
+            if minimized || hidden || fullscreen {
+                return Ok(WindowShowState {
+                    fullscreen,
+                    minimized,
+                    hidden_app: hidden,
+                });
+            }
+            let borderless = self.borderless_fullscreen_fresh(&window)?;
             Ok(WindowShowState {
-                fullscreen,
+                fullscreen: borderless,
                 minimized,
                 hidden_app: hidden,
             })
@@ -3283,6 +3386,34 @@ mod tests {
         }
     }
 
+    /// One retained readable user domain. The fixture frame (800x600) is
+    /// deliberately NOT its full display rect, so ordinary fixture rows
+    /// never derive protection; the projection test opts in with an exact
+    /// full-display frame.
+    fn snapshot_domains() -> Vec<crate::runtime_types::NativeDomain> {
+        vec![crate::runtime_types::NativeDomain {
+            cg_id: 1,
+            uuid: None,
+            output: tiler_core::directional::OutputId("macos-display-1".to_owned()),
+            workspace: tiler_core::directional::WorkspaceId(crate::topology::workspace_key(11)),
+            space: 11,
+            current: true,
+            readable: true,
+            bounds: tiler_core::geometry::Rect {
+                x: 0,
+                y: 0,
+                w: 1440,
+                h: 900,
+            },
+            visible: tiler_core::geometry::Rect {
+                x: 0,
+                y: 25,
+                w: 1440,
+                h: 875,
+            },
+        }]
+    }
+
     fn reason_app() -> NativeAppFacts {
         NativeAppFacts {
             pid: 4242,
@@ -3291,6 +3422,187 @@ mod tests {
             is_own_bundle: false,
             app_id: None,
         }
+    }
+
+    #[test]
+    fn snapshot_keeps_raw_fullscreen_and_projects_derived_presentation_into_meta() {
+        // The owner read stays raw; the snapshot derives protection from
+        // the SAME membership read it publishes and keeps the RAW AX
+        // fullscreen false on the observed window (native Space/exit
+        // authority) while the meta presentation row carries the protected
+        // fullscreen state for the existing WindowFact projection.
+        let mut read = reason_fixture(7, false, Some(crate::classifier::SUBROLE_STANDARD));
+        read.windows[0].frame = Some(AxFrame {
+            x: 0.0,
+            y: 0.0,
+            w: 1440.0,
+            h: 900.0,
+        });
+        assert_eq!(read.windows[0].fullscreen, Some(false));
+        let snap = build_scoped_snapshot(
+            4242,
+            9,
+            &read,
+            &reason_app(),
+            &|_| Ok(vec![11]),
+            &snapshot_domains(),
+            &|_| Some(false),
+            None,
+            false,
+            false,
+        )
+        .expect("complete facts snapshot");
+        assert_eq!(snap.windows.len(), 1);
+        assert!(
+            !snap.windows[0].fullscreen,
+            "observed window keeps the raw AX fact"
+        );
+        assert_eq!(snap.meta.len(), 1);
+        assert!(
+            snap.meta[0].fullscreen,
+            "retained meta carries the presentation projection"
+        );
+    }
+
+    #[test]
+    fn snapshot_derives_borderless_protection_from_the_published_membership_once() {
+        fn full_display_read() -> crate::native_facts::NativeReadOutcome {
+            let mut read = reason_fixture(7, false, Some(crate::classifier::SUBROLE_STANDARD));
+            read.windows[0].frame = Some(AxFrame {
+                x: 0.0,
+                y: 0.0,
+                w: 1440.0,
+                h: 900.0,
+            });
+            read
+        }
+        let reads = Cell::new(0);
+        let spaces_of = |_wid: u32| {
+            reads.set(reads.get() + 1);
+            Ok(vec![11u64])
+        };
+        let caption_calls = Cell::new(0);
+        let caption_absent = |_wid: u32| {
+            caption_calls.set(caption_calls.get() + 1);
+            Some(false)
+        };
+        let snap = build_scoped_snapshot(
+            4242,
+            9,
+            &full_display_read(),
+            &reason_app(),
+            &spaces_of,
+            &snapshot_domains(),
+            &caption_absent,
+            None,
+            false,
+            false,
+        )
+        .expect("complete facts snapshot");
+        assert_eq!(
+            reads.get(),
+            1,
+            "one membership read feeds both the candidate and the published row"
+        );
+        assert_eq!(snap.meta[0].spaces, vec![11]);
+        assert!(
+            snap.meta[0].fullscreen,
+            "exact readable user home plus absent captions protects"
+        );
+        assert_eq!(caption_calls.get(), 1, "the candidate pays one probe");
+
+        // A positively present caption control clears protection; the same
+        // single membership read still publishes.
+        let snap = build_scoped_snapshot(
+            4242,
+            9,
+            &full_display_read(),
+            &reason_app(),
+            &|_| Ok(vec![11u64]),
+            &snapshot_domains(),
+            &|_| Some(true),
+            None,
+            false,
+            false,
+        )
+        .expect("complete facts snapshot");
+        assert_eq!(snap.meta[0].spaces, vec![11]);
+        assert!(
+            !snap.meta[0].fullscreen,
+            "a known present caption control clears the derived inference"
+        );
+
+        // Empty membership is unknown home: it must not panic or invent
+        // protection (the pre-write fence holds instead), and no caption
+        // probe is paid without an exact readable user home.
+        let empty_caption_calls = Cell::new(0);
+        let snap = build_scoped_snapshot(
+            4242,
+            9,
+            &full_display_read(),
+            &reason_app(),
+            &|_| Ok(Vec::new()),
+            &snapshot_domains(),
+            &|_| {
+                empty_caption_calls.set(empty_caption_calls.get() + 1);
+                Some(true)
+            },
+            None,
+            false,
+            false,
+        )
+        .expect("empty membership admits as unknown home");
+        assert!(snap.meta[0].spaces.is_empty());
+        assert!(
+            !snap.meta[0].fullscreen,
+            "unknown home never claims derived protection"
+        );
+        assert_eq!(empty_caption_calls.get(), 0);
+
+        // A homed-but-unreadable Space type is uncertainty: no derived
+        // claim either way, and no probe without a readable user row.
+        let mut gap_domains = snapshot_domains();
+        gap_domains[0].readable = false;
+        let snap = build_scoped_snapshot(
+            4242,
+            9,
+            &full_display_read(),
+            &reason_app(),
+            &|_| Ok(vec![11u64]),
+            &gap_domains,
+            &|_| None,
+            None,
+            false,
+            false,
+        )
+        .expect("type-gap domain admits with uncertainty");
+        assert_eq!(snap.meta[0].spaces, vec![11]);
+        assert!(
+            !snap.meta[0].fullscreen,
+            "a user-space type gap never invents derived protection"
+        );
+
+        // A positively non-user/elsewhere home clears without a probe.
+        let elsewhere_caption_calls = Cell::new(0);
+        let snap = build_scoped_snapshot(
+            4242,
+            9,
+            &full_display_read(),
+            &reason_app(),
+            &|_| Ok(vec![99u64]),
+            &snapshot_domains(),
+            &|_| {
+                elsewhere_caption_calls.set(elsewhere_caption_calls.get() + 1);
+                Some(false)
+            },
+            None,
+            false,
+            false,
+        )
+        .expect("elsewhere home admits as ordinary");
+        assert_eq!(snap.meta[0].spaces, vec![99]);
+        assert!(!snap.meta[0].fullscreen);
+        assert_eq!(elsewhere_caption_calls.get(), 0);
     }
 
     #[test]
@@ -3305,6 +3617,8 @@ mod tests {
             &reason_fixture(7, true, Some(crate::classifier::SUBROLE_STANDARD)),
             &reason_app(),
             &|_| Ok(vec![11u64]),
+            &snapshot_domains(),
+            &|_| Some(false),
             None,
             false,
             false,
@@ -3349,6 +3663,8 @@ mod tests {
             &reason_fixture(7, false, Some(crate::classifier::SUBROLE_STANDARD)),
             &hidden_app,
             &|_| Ok(vec![11u64]),
+            &snapshot_domains(),
+            &|_| Some(false),
             None,
             false,
             false,
@@ -3379,6 +3695,8 @@ mod tests {
             &reason_fixture(9, false, None),
             &reason_app(),
             &|_| Ok(vec![11u64]),
+            &snapshot_domains(),
+            &|_| Some(false),
             None,
             false,
             false,
@@ -3402,6 +3720,8 @@ mod tests {
             &reason_fixture(7, false, Some(crate::classifier::SUBROLE_STANDARD)),
             &reason_app(),
             &|_| Ok(vec![11u64]),
+            &snapshot_domains(),
+            &|_| Some(false),
             None,
             false,
             false,
@@ -3443,6 +3763,8 @@ mod tests {
             &outcome,
             &reason_app(),
             &spaces_of,
+            &snapshot_domains(),
+            &|_| Some(false),
             None,
             false,
             false,
@@ -3470,6 +3792,8 @@ mod tests {
             &outcome,
             &reason_app(),
             &partial_spaces,
+            &snapshot_domains(),
+            &|_| Some(false),
             None,
             false,
             false,

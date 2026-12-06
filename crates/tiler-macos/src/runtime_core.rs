@@ -136,6 +136,7 @@ impl RosterEntry {
                     app_id: self.app_id.clone(),
                     activation_policy: self.activation_policy,
                     host_hidden: Some(self.hidden_meta),
+                    fullscreen: Some(self.fullscreen_meta),
                 }
             }
             Some(_) => crate::runtime_types::WindowRawFacts::default(),
@@ -148,6 +149,7 @@ impl RosterEntry {
                 app_id: self.app_id.clone(),
                 activation_policy: self.activation_policy,
                 host_hidden: Some(self.hidden_meta),
+                fullscreen: Some(self.fullscreen_meta),
             },
         }
     }
@@ -419,11 +421,16 @@ pub(crate) fn collect_window_facts(
             h: w.h,
         };
         let raw = raw_of(&id);
+        // The existing fullscreen fact is the presentation projection:
+        // raw AX fullscreen OR the retained derived borderless protection.
+        // Native Space/exit authority reads the raw AX leg elsewhere and
+        // is never manufactured from this map.
+        let fullscreen = w.fullscreen || raw.fullscreen.unwrap_or(false);
         facts.push(v4_fact(
             WindowId(id),
             Some(domain.output.clone()),
             Some(rect),
-            Some(w.fullscreen),
+            Some(fullscreen),
             Some(false),
             Some(w.hints),
             NativeWorkspaceFact::Value(domain.workspace.0.clone()),
@@ -459,6 +466,7 @@ pub(crate) fn minimized_fact(entry: &MinimizedRecord) -> WindowFact {
             app_id: entry.app_id.clone(),
             activation_policy: entry.activation_policy,
             host_hidden: Some(entry.host_hidden),
+            fullscreen: Some(entry.fullscreen),
         },
     )
 }

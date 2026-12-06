@@ -57,6 +57,17 @@ use crate::engine::EngineMessage;
 /// `tests::ax_error_codes_bind_sdk_constants`.
 pub const AX_NOT_IMPLEMENTED: i32 = -25208;
 
+/// One named AX sub-element accessor read (`AXCloseButton`, `AXZoomButton`,
+/// ...). `Absent` is only an observed `kAXErrorNoValue`; every other failure,
+/// including a non-element value, stays `Indeterminate` (unknown, never
+/// absence). Read-only and never guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxAttributePresence {
+    Present,
+    Absent,
+    Indeterminate,
+}
+
 pub fn ax_error_name(code: i32) -> String {
     match code {
         0 => "kAXErrorSuccess".to_owned(),
@@ -10982,6 +10993,25 @@ mod macos {
         })
     }
 
+    /// Presence of one named sub-element accessor (`AXCloseButton`,
+    /// `AXZoomButton`, `AXMinimizeButton`, `AXFullScreenButton`, ...).
+    /// `Absent` is reserved for an observed `kAXErrorNoValue`; any other
+    /// status, or a readable value that is not an AX element, is
+    /// `Indeterminate` (unknown, never absence). Read-only.
+    pub fn ax_attribute_presence(element: &AxElement, name: &str) -> super::AxAttributePresence {
+        match element.copy_attribute(name) {
+            Err(code) if code == AX_NO_VALUE => super::AxAttributePresence::Absent,
+            Err(_) => super::AxAttributePresence::Indeterminate,
+            Ok(value) => {
+                if value.downcast::<AXUIElement>().is_ok() {
+                    super::AxAttributePresence::Present
+                } else {
+                    super::AxAttributePresence::Indeterminate
+                }
+            }
+        }
+    }
+
     /// Whether the app owning `pid` is hidden (`NSRunningApplication.isHidden`,
     /// public AppKit, no AX consent involved). Caller-thread read (main);
     /// unknown pids are `Err`, never assumed visible.
@@ -11490,14 +11520,14 @@ pub use macos::{
     SegmentReadback, SegmentRow, SlpsPsn, SlsBridgedAvailability, SlsDisplayRow, SlsMoveSymbols,
     TapChordSpec, TapHit, TapPump, TapSource, TapSourceReport, WorkspaceIndicator, activate_app,
     activation_policy_raw_for_pid, app_hidden_for_pid, audit_self, ax_action_names,
-    ax_app_focus_leg, ax_attribute_names, ax_bool_attribute, ax_children, ax_direct_focused_read,
-    ax_display_id, ax_element_at_position, ax_element_attribute, ax_elements_equal,
-    ax_focused_preimage, ax_focused_preimage_detailed, ax_focused_preimage_evidence,
-    ax_focused_window_state, ax_fullscreen_state, ax_get_frame, ax_hit_test_detail,
-    ax_hit_test_owner, ax_identifier, ax_is_process_trusted, ax_is_size_settable, ax_min_size,
-    ax_observe_bounded, ax_observe_session, ax_perform_action, ax_raise,
-    ax_selected_focus_evidence, ax_set_bool_attribute, ax_set_focused_window, ax_set_frame,
-    ax_set_messaging_timeout, ax_set_position, ax_set_size, ax_string_attribute,
+    ax_app_focus_leg, ax_attribute_names, ax_attribute_presence, ax_bool_attribute, ax_children,
+    ax_direct_focused_read, ax_display_id, ax_element_at_position, ax_element_attribute,
+    ax_elements_equal, ax_focused_preimage, ax_focused_preimage_detailed,
+    ax_focused_preimage_evidence, ax_focused_window_state, ax_fullscreen_state, ax_get_frame,
+    ax_hit_test_detail, ax_hit_test_owner, ax_identifier, ax_is_process_trusted,
+    ax_is_size_settable, ax_min_size, ax_observe_bounded, ax_observe_session, ax_perform_action,
+    ax_raise, ax_selected_focus_evidence, ax_set_bool_attribute, ax_set_focused_window,
+    ax_set_frame, ax_set_messaging_timeout, ax_set_position, ax_set_size, ax_string_attribute,
     ax_system_focus_leg, ax_window_id, ax_window_id_detailed, ax_window_title,
     border_system_accent, bundle_id_for_pid, cg_carrier_above_target, cg_carrier_below_targets,
     cg_display_uuid, cg_post_event_access_known, cg_window_list_all, cg_window_list_basic,
@@ -12007,6 +12037,10 @@ mod stub {
 
     pub fn ax_element_attribute(_element: &AxElement, _name: &str) -> Result<AxElement, String> {
         Err("macOS-only".to_owned())
+    }
+
+    pub fn ax_attribute_presence(_element: &AxElement, _name: &str) -> super::AxAttributePresence {
+        super::AxAttributePresence::Indeterminate
     }
 
     pub fn app_hidden_for_pid(_pid: i32) -> Result<bool, String> {

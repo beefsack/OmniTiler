@@ -509,6 +509,7 @@ mod directional_codec_tests {
                             tiler_core::world_report::ActivationPolicy::Regular,
                         ),
                         host_hidden: Some(false),
+                        fullscreen: None,
                     },
                 );
             }
@@ -686,6 +687,7 @@ mod directional_codec_tests {
                             tiler_core::world_report::ActivationPolicy::Regular,
                         ),
                         host_hidden: Some(false),
+                        fullscreen: None,
                     },
                 );
             }
@@ -1236,6 +1238,7 @@ mod trailing_command_tests {
                                 tiler_core::world_report::ActivationPolicy::Regular,
                             ),
                             host_hidden: Some(false),
+                            fullscreen: None,
                         },
                     );
                 }
