@@ -495,6 +495,18 @@ pub(crate) struct Shared {
     /// `None` until the first successful derivation; scoped observations
     /// and effects fence while it is absent.
     pub(crate) native_context: Option<Arc<NativeContext>>,
+    /// Adapter-private causal identity of the current native publication,
+    /// written under the same lock as `native_context` so the engine always
+    /// captures the exact pair. `None` before the first publication and on
+    /// clear; never derived from the topology fingerprint.
+    pub(crate) native_publication: Option<crate::runtime_types::NativePublication>,
+    /// True while the engine holds creation receipts deferred behind an
+    /// older publication. Main-thread publishers consult it to enqueue one
+    /// scope-limited receipt reconcile after a new publication, so a receipt
+    /// staged before the covering readback still gets the report that can
+    /// carry it. The engine clears it whenever no deferred receipt remains;
+    /// a stale true only costs one no-op reconcile.
+    pub(crate) creation_receipt_pending: bool,
     /// Live cell handle cloned into per-app backends at bind time. The
     /// single shared source for every setter-leg fence read; written
     /// synchronously by [`RuntimeHandle::update_topology`] (and cleared by

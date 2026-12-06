@@ -6,7 +6,9 @@
 //! stages raw attempt evidence with genuine reads on every path, and never
 //! invents verdicts.
 
-use crate::runtime_types::{InputSemanticAction, SelectPhysical};
+use crate::runtime_types::{
+    CreationWitness, InputSemanticAction, NativePublication, SelectPhysical, next_causal_stamp,
+};
 use std::collections::BTreeSet;
 use tiler_core::directional::OutputId;
 use tiler_core::world_report::FrameSetter;
@@ -527,6 +529,9 @@ impl PendingCreation {
             // A later-turn delta is not causal identity proof.
             created: None,
             attempt_ms: self.attempt_ms,
+            // Completed read stamp: a publication begun after this is
+            // causally later than the after-image observation.
+            acquired: next_causal_stamp(),
         })
     }
 }
@@ -549,6 +554,32 @@ pub struct CreationReport {
     pub order_after: Vec<u64>,
     pub created: Option<u64>,
     pub attempt_ms: u64,
+    /// Adapter-private causal stamp at the completed read that proved this
+    /// after-image. A later publication begun after it is causally newer
+    /// than the read; a publication merely delivered later is not.
+    pub acquired: u64,
+}
+
+impl CreationReport {
+    /// Witness for immediate producers: the completed read stamp, no exact
+    /// supplier publication (the report's after-image did not come from a
+    /// published snapshot).
+    pub fn witness(&self) -> CreationWitness {
+        CreationWitness {
+            acquired: self.acquired,
+            supplied: None,
+        }
+    }
+
+    /// Witness for a delayed receipt whose after-image came from `row`,
+    /// published as `publication`: the exact supplier is eligible even
+    /// though its publication began before the completed read.
+    pub fn witness_supplied(&self, publication: Option<NativePublication>) -> CreationWitness {
+        CreationWitness {
+            acquired: self.acquired,
+            supplied: publication,
+        }
+    }
 }
 
 /// Verified select outcome: the proven effect plus its raw attempt reads.
@@ -1715,6 +1746,7 @@ pub(crate) fn drain_claimed_select_with(
             order_after,
             created,
             attempt_ms,
+            acquired: next_causal_stamp(),
         })
     };
     // Real readable full pre-order is required before any actuation: an
@@ -2488,7 +2520,7 @@ pub(crate) fn run_batch_step(
     let Some(report) = build_dispatch_report(
         session,
         retained,
-        &DispatchContext::Native(std::sync::Arc::clone(ctx)),
+        &DispatchContext::native(std::sync::Arc::clone(ctx)),
         &[],
         ticket.observation_seq,
         ticket.request_seq,

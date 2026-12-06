@@ -1736,6 +1736,9 @@ fn trailing_creation_for_append(
         order_after: prep.after.clone(),
         created: Some(created),
         attempt_ms,
+        // Completed owner post-append read: a publication begun after this
+        // is causally later than the after-image observation.
+        acquired: crate::runtime_types::next_causal_stamp(),
     })
 }
 

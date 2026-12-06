@@ -1080,6 +1080,11 @@ pub(crate) fn dispatch_gesture_report(
             None,
         );
     };
+    // Deferred receipts promoted/dropped by this build: the shared hint
+    // stays true only while a post-publication reconcile is still owed.
+    if !report.creation_attempts.is_empty() && !session.has_deferred_creations() {
+        lock_shared(shared).creation_receipt_pending = false;
+    }
     let core_clock = crate::stage_timing::PhaseClock::start();
     let outcome = typed_transact(session, &report);
     if let Some(span) = crate::stage_timing::with_current(|held| *held) {
@@ -1812,6 +1817,11 @@ fn dispatch_ticket_inner(
         );
         return DispatchVerdict::NoReport;
     };
+    // Deferred receipts promoted/dropped by this build: the shared hint
+    // stays true only while a post-publication reconcile is still owed.
+    if !report.creation_attempts.is_empty() && !session.has_deferred_creations() {
+        lock_shared(shared).creation_receipt_pending = false;
+    }
     if stale_fence.refusal {
         // The report build drained ordinary feedback exactly as on any
         // refusal, but the exact anchor was not proved: no Home command and
@@ -7351,7 +7361,7 @@ mod tests {
             &inbox,
             &focus_queue,
             8,
-            DispatchContext::Native(Arc::clone(&ctx)),
+            DispatchContext::native(Arc::clone(&ctx)),
             Vec::new(),
             first,
             None,
@@ -7403,7 +7413,7 @@ mod tests {
             &inbox,
             &focus_queue,
             8,
-            DispatchContext::Native(Arc::clone(&ctx)),
+            DispatchContext::native(Arc::clone(&ctx)),
             Vec::new(),
             replay,
             None,
@@ -7525,6 +7535,8 @@ mod tests {
             main_wake: None,
             topology_revision: 9,
             native_context: None,
+            native_publication: None,
+            creation_receipt_pending: false,
             native_cell: crate::runtime_shared::NativeContextCell::new(),
             select_pending: std::collections::VecDeque::new(),
             select_busy: false,
@@ -18825,7 +18837,7 @@ mod tests {
                 &inbox,
                 &focus_queue,
                 16,
-                DispatchContext::Native(Arc::clone(&ctx)),
+                DispatchContext::native(Arc::clone(&ctx)),
                 Vec::new(),
                 seed,
                 None,
@@ -18874,7 +18886,7 @@ mod tests {
                 &inbox,
                 &focus_queue,
                 16,
-                DispatchContext::Native(Arc::clone(&ctx)),
+                DispatchContext::native(Arc::clone(&ctx)),
                 Vec::new(),
                 ticket,
                 None,
@@ -18943,7 +18955,7 @@ mod tests {
             let exit_report = build_dispatch_report(
                 &mut session,
                 &retained,
-                &DispatchContext::Native(Arc::clone(&ctx)),
+                &DispatchContext::native(Arc::clone(&ctx)),
                 &[],
                 4,
                 3,

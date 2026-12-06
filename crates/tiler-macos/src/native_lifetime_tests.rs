@@ -538,7 +538,7 @@ fn pending_close_survives_no_report_and_drains_only_on_incorporation() {
         skipped: Vec::new(),
         detached_spaces: std::collections::BTreeMap::new(),
     };
-    let dispatch = crate::world_runtime::DispatchContext::Native(Arc::new(empty_ctx));
+    let dispatch = crate::world_runtime::DispatchContext::native(Arc::new(empty_ctx));
     let report = crate::world_runtime::build_dispatch_report(
         &mut session,
         &retained,
@@ -562,7 +562,7 @@ fn pending_close_survives_no_report_and_drains_only_on_incorporation() {
     // incorporated ids keeps unrelated pending ids intact.
     session.pending_closes.insert(WindowId("1002_8".to_owned()));
     let ctx = two_display_ctx();
-    let dispatch = crate::world_runtime::DispatchContext::Native(Arc::new(ctx));
+    let dispatch = crate::world_runtime::DispatchContext::native(Arc::new(ctx));
     let report = crate::world_runtime::build_dispatch_report(
         &mut session,
         &retained,
@@ -825,7 +825,7 @@ fn away_topology_publication_can_precede_the_parked_anchor_reread() {
         build_dispatch_report(
             session,
             retained,
-            &DispatchContext::Native(Arc::new(ctx.clone())),
+            &DispatchContext::native(Arc::new(ctx.clone())),
             &[],
             seq,
             seq,
@@ -983,7 +983,7 @@ fn windowed_ax_row_retained_read_proves_detached_without_desktop_home() {
             let report = build_dispatch_report(
                 &mut session,
                 &retained,
-                &DispatchContext::Native(Arc::new(ctx)),
+                &DispatchContext::native(Arc::new(ctx)),
                 &[],
                 1,
                 1,
@@ -1085,7 +1085,7 @@ fn selected_exclusions_never_hold_hidden_unknown_holds_without_live_fact() {
     let report = build_dispatch_report(
         &mut session,
         &retained,
-        &DispatchContext::Native(Arc::new(ctx.clone())),
+        &DispatchContext::native(Arc::new(ctx.clone())),
         &[],
         1,
         1,
@@ -1178,7 +1178,7 @@ fn selected_exclusions_never_hold_hidden_unknown_holds_without_live_fact() {
         let report = build_dispatch_report(
             &mut session,
             &retained,
-            &DispatchContext::Native(Arc::new(ctx.clone())),
+            &DispatchContext::native(Arc::new(ctx.clone())),
             &[],
             seq,
             seq,
@@ -1220,7 +1220,7 @@ fn selected_exclusions_never_hold_hidden_unknown_holds_without_live_fact() {
     let report = build_dispatch_report(
         &mut session,
         &retained,
-        &DispatchContext::Native(Arc::new(ctx.clone())),
+        &DispatchContext::native(Arc::new(ctx.clone())),
         &[],
         9,
         9,
@@ -1579,7 +1579,7 @@ fn terminate_flat_close_rides_while_other_app_holds_on_oracle() {
     let mut session = session_native();
     session.pending_closes.insert(WindowId("1001_7".to_owned()));
     let ctx = two_display_ctx();
-    let dispatch = crate::world_runtime::DispatchContext::Native(Arc::new(ctx));
+    let dispatch = crate::world_runtime::DispatchContext::native(Arc::new(ctx));
     let report = crate::world_runtime::build_dispatch_report(
         &mut session,
         &retained,
@@ -2982,6 +2982,8 @@ mod stale_anchor_fence {
             main_wake: None,
             topology_revision: 9,
             native_context: None,
+            native_publication: None,
+            creation_receipt_pending: false,
             native_cell: crate::runtime_shared::NativeContextCell::new(),
             select_pending: std::collections::VecDeque::new(),
             select_busy: false,
@@ -3248,7 +3250,7 @@ mod stale_anchor_fence {
                 &inbox,
                 &focus_queue,
                 16,
-                DispatchContext::Native(native),
+                DispatchContext::native(native),
                 Vec::new(),
                 command,
                 None,
@@ -3660,7 +3662,7 @@ mod stale_anchor_fence {
         let report = build_dispatch_report(
             &mut fixture.session,
             &fixture.retained,
-            &DispatchContext::Native(native),
+            &DispatchContext::native(native),
             &[],
             // Beyond the accepted detach watermark, so this candidate is
             // admitted and the guard (not observation freshness) refuses it.
@@ -4161,7 +4163,7 @@ mod stale_anchor_fence {
             &inbox,
             &focus_queue,
             16,
-            DispatchContext::Native(native),
+            DispatchContext::native(native),
             Vec::new(),
             Some(WorldCommand::SelectWorkspace {
                 output: output.clone(),
@@ -4276,7 +4278,7 @@ mod stale_anchor_fence {
             &inbox,
             &focus_queue,
             16,
-            DispatchContext::Native(Arc::new(ctx)),
+            DispatchContext::native(Arc::new(ctx)),
             Vec::new(),
             None,
             None,

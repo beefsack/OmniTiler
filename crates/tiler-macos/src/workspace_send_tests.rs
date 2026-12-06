@@ -2393,7 +2393,7 @@ fn dispatch_join(
     build_dispatch_report(
         session,
         retained,
-        &DispatchContext::Native(Arc::new(ctx.clone())),
+        &DispatchContext::native(Arc::new(ctx.clone())),
         &[],
         obs,
         req,

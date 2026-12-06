@@ -567,7 +567,10 @@ pub(crate) fn handle_scoped_observation(
     // supersedes (the next snapshot under the new revision
     // converges); it never plans stale domains. Refusals mark the
     // coverage gap so the next report publishes incomplete inventory.
-    let ctx: Option<Arc<NativeContext>> = lock_shared(shared).native_context.clone();
+    let (ctx, publication): (Option<Arc<NativeContext>>, _) = {
+        let guard = lock_shared(shared);
+        (guard.native_context.clone(), guard.native_publication)
+    };
     let Some(ctx) = ctx else {
         session.mark_coverage_gap();
         crate::runtime_core::mark_roster_incomplete(retained, pid, "no-context");
@@ -1016,7 +1019,7 @@ pub(crate) fn handle_scoped_observation(
         inbox,
         focus_queue,
         focus_capacity,
-        crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+        crate::world_runtime::DispatchContext::captured(Arc::clone(&ctx), publication),
         Vec::new(),
         None,
         None,

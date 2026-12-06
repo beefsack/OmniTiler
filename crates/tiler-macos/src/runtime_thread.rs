@@ -344,7 +344,18 @@ pub(crate) enum EngineJob {
         order_after: Vec<u64>,
         created_sid: Option<u64>,
         attempt_ms: u64,
+        /// Causal witness from the completed read that proved the
+        /// after-image (plus the exact supplier publication on the delayed
+        /// tile lane). Required evidence for deferring changed `Accepted`
+        /// receipts; verdict-less rows otherwise stage directly.
+        witness: crate::runtime_types::CreationWitness,
     },
+    /// Scope-limited post-publication receipt reconcile: dispatch one report
+    /// only when the current captured publication can promote a deferred
+    /// creation receipt. Queued by the main-thread publisher after a native
+    /// publication while the engine holds deferred receipts; never a
+    /// speculative wake and never a substitute for a real observation.
+    CreationReceiptReconcile,
     /// Owner arrival-capture readiness notification (evidence only, never a
     /// verdict): one owning per-app worker's ordered bracket reads for the
     /// frozen members it owns, sampled around one agreed watermark. The
@@ -3048,12 +3059,24 @@ pub(crate) fn process_job(
             order_after,
             created_sid,
             attempt_ms,
+            witness,
         } => {
-            // Raw creation-leg evidence staged for the next report (never
-            // a verdict: the core owns binding and settlement). One row
-            // per desire op; exact correlation happens core-side.
-            // The ring line makes staging observable end to end.
-            session.stage_native_creation(
+            // Raw creation-leg evidence for a report (never a verdict: the
+            // core owns binding and settlement). One row per desire op;
+            // exact correlation happens core-side. A changed Accepted
+            // receipt is held outside the drained lane until a report
+            // captures the publication that supplied its after-image or
+            // one begun after the completed read that proved it. When the
+            // current capture already qualifies, dispatch now so a fresh
+            // report that ran first never leaves the receipt waiting for
+            // an unrelated later report. The build re-checks the exact
+            // captured publication. The ring line keeps queueing
+            // observable end to end.
+            let dispatch = dispatch_context_arming_receipt(shared, session);
+            let native = session.is_native();
+            let wake = session.queue_creation_receipt(
+                &dispatch,
+                witness,
                 &operation_id,
                 &logical,
                 output,
@@ -3063,7 +3086,39 @@ pub(crate) fn process_job(
                 created_sid,
                 attempt_ms,
             );
-            emit(shared, 0, 0, 0, "feedback", "staged", 1);
+            lock_shared(shared).creation_receipt_pending = session.has_deferred_creations();
+            emit(
+                shared,
+                0,
+                0,
+                0,
+                "feedback",
+                match (native, wake) {
+                    (false, _) => "staged",
+                    (true, true) => "queued",
+                    (true, false) => "deferred",
+                },
+                1,
+            );
+            if native && wake {
+                let _ = dispatch_report(
+                    session,
+                    retained,
+                    shared,
+                    inbox,
+                    focus_queue,
+                    focus_capacity,
+                    dispatch,
+                    Vec::new(),
+                    None,
+                    None,
+                    false,
+                    OP_RECONCILE,
+                    0,
+                    0,
+                    0,
+                );
+            }
         }
         EngineJob::DragGesture {
             ingress,
@@ -3461,6 +3516,34 @@ pub(crate) fn process_job(
             let report = occupancy_capture(shared);
             let _ = reply.send(report);
         }
+        EngineJob::CreationReceiptReconcile => {
+            // Scope-limited: a publication landed while the engine holds
+            // deferred receipts. Open a report only when this captured
+            // publication can promote at least one; otherwise there is no
+            // covering truth to carry and a report would be speculative.
+            let dispatch = dispatch_context(shared, session);
+            if !session.has_eligible_deferred_creations(&dispatch) {
+                lock_shared(shared).creation_receipt_pending = session.has_deferred_creations();
+                return;
+            }
+            dispatch_report(
+                session,
+                retained,
+                shared,
+                inbox,
+                focus_queue,
+                focus_capacity,
+                dispatch,
+                Vec::new(),
+                None,
+                None,
+                false,
+                OP_RECONCILE,
+                0,
+                0,
+                0,
+            );
+        }
         EngineJob::Barrier(tx) => {
             let _ = tx.send(());
         }
@@ -3470,14 +3553,37 @@ pub(crate) fn process_job(
     }
 }
 
+/// Capture a creation receipt's dispatch context while atomically arming the
+/// deferred-receipt hint in the same `Shared` lock. Pre-arming closes the
+/// race where a publisher installs a qualifying publication between an
+/// unarmed capture and the post-queue hint write: that publisher now sees
+/// the hint and queues the scope-limited reconcile. The post-queue hint
+/// write still settles the flag to the session's actual deferred truth.
+fn dispatch_context_arming_receipt(
+    shared: &Arc<Mutex<Shared>>,
+    session: &WorldSession,
+) -> DispatchContext {
+    let mut guard = lock_shared(shared);
+    guard.creation_receipt_pending = true;
+    if session.is_native()
+        && let Some(ctx) = guard.native_context.clone()
+    {
+        return DispatchContext::captured(ctx, guard.native_publication);
+    }
+    DispatchContext::Synthetic
+}
+
 /// Dispatch context for one job: native when the mode is native and a
 /// derived context is published; the skeleton otherwise (legacy parity:
 /// inputs planned the skeleton before any snapshot published).
 fn dispatch_context(shared: &Arc<Mutex<Shared>>, session: &WorldSession) -> DispatchContext {
-    if session.is_native()
-        && let Some(ctx) = lock_shared(shared).native_context.clone()
-    {
-        return DispatchContext::Native(ctx);
+    if session.is_native() {
+        let guard = lock_shared(shared);
+        let ctx = guard.native_context.clone();
+        let publication = guard.native_publication;
+        if let Some(ctx) = ctx {
+            return DispatchContext::captured(ctx, publication);
+        }
     }
     DispatchContext::Synthetic
 }
@@ -3549,7 +3655,11 @@ fn handle_select_action_with(
             return;
         }
     };
-    let Some(ctx) = lock_shared(shared).native_context.clone() else {
+    let (ctx, publication) = {
+        let guard = lock_shared(shared);
+        (guard.native_context.clone(), guard.native_publication)
+    };
+    let Some(ctx) = ctx else {
         refuse_select_claim(shared, "refused-select-no-topology");
         return;
     };
@@ -3677,7 +3787,7 @@ fn handle_select_action_with(
         inbox,
         focus_queue,
         focus_capacity,
-        DispatchContext::Native(Arc::clone(&ctx)),
+        DispatchContext::captured(Arc::clone(&ctx), publication),
         Vec::new(),
         Some(command),
         None,
@@ -3950,10 +4060,11 @@ fn handle_send_action_with(
             return;
         }
     };
-    let (ctx, cached_rows) = {
+    let (ctx, publication, cached_rows) = {
         let guard = lock_shared(shared);
         (
             guard.native_context.clone(),
+            guard.native_publication,
             cached_send_display_rows(&guard),
         )
     };
@@ -4014,7 +4125,7 @@ fn handle_send_action_with(
         inbox,
         focus_queue,
         focus_capacity,
-        DispatchContext::Native(Arc::clone(&ctx)),
+        DispatchContext::captured(Arc::clone(&ctx), publication),
         Vec::new(),
         Some(command),
         None,
@@ -4809,6 +4920,8 @@ mod trailing_join_tests {
             main_wake: None,
             topology_revision: ctx.revision,
             native_context: Some(Arc::clone(&ctx)),
+            native_publication: None,
+            creation_receipt_pending: false,
             native_cell: crate::runtime_shared::NativeContextCell::new(),
             select_pending: VecDeque::new(),
             select_busy: false,
@@ -6993,7 +7106,7 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(&moved_ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(&moved_ctx)),
             Vec::new(),
             None,
             None,
@@ -7267,7 +7380,7 @@ mod trailing_join_tests {
             inbox,
             focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(&moved_ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(&moved_ctx)),
             Vec::new(),
             None,
             None,
@@ -7335,7 +7448,7 @@ mod trailing_join_tests {
             let report = build_dispatch_report(
                 &mut *session,
                 retained,
-                &crate::world_runtime::DispatchContext::Native(Arc::clone(ctx)),
+                &crate::world_runtime::DispatchContext::native(Arc::clone(ctx)),
                 &[],
                 ticket.observation_seq,
                 ticket.request_seq,
@@ -7366,7 +7479,7 @@ mod trailing_join_tests {
             let report = build_dispatch_report(
                 &mut *session,
                 retained,
-                &crate::world_runtime::DispatchContext::Native(Arc::clone(ctx)),
+                &crate::world_runtime::DispatchContext::native(Arc::clone(ctx)),
                 &[],
                 ticket.observation_seq,
                 ticket.request_seq,
@@ -7455,7 +7568,7 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
             Vec::new(),
             None,
             None,
@@ -8203,7 +8316,7 @@ mod trailing_join_tests {
             let report = build_dispatch_report(
                 &mut session,
                 &retained,
-                &crate::world_runtime::DispatchContext::Native(Arc::clone(&moved_ctx)),
+                &crate::world_runtime::DispatchContext::native(Arc::clone(&moved_ctx)),
                 &[],
                 ticket.observation_seq,
                 ticket.request_seq,
@@ -8256,7 +8369,7 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(&moved_ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(&moved_ctx)),
             Vec::new(),
             None,
             None,
@@ -9983,7 +10096,7 @@ mod trailing_join_tests {
                 &inbox,
                 &focus_queue,
                 8,
-                crate::world_runtime::DispatchContext::Native(ctx),
+                crate::world_runtime::DispatchContext::native(ctx),
                 Vec::new(),
                 None,
                 None,
@@ -10082,7 +10195,7 @@ mod trailing_join_tests {
         let report = build_dispatch_report(
             &mut session,
             &retained,
-            &crate::world_runtime::DispatchContext::Native(fullscreen),
+            &crate::world_runtime::DispatchContext::native(fullscreen),
             &[],
             3,
             3,
@@ -10213,7 +10326,7 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(&moved_ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(&moved_ctx)),
             Vec::new(),
             None,
             None,
@@ -10299,7 +10412,7 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(&home_ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(&home_ctx)),
             Vec::new(),
             None,
             None,
@@ -10580,7 +10693,7 @@ mod trailing_join_tests {
         let report = build_dispatch_report(
             &mut session,
             &retained,
-            &crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+            &crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
             &[],
             3,
             3,
@@ -10644,7 +10757,7 @@ mod trailing_join_tests {
         let report = build_dispatch_report(
             &mut session,
             &retained,
-            &crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+            &crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
             &[],
             1,
             1,
@@ -10776,7 +10889,7 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(empty),
+            crate::world_runtime::DispatchContext::native(empty),
             Vec::new(),
             None,
             None,
@@ -10801,7 +10914,7 @@ mod trailing_join_tests {
         let report = build_dispatch_report(
             &mut session,
             &retained,
-            &crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+            &crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
             &[],
             1,
             1,
@@ -11034,7 +11147,7 @@ mod trailing_join_tests {
         let report = build_dispatch_report(
             &mut session,
             &retained,
-            &crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+            &crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
             &[],
             2,
             2,
@@ -11315,7 +11428,7 @@ mod trailing_join_tests {
             inbox,
             focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(ctx)),
             Vec::new(),
             None,
             None,
@@ -13394,7 +13507,7 @@ mod trailing_join_tests {
         let verify = build_dispatch_report(
             &mut session,
             &retained,
-            &crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+            &crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
             &[],
             ticket.observation_seq,
             ticket.request_seq,
@@ -14235,7 +14348,7 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
             Vec::new(),
             Some(toggle),
             None,
@@ -14280,7 +14393,7 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            crate::world_runtime::DispatchContext::Native(Arc::clone(&ctx)),
+            crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
             Vec::new(),
             None,
             None,
@@ -14827,6 +14940,7 @@ mod trailing_join_tests {
                     order_after: creation.order_after.clone(),
                     created_sid: creation.created,
                     attempt_ms: creation.attempt_ms,
+                    witness: crate::runtime_types::CreationWitness::acquired_now(),
                 },
                 &mut session,
                 &mut retained,
@@ -14848,7 +14962,12 @@ mod trailing_join_tests {
             let report = build_dispatch_report(
                 &mut session,
                 &retained,
-                &crate::world_runtime::DispatchContext::Native(Arc::clone(&created)),
+                &crate::world_runtime::DispatchContext::captured(
+                    Arc::clone(&created),
+                    Some(crate::runtime_types::NativePublication::begun_at(
+                        crate::runtime_types::next_causal_stamp(),
+                    )),
+                ),
                 &[],
                 3,
                 3,
@@ -14944,7 +15063,7 @@ mod trailing_join_tests {
             let report = build_dispatch_report(
                 &mut session,
                 &retained,
-                &crate::world_runtime::DispatchContext::Native(Arc::clone(&created)),
+                &crate::world_runtime::DispatchContext::native(Arc::clone(&created)),
                 &[],
                 4,
                 4,
@@ -15091,6 +15210,7 @@ mod trailing_join_tests {
                     order_after: backend.spaces.clone(),
                     created_sid: prep.created,
                     attempt_ms: crate::input_eligibility::now_ms(),
+                    witness: crate::runtime_types::CreationWitness::acquired_now(),
                 },
                 &mut session,
                 &mut retained,
@@ -15102,7 +15222,12 @@ mod trailing_join_tests {
             let report = build_dispatch_report(
                 &mut session,
                 &retained,
-                &crate::world_runtime::DispatchContext::Native(Arc::clone(&created)),
+                &crate::world_runtime::DispatchContext::captured(
+                    Arc::clone(&created),
+                    Some(crate::runtime_types::NativePublication::begun_at(
+                        crate::runtime_types::next_causal_stamp(),
+                    )),
+                ),
                 &[],
                 3,
                 3,
@@ -15162,7 +15287,7 @@ mod trailing_join_tests {
             let report = build_dispatch_report(
                 &mut session,
                 &retained,
-                &crate::world_runtime::DispatchContext::Native(Arc::clone(&created)),
+                &crate::world_runtime::DispatchContext::native(Arc::clone(&created)),
                 &[],
                 4,
                 4,
@@ -15388,6 +15513,8 @@ mod drag_gesture_handoff_tests {
             main_wake: None,
             topology_revision: ctx.revision,
             native_context: Some(Arc::clone(&ctx)),
+            native_publication: None,
+            creation_receipt_pending: false,
             native_cell: crate::runtime_shared::NativeContextCell::new(),
             select_pending: VecDeque::new(),
             select_busy: false,

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 
 use crate::runtime::{RuntimeHandle, invalidate_clock, lock_shared};
 use crate::runtime_thread::EngineJob;
-use crate::runtime_types::ClaimedSelect;
+use crate::runtime_types::{ClaimedSelect, CreationWitness};
 use tiler_core::world_report::FrameSetter;
 
 impl RuntimeHandle {
@@ -139,8 +139,12 @@ impl RuntimeHandle {
     /// is the first readable full post-order, never a substituted preimage.
     /// `created_sid` names the verified
     /// appended desktop only (`None` on refusal/unknown, never guessed).
-    /// The core owns binding and settlement over this plus the fresh
-    /// `native[]` readback.
+    /// `witness` is the adapter-private causal stamp of the completed read
+    /// that proved the after-image (`supplied` only on the delayed tile
+    /// lane, naming the publication that supplied its row); a changed
+    /// `Accepted` receipt waits for the exact supplier or a publication
+    /// begun after that read. The core owns binding and settlement over
+    /// this plus the fresh `native[]` readback.
     #[allow(clippy::too_many_arguments)]
     pub fn report_creation_attempt(
         &self,
@@ -152,6 +156,7 @@ impl RuntimeHandle {
         order_after: &[u64],
         created_sid: Option<u64>,
         attempt_ms: u64,
+        witness: CreationWitness,
     ) {
         use tiler_core::directional::OutputId;
         if operation_id.is_empty() || logical.is_empty() {
@@ -166,6 +171,7 @@ impl RuntimeHandle {
             order_after: order_after.to_vec(),
             created_sid,
             attempt_ms,
+            witness,
         };
         // Bump before enqueue (see `invalidate_clock` in runtime).
         invalidate_clock(&self.shared);
@@ -440,6 +446,8 @@ mod tests {
             main_wake: None,
             topology_revision: 0,
             native_context: None,
+            native_publication: None,
+            creation_receipt_pending: false,
             native_cell: crate::runtime_shared::NativeContextCell::new(),
             select_pending: VecDeque::new(),
             select_busy: false,

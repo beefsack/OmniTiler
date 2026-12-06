@@ -997,6 +997,7 @@ mod native {
                     &creation.order_after,
                     creation.created,
                     creation.attempt_ms,
+                    creation.witness(),
                 );
             };
         match completion.result.as_ref() {
@@ -3329,6 +3330,7 @@ mod native {
         // so no stale revision keeps authorizing effects, and resets the
         // poll so the recovered snapshot republishes even when its revision
         // is identical to the pre-failure one.
+        let topology_read_started = crate::runtime_types::next_causal_stamp();
         match snapshot_live() {
             Ok((snapshot, ns)) => {
                 log_topology_visible_frames(&ns);
@@ -3341,7 +3343,9 @@ mod native {
                         crate::workspace_select::TrailingLifecycle::new(&row.spaces);
                 }
                 last_snapshot = Some(snapshot.clone());
-                handle.update_topology_with(snapshot, &|sid| crate::ffi::sls_space_type(sid).ok());
+                handle.update_topology_read(snapshot, topology_read_started, &|sid| {
+                    crate::ffi::sls_space_type(sid).ok()
+                });
                 topology_updates += 1;
             }
             Err(_) => {
@@ -3650,6 +3654,7 @@ mod native {
                 display_events += 1;
             }
             let topology_read_started_ms = crate::input_eligibility::now_ms();
+            let topology_read_started = crate::runtime_types::next_causal_stamp();
             match snapshot_live() {
                 Ok((snapshot, ns)) => {
                     if display_publish_due(
@@ -3662,43 +3667,21 @@ mod native {
                     // Trailing bookkeeping reads the row before the move below.
                     let trailing_row =
                         crate::workspace_select::user_row_from_rows(&snapshot.rows, 0).ok();
-                    if let Some(row) = trailing_row.as_ref() {
-                        for receipt in select_controller
-                            .observe_creation_receipts(row, topology_read_started_ms)
-                        {
-                            handle.report_creation_attempt(
-                                &receipt.operation_id,
-                                &receipt.logical,
-                                &receipt.output.0,
-                                receipt.setter,
-                                &receipt.order_before,
-                                &receipt.order_after,
-                                receipt.created,
-                                receipt.attempt_ms,
-                            );
-                        }
-                        for receipt in send_controller
-                            .observe_trailing_creation_receipts(row, topology_read_started_ms)
-                        {
-                            handle.report_creation_attempt(
-                                &receipt.operation_id,
-                                &receipt.logical,
-                                &receipt.output.0,
-                                receipt.setter,
-                                &receipt.order_before,
-                                &receipt.order_after,
-                                receipt.created,
-                                receipt.attempt_ms,
-                            );
-                        }
-                    }
-                    if refresh_snapshot_context(&mut poll, &topology_store, &snapshot, &|sid| {
-                        crate::ffi::sls_space_type(sid).ok()
-                    }) {
-                        log_topology_visible_frames(&ns);
-                        handle.update_topology_with(snapshot, &|sid| {
+                    // Publish the snapshot that may supply pending creation
+                    // after-images first, so the receipt can name the exact
+                    // publication that proves its row. A publication begun
+                    // after the completed read is causally later; the
+                    // capture itself never implies order.
+                    let changed =
+                        refresh_snapshot_context(&mut poll, &topology_store, &snapshot, &|sid| {
                             crate::ffi::sls_space_type(sid).ok()
                         });
+                    let publication = if changed {
+                        log_topology_visible_frames(&ns);
+                        let (_, published) =
+                            handle.update_topology_read(snapshot, topology_read_started, &|sid| {
+                                crate::ffi::sls_space_type(sid).ok()
+                            });
                         topology_updates += 1;
                         // Trailing bookkeeping on a moved topology: forget
                         // owned SIDs that vanished from the native row
@@ -3716,6 +3699,44 @@ mod native {
                                 }
                             }
                         }
+                        published
+                    } else {
+                        // A later read of unchanged topology can release a
+                        // deferred receipt without rebuilding the context.
+                        handle.refresh_publication_read(topology_read_started)
+                    };
+                    // Complete receipts against this row after publication:
+                    // their supplied after-image is exactly the published
+                    // native order, and the completed read is stamped before
+                    // the report can reach the engine.
+                    let mut creation_receipts = Vec::new();
+                    if let Some(row) = trailing_row.as_ref() {
+                        creation_receipts.extend(
+                            select_controller
+                                .observe_creation_receipts(row, topology_read_started_ms),
+                        );
+                        creation_receipts.extend(
+                            send_controller
+                                .observe_trailing_creation_receipts(row, topology_read_started_ms),
+                        );
+                    }
+                    let publication = if creation_receipts.is_empty() {
+                        None
+                    } else {
+                        publication.or_else(|| handle.native_publication())
+                    };
+                    for receipt in creation_receipts {
+                        handle.report_creation_attempt(
+                            &receipt.operation_id,
+                            &receipt.logical,
+                            &receipt.output.0,
+                            receipt.setter,
+                            &receipt.order_before,
+                            &receipt.order_after,
+                            receipt.created,
+                            receipt.attempt_ms,
+                            receipt.witness_supplied(publication),
+                        );
                     }
                     // Indicator refresh (event-driven, change-only): the
                     // snapshot revision, engine observation counts, and an
@@ -3903,6 +3924,7 @@ mod native {
                             &creation.order_after,
                             creation.created,
                             creation.attempt_ms,
+                            creation.witness(),
                         );
                     }
                 }
@@ -4702,6 +4724,7 @@ mod native {
                             &creation.order_after,
                             creation.created,
                             creation.attempt_ms,
+                            creation.witness(),
                         );
                     }
                     eprintln!(
@@ -5281,6 +5304,8 @@ mod native {
                 main_wake: None,
                 topology_revision: 0,
                 native_context: None,
+                native_publication: None,
+                creation_receipt_pending: false,
                 native_cell: crate::runtime_shared::NativeContextCell::new(),
                 select_pending: VecDeque::new(),
                 select_busy: false,

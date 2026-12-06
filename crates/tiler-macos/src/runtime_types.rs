@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tiler_core::directional::{OutputId, WindowId, WorkspaceId};
@@ -1768,6 +1769,72 @@ pub struct DesiredFrame {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+}
+
+/// Adapter-private monotonic sequence shared by causal acquisition and
+/// publication stamps. Order alone matters (never elapsed time): a stamp
+/// taken later is causally later for this adapter's reads. Never exposed on
+/// the wire and never compared with core stamps.
+static CAUSAL_STAMP: AtomicU64 = AtomicU64::new(0);
+
+/// Next adapter-private causal stamp. Strictly increasing across threads:
+/// every acquisition (a completed native read proving a creation
+/// after-image) and every publication begin takes one exactly once.
+#[must_use]
+pub(crate) fn next_causal_stamp() -> u64 {
+    CAUSAL_STAMP.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+}
+
+/// Identity and causal start of one adapter native-context publication.
+/// `id` names exactly one published derived context; `begun` is the stamp
+/// taken when the snapshot read feeding it started (never when the derived
+/// context was delivered), so a publication begun after a receipt's
+/// completed read is causally able to prove that receipt's after-image while
+/// a publication merely delivered later is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NativePublication {
+    pub(crate) id: u64,
+    pub(crate) begun: u64,
+}
+
+impl NativePublication {
+    /// A publication whose identity is fresh and whose causal start is
+    /// `begun`. The identity is always newer than any earlier publication;
+    /// `begun` may be older when an already-read snapshot is published
+    /// later.
+    #[must_use]
+    pub(crate) fn begun_at(begun: u64) -> Self {
+        Self {
+            id: next_causal_stamp(),
+            begun,
+        }
+    }
+}
+
+/// Adapter-private causal witness for one changed `Accepted` creation
+/// receipt. The completed read that proved the after-image took `acquired`;
+/// `supplied` is the exact publication that supplied the after-image when a
+/// delayed receipt was completed from that publication's snapshot. A
+/// receipt is eligible only under the exact supplier or a publication begun
+/// after `acquired`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreationWitness {
+    pub(crate) acquired: u64,
+    pub(crate) supplied: Option<NativePublication>,
+}
+
+impl CreationWitness {
+    /// Witness a receipt whose after-image read completes now. Callers that
+    /// own the completed read (owner-side drain, delayed snapshot
+    /// completion) take this at that boundary; a later staging caller uses
+    /// the preserved witness instead of re-stamping.
+    #[must_use]
+    pub fn acquired_now() -> Self {
+        Self {
+            acquired: next_causal_stamp(),
+            supplied: None,
+        }
+    }
 }
 
 /// Read-only adapter view of one outstanding core native creation

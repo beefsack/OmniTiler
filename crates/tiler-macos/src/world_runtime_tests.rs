@@ -4,6 +4,7 @@
 //! paths, and honest completion outcomes. No live AX, no threads.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use tiler_core::directional::{OutputId, WindowId, WorkspaceId};
 use tiler_core::geometry::Rect;
@@ -13,7 +14,8 @@ use crate::runtime::{InputSemanticAction, NativeContext, ObservedWindow, window_
 use crate::runtime_core::{RetainedApp, RetainedCore, RosterEntry};
 use crate::runtime_thread::{EngineJob, Inbox};
 use crate::runtime_types::{
-    AxCompletion, NativeDomain, PHASE1_GAP, PHASE1_OUTER_GAP, ScopedBackendSnapshot,
+    AxCompletion, CreationWitness, NativeDomain, NativePublication, PHASE1_GAP, PHASE1_OUTER_GAP,
+    ScopedBackendSnapshot,
 };
 use crate::world_command_map::*;
 use crate::world_runtime::*;
@@ -531,6 +533,38 @@ fn workspace_tiling_toggle_resolver_refuses_without_context_or_focus() {
         toggle_workspace_tiling_command(&RetainedCore::default(), None, &bindings),
         None
     );
+}
+
+/// One native context carrying `spaces` on the test display, in order.
+fn creation_receipt_ctx(revision: u64, spaces: &[u64]) -> NativeContext {
+    NativeContext {
+        revision,
+        domains: spaces
+            .iter()
+            .enumerate()
+            .map(|(index, space)| toggle_native_domain(*space, index == 0, true))
+            .collect(),
+        skipped: Vec::new(),
+        detached_spaces: std::collections::BTreeMap::new(),
+    }
+}
+
+/// Captured dispatch context paired with an explicit adapter publication.
+fn creation_receipt_dispatch(
+    ctx: &NativeContext,
+    publication: NativePublication,
+) -> DispatchContext {
+    DispatchContext::captured(Arc::new(ctx.clone()), Some(publication))
+}
+
+/// Captured dispatch context under a fresh publication begun at `begun`,
+/// returned with its identity for exact-supplier reuse.
+fn creation_receipt_published(
+    ctx: &NativeContext,
+    begun: u64,
+) -> (DispatchContext, NativePublication) {
+    let publication = NativePublication::begun_at(begun);
+    (creation_receipt_dispatch(ctx, publication), publication)
 }
 
 fn toggle_native_domain(space: u64, current: bool, readable: bool) -> NativeDomain {
@@ -1532,7 +1566,7 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
     let report = crate::world_runtime::build_dispatch_report(
         &mut session,
         &retained,
-        &crate::world_runtime::DispatchContext::Native(Arc::new(ctx.clone())),
+        &crate::world_runtime::DispatchContext::native(Arc::new(ctx.clone())),
         &[],
         4,
         4,
@@ -1685,6 +1719,329 @@ fn staged_appended_sid_never_claims_causal_created_identity() {
     assert!(
         back.report.creation_attempts[0].created_native.is_none(),
         "null decodes to no causal identity"
+    );
+}
+
+#[test]
+fn deferred_creation_receipt_requires_causal_publication() {
+    use std::sync::Arc;
+
+    use tiler_core::world_report::FrameSetter;
+
+    use crate::focus_route::FocusRoute;
+    use crate::runtime_core::RetainedCore;
+    use crate::world_runtime::build_dispatch_report;
+    use crate::world_sequencer::ObservationClock;
+
+    let output = OutputId("macos-display-1".to_owned());
+    let mut session = WorldSession::new(
+        true,
+        FocusRoute::Slps,
+        Arc::new(ObservationClock::new()),
+        &[],
+    );
+    let retained = RetainedCore::default();
+    let build = |session: &mut WorldSession, dispatch: &DispatchContext| {
+        build_dispatch_report(
+            session,
+            &retained,
+            dispatch,
+            &[],
+            1,
+            1,
+            None,
+            None,
+            None,
+            "req-1",
+        )
+    };
+    fn attempt_ids(report: &tiler_core::world_report::WorldReportV4) -> Vec<&str> {
+        report
+            .creation_attempts
+            .iter()
+            .map(|attempt| attempt.operation_id.as_str())
+            .collect()
+    }
+
+    // The delayed tile receipt completed from the revision-1 publication
+    // that already carried [11, 12, 13]; its completed read took stamp 100.
+    let after_image = creation_receipt_ctx(1, &[11, 12, 13]);
+    let supplier = NativePublication::begun_at(50);
+    let delayed_witness = CreationWitness {
+        acquired: 100,
+        supplied: Some(supplier),
+    };
+    // Captured pre-create revision 1 context, begun before the completed
+    // read: an older publication must not carry the receipt, even if it is
+    // delivered later.
+    let older = creation_receipt_ctx(1, &[11, 12]);
+    let (older_dispatch, _) = creation_receipt_published(&older, 90);
+    assert!(
+        !session.queue_creation_receipt(
+            &older_dispatch,
+            delayed_witness,
+            "op-delayed",
+            "logical-delayed",
+            output.clone(),
+            FrameSetter::Accepted,
+            &[11, 12],
+            &[11, 12, 13],
+            Some(13),
+            7,
+        ),
+        "an older captured publication must not wake"
+    );
+    let report = build(&mut session, &older_dispatch).expect("older context reports");
+    assert!(
+        report.creation_attempts.is_empty(),
+        "an older publication must not drain the receipt"
+    );
+
+    // The exact publication that supplied the after-image is eligible even
+    // though its begun stamp predates the completed read.
+    let supplier_dispatch = creation_receipt_dispatch(&after_image, supplier);
+    let report = build(&mut session, &supplier_dispatch).expect("supplier context reports");
+    assert_eq!(
+        attempt_ids(&report),
+        vec!["op-delayed"],
+        "the exact supplier publication drains the delayed receipt"
+    );
+
+    // A publication delivered late but begun before the completed read is
+    // not causal order and must not carry the receipt.
+    let late = creation_receipt_ctx(1, &[11, 12, 13]);
+    let (late_dispatch, _) = creation_receipt_published(&late, 99);
+    assert!(
+        !session.queue_creation_receipt(
+            &late_dispatch,
+            delayed_witness,
+            "op-late",
+            "logical-late",
+            output.clone(),
+            FrameSetter::Accepted,
+            &[11, 12],
+            &[11, 12, 13],
+            Some(13),
+            9,
+        ),
+        "a late-delivered older publication must not wake"
+    );
+    let report = build(&mut session, &late_dispatch).expect("late context reports");
+    assert!(
+        report.creation_attempts.is_empty(),
+        "delivery time is not causal proof"
+    );
+
+    // Failed create legs latch ambiguity on delivery whatever the report
+    // order, so they stage directly and wake instead of waiting for a
+    // causal publication. An unchanged Accepted leg has no created result
+    // to prove and stages directly too.
+    for (op, setter, before, after) in [
+        ("op-fail", FrameSetter::Threw, &[11u64][..], &[11, 99][..]),
+        (
+            "op-unchanged",
+            FrameSetter::Accepted,
+            &[11, 12][..],
+            &[11, 12][..],
+        ),
+    ] {
+        assert!(
+            session.queue_creation_receipt(
+                &older_dispatch,
+                delayed_witness,
+                op,
+                "logical-direct",
+                output.clone(),
+                setter,
+                before,
+                after,
+                None,
+                10,
+            ),
+            "a direct-staged receipt wakes immediately"
+        );
+    }
+    let report = build(&mut session, &older_dispatch).expect("direct context reports");
+    assert_eq!(
+        attempt_ids(&report),
+        vec!["op-fail", "op-unchanged"],
+        "direct receipts drain regardless of publication age"
+    );
+}
+
+#[test]
+fn newer_conflicting_publication_delivers_deferred_creation_receipt() {
+    // Deterministic shape of the reviewed failure: the create leg proved
+    // [11, 12, 13], the covering publication was never built into a report,
+    // and a newer topology read back [11, 13]. The receipt must still be
+    // delivered so core owns the unchanged `AmbiguousCreation` latch.
+    use tiler_core::world_report::FrameSetter;
+
+    use crate::focus_route::FocusRoute;
+    use crate::runtime_core::RetainedCore;
+    use crate::world_sequencer::ObservationClock;
+
+    let output = OutputId("macos-display-1".to_owned());
+    let mut session = WorldSession::new(
+        true,
+        FocusRoute::Slps,
+        Arc::new(ObservationClock::new()),
+        &[],
+    );
+    let retained = RetainedCore::default();
+    let supplier = NativePublication::begun_at(50);
+    let witness = CreationWitness {
+        acquired: 100,
+        supplied: Some(supplier),
+    };
+    let pre_create = creation_receipt_ctx(1, &[11, 12]);
+    let (pre_create_dispatch, _) = creation_receipt_published(&pre_create, 90);
+    assert!(
+        !session.queue_creation_receipt(
+            &pre_create_dispatch,
+            witness,
+            "op-conflict",
+            "logical-conflict",
+            output,
+            FrameSetter::Accepted,
+            &[11, 12],
+            &[11, 12, 13],
+            Some(13),
+            8,
+        ),
+        "the pre-create capture does not wake"
+    );
+    // No report runs under the exact after-image publication. A newer
+    // conflicting topology begins after the completed read; content
+    // disagreement never blocks delivery, it only changes core's verdict.
+    let conflicting = creation_receipt_ctx(2, &[11, 13]);
+    let (newer_dispatch, _) = creation_receipt_published(&conflicting, 200);
+    let report = build_dispatch_report(
+        &mut session,
+        &retained,
+        &newer_dispatch,
+        &[],
+        1,
+        1,
+        None,
+        None,
+        None,
+        "req-conflict",
+    )
+    .expect("newer conflicting context reports");
+    assert_eq!(
+        report
+            .creation_attempts
+            .iter()
+            .map(|attempt| attempt.operation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["op-conflict"],
+        "a newer conflicting publication must deliver the receipt"
+    );
+    assert!(
+        !session.has_deferred_creations(),
+        "the receipt is delivered, never stranded"
+    );
+}
+
+#[test]
+fn immediate_creation_receipt_requires_publication_begun_after_proof() {
+    use std::sync::Arc;
+
+    use tiler_core::world_report::FrameSetter;
+
+    use crate::focus_route::FocusRoute;
+    use crate::runtime_core::RetainedCore;
+    use crate::world_runtime::build_dispatch_report;
+    use crate::world_sequencer::ObservationClock;
+
+    let output = OutputId("macos-display-1".to_owned());
+    let mut session = WorldSession::new(
+        true,
+        FocusRoute::Slps,
+        Arc::new(ObservationClock::new()),
+        &[],
+    );
+    let retained = RetainedCore::default();
+    fn attempt_ids(report: &tiler_core::world_report::WorldReportV4) -> Vec<&str> {
+        report
+            .creation_attempts
+            .iter()
+            .map(|attempt| attempt.operation_id.as_str())
+            .collect()
+    }
+    // The immediate drain completed its after-image read at stamp 100
+    // after a topology publication begun at 90 (already containing the
+    // append) was captured. Its exact supplier is unknown, so that older
+    // publication is not proof.
+    let after_image = creation_receipt_ctx(1, &[11, 12]);
+    let before = creation_receipt_ctx(1, &[11]);
+    let witness = CreationWitness {
+        acquired: 100,
+        supplied: None,
+    };
+    let (older, _) = creation_receipt_published(&before, 90);
+    assert!(
+        !session.queue_creation_receipt(
+            &older,
+            witness,
+            "op-immediate",
+            "logical-immediate",
+            output,
+            FrameSetter::Accepted,
+            &[11],
+            &[11, 12],
+            Some(12),
+            7,
+        ),
+        "a capture begun before the proof must not wake"
+    );
+    let report = build_dispatch_report(
+        &mut session,
+        &retained,
+        &older,
+        &[],
+        1,
+        1,
+        None,
+        None,
+        None,
+        "req-old",
+    )
+    .expect("older report builds");
+    assert!(
+        report.creation_attempts.is_empty(),
+        "the pre-proof publication does not drain the immediate receipt"
+    );
+    // A later same-content read advances the publication identity without
+    // rebuilding the context; begun 110 is causally after the proof, so
+    // the build promotes and dispatches under the unchanged topology.
+    let (refreshed, _) = creation_receipt_published(&after_image, 110);
+    assert!(
+        session.has_eligible_deferred_creations(&refreshed),
+        "a publication begun after the proof is eligible under identical content"
+    );
+    let report = build_dispatch_report(
+        &mut session,
+        &retained,
+        &refreshed,
+        &[],
+        1,
+        1,
+        None,
+        None,
+        None,
+        "req-new",
+    )
+    .expect("refreshed report builds");
+    assert_eq!(
+        attempt_ids(&report),
+        vec!["op-immediate"],
+        "the causal refresh drains the immediate receipt"
+    );
+    assert!(
+        !session.has_deferred_creations(),
+        "no receipt remains stranded after the causal publication"
     );
 }
 
@@ -2161,7 +2518,7 @@ fn stored_cursor_sample_persists_across_reports_without_claiming_focus() {
         })
     );
 
-    let dispatch = DispatchContext::Native(std::sync::Arc::new(cursor_ctx()));
+    let dispatch = DispatchContext::native(std::sync::Arc::new(cursor_ctx()));
     // Two successive reports both carry the same sample: it is never
     // consumed by a build (a resting pointer keeps its hover memory).
     for request in 1..=2 {
@@ -2200,7 +2557,7 @@ fn cursor_hit_withheld_when_the_window_is_not_emitted() {
         point: (5, 6),
         hit: Some(WindowId("1001_2".to_owned())),
     }));
-    let dispatch = DispatchContext::Native(std::sync::Arc::new(cursor_ctx()));
+    let dispatch = DispatchContext::native(std::sync::Arc::new(cursor_ctx()));
     let report = build_dispatch_report(
         &mut session,
         &retained,
@@ -2244,7 +2601,7 @@ fn next_report(
     build_dispatch_report(
         session,
         retained,
-        &DispatchContext::Native(std::sync::Arc::new(cursor_ctx())),
+        &DispatchContext::native(std::sync::Arc::new(cursor_ctx())),
         &[],
         seq,
         seq,
@@ -2501,7 +2858,7 @@ fn current_native_fullscreen_focus_reaches_core_without_a_user_domain() {
     let report = build_dispatch_report(
         &mut session,
         &retained,
-        &DispatchContext::Native(std::sync::Arc::new(ctx)),
+        &DispatchContext::native(std::sync::Arc::new(ctx)),
         &[],
         1,
         1,

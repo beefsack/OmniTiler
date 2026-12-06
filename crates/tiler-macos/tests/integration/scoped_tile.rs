@@ -2095,6 +2095,7 @@ fn deleted_space_retires_domain_and_reseeds() {
             &post,
             None,
             tiler_macos::input_eligibility::now_ms(),
+            tiler_macos::runtime_types::CreationWitness::acquired_now(),
         );
         spaced.rows[row].spaces = post;
     }
@@ -2266,6 +2267,360 @@ fn deleted_space_retires_domain_and_reseeds() {
         "deleted Space must converge its removal"
     );
     shutdown_clean(&fixture);
+}
+
+/// Shared setup for the creation-receipt ordering regressions: two apps on
+/// two displays, each display's trailing spare authorized into one create
+/// desire, and the appended native topology the create legs report.
+struct PendingCreationRig {
+    fixture: Fixture,
+    revision1: u64,
+    spaced: topology::TopologySnapshot,
+    requests: Vec<NativeCreationRequest>,
+    gen_a: u64,
+    gen_b: u64,
+    a0: AppliedRecord,
+    b0: AppliedRecord,
+}
+
+fn pending_creation_rig() -> PendingCreationRig {
+    let fixture = start(scoped_config());
+    let revision1 = fixture
+        .handle
+        .update_topology_with(two_display_snapshot(), &user_space);
+    install(
+        &fixture,
+        APP_A,
+        scripted(vec![win(1)], vec![vec![11]], None),
+    );
+    install(
+        &fixture,
+        APP_B,
+        scripted(vec![win(2)], vec![vec![21]], None),
+    );
+    fixture.handle.launch_app(APP_A).expect("launch A");
+    fixture.handle.launch_app(APP_B).expect("launch B");
+    assert!(fixture.handle.flush(FLUSH));
+    let (a0, b0) = wait_applied_pair(&fixture, "1001_1", "1002_2");
+    while fixture.applied_rx.try_recv().is_ok() {}
+    // Echo the applied frames on the birth Spaces so creation settlement
+    // re-reads stay truthful instead of reverting to launch shapes.
+    install(
+        &fixture,
+        APP_A,
+        scripted(
+            vec![win_at(1, a0.3.0, a0.3.1, a0.3.2, a0.3.3)],
+            vec![vec![11]],
+            None,
+        ),
+    );
+    install(
+        &fixture,
+        APP_B,
+        scripted(
+            vec![win_at(2, b0.3.0, b0.3.1, b0.3.2, b0.3.3)],
+            vec![vec![21]],
+            None,
+        ),
+    );
+    let gen_a = fixture.handle.app_generation(APP_A).expect("gen A");
+    let gen_b = fixture.handle.app_generation(APP_B).expect("gen B");
+    let requests = wait_creation_requests(&fixture, 2);
+    let mut spaced = two_display_snapshot();
+    for request in &requests {
+        let (row, created) = match request.target_output.as_str() {
+            "macos-display-1" => (0usize, 12u64),
+            "macos-display-2" => (1usize, 22u64),
+            other => panic!("unexpected creation output {other}"),
+        };
+        let pre = spaced.rows[row].spaces.clone();
+        assert_eq!(
+            request.order_before, pre,
+            "authorization baseline is the live pre-order"
+        );
+        let mut post = pre;
+        post.push(created);
+        spaced.rows[row].spaces = post;
+    }
+    spaced.revision =
+        topology::fingerprint_snapshot(&spaced.displays, &spaced.rows, spaced.separate_spaces);
+    PendingCreationRig {
+        fixture,
+        revision1,
+        spaced,
+        requests,
+        gen_a,
+        gen_b,
+        a0,
+        b0,
+    }
+}
+
+/// Report one genuine create leg per authorized desire against the appended
+/// topology whose after-image the leg observed.
+fn report_rig_creations(
+    rig: &PendingCreationRig,
+    witness: tiler_macos::runtime_types::CreationWitness,
+) {
+    for request in &rig.requests {
+        let (row, created) = match request.target_output.as_str() {
+            "macos-display-1" => (0usize, 12u64),
+            "macos-display-2" => (1usize, 22u64),
+            other => panic!("unexpected creation output {other}"),
+        };
+        let mut post = two_display_snapshot().rows[row].spaces.clone();
+        post.push(created);
+        rig.fixture.handle.report_creation_attempt(
+            &request.operation_id,
+            &request.logical_workspace,
+            &request.target_output,
+            tiler_core::world_report::FrameSetter::Accepted,
+            &request.order_before,
+            &post,
+            None,
+            tiler_macos::input_eligibility::now_ms(),
+            witness,
+        );
+    }
+}
+
+fn rig_bindings(rig: &PendingCreationRig) -> bool {
+    let bindings = rig.fixture.handle.last_pager_bindings();
+    ["macos-display-1", "macos-display-2"]
+        .iter()
+        .zip(["space-12", "space-22"])
+        .all(|(output, native)| {
+            let request = rig
+                .requests
+                .iter()
+                .find(|request| request.target_output == *output)
+                .expect("authorized output");
+            bindings.iter().any(|row| {
+                row.output == request.target_output
+                    && row.workspace == request.logical_workspace
+                    && row.native.as_deref() == Some(native)
+            })
+        })
+}
+
+#[test]
+fn creation_receipt_before_append_topology_never_consumed_by_old_report() {
+    // A captured old-context report (revision 1, pre-append native order)
+    // is queued while the create legs have already reported their appended
+    // after-image. The receipt must stay ineligible until the topology that
+    // covers the after-image is published: consuming it against the old
+    // readback latches core ambiguity, which no later stale-reply filter can
+    // undo.
+    let rig = pending_creation_rig();
+    // The create legs completed their after-image reads before the appended
+    // topology publishes; the same witness rides both reports.
+    let witness = tiler_macos::runtime_types::CreationWitness::acquired_now();
+    report_rig_creations(&rig, witness);
+    assert_eq!(
+        rig.fixture.handle.submit_scoped_observation(scoped_obs(
+            APP_A,
+            rig.gen_a,
+            9,
+            vec![(
+                win_at(1, rig.a0.3.0, rig.a0.3.1, rig.a0.3.2, rig.a0.3.3),
+                vec![11]
+            )],
+            None,
+            rig.revision1
+        )),
+        SubmitOutcome::Accepted
+    );
+    assert_eq!(
+        rig.fixture.handle.submit_scoped_observation(scoped_obs(
+            APP_B,
+            rig.gen_b,
+            9,
+            vec![(
+                win_at(2, rig.b0.3.0, rig.b0.3.1, rig.b0.3.2, rig.b0.3.3),
+                vec![21]
+            )],
+            None,
+            rig.revision1
+        )),
+        SubmitOutcome::Accepted
+    );
+    assert!(rig.fixture.handle.flush(FLUSH));
+    // Publish the appended readback and let fresh reports carry the
+    // receipts against the topology that proves their after-image.
+    let revision2 = rig
+        .fixture
+        .handle
+        .update_topology_with(rig.spaced.clone(), &user_space);
+    assert_eq!(
+        rig.fixture.handle.submit_scoped_observation(scoped_obs(
+            APP_A,
+            rig.gen_a,
+            10,
+            vec![(
+                win_at(1, rig.a0.3.0, rig.a0.3.1, rig.a0.3.2, rig.a0.3.3),
+                vec![11]
+            )],
+            None,
+            revision2
+        )),
+        SubmitOutcome::Accepted
+    );
+    assert_eq!(
+        rig.fixture.handle.submit_scoped_observation(scoped_obs(
+            APP_B,
+            rig.gen_b,
+            10,
+            vec![(
+                win_at(2, rig.b0.3.0, rig.b0.3.1, rig.b0.3.2, rig.b0.3.3),
+                vec![21]
+            )],
+            None,
+            revision2
+        )),
+        SubmitOutcome::Accepted
+    );
+    assert!(rig.fixture.handle.flush(FLUSH));
+    settle_known(&rig.fixture.handle, std::time::Instant::now() + WAIT);
+    assert!(
+        rig_bindings(&rig),
+        "receipts must bind under the covering topology: {:?}",
+        rig.fixture.handle.last_pager_bindings()
+    );
+    assert!(
+        wait_creation_requests(&rig.fixture, 0).is_empty(),
+        "both create legs settle exactly once"
+    );
+    shutdown_clean(&rig.fixture);
+}
+
+#[test]
+fn creation_receipt_reported_after_fresh_report_still_settles() {
+    // The covering topology and its fresh reports already ran before the
+    // delayed receipt was reported. Staging must trigger the report that
+    // consumes it; otherwise the desire drains with no binding and only a
+    // later unrelated report could settle it.
+    let rig = pending_creation_rig();
+    // The completed after-image read predates the appended publication and
+    // the fresh reports under it; the receipt is reported only afterwards.
+    let witness = tiler_macos::runtime_types::CreationWitness::acquired_now();
+    let revision2 = rig
+        .fixture
+        .handle
+        .update_topology_with(rig.spaced.clone(), &user_space);
+    assert_eq!(
+        rig.fixture.handle.submit_scoped_observation(scoped_obs(
+            APP_A,
+            rig.gen_a,
+            10,
+            vec![(
+                win_at(1, rig.a0.3.0, rig.a0.3.1, rig.a0.3.2, rig.a0.3.3),
+                vec![11]
+            )],
+            None,
+            revision2
+        )),
+        SubmitOutcome::Accepted
+    );
+    assert_eq!(
+        rig.fixture.handle.submit_scoped_observation(scoped_obs(
+            APP_B,
+            rig.gen_b,
+            10,
+            vec![(
+                win_at(2, rig.b0.3.0, rig.b0.3.1, rig.b0.3.2, rig.b0.3.3),
+                vec![21]
+            )],
+            None,
+            revision2
+        )),
+        SubmitOutcome::Accepted
+    );
+    assert!(rig.fixture.handle.flush(FLUSH));
+    settle_known(&rig.fixture.handle, std::time::Instant::now() + WAIT);
+    // Fresh reports settled against the appended order, but the create
+    // receipts had not been reported yet: the desires still stand.
+    assert_eq!(wait_creation_requests(&rig.fixture, 2).len(), 2);
+    report_rig_creations(&rig, witness);
+    assert!(rig.fixture.handle.flush(FLUSH));
+    assert!(
+        rig_bindings(&rig),
+        "a report must follow receipt staging: {:?}",
+        rig.fixture.handle.last_pager_bindings()
+    );
+    assert!(
+        wait_creation_requests(&rig.fixture, 0).is_empty(),
+        "both create legs settle exactly once"
+    );
+    shutdown_clean(&rig.fixture);
+}
+
+#[test]
+fn deferred_immediate_receipt_drains_on_same_fingerprint_causal_republish() {
+    // The append is already visible in the published topology when the
+    // immediate drain completes, but its completed read (`acquired`) is
+    // later than that publication's causal start. The exact supplier is
+    // unknown for an immediate receipt, so the report is deferred. A later
+    // same-fingerprint read must advance the publication identity and open
+    // the receipt-triggered reconcile without rebuilding the context or
+    // waiting for an observation.
+    let rig = pending_creation_rig();
+    let revision2 = rig
+        .fixture
+        .handle
+        .update_topology_with(rig.spaced.clone(), &user_space);
+    for (app, generation, window, a0) in [
+        (APP_A, rig.gen_a, 1u32, &rig.a0),
+        (APP_B, rig.gen_b, 2u32, &rig.b0),
+    ] {
+        assert_eq!(
+            rig.fixture.handle.submit_scoped_observation(scoped_obs(
+                app,
+                generation,
+                10,
+                vec![(
+                    win_at(window, a0.3.0, a0.3.1, a0.3.2, a0.3.3),
+                    vec![if app == APP_A { 11 } else { 21 }]
+                )],
+                None,
+                revision2
+            )),
+            SubmitOutcome::Accepted
+        );
+    }
+    assert!(rig.fixture.handle.flush(FLUSH));
+    settle_known(&rig.fixture.handle, std::time::Instant::now() + WAIT);
+    assert_eq!(wait_creation_requests(&rig.fixture, 2).len(), 2);
+    assert!(!rig_bindings(&rig), "no binding before the receipt");
+    // The immediate drain proved the after-image after this publication
+    // began; no exact supplier is known, so the current capture is not
+    // proof even though its content already lists the append.
+    let witness = tiler_macos::runtime_types::CreationWitness::acquired_now();
+    report_rig_creations(&rig, witness);
+    assert!(rig.fixture.handle.flush(FLUSH));
+    assert!(
+        !rig_bindings(&rig),
+        "a publication begun before the completed read must not carry it"
+    );
+    // A same-fingerprint publication is only a causal stamp: it begins
+    // after the completed read, so the pending hint makes the publication
+    // enqueue the scope-limited reconcile and the receipt drains without
+    // any observation rebuild.
+    rig.fixture
+        .handle
+        .update_topology_with(rig.spaced.clone(), &user_space);
+    assert!(
+        rig.fixture
+            .handle
+            .wait_diagnostics_for_test(WAIT, |_| rig_bindings(&rig))
+            .is_some(),
+        "same-fingerprint causal publication must drain the deferred receipt: {:?}",
+        rig.fixture.handle.last_pager_bindings()
+    );
+    assert!(
+        wait_creation_requests(&rig.fixture, 0).is_empty(),
+        "both create legs settle exactly once"
+    );
+    shutdown_clean(&rig.fixture);
 }
 
 #[test]

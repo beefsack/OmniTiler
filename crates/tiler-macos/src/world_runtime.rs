@@ -62,8 +62,8 @@ use crate::focus_route::FocusRoute;
 use crate::runtime::{NativeContext, ObservedWindow, parse_window_id, window_id};
 use crate::runtime_core::{LifetimeMemory, MinimizedRecord, RetainedCore, clear_focus_into};
 use crate::runtime_types::{
-    AxCompletion, NativeDomain, PHASE1_BOUNDS, PHASE1_GENERATION, PHASE1_OUTPUT, PHASE1_WORKSPACE,
-    ScopedBackendSnapshot, SelectPhysical,
+    AxCompletion, CreationWitness, NativeDomain, NativePublication, PHASE1_BOUNDS,
+    PHASE1_GENERATION, PHASE1_OUTPUT, PHASE1_WORKSPACE, ScopedBackendSnapshot, SelectPhysical,
 };
 use crate::world_builder::{ReportInput, build_report};
 use crate::world_sequencer::{ObservationClock, WorldSequencer};
@@ -239,6 +239,13 @@ pub(crate) struct WorldSession {
     /// the report is accepted — attempts describe attempted actuation,
     /// never retry themselves.
     pub(crate) pending_creations: BTreeMap<String, NativeCreationAttempt>,
+    /// Creation receipts waiting for a dispatched report whose publication
+    /// is causally at-or-after their completed after-image read. Draining a
+    /// changed `Accepted` receipt into an older captured context makes core
+    /// settle it against a readback that predates the create (stale-report
+    /// ambiguity); eligibility is decided only inside the report build,
+    /// against the exact publication that build captured.
+    deferred_creations: BTreeMap<String, DeferredCreationReceipt>,
     /// Staged raw frame attempts for explicit float placements only,
     /// latest-wins per window. Ordinary layout traffic stages into the
     /// separate [`Self::pending_layouts`] map so a layout completion can
@@ -461,6 +468,7 @@ impl WorldSession {
                 pending_views: BTreeMap::new(),
                 pending_members: BTreeMap::new(),
                 pending_creations: BTreeMap::new(),
+                deferred_creations: BTreeMap::new(),
                 pending_frames: BTreeMap::new(),
                 pending_layouts: BTreeMap::new(),
                 pending_writes: BTreeMap::new(),
@@ -525,6 +533,7 @@ impl WorldSession {
             pending_views: BTreeMap::new(),
             pending_members: BTreeMap::new(),
             pending_creations: BTreeMap::new(),
+            deferred_creations: BTreeMap::new(),
             pending_frames: BTreeMap::new(),
             pending_layouts: BTreeMap::new(),
             pending_writes: BTreeMap::new(),
@@ -1089,31 +1098,115 @@ impl WorldSession {
         created_sid: Option<u64>,
         attempt_ms: u64,
     ) {
-        if operation_id.is_empty() || logical_workspace.is_empty() {
-            return;
-        }
-        // M5: no native addition-count proof is accepted as causal proof.
-        // Discard any appended-SID candidate from the legacy drain; the
-        // genuine orders/setter/identity below still ride verbatim.
-        let _ = created_sid;
-        let attempt = NativeCreationAttempt {
-            operation_id: operation_id.to_owned(),
-            logical_workspace: logical_workspace.to_owned(),
+        if let Some(attempt) = native_creation_attempt(
+            operation_id,
+            logical_workspace,
             target_output,
             setter,
-            order_before: order_before
-                .iter()
-                .map(|sid| crate::topology::workspace_key(*sid))
-                .collect(),
-            order_after: order_after
-                .iter()
-                .map(|sid| crate::topology::workspace_key(*sid))
-                .collect(),
-            created_native: None,
+            order_before,
+            order_after,
+            created_sid,
             attempt_ms,
+        ) {
+            self.pending_creations
+                .insert(attempt.operation_id.clone(), attempt);
+        }
+    }
+
+    /// Queue one native creation receipt. Synthetic sessions and receipts
+    /// without a changed `Accepted` after-image keep the legacy direct
+    /// staging (their reports carry no native order to prove, or no created
+    /// result to misread). A changed `Accepted` receipt is deferred until a
+    /// report captures the publication that supplied its after-image or one
+    /// causally begun after the completed read that proved it.
+    ///
+    /// Returns whether the caller should dispatch a report now: true for
+    /// direct staging and for a deferred receipt whose captured publication
+    /// is already eligible. A false result still leaves a genuine receipt
+    /// queued until a later publication makes it eligible.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn queue_creation_receipt(
+        &mut self,
+        current: &DispatchContext,
+        witness: CreationWitness,
+        operation_id: &str,
+        logical_workspace: &str,
+        target_output: OutputId,
+        setter: FrameSetter,
+        order_before: &[u64],
+        order_after: &[u64],
+        created_sid: Option<u64>,
+        attempt_ms: u64,
+    ) -> bool {
+        let Some(attempt) = native_creation_attempt(
+            operation_id,
+            logical_workspace,
+            target_output,
+            setter,
+            order_before,
+            order_after,
+            created_sid,
+            attempt_ms,
+        ) else {
+            return false;
         };
-        self.pending_creations
-            .insert(operation_id.to_owned(), attempt);
+        let changed = attempt.order_after != attempt.order_before;
+        // Refused/Threw legs latch core ambiguity on delivery regardless of
+        // the report's order, and an unchanged Accepted leg has no created
+        // result to prove, so neither waits for a causal publication.
+        if !self.native_mode || !matches!(attempt.setter, FrameSetter::Accepted) || !changed {
+            // Latest-wins across both lanes for one operation identity.
+            self.deferred_creations.remove(&attempt.operation_id);
+            self.pending_creations
+                .insert(attempt.operation_id.clone(), attempt);
+            return true;
+        }
+        let wake = publication_eligible(current, witness);
+        self.pending_creations.remove(&attempt.operation_id);
+        self.deferred_creations.insert(
+            attempt.operation_id.clone(),
+            DeferredCreationReceipt { attempt, witness },
+        );
+        wake
+    }
+
+    /// Admit deferred creation receipts into this build's drained lane when
+    /// the captured publication is the exact supplier of their after-image
+    /// or began after their completed read. An older captured context (even
+    /// one delivered late) never carries them: topology revision/fingerprint
+    /// equality is not causal order. A newer conflicting publication is
+    /// eligible on purpose, so the receipt delivers and core retains its
+    /// unchanged `AmbiguousCreation` latch for a genuinely changed
+    /// readback.
+    ///
+    /// Synthetic dispatches promote nothing (their reports carry no native
+    /// rows).
+    pub(crate) fn promote_deferred_creations(&mut self, dispatch: &DispatchContext) {
+        let ready: Vec<String> = self
+            .deferred_creations
+            .iter()
+            .filter(|(_, receipt)| publication_eligible(dispatch, receipt.witness))
+            .map(|(operation_id, _)| operation_id.clone())
+            .collect();
+        for operation_id in ready {
+            if let Some(receipt) = self.deferred_creations.remove(&operation_id) {
+                self.pending_creations.insert(operation_id, receipt.attempt);
+            }
+        }
+    }
+
+    /// Whether any creation receipt still waits for a causal publication.
+    pub(crate) fn has_deferred_creations(&self) -> bool {
+        !self.deferred_creations.is_empty()
+    }
+
+    /// Whether this dispatch could promote at least one deferred receipt;
+    /// the scope-limited reconcile uses this to never open a speculative
+    /// report that cannot carry one.
+    pub(crate) fn has_eligible_deferred_creations(&self, dispatch: &DispatchContext) -> bool {
+        self.deferred_creations
+            .values()
+            .any(|receipt| publication_eligible(dispatch, receipt.witness))
     }
 
     /// Mark retained truth as having missed input (refused observation):
@@ -1572,11 +1665,116 @@ pub(crate) fn attribute_cursor_hit(
     Some(WindowId(id))
 }
 
+/// Build one raw creation attempt from a drain's genuine reads. M5: no
+/// native addition-count proof is accepted as causal proof, so any
+/// appended-SID candidate from the legacy drain is discarded; the genuine
+/// orders/setter/identity ride verbatim with `created` explicit null.
+#[allow(clippy::too_many_arguments)]
+fn native_creation_attempt(
+    operation_id: &str,
+    logical_workspace: &str,
+    target_output: OutputId,
+    setter: FrameSetter,
+    order_before: &[u64],
+    order_after: &[u64],
+    created_sid: Option<u64>,
+    attempt_ms: u64,
+) -> Option<NativeCreationAttempt> {
+    if operation_id.is_empty() || logical_workspace.is_empty() {
+        return None;
+    }
+    let _ = created_sid;
+    Some(NativeCreationAttempt {
+        operation_id: operation_id.to_owned(),
+        logical_workspace: logical_workspace.to_owned(),
+        target_output,
+        setter,
+        order_before: order_before
+            .iter()
+            .map(|sid| crate::topology::workspace_key(*sid))
+            .collect(),
+        order_after: order_after
+            .iter()
+            .map(|sid| crate::topology::workspace_key(*sid))
+            .collect(),
+        created_native: None,
+        attempt_ms,
+    })
+}
+
+/// One changed `Accepted` creation receipt held until a report captures a
+/// publication that can causally prove its after-image.
+struct DeferredCreationReceipt {
+    attempt: NativeCreationAttempt,
+    witness: CreationWitness,
+}
+
+/// One captured native dispatch context: the derived topology and, when
+/// captured from the live publication lane, the exact adapter publication
+/// it came from. `publication` is `None` only for test/hand-built contexts
+/// with no adapter publication history; deferred receipts never promote
+/// under those (there is no causal proof to compare).
+#[derive(Clone)]
+pub(crate) struct PublishedNativeContext {
+    pub(crate) context: Arc<NativeContext>,
+    pub(crate) publication: Option<NativePublication>,
+}
+
+impl std::ops::Deref for PublishedNativeContext {
+    type Target = NativeContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.context
+    }
+}
+
 /// Dispatch context for one report: native topology plus the skeleton
 /// fallback. Empty native contexts never report (KDE null parity).
 pub(crate) enum DispatchContext {
-    Native(Arc<NativeContext>),
+    Native(PublishedNativeContext),
     Synthetic,
+}
+
+impl DispatchContext {
+    /// Untracked native context (tests and hand-built diagnostic reports):
+    /// no adapter publication, so deferred receipts do not promote.
+    pub(crate) fn native(context: Arc<NativeContext>) -> Self {
+        Self::Native(PublishedNativeContext {
+            context,
+            publication: None,
+        })
+    }
+
+    /// Context captured from the live publication lane, paired atomically
+    /// with the exact adapter publication that produced it.
+    pub(crate) fn captured(
+        context: Arc<NativeContext>,
+        publication: Option<NativePublication>,
+    ) -> Self {
+        Self::Native(PublishedNativeContext {
+            context,
+            publication,
+        })
+    }
+}
+
+/// Whether one captured dispatch publication can prove a receipt's
+/// after-image: it is the exact publication that supplied it (delayed
+/// receipt completed from that snapshot), or it began after the completed
+/// read that proved it (a publication merely delivered later but begun
+/// earlier is not proof). A newer conflicting publication is eligible on
+/// purpose so core retains its unchanged ambiguity latch.
+fn publication_eligible(dispatch: &DispatchContext, witness: CreationWitness) -> bool {
+    let DispatchContext::Native(native) = dispatch else {
+        return false;
+    };
+    let Some(publication) = native.publication else {
+        return false;
+    };
+    witness
+        .supplied
+        .is_some_and(|supplied| supplied.id == publication.id)
+        || publication.begun > witness.acquired
 }
 
 /// Build one complete world report from retained truth. Returns `None`
@@ -1609,6 +1807,9 @@ pub(crate) fn build_dispatch_report(
     {
         return None;
     }
+    // Deferred creation receipts join this build only under a context that
+    // proves their after-image, so their order and readback travel together.
+    session.promote_deferred_creations(dispatch);
     let view_rows = session.take_view_attempts();
     let member_rows = session.take_member_attempts();
     let frame_rows = session.take_frame_attempts();

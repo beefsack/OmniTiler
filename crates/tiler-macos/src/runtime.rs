@@ -316,6 +316,8 @@ impl Runtime {
                 main_wake: None,
                 topology_revision: 0,
                 native_context: None,
+                native_publication: None,
+                creation_receipt_pending: false,
                 select_pending: VecDeque::new(),
                 select_busy: false,
                 select_claim_pending: false,
@@ -385,6 +387,8 @@ impl Runtime {
             main_wake: None,
             topology_revision: 0,
             native_context: None,
+            native_publication: None,
+            creation_receipt_pending: false,
             select_pending: VecDeque::new(),
             select_busy: false,
             select_claim_pending: false,
@@ -967,22 +971,52 @@ impl RuntimeHandle {
     /// resolver (`None` = unreadable type). The live side passes the
     /// existing `sls_space_type` read (see [`RuntimeHandle::update_topology`]);
     /// tests inject scripted types. Other than the resolver this is
-    /// identical to [`RuntimeHandle::update_topology`].
+    /// identical to [`RuntimeHandle::update_topology`]. The publication's
+    /// causal start is stamped here (the caller supplied an already-read
+    /// snapshot); live callers that know the read start use
+    /// [`RuntimeHandle::update_topology_read`].
     pub fn update_topology_with(
         &self,
         snapshot: TopologySnapshot,
         space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
     ) -> u64 {
+        let begun = crate::runtime_types::next_causal_stamp();
+        self.update_topology_read(snapshot, begun, space_type).0
+    }
+
+    /// Publish a native topology snapshot whose causal start was stamped
+    /// before the snapshot read began. The derived context carries a fresh
+    /// [`NativePublication`](crate::runtime_types::NativePublication)
+    /// identity plus that start, stored atomically with the context so a
+    /// report can only ever capture a consistent pair. A publication begun
+    /// after a creation receipt's completed after-image read is causally
+    /// able to prove it; a publication merely delivered later is not.
+    ///
+    /// When the engine holds deferred creation receipts, one scope-limited
+    /// reconcile is enqueued after the publication so the covering report
+    /// runs even without a further observation.
+    pub(crate) fn update_topology_read(
+        &self,
+        snapshot: TopologySnapshot,
+        read_started: u64,
+        space_type: &dyn Fn(u64) -> Option<crate::ffi::SlsSpaceType>,
+    ) -> (u64, Option<crate::runtime_types::NativePublication>) {
         let revision = snapshot.revision;
         let native = matches!(
             lock_shared(&self.shared).config.topology_mode,
             crate::runtime_types::TopologyMode::Native
         );
-        let (context, skipped) = if native {
+        let (context, publication, skipped) = if native {
             let (ctx, skipped) = NativeContext::derive(&snapshot, space_type);
-            (Some(Arc::new(ctx)), skipped.len() as u64)
+            (
+                Some(Arc::new(ctx)),
+                Some(crate::runtime_types::NativePublication::begun_at(
+                    read_started,
+                )),
+                skipped.len() as u64,
+            )
         } else {
-            (None, 0)
+            (None, None, 0)
         };
         if skipped > 0 {
             // Skipped displays tile nothing (reasons ride the derived
@@ -998,19 +1032,23 @@ impl RuntimeHandle {
                 skipped,
             );
         }
-        let purged = {
+        let (purged, changed, reconcile) = {
             let mut guard = lock_shared(&self.shared);
             let changed = guard.topology_revision != revision;
             guard.topology = Some(snapshot);
             guard.topology_revision = revision;
             guard.native_context = context.clone();
+            guard.native_publication = publication;
             guard.native_cell.store(context);
             let mut queue = lock_focus(&self.focus_queue);
             let before = queue.len();
             queue.retain(|request| request.topology_revision == revision);
-            ((before - queue.len()) as u64, changed)
+            (
+                (before - queue.len()) as u64,
+                changed,
+                guard.creation_receipt_pending,
+            )
         };
-        let (purged, changed) = purged;
         if changed {
             // New display/Space facts change future reports (domains,
             // current flags, homing): fence any in-flight reply so it
@@ -1031,7 +1069,52 @@ impl RuntimeHandle {
             emit(&self.shared, 0, 0, 0, "topology", "focus-purged", purged);
         }
         emit(&self.shared, 0, 0, revision, "topology", "updated", 0);
-        revision
+        if reconcile {
+            // Scope-limited receipt reconcile: the engine itself decides
+            // whether this publication can prove a deferred receipt before
+            // opening any report, so no speculative wake runs.
+            let _ = self
+                .inbox
+                .send_control(crate::runtime_thread::EngineJob::CreationReceiptReconcile);
+        }
+        (revision, publication)
+    }
+
+    /// Current native-context publication identity, if any.
+    #[must_use]
+    pub(crate) fn native_publication(&self) -> Option<crate::runtime_types::NativePublication> {
+        lock_shared(&self.shared).native_publication
+    }
+
+    /// Advance the causal publication of the *already published* native
+    /// context for one same-content snapshot read that began at
+    /// `read_started`. Change-only republication skips identical topology,
+    /// but a deferred creation receipt can still wait for a publication
+    /// begun after its completed after-image read; the content already
+    /// reflects the append, so this refreshes only the causal identity
+    /// (never rebuilds or re-derives the context, never bumps the
+    /// invalidation clock). Returns the fresh publication when a deferred
+    /// receipt made it necessary, and queues the same scope-limited
+    /// reconcile after releasing the publication lock.
+    pub(crate) fn refresh_publication_read(
+        &self,
+        read_started: u64,
+    ) -> Option<crate::runtime_types::NativePublication> {
+        let (publication, reconcile) = {
+            let mut guard = lock_shared(&self.shared);
+            if !guard.creation_receipt_pending || guard.native_context.is_none() {
+                return None;
+            }
+            let publication = crate::runtime_types::NativePublication::begun_at(read_started);
+            guard.native_publication = Some(publication);
+            (Some(publication), guard.creation_receipt_pending)
+        };
+        if reconcile {
+            let _ = self
+                .inbox
+                .send_control(crate::runtime_thread::EngineJob::CreationReceiptReconcile);
+        }
+        publication
     }
 
     /// Publish main-thread-supplied global focus evidence (workspace
@@ -1092,6 +1175,7 @@ impl RuntimeHandle {
             guard.topology = None;
             guard.display_inputs = None;
             guard.native_context = None;
+            guard.native_publication = None;
             guard.native_cell.store(None);
         }
         // Mark-without-job audit (see `update_topology_with`): clearing

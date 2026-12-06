@@ -2730,6 +2730,8 @@ mod arrival_capture_dedupe_tests {
             main_wake: None,
             topology_revision: 9,
             native_context: None,
+            native_publication: None,
+            creation_receipt_pending: false,
             native_cell: NativeContextCell::new(),
             select_pending: VecDeque::new(),
             select_busy: false,
