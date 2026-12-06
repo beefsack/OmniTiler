@@ -12797,6 +12797,9 @@ mod stub {
     }
 }
 
+// Mirror every `macos` re-export here: a stub function that exists but is
+// not re-exported compiles on macOS and fails only the hosted non-macOS
+// workspace check (unresolved import).
 #[cfg(not(target_os = "macos"))]
 pub use stub::{
     AX_ATTRIBUTE_UNSUPPORTED, AxElement, AxFrame, AxHitDetail, BorderCarrier, BorderCarrierFlags,

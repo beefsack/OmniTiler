@@ -153,6 +153,12 @@ mise exec -- cargo clippy --locked -p tiler-core -p tiler-protocol -p tiler-maco
 - **P:** explicit `-p` flags are the boundary; do not change
   `default-members` or gate dependencies to fake a workspace build.
 - Linux gates (workspace tests/clippy, Nix, KWin) stay on Linux.
+- The macOS gate never compiles the non-macOS `tiler-macos` stub. Only hosted
+  Linux `rust` and Windows jobs see a stub function missing from the
+  `pub use stub::{...}` list in `ffi.rs`, or a helper whose only callers are
+  macOS-only (strict Clippy dead code). Mirror new `ffi` re-exports in the
+  stub, `#[cfg(target_os = "macos")]`-gate macOS-only helpers, and check
+  the hosted jobs after pushing.
 
 ### 5. Signing: dev versus release
 

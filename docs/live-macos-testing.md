@@ -264,6 +264,10 @@ experiment.
   Space-mutating legs must first execute the owned away/return probe. Native
   product destinations are restricted to controller-created Spaces; creation
   is refused in the gated product and cleanup remains controller-owned.
+  So a product Desktop append cannot be exercised through the fixture.
+  Before a send or append leg, read the active display list: with a second
+  active, non-mirrored display, the [single-display send fence](decisions/macos.md#managed-native-spaces-input-and-transfers)
+  refuses sends before admission and the fixture refuses append setup.
   The protected-window check excludes only WindowServer's runtime cursor level; pointer-moving legs check their owned pointer preimage separately.
   An offline-accepted controller still needs its first native proof. A missing
   owned preimage, probe failure, permission shortfall, residue or mismatch stops the
