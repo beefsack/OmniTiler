@@ -102,16 +102,27 @@ struct ScriptedPoster {
     replies: VecDeque<Result<(), DispatchError>>,
     reports: VecDeque<PairsPosted>,
     targeted_calls: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    on_targeted: Option<Box<dyn FnMut() + Send>>,
     posted: Vec<(f64, usize)>,
     released: Vec<f64>,
 }
 
 impl ScriptedPoster {
     fn targeted(reply: Result<(), DispatchError>) -> Self {
+        Self::targeted_on(reply, || {})
+    }
+
+    /// The one-shot hook runs `on_targeted` after recording its call, so a
+    /// test can flip a cancellation signal at that exact seam.
+    fn targeted_on(
+        reply: Result<(), DispatchError>,
+        on_targeted: impl FnMut() + Send + 'static,
+    ) -> Self {
         Self {
             replies: VecDeque::from([reply]),
             reports: VecDeque::new(),
             targeted_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            on_targeted: Some(Box::new(on_targeted)),
             posted: Vec::new(),
             released: Vec::new(),
         }
@@ -127,6 +138,7 @@ impl ScriptedPoster {
                 error: None,
             }]),
             targeted_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            on_targeted: None,
             posted: Vec::new(),
             released: Vec::new(),
         }
@@ -159,6 +171,9 @@ impl SwipePoster for ScriptedPoster {
             .lock()
             .expect("targeted call log")
             .push((job.before.current, job.target));
+        if let Some(on_targeted) = &mut self.on_targeted {
+            on_targeted();
+        }
         self.replies.pop_front().expect("scripted targeted reply")
     }
 
@@ -1789,7 +1804,7 @@ fn post_create_select_27_uses_targeted_hook_not_classic() {
     let (mut backend, log, _cancel) = trailing_backend(
         trailing_topo(),
         ScriptedPoster::targeted(Ok(())),
-        vec![open_gates()],
+        vec![open_gates(), open_gates()],
         vec![Ok(())],
         vec![Ok(())],
         vec![Ok(())],
@@ -1823,7 +1838,7 @@ fn post_create_select_27_accepted_holds_pending_without_classic() {
         ScriptedPoster::targeted(Err(DispatchError::accepted(
             "Dock swipe arrival unproven; no replay",
         ))),
-        vec![open_gates()],
+        vec![open_gates(), open_gates()],
         vec![Ok(())],
         vec![Ok(())],
         vec![Ok(())],
@@ -1868,7 +1883,7 @@ fn keyboard_targeted_27_accepted_never_falls_back_to_mc() {
         ScriptedPoster::targeted(Err(DispatchError::accepted(
             "posted targeted keyboard select unproven",
         ))),
-        vec![],
+        vec![open_gates()],
         vec![],
         vec![],
         vec![],
@@ -3282,4 +3297,266 @@ fn single_display_indicator_desktop_uses_pinned_mc() {
         backend.test_poster().posted.is_empty(),
         "no Dock swipe posted on the pinned refusal"
     );
+}
+// --- Pinned Mission Control safety fences and cancellation ---
+//
+// The pinned MC route runs only on the owner thread, but its gates and both
+// cancellation signals must be re-read owner-fresh before the targeted
+// poster, before the MC closed probe, and at the final pre-press fence after
+// the asynchronous open. Empty topology queues make any accidental native
+// read panic instead of touching the machine.
+
+/// One published pinned display with separate Spaces, on the macOS 27
+/// pinned route.
+fn pinned_route_legs() -> crate::dock_swipe_select::PinnedLegs {
+    crate::dock_swipe_select::PinnedLegs {
+        display_index: 0,
+        pinned_cgid: 7,
+        pinned_uuid: FIX_UUID.to_owned(),
+        published_displays: vec![crate::topology::DisplayGeometry {
+            cg_id: 7,
+            uuid: Some(FIX_UUID.to_owned()),
+            cg_bounds: None,
+            visible: None,
+            scale: 2.0,
+        }],
+        published_separate: Some(true),
+        settle_deadline: Duration::from_millis(100),
+    }
+}
+
+fn pinned_route_before() -> SelectionSnapshot {
+    SelectionSnapshot {
+        detached: None,
+        display: FIX_UUID.to_owned(),
+        spaces: vec![11, 12],
+        current: 11,
+    }
+}
+
+fn pinned_route_backend_on_latch<P: SwipePoster>(
+    gates: Box<dyn GateReads>,
+    poster: P,
+    cancel: Arc<AtomicBool>,
+    latch: Arc<SpaceSelectLatch>,
+) -> (OwnerSelectBackend<FakeTopo, P>, Arc<SpaceSelectLatch>) {
+    let mut backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
+        legs: pinned_route_legs(),
+        latch: Arc::clone(&latch),
+        cancel,
+        budget_secs: 30,
+        gate_reads: gates,
+        creator: Box::new(FakeCreate {
+            results: VecDeque::new(),
+            log: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            calls: Vec::new(),
+        }),
+        exit_gate: Box::new(FakeExitGate::new(std::rc::Rc::new(
+            std::cell::RefCell::new(Vec::new()),
+        ))),
+        topo: FakeTopo {
+            counts: VecDeque::new(),
+            rows: VecDeque::new(),
+            revisions: VecDeque::new(),
+            notify_on_read: Vec::new(),
+            reads: 0,
+        },
+        poster,
+        op: Some("op-pinned-safety".to_owned()),
+        t_base: Instant::now(),
+        fixture_gate: None,
+    });
+    backend.test_force_os_major(27);
+    backend.test_force_pinned_keyboard(true, false);
+    (backend, latch)
+}
+
+fn pinned_route_backend<P: SwipePoster>(
+    gates: Box<dyn GateReads>,
+    poster: P,
+    cancel: Arc<AtomicBool>,
+) -> (OwnerSelectBackend<FakeTopo, P>, Arc<SpaceSelectLatch>) {
+    pinned_route_backend_on_latch(
+        gates,
+        poster,
+        cancel,
+        Arc::new(SpaceSelectWake::new().subscribe()),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Signal {
+    Flag,
+    Latch,
+}
+
+impl Signal {
+    fn apply(self, cancel: &Arc<AtomicBool>, latch: &Arc<SpaceSelectLatch>) {
+        match self {
+            Self::Flag => cancel.store(true, Ordering::SeqCst),
+            Self::Latch => latch.cancel(),
+        }
+    }
+}
+
+/// Gate reader that flips the job cancel flag while the owner reads gates:
+/// cancellation must be observed after the read, before any native read.
+struct CancelOnGateRead {
+    cancel: Arc<AtomicBool>,
+}
+
+impl GateReads for CancelOnGateRead {
+    fn read_gates(&mut self) -> SelectGates {
+        self.cancel.store(true, Ordering::SeqCst);
+        open_gates()
+    }
+}
+
+#[test]
+fn pinned_select_gate_reads_refuse_before_any_mc_read() {
+    // Owner-fresh session gates are required directly inside the pinned MC
+    // selector, and cancellation is re-checked after the read. Each case
+    // refuses after the plain-data identity checks but before the first
+    // live snapshot, Mission Control read, open, or press; empty topology
+    // queues prove the refusal precedes every native read.
+    enum GateCase {
+        Closed(SelectGates),
+        CancelDuringRead,
+    }
+    let closed = |session_unlocked: bool, secure_active: bool, lock_screen: bool| {
+        GateCase::Closed(SelectGates {
+            session_unlocked,
+            secure_active,
+            lock_screen,
+        })
+    };
+    for case in [
+        (closed(false, false, false), "session not unlocked"),
+        (closed(true, true, false), "Secure Input active"),
+        (closed(true, false, true), "lock screen"),
+        (GateCase::CancelDuringRead, "cancelled during gate read"),
+    ] {
+        let needle = case.1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let gates: Box<dyn GateReads> = match case.0 {
+            GateCase::Closed(gates) => Box::new(FakeGates {
+                gates: vec![gates].into(),
+            }),
+            GateCase::CancelDuringRead => Box::new(CancelOnGateRead {
+                cancel: Arc::clone(&cancel),
+            }),
+        };
+        let (mut backend, _latch) = pinned_route_backend(gates, ScriptedPoster::classic(1), cancel);
+        let error = backend
+            .select_detached_view(
+                &pinned_route_before(),
+                crate::runtime_types::SelectPhysical::Desktop(12),
+            )
+            .expect_err("a closed gate or mid-read cancellation refuses the pinned select");
+        assert_eq!(error.setter, FrameSetter::Refused);
+        assert!(error.reason.contains(needle), "{}", error.reason);
+        assert!(
+            backend.test_poster().posted.is_empty(),
+            "no classic gesture posts on the gate refusal"
+        );
+    }
+}
+
+#[test]
+fn targeted_select_cancels_before_poster_or_fallback_probe() {
+    // Both cancellation signals fence the targeted poster and the MC closed
+    // probe: a token set before the request never calls the hook, while one
+    // set inside the hook's zero-post refusal is observed before the live
+    // closed probe, so the fallback never reaches Mission Control.
+    #[derive(Clone, Copy)]
+    enum Point {
+        BeforePoster,
+        DuringPoster,
+    }
+    for (point, signal) in [
+        (Point::BeforePoster, Signal::Flag),
+        (Point::BeforePoster, Signal::Latch),
+        (Point::DuringPoster, Signal::Flag),
+        (Point::DuringPoster, Signal::Latch),
+    ] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let latch = Arc::new(SpaceSelectWake::new().subscribe());
+        let gates = match point {
+            Point::BeforePoster => {
+                signal.apply(&cancel, &latch);
+                VecDeque::new()
+            }
+            Point::DuringPoster => vec![open_gates()].into(),
+        };
+        let poster = match point {
+            Point::BeforePoster => ScriptedPoster::targeted(Ok(())),
+            Point::DuringPoster => {
+                let post_cancel = Arc::clone(&cancel);
+                let post_latch = Arc::clone(&latch);
+                ScriptedPoster::targeted_on(
+                    Err(DispatchError::refused(
+                        "scripted zero-post targeted refusal",
+                    )),
+                    move || signal.apply(&post_cancel, &post_latch),
+                )
+            }
+        };
+        let (mut backend, _latch) = pinned_route_backend_on_latch(
+            Box::new(FakeGates { gates }),
+            poster,
+            Arc::clone(&cancel),
+            latch,
+        );
+        backend.bind_claim_routes(&drain_plan(
+            crate::runtime_types::InputSemanticAction::WorkspaceSelect { index: 1 },
+            "op-targeted-cancel",
+            "space-12",
+            11,
+        ));
+        let error = backend
+            .select(&pinned_route_before(), 12)
+            .expect_err("a cancelled targeted select refuses");
+        assert_eq!(error.setter, FrameSetter::Refused);
+        assert!(error.reason.contains("cancelled"), "{}", error.reason);
+        let calls = backend.test_poster().targeted_calls.lock().unwrap().clone();
+        match point {
+            Point::BeforePoster => {
+                assert!(
+                    calls.is_empty(),
+                    "the targeted hook never runs after cancellation"
+                );
+                assert!(
+                    backend.test_poster().posted.is_empty(),
+                    "no classic pair posts after cancellation"
+                );
+            }
+            Point::DuringPoster => {
+                assert_eq!(calls, vec![(11, 12)]);
+                assert!(
+                    error.reason.contains("Mission Control fallback probe"),
+                    "{}",
+                    error.reason
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pinned_mc_fallback_observes_the_callers_cancel_token() {
+    // The one-shot fallback uses the caller's cancellation token rather
+    // than constructing a fresh false flag. An already-cancelled caller
+    // refuses before any native snapshot or MC dispatch.
+    let wake = SpaceSelectWake::new();
+    let error = crate::dock_swipe_select::pinned_mc_select_fallback(
+        pinned_route_legs(),
+        wake.subscribe(),
+        None,
+        &pinned_route_before(),
+        12,
+        Arc::new(AtomicBool::new(true)),
+    )
+    .expect_err("the pinned fallback honors the caller's cancellation token");
+    assert_eq!(error.setter, FrameSetter::Refused);
+    assert!(error.reason.contains("cancelled"), "{}", error.reason);
 }

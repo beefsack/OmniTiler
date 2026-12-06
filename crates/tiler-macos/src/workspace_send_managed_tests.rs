@@ -491,7 +491,11 @@ impl ManagedSendBackend for FakeManaged {
         }
         self.current
     }
-    fn select_back(&mut self, source_sid: u64) -> Result<(), String> {
+    fn select_back(
+        &mut self,
+        source_sid: u64,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
         self.select_back_calls.push(source_sid);
         if let Some(reason) = self.select_back_fail.clone() {
             return Err(reason);
@@ -590,7 +594,11 @@ impl ManagedSendBackend for FakeManaged {
         self.order.push("bridged".to_owned());
         Ok(())
     }
-    fn select_destination(&mut self, sid: u64) -> Result<(), String> {
+    fn select_destination(
+        &mut self,
+        sid: u64,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
         self.destination_calls.push(sid);
         self.order.push("select".to_owned());
         if let Some(reason) = self.destination_fail.clone() {

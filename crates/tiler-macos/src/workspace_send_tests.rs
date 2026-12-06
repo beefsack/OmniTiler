@@ -3188,7 +3188,11 @@ fn send_numbered_3_to_spare_executes_through_desire_backed_lane() {
         fn read_current(&mut self) -> Option<u64> {
             self.current
         }
-        fn select_back(&mut self, _source_sid: u64) -> Result<(), String> {
+        fn select_back(
+            &mut self,
+            _source_sid: u64,
+            _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Result<(), String> {
             Err("follow never selects back".to_owned())
         }
         fn read_focused(&mut self) -> Option<String> {

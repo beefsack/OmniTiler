@@ -8,13 +8,14 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::dock_swipe_select::{FullRow, PairsPosted, PinnedLegs, SwipePoster, SwipeTopology};
 use crate::ffi::SpaceSelectWake;
 use crate::space_drag_transfer::DragStep;
-use crate::workspace_select::{DispatchError, SelectGates};
+use crate::workspace_select::{DispatchError, SelectGates, SelectionSnapshot};
 use crate::workspace_send_native::{
     SEND_ROUTE_BRIDGED, SEND_ROUTE_DRAG, execute_send_select_tail, format_native_key_line,
     format_native_leg_begin_line, format_native_mouse_line, format_native_phase_line,
@@ -233,10 +234,17 @@ fn producer_path_emits_every_phase_with_both_clocks_and_no_new_unsafe() {
     );
 }
 
-/// One exact send-tail row, then no further reads: the targeted branch
-/// fences the row and dispatches the scripted hook without a settle.
+// -- macOS 27 zero-post Mission Control fallback fences ----------------------
+
+const SEND_TAIL_UUID: &str = "550E8400-E29B-41D4-A716-446655440000";
+
+/// One exact send-tail row, then no further reads. The targeted branch
+/// fences this row and dispatches the scripted hook without a settle.
 struct SendTailTopo {
     rows: VecDeque<Result<FullRow, String>>,
+    /// Set the caller's stop flag inside the row read: models a cancel
+    /// landing between the entry fence and the targeted post.
+    cancel_on_row: Option<Arc<AtomicBool>>,
 }
 
 impl SwipeTopology for SendTailTopo {
@@ -245,6 +253,9 @@ impl SwipeTopology for SendTailTopo {
     }
 
     fn fresh_full_row(&mut self) -> Result<FullRow, String> {
+        if let Some(flag) = self.cancel_on_row.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
         self.rows.pop_front().expect("scripted send tail row")
     }
 
@@ -257,6 +268,11 @@ struct SendTailPoster {
     reply: Option<Result<(), DispatchError>>,
     targeted_calls: Vec<(u64, u64)>,
     classic_posts: usize,
+    /// Set the caller's stop flag during the targeted post: models a stop
+    /// request arriving while the primary attempt is in flight.
+    cancel_on_post: Option<Arc<AtomicBool>>,
+    /// Cancel the shared job latch during the targeted post.
+    cancel_latch_on_post: bool,
 }
 
 impl SwipePoster for SendTailPoster {
@@ -282,10 +298,16 @@ impl SwipePoster for SendTailPoster {
         &mut self,
         job: &crate::dock_swipe_select::TargetedSwipeJob<'_>,
         _topo: &mut dyn SwipeTopology,
-        _latch: &crate::ffi::SpaceSelectLatch,
+        latch: &crate::ffi::SpaceSelectLatch,
         _cancel: &AtomicBool,
     ) -> Result<(), DispatchError> {
         self.targeted_calls.push((job.before.current, job.target));
+        if let Some(flag) = self.cancel_on_post.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if self.cancel_latch_on_post {
+            latch.cancel();
+        }
         self.reply.take().expect("scripted targeted reply")
     }
 
@@ -294,72 +316,414 @@ impl SwipePoster for SendTailPoster {
     }
 }
 
-#[test]
-fn send_tail_27_routes_targeted_and_never_falls_back_after_accepted() {
-    // On 27 the exact source row and destination reach the targeted hook
-    // once. An accepted (posted) error returns directly, never the classic
-    // payload or the zero-post MC fallback.
-    const UUID: &str = "550E8400-E29B-41D4-A716-446655440000";
-    let mut topo = SendTailTopo {
-        rows: VecDeque::from([Ok(FullRow {
-            detached: None,
-            display_id: UUID.to_owned(),
-            full_order: vec![11, 12],
-            user_spaces: vec![11, 12],
-            current: 11,
-        })]),
-    };
-    let mut poster = SendTailPoster {
-        reply: Some(Err(DispatchError::accepted(
-            "posted send targeted select unproven",
-        ))),
-        targeted_calls: Vec::new(),
-        classic_posts: 0,
-    };
-    let legs = PinnedLegs {
+fn send_tail_row() -> FullRow {
+    FullRow {
+        detached: None,
+        display_id: SEND_TAIL_UUID.to_owned(),
+        full_order: vec![11, 12],
+        user_spaces: vec![11, 12],
+        current: 11,
+    }
+}
+
+fn send_tail_legs() -> PinnedLegs {
+    PinnedLegs {
         display_index: 0,
         pinned_cgid: 7,
-        pinned_uuid: UUID.to_owned(),
+        pinned_uuid: SEND_TAIL_UUID.to_owned(),
         published_displays: vec![crate::topology::DisplayGeometry {
             cg_id: 7,
-            uuid: Some(UUID.to_owned()),
+            uuid: Some(SEND_TAIL_UUID.to_owned()),
             cg_bounds: None,
             visible: None,
             scale: 2.0,
         }],
         published_separate: Some(true),
         settle_deadline: Duration::from_millis(100),
-    };
-    let gates = SelectGates {
+    }
+}
+
+fn open_send_tail_gates() -> SelectGates {
+    SelectGates {
         session_unlocked: true,
         secure_active: false,
         lock_screen: false,
-    };
-    let latch = SpaceSelectWake::new().subscribe();
-    let cancel = AtomicBool::new(false);
-    let fallback_calls = Cell::new(0);
-    let error = execute_send_select_tail(
+    }
+}
+
+/// A fresh gate closing after the primary refusal: Secure Input active.
+fn secure_send_tail_gates() -> SelectGates {
+    SelectGates {
+        session_unlocked: true,
+        secure_active: true,
+        lock_screen: false,
+    }
+}
+
+fn send_tail_topo(cancel_on_row: Option<Arc<AtomicBool>>) -> SendTailTopo {
+    SendTailTopo {
+        rows: VecDeque::from([Ok(send_tail_row())]),
+        cancel_on_row,
+    }
+}
+
+fn send_tail_poster(reply: Result<(), DispatchError>) -> SendTailPoster {
+    SendTailPoster {
+        reply: Some(reply),
+        targeted_calls: Vec::new(),
+        classic_posts: 0,
+        cancel_on_post: None,
+        cancel_latch_on_post: false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StopScript {
+    None,
+    BeforeFlag,
+    BeforeLatch,
+    DuringRow,
+    DuringPrimaryFlag,
+    DuringPrimaryLatch,
+    DuringProbe,
+}
+
+#[derive(Clone, Copy)]
+enum GateScript {
+    Open,
+    ClosedFirst,
+    ClosedSecond,
+}
+
+#[derive(Clone, Copy)]
+enum ProbeScript {
+    Closed,
+    NotClosed,
+    Unreadable,
+}
+
+struct TailRun {
+    result: Result<(), DispatchError>,
+    targeted: Vec<(u64, u64)>,
+    classic: usize,
+    rows_left: usize,
+    probes: usize,
+    fallback_calls: usize,
+    fallback_current: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_send_tail<C>(
+    gates: &SelectGates,
+    topo: &mut SendTailTopo,
+    poster: &mut SendTailPoster,
+    latch: &crate::ffi::SpaceSelectLatch,
+    cancel: &AtomicBool,
+    fresh_gates: &mut dyn FnMut() -> SelectGates,
+    mc_closed: C,
+    fallback: &mut dyn FnMut(&SelectionSnapshot) -> Result<(), DispatchError>,
+) -> Result<(), DispatchError>
+where
+    C: FnOnce() -> Result<bool, crate::mc_probe::McError>,
+{
+    execute_send_select_tail(
         12,
         Some(27),
-        &legs,
-        &gates,
+        &send_tail_legs(),
+        gates,
+        topo,
+        poster,
+        latch,
+        cancel,
+        fresh_gates,
+        mc_closed,
+        fallback,
+    )
+}
+
+/// One scripted zero-post fallback scenario over the real tail: entry
+/// gates, a primary targeted reply, the stop signal (before, during the
+/// row read, during the primary attempt, or during the probe), the fresh
+/// gate sequence, and the MC closed verdict.
+fn run_send_tail_case(
+    entry_gates: SelectGates,
+    reply: Result<(), DispatchError>,
+    stop: StopScript,
+    gates: GateScript,
+    probe: ProbeScript,
+) -> TailRun {
+    let cancel = Arc::new(AtomicBool::new(matches!(stop, StopScript::BeforeFlag)));
+    let latch = SpaceSelectWake::new().subscribe();
+    if matches!(stop, StopScript::BeforeLatch) {
+        latch.cancel();
+    }
+    let cancel_on_row = matches!(stop, StopScript::DuringRow).then(|| Arc::clone(&cancel));
+    let mut topo = send_tail_topo(cancel_on_row);
+    let mut poster = send_tail_poster(reply);
+    if matches!(stop, StopScript::DuringPrimaryFlag) {
+        poster.cancel_on_post = Some(Arc::clone(&cancel));
+    }
+    poster.cancel_latch_on_post = matches!(stop, StopScript::DuringPrimaryLatch);
+    let probes = Cell::new(0);
+    let probe_counter = &probes;
+    let probe_cancel = Arc::clone(&cancel);
+    let fresh_reads = Cell::new(0);
+    let fallback_calls = Cell::new(0);
+    let fallback_current = Cell::new(None::<u64>);
+    let result = run_send_tail(
+        &entry_gates,
         &mut topo,
         &mut poster,
         &latch,
         &cancel,
-        |_before| {
+        &mut || {
+            fresh_reads.set(fresh_reads.get() + 1);
+            match gates {
+                GateScript::ClosedFirst => secure_send_tail_gates(),
+                GateScript::ClosedSecond if fresh_reads.get() == 2 => secure_send_tail_gates(),
+                GateScript::ClosedSecond | GateScript::Open => open_send_tail_gates(),
+            }
+        },
+        move || {
+            probe_counter.set(probe_counter.get() + 1);
+            if matches!(stop, StopScript::DuringProbe) {
+                probe_cancel.store(true, Ordering::SeqCst);
+                return Ok(true);
+            }
+            match probe {
+                ProbeScript::Closed => Ok(true),
+                ProbeScript::NotClosed => Ok(false),
+                ProbeScript::Unreadable => Err(crate::mc_probe::McError::Blocked(
+                    "injected MC probe failure".to_owned(),
+                )),
+            }
+        },
+        &mut |before| {
             fallback_calls.set(fallback_calls.get() + 1);
+            fallback_current.set(Some(before.current));
             Ok(())
         },
-    )
-    .expect_err("a posted targeted attempt holds without fallback");
-    assert_eq!(error.setter, FrameSetter::Accepted);
-    assert_eq!(error.reason, "posted send targeted select unproven");
-    assert_eq!(
-        poster.targeted_calls,
-        vec![(11, 12)],
-        "exactly one shared targeted dispatch for the send destination"
     );
-    assert_eq!(poster.classic_posts, 0, "no classic payload on 27");
-    assert_eq!(fallback_calls.get(), 0, "no MC fallback after a post");
+    TailRun {
+        result,
+        targeted: poster.targeted_calls,
+        classic: poster.classic_posts,
+        rows_left: topo.rows.len(),
+        probes: probes.get(),
+        fallback_calls: fallback_calls.get(),
+        fallback_current: fallback_current.get(),
+    }
+}
+
+#[test]
+fn send_tail_27_closed_entry_gates_refuse_without_posting() {
+    // Every closed entry gate refuses zero-post: no targeted dispatch, no
+    // classic payload, no row read, no MC probe, no fallback.
+    let cases = [
+        (
+            "session-locked",
+            SelectGates {
+                session_unlocked: false,
+                secure_active: false,
+                lock_screen: false,
+            },
+        ),
+        (
+            "secure-active",
+            SelectGates {
+                session_unlocked: true,
+                secure_active: true,
+                lock_screen: false,
+            },
+        ),
+        (
+            "lock-screen",
+            SelectGates {
+                session_unlocked: true,
+                secure_active: false,
+                lock_screen: true,
+            },
+        ),
+    ];
+    for (name, gates) in cases {
+        let run = run_send_tail_case(
+            gates,
+            Ok(()),
+            StopScript::None,
+            GateScript::Open,
+            ProbeScript::Closed,
+        );
+        let error = run.result.expect_err(name);
+        assert_eq!(error.setter, FrameSetter::Refused, "{name}");
+        assert!(run.targeted.is_empty(), "{name}: no targeted dispatch");
+        assert_eq!(run.classic, 0, "{name}: no classic payload");
+        assert_eq!(run.rows_left, 1, "{name}: row untouched");
+        assert_eq!(run.probes, 0, "{name}: no MC probe");
+        assert_eq!(run.fallback_calls, 0, "{name}: no MC fallback");
+    }
+}
+
+#[test]
+fn send_tail_27_stop_signals_refuse_before_posting() {
+    // Both stop signals refuse zero-post: before any read, and when the
+    // flag lands inside the fresh row read before the poster.
+    let cases = [
+        ("flag-before-dispatch", StopScript::BeforeFlag, 1),
+        ("latch-before-dispatch", StopScript::BeforeLatch, 1),
+        ("flag-during-row-read", StopScript::DuringRow, 0),
+    ];
+    for (name, stop, rows_left) in cases {
+        let run = run_send_tail_case(
+            open_send_tail_gates(),
+            Ok(()),
+            stop,
+            GateScript::Open,
+            ProbeScript::Closed,
+        );
+        let error = run.result.expect_err(name);
+        assert_eq!(error.setter, FrameSetter::Refused, "{name}");
+        assert!(run.targeted.is_empty(), "{name}: no targeted dispatch");
+        assert_eq!(run.classic, 0, "{name}: no classic payload");
+        assert_eq!(run.rows_left, rows_left, "{name}: row-read fence");
+        assert_eq!(run.probes, 0, "{name}: no MC probe");
+        assert_eq!(run.fallback_calls, 0, "{name}: no MC fallback");
+    }
+}
+
+#[test]
+fn send_tail_27_refused_fence_requires_open_gates_and_stop_signals() {
+    // Only a zero-post refusal is fallback-eligible, and then only with
+    // fresh open gates plus both stop signals clear before the probe and
+    // again at the actuator boundary.
+    let cases = [
+        (
+            "fresh-gate-closed-before-probe",
+            StopScript::None,
+            GateScript::ClosedFirst,
+            0,
+        ),
+        (
+            "fresh-gate-closed-before-fallback",
+            StopScript::None,
+            GateScript::ClosedSecond,
+            1,
+        ),
+        (
+            "flag-during-primary",
+            StopScript::DuringPrimaryFlag,
+            GateScript::Open,
+            0,
+        ),
+        (
+            "latch-during-primary",
+            StopScript::DuringPrimaryLatch,
+            GateScript::Open,
+            0,
+        ),
+        (
+            "cancel-during-mc-probe",
+            StopScript::DuringProbe,
+            GateScript::Open,
+            1,
+        ),
+    ];
+    for (name, stop, gates, probes_expected) in cases {
+        let run = run_send_tail_case(
+            open_send_tail_gates(),
+            Err(DispatchError::refused(
+                "Dock swipe target row changed before dispatch",
+            )),
+            stop,
+            gates,
+            ProbeScript::Closed,
+        );
+        let error = run.result.expect_err(name);
+        assert_eq!(error.setter, FrameSetter::Refused, "{name}");
+        assert_eq!(run.targeted, vec![(11, 12)], "{name}: primary attempted");
+        assert_eq!(run.probes, probes_expected, "{name}: probe fence");
+        assert_eq!(run.fallback_calls, 0, "{name}: no MC fallback");
+    }
+}
+
+#[test]
+fn send_tail_27_refused_mc_closed_routes_pinned_fallback() {
+    // The injected closed probe routes exactly one pinned fallback over
+    // the frozen pre-row.
+    let run = run_send_tail_case(
+        open_send_tail_gates(),
+        Err(DispatchError::refused(
+            "Dock swipe target row changed before dispatch",
+        )),
+        StopScript::None,
+        GateScript::Open,
+        ProbeScript::Closed,
+    );
+    run.result
+        .expect("the injected closed probe takes the pinned fallback");
+    assert_eq!(run.targeted, vec![(11, 12)]);
+    assert_eq!(run.probes, 1, "one MC closed probe");
+    assert_eq!(run.fallback_calls, 1, "exactly one MC fallback");
+    assert_eq!(
+        run.fallback_current,
+        Some(11),
+        "the fallback receives the frozen pre-row"
+    );
+}
+
+#[test]
+fn send_tail_27_refused_nonclosed_probe_never_falls_back() {
+    // A reported-open or unreadable probe refuses without the actuator.
+    let cases = [
+        ("reported-open", ProbeScript::NotClosed),
+        ("unreadable", ProbeScript::Unreadable),
+    ];
+    for (name, probe) in cases {
+        let run = run_send_tail_case(
+            open_send_tail_gates(),
+            Err(DispatchError::refused(
+                "Dock swipe target row changed before dispatch",
+            )),
+            StopScript::None,
+            GateScript::Open,
+            probe,
+        );
+        let error = run.result.expect_err(name);
+        assert_eq!(error.setter, FrameSetter::Refused, "{name}");
+        assert_eq!(run.probes, 1, "{name}: one probe");
+        assert_eq!(run.fallback_calls, 0, "{name}: no MC fallback");
+    }
+}
+
+#[test]
+fn send_tail_27_posted_outcomes_never_probe_or_fall_back() {
+    // Accepted and thrown attempts return directly: no replay, no probe,
+    // no zero-post fallback.
+    let cases = [
+        (
+            "accepted",
+            Err(DispatchError::accepted(
+                "posted send targeted select unproven",
+            )),
+            FrameSetter::Accepted,
+        ),
+        (
+            "threw",
+            Err(DispatchError::threw("posted send targeted select threw")),
+            FrameSetter::Threw,
+        ),
+    ];
+    for (name, reply, setter) in cases {
+        let run = run_send_tail_case(
+            open_send_tail_gates(),
+            reply,
+            StopScript::None,
+            GateScript::Open,
+            ProbeScript::Closed,
+        );
+        let error = run.result.expect_err(name);
+        assert_eq!(error.setter, setter, "{name}");
+        assert_eq!(run.targeted, vec![(11, 12)], "{name}: primary attempted");
+        assert_eq!(run.probes, 0, "{name}: no MC probe");
+        assert_eq!(run.fallback_calls, 0, "{name}: no MC fallback");
+    }
 }

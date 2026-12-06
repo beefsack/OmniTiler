@@ -21,6 +21,7 @@
 //! the engine, AppKit/main, or any observation owner.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::desktop_shortcuts::ShortcutEntry;
 use crate::mc_probe::ActionBudget;
@@ -180,11 +181,17 @@ pub trait SendNativeReaders: Send {
     /// even at an unchanged revision; the default (scripted fakes) records
     /// nothing. Coalesced with topology bumps - never a retry loop.
     fn note_verified_arrival(&mut self) {}
-    /// Ordinary native select of one existing SID (stay return only). The
-    /// production override runs the proven SID-accepting goto with
-    /// exact-current readback on this thread; the default refuses honestly.
-    fn select_space(&mut self, sid: u64) -> Result<(), String> {
-        let _ = sid;
+    /// Ordinary native select of one existing SID (stay return or bridged
+    /// destination follow). The production override runs the proven
+    /// SID-accepting goto with exact-current readback on this thread and
+    /// forwards the inflight send's own `cancel` flag to the macOS 27
+    /// zero-post Mission Control fallback; the default refuses honestly.
+    fn select_space(
+        &mut self,
+        sid: u64,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        let _ = (sid, cancel);
         Err("stay return unimplemented: no live select-back route".to_owned())
     }
 }
@@ -285,14 +292,29 @@ fn destination_front_psn(
         .map_err(|e| format!("destination front refused: PSN unmapped ({e})"))
 }
 
+/// True when either stop signal names this job: the inflight send's own
+/// atomic or the shared select latch.
+fn send_select_stopped(cancel: &AtomicBool, latch: &crate::ffi::SpaceSelectLatch) -> bool {
+    cancel.load(Ordering::SeqCst) || latch.cancelled()
+}
+
+/// True only when every fresh select gate is open: unlocked session, no
+/// Secure Input, and no loginwindow front. Callers refuse on `false` without
+/// reading or posting further.
+fn select_gates_open(gates: crate::workspace_select::SelectGates) -> bool {
+    gates.session_unlocked && !gates.secure_active && !gates.lock_screen
+}
+
 /// Exact-SID select-back tail for the live send consumer: choose the
 /// augmented macOS 27 targeted hook or the pre-27 classic Dock payload by
 /// the shared version/target fence, then allow only a zero-post refusal to
 /// take the caller's pinned MC fallback. Accepted/thrown returns directly
 /// (no replay, no fallback); the already-current branch inside the hook
-/// posts nothing and never opens Mission Control.
+/// posts nothing and never opens Mission Control. The fresh gate reader and
+/// MC-closed predicate are injected so the refusal fence is testable
+/// offline; production passes the live session reads and probe.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_send_select_tail<F>(
+pub(crate) fn execute_send_select_tail<C, F>(
     sid: u64,
     os_major: Option<u32>,
     legs: &crate::dock_swipe_select::PinnedLegs,
@@ -300,16 +322,32 @@ pub(crate) fn execute_send_select_tail<F>(
     topo: &mut dyn crate::dock_swipe_select::SwipeTopology,
     poster: &mut dyn crate::dock_swipe_select::SwipePoster,
     latch: &crate::ffi::SpaceSelectLatch,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
+    fresh_gates: &mut dyn FnMut() -> crate::workspace_select::SelectGates,
+    mc_closed: C,
     mc_fallback: F,
 ) -> Result<(), DispatchError>
 where
+    C: FnOnce() -> Result<bool, crate::mc_probe::McError>,
     F: FnOnce(&SelectionSnapshot) -> Result<(), DispatchError>,
 {
     if crate::dock_swipe_select::targeted_desktop_route_allowed(
         os_major,
         legs.published_displays.len(),
     ) {
+        // Entry gates and both stop signals fence the zero-post route
+        // before any read or post: an already-cancelled send short-circuits
+        // first, then a closed session/Secure Input/loginwindow refuses.
+        if send_select_stopped(cancel, latch) {
+            return Err(DispatchError::refused(
+                "send select cancelled before targeted dispatch",
+            ));
+        }
+        if !select_gates_open(*gates) {
+            return Err(DispatchError::refused(
+                "send select gated: session/Secure Input/loginwindow closed pre-dispatch",
+            ));
+        }
         let row = topo.fresh_full_row().map_err(DispatchError::refused)?;
         let before = SelectionSnapshot {
             display: row.display_id,
@@ -317,6 +355,13 @@ where
             current: row.current,
             detached: row.detached,
         };
+        // A stop request can land inside the row read: re-fence before
+        // handing the row to the targeted poster.
+        if send_select_stopped(cancel, latch) {
+            return Err(DispatchError::refused(
+                "send select cancelled before targeted dispatch",
+            ));
+        }
         let job = crate::dock_swipe_select::TargetedSwipeJob {
             before: &before,
             target: sid,
@@ -327,7 +372,26 @@ where
         match poster.post_targeted_27(&job, topo, latch, cancel) {
             Ok(()) => return Ok(()),
             Err(error) if error.setter == tiler_core::world_report::FrameSetter::Refused => {
-                if !matches!(crate::mc_lifecycle::live::mc_closed_verified(), Ok(true)) {
+                // Only a zero-post refusal may fall back. Stop signals
+                // short-circuit before any fresh gate read; each fresh gate
+                // read is followed by its own stop check so a request
+                // landing during the probe still fences the actuator.
+                if send_select_stopped(cancel, latch) {
+                    return Err(error);
+                }
+                if !select_gates_open(fresh_gates()) {
+                    return Err(error);
+                }
+                if send_select_stopped(cancel, latch) {
+                    return Err(error);
+                }
+                if !matches!(mc_closed(), Ok(true)) {
+                    return Err(error);
+                }
+                if !select_gates_open(fresh_gates()) {
+                    return Err(error);
+                }
+                if send_select_stopped(cancel, latch) {
                     return Err(error);
                 }
                 eprintln!(
@@ -607,7 +671,11 @@ impl SendNativeReaders for OsSendReaders {
         crate::ffi::sls_space_set_front_psn(sid, psn)
             .map_err(|code| format!("destination front dispatch refused: CGError {code}"))
     }
-    fn select_space(&mut self, sid: u64) -> Result<(), String> {
+    fn select_space(
+        &mut self,
+        sid: u64,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
         // Fixture gate: send select-back sources actuate only for the owned
         // set or the recorded initial starting current, before any OS touch.
         if let Some(gate) = self.fixture_gate.as_ref()
@@ -672,10 +740,12 @@ impl SendNativeReaders for OsSendReaders {
             published.separate,
         );
         let mut poster = LiveSwipePoster;
-        // The enclosing effect checks stop before entering this tail.
-        // Dispatch/settlement use the Dock arrival deadline or, on a
-        // zero-post fallback, the existing pinned MC owner budget.
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        // The enclosing effect checks stop before entering this tail, but
+        // this is the inflight send's own cancel flag: a stop that lands
+        // after that check refuses the targeted dispatch and withholds the
+        // zero-post Mission Control fallback instead of outliving the lane
+        // under a fresh budget. Dispatch/settlement use the Dock arrival
+        // deadline or, on a zero-post fallback, the pinned MC owner budget.
         let os_major = crate::ffi::macos_major();
         let legs = crate::dock_swipe_select::PinnedLegs {
             display_index: 0,
@@ -694,7 +764,9 @@ impl SendNativeReaders for OsSendReaders {
             &mut topo,
             &mut poster,
             &latch,
-            &cancel,
+            cancel.as_ref(),
+            &mut || crate::dock_swipe_select::LiveGateReads.read_gates(),
+            crate::mc_lifecycle::live::mc_closed_verified,
             |before| {
                 crate::dock_swipe_select::pinned_mc_select_fallback(
                     legs.clone(),
@@ -702,6 +774,7 @@ impl SendNativeReaders for OsSendReaders {
                     self.fixture_gate.clone(),
                     before,
                     sid,
+                    Arc::clone(&cancel),
                 )
             },
         )
@@ -1583,14 +1656,19 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
     fn counts(&self) -> PostCounts {
         self.counts
     }
-    fn select_back(&mut self, source_sid: u64) -> Result<(), String> {
+    fn select_back(
+        &mut self,
+        source_sid: u64,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
         // Released ordinary return select over the readers seam: the proven
         // SID-accepting goto with exact-current readback. Single-flight,
-        // gates, and cancellation are fenced by the stay caller; this only
-        // actuates the native select and reports its verdict honestly.
-        // Fixture gate: only the owned set or recorded starting current.
+        // gates, and cancellation are fenced by the stay caller; the
+        // inflight send's own stop flag travels to the native select tail
+        // so the zero-post Mission Control fallback shares it. Fixture gate:
+        // only the owned set or recorded starting current.
         self.gate_return_source(source_sid)?;
-        self.readers.select_space(source_sid)
+        self.readers.select_space(source_sid, cancel)
     }
     fn bridged_available(&mut self) -> bool {
         self.readers.bridged_available()
@@ -1633,12 +1711,17 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
     fn bridged_dispatched(&self) -> bool {
         self.dispatched
     }
-    fn select_destination(&mut self, sid: u64) -> Result<(), String> {
+    fn select_destination(
+        &mut self,
+        sid: u64,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
         // Pin the proven subject once, then select the exact destination.
         // Re-fence the ordinal/revision before the front touch. Failure
         // here follows the dispatched move: hold PossiblyExecuted, never
         // replay the move or speculate with an AX raise. Only fixture-owned
-        // destinations actuate while gated.
+        // destinations actuate while gated. The inflight send's own stop
+        // flag travels to the native select tail.
         self.emit_phase("select");
         self.gate_destination(sid).map_err(|e| {
             format!("bridged destination select refused: {e}; dispatch already executed; no replay")
@@ -1654,7 +1737,7 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
             .set_destination_front(sid, pid, wid)
             .map_err(|e| format!("bridged destination front refused: {e}"))?;
         self.readers
-            .select_space(sid)
+            .select_space(sid, cancel)
             .map_err(|e| format!("bridged destination select refused: {e}"))
     }
     fn read_focused(&mut self) -> Option<String> {

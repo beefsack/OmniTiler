@@ -258,6 +258,7 @@ struct FakeReaders {
     focus: Option<(u32, Option<u32>)>,
     agree: bool,
     select_calls: Vec<u64>,
+    select_cancels: Vec<Arc<std::sync::atomic::AtomicBool>>,
     select_fail: Option<String>,
     return_source: Option<u64>,
     grab_base: Option<GrabContext>,
@@ -348,6 +349,7 @@ impl FakeReaders {
             focus: Some((PID, Some(WID))),
             agree: true,
             select_calls: Vec::new(),
+            select_cancels: Vec::new(),
             select_fail: None,
             return_source: None,
             grab_base: Some(grab_ok()),
@@ -621,10 +623,15 @@ impl SendNativeReaders for FakeReaders {
         }
         Ok(())
     }
-    fn select_space(&mut self, sid: u64) -> Result<(), String> {
+    fn select_space(
+        &mut self,
+        sid: u64,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
         // Ordinary select (destination follow or stay return): the mover
         // stays on the goal, the view moves to the selected SID.
         self.select_calls.push(sid);
+        self.select_cancels.push(_cancel);
         self.order.push("select".to_owned());
         if let Some(reason) = self.select_fail.clone() {
             return Err(reason);
@@ -1945,6 +1952,31 @@ fn fast_live_backend() -> LiveManagedSendBackend<FakeReaders> {
     let mut readers = FakeReaders::new();
     readers.bridged_enabled = true;
     LiveManagedSendBackend::new(readers)
+}
+
+#[test]
+fn managed_select_back_forwards_the_handoff_cancel_atomic() {
+    // The live backend must never rebuild a fresh fallback budget flag: the
+    // exact atomic the send handoff transitions must reach the native
+    // reader select, so a stop observed by the owner is the same bit the
+    // Mission Control fallback checks.
+    let lane = handoff();
+    let mut backend = LiveManagedSendBackend::new(FakeReaders::new());
+    let cancel = lane.cancel_flag();
+    backend
+        .select_back(TARGET_SID, Arc::clone(&cancel))
+        .expect("scripted select-back");
+    let readers = backend.test_readers();
+    assert_eq!(readers.select_calls, vec![TARGET_SID]);
+    assert_eq!(readers.select_cancels.len(), 1);
+    assert!(
+        Arc::ptr_eq(&readers.select_cancels[0], &cancel),
+        "the reader select receives the handoff's own atomic"
+    );
+    assert!(
+        Arc::ptr_eq(&readers.select_cancels[0], &lane.cancel_flag()),
+        "still the handoff atomic"
+    );
 }
 
 #[test]

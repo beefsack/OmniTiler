@@ -49,8 +49,8 @@
 //! AX waits or native settlement. No periodic AX proof query is added by
 //! this lane: one submission proves once per edge on the owner thread.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tiler_core::directional::OutputId;
 use tiler_core::session::DomainKey;
@@ -940,10 +940,6 @@ struct Lane {
     pending: Option<SendRequest>,
     inflight: Option<SendRequest>,
     completion: Option<SendCompletion>,
-    /// Owner-visible stop request for an inflight request. Set only by
-    /// [`SendEffectHandoff::cancel`] while inflight stands; cleared by the
-    /// terminal [`SendEffectHandoff::finish`] or [`SendEffectHandoff::release`].
-    cancel_requested: bool,
     stale_dropped: u64,
 }
 
@@ -960,6 +956,13 @@ struct Lane {
 #[derive(Debug, Default)]
 pub struct SendEffectHandoff {
     inner: Mutex<Lane>,
+    /// Owner-visible stop request for an inflight request, shared as one
+    /// atomic with the native select tail. The mutex transitions in
+    /// [`SendEffectHandoff::cancel`] (set only while inflight stands),
+    /// [`SendEffectHandoff::finish`], and [`SendEffectHandoff::release`]
+    /// (clear) keep this the single source; owner reads and fallback
+    /// cancellations observe the same atomic, never a mirrored copy.
+    cancel: Arc<AtomicBool>,
     /// Main-thread wake hint: set once when the owner stages a terminal
     /// completion, consumed once by the main loop (`take_settled`) to run
     /// the cadence body early instead of waiting for the next 250 ms tick.
@@ -1083,7 +1086,7 @@ impl SendEffectHandoff {
             }
             lane.inflight = None;
             lane.completion = Some(completion);
-            lane.cancel_requested = false;
+            self.cancel.store(false, Ordering::SeqCst);
             self.settled.store(true, Ordering::SeqCst);
             self.wake
                 .lock()
@@ -1214,7 +1217,7 @@ impl SendEffectHandoff {
         // through `finish`, which re-sets the wake then.
         self.settled.store(false, Ordering::SeqCst);
         if lane.inflight.is_some() {
-            lane.cancel_requested = true;
+            self.cancel.store(true, Ordering::SeqCst);
         }
         had
     }
@@ -1226,10 +1229,17 @@ impl SendEffectHandoff {
     /// further edges.
     #[must_use]
     pub fn cancel_requested(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .cancel_requested
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// The exact stop flag the owner observes, cloned for the native select
+    /// tail: the macOS 27 zero-post Mission Control fallback takes this same
+    /// atomic so a cancel that lands while the lane is still busy stops the
+    /// fallback instead of outliving it under a fresh budget. One atomic,
+    /// never a mirrored copy.
+    #[must_use]
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     /// Shutdown release: drop any pending, inflight, or completed request
@@ -1246,7 +1256,7 @@ impl SendEffectHandoff {
         lane.pending = None;
         lane.inflight = None;
         lane.completion = None;
-        lane.cancel_requested = false;
+        self.cancel.store(false, Ordering::SeqCst);
         self.settled.store(false, Ordering::SeqCst);
         had
     }
@@ -1978,6 +1988,34 @@ mod tests {
         assert_eq!(done.outcome, SendEffectOutcome::PossiblyExecuted);
         assert!(!lane.is_busy());
         assert_eq!(lane.stale_dropped(), 0, "cancel is not stale");
+    }
+
+    #[test]
+    fn handoff_cancel_flag_is_the_one_owner_stop_atomic() {
+        // The flag handed to the native select tail is the same atomic the
+        // owner stop transitions drive: not a mirrored copy with its own
+        // lifecycle.
+        let lane = SendEffectHandoff::new();
+        let shared = lane.cancel_flag();
+        assert!(!shared.load(Ordering::SeqCst), "idle flag starts clear");
+        let pinned = target();
+        lane.submit(pinned.clone()).expect("submits");
+        lane.take_for_owner().expect("takes");
+        assert!(lane.cancel(), "inflight cancels");
+        assert!(Arc::ptr_eq(&shared, &lane.cancel_flag()), "one atomic");
+        assert!(
+            shared.load(Ordering::SeqCst),
+            "the shared flag observes the owner stop"
+        );
+        assert!(lane.finish(completion_for(
+            &pinned,
+            FrameSetter::Accepted,
+            SendEffectOutcome::Applied
+        )));
+        assert!(
+            !shared.load(Ordering::SeqCst),
+            "terminal finish clears the shared flag"
+        );
     }
 
     #[test]

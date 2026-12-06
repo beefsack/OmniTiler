@@ -236,19 +236,22 @@ pub trait ManagedSendBackend: Send {
     /// backend pins the destination front to the already-proven subject
     /// first (exactly one `SLSSpaceSetFrontPSN`), then runs the same proven
     /// SID-accepting Dock-swipe selector as [`ManagedSendBackend::select_back`].
-    /// Only the target differs. Default refuses honestly.
-    fn select_destination(&mut self, sid: u64) -> Result<(), String> {
-        let _ = sid;
+    /// Only the target differs. `cancel` is the inflight send's own stop
+    /// flag, forwarded to the native select tail so a stop request can
+    /// withhold the Mission Control fallback. Default refuses honestly.
+    fn select_destination(&mut self, sid: u64, cancel: Arc<AtomicBool>) -> Result<(), String> {
+        let _ = (sid, cancel);
         Err("destination select unimplemented on this backend; refusing".to_owned())
     }
     /// Stay-only ordinary select-back to the source SID after a released
     /// forward leg (the follow path never calls this). The production
     /// backend runs the proven SID-accepting native select with
     /// exact-current readback; the offline fake scripts the return.
-    /// Numbered stays stay unarmed in
-    /// [`crate::workspace_input::is_armed_send`], so no product caller
-    /// reaches here until a reviewed arming change.
-    fn select_back(&mut self, source_sid: u64) -> Result<(), String>;
+    /// `cancel` is the inflight send's own stop flag, forwarded to the
+    /// native select tail and its Mission Control fallback. Numbered stays
+    /// stay unarmed in [`crate::workspace_input::is_armed_send`], so no
+    /// product caller reaches here until a reviewed arming change.
+    fn select_back(&mut self, source_sid: u64, cancel: Arc<AtomicBool>) -> Result<(), String>;
     /// Stay-only fresh focused-window read (`"<pid>_<wid>"`) for the
     /// return-leg source-focus fallback. `None` is unreadable: an empty
     /// source (`source_focus` of `None` in [`execute_managed_send_stay`])
@@ -1119,7 +1122,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
             display_refusal: None,
         };
     }
-    if let Err(detail) = backend.select_destination(goal) {
+    if let Err(detail) = backend.select_destination(goal, handoff.cancel_flag()) {
         let reason =
             format!("bridged select unproven ({detail}; dispatch already executed; no replay)");
         log_effect_refusal(
@@ -1542,7 +1545,7 @@ pub(crate) fn execute_managed_send_stay<B: ManagedSendBackend>(
             forward_setter,
         );
     }
-    if let Err(detail) = backend.select_back(source_sid) {
+    if let Err(detail) = backend.select_back(source_sid, handoff.cancel_flag()) {
         return hold_stay_return(
             target,
             "stay-return",

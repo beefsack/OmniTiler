@@ -480,7 +480,12 @@ impl SwipePoster for LiveSwipePoster {
             }
             // Exact fresh no-op: the target is already this display's
             // current Space on the just-reproved row. Post nothing and do not
-            // open or read Mission Control.
+            // open or read Mission Control. Cancellation still refuses first:
+            // a cancelled job must never report success for an action it
+            // would no longer perform.
+            if cancel.load(Ordering::SeqCst) || latch.cancelled() {
+                return Err(refuse("Dock swipe cancelled before dispatch".to_owned()));
+            }
             if row.current == target {
                 return Ok(());
             }
@@ -1316,7 +1321,11 @@ pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     legs: PinnedLegs,
     latch: Arc<SpaceSelectLatch>,
     cancel: Arc<AtomicBool>,
+    /// Create-leg budget: unchanged semantics, no cancellation token.
     budget: crate::mc_probe::ActionBudget,
+    /// Pinned MC select budget: the only budget carrying the caller's
+    /// cancellation token, so create/remove/cleanup waits stay unchanged.
+    select_budget: crate::mc_probe::ActionBudget,
     gate_reads: Box<dyn GateReads>,
     creator: Box<dyn McCreateEffect>,
     exit_gate: Box<dyn McExitGate>,
@@ -1367,14 +1376,19 @@ pub(crate) type LiveOwnerSelectBackend = OwnerSelectBackend<LiveSwipeTopology, L
 impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
     /// Backend over explicitly pinned legs with injected seams (topology,
     /// poster, gate reads, settle latch, cancellation). `budget_secs`
-    /// bounds the pinned MC create leg; settlement carries `settle_deadline`
-    /// from the legs.
+    /// Bounds the pinned MC create leg; settlement carries `settle_deadline`
+    /// from the legs. The pinned select leg gets its own opt-in cancelled
+    /// budget so unrelated create/remove/cleanup waits are untouched.
     pub(crate) fn pinned_with(args: OwnerBackendArgs<T, P>) -> Self {
         Self {
             legs: args.legs,
             latch: args.latch,
-            cancel: args.cancel,
+            cancel: Arc::clone(&args.cancel),
             budget: crate::mc_probe::ActionBudget::new(args.budget_secs),
+            select_budget: crate::mc_probe::ActionBudget::with_cancel(
+                args.budget_secs,
+                Arc::clone(&args.cancel),
+            ),
             gate_reads: args.gate_reads,
             creator: args.creator,
             exit_gate: args.exit_gate,
@@ -1502,7 +1516,78 @@ impl OwnerSelectBackend<LiveSwipeTopology, LiveSwipePoster> {
     }
 }
 
+/// Owner-fresh refusal fence immediately before an effect: both
+/// cancellation signals (the job flag and the settle latch) plus the
+/// injected session gates, re-read on the owner thread. Production reads
+/// the live session; offline tests script the same seam. Any closed gate or
+/// cancellation refuses before the caller's native read, Mission Control
+/// probe, or dispatch. Cancellation is checked again after the gate read so
+/// a signal that arrives during that read is still observed before the
+/// effect. Shared by the select entry fences and the final press fence that
+/// the pinned MC leg invokes after its asynchronous open.
+pub(crate) fn fresh_gate_fence(
+    gate_reads: &mut dyn GateReads,
+    cancel: &AtomicBool,
+    latch: &SpaceSelectLatch,
+    what: &str,
+) -> Result<(), DispatchError> {
+    if cancel.load(Ordering::SeqCst) || latch.cancelled() {
+        return Err(DispatchError::refused(format!(
+            "{what}: cancelled pre-dispatch; no actuation"
+        )));
+    }
+    let gates = gate_reads.read_gates();
+    if !gates.session_unlocked {
+        return Err(DispatchError::refused(format!(
+            "{what}: session not unlocked pre-dispatch; no actuation"
+        )));
+    }
+    if gates.secure_active {
+        return Err(DispatchError::refused(format!(
+            "{what}: Secure Input active pre-dispatch; no actuation"
+        )));
+    }
+    if gates.lock_screen {
+        return Err(DispatchError::refused(format!(
+            "{what}: lock screen pre-dispatch; no actuation"
+        )));
+    }
+    if cancel.load(Ordering::SeqCst) || latch.cancelled() {
+        return Err(DispatchError::refused(format!(
+            "{what}: cancelled during gate read; no actuation"
+        )));
+    }
+    Ok(())
+}
+
+/// The injected owner fence for a pinned MC leg: both cancellation signals
+/// plus the session gates, re-read at each effect point. The leg invokes the
+/// same fence immediately before its launch toggle (after presence and the
+/// action gates) and again immediately before its AX press (after every
+/// topology/detached read); a refusal at either point sends nothing.
+fn pinned_owner_effect_fence<'a>(
+    gate_reads: &'a mut dyn GateReads,
+    cancel: &'a AtomicBool,
+    latch: &'a SpaceSelectLatch,
+) -> impl FnMut() -> Result<(), String> + 'a {
+    move || {
+        fresh_gate_fence(gate_reads, cancel, latch, "pinned select effect")
+            .map_err(|error| error.reason)
+    }
+}
+
 impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
+    /// Owner-fresh refusal fence immediately before an effect (see
+    /// [`fresh_gate_fence`]).
+    fn fresh_effect_fence(&mut self, what: &str) -> Result<(), DispatchError> {
+        fresh_gate_fence(
+            &mut *self.gate_reads,
+            self.cancel.as_ref(),
+            self.latch.as_ref(),
+            what,
+        )
+    }
+
     fn select_targeted_27(
         &mut self,
         before: &SelectionSnapshot,
@@ -1674,6 +1759,10 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
                 before.display, self.legs.pinned_uuid
             )));
         }
+        // Owner-fresh gates immediately before the first native read of the
+        // pinned MC route. Offline tests script a closed gate here and prove
+        // no Mission Control read, open, or press is reachable.
+        self.fresh_effect_fence("pinned select")?;
         let pre = crate::mc_lifecycle::live::fresh_snapshot().map_err(|e| {
             DispatchError::refused(format!(
                 "multi-display indicator select refuses: pre-dispatch full snapshot unreadable ({e}); no actuation"
@@ -1719,29 +1808,40 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
                 "multi-display indicator select refuses: Space {sid} is not in the pinned display's row; no actuation"
             )));
         }
+        // Fresh authorization immediately before the native MC dispatch: a
+        // Secure Input, lock-screen, or lock transition during the snapshot
+        // reads refuses here instead of pressing into it.
+        self.fresh_effect_fence("pinned select dispatch")?;
         let source = before.physical();
-        let outcome = if matches!(source, SelectPhysical::Detached(_))
-            || matches!(destination, SelectPhysical::Detached(_))
-        {
-            if let Some(registration) = registration.as_ref() {
-                let exact = crate::space_synthetic_gate::detached_surface_exact(
-                    registration.surface,
-                    registration.pid,
-                    registration.member,
-                )
-                .map_err(|e| {
-                    DispatchError::refused(format!(
-                        "fixture detached surface unreadable ({e}); no actuation"
-                    ))
-                })?;
-                if !exact {
-                    return Err(DispatchError::refused(format!(
-                        "fixture detached surface {} member {}_{} is not exact; no actuation",
-                        registration.surface, registration.pid, registration.member
-                    )));
-                }
-                self.emit_fixture_detached_dispatch(before, destination, registration);
+        let detached = matches!(source, SelectPhysical::Detached(_))
+            || matches!(destination, SelectPhysical::Detached(_));
+        if detached && let Some(registration) = registration.as_ref() {
+            let exact = crate::space_synthetic_gate::detached_surface_exact(
+                registration.surface,
+                registration.pid,
+                registration.member,
+            )
+            .map_err(|e| {
+                DispatchError::refused(format!(
+                    "fixture detached surface unreadable ({e}); no actuation"
+                ))
+            })?;
+            if !exact {
+                return Err(DispatchError::refused(format!(
+                    "fixture detached surface {} member {}_{} is not exact; no actuation",
+                    registration.surface, registration.pid, registration.member
+                )));
             }
+            self.emit_fixture_detached_dispatch(before, destination, registration);
+        }
+        // One owner fence shared by both pinned routes, lent to the leg for
+        // the pre-toggle and pre-press effect points.
+        let effect_fence = pinned_owner_effect_fence(
+            &mut *self.gate_reads,
+            self.cancel.as_ref(),
+            self.latch.as_ref(),
+        );
+        let outcome = if detached {
             crate::mc_lifecycle::live::mc_goto_sid_pinned_detached(
                 target,
                 self.legs.pinned_cgid,
@@ -1752,7 +1852,8 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
                 registration.as_ref().map(|registration| {
                     (registration.surface, registration.pid, registration.member)
                 }),
-                &mut self.budget,
+                &mut self.select_budget,
+                effect_fence,
             )
         } else {
             crate::mc_lifecycle::live::mc_goto_sid_pinned(
@@ -1761,25 +1862,29 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
                 self.legs.pinned_cgid,
                 &self.legs.pinned_uuid,
                 &pre,
-                &mut self.budget,
+                &mut self.select_budget,
                 false,
+                effect_fence,
             )
         }
         .map_err(DispatchError::from_mc)?;
         let _ = outcome.after;
-        let post = crate::mc_lifecycle::live::await_snapshot(&|snapshot| {
-            let mut found = None;
-            for (index, display) in snapshot.displays.iter().enumerate() {
-                if display.identifier.as_deref() != Some(self.legs.pinned_uuid.as_str()) {
-                    continue;
+        let post = crate::mc_lifecycle::live::await_snapshot_cancellable(
+            &|snapshot| {
+                let mut found = None;
+                for (index, display) in snapshot.displays.iter().enumerate() {
+                    if display.identifier.as_deref() != Some(self.legs.pinned_uuid.as_str()) {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return false;
+                    }
+                    found = Some(index);
                 }
-                if found.is_some() {
-                    return false;
-                }
-                found = Some(index);
-            }
-            found.is_some_and(|index| snapshot.displays[index].current == Some(sid))
-        })
+                found.is_some_and(|index| snapshot.displays[index].current == Some(sid))
+            },
+            &self.cancel,
+        )
         .map_err(|e| {
             DispatchError::threw(format!(
                 "multi-display indicator select dispatched but the arrival snapshot was unreadable ({e}); refusing unproven arrival"
@@ -1801,6 +1906,7 @@ pub(crate) fn pinned_mc_select_fallback(
     fixture_gate: Option<crate::fixture_gate::FixtureSpaceGate>,
     before: &SelectionSnapshot,
     sid: u64,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(), DispatchError> {
     // The select owner's pinned MC leg budget.
     const PINNED_MC_SELECT_BUDGET_SECS: u64 = 30;
@@ -1814,7 +1920,7 @@ pub(crate) fn pinned_mc_select_fallback(
     let mut backend = OwnerSelectBackend::pinned_with(OwnerBackendArgs {
         legs,
         latch: Arc::new(latch),
-        cancel: Arc::new(AtomicBool::new(false)),
+        cancel,
         budget_secs: PINNED_MC_SELECT_BUDGET_SECS,
         gate_reads: Box::new(LiveGateReads),
         creator: Box::new(LiveMcCreateEffect),
@@ -2057,15 +2163,26 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         if targeted_desktop_route_allowed(self.os_major, self.legs.published_displays.len())
             && (post_append || (self.targeted_keyboard_select && self.poster.live_targeted_route()))
         {
+            // Both cancellation signals and owner-fresh gates fence the
+            // targeted poster: a cancelled or gate-closed request dispatches
+            // nothing, and Secure Input cannot ride the augmented swipe.
+            self.fresh_effect_fence("targeted select")?;
             match self.select_targeted_27(before, sid) {
                 Err(err)
                     if !post_append
                         && self.targeted_keyboard_select
                         && err.setter == tiler_core::world_report::FrameSetter::Refused =>
                 {
+                    // Re-read both signals fresh before probing Mission
+                    // Control: a cancel that arrived after the refusal must
+                    // not open, inspect, or switch through MC.
+                    self.fresh_effect_fence("Mission Control fallback probe")?;
                     if !matches!(crate::mc_lifecycle::live::mc_closed_verified(), Ok(true)) {
                         return Err(err);
                     }
+                    // And again immediately before handing the select to the
+                    // pinned MC owner, whose own entry fence re-reads gates.
+                    self.fresh_effect_fence("Mission Control fallback")?;
                     eprintln!("tiler-macos select route=mc-pinned reason={}", err.reason);
                     return self.select_pinned_mc(before, SelectPhysical::Desktop(sid));
                 }

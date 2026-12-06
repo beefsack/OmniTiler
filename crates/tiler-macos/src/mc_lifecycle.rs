@@ -192,6 +192,39 @@ fn spend_leg(budget: &mut ActionBudget, cleanup: bool, what: &str) -> Result<(),
     }
 }
 
+/// Shared bounded poll with an optional cancellation token: first `Some`
+/// wins; `None` at the deadline or when the token is observed set. The token
+/// is checked before every read and at each slice, so a cancelled caller
+/// stops inside the existing bound instead of waiting it out. `None` keeps
+/// the pre-existing poll behavior byte-for-byte for callers without a token.
+#[cfg(any(target_os = "macos", test))]
+fn poll_until_ms_cancelled<T>(
+    timeout_ms: u64,
+    slice_ms: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut f: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if cancel.is_some_and(|token| token.load(Ordering::SeqCst)) {
+            return None;
+        }
+        if let Some(value) = f() {
+            return Some(value);
+        }
+        if cancel.is_some_and(|token| token.load(Ordering::SeqCst)) {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(slice_ms));
+    }
+}
+
 /// Pinned display join for effect-thread selectors: the caller's
 /// main-thread-published `(cgid, managed UUID)` verified against the
 /// fresh SLS snapshot's exact in-row identifier - never a positional
@@ -728,21 +761,8 @@ pub(crate) mod live {
     }
 
     /// Shared bounded poll: first `Some` wins; `None` at the deadline.
-    fn poll_until_ms<T>(
-        timeout_ms: u64,
-        slice_ms: u64,
-        mut f: impl FnMut() -> Option<T>,
-    ) -> Option<T> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        loop {
-            if let Some(v) = f() {
-                return Some(v);
-            }
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(slice_ms));
-        }
+    fn poll_until_ms<T>(timeout_ms: u64, slice_ms: u64, f: impl FnMut() -> Option<T>) -> Option<T> {
+        super::poll_until_ms_cancelled(timeout_ms, slice_ms, None, f)
     }
 
     /// Bounded poll for presence to equal `want`. Mid-transition read
@@ -888,10 +908,23 @@ pub(crate) mod live {
     /// Open iff absent: presence read, gates immediately pre-toggle, one
     /// public app-launch toggle at most, bounded presence poll as proof.
     pub fn mc_open() -> Result<bool, McError> {
+        mc_open_with_fence(&mut || Ok(()))
+    }
+
+    /// [`mc_open`] with a caller-supplied owner fence invoked after the
+    /// presence and action gates reads and immediately before the one launch
+    /// toggle. A fence refusal is a zero-toggle refusal, so no Mission
+    /// Control surface is opened only to be closed later.
+    fn mc_open_with_fence(
+        pre_toggle: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<bool, McError> {
         if mc_group_present()? {
             return Ok(false);
         }
         action_gates()?;
+        pre_toggle().map_err(|e| {
+            McError::Blocked(format!("Mission Control open refused: {e}; no toggle"))
+        })?;
         crate::mc_presentation_trace::launch_attempt("open");
         let sent = crate::ffi::mc_launch_toggle();
         crate::mc_presentation_trace::launch_result("open", sent);
@@ -911,8 +944,11 @@ pub(crate) mod live {
     /// Only AX presence authorizes readiness; a CG-only positive is held to
     /// the deadline and refused, and terminal unreadability is distinguished
     /// from proven absence. The pre-open read still decides whether any
-    /// toggle is sent.
-    fn mc_open_dual() -> Result<bool, McError> {
+    /// toggle is sent, and the injected fence runs after gates and
+    /// immediately before that toggle.
+    fn mc_open_dual_with_fence(
+        pre_toggle: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<bool, McError> {
         let pre_ax = mc_group_present();
         if let Err(error) = pre_ax {
             return Err(McError::Blocked(format!(
@@ -923,6 +959,9 @@ pub(crate) mod live {
             return Ok(false);
         }
         action_gates()?;
+        pre_toggle().map_err(|e| {
+            McError::Blocked(format!("Mission Control open refused: {e}; no toggle"))
+        })?;
         let launched = std::time::Instant::now();
         crate::mc_presentation_trace::launch_attempt("open");
         let sent = crate::ffi::mc_launch_toggle();
@@ -945,11 +984,13 @@ pub(crate) mod live {
     impl PinnedOpenRoute {
         /// The one open step this route dispatches. Ordinary pinned routes
         /// keep [`mc_open`]; the native detached select and the signed
-        /// detached fixture goto use [`mc_open_dual`].
-        fn open(self) -> fn() -> Result<bool, McError> {
+        /// detached fixture goto use the dual-source open. Both invoke the
+        /// caller's fence after their presence/gates reads and immediately
+        /// before the launch toggle.
+        fn open(self, pre_toggle: &mut dyn FnMut() -> Result<(), String>) -> Result<bool, McError> {
             match self {
-                Self::AxOnlyPoll => mc_open,
-                Self::DualSourceSample => mc_open_dual,
+                Self::AxOnlyPoll => mc_open_with_fence(pre_toggle),
+                Self::DualSourceSample => mc_open_dual_with_fence(pre_toggle),
             }
         }
     }
@@ -989,14 +1030,20 @@ pub(crate) mod live {
 
     /// Once MC is present, its exact action child can still be absent while
     /// AppKit is constructing the display strip. Read only until it is
-    /// ready; never retry a press.
+    /// ready; never retry a press. The caller's work budget carries the
+    /// optional cancellation token: a cancelled request stops inside this
+    /// bounded wait and refuses before any press (the leg still closes MC it
+    /// opened on the error path).
     fn await_mc_child(
+        budget: &ActionBudget,
         mut read: impl FnMut() -> Result<crate::ffi::AxElement, McError>,
     ) -> Result<crate::ffi::AxElement, McError> {
         use std::time::{Duration, Instant};
+        budget.ensure_not_cancelled("Mission Control readiness wait")?;
         action_gates()?;
         let deadline = Instant::now() + Duration::from_millis(MC_GROUP_POLL_MS);
         loop {
+            budget.ensure_not_cancelled("Mission Control readiness wait")?;
             let result = read();
             let remaining = deadline.saturating_duration_since(Instant::now());
             match result {
@@ -1102,8 +1149,8 @@ pub(crate) mod live {
         })
     }
 
-    fn await_add_child(cgid: u32) -> Result<crate::ffi::AxElement, McError> {
-        await_mc_child(|| {
+    fn await_add_child(cgid: u32, budget: &ActionBudget) -> Result<crate::ffi::AxElement, McError> {
+        await_mc_child(budget, || {
             child_with_id(&spaces_group(cgid)?, MC_ID_SPACES_ADD)?
                 .ok_or_else(|| McError::System("mc.spaces.add missing for display".to_owned()))
         })
@@ -1113,8 +1160,9 @@ pub(crate) mod live {
         cgid: u32,
         index: usize,
         expected_count: usize,
+        budget: &ActionBudget,
     ) -> Result<crate::ffi::AxElement, McError> {
-        await_mc_child(|| {
+        await_mc_child(budget, || {
             let children = spaces_list_children(&spaces_group(cgid)?)?;
             if children.len() != expected_count {
                 return Err(McError::Blocked(format!(
@@ -1244,23 +1292,47 @@ pub(crate) mod live {
         cleanup: bool,
         press: impl FnOnce(&mut ActionBudget) -> Result<super::PressOutcome, McError>,
     ) -> Result<super::PressOutcome, McError> {
-        run_mc_leg_opened(open_spend, dismissal, budget, cleanup, mc_open, press)
+        run_mc_leg_opened(
+            open_spend,
+            dismissal,
+            budget,
+            cleanup,
+            || Ok(()),
+            |_| mc_open(),
+            |b, _| press(b),
+        )
     }
 
     /// [`run_mc_leg`] with the open step supplied: the native detached route
     /// swaps only its readiness wait (dual-source sampling), while every
-    /// ordinary route keeps [`mc_open`].
+    /// ordinary route keeps [`mc_open`]. The `pre_toggle` fence is owned here
+    /// and lent to the open and press steps in turn, so a pinned leg can
+    /// re-read the owner's gates/cancel both immediately before its launch
+    /// toggle and immediately before its AX press without abandoning an
+    /// opened surface. Ordinary legs pass a no-op fence.
     fn run_mc_leg_opened(
         open_spend: &str,
         dismissal: super::McDismissal,
         budget: &mut ActionBudget,
         cleanup: bool,
-        open: impl FnOnce() -> Result<bool, McError>,
-        press: impl FnOnce(&mut ActionBudget) -> Result<super::PressOutcome, McError>,
+        mut pre_toggle: impl FnMut() -> Result<(), String>,
+        open: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<bool, McError>,
+        press: impl FnOnce(
+            &mut ActionBudget,
+            &mut dyn FnMut() -> Result<(), String>,
+        ) -> Result<super::PressOutcome, McError>,
     ) -> Result<super::PressOutcome, McError> {
+        // A cancelled budget refuses before any toggle. Once a toggle is
+        // issued, the bounded presence poll still runs to completion
+        // (MC_GROUP_POLL_MS for the ordinary AX-only route,
+        // MC_ACTION_TIMEOUT_MS for the dual-source detached route) so the
+        // leg learns whether it opened; the later action-child wait is
+        // cancel-aware and returns early, and the error path closes or
+        // dismisses the surface it opened. Cancellation never abandons
+        // cleanup of an issued toggle.
         super::spend_leg(budget, cleanup, open_spend)?;
-        let opened = open()?;
-        match press(budget) {
+        let opened = open(&mut pre_toggle)?;
+        match press(budget, &mut pre_toggle) {
             Ok(outcome) => Ok(finish_press(outcome, dismissal)),
             Err(e) => {
                 if opened && let Err(c) = mc_close() {
@@ -1292,7 +1364,10 @@ pub(crate) mod live {
             super::McDismissal::Manual,
             budget,
             cleanup,
-            |b| mc_add_pressed(&await_add_child(cgid)?, b, cleanup),
+            |b| {
+                let add = await_add_child(cgid, b)?;
+                mc_add_pressed(&add, b, cleanup)
+            },
         )
     }
 
@@ -1319,7 +1394,7 @@ pub(crate) mod live {
             budget,
             cleanup,
             |b| {
-                let add = await_add_child(cgid)?;
+                let add = await_add_child(cgid, b)?;
                 let fresh = fresh_snapshot()?;
                 let (cgid_fresh, _) =
                     display_cgid_of_pinned(&fresh, display, pinned_cgid, pinned_uuid)?;
@@ -1392,7 +1467,7 @@ pub(crate) mod live {
         let (d0, i0) = snap0.locate(sid).ok_or_else(|| {
             McError::Ownership(format!("Space {sid} lost its pre-open join; refusing"))
         })?;
-        let target = await_list_child(cgid, i0, snap0.displays[d0].spaces.len())?;
+        let target = await_list_child(cgid, i0, snap0.displays[d0].spaces.len(), budget)?;
         let snap1 = fresh_snapshot()?;
         let (d1, i1) = snap1.locate(sid).ok_or_else(|| {
             McError::Ownership(format!(
@@ -1434,6 +1509,7 @@ pub(crate) mod live {
     /// membership drift, or CG/UUID mismatch refuses before the press.
     /// Used by the serialized select owner for grouped indicator clicks
     /// and for eligible macOS 27 zero-post fallbacks.
+    #[allow(clippy::too_many_arguments)] // mirrors the pinned leg inputs
     pub fn mc_goto_sid_pinned(
         sid: u64,
         display_index: usize,
@@ -1442,6 +1518,7 @@ pub(crate) mod live {
         prior: &TopologySnapshot,
         budget: &mut ActionBudget,
         cleanup: bool,
+        effect_fence: impl FnMut() -> Result<(), String>,
     ) -> Result<super::PressOutcome, McError> {
         mc_goto_pinned_after(
             sid,
@@ -1457,6 +1534,7 @@ pub(crate) mod live {
                 }
             },
             None,
+            effect_fence,
         )
     }
 
@@ -1481,6 +1559,7 @@ pub(crate) mod live {
         target_physical: crate::runtime_types::SelectPhysical,
         registered_member: Option<(u64, u32, u32)>,
         budget: &mut ActionBudget,
+        effect_fence: impl FnMut() -> Result<(), String>,
     ) -> Result<super::PressOutcome, McError> {
         pinned_goto_leg(
             target_physical.sid(),
@@ -1492,6 +1571,7 @@ pub(crate) mod live {
             Some((source_physical, target_physical)),
             registered_member,
             PinnedOpenRoute::DualSourceSample,
+            effect_fence,
         )
     }
 
@@ -1514,9 +1594,11 @@ pub(crate) mod live {
             None,
             None,
             fixture_goto_open_route(),
+            || Ok(()),
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // one leg, explicit ordered inputs
     fn mc_goto_pinned_after(
         sid: u64,
         pin: (usize, u32, &str),
@@ -1528,6 +1610,7 @@ pub(crate) mod live {
             crate::runtime_types::SelectPhysical,
             crate::runtime_types::SelectPhysical,
         )>,
+        effect_fence: impl FnMut() -> Result<(), String>,
     ) -> Result<super::PressOutcome, McError> {
         pinned_goto_leg(
             sid,
@@ -1539,15 +1622,16 @@ pub(crate) mod live {
             detached,
             None,
             PinnedOpenRoute::AxOnlyPoll,
+            effect_fence,
         )
     }
 
-    /// One pinned goto leg: exact pinned preflight → the selected open →
-    /// the exact pre-press fence. Every dispatch check is shared; the
-    /// route value swaps only the readiness wait. A registered fixture
-    /// detached member is re-proved from fresh reads immediately before
-    /// the press because the asynchronous open gives it time to leave its
-    /// surface SID.
+    /// One pinned goto leg: exact pinned preflight → the selected open with
+    /// the pre-toggle fence → the exact pre-press fence. Every dispatch check
+    /// is shared; the route value swaps only the readiness wait. A registered
+    /// fixture detached member is re-proved from fresh reads immediately
+    /// before the press because the asynchronous open gives it time to leave
+    /// its surface SID. Cleanup legs bypass the fence entirely.
     #[allow(clippy::too_many_arguments)] // one leg, explicit ordered inputs
     fn pinned_goto_leg(
         sid: u64,
@@ -1562,7 +1646,17 @@ pub(crate) mod live {
         )>,
         registered_member: Option<(u64, u32, u32)>,
         route: PinnedOpenRoute,
+        effect_fence: impl FnMut() -> Result<(), String>,
     ) -> Result<super::PressOutcome, McError> {
+        // Cleanup legs stay unfenced: restore/close work must not be blocked
+        // by the same owner gates that refuse a fresh actuation. Select legs
+        // run the fence at both effect points: after the open's presence and
+        // gates reads immediately before the launch toggle, and after every
+        // topology/detached read immediately before the AX press.
+        let mut effect_fence = effect_fence;
+        let pre_effect_fence = move || {
+            if cleanup { Ok(()) } else { effect_fence() }
+        };
         action_gates()?;
         if detached.is_none() {
             source().map_err(|e| McError::Blocked(format!("MC selection refused: {e}")))?;
@@ -1594,9 +1688,10 @@ pub(crate) mod live {
             super::McDismissal::Auto,
             budget,
             cleanup,
-            route.open(),
-            |b| {
-                let target = await_list_child(cgid, i0, snap0.displays[d0].spaces.len())?;
+            pre_effect_fence,
+            |fence| route.open(fence),
+            |b, fence| {
+                let target = await_list_child(cgid, i0, snap0.displays[d0].spaces.len(), b)?;
                 let snap1 = fresh_snapshot()?;
                 topology_preflight_matches(prior, &snap1)?;
                 let (d1, i1) = snap1.locate(sid).ok_or_else(|| {
@@ -1623,12 +1718,20 @@ pub(crate) mod live {
                     .map_err(|e| McError::Blocked(format!("MC selection refused: {e}")))?;
                 }
                 super::spend_leg(b, cleanup, "goto-press")?;
-                action_gates()?;
                 crate::space_synthetic_gate::require_registered_detached_member(
                     registered_member,
                     crate::space_synthetic_gate::detached_surface_exact,
                 )
                 .map_err(|e| McError::Blocked(format!("MC selection refused: {e}")))?;
+                action_gates()?;
+                // Final pre-press fence after the asynchronous open and every
+                // topology/detached AX read: cancellation, session lock,
+                // Secure Input, and loginwindow are re-read as the last check
+                // before the AX press. The same fence already ran immediately
+                // before the launch toggle, so a refusal there never opened
+                // Mission Control; a refusal here is zero-press and the leg
+                // error path closes the surface it opened.
+                fence().map_err(|e| McError::Blocked(format!("MC selection refused: {e}")))?;
                 let trace = crate::mc_presentation_trace::start_press(sid, cgid, pinned_uuid);
                 let pressed = crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS);
                 crate::mc_presentation_trace::press_result(
@@ -1693,7 +1796,7 @@ pub(crate) mod live {
         let (d0, i0) = snap0.locate(sid).ok_or_else(|| {
             McError::Ownership(format!("Space {sid} lost its pre-open join; refusing"))
         })?;
-        let target = await_list_child(cgid, i0, snap0.displays[d0].spaces.len())?;
+        let target = await_list_child(cgid, i0, snap0.displays[d0].spaces.len(), budget)?;
         let snap1 = fresh_snapshot()?;
         let (d1, i1) = snap1.locate(sid).ok_or_else(|| {
             McError::Ownership(format!(
@@ -1733,20 +1836,44 @@ pub(crate) mod live {
     pub fn await_snapshot(
         want: &dyn Fn(&TopologySnapshot) -> bool,
     ) -> Result<TopologySnapshot, McError> {
+        await_snapshot_with(want, None)
+    }
+
+    /// [`await_snapshot`] with the caller's cancellation token: a cancelled
+    /// readback stops inside the existing 8 s action bound and returns the
+    /// latest observed snapshot. The caller's arrival verdict then decides
+    /// success or `Threw`; a post-press cancellation is never reported as a
+    /// proven `Refused`.
+    pub fn await_snapshot_cancellable(
+        want: &dyn Fn(&TopologySnapshot) -> bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<TopologySnapshot, McError> {
+        await_snapshot_with(want, Some(cancel))
+    }
+
+    fn await_snapshot_with(
+        want: &dyn Fn(&TopologySnapshot) -> bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<TopologySnapshot, McError> {
         let mut latest = fresh_snapshot()?;
         crate::mc_presentation_trace::observe_arrival(&latest);
         if want(&latest) {
             return Ok(latest);
         }
-        poll_until_ms(MC_ACTION_TIMEOUT_MS, 200, || match fresh_snapshot() {
-            Ok(s) => {
-                crate::mc_presentation_trace::observe_arrival(&s);
-                let done = want(&s);
-                latest = s;
-                done.then_some(())
-            }
-            Err(_) => None,
-        });
+        super::poll_until_ms_cancelled(
+            MC_ACTION_TIMEOUT_MS,
+            200,
+            cancel,
+            || match fresh_snapshot() {
+                Ok(s) => {
+                    crate::mc_presentation_trace::observe_arrival(&s);
+                    let done = want(&s);
+                    latest = s;
+                    done.then_some(())
+                }
+                Err(_) => None,
+            },
+        );
         Ok(latest)
     }
 }
@@ -1851,6 +1978,7 @@ pub(crate) mod live {
         unsupported("Mission Control lifecycle")
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors the macOS signature
     pub fn mc_goto_sid_pinned(
         _sid: u64,
         _display_index: usize,
@@ -1859,6 +1987,7 @@ pub(crate) mod live {
         _prior: &TopologySnapshot,
         _budget: &mut ActionBudget,
         _cleanup: bool,
+        _effect_fence: impl FnMut() -> Result<(), String>,
     ) -> Result<super::PressOutcome, McError> {
         unsupported("Mission Control lifecycle")
     }
@@ -1873,6 +2002,7 @@ pub(crate) mod live {
         _target_physical: crate::runtime_types::SelectPhysical,
         _registered_member: Option<(u64, u32, u32)>,
         _budget: &mut ActionBudget,
+        _effect_fence: impl FnMut() -> Result<(), String>,
     ) -> Result<super::PressOutcome, McError> {
         unsupported("Mission Control lifecycle")
     }
@@ -1888,6 +2018,13 @@ pub(crate) mod live {
 
     pub fn await_snapshot(
         _want: &dyn Fn(&TopologySnapshot) -> bool,
+    ) -> Result<TopologySnapshot, McError> {
+        unsupported("Mission Control lifecycle")
+    }
+
+    pub fn await_snapshot_cancellable(
+        _want: &dyn Fn(&TopologySnapshot) -> bool,
+        _cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<TopologySnapshot, McError> {
         unsupported("Mission Control lifecycle")
     }
@@ -2760,10 +2897,11 @@ pub fn run_mc_lifecycle(
 mod tests {
     use super::{
         CloseDecision, MC_OPEN_SAMPLE_MS, McDismissal, PinnedOpenRoute, await_open_until_ax,
-        decide_close, fixture_goto_open_route, topology_preflight_matches,
+        decide_close, fixture_goto_open_route, poll_until_ms_cancelled, topology_preflight_matches,
     };
     use crate::mc_probe::{
-        DisplaySpaces, MC_ACTION_TIMEOUT_MS, MC_GROUP_POLL_MS, McError, TopologySnapshot,
+        ActionBudget, DisplaySpaces, MC_ACTION_TIMEOUT_MS, MC_GROUP_POLL_MS, McError,
+        TopologySnapshot,
     };
 
     fn topology(displays: Vec<DisplaySpaces>) -> TopologySnapshot {
@@ -3019,5 +3157,58 @@ mod tests {
         let (prior, prior_elapsed) = replay_ax_only(2_307);
         prior.expect_err("the prior AX-only 2 s route cannot reach a 2307ms AX");
         assert_eq!(prior_elapsed, MC_GROUP_POLL_MS);
+    }
+
+    #[test]
+    fn cancelled_work_budget_refuses_dispatch_and_keeps_cleanup() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut budget = ActionBudget::with_cancel(3_600, Arc::clone(&cancel));
+        budget
+            .spend_main("goto-open")
+            .expect("an open inside the work window is allowed before cancellation");
+        cancel.store(true, Ordering::SeqCst);
+
+        // The press spend refuses before any action is sent; a cancelled
+        // request never claims a dispatch that it did not make.
+        let error = budget
+            .spend_main("goto-press")
+            .expect_err("a cancelled main-phase spend refuses");
+        assert!(matches!(error, McError::Blocked(_)));
+        assert!(error.to_string().contains("cancelled"), "{error}");
+
+        // Cleanup stays funded after cancellation: a leg that may have
+        // opened or pressed can still close/restore what it touched.
+        budget
+            .spend_cleanup("goto-close")
+            .expect("cleanup remains available after cancellation");
+    }
+
+    #[test]
+    fn cancelled_readback_poll_stops_before_its_deadline() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&cancel);
+        let mut polls = 0;
+        // Cancellation set by the first read is observed before the next
+        // sleep/read, so the poll stops with exactly one read and never
+        // waits on the wall clock (no timing assertion needed).
+        let hit: Option<()> = poll_until_ms_cancelled(10_000, 1_000, Some(cancel.as_ref()), || {
+            polls += 1;
+            setter.store(true, Ordering::SeqCst);
+            None
+        });
+        assert_eq!(
+            hit, None,
+            "cancellation ends the bounded poll without a hit"
+        );
+        assert_eq!(
+            polls, 1,
+            "the token set during the first read stops the poll before its next read"
+        );
     }
 }

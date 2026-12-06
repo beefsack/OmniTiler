@@ -39,7 +39,8 @@
 //! needs trust; `CGPreflightPostEventAccess` is observed context only.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Exact Dock bundle: the macOS 15 Mission Control AX fallback surface (and
 /// Dock window/exit-watch identity). Exact match, never substring; protected
@@ -813,6 +814,7 @@ pub struct ActionBudget {
     deadline: std::time::Instant,
     reserve: std::time::Duration,
     count: u32,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl ActionBudget {
@@ -822,10 +824,38 @@ impl ActionBudget {
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(seconds),
             reserve: std::time::Duration::from_secs(MC_CLEANUP_RESERVE_SECS),
             count: 0,
+            cancel: None,
         }
     }
 
+    /// Opt-in cancellation for one caller's work budget. Cancellation gates
+    /// main-phase dispatch only: cleanup spends stay available so a cancelled
+    /// leg can still close Mission Control or restore what it opened.
+    #[must_use]
+    pub fn with_cancel(seconds: u64, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel: Some(cancel),
+            ..Self::new(seconds)
+        }
+    }
+
+    /// Refuse before dispatch when the optional cancellation token is set.
+    /// Budget counters and the deadline are untouched by a cancelled spend.
+    pub fn ensure_not_cancelled(&self, what: &str) -> Result<(), McError> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::SeqCst))
+        {
+            return Err(McError::Blocked(format!(
+                "budget: {what} cancelled before dispatch; no actuation"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn spend_main(&mut self, what: &str) -> Result<(), McError> {
+        self.ensure_not_cancelled(what)?;
         if self.count >= MC_MAX_ACTIONS {
             return Err(McError::Blocked(format!(
                 "budget exhausted: {what} refused past {MC_MAX_ACTIONS} dispatches"
