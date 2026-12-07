@@ -100,8 +100,8 @@
 - Decision: every handshake reaches core and starts fresh, including the same producer lifetime. Remove same-lifetime broker rebind. KWin handshakes only when unbound or after `generation-mismatch`; a bound host-deadline timeout only re-arms the wait. Wait rejects stale generation before producer identity or supersession so a restarted service triggers reconnect. Connection setup uses the five-key unbound rejection, not the capture binding. A settings `generation-mismatch` starts a fresh handshake and settings exchange rather than a settings retry.
 - Why: core handshake is the sole lifetime reset, and an idle watchdog timeout is not a new connection.
 - Rejected: same-lifetime rediscovery without reset and resetting on every bound wait timeout.
-- Assumes / revisit if: the KDE port must prove restart/watchdog recovery live; no offline result establishes native recovery.
-- Status: approved, 2026-11-06
+- Assumes / revisit if: the KDE port must prove restart/watchdog recovery live; no offline result establishes native recovery. Narrow exception: [GNOME lock-screen resume](gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) (`GN5`, User 2026-12-07) amends this rule in part for same-owner `org.gnome.Shell` `suspend-for-lock` / `resume` (failing closed to a fresh handshake on any mismatch, cancelling all flights/correlations, and withholding write authority until the first post-resume capture; contract text pending M0 amendment before M1). All non-lock handshakes and reconnects continue to start fresh.
+- Status: approved, 2026-11-06; amended in part User 2026-12-07 (`GN5`, contract text pending M0 amendment before M1).
 - Evidence: [KDE recovery obligation](../porting/kde-port-notes.md#v4-connection-and-recovery), [earlier watchdog stalls](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md).
 
 ### Own-process UI and ordinary Settings
@@ -234,4 +234,4 @@
 
 ### Stage 5 package review decisions
 - Accepted Stage 6/7 package choices: [canonical decision](world-rendering.md#other-accepted-kde-package-decisions).
-- N5 explicit-tile precedence (ratified 2026-12-07, C1): [canonical decision](world-rendering.md#membership-and-immediate-eligibility).
+- N5 explicit-tile precedence (normative ratification 2026-12-07, C1): [canonical decision](world-rendering.md#membership-and-immediate-eligibility).

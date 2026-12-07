@@ -51,8 +51,8 @@ Each 60 s run (`A1`, `B1`, `A2`, `B2`) uses an identical fixed-camera 3D scene
 | Window | Duration | Stimulus | What It Stresses |
 | --- | ---: | --- | --- |
 | `0..25 s` | 25 s | Fixed scene, hands off input (deterministic camera-locked scene) | Idle/steady-state CPU, idle wakeups, p50/p99/1%-low FPS, direct scanout |
-| `25..35 s` | 10 s | Smooth continuous 1000 Hz mouse sweep (figure-8; if input moves the game camera, capture wakeups/CPU in a separate sweep pass so fixed-scene FPS stays strictly comparable across A/B/A/B) | `WM_INPUT`, `onMouseChanged`, stage motion hooks, `OpenProcess` storms |
-| `35..45 s` | 10 s | Rapid WASD + Shift + Space (~8-10 keys/s, zero OmniTiler chords; separate pass if game camera/character moves) | `WH_KEYBOARD_LL`, `CGEventTap`, compositor key paths, zero `SendInput` |
+| `25..35 s` | 10 s | Smooth continuous 1000 Hz mouse sweep (figure-8; prefer a deterministic camera-locked benchmark/menu loop that ignores pointer movement so frame-time/spike gates stay enforced during active sweeps; if the game camera moves, run an additional fixed-view sweep pass for wakeups/CPU alongside an input-invariant scene for active-input frame times) | `WM_INPUT`, `onMouseChanged`, stage motion hooks, `OpenProcess` storms |
+| `35..45 s` | 10 s | Rapid WASD + Shift + Space (~8-10 keys/s, zero OmniTiler chords; same camera-locked benchmark requirement so active-input frame times and spike counts remain gated) | `WH_KEYBOARD_LL`, `CGEventTap`, compositor key paths, zero `SendInput` |
 | `45..60 s` | 15 s | Fixed scene, hands off input | Instant return to idle floor, zero lingering timers or leaks |
 
 Note: `omnitiler-settings` (`crates/tiler-settings-ui/`) MUST remain closed
@@ -295,10 +295,13 @@ on Windows/macOS and host Linux gaming tools; see Approved Decision `GD.2`).
   }
   ```
 - **Hook callback p99 latency** (separate 15 s diagnostic pass with `--trace`
-  ON during 10 s rapid WASD, never combined with A/B/A/B frame-time runs):
-  inspect `snap-callback` JSON in `%LOCALAPPDATA%\omnitiler\session-1\` for
-  `max_duration_us <= 500`, `dropped == 0`, `cb_outbox_dropped == 0`,
-  `mask_sends == 0`, and compute `p99_us <= 50` from `entries[].duration_us`.
+  ON during 10 s rapid WASD + Space, never combined with A/B/A/B frame-time
+  runs): because `callback_diag_allows` (`snapkey/diag.rs:388-396`) deliberately
+  excludes non-`Win` ordinary keys from `snap-callback` `entries[]` for privacy,
+  gate `p99_us <= 50` and `max_duration_us <= 500` on a **privacy-safe
+  keyless callback-duration histogram** covering ALL `WH_KEYBOARD_LL`
+  invocations (recording zero key identity/VKs), alongside `dropped == 0`,
+  `cb_outbox_dropped == 0`, and `mask_sends == 0`.
 
 #### KDE Plasma (Wayland, KWin 6.6+, `34 M`)
 
@@ -368,19 +371,31 @@ as well. Commands are copy-pasteable in plain `zsh` with literal placeholders
     `MTL_HUD_ENABLED=1 MTL_HUD_LOGGING_ENABLED=1` draws an overlay HUD and logs
     ~1 Hz aggregate summaries (`com.apple.MetalPerformanceHUD`), not per-frame
     timestamps.
-- **OmniTiler CPU% & idle wakeups** (zero-install inbox `top -d` delta mode, run
+- **OmniTiler CPU% & interrupt wakeups** (zero-install inbox sampling, run
   concurrently with `B1` and `B2`):
-  ```zsh
-  top -d -l 62 -s 1 -pid REPLACE_WITH_OMNITILER_PID -stats pid,command,cpu,idlew,csw
-  ```
-  Discard the first 2 samples (initial `top` delta), then compute:
-  - Mean `cpu` across the 60 samples (`<= 0.5%`).
-  - Mean `idlew`/sec across samples `1..25` and `46..60` (`<= 2.0 / s`), and
-    across samples `26..35` during the 1000 Hz mouse sweep (`<= 5.0 / s`). Also
-    cross-check `proc_pid_rusage` interrupt wakeups (which expose adapter wakes
-    that `top idlew` can hide, see [macos-idle-wakeups.md](macos-idle-wakeups.md)).
-- Optional user-only corroboration (never agent-run):
-  `sudo powermetrics --samplers tasks --show-process-energy --pid REPLACE_WITH_OMNITILER_PID -i 1000 -n 60`.
+  - **Primary wakeup gate (`proc_pid_rusage` / `powermetrics` interrupt wakeups)**:
+    because `top idlew` can read `0-1/s` while real process interrupt wakeups
+    are > 100/s ([macos-idle-wakeups.md](macos-idle-wakeups.md)), gate
+    `<= 2.0 / s` steady and `<= 5.0 / s` sweep on
+    `max(interrupt_wakeups_per_s, top_idlew_per_s)` across windows `1..25` +
+    `46..60` (steady) and `26..35` (1000 Hz sweep):
+    - *User-run physical gate command (user-only, never agent-run)*:
+      ```zsh
+      sudo powermetrics --samplers tasks --show-process-energy \
+        --pid REPLACE_WITH_OMNITILER_PID -i 1000 -n 60
+      ```
+      Read `Intr wakeups/s` for the OmniTiler PID across the steady and sweep
+      windows.
+    - *Non-privileged agent/fixture sampler (scheduled in Wave 0 macOS P0s)*:
+      once the lightweight `proc_pid_rusage` (`ri_interrupt_wkups`) wakeup
+      sampler helper lands (`docs/backlog.md`), agent/fixture runs can sample
+      the same interrupt-wakeup counter without `sudo`.
+  - **CPU% & corroboration** (inbox `top -d` delta mode):
+    ```zsh
+    top -d -l 62 -s 1 -pid REPLACE_WITH_OMNITILER_PID -stats pid,command,cpu,idlew,csw
+    ```
+    Discard the first 2 samples (initial `top` delta), verify mean `cpu <= 0.5%`
+    across the 60 samples, and confirm `top idlew` also stays within gate.
 
 ---
 

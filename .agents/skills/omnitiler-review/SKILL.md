@@ -59,6 +59,7 @@ something looks subtle or surprising.
 - **Fullscreen protection:** Exclusive and borderless fullscreen windows receive zero unasked tiling, resizing, refocusing, borders, underlays, or panels; explicit user chords still reach core.
 - **Direct scanout (`unredirect`):** Verify compositor overlays cannot abort fullscreen direct scanout (for example, KWin scene-item effects override both `isActive()` and `blocksDirectScanout()` to `false`; GNOME uses `.hide()` / `visible = false`, never `opacity = 0`).
 - **Anti-cheat safety:** Check changes against `docs/decisions/gaming.md#anti-cheat-mechanism-limits` and `scripts/check-anti-cheat.mjs` (zero unauthorized `OpenProcess`, `SendInput`, memory reads, or input injection; verify scanner lexical coverage stays tight).
+- **Gate metric validity:** For any `absolute` gate metric or measurement method, check existing evidence in `docs/changes/` and the instrumentation source to confirm the chosen metric actually captures the target workload and detects the defect.
 - **10-Point Jank-Free Playbook:**
   1. Never block UI, compositor, or hook threads.
   2. 0 ms user input and terminal drag preemption.
@@ -86,7 +87,7 @@ something looks subtle or surprising.
 
 ### F. Repository Records & Governance (`AGENTS.md`, `docs/principles.md#project-records`)
 - **No `docs/changes/archive/`:** Completed `docs/changes/` files are deleted, never archived; Git is the only archive. Cited deleted evidence keeps a one-line summary plus a GitHub permalink pinned to the last commit containing the file.
-- **Decision governance:** Principles, spec behavior, contract shape, and active decisions (`docs/decisions/*.md`) change only with explicit user approval; inspect contract and decision diffs line-by-line even when a summary calls them "status-only". Check `Status:` amendment dates, stale contradictions across topic files and `docs/spec/functional-spec.md`, and tentative entries in `docs/decisions.md`.
+- **Decision governance:** Principles, spec behavior, contract shape, and active decisions (`docs/decisions/*.md`) change only with explicit user approval; inspect contract and decision diffs line-by-line even when a summary calls them "status-only". Check `Status:` amendment dates, stale contradictions across topic files and `docs/spec/functional-spec.md`, and tentative entries in `docs/decisions.md`. When a docs-only commit uses past tense in a decision index ("gated", "fixed"), grep the code at `HEAD` to verify landing; when a decision changes connection or lifetime semantics, search other active decisions' `Rejected:` lines and `docs/porting/world-contract.md`; when introducing new short decision IDs, check for collisions with existing ID families (for example gaming legs `G1`-`G4`).
 - **No leaked local/session data:** Reject local filesystem paths, hostnames, hardware/resource details, or session controls in committed files or commit messages.
 - **Backlog hygiene:** `docs/backlog.md` holds pending work only (one line per item, accurate host-environment tags).
 - **New workspace crates:** Verify notice-enabled targets and non-product roles are declared in `[package.metadata.omnitiler]` per [third-party notices](../../../docs/decisions/development.md#third-party-notices).

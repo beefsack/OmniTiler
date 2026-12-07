@@ -44,7 +44,7 @@
 - Evidence: [contract](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#focused-fullscreen-presentation-suspension-2026-10-27), [window-state commands](contract.md#window-state-commands-r14).
 
 ### Membership and immediate eligibility
-- Decision: membership is distinct from immediate layout/action eligibility. Minimized and host-hidden windows may remain members but are ineligible; Windows safety exclusions remain unmanaged. KWin dialog/transient facts use existing float path; native `hidden` is separate through the minimized-member lane. Explicit tile intent (`ToggleFloat` unfloat) takes precedence over automatic transient/dialog/sheet/utility/splash float (`window_classify.rs`, User 2026-12-07, C1). Windows/macOS production behavior is unchanged.
+- Decision: membership is distinct from immediate layout/action eligibility. Minimized and host-hidden windows may remain members but are ineligible; Windows safety exclusions remain unmanaged. KWin dialog/transient facts use existing float path; native `hidden` is separate through the minimized-member lane. Explicit tile intent (`ToggleFloat` unfloat) takes precedence over automatic transient/dialog/sheet/utility/splash float in shared core (`window_classify.rs`, User 2026-12-07, C1) across all platforms.
 - Why: not recorded.
 - Assumes / revisit if: this does not select Activities support (legacy v2 N5 technical names retired 2026-12-07, C1).
 - Status: active, 2026-10-28; explicit tile intent precedence ratified User 2026-12-07 (C1).

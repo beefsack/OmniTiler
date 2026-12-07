@@ -1,8 +1,7 @@
 # GNOME Port: Implementation Plan (v0.1.0)
 
-Status: pre-implementation plan ratified across G1-G6 and synced into active
-records (2026-12-07). Adopted core/platform choices live in
-[GNOME decisions](../../decisions/gnome.md),
+Status: pre-implementation plan synced across `GN1`-`GN6` (2026-12-07). Adopted
+core/platform choices live in [GNOME decisions](../../decisions/gnome.md),
 [settings decisions](../../decisions/settings.md),
 [platform scope](../../decisions/platforms.md#unified-4-platform-01-release-scope),
 and [world contract](../../porting/world-contract.md). Unproven GNOME 48-50
@@ -11,8 +10,9 @@ runtime mechanics remain explicit M1-M4 live verification gates.
 Evidence labels used below:
 - **LANDED**: verified present in this repository.
 - **OBSERVED**: verified in reference GNOME Shell 48-50 extensions
-  (`PaperWM@v50.0.1`, `tilingshell@17.3`, `MosaicWM@gnome-50`,
-  `pop-os/shell@1.2.0`); upstream source is not runtime proof on our target.
+  (`PaperWM@v50.0.1-1-g8bf6dd2`, `tilingshell@17.3-2-gde30eb7`,
+  `MosaicWM@gnome-50-153-ga508c6a`, `pop-os/shell@1.2.0-316-g7898b65`);
+  upstream source is not runtime proof on our target.
 - **OPEN**: unresolved decision, contract amendment, or live verification item.
 
 ---
@@ -81,11 +81,11 @@ Evidence labels used below:
 | Gap | Needed By | Notes |
 | --- | --- | --- |
 | Broker `"not-kwin-owner"` wire reason & `--host=<val>` CLI form (`engine.md` Wave 3 revisit) | M1 | `crates/tiler-broker/src/planner_service/{admission,interface}.rs` still emit `"not-kwin-owner"` under `--host gnome`; `host/mod.rs` rejects `--host=<val>`. |
-| Per-window R12 native preimage generalization vs shortcut conflict preimage | M2 | `crates/tiler-broker/src/native_preimage_store.rs` is strictly KWin-typed (`maximize_mode: 0..3`, `desktops`, `stacking`, `deny_unknown_fields`) in `$XDG_RUNTIME_DIR`. GNOME needs distinct handling for per-window state recovery vs persistent `$XDG_CONFIG_HOME/omnitiler/gnome-shortcut-preimage.json` (see Decision G2). |
+| Per-window R12 native preimage generalization vs shortcut conflict preimage | M2 | `crates/tiler-broker/src/native_preimage_store.rs` is strictly KWin-typed (`maximize_mode: 0..3`, `desktops`, `stacking`, `deny_unknown_fields`) in `$XDG_RUNTIME_DIR`. GNOME needs distinct handling for per-window state recovery vs persistent `$XDG_CONFIG_HOME/omnitiler/gnome-shortcut-preimage.json` (see Decision GN2). |
 | `CapturePauseChanged(bool)` broker D-Bus signal + 10 s TTL + disconnect release | M2 / Track 2A | Required by `omnitiler-settings-architecture.md` so key recording temporarily removes OmniTiler keybindings without Wayland inhibit modals; not yet in `tiler-broker`. |
 | Broker / handshake Shell-version reporting for Settings System Health | M4 / Track 2A | Settings health check requires verifying GNOME 48+ floor via broker Shell version; not yet exposed on `com.omnitiler.Planner1` or `GetSanitizedWorldSummary`. |
-| M4 lock-screen resume contract + broker owner-loss reset | M4 | `world-contract.md` still requires fresh reset on every handshake; `DiscoverWorld` needs resume request/reply (`ready`, `sourceFloor`, `nativeInvalid`, `clock`, `settingsRev`); `retire_sender` must drop retained engine/session on `org.gnome.Shell` owner loss/disconnect and distinguish lock-suspend from manual disable (see Decision G5). |
-| GNOME `SettingsHostBackend` + `ShortcutHostBackend` (`linux_gnome.rs`) | M4 / Track 2A | Must resolve `--schemadir` across EGO user install, system install, Nix, and dev tree (see Decision G3). |
+| Lock-screen resume contract + broker owner-loss reset | M0 / M4 | `world-contract.md` still requires fresh reset on every handshake; resume identity (`gen`, workspace roster, correlation retirement) or intent-store alternative must be settled before M1 (see Decision GN5). |
+| GNOME `SettingsHostBackend` + `ShortcutHostBackend` (`linux_gnome.rs`) | M4 / Track 2A | Must resolve `--schemadir` via `GetExtensionInfo(uuid).path`, `$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, and dev override (see Decision GN3). |
 | `docs/live-gnome-testing.md`, `just dev-gnome`, `gnome/` scaffold, CI `gnome` job | M1 / M4 | `just/linux.just` `dev-gnome` is currently a fail-closed stub; `.github/workflows/ci.yml` has no GNOME job; `devenv.nix` lacks `gjs` (and nested GNOME dev tooling if used locally). |
 
 ---
@@ -145,11 +145,13 @@ switches (`Config.PACKAGE_VERSION` only as tiebreaker) [OBSERVED: `PaperWM`,
    - **Rule**: Never call methods on cached `Meta.Workspace` objects without
      verifying membership in `global.workspace_manager.get_workspace_by_index(i)`
      and pruning signal connections on `workspace-removed`.
-   - **Policy question**: How `dynamic-workspaces = true` interacts with
-     OmniTiler's v4 workspace ring (empty workspace retention, trailing spare,
-     and `WeakMap` wrapper identity stability - `MosaicWM` notes GJS can return
-     distinct JS wrappers for the same workspace) needs an explicit design
-     decision and M2 live verification (see Decision G4).
+   - **Lifecycle ownership (`GN4`)**: When `dynamic-workspaces = true`, GNOME
+     declares neutral `nativeDynamicRoster: true` (contract update in M0) so
+     GNOME Shell's `WorkspaceTracker` remains the sole native workspace
+     creator/pruner while core observes/converges truthfully without racing on
+     native create/remove; when `dynamic-workspaces = false`, GNOME declares
+     `nativeDynamicRoster: false` and core owns native create/remove normally
+     (re-handshaking on `changed::dynamic-workspaces`).
 
 4. **Group underlay Z-order & Mutter restacking**:
    - [OBSERVED: `tilingshell`, `MosaicWM`, `PaperWM`] `St.Widget` actors can live
@@ -215,9 +217,11 @@ switches (`Config.PACKAGE_VERSION` only as tiebreaker) [OBSERVED: `PaperWM`,
    - Never add settle sleeps (`docs/principles.md#ordering-and-races`). Observe
      actual committed geometry on `'position-changed'` / `'size-changed'` and
      rely on v4 latest-state convergence.
-   - Maximize/unmaximize before geometry writes: when tiling a maximized window,
-     call `compat.unmaximize(win)` before `move_resize_frame`, following v4
-     `StateTarget` ordering.
+   - Maximize/unmaximize before geometry writes: unmaximize must be driven by
+     core's `StateTarget` (calling `compat.unmaximize(win)` per core order, never
+     adapter-invented unmaximize policy). Any adapter mechanical veto (Overview
+     deferral, actor liveness-guard failure, `get_workspace() === null`) must
+     report truthful no-call feedback so retained core objects retire cleanly.
 
 9. **EGO review & lifecycle rules**:
    - Unminified readable ESM output (no opaque minified bundles); include clean
@@ -241,7 +245,7 @@ switches (`Config.PACKAGE_VERSION` only as tiebreaker) [OBSERVED: `PaperWM`,
 
 ```text
 gnome/
-  package.json                 # TypeScript + esbuild + node --test (see Decision G1)
+  package.json                 # TypeScript + esbuild (no --minify) + node --test (see Decision GN1)
   tsconfig.json                # Strict TS mirroring kwin/tsconfig.json, ESM output
   tsconfig.test.json
   metadata.json                # uuid: omnitiler@omnitiler.com, shell-version: ["48","49","50"]
@@ -288,9 +292,10 @@ Key architectural invariants (enforced by `omnitiler-review`):
 ## 5. Fleshed-Out Milestones (M0-M4 & Wave 4 Handoff)
 
 ### M0 - Pre-flight Broker & Shared-Client Prep `[host: any, linux]`
-- Extract protocol-pure v4 TS client modules from `kwin/src/` into a shared
-  internal TS package (G1: IIFE bundle for KWin, ESM bundle for GNOME;
-  `node --test` + `esbuild` + `typescript`; split `world-report.ts` so KWin-only
+- Split KWin-specific imports/types out of `kwin/src/{world-report.ts,world-connection.ts}`
+  and extract shared v4 TS client modules into an internal TS package (`GN1`:
+  IIFE bundle for KWin, unminified ESM bundle for GNOME; `node --test` +
+  `esbuild` + `typescript`; split `world-report.ts` so KWin-only
   `nativeGesture`/`cursorWindow` are not sent on `Host::Gnome` and expose real
   `scale`, `connector`, `primary`, `gestureIngress`, `pointerActivity`,
   `warpSpent`).
@@ -298,15 +303,26 @@ Key architectural invariants (enforced by `omnitiler-review`):
   `crates/tiler-broker/` (updating affected tests/docs).
 - Add `CapturePauseChanged(bool)` (10 s TTL + disconnect release),
   `RestoreShortcutPreimage` RPC (backed by shared `ShortcutPreimageLedger` in
-  `crates/tiler-settings/`, G2), and connected compositor version reporting to
-  `crates/tiler-broker/` (implementing `DaemonControlClient` per S1).
+  `crates/tiler-settings/`, `GN2`), and connected compositor version reporting
+  to `crates/tiler-broker/` (implementing `DaemonControlClient` per `S1`).
 - Generalize `crates/tiler-broker/src/native_preimage_store.rs` for host-neutral
   per-window R12 state recovery (`maximize`, `fullscreen`, `sticky`,
-  `workspaces`) across KDE and GNOME (G2).
-- Write `docs/live-gnome-testing.md` (mirroring `docs/live-kwin-testing.md`
-  fixture-first posture, real GNOME 48+ session + optional host
-  `--devkit`/`--nested`, `--scope-class OmniTilerTestWindow`, safety/teardown;
-  keep `devenv.nix` lean per G6).
+  `workspaces`) across KDE and GNOME (`GN2`).
+- Amend `docs/porting/world-contract.md` before M1 for `GN5` narrow same-owner
+  GNOME screen-lock `suspend-for-lock`/`reset`/`resume` (returning `gen`,
+  `ready`, `sourceFloor`, `clock`, `settingsRev`, and native workspace roster;
+  cancelling flights/correlations; withholding writes until first post-resume
+  capture; verifying per-window `get_stable_sequence()` workspace membership
+  against retained state and failing closed to fresh `handshake` on any
+  mismatch) and `GN4` neutral `nativeDynamicRoster` capability (delegating
+  native workspace create/remove to `WorkspaceTracker` when
+  `dynamic-workspaces = true`, plus a discriminating row in
+  `docs/spec/reference-outcomes.md`).
+- Write `docs/live-gnome-testing.md` and add the matching `AGENTS.md` GNOME
+  section (non-authorizing guide matching Windows/macOS: fixture-first scope,
+  real GNOME 48+ session + host `--devkit`/`--nested` for fast extension reload,
+  `--scope-class OmniTilerTestWindow`, safety/teardown, authorization granted
+  per session/task rather than perpetually; keep `devenv.nix` lean per `GN6`).
 
 ### M1 - Minimal Vertical Slice & Offline Conformance `[host: linux, gnome]`
 - Scaffold `gnome/` ESM TypeScript extension (`omnitiler@omnitiler.com`),
@@ -314,9 +330,10 @@ Key architectural invariants (enforced by `omnitiler-review`):
   (48/49/50+), and `log.ts` (`[omnitiler]` prefix + `debug-logging` gate).
 - Implement async `Gio.DBus` client (`com.omnitiler.Planner1`) + `bus_watch_name`
   bounded recovery (no KWin-style 25 s silent-drop watchdog hacks).
-- Implement `observe.ts`: `Meta.Window` frame rects (`get_frame_rect()`),
-  `DisplayConfig` `OutputIdentity`, stable workspace identity with liveness
-  guards, `FactName::ProcessId` in `unavailableFacts` (`null`), `--scope-class
+- Implement `observe.ts`: Mutter-stable `Meta.Window.get_stable_sequence()`
+  window IDs (`GN5`), `Meta.Window` frame rects (`get_frame_rect()`),
+  `DisplayConfig` `OutputIdentity`, liveness-guarded workspace IDs,
+  `FactName::ProcessId` in `unavailableFacts` (`null`), `--scope-class
   OmniTilerTestWindow` dev fence (via dev GSettings key or env var).
 - Implement `apply.ts`: `move_resize_frame`, maximize/unmaximize via `compat.ts`,
   fullscreen/focus application, Overview deferral (pause writes while
@@ -331,15 +348,20 @@ Key architectural invariants (enforced by `omnitiler-review`):
 
 ### M2 - Workspaces, Keybindings, Drag, Pointer & Gaming Safety `[host: gnome]`
 - Native Mutter workspaces (`AllOutputs` + `NativeSelectorScope::PrimaryOnly`),
-  observing `changed::workspaces-only-on-primary` (re-handshake) and
-  `dynamic-workspaces` pruning safely; distinguish user sticky from
-  secondary-monitor policy sticky; guard `get_workspace() === null`.
+  observing `changed::workspaces-only-on-primary` and `changed::dynamic-workspaces`
+  (re-handshaking on either toggle; declaring `nativeDynamicRoster: true` under
+  `dynamic-workspaces = true` per `GN4` so `WorkspaceTracker` remains sole native
+  roster mutator while core observes/converges safely); distinguish user sticky
+  from secondary-monitor policy sticky; guard `get_workspace() === null`.
 - `Main.wm.addKeybinding` wired to per-action GSettings `as` keys + 1-RTT
   `inlineCommands` batching on `DescribeWorld` + `CapturePauseChanged` temporary
   unbind/rebind; live AZERTY `Shift+Digit1..9` verification.
 - Reversible GSettings shortcut conflict backup/restore (`Super+L` never
-  overridden; automatic restore in `disable()` when `!Main.sessionMode.isLocked`)
-  and R12 per-window native state preimage strategy per Decision G2.
+  overridden; non-lock `disable()` calls broker `RestoreShortcutPreimage` RPC
+  async on `Gio.DBus.session` with `NO_AUTO_START` and no self-cancelled
+  cancellable; login-time orphan restore-if-disabled check + re-apply on
+  extension re-enable) and R12 per-window native state preimage strategy per
+  Decision GN2.
 - Drag-and-drop via `grab-op-begin`/`grab-op-end` + active-drag
   `position-changed` pointer tracking + 0 ms terminal dispatch; verify
   `REQ-DRAG-04` Escape-cancel behavior live.
@@ -370,16 +392,21 @@ Key architectural invariants (enforced by `omnitiler-review`):
   direct-scanout smoke check proving overlays never block fullscreen unredirect.
 
 ### M4 - Lock/Wake Reliability, Settings Integration, Observability & CI `[host: linux, gnome]`
-- Implement ratified lock-screen resume protocol (`DiscoverWorld` resume +
-  broker owner-loss engine teardown + lock-suspend vs manual-disable distinction
-  per Decision G5) and amend `docs/porting/world-contract.md`.
+- Implement ratified `GN5` lock-screen `suspend-for-lock`/`reset`/`resume`
+  across `tiler-protocol`/`tiler-broker`/`tiler-core`/`gnome/` (using
+  `get_stable_sequence()` window IDs from M1, returning `gen` + native workspace
+  roster, cancelling flights/correlations, withholding writes until first
+  post-resume capture, verifying per-window workspace membership against
+  retained state and failing closed to fresh `handshake` on any mismatch, and
+  dropping retained state immediately on `org.gnome.Shell` `NameOwnerChanged`
+  loss).
 - `PrepareForSleep` (systemd-logind D-Bus), display hotplug, fractional-scale
   changes, and daemon-restart fail-open recovery.
 - ~150-LOC GTK4/Adwaita `prefs.js` (daemon/extension health status, 3 quick
   prefs, "Open Full OmniTiler Settings" launcher via `Gio.DesktopAppInfo`).
 - GNOME `SettingsHostBackend` + `ShortcutHostBackend` (`linux_gnome.rs`) in
   Track 2A `omnitiler-settings` (resolving `--schemadir` cleanly per Decision
-  G3), live `debug-logging` toggle, and `omnitiler diagnostics` export
+  GN3), live `debug-logging` toggle, and `omnitiler diagnostics` export
   verification.
 - Add `gnome` CI job in `.github/workflows/ci.yml` (typecheck, build,
   `glib-compile-schemas --strict`, offline unit + `broker_world_eval` conformance
@@ -395,82 +422,15 @@ Key architectural invariants (enforced by `omnitiler-review`):
 
 ---
 
-## 6. Resolved Planning Decisions (Ratified & Synced 2026-12-07)
+## 6. Planning Decisions Index (Canonical Records in `docs/decisions/`)
 
-All six pre-implementation decisions (`G1`-`G6`) were ratified by the user on
-2026-12-07 and synced into [gnome.md](../../decisions/gnome.md),
-[settings.md](../../decisions/settings.md),
-[reference-and-shortcuts.md](../../decisions/reference-and-shortcuts.md),
-[backlog.md](../../backlog.md), and active `docs/changes/` specs.
+Canonical text lives in `docs/decisions/` (never duplicated here):
 
-### G1. TypeScript Test Runner & Shared v4 Client Code (`kwin/` vs `gnome/`) - DECIDED (2026-12-07)
-- **Decision (Option 1)**: Use `node --test` + `esbuild` + `typescript` in
-  `gnome/` (matching `kwin/`, dropping Vitest) and extract the protocol-pure v4
-  TS modules (`world-seq.ts`, `world-connection.ts`, `world-report.ts`,
-  `world-state.ts`, `world-focus-changes.ts`, `world-command-context.ts`) into
-  a shared internal TS package bundled to IIFE for KWin and ESM for GNOME.
-
-### G2. Two Distinct Preimage Stores (`native_preimage_store.rs` Conflation) - DECIDED (2026-12-07)
-- **Decision (Consolidated Rust `ShortcutPreimageLedger` + Broker RPC, no TS fallback)**:
-  1. Build one shared safe-Rust `ShortcutPreimageLedger` in `crates/tiler-settings/`
-     (minimal chord-level stripping rather than wiping whole multi-binding OS
-     keys, explicit Apply-once with zero runtime/lock churn, first-touch original
-     capture, `applied` tracking, conditional restore that preserves later user
-     edits). Expose a broker RPC (`RestoreShortcutPreimage`) invoked by
-     `extension.disable()` only when `!Main.sessionMode.isLocked`, keeping
-     **zero** foreign GSettings writes or JSON preimage parsing inside the GNOME
-     TS extension (if disabled while the broker is down, `omnitiler restore` or
-     Settings still holds the durable ledger). Extend this ledger incrementally
-     across platforms (GNOME + KDE first; macOS/Windows refactored onto it when
-     touched).
-  2. Keep `crates/tiler-broker/src/native_preimage_store.rs` in `$XDG_RUNTIME_DIR`
-     strictly for ephemeral per-window R12 state recovery (`maximize`,
-     `fullscreen`, `sticky`, `workspaces`), generalized across KDE and GNOME.
-
-### G3. Settings Source of Truth & EGO `--schemadir` Resolution - DECIDED (2026-12-07)
-- **Decision (Option 1)**: GSettings (`org.gnome.shell.extensions.omnitiler`) is
-  the single source of truth on GNOME (no second JSON v2 file persisted on
-  GNOME); `tiler-settings`'s `schema_v2` serves as the shared in-memory typed
-  model/defaults/validator mapped to GSettings keys. `linux_gnome.rs` resolves
-  `--schemadir` in order: `OMNITILER_GNOME_SCHEMADIR` (dev override) ->
-  `$XDG_DATA_HOME/gnome-shell/extensions/omnitiler@omnitiler.com/schemas` ->
-  `/usr/share/gnome-shell/extensions/omnitiler@omnitiler.com/schemas` ->
-  system default schema path, failing closed with an actionable System Health
-  message if missing or uncompiled.
-
-### G4. Mutter `dynamic-workspaces = true` Behavior - DECIDED (2026-12-07)
-- **Decision (Option 1)**: Coexist truthfully with stock
-  `org.gnome.mutter dynamic-workspaces = true` (never force
-  `dynamic-workspaces = false`). Observe Mutter's live workspace list, guard
-  every `Meta.Workspace` access with liveness checks, report Mutter-pruned
-  workspaces as removed via normal v4 `host_owned: true` convergence, test both
-  `dynamic-workspaces = true` and `false` in M2, and verify
-  `WeakMap<Meta.Workspace, string>` wrapper stability live in M2 (falling back
-  to GObject-tagged IDs if GJS returns distinct JS wrappers).
-
-### G5. M4 Lock-Screen Resume vs Manual Disable/Re-enable - DECIDED (2026-12-07)
-- **Decision (Option 1)**: `extension.disable()` sends a lightweight
-  `DiscoverWorld` lifecycle hint (`suspend-for-lock` when
-  `Main.sessionMode.isLocked`, `reset` otherwise) and keeps zero module-scope
-  state across `disable()`. On `enable()`, the extension sends
-  `DiscoverWorld(resume)` with its current fixed capabilities
-  (`nativeSelectorScope`, etc.). The broker resumes (returning `ready`,
-  `sourceFloor`, `nativeInvalid`, `clock`, `settingsRev`) ONLY if the same
-  trusted `org.gnome.Shell` owner is in `suspend-for-lock` AND fixed
-  capabilities match; otherwise it falls back cleanly to a fresh `handshake`.
-  Any `NameOwnerChanged` loss/change of `org.gnome.Shell` immediately drops the
-  retained engine/session (no retention timer). Amend
-  [world-contract.md](../../porting/world-contract.md) handshake/lifetime rules
-  accordingly in M4.
-
-### G6. GNOME Development & Live-Test Host Environment - DECIDED (2026-12-07)
-- **Decision (Option 1)**: Keep `devenv.nix` lean for offline GNOME builds,
-  GSettings schema compilation, and `node --test` + `broker_world_eval`
-  conformance on any Linux host (no `gnome-shell`/`mutter` closure in
-  `devenv.nix`; optionally add lightweight `gjs` later only if GJS-level
-  offline tests prove useful). Run live M1-M4 fixture legs (`--scope-class
-  OmniTilerTestWindow`) on a real GNOME 48+ Wayland session or GNOME host via
-  `just dev-gnome` (supporting live session plus optional host
-  `gnome-shell --devkit`/`--nested`), and reserve physical GNOME 48+ Wayland
-  hardware for Wave 4 Gaming G1-G4 (`MUTTER_DEBUG=kms` scanout, CPU/wakeups)
-  and multi-output acceptance.
+| ID | Topic | Canonical Decision |
+| --- | --- | --- |
+| **GN1** | `node --test` + shared internal v4 TS client (unminified EGO ESM) | [gnome.md](../../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) |
+| **GN2** | Shared Rust `ShortcutPreimageLedger` + broker `RestoreShortcutPreimage` RPC; separate R12 `native_preimage_store.rs` | [gnome.md](../../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging), [reference-and-shortcuts.md](../../decisions/reference-and-shortcuts.md#shared-shortcut-defaults-and-conflict-model) |
+| **GN3** | GSettings single source of truth + `--schemadir` resolution (`GetExtensionInfo` + `$XDG_DATA_DIRS`) | [gnome.md](../../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging), [settings.md](../../decisions/settings.md#unified-settings-app-and-save-model) |
+| **GN4** | Truthful coexistence with `dynamic-workspaces = true` via neutral `nativeDynamicRoster` capability (`WorkspaceTracker` sole native roster mutator when `true`) | [gnome.md](../../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01) |
+| **GN5** | Fail-closed same-owner `DiscoverWorld(resume)` across screen lock (`get_stable_sequence()`, `gen` + workspace roster, flight cancellation, M0 contract amendment before M1) | [gnome.md](../../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging), [contract.md](../../decisions/contract.md#fresh-handshake-and-wait-recovery) |
+| **GN6** | Lean `devenv.nix` + native GNOME 48+ Wayland host/session live legs; non-authorizing `docs/live-gnome-testing.md` matching Windows/macOS | [gnome.md](../../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) |

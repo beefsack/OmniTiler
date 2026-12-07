@@ -16,12 +16,12 @@
 ## Live KWin/Plasma Testing
 
 - Before any live KWin/Plasma testing, read and follow
-  [docs/live-kwin-testing.md](docs/live-kwin-testing.md). Its
+  [docs/live-kwin-testing.md](docs/live-kwin-testing.md). It does not grant
+  mutation authorization. Once authorized for a session or task, follow its
   [Testing Posture](docs/live-kwin-testing.md#testing-posture-user-2026-11-15)
-  is the default and binds every brief: real desktop session, standing
-  fixture-scoped authorization, minimal gates, optimise for efficiency and
-  effectiveness. Do not add nested KWin, audit or accounting gates it does not
-  require.
+  as the default: real desktop session, minimal gates, optimise for efficiency
+  and effectiveness. Do not add nested KWin, audit or accounting gates it does
+  not require.
 - Agent live legs use live fixture windows as test subjects in the posture's isolated (default) or real-session mode; see the
   [fixture reference](crates/tiler-live-fixture/README.md) and the
   [KDE fixture-first rules](docs/live-kwin-testing.md#fixture-first-live-tests).
@@ -66,7 +66,7 @@
   [Project Records](docs/principles.md#project-records); do not alter
   normative obligations or amend active decisions under a status-only or
   implementation edit without approval.
-- Never record session controls in repository files or commit messages: commit/push permissions, autonomous or supervised modes, agent/model roles and routing, concurrency and approval gates, user availability, or machine-specific resource limits. Record only the work, its evidence, and product decisions. Exception: the standing live-testing posture in [docs/live-kwin-testing.md](docs/live-kwin-testing.md#testing-posture-user-2026-11-15).
+- Never record session controls in repository files or commit messages: commit/push permissions, autonomous or supervised modes, agent/model roles and routing, concurrency and approval gates, user availability, or machine-specific resource limits. Record only the work, its evidence, and product decisions.
 - Put reusable findings in point-of-use documentation or relevant code
   comments; do not create generic learnings files.
 - Delete finished or superseded documents instead of archiving them, even when

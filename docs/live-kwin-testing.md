@@ -6,14 +6,15 @@ Read this guide before planning or running live KWin/Plasma work.
 
 This section is the default and wins over anything below or in the
 [fixture README](../crates/tiler-live-fixture/README.md); the rest describes
-how, not extra gates.
+how, not extra gates. Amended User 2026-12-07: this guide does not grant
+perpetual mutation authorization; obtain user authorization per session or task
+before running live KWin/Plasma tests (matching Windows, macOS, and GNOME).
 
-- Test in the real desktop session. Optimise for outcomes: efficient,
-  effective, pragmatic. Add a gate only if it prevents real harm to user data
-  or the session; a check that only adds procedure is dropped.
-- Standing authorization: live testing in the real session is authorized.
-  User windows may be tiled or moved and existing desktops used, created or
-  removed by the tiler; no restoration is required.
+- Test in the real desktop session once authorized. Optimise for outcomes:
+  efficient, effective, pragmatic. Add a gate only if it prevents real harm to
+  user data or the session; a check that only adds procedure is dropped.
+- Scope once authorized: user windows may be tiled or moved and existing
+  desktops used, created or removed by the tiler; no restoration is required.
 - Use fixture windows as the test subjects because they can be controlled and
   queried. Add no isolation procedure beyond the isolated mode below.
 - Two modes (user 2026-11-23). State one per leg in the plan; no re-checks
