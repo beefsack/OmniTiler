@@ -50,10 +50,14 @@ Each 60 s run (`A1`, `B1`, `A2`, `B2`) uses an identical fixed-camera 3D scene
 
 | Window | Duration | Stimulus | What It Stresses |
 | --- | ---: | --- | --- |
-| `0..25 s` | 25 s | Fixed scene, hands off input | Idle/steady-state CPU, idle wakeups, direct scanout |
-| `25..35 s` | 10 s | Smooth continuous 1000 Hz mouse sweep (figure-8) | `WM_INPUT`, `onMouseChanged`, stage motion hooks, `OpenProcess` storms |
-| `35..45 s` | 10 s | Rapid WASD + Shift + Space (~8-10 keys/s, zero OmniTiler chords) | `WH_KEYBOARD_LL`, `CGEventTap`, compositor key paths, zero `SendInput` |
+| `0..25 s` | 25 s | Fixed scene, hands off input (deterministic camera-locked scene) | Idle/steady-state CPU, idle wakeups, p50/p99/1%-low FPS, direct scanout |
+| `25..35 s` | 10 s | Smooth continuous 1000 Hz mouse sweep (figure-8; if input moves the game camera, capture wakeups/CPU in a separate sweep pass so fixed-scene FPS stays strictly comparable across A/B/A/B) | `WM_INPUT`, `onMouseChanged`, stage motion hooks, `OpenProcess` storms |
+| `35..45 s` | 10 s | Rapid WASD + Shift + Space (~8-10 keys/s, zero OmniTiler chords; separate pass if game camera/character moves) | `WH_KEYBOARD_LL`, `CGEventTap`, compositor key paths, zero `SendInput` |
 | `45..60 s` | 15 s | Fixed scene, hands off input | Instant return to idle floor, zero lingering timers or leaks |
+
+Note: `omnitiler-settings` (`crates/tiler-settings-ui/`) MUST remain closed
+during G1-B and G3 runs (it is an on-demand GUI exits-on-close process, never
+part of the background daemon).
 
 ### 1.3 Mandatory Pass/Fail Gates
 
@@ -97,22 +101,22 @@ unallowlisted symbol hit) running in CI on every PR across all four OSes.
 **Scanned production trees** (test-only files `*_tests.rs` and `#[cfg(test)]`
 blocks excluded; `crates/tiler-macos-harness/` excluded after `D3.4`;
 `crates/tiler-windows/src/{ffi/cloak.rs,winarrow}` deleted in `D4.3`):
-- Rust: `crates/tiler-core/src`, `crates/tiler-protocol/src`, `crates/tiler-broker/src`, `crates/tiler-settings/src`, `crates/tiler-settings-ui/src`, `crates/omnitiler/src`, `crates/tiler-windows/src`, `crates/tiler-macos/src`.
+- Rust: `crates/tiler-core/src`, `crates/tiler-protocol/src`, `crates/tiler-broker/src`, `crates/tiler-log/src`, `crates/tiler-settings/src`, `crates/tiler-settings-ui/src`, `crates/omnitiler/src`, `crates/tiler-windows/src`, `crates/tiler-macos/src` (`crates/tiler-macos-harness/` declares `role = "fixture"` after `D3.4`).
 - C++/TS/JS: `kwin/native-effect/`, `kwin/src/`, `gnome/src/`.
 
 **Exact Static Blocklist & Narrow Allowlist**:
 
 | Category | Blocked Symbols / APIs / Patterns | Scope | Narrow Allowlist (Only Permitted Sites) |
 | --- | --- | --- | --- |
-| **Process memory & code injection** | `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, `PROCESS_ALL_ACCESS`, `PROCESS_CREATE_THREAD`, `ReadProcessMemory`, `WriteProcessMemory`, `VirtualAllocEx`, `VirtualProtectEx`, `CreateRemoteThread`, `CreateRemoteThreadEx`, `NtCreateThreadEx`, `QueueUserAPC`, `SetThreadContext`, `LoadLibraryA`, `LoadLibraryW`, `LoadLibraryEx`, `DetourAttach`, `MH_CreateHook` | All Rust + C++ | **NONE (0 allowed)** |
+| **Process memory & code injection** | `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, `PROCESS_ALL_ACCESS`, `PROCESS_CREATE_THREAD`, `ReadProcessMemory`, `WriteProcessMemory`, `VirtualAllocEx`, `VirtualProtectEx`, `CreateRemoteThread`, `CreateRemoteThreadEx`, `NtCreateThreadEx`, `NtOpenProcess`, `ZwOpenProcess`, `NtReadVirtualMemory`, `NtWriteVirtualMemory`, `NtAllocateVirtualMemory`, `NtProtectVirtualMemory`, `OpenThread`, `SuspendThread`, `ResumeThread`, `RtlCreateUserThread`, `QueueUserAPC`, `SetThreadContext`, `LoadLibraryA`, `LoadLibraryW`, `LoadLibraryEx`, `DetourAttach`, `MH_CreateHook` | All Rust + C++ | **NONE (0 allowed)** |
 | **macOS injection & debugger APIs** | `task_for_pid`, `mach_vm_read`, `mach_vm_write`, `mach_vm_allocate`, `mach_vm_protect`, `thread_create_running`, `ptrace`, `DYLD_INSERT_LIBRARIES`, `NSAppleScript`, `osascript` | `tiler-macos` + all | **NONE (0 allowed)** |
-| **Linux injection & synthetic input** | `ptrace`, `process_vm_readv`, `process_vm_writev`, `/dev/uinput`, `uinput`, `ydotool`, `xdotool`, `LD_PRELOAD` | `omnitiler`, `tiler-broker`, `kwin/`, `gnome/` | **NONE (0 allowed)** in production binaries/scripts (`ydotool` is live-test harness only) |
+| **Linux injection & synthetic input** | `ptrace`, `process_vm_readv`, `process_vm_writev`, `/dev/uinput`, `uinput`, `ydotool`, `xdotool`, `wtype`, `dotool`, `XTestFakeKeyEvent`, `XTestFakeButtonEvent`, `XTestFakeMotionEvent`, `libei`, `ei_device`, `zwp_virtual_keyboard`, `zwlr_virtual_pointer`, `org.freedesktop.portal.RemoteDesktop`, `LD_PRELOAD` | `omnitiler`, `tiler-broker`, `kwin/`, `gnome/` | **NONE (0 allowed)** in production binaries/scripts (`ydotool` is live-test harness only) |
 | **Thread attach & DLL-injecting hooks** | `AttachThreadInput`, `WH_CALLWNDPROC`, `WH_CALLWNDPROCRET`, `WH_GETMESSAGE`, `WH_CBT`, `WH_SHELL`, `WINEVENT_INCONTEXT` | `tiler-windows` | **NONE (0 allowed)** (`AttachThreadInput` deleted from `ffi/window.rs:71` in `D4.3`; `SetWinEventHook` uses `WINEVENT_OUTOFCONTEXT` only) |
 | **Low-level Win32 hook install** | `SetWindowsHookExW`, `SetWindowsHookExA` | `tiler-windows` | `crates/tiler-windows/src/ffi/llhook.rs` ONLY (`WH_KEYBOARD_LL` only; `SetWindowsHookExA` forbidden) |
-| **Private COM cloaking** | `IVirtualDesktopManagerInternal`, `IApplicationViewCollection`, `IApplicationView`, `SetCloak`, `DWMWA_CLOAK` with `DwmSetWindowAttribute` | `tiler-windows` | **NONE (0 allowed)** (`ffi/cloak.rs` deleted in `D4.3`; read-only `DwmGetWindowAttribute(DWMWA_CLOAKED)` stays allowed) |
+| **Private COM cloaking & DWM writes** | `IVirtualDesktopManagerInternal`, `IApplicationViewCollection`, `IApplicationView`, `SetCloak`, `DwmSetWindowAttribute` | `tiler-windows` | **NONE (0 allowed)** (`ffi/cloak.rs` deleted in `D4.3`; all `DwmSetWindowAttribute` calls rejected per `docs/decisions/gaming.md:18`; read-only `DwmGetWindowAttribute(DWMWA_CLOAKED)` stays allowed) |
 | **Windows synthetic input (`D4.1`)** | `SendInput`, `keybd_event`, `mouse_event` | `tiler-windows` | `SendInput` in `crates/tiler-windows/src/ffi/input.rs` ONLY, called strictly from `snapkey` `0xE8` Win-up release mask after an explicitly consumed `Win` chord (`keybd_event`/`mouse_event` forbidden; `prime_foreground_key` eliminated with zero synthetic retry on `SetForegroundWindow` failure per User 2026-12-04; test mouse helper gated `#[cfg(test)]`) |
 | **Windows process handles** | `OpenProcess`, `PROCESS_SYNCHRONIZE`, `PROCESS_TERMINATE` | `tiler-windows` | `OpenProcess` only in `crates/tiler-windows/src/ffi/process.rs`; foreign opens strictly `PROCESS_QUERY_LIMITED_INFORMATION`. `PROCESS_SYNCHRONIZE` and `PROCESS_TERMINATE` only in constant `OpenProcess` arguments in `open_own_lifecycle`, after verifying the same executable, same user SID, same session, medium integrity, and exact creation key on a query-limited handle held across the privileged open. |
-| **macOS synthetic events & focus** | `CGEvent::post`, `CGEventPost`, `CGEventPostToPid`, `SLPSPostEventRecordTo` | `tiler-macos` | `CGEvent::post` in `crates/tiler-macos/src/space_switch_edges.rs` ONLY (Dock Space swipe & drag-transfer fallback per `docs/decisions/gaming.md`); `SLPSPostEventRecordTo` in `crates/tiler-macos/src/ffi.rs` ONLY (explicit window focus raise); `CGEventPostToPid` forbidden |
+| **macOS synthetic events & focus** | `CGEvent::post`, `CGEvent::post_to_pid`, `CGEvent::post_to_psn`, `CGEvent::tap_post_event`, `CGEventPost`, `CGEventPostToPid`, `CGEventPostToPSN`, `CGEventTapPostEvent`, `AXUIElementPostKeyboardEvent`, `SLPSPostEventRecordTo` | `tiler-macos` | `CGEvent::post` in `crates/tiler-macos/src/space_switch_edges.rs` ONLY (Dock Space swipe & drag-transfer fallback per `docs/decisions/gaming.md`); `SLPSPostEventRecordTo` narrowed to its dedicated focus-raise wrapper once `D3.4` splits `ffi/`; all other postings forbidden |
 | **GNOME direct-scanout killer** | `disable_unredirect_for_display`, `disable_unredirect` | `gnome/src/` | **NONE (0 allowed)** |
 
 ### 2.2 Part G1-B: Dynamic Runtime Anti-Cheat Verification (30 s Game + 1000 Hz Sweep)
@@ -126,14 +130,18 @@ chords pressed):
     the kernel audit trace, while `omnitiler.exe` runs at ordinary medium
     integrity):
     ```powershell
-    # 1. Start kernel OpenProcess audit session before the 30 s play window
-    logman create trace omnitiler_ac -p Microsoft-Windows-Kernel-Audit-API-Calls 0xFFFFFFFFFFFFFFFF 5 -o "$env:TEMP\omnitiler_ac.etl" -ets
+    # 0. Resolve target PIDs before the 30 s play window (shipping binary: omnitiler.exe)
+    $omnitilerPid = (Get-Process -Name omnitiler).Id
+    $gamePid = (Get-Process -Name REPLACE_WITH_GAME_PROCESS).Id
+    # 1. Start kernel OpenProcess audit session (keyword 0x10 narrows to OpenProcess)
+    logman create trace omnitiler_ac -p Microsoft-Windows-Kernel-Audit-API-Calls 0x10 4 -o "$env:TEMP\omnitiler_ac.etl" -ets
     # 2. Play 30 s (10 s idle + 10 s 1000 Hz mouse sweep + 10 s rapid WASD, no OmniTiler chords)
-    # 3. Stop trace and filter Event ID 5 (OpenProcess) where CallerPID == omnitiler PID and TargetPID == game PID
+    # 3. Stop trace, filter Event ID 5 (OpenProcess), and clean up temporary .etl
     logman stop omnitiler_ac -ets
     Get-WinEvent -Path "$env:TEMP\omnitiler_ac.etl" -Oldest |
       Where-Object { $_.Id -eq 5 -and $_.Properties[0].Value -eq $gamePid -and $_.ProcessId -eq $omnitilerPid } |
       Measure-Object
+    Remove-Item -Force "$env:TEMP\omnitiler_ac.etl"
     ```
   - Optional user-owned supplement: Sysinternals Process Monitor (`Procmon64.exe`)
     filtered to `Process Name is omnitiler.exe` and `Operation is Process Open`
@@ -142,8 +150,9 @@ chords pressed):
     Approved Decision `GD.2`).
   - **Pass**: `Count == 0` `OpenProcess` calls targeting `$gamePid` during the
     30 s steady-state/sweep window; `omnitiler` `--trace` diagnostic pass shows
-    `mask_send_count == 0`, `prime_foreground_key == 0`, and `0` writes to game
-    HWND.
+    `snap-callback` `mask_sends == 0`, `dropped == 0`, `cb_outbox_dropped == 0`,
+    and `0` writes to game HWND (also verify `Win+G`/`F11` Xbox containment
+    behavior per `docs/decisions/gaming.md:30`).
 - **macOS 15+ (`arm64`)**:
   - Confirm SIP and Gatekeeper enabled:
     ```zsh
@@ -179,8 +188,8 @@ Run on every platform with **two** subjects:
 2. **1 real 3D game per OS** (user-run unscoped physical session), covering
    **both** **Borderless Windowed Fullscreen** and **Exclusive / Native
    Fullscreen** (on macOS: both borderless `AXFullScreen == false` covering
-   `full_rect` on a `User` Space AND native fullscreen Space
-   `AXFullScreen == true`).
+   `full_rect` with caption-button absence per [macos.md](../decisions/macos.md#borderless-fullscreen-detection)
+   on a `User` Space AND native fullscreen Space `AXFullScreen == true`).
 
 ### Step-by-Step Acceptance Checklist (Run for Both Fullscreen Modes)
 
@@ -243,10 +252,10 @@ regressions are fixed:
 
 | Platform | Prerequisites That Must Land Before Leg G3 Measurement |
 | --- | --- |
-| **KDE Plasma** | Wave 0: `ActiveWindowBorderEffect::onMouseChanged` early return (`activewindowborder.cpp`), cached accent in `updateBorder`, remove empty `paintScreen()` override. Wave 1/2B: `tiler-broker` 0 steady-state D-Bus auth RTTs; remove local pre-core shortcut drops (`world-shortcuts.ts`). |
+| **KDE Plasma** | Already landed: `ActiveWindowBorderEffect::onMouseChanged` early return, cached accent, `paintScreen()` removed, `isActive()` / `blocksDirectScanout()` returning `false`. Remaining Wave 2B (`J1`): remove 1 Hz `TRAY_HEARTBEAT_MS` timer + live `GetNameOwner` calls in `tray_endpoint.rs` + 1 Hz `kwinrc` polling; cache `org.kde.KWin` owner off compositor thread in `presentationfacts.cpp` / `gesturefacts.cpp`; detach `cursorPosChanged` during fullscreen; remove local pre-core shortcut drops (`world-shortcuts.ts`). |
 | **GNOME 48+** | Wave 3 M1-M3: strict `.hide()` (`visible = false`, never `opacity = 0`) on all `St.Widget` overlays during fullscreen/Overview; zero `disable_unredirect_for_display`; zero stage motion listener when `focusFollowsCursor` off (and fullscreen output short-circuit when on); `nonOverlayPager: true`. |
-| **Windows 11** | Wave 0: stop `WM_INPUT` (`RIDEV_INPUTSINK`) 1000 Hz owner-thread wakes (`ffi/tray.rs`) and gate `sync_taskbar_pager` (`SHAppBarMessage` + `OpenProcess`) on actual foreground/taskbar/topology change; skip `EVENT_OBJECT_LOCATIONCHANGE` `snapshot_delivery` when `--trace` is off; reconcile `SendInput(0xE8)` per `D4.1`. Wave 2C: remove pre-core fullscreen shortcut drops (`run_loop_tick.rs`); delete `ffi/cloak.rs` and `AttachThreadInput` (`D4.3`). |
-| **macOS 15+** | Wave 0: borderless-fullscreen game detection/protection (`native_facts.rs` / `world_builder.rs`); `CFRunLoop::run_in_mode(..., true)` + self-pipe wake fixing 25-50 Hz idle polling (`ffi.rs`); suspend 1.0 s `SCOPED_BACKSTOP_INTERVAL` during fullscreen. Wave 2D: fix P1 Mission Control black main display and enable targeted Dock swipe (`D3.2`). |
+| **Windows 11** | Wave 0/2C: `FfcWakeFilter` recoupling fix (`raw_input.rs`); `SWP_ASYNCWINDOWPOS` (`D4.2`); remove pre-core fullscreen shortcut drops (`run_loop_tick.rs`); delete `ffi/cloak.rs` and `AttachThreadInput` (`D4.3`); migrate `log_sink.rs` onto `tiler-log`; ship binary as `omnitiler.exe` (`P1`). |
+| **macOS 15+** | Wave 0/2D (`J1`, `L1`): park `cursor_observer.rs` indefinitely when FFC off or `game_paused == true`; replace 250 ms lock polling with event-driven session/lock notifications; drop residual idle wakeups from 17.4/s to `<= 2.0/s`; suspend 1.0 s `SCOPED_BACKSTOP_INTERVAL` during fullscreen; fix P1 Mission Control black main display and enable targeted Dock swipe (`D3.2`); ship binary as `omnitiler` (`P1`). |
 
 ### 4.2 Per-OS Tooling & Repeatable Commands
 
@@ -257,18 +266,22 @@ on Windows/macOS and host Linux gaming tools; see Approved Decision `GD.2`).
 
 - **Frame-time CSV** (A1, B1, A2, B2):
   - *Primary (approved `GD.2`, listed in [docs/windows-dev-environment.md](../windows-dev-environment.md))*:
-    Intel PresentMon CLI:
+    Intel PresentMon v2+ CLI (run from an elevated PowerShell 7 prompt):
     ```powershell
     PresentMon.exe --process_name Game.exe --output_file run_B1.csv --timed 60 --terminate_after_timed --no_console_stats
     ```
-    Extract `MsBetweenPresents` median (p50), p99, `1000 / p99` (1%-low FPS
-    check), max spike count, and confirm `PresentMode` stays
-    `Hardware: Independent Flip` / `Hardware Composed: Independent Flip` in
-    `B1`/`B2` whenever it holds in `A1`/`A2`.
+    Extract `MsBetweenPresents` median (p50), p99, true **1%-low FPS**
+    (`1000 / mean(worst 1% of MsBetweenPresents)` - not `1000 / p99`), max spike
+    count, and confirm `PresentMode` stays `Hardware: Independent Flip` /
+    `Hardware Composed: Independent Flip` in `B1`/`B2` whenever it holds in
+    `A1`/`A2`.
   - *Zero-install inbox fallback*: Game built-in benchmark CSV/summary (if
     supported).
 - **OmniTiler CPU% & context switches** (zero-install inbox PowerShell 7, run
-  concurrently with each `B1`/`B2` 60 s window):
+  concurrently with each `B1`/`B2` 60 s window; note `Context Switches/sec`
+  aggregates voluntary + involuntary switches across all threads, so if
+  `omnitiler-input` inflates the sum during WASD, verify owner-thread switches
+  separately via `--trace` or WPR):
   ```powershell
   $p = Get-Process -Name omnitiler
   $t0 = $p.TotalProcessorTime.TotalMilliseconds
@@ -283,8 +296,9 @@ on Windows/macOS and host Linux gaming tools; see Approved Decision `GD.2`).
   ```
 - **Hook callback p99 latency** (separate 15 s diagnostic pass with `--trace`
   ON during 10 s rapid WASD, never combined with A/B/A/B frame-time runs):
-  inspect `snap-callback` summary in `%LOCALAPPDATA%\omnitiler\session-1\` for
-  `p99_us`, `max_us`, `drops == 0`, and `mask_send_count == 0`.
+  inspect `snap-callback` JSON in `%LOCALAPPDATA%\omnitiler\session-1\` for
+  `max_duration_us <= 500`, `dropped == 0`, `cb_outbox_dropped == 0`,
+  `mask_sends == 0`, and compute `p99_us <= 50` from `entries[].duration_us`.
 
 #### KDE Plasma (Wayland, KWin 6.6+, `34 M`)
 
@@ -300,9 +314,11 @@ on Windows/macOS and host Linux gaming tools; see Approved Decision `GD.2`).
   Linux `/proc`, sampled across the 60 s window):
   ```sh
   # Resolve KWin PID via D-Bus per docs/live-kwin-testing.md:
-  # KWIN_OWNER=$(busctl --user get-property org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ... or gdbus)
+  # KWIN_OWNER=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.kde.KWin | awk '{print $2}' | tr -d '"')
+  # KWIN_PID=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s "$KWIN_OWNER" | awk '{print $2}')
   # Sample /proc/$PID/stat (utime=field 14, stime=field 15, CLK_TCK=$(getconf CLK_TCK))
-  # and /proc/$PID/status (voluntary_ctxt_switches) at t=0s, t=25s, t=35s, t=45s, t=60s.
+  # and sum voluntary_ctxt_switches across ALL threads (/proc/$PID/task/*/status,
+  # NOT only main-thread /proc/$PID/status) at t=0s, t=25s, t=35s, t=45s, t=60s.
   ```
   Compute:
   - `cpu_pct_1core = ((u1+s1) - (u0+s0)) / (CLK_TCK * 60.0) * 100.0` for both
@@ -311,23 +327,24 @@ on Windows/macOS and host Linux gaming tools; see Approved Decision `GD.2`).
     and `sweep_wakeups_per_s = (vcsw_35 - vcsw_25) / 10.0` for `omnitiler`.
 - **Direct scanout proof (separate 10 s non-benchmarked pass)**:
   Verify direct scanout engages on the fullscreen game in both `A` and `B` via
-  KWin Debug Console (`qdbus6 org.kde.KWin /KWin showDebugConsole` ->
-  Compositing / Output direct-scanout indicator) or a short 10 s
-  `QT_LOGGING_RULES="kwin_wayland_drm.debug=true"` journal capture confirming
-  no scanout fallback is triggered when OmniTiler is enabled.
+  a short 10 s `QT_LOGGING_RULES="kwin_wayland_drm.debug=true"` journal capture
+  confirming no scanout fallback is triggered when OmniTiler is enabled (avoid
+  opening `showDebugConsole` on single-monitor hosts, as the debug window itself
+  can inhibit direct scanout).
 
 #### GNOME (48+ Wayland, `34 M`)
 
 - **Frame-time CSV** (A1, B1, A2, B2): Same MangoHud `no_display` CSV route (or
   game built-in benchmark CSV) as KDE.
 - **OmniTiler & `gnome-shell` CPU% + wakeups** (zero-install Linux `/proc`):
-  Same `/proc/<pid>/stat` and `/proc/<pid>/status` (`voluntary_ctxt_switches`)
-  sampling at `t=0, 25, 35, 45, 60 s` for `omnitiler` and `gnome-shell`.
+  Same `/proc/<pid>/stat` and all-thread `/proc/<pid>/task/*/status`
+  (`voluntary_ctxt_switches` sum) sampling at `t=0, 25, 35, 45, 60 s` for
+  `omnitiler` and `gnome-shell`.
 - **Mutter direct scanout (`unredirect`) proof (separate 10 s non-benchmarked
   pass)**:
-  Run the session (or dedicated GNOME Wayland test pass) with
-  `MUTTER_DEBUG=kms` and inspect user journal during fullscreen game play with
-  OmniTiler enabled:
+  Start a dedicated GNOME Wayland test session with `MUTTER_DEBUG=kms` exported
+  before `gnome-shell` starts (cannot be toggled live on a running session) and
+  inspect user journal during fullscreen game play with OmniTiler enabled:
   ```sh
   journalctl --user -u org.gnome.Shell@wayland.service --since "30 seconds ago" | grep -E "scanout|unredirect|direct"
   ```
@@ -339,26 +356,29 @@ on Windows/macOS and host Linux gaming tools; see Approved Decision `GD.2`).
 
 Run G3 for **native fullscreen Space** (`AXFullScreen == true`) and verify CPU +
 wakeups in **borderless fullscreen** (`AXFullScreen == false` covering
-`full_rect`) as well. Commands are copy-pasteable in plain `zsh` with literal
-placeholders (per [docs/live-macos-testing.md](../live-macos-testing.md#user-run-physical-checks)).
+`full_rect` with caption-button absence per [macos.md](../decisions/macos.md#borderless-fullscreen-detection))
+as well. Commands are copy-pasteable in plain `zsh` with literal placeholders
+(per [docs/live-macos-testing.md](../live-macos-testing.md#user-run-physical-checks)).
 
-- **Frame-time capture** (zero-install inbox Metal Performance HUD or game
-  built-in benchmark):
-  - Launch Metal game with `MTL_HUD_ENABLED=1` and
-    `MTL_HUD_LOGGING_ENABLED=1` identically in `A1`, `B1`, `A2`, `B2` (or omit
-    `MTL_HUD_ENABLED` when using the game's built-in CSV benchmark so zero HUD
-    draws in either arm). Collect `com.apple.MetalPerformanceHUD` log stream
-    samples (`log stream --predicate 'subsystem == "com.apple.MetalPerformanceHUD"'`)
-    or benchmark CSV.
-- **OmniTiler CPU% & idle wakeups** (zero-install inbox `top`, run concurrently
-  with `B1` and `B2`):
+- **Frame-time capture**:
+  - *Primary*: Use a 3D game/benchmark with a per-frame CSV output (zero HUD
+    overlay drawn) so p50, p99, true 1%-low FPS, and `> 2x p50` spike counts are
+    computed directly from per-frame durations across `A1`, `B1`, `A2`, `B2`.
+  - *Secondary (sanity-only, not sufficient alone for p99/spike gates)*:
+    `MTL_HUD_ENABLED=1 MTL_HUD_LOGGING_ENABLED=1` draws an overlay HUD and logs
+    ~1 Hz aggregate summaries (`com.apple.MetalPerformanceHUD`), not per-frame
+    timestamps.
+- **OmniTiler CPU% & idle wakeups** (zero-install inbox `top -d` delta mode, run
+  concurrently with `B1` and `B2`):
   ```zsh
-  top -l 62 -s 1 -pid REPLACE_WITH_OMNITILER_PID -stats pid,command,cpu,idlew,csw
+  top -d -l 62 -s 1 -pid REPLACE_WITH_OMNITILER_PID -stats pid,command,cpu,idlew,csw
   ```
   Discard the first 2 samples (initial `top` delta), then compute:
   - Mean `cpu` across the 60 samples (`<= 0.5%`).
   - Mean `idlew`/sec across samples `1..25` and `46..60` (`<= 2.0 / s`), and
-    across samples `26..35` during the 1000 Hz mouse sweep (`<= 5.0 / s`).
+    across samples `26..35` during the 1000 Hz mouse sweep (`<= 5.0 / s`). Also
+    cross-check `proc_pid_rusage` interrupt wakeups (which expose adapter wakes
+    that `top idlew` can hide, see [macos-idle-wakeups.md](macos-idle-wakeups.md)).
 - Optional user-only corroboration (never agent-run):
   `sudo powermetrics --samplers tasks --show-process-energy --pid REPLACE_WITH_OMNITILER_PID -i 1000 -n 60`.
 
@@ -379,9 +399,13 @@ default settings):
        zero lost hook/tap/D-Bus registration).
      - Fullscreen game remains untouched (not tiled, not resized, zero border,
        underlay, drag preview, or panel overlay leak).
-     - Pressing an explicit OmniTiler chord (`Meta+2` -> `Meta+1`) switches
-       away cleanly and returns to the game on the first press without
-       restarting OmniTiler.
+     - Pressing an explicit OmniTiler chord (`Meta+2` -> `Meta+1`, or `Ctrl+2`
+       -> `Ctrl+1` on macOS default) switches away cleanly and returns to the
+       game on the first press without restarting OmniTiler (verifying macOS
+       `CGEventTap` and Windows `WH_KEYBOARD_LL` post-wake recovery; if the
+       game itself exits fullscreen on OS suspend identically without
+       OmniTiler, verify OmniTiler leaves it untouched and re-entering
+       fullscreen stays clean).
      - Ordinary tiled windows remain intact and responsive.
 3. **G4.2 Display Hotplug / Output Churn** (on multi-monitor host, or single
    output disconnect/reconnect where supported):

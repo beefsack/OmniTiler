@@ -29,7 +29,7 @@ DX12, Metal, OpenGL, and `naga` shader compilation, avoiding GPU driver/VM/RDP
 failure modes, and keeping software rendering identical across all 4 OSes:
 
 ```toml
-# crates/omnitiler-settings/Cargo.toml
+# crates/tiler-settings-ui/Cargo.toml (binary: omnitiler-settings)
 [dependencies]
 iced = { version = "0.14", default-features = false, features = [
     "tiny-skia",
@@ -66,7 +66,8 @@ Feature rationale:
   Matches `crates/omnitiler/Cargo.toml` (`zbus` with `async-io` + `blocking-api`,
   zero `tokio`).
 - **`canvas`**: Powers the live Active Border / Group Underlay mini-preview on
-  the Appearance page and the compact HSV color picker swatch.
+  the Appearance page (color selection uses simple hex input + RGBA sliders +
+  curated swatches rather than a custom HSV canvas wheel, per `S4`).
 - **`wayland-dlopen`** + **`wayland-decorations`** + **`x11`** (Linux):
   Dynamically loads Wayland libraries via `dlopen` (matching the existing
   `tiler-live-fixture` dynamic-loading pattern in `devenv.nix`) and supports
@@ -98,7 +99,7 @@ Feature rationale:
     `scripts/third-party-notices.sh` (`cargo-about`) to include
     `omnitiler-settings`. See Approved Decision `DB.1`.
 - **`#![forbid(unsafe_code)]` enforcement**:
-  - Both `crates/tiler-settings/` and `crates/omnitiler-settings/` inherit
+  - Both `crates/tiler-settings/` and `crates/tiler-settings-ui/` inherit
     `[lints] workspace = true` (`unsafe_code = "forbid"`).
   - Neither crate contains any `unsafe` block. Platform backends rely solely on
     safe external crates (`zbus`, `mundy`, `serde`, `windows` safe WinRT/Registry
@@ -140,22 +141,22 @@ crates/tiler-core/          (0 deps, #![forbid(unsafe_code)])
   |- shortcuts.rs           (ActionId, Chord, ShortcutProfile, ConflictMode, resolution)
 
 crates/tiler-settings/      (non-GUI domain/persistence/IPC, #![forbid(unsafe_code)])
-  |- schema_v2.rs           (unified JSON v2 schema, Windows v1 & macOS DevSettings migration)
-  |- storage.rs             (atomic temp-write + rename, revisioning, corrupt backup/reset)
-  |- host_backend.rs        (SettingsHostBackend, ShortcutHostBackend, CapturePauseClient traits)
-  |- descriptors.rs         (PlatformSettingsSection, PlatformFieldDescriptor, HealthCheckItem)
-  |- update_check.rs        (D7.4 opt-out passive daily GitHub Releases check, Win/macOS only)
+  |- schema_v2.rs           (unified typed settings model & JSON v2 schema, Windows v1 & macOS DevSettings migration)
+  |- storage.rs             (atomic temp-write + rename, optimistic expected_revision, corrupt & valid backup/reset)
+  |- host_backend.rs        (SettingsHostBackend, ShortcutHostBackend, DaemonControlClient, CapturePauseClient, descriptors)
+  |- preimage_ledger.rs     (shared ShortcutPreimageLedger: chord-level stripping, first-touch original, conditional restore)
+  |- update_check.rs        (D7.4 opt-out passive daily GitHub Releases check, Win/macOS feature-gated)
   |- backend/
-       |- linux_kde.rs      (zbus KGlobalAccel reconciler D6.4, kwinrc INI, KWin reconfigure, broker IPC)
-       |- linux_gnome.rs    (gsettings CLI, NativePreimageStore, broker IPC)
+       |- linux_kde.rs      (zbus KGlobalAccel reconciler D6.4 + ShortcutPreimageLedger, direct kwinrc INI read, kwriteconfig6 write, dual KWin/Effects reconfigure, broker IPC)
+       |- linux_gnome.rs    (gsettings CLI with --schemadir resolution, ShortcutPreimageLedger, broker IPC)
        |- windows.rs        (JSON v2, control named pipe, HKCU Run, positive-only Xbox status)
-       |- macos.rs          (JSON v2, control Unix socket, DesktopPreimageFile, SMAppService, probes)
+       |- macos.rs          (JSON v2, control Unix socket, DesktopPreimageFile -> ShortcutPreimageLedger, SMAppService, probes)
 
-crates/omnitiler-settings/  (standalone iced GUI binary, #![forbid(unsafe_code)])
+crates/tiler-settings-ui/   (standalone iced GUI binary `omnitiler-settings`, #![forbid(unsafe_code)])
   |- main.rs                (CLI --page routing, single-instance handoff, iced::application)
-  |- state.rs               (AppState, Message, debounced save & staged host-apply machine)
-  |- theme.rs               (mundy light/dark + accent -> iced::Theme::custom + WCAG tokens)
-  |- recorder.rs            (CapturePauseLease lifecycle + iced KeyPressed -> tiler-core Chord)
+  |- state.rs               (AppState, Message, debounced save & type-separated staged host-apply machine)
+  |- theme.rs               (iced built-in linux-theme-detection + WinRT/AppKit accent -> iced::Theme::custom + WCAG tokens)
+  |- recorder.rs            (CapturePauseLease lifecycle + IME-disabled iced KeyPressed -> tiler-core Chord)
   |- pages/                 (6 shared pages: tiling, workspaces, appearance, keybindings, apps, system)
 ```
 
@@ -164,9 +165,10 @@ Architectural invariants:
 2. `crates/tiler-settings/` owns all persistence, migrations, IPC, shortcut
    conflict probing, preimage management, and unit/contract tests -- runnable
    headlessly in CI with zero GUI/display server.
-3. `crates/omnitiler-settings/` contains zero `#[cfg(target_os = ...)]` branches
+3. `crates/tiler-settings-ui/` contains zero `#[cfg(target_os = ...)]` branches
    in its page views; all OS-specific controls, labels, warnings, and actions
-   arrive strictly through `SettingsHostBackend` and `ShortcutHostBackend`.
+   arrive strictly through `SettingsHostBackend`, `ShortcutHostBackend`, and
+   `DaemonControlClient`.
 
 ---
 
@@ -207,10 +209,10 @@ Every control falls into one of two unambiguous persistence lanes:
 
 | Platform | Settings Store & Atomic Write | Live-Apply Wake Path | Control / Health / Pause IPC | Host Mutation & Preimage | Thin Native Host Shim |
 | --- | --- | --- | --- | --- | --- |
-| **KDE Plasma** | `$XDG_CONFIG_HOME/kwinrc` `[Script-omnitiler-kwin]` (atomic temp+rename INI section update preserving unrelated KWin groups; `kwriteconfig6` fallback if INI parse fails) | `zbus` no-reply D-Bus `org.kde.KWin /KWin reconfigure` (reusing `crates/omnitiler/src/tray.rs:277-320`) | Session D-Bus `com.omnitiler.Planner` (`/com/omnitiler/Planner`, `com.omnitiler.Planner1`) via `zbus` | `zbus` `org.kde.KGlobalAccel` (`D6.4`) + `$XDG_CONFIG_HOME/omnitiler/kde-shortcut-preimage.json`; `kwinrc [Windows]` ElectricBorder Fix/Restore | ~80-LOC C++ `KCModule` status/launcher (replaces ~3,500 LOC Qt KCM + ~1,629 LOC exporter + ~5,952 LOC C++ reconciler); tray `Settings` spawns `omnitiler-settings` directly |
-| **GNOME** | GSettings schema `org.gnome.shell.extensions.omnitiler` via `gsettings` CLI subprocesses (zero C `libgio` link in `omnitiler-settings`) | GSettings `changed::*` signals received natively by the GNOME extension | Same session D-Bus `com.omnitiler.Planner1` broker (`D5.1`) via `zbus` | `$XDG_CONFIG_HOME/omnitiler/gnome-shortcut-preimage.json` (`NativePreimageStore`) BEFORE writing Mutter/Shell GSettings; auto-restored on extension `disable()` when `!isLocked` | ~150-LOC GTK4/Adwaita `prefs.js` (daemon status, 3 quick prefs: Gaps/Border/Workspace Mode, and `"Open Full OmniTiler Settings"` button for clean EGO review); top-bar menu spawns `omnitiler-settings` |
-| **Windows** | `%LOCALAPPDATA%\omnitiler\settings.json` unified JSON v2 (atomic `.tmp` + replace, `revision` monotonic increment, automatic v1 migration, corrupt-file `.corrupt.<ts>.bak` recovery) | Existing `FindFirstChangeNotificationW` directory watch (`run_loop.rs:768`) + `SettingsReload` nudge over control pipe | Owner-restricted named pipe `\\.\pipe\omnitiler-control-<sid>` (user-SID DACL, JSON-lines) | `WH_KEYBOARD_LL` is non-destructive (0 registry shortcut writes); session-only `SPI_SETWINARRANGING` preimage for Mouse Snap; `HKCU\...\Run` autostart toggle; read-only positive-only Xbox/Game Bar status; Inno `[UninstallRun]` calls `omnitiler restore --all` | Tray `Settings` / conflict row spawns `omnitiler-settings.exe` (deletes ~4,000 LOC raw Win32 `settings_ui/` + `ffi/settings_*.rs`) |
-| **macOS** | `~/Library/Application Support/OmniTiler/settings.json` unified JSON v2 (same schema as Windows; auto-migrates legacy `DevSettings` with `.v1.bak` backup) | `SettingsReload` over control Unix socket wakes daemon immediately (replaces startup-only load) | Owner-only (`0600`) Unix socket `~/Library/Caches/com.omnitiler.macos/control.sock` (`LOCAL_PEERCRED` same-UID check, JSON-lines) | `CGEventTap` is non-destructive (0 plist writes); SkyLight Desktop-N SPI backed by `DesktopPreimageFile` v1 (`desktop_shortcuts.rs`); `SMAppService.mainApp` autostart toggle; read-only TCC / Spaces / `mru-spaces` / Stage Manager probes | Menu-bar indicator `Settings...` (`Cmd+,`) spawns `OmniTiler.app/Contents/MacOS/omnitiler-settings` |
+| **KDE Plasma** | `$XDG_CONFIG_HOME/kwinrc` (`[Script-omnitiler-kwin]` + `[Effect-omnitiler-active-border]`): direct safe-Rust INI reads, decimal `QColor` `r,g,b[,a]` encoding, `kwriteconfig6` writes preserving `KConfig` locking (`S2`) | Dual `zbus` no-reply D-Bus: `org.kde.KWin /KWin reconfigure` + `org.kde.kwin.Effects /Effects reconfigureEffect("omnitiler-active-border")` (`S2`) | Session D-Bus `com.omnitiler.Planner` (`/com/omnitiler/Planner`, `com.omnitiler.Planner1`) via `zbus` (`DaemonControlClient`, `S1`) | `zbus` `org.kde.KGlobalAccel` (`D6.4`) + shared `ShortcutPreimageLedger` (`G2`, minimal chord-level stripping, exact preimages for KGlobalAccel & `kwinrc [Windows]` ElectricBorders) | ~80-LOC C++ `KCModule` status/launcher (replaces ~3,500 LOC Qt KCM + ~1,684 LOC exporter [replaced by ~80-LOC offline drift test for `main.xml`/`activeborderconfig.kcfg`] + ~5,952 LOC C++ reconciler); tray `Settings` spawns `omnitiler-settings` directly |
+| **GNOME** | GSettings schema `org.gnome.shell.extensions.omnitiler` as single source of truth via `gsettings` CLI with `--schemadir` resolution (`OMNITILER_GNOME_SCHEMADIR` -> `$XDG_DATA_HOME/...` -> `/usr/share/...` -> system default; `G3`; zero C `libgio` link in `omnitiler-settings`) | GSettings `changed::*` signals received natively by the GNOME extension | Same session D-Bus `com.omnitiler.Planner1` broker (`D5.1`, `DaemonControlClient`, `S1`) via `zbus` | Shared `ShortcutPreimageLedger` (`$XDG_CONFIG_HOME/omnitiler/gnome-shortcut-preimage.json`, `G2`, distinct from `tiler-broker`'s `$XDG_RUNTIME_DIR` per-window `native_preimage_store.rs`) BEFORE writing Mutter/Shell GSettings; restored on non-lock `extension.disable()` via broker `RestoreShortcutPreimage` RPC (zero foreign GSettings writes in TS) | ~150-LOC GTK4/Adwaita `prefs.js` (daemon status, 3 quick prefs: Gaps/Border/Workspace Mode, and `"Open Full OmniTiler Settings"` button via `Gio.DesktopAppInfo` for clean EGO review); top-bar menu spawns `omnitiler-settings` |
+| **Windows** | `%LOCALAPPDATA%\omnitiler\settings.json` unified JSON v2 (atomic `.tmp` + replace, optimistic `expected_revision`, automatic v1 migration, corrupt & valid backup-and-reset) | Existing `FindFirstChangeNotificationW` directory watch (`run_loop.rs:768`) + `NotifySettingsChanged` nudge over control pipe (`S1`) | Owner-restricted named pipe `\\.\pipe\omnitiler-control-<sid>` (user-SID DACL, versioned JSON-lines `DaemonControlClient`, `S1`) | `WH_KEYBOARD_LL` is non-destructive (0 registry shortcut writes); session-only `SPI_SETWINARRANGING` preimage coupled in `session-<N>/ledger.json`; `HKCU\...\Run` autostart toggle; read-only positive-only Xbox/Game Bar status; Inno `[UninstallRun]` calls `omnitiler restore --all` | Tray `Settings` / conflict row spawns `omnitiler-settings.exe` (deletes ~12,550 LOC legacy Win32 `settings_ui/`, `ffi/settings_*.rs`, and v1 `settings/`) |
+| **macOS** | `~/Library/Application Support/OmniTiler/settings.json` unified JSON v2 (same schema as Windows; auto-migrates legacy `DevSettings` with `.v1.bak` backup, optimistic `expected_revision`) | `NotifySettingsChanged` over control Unix socket wakes daemon immediately (replaces startup-only load, `S1`) | Owner-only (`0600`) Unix socket `~/Library/Caches/com.omnitiler.macos/control.sock` (`LOCAL_PEERCRED` same-UID check, versioned JSON-lines `DaemonControlClient`, `S1`) | `CGEventTap` is non-destructive (0 plist writes); SkyLight Desktop-N SPI backed by `DesktopPreimageFile` v1 (`desktop_shortcuts.rs`, migrating onto shared `ShortcutPreimageLedger` `G2`); `SMAppService.mainApp` autostart toggle; read-only TCC / Spaces / `mru-spaces` / Stage Manager probes | Menu-bar indicator `Settings...` (`Cmd+,`) spawns `OmniTiler.app/Contents/MacOS/omnitiler-settings` |
 
 #### JSON v2 library scope (Wave 1)
 
@@ -259,14 +261,16 @@ remain Wave 2. KDE and GNOME do not adopt JSON v2.
   `settings.json.corrupt.<ts>.bak` before publishing defaults. Unsupported
   versions are not corruption and are not reset.
 
-### 2.3 Control IPC Wire Messages (Broker D-Bus & Local Socket/Pipe)
+### 2.3 Control IPC Wire Messages (`DaemonControlClient`, `S1`)
 
-All four platforms expose the same 4 logical control operations between
-`omnitiler-settings` and the running daemon (over `com.omnitiler.Planner1` on
-KDE/GNOME, named pipe on Windows, and Unix socket on macOS):
+All four platforms implement ONE shared `DaemonControlClient` trait + versioned
+control-plane request/reply enum in `crates/tiler-settings/` (mapped to
+`com.omnitiler.Planner1` on KDE/GNOME, JSON-lines named pipe on Windows, and
+JSON-lines `control.sock` on macOS):
 
 1. **`GetHealthSnapshot() -> DaemonHealthSnapshot`**:
-   - Returns daemon running/version, active startup `workspace.mode`, live
+   - Returns daemon running/version, connected compositor/Shell version (for
+     GNOME 48+ floor checks), active startup `workspace.mode`, live
      compositor/hook/tap armed state, host-specific health flags (effect ABI,
      `PerOutputVirtualDesktops`, `workspaces-only-on-primary`, Xbox positive-only
      state, macOS TCC/Spaces/`mru-spaces`/Stage Manager/native-Spaces
@@ -276,15 +280,26 @@ KDE/GNOME, named pipe on Windows, and Unix socket on macOS):
      running"` health item, and allows full editing and saving.
 2. **`NotifySettingsChanged { revision: u64 }`**:
    - Tells the daemon to reload settings immediately (used on Windows/macOS;
-     KDE uses `org.kde.KWin /KWin reconfigure` and GNOME uses GSettings
-     `changed::*`).
-3. **`BeginCapturePause { client_pid: u32, lease_id: u64, ttl_ms: u32 } -> CapturePauseAck`**
-   and **`EndCapturePause { lease_id: u64 }`**:
+     KDE uses dual `/KWin reconfigure` + `/Effects reconfigureEffect` and GNOME
+     uses GSettings `changed::*`).
+3. **`BeginCapturePause { client_pid: u32, lease_id: u64, ttl_ms: u32 } -> CapturePauseAck`**,
+   **`RenewCapturePause { lease_id: u64, ttl_ms: u32 }`**, and
+   **`EndCapturePause { lease_id: u64 }`** (with typed `RecordedKeyEvent` relay
+   stream on Windows/macOS):
    - Fail-open chord-recording pause lease (detailed in Section 3).
-4. **`FocusExistingSettings { page: Option<SettingsPageId> }`**:
-   - Single-instance handoff when a second `omnitiler-settings` launch occurs
-     (e.g., clicking a conflict badge in the tray while Settings is already
-     open).
+4. **`SetLogLevel { level: "info" | "debug" }`** and
+   **`GetSanitizedWorldSummary() -> String`**:
+   - Live manual `Debug logging` toggle and 1-click Diagnostics export
+     ([observability-and-diagnostics.md](observability-and-diagnostics.md)).
+5. **`RestoreShortcutPreimage()` (GNOME Linux broker)**:
+   - Invoked by `extension.disable()` when `!Main.sessionMode.isLocked` to run
+     the shared Rust `ShortcutPreimageLedger` conditional restore with zero
+     foreign GSettings writes in GNOME TS (`G2`).
+
+Single-instance **`FocusExistingSettings { page: Option<SettingsPageId> }`**
+lives on `omnitiler-settings`'s own single-instance IPC channel (not the tiling
+daemon) so relaunching Settings focuses and routes even when the daemon is
+stopped.
 
 ### 2.4 Typed Host Injection Interface (`crates/tiler-settings/src/host_backend.rs`)
 
@@ -369,22 +384,33 @@ pub struct HealthCheckItem {
 pub trait SettingsHostBackend: Send + Sync {
     fn platform_name(&self) -> &'static str;
     fn load_portable(&self) -> Result<LoadedSettings, SettingsLoadError>;
-    fn save_portable(&self, draft: &PortableSettingsV2) -> Result<u64, SettingsBackendError>;
-    fn backup_and_reset_corrupt(&self) -> Result<LoadedSettings, SettingsBackendError>;
+    /// Saves ordinary OmniTiler settings only (separated from staged ShortcutSettings)
+    /// with optimistic concurrency (`expected_revision` rejects stale external edits, S1).
+    fn save_ordinary(&self, expected_revision: u64, draft: &OrdinarySettingsDraft) -> Result<u64, SettingsBackendError>;
+    /// Backs up the existing config (corrupt OR valid) before resetting to defaults (S1).
+    fn backup_and_reset(&self) -> Result<LoadedSettings, SettingsBackendError>;
     fn platform_sections(&self, page: SettingsPageId) -> Vec<PlatformSettingsSection>;
+    /// Non-host-mutating platform field setter only; host-mutating fields use plan/execute below.
     fn set_platform_field(&self, id: &str, value: PlatformFieldValue) -> Result<(), SettingsBackendError>;
+    fn plan_platform_field(&self, id: &str, value: PlatformFieldValue) -> Result<PlatformMutationPlan, SettingsBackendError>;
+    fn execute_platform_field(&self, plan: &PlatformMutationPlan) -> Result<String, SettingsBackendError>;
     fn run_platform_action(&self, action_id: &str) -> Result<String, SettingsBackendError>;
     fn health_items(&self) -> Vec<HealthCheckItem>;
     fn shortcuts(&self) -> &dyn ShortcutHostBackend;
-    fn capture_pause(&self) -> &dyn CapturePauseClient;
+    fn control(&self) -> &dyn DaemonControlClient;
+    fn first_run_completed(&self) -> Result<bool, SettingsBackendError>;
+    fn set_first_run_completed(&self, completed: bool) -> Result<(), SettingsBackendError>;
     fn update_check_supported(&self) -> bool; // true on Windows/macOS, false on Linux
+    fn update_check_enabled(&self) -> Result<bool, SettingsBackendError>;
+    fn set_update_check_enabled(&self, enabled: bool) -> Result<(), SettingsBackendError>;
+    fn subscribe_external_changes(&self) -> Option<ExternalChangeWatch>;
 }
 ```
 
-Wave 1 exposes this trait and its typed descriptors in
-[`tiler_settings::host_backend`](../../crates/tiler-settings/src/host_backend.rs).
-The shortcut preview/apply and capture-pause traits are interfaces only;
-adding implementations and the update-check operation is host/UI work.
+Wave 1 hardens this trait, `DaemonControlClient`, `ShortcutPreimageLedger`, and
+its typed descriptors in
+[`tiler_settings::host_backend`](../../crates/tiler-settings/src/host_backend.rs)
+(`S1`, `G2`); host backend implementations land in Wave 2 / Wave 3.
 
 Example placements via `platform_sections(page)`:
 - `Workspaces`: KDE `PerOutputVirtualDesktops` mismatch callout + `[Open Virtual
@@ -456,21 +482,23 @@ Five independent fail-open release triggers (zero-wedge guarantee):
 | Host | Why Simple Passthrough Is Not Enough | Concrete Capture Mechanism During Active Lease |
 | --- | --- | --- |
 | **KDE Plasma (Wayland)** | KWin/`kglobalacceld` grabs registered `Meta+*` shortcuts before Wayland clients see them. | The **broker** (`omnitiler`) calls `org.kde.KGlobalAccel /kglobalaccel blockGlobalShortcuts(true)` on `BeginCapturePause` and `blockGlobalShortcuts(false)` on release/crash/TTL. Holding the block in the broker (not directly in `omnitiler-settings`) guarantees `kglobalacceld` is unblocked even if `omnitiler-settings` is `SIGKILL`ed. `omnitiler-settings` receives normal `iced::keyboard::Event::KeyPressed` events directly. |
-| **GNOME (Wayland)** | Mutter's `Main.wm.addKeybinding` grabs OmniTiler chords before Wayland clients see them; Wayland `zwp_keyboard_shortcuts_inhibit_v1` triggers a jarring GNOME permission modal. | The **broker** emits `CapturePauseChanged(true)` to the GNOME extension, which temporarily calls `Main.wm.removeKeybinding` on OmniTiler's own actions and re-adds them on `CapturePauseChanged(false)`, broker disconnect, `disable()`, or 10 s TTL. Zero permission modals; `omnitiler-settings` receives `iced` `KeyPressed` directly. |
-| **Windows (`WH_KEYBOARD_LL`)** | Passing `Win+E` or `Win+Left` through to Windows Shell would open File Explorer or Snap the Settings window instead of recording the chord. | While the lease is active **and** `GetForegroundWindow()` belongs to `client_pid` (`omnitiler-settings.exe`), `WH_KEYBOARD_LL` runs in **Recorder-Capture Mode**: consumes any non-OS-locked chord (suppressing Explorer/Snap/Start menu via `vkE8`, never touching unshifted `Win+L` or `Ctrl+Alt+Del`) and streams one typed `RecordedKeyEvent { scan_code, vk_code, modifiers }` over the control pipe to `omnitiler-settings`. |
-| **macOS (`CGEventTap`)** | Passing `Ctrl+Left` / `Ctrl+1..9` through triggers Mission Control / Space switch instead of recording the chord. | While the lease is active **and** `frontmost_pid == client_pid`, `CGEventTap` runs in **Recorder-Capture Mode**: consumes non-system-abort modifier+key chords (never blocking `Escape` or `Cmd+Q`) and streams `RecordedKeyEvent { cg_keycode, flags, base_char }` over `control.sock` to `omnitiler-settings`. |
+| **GNOME (Wayland)** | Mutter's `Main.wm.addKeybinding` grabs OmniTiler chords before Wayland clients see them; Wayland `zwp_keyboard_shortcuts_inhibit_v1` triggers a jarring GNOME permission modal. | The **broker** emits `CapturePauseChanged(true)` to the GNOME extension, which temporarily calls `Main.wm.removeKeybinding` on OmniTiler's own actions and re-adds them on `CapturePauseChanged(false)`, broker disconnect, `disable()`, or 10 s TTL. Zero permission modals; `omnitiler-settings` receives `iced` `KeyPressed` directly. Stock Mutter grabs that remain enabled (e.g. `Super+Arrows`, `Super+1..9`) cannot reach `iced`, so inline `[Manual entry]` is surfaced alongside `[Record]` (`S4`). |
+| **Windows (`WH_KEYBOARD_LL`)** | Passing `Win+E` or `Win+Left` through to Windows Shell would open File Explorer or Snap the Settings window instead of recording the chord. | While the lease is active **and** `GetForegroundWindow()` belongs to `client_pid` (`omnitiler-settings.exe`), `WH_KEYBOARD_LL` runs in **Recorder-Capture Mode**: consumes any non-OS-locked chord (suppressing Explorer/Snap/Start menu via `vkE8`, never touching unshifted `Win+L` or `Ctrl+Alt+Del`) and streams one typed `RecordedKeyEvent { scan_code, vk_code, modifiers }` over the control pipe, translated via the foreground thread's active HKL (`MapVirtualKeyExW`/`ToUnicodeEx`) off-hook (`S4`). |
+| **macOS (`CGEventTap`)** | Passing `Ctrl+Left` / `Ctrl+1..9` through triggers Mission Control / Space switch instead of recording the chord. | While the lease is active **and** `frontmost_pid == client_pid`, `CGEventTap` runs in **Recorder-Capture Mode**: consumes non-system-abort modifier+key chords (never blocking `Escape` or `Cmd+Q`) and streams `RecordedKeyEvent { cg_keycode, flags, base_char }` over `control.sock` using the `TIS`/`UCKeyTranslate` table refreshed on `kTISNotifySelectedKeyboardInputSourceChanged` (`S4`). |
 
 **Universal Offline / OS-Grabbed Fallback**: When the daemon is stopped, or when
 a user wants to bind a chord held by the OS shell itself (e.g., GNOME Shell
-`Super+A` or Windows `Win+L` when opt-in is enabled), the inline recorder
-popover includes a compact `[Manual entry]` toggle (`[Primary] [Ctrl] [Alt]
-[Shift]` modifier chips + searchable `KeyCode` picker). Users are never blocked
-from entering any valid chord.
+`Super+Arrows` / `Super+A` or Windows `Win+L` when opt-in is enabled), the
+inline expandable recorder row includes a compact `[Manual entry]` toggle
+(`[Primary] [Ctrl] [Alt] [Shift]` modifier chips + searchable `KeyCode` picker,
+`S4`). Users are never blocked from entering any valid chord.
 
 ### 3.3 Exact `iced::keyboard::Event::KeyPressed` -> `tiler-core::shortcuts` Mapping
 
 `iced 0.14` delivers `keyboard::Event::KeyPressed { key, modified_key,
-physical_key, location, modifiers, text, repeat }`. The recorder ignores
+physical_key, location, modifiers, text, repeat }`. While recording is active,
+IME is explicitly disabled (`set_ime_allowed(false)`, `S4`) so dead keys and
+CJK/European preedit buffers do not swallow chord presses. The recorder ignores
 `repeat == true` and bare modifier presses (`Shift`, `Control`, `Alt`, `Super`),
 cancels on bare `Key::Named(Named::Escape)`, and maps into
 `tiler_core::shortcuts::{ModifierMask, KeyCode}` following Deep-Dive A's
@@ -506,15 +534,18 @@ Positional vs Mnemonic split (`shortcuts-catalog-and-profiles.md` Section 3.1):
    - Non-Latin layout fallback: if `key` is a non-ASCII letter (e.g., Cyrillic
      or Greek), fall back to `physical_key` `Code::KeyA..KeyZ` so bindings stay
      recordable and consistent with Windows/macOS non-Latin behavior.
-4. **Base punctuation (`key: keyboard::Key::Character(s)`)**:
+4. **Base punctuation (`key: keyboard::Key::Character(s)` with `physical_key` fallback, `S4`)**:
    - Match unmodified base punctuation (`-`, `=`, `[`, `]`, `;`, `'`, `` ` ``,
-     `\`, `,`, `.`, `/`) to `KeyCode::Minus..Slash`.
+     `\`, `,`, `.`, `/`) to `KeyCode::Minus..Slash`, falling back to
+     `physical_key` `Code::Minus..Slash` when a non-US layout requires `Shift`
+     or `AltGr` to produce those punctuation characters (e.g., QWERTZ/AZERTY).
 5. **Immediate validation & inline duplicate check**:
    - Enforce `Chord` invariant: at least one non-Shift modifier (`primary || ctrl
      || alt`) for non-function keys; otherwise show inline helper
      `"Add a modifier key (e.g., Super, Ctrl, or Alt) to avoid blocking normal typing."`
    - Run `tiler_core::shortcuts::detect_duplicates` immediately: if the chord
-     belongs to another action, show an inline popover:
+     belongs to another action, expand an inline row banner (`S4`, no floating
+     popover clipping inside scrollables):
      `"<Chord> is already used by '<Other Action>'. [Swap] [Cancel]"`.
 
 ### 3.4 Windows `DA.3` Warning Placement (`Override OS` & OS-Locked Rows)
@@ -540,9 +571,10 @@ Per approved decision `DA.3`:
 
 ### 4.1 Safe-Rust System Theme & Accent Matching
 
-- **Detection & live updates**: Use `mundy` (`Apache-2.0`, 100% safe Rust) in
-  `crates/omnitiler-settings/src/theme.rs` to read and stream both **color
-  scheme** (`Light` / `Dark`) and **system accent color** across all 4 OSes:
+- **Detection & live updates**: Use `iced`'s built-in `linux-theme-detection`
+  on Linux (avoiding a duplicate `mundy` portal listener, `S4`) and `mundy`
+  (`Apache-2.0`, 100% safe Rust) in `crates/tiler-settings-ui/src/theme.rs` for
+  cross-platform **color scheme** (`Light` / `Dark`) and **system accent color**:
   - **KDE Plasma 6.6+ & GNOME 48+**: XDG Desktop Portal
     (`org.freedesktop.portal.Settings`, namespace `org.freedesktop.appearance`,
     keys `color-scheme` and `accent-color`) over session D-Bus -- works
@@ -666,3 +698,28 @@ edge/Snap preimage restore with a confirmation preview) at the bottom of
      `first_run_completed`), plus auto-surface only when a mandatory host
      prerequisite later breaks; never auto-open again once completed and
      healthy.
+
+### 2026-12-07 Architecture Amendments (`G2`, `G3`, `S1`-`S4`)
+
+- **`S1`**: Unified `DaemonControlClient` + versioned control-plane enum across
+  Linux D-Bus, Windows named pipe, and macOS `control.sock`; `SettingsHostBackend`
+  hardened with `expected_revision`, separated staged `ShortcutSettings`,
+  `plan_platform_field`/`execute_platform_field`, valid-config backup-and-reset,
+  `first_run_completed`, `update_check`, and external-change watch seam.
+- **`S2`**: KDE backend reads `kwinrc` directly in safe Rust, writes
+  `[Script-omnitiler-kwin]` and `[Effect-omnitiler-active-border]` via
+  `kwriteconfig6` (decimal `QColor` `r,g,b[,a]`), triggers both `/KWin reconfigure`
+  and `/Effects reconfigureEffect("omnitiler-active-border")`, and replaces
+  `tiler-kde-settings-exporter` with a lightweight offline drift test in
+  `crates/tiler-settings/`.
+- **`S3`**: Platform-neutral per-app rules (`AppRule { app_id, Exclude | Float }`)
+  in `tiler-core` evaluated against adapter-normalized `WindowFact.app_id`,
+  live-converging on next report and retiring macOS `excluded_bundles`.
+- **`S4`**: Canonical crate path `crates/tiler-settings-ui/`, 6-page
+  `settings_catalog.rs`, RGBA/hex/swatches + inline expandable rows, single
+  `linux-theme-detection` listener, Day-1 `iced 0.14` `cargo deny` gate, and
+  IME/punctuation/HKL/TIS/GNOME manual-entry recording fixes.
+- **`G2`/`G3`**: Shared Rust `ShortcutPreimageLedger` (minimal chord-level
+  stripping, broker `RestoreShortcutPreimage` RPC on GNOME non-lock `disable()`,
+  zero foreign GSettings writes in GNOME TS) and GSettings single source of
+  truth on GNOME with `--schemadir` resolution.

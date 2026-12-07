@@ -13,8 +13,8 @@
 - Live-test protocols (read before any live run): [KWin](live-kwin-testing.md),
   [Windows](live-windows-testing.md), [macOS](live-macos-testing.md), and the
   [live fixture reference](../crates/tiler-live-fixture/README.md).
-- Porting notes: [KDE](porting/kde-port-notes.md),
+- Porting notes & plans: [KDE](porting/kde-port-notes.md),
   [Windows](porting/windows-port-notes.md), [macOS](porting/macos-port-notes.md),
-  and [GNOME decisions](decisions/gnome.md).
+  [GNOME plan](research/gnome-port/plan.md), and [GNOME decisions](decisions/gnome.md).
 - Change records and research: active records under [`changes/`](changes/),
   research under [`research/`](research/); historical archives live in Git.

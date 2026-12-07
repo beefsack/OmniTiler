@@ -234,4 +234,4 @@
 
 ### Stage 5 package review decisions
 - Accepted Stage 6/7 package choices: [canonical decision](world-rendering.md#other-accepted-kde-package-decisions).
-- Tentative N5 explicit-tile precedence: [canonical decision](world-rendering.md#membership-and-immediate-eligibility).
+- N5 explicit-tile precedence (ratified 2026-12-07, C1): [canonical decision](world-rendering.md#membership-and-immediate-eligibility).

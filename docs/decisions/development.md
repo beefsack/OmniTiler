@@ -20,8 +20,8 @@
 - Why: Prefer narrowly scoped evidence over expanding controller infrastructure.
 - Assumes / revisit if: The frozen controller and its evidence remain available; the freeze is not a claim of broader native acceptance.
 - The detached fullscreen regression uses one arm, [`detached-fullscreen`](../live-macos-testing.md#detached-fullscreen-regression), for both display roles. Each role proves exact restoration before proceeding; trailing Desktop reuse is exercised once per output.
-- Harness extraction (User 2026-12-02, D3.4): move the 49 fixture/probe/live-leg harness modules (~52,305 LOC) out of production `crates/tiler-macos/src/` into a dedicated workspace harness crate (`crates/tiler-macos-harness/`), and delete obsolete one-off diagnostic probes with no live trigger.
-- Status: active, 2026-11-27; clarified 2026-11-30; harness extraction approved 2026-12-02 (D3.4).
+- Harness extraction (User 2026-12-02, D3.4; seams ratified User 2026-12-07, H1): move the 49 fixture/probe/live-leg harness modules (~52,305 LOC) out of production `crates/tiler-macos/src/` into a dedicated workspace harness crate (`crates/tiler-macos-harness/` with `[package.metadata.omnitiler] role = "fixture"` and its own CLI binary, removing `tiler-macos-probe-target` from `tiler-macos` and `OmniTiler.app`), splitting shared production types (`mc_types.rs`, keeping `ownership.rs` and production swipe post in `tiler-macos`) first, and delete obsolete one-off diagnostic probes with no live trigger.
+- Status: active, 2026-11-27; clarified 2026-11-30; harness extraction approved 2026-12-02 (D3.4), seams refined 2026-12-07 (H1).
 - Evidence: User 2026-11-27 and 2026-11-30; [guarded controller and its results](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/macos-guarded-two-launch-fixture.md#outcome).
 
 ### macOS fixture receipt archival
@@ -30,10 +30,14 @@
 - Evidence: User 2026-11-30 and User 2026-12-01.
 
 ### Project name
-- Decision: project is OmniTiler for KDE, Windows and later macOS. Display/upper CamelCase `OmniTiler`; lower CamelCase `omniTiler`; lowercase IDs/packages/binaries/files/snake identifiers/KWin and KPackage IDs/systemd/Nix/shortcut prefixes `omnitiler`; env/macros `OMNITILER_`; reverse DNS `com.omnitiler.*`, object paths `/com/omnitiler/...`. Preserve functional suffixes; internal generic crate names unchanged; no host-format exceptions. GitHub repo `beefsack/OmniTiler`; OBS/AUR package names `omnitiler`, `omnitiler-native-effect`. `omnitiler.com` belongs to project and backs reverse DNS, future homepage not live; package homepage remains GitHub. Pre-release rename has no migrations/shims; old installed state ceases use.
-- Why: reflect supported platforms.
+- Decision: project is OmniTiler for KDE, GNOME, Windows and macOS. Display/upper CamelCase `OmniTiler`; lower CamelCase `omniTiler`; lowercase IDs/packages/binaries/files/snake identifiers/KWin and KPackage IDs/systemd/Nix/shortcut prefixes `omnitiler`; env/macros `OMNITILER_`; reverse DNS `com.omnitiler.*`, object paths `/com/omnitiler/...`. Preserve functional suffixes; internal generic crate names unchanged; no host-format exceptions. GitHub repo `beefsack/OmniTiler`; Linux 4-package names `omnitiler`, `omnitiler-kde`, `omnitiler-kde-native-effect`, `omnitiler-gnome` (superseding pre-split `omnitiler-native-effect`). `omnitiler.com` belongs to project and backs reverse DNS, future homepage not live; package homepage remains GitHub. Pre-release rename has no migrations/shims; old installed state ceases use.
+- Cross-OS shipping binaries, CLI contract & single-source versioning (User 2026-12-07, P1, P3):
+  - Every platform ships `omnitiler` (`omnitiler.exe` on Windows, `OmniTiler.app/Contents/MacOS/omnitiler` on macOS, `/usr/bin/omnitiler` on Linux) + colocated `omnitiler-settings`; disable `autobins` / move probe binaries to harness crates so zero test/spike binaries ship in product crates.
+  - Uniform CLI: `--help` / `--version` (accepting `--flag val` and `--flag=val`), `omnitiler restore --all` (and bare `restore`), `omnitiler diagnostics [--out <path>] [--redact-apps] [--no-journal]` across all 3 OSes; `omnitiler stop` on Windows/macOS; Linux-only `planner-service`, `tray` (KDE-only), `enable`/`disable` (auto-detecting KDE vs GNOME). Bare launch (no args) starts the single-instance production daemon on Windows and macOS, and prints concise usage/status on Linux.
+  - Versioning & RC tags (P3): root `Cargo.toml` owns `[workspace.package] version` (`flake.nix` reads from it; `packaging/bump-version.sh` updates all versioned files across all 4 OSes). `release.yml` and `build-source-archive.sh` accept `-rcN` prerelease tags for GitHub Prereleases (unblocking signed/notarized `v0.1.0-rc1 -> v0.1.0-rc2` macOS TCC and Windows Inno upgrade tests) while strictly gating public package-manager publishing (OBS stable, AUR, EGO, `winget`, Homebrew Cask) to final `vX.Y.Z` tags.
+- Why: reflect supported platforms, ensure uniform user/installer CLI behavior, and prevent release-day version drift.
 - Assumes / revisit if: domain homepage not yet live.
-- Status: active, 2026-10-11.
+- Status: active, 2026-10-11; cross-OS binaries, CLI, Linux 4-package names, and versioning/RC rules amended User 2026-12-07 (P1, P2, P3).
 - Evidence: [repository naming and registered-domain record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/repository-record-hygiene.md).
 
 ### Debian package contact
