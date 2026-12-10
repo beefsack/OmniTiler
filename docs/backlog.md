@@ -24,8 +24,8 @@ or verify an item:
 - `[host: macos]`: Apple Silicon macOS 15+ host (AppKit/AX/SkyLight
   build/tests, signed bundle, macOS live fixture / physical checks).
 - `[host: all]`: requires verification across all four target hosts.
-- `[external]`: external account/service action (SignPath.io, Apple Developer
-  ID/Notary, OBS, EGO, release publication).
+- `[external]`: external account/service action (Certum SimplySign / SignPath.io,
+  Apple Developer ID/Notary, OBS, EGO, release publication).
 
 ## Current goals
 
@@ -47,7 +47,7 @@ Prioritise by return toward these goals
   cleanly post-0.1.
 
 <a id="open-work"></a>
-## Wave 0: Stop-the-Bleeding P0s, CI/Safety & Signing Kickoff
+## Wave 0: Stop-the-Bleeding P0s & CI/Safety
 
 All lanes below can run in parallel. Exit gate: hermetic CI 100% green
 (including Callgrind, C++ ASan/UBSan, `cargo fmt`, `module-boundary`, and
@@ -68,10 +68,6 @@ All lanes below can run in parallel. Exit gate: hermetic CI 100% green
   - `[host: macos]` Stop dropping creation receipts on the two pre-adoption refusal exits in `crates/tiler-macos/src/world_dispatch.rs`: `build_dispatch_report` drains creation attempts and clears `creation_receipt_pending` before the stale detached-anchor refusal (`stale_fence.refusal`, known before the build) and before `dispatch_with_prepare` can return `Err(())` without core adoption, so core never sees those receipts and the Desktop stays unbound. Short-circuit the known refusal before building the report, clear the pending hint only after core adopts, and restore un-adopted attempts to `pending_creations`; add deterministic regressions for both exits. Also exercise the immediate-receipt deferral behind an already-current snapshot (`tile.rs` `refresh_publication_read`, `01fe7358`) under a live observer.
   - `[host: macos]` Refuse title-bar drag sends for windows under the derived borderless fullscreen inference ([borderless detection](decisions/macos.md#borderless-fullscreen-detection), `247f51e9`): the drag fallback's fullscreen check (`runtime_core.rs` engine managed facts, `workspace_send_native.rs` subject facts, `workspace_send_effect.rs`) reads raw `AXFullScreen`, so a captionless full-display window passes it although [drag sends refuse with fullscreen focus](decisions/macos.md#managed-native-spaces-input-and-transfers). Gate only the drag route on the derived state; keep bridged User Space sends available and keep raw `AXFullScreen` as the native Space and exit authority. Add an offline regression.
   - `[host: macos]` Fix ~1.0 s window-close freeze with bounded exponential CG-only recheck (`50 -> 100 -> 200 ms`) while `cg-alive` holds an AX-absent window; suspend 1 s `SCOPED_BACKSTOP_INTERVAL` during fullscreen games.
-- **External signing & OBS lead-time kickoff**:
-  - `[external]` Submit SignPath.io OSS application (verify Azure Artifact Signing fallback) ([Windows distribution](decisions/windows.md#windows-01-distribution-signing-and-uninstall-revert)).
-  - `[external]` Verify Apple Developer ID Application certificate and App Store Connect Notary API key readiness ([macOS distribution](decisions/platforms.md#macos-01-distribution)).
-  - `[external]` Provision OBS stable project (`home:omnitiler:stable` / `isv:omnitiler`) ([KDE packaging](decisions/kde.md#offline-packaging-and-release-delivery)).
 
 ## Wave 1: One Core Hardening, Shared Broker & Portable Settings/Shortcuts
 
@@ -141,15 +137,18 @@ lock/unlock, and direct-scanout checks ([GNOME decisions](decisions/gnome.md),
 <a id="multi-output-setup"></a>
 ## Wave 4: Multi-OS Release Pipelines, Signing & Risk-Based Physical/Gaming Acceptance (v0.1.0)
 
-Depends on Waves 2 & 3 plus Wave 0 signing/OBS approvals.
+Depends on Waves 2 & 3. Kick off Certum SimplySign and Apple Developer ID/Notary enrollment ~1-2 weeks before release signing.
 
+- **External signing kickoff (Wave 4 entry)**:
+  - `[external]` Acquire Certum Open Source Code Signing (SimplySign Cloud) certificate and verify signing credentials ([Windows distribution](decisions/windows.md#windows-01-distribution-signing-and-uninstall-revert)).
+  - `[external]` Enroll in Apple Developer Program, create Developer ID Application certificate, and verify App Store Connect Notary API key ([macOS distribution](decisions/platforms.md#macos-01-distribution)).
 - **Compliance & third-party notices**:
   - `[host: linux]` Enable `tiler-macos` notice targets once published objc2-family archives ship the upstream license texts from [objc2#826](https://github.com/madsmtm/objc2/issues/826): today `block2` 0.6.2, `dispatch2` 0.3.1, `objc2` 0.6.5, `objc2-encode` 4.1.0 and twelve `objc2-*` 0.3.2 framework crates omit them; bump, regenerate, no synthesized text ([notices](decisions/development.md#third-party-notices)).
   - `[host: linux]` Declare `omnitiler-settings` notice targets when the crate lands and verify `cargo deny --locked` with `iced`/`tiny-skia`.
 - **Multi-OS packaging & release pipelines (`D7.1`-`D7.3`, `D8.4`, `P1`-`P3`)**:
   - `[host: any]` **Single-source versioning & RC pipeline (`P3`)**: Add `[workspace.package] version` in root `Cargo.toml` (`version.workspace = true` in workspace crates; read from `Cargo.toml` in `flake.nix`), expand `packaging/bump-version.sh` to cover all 4 OSes (`Cargo.toml`, `kwin/package.json`, `gnome/metadata.json`, `omnitiler.iss`, production `Info.plist`, RPM `Version` + `%changelog`, DEB `changelog`, Arch `PKGBUILD`/`.SRCINFO`, `obs/_service`) with per-format RC mapping (`~rcN` RPM/DEB, `rcN` Arch, numeric plist/Inno), and allow `-rcN` prerelease tags in `release.yml` (`--prerelease --latest=false` + job-level stable-tag `if:` on OBS job) and `build-source-archive.sh` (public OBS/AUR/EGO/`winget`/Homebrew pushes strictly gated to final `vX.Y.Z` tags).
-  - `[host: linux]` **Linux (`D7.3`, `P1`, `P2`)**: Implement 4-package split (`omnitiler` MIT with zero Qt/KF6/GTK deps, `omnitiler-kde` MIT owning `omnitiler-tray.service` + runtime dep on KConfig tools, `omnitiler-kde-native-effect` GPL, `omnitiler-gnome` MIT) across RPM/DEB/AUR/Nix (dropping `OMNITILER_KCMSHELL6`/`KWRITECONFIG6`/`KREADCONFIG6` bakes from core `flake.nix`); relax Ubuntu effect to `libkwin6 (>= 4:6.6)`; add `omnitiler enable`/`disable`/`restore --all`/`--help`/`--version` (bare launch prints usage) + first-run Settings banner + `com.omnitiler.Settings.desktop`; build unminified EGO `.zip` (excluding `schemas/gschemas.compiled`); split NixOS/Home Manager `programs.omnitiler` into core + `kde`/`gnome` options; sync `flake.lock`/`devenv.yaml`; wire OBS Route 3 (`scripts/obs-release.sh`) + AUR `.SRCINFO`; deduplicate `just/linux.just` into `scripts/dev-planner-helpers.sh` and clean up `scripts/dogfood-install.sh`.
-  - `[host: windows, external]` **Windows (`D7.1`, `D8.4`, `P1`, `P3`)**: Author `packaging/windows/omnitiler.iss` (per-user Inno Setup shipping `omnitiler.exe` + `omnitiler-settings.exe` + `THIRD-PARTY-NOTICES`, `+crt-static` verified via `dumpbin`, `PrepareToInstall` invoking the *existing installed* `{app}\omnitiler.exe stop` before file replacement so `caller_owns()` passes, `[UninstallRun]` automatic `omnitiler stop` + `omnitiler restore --all`, optional `HKCU\...\Run`); wire SignPath.io OSS (or Azure Artifact Signing fallback) + portable `.zip` + `winget-releaser` in `.github/workflows/release.yml`.
+  - `[host: linux]` **Linux (`D7.3`, `P1`, `P2`)**: Implement 4-package split (`omnitiler` MIT with zero Qt/KF6/GTK deps, `omnitiler-kde` MIT owning `omnitiler-tray.service` + runtime dep on KConfig tools, `omnitiler-kde-native-effect` GPL, `omnitiler-gnome` MIT) across RPM/DEB/AUR/Nix (dropping `OMNITILER_KCMSHELL6`/`KWRITECONFIG6`/`KREADCONFIG6` bakes from core `flake.nix`); relax Ubuntu effect to `libkwin6 (>= 4:6.6)`; add `omnitiler enable`/`disable`/`restore --all`/`--help`/`--version` (bare launch prints usage) + first-run Settings banner + `com.omnitiler.Settings.desktop`; build unminified EGO `.zip` (excluding `schemas/gschemas.compiled`); split NixOS/Home Manager `programs.omnitiler` into core + `kde`/`gnome` options; sync `flake.lock`/`devenv.yaml`; add `osc` to `devenv.nix`, wire OBS Route 3 (`scripts/obs-release.sh` -> provisioned `home:beefsack:omnitiler` with Tumbleweed, Fedora 43/44/45, Ubuntu 26.04/26.10, publish disabled until release) + AUR `.SRCINFO`; deduplicate `just/linux.just` into `scripts/dev-planner-helpers.sh` and clean up `scripts/dogfood-install.sh`.
+  - `[host: windows, external]` **Windows (`D7.1`, `D8.4`, `P1`, `P3`)**: Author `packaging/windows/omnitiler.iss` (per-user Inno Setup shipping `omnitiler.exe` + `omnitiler-settings.exe` + `THIRD-PARTY-NOTICES`, `+crt-static` verified via `dumpbin`, `PrepareToInstall` invoking the *existing installed* `{app}\omnitiler.exe stop` before file replacement so `caller_owns()` passes, `[UninstallRun]` automatic `omnitiler stop` + `omnitiler restore --all`, optional `HKCU\...\Run`); wire Certum Open Source Code Signing (SimplySign Cloud, local `SimplySign Desktop` + `signtool.exe` fallback) + portable `.zip` + `winget-releaser` in `.github/workflows/release.yml`.
   - `[host: macos, external]` **macOS (`D7.2`, `P1`, `P3`)**: Build production `OmniTiler.app` (`com.omnitiler.macos`, `arm64`, macOS 15+, `OmniTiler.app/Contents/MacOS/{omnitiler,omnitiler-settings}`, `Resources/THIRD-PARTY-NOTICES`, `SMAppService.mainApp`, zero probe binaries); wire Developer ID signing + Team-OU designated-requirement check (forbid `cdhash`) + `.dmg` + `xcrun notarytool` + `stapler` + `spctl` + `beefsack/homebrew-tap` Cask bump in `release.yml`.
 - **Mandatory 4-Platform Gaming Verification Battery (Legs G1-G4 - `absolute` gate, [protocol](changes/gaming-verification-protocol.md))**:
   - `[host: all]` **G1 (Anti-cheat audit)**: Static/code audit against [gaming.md](decisions/gaming.md#anti-cheat-mechanism-limits) (zero injection/memory reads/unapproved `SendInput`); Windows 30 s ETW/ProcMon check confirming 0 `OpenProcess` calls on game PID during 1000 Hz mouse sweep.
@@ -175,7 +174,7 @@ Explicitly excluded from `v0.1.0` to protect release scope and quality:
 - **GNOME tiler-owned multi-monitor workspaces (`D5.2`, `host_owned: false`)**: post-0.1 prototype behind safety gates.
 - **Deferred layout, focus, activation & column features**: `REQ-FOC-03` (window cycle), `REQ-INS-08` (preselect split), `REQ-RSZ-04` (equalize/balance), `REQ-LAY-02/03` (rotate/mirror/promote-to-master), `REQ-ACT-01` Windows `D27` fullscreen-activation amendment (`D8.3`) + `D09`/`D10`/`D27` P2 settings, `REQ-ACT-02` (product-owned urgency indicators), `REQ-WS-07` (shell switcher listing / hidden-workspace presentation configurability), `REQ-COL-01..10` (scrollable columns), `REQ-RST-02` (cross-login intentional-float persistence), KDE Activities, Windows elevated-tiler opt-in, host-settled geometry (`TD4`, unless dogfooding reproduces shortfalls), `REQ-SPC-05b` runtime minimum-hint reflow revisit.
 - **Core & adapter polish**: `sticky_saved_incomplete` per-window/self-clearing latch & narrower intent save-failure isolation; local-only adjacent-spare follow guard review; non-US keyboard layout auto-detection (beyond Wave 1 physical key-code `Shift+Digit1..9`); live workspace-mode switching without restart; live sibling reflow while dragging; KDE multithreaded interaction research; Windows `windows-sys` -> safe `windows` crate sweep; macOS project-owned native `AXFullScreen` (unadvertised until exact restore/arrival proven); macOS per-window indicator icons; fixture `--nonce` off argv on non-Windows; recurring stable Rust toolchain tracking (revisit at 1.0).
-- **Distribution extras**: Microsoft Store MSIX / Velopack (`D7.1`), macOS Sparkle 2 auto-updater (`D7.2`), upstream `homebrew/homebrew-cask` graduation (once notable), KDE Store, automated OBS SCM webhook bot.
+- **Distribution extras**: SignPath.io OSS Windows signing migration (post-0.1 once an initial public release exists), Microsoft Store MSIX / Velopack (`D7.1`), macOS Sparkle 2 auto-updater (`D7.2`), upstream `homebrew/homebrew-cask` graduation (once notable), KDE Store, automated OBS SCM webhook bot.
 - **Deferred verification/research**: 302 residual reference-WM matrix cells & live reference VMs (revisit only when a concrete decision or tabbed-stack design needs them).
 
 ## Future
@@ -191,7 +190,7 @@ Unprioritised ideas; not scheduled.
 ## Known issues and risks
 
 - **Zero measured gaming baselines yet (`absolute` gate)**: none of the four platforms has run Gaming Leg G3 (`34 M` / `WGM-04`) yet; all pre-measurement P0 fixes in Wave 0/2/3 must land before benchmarking.
-- **External signing & review lead times**: SignPath.io OSS approval (1-2 weeks), Apple Developer ID/notarization verification, OBS target provisioning, and GNOME EGO review can sit on the critical path if not kicked off in Wave 0.
+- **External signing & review lead times**: Certum SimplySign ID verification (~1-2 weeks), Apple Developer ID/notarization enrollment (~1-2 weeks), and GNOME EGO review can sit on the Wave 4 critical path if not kicked off ahead of release signing (OBS project `home:beefsack:omnitiler` is already provisioned).
 - **macOS Mission Control black main display**: reproduced on macOS 27 when alternating indicator clicks between native fullscreen Spaces and Desktops; blocks fullscreen signed legs until diagnosed and fixed in Wave 2D.
 - **Windows Authentic `Win+G`/`Win+F11` Game Bar containment**: accepted 0.1 known limitation when Xbox Game Bar is registered/enabled (positively detected and warned in Settings/tray; Compatible preset avoids the collision).
 - **macOS SIP-on native Spaces foreign-window sticky (`checks 6/32`)**: documented 0.1 SIP-on host limitation (no foreign per-window all-Spaces API without Dock injection); output-local sticky lands in post-0.1 Virtualised mode.

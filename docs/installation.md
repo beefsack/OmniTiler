@@ -11,8 +11,8 @@ OmniTiler targets a unified 4-platform `v0.1.0` release
 - **Windows 11 x64** (`D7.1`, [Windows decisions](decisions/windows.md)):
   per-user Inno Setup `.exe` (with `+crt-static`, safe pre-upgrade/uninstall
   `omnitiler stop` + `restore`, optional `HKCU\...\Run` autostart), `winget`,
-  and portable `.zip` on GitHub Releases (signed via SignPath.io OSS with Azure
-  Artifact Signing fallback).
+  and portable `.zip` on GitHub Releases (signed via Certum Open Source Code
+  Signing / SimplySign Cloud for 0.1; SignPath.io OSS post-0.1).
 - **macOS 15+ Apple Silicon (`arm64`)** (`D7.2`, [macOS decisions](decisions/platforms.md#macos-01-distribution)):
   Developer ID signed and notarized `OmniTiler.app` (`com.omnitiler.macos`,
   `SMAppService.mainApp`) in `.dmg` on GitHub Releases and Homebrew Cask
