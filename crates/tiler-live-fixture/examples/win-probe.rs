@@ -2295,7 +2295,7 @@ mod probe {
             std::mem::forget(forced);
             return 1;
         }
-        if terminate_exact(&forced_snapshot).is_err() {
+        if terminate_exact(&forced_snapshot, &mut forced).is_err() {
             eprintln!("controller: forced probe kill refused; preserving");
             std::mem::forget(forced);
             return 1;
@@ -2366,7 +2366,7 @@ mod probe {
             return 1;
         }
         // Forced loss: terminate the EXACT writer only.
-        if terminate_exact(&writer_snapshot).is_err() {
+        if terminate_exact(&writer_snapshot, &mut writer).is_err() {
             eprintln!("controller: writer kill refused; preserving");
             std::mem::forget(writer);
             return 1;
@@ -2461,7 +2461,7 @@ mod probe {
             std::mem::forget(writer);
             return 1;
         }
-        if terminate_exact(&writer_snapshot).is_err() {
+        if terminate_exact(&writer_snapshot, &mut writer).is_err() {
             eprintln!("preflight: writer kill refused; preserving");
             std::mem::forget(writer);
             return 1;
@@ -3463,7 +3463,20 @@ mod probe {
     /// mandatory (empty expected refuses), liveness is rechecked immediately
     /// before terminate, and medium integrity is bound. No fail-open, no 0
     /// expected, no session skip.
-    fn terminate_exact(expected: &ProcSnapshot) -> Result<(), String> {
+    ///
+    /// The kill itself reuses the caller's original spawn handle
+    /// (`Child::kill`, exit code 1 on Windows): every caller still holds
+    /// the spawned `Child` it snapshotted, `child.id()` must equal the
+    /// expected PID, and the production query-only `HeldProcess` rechecks
+    /// the full identity on the PID before the kill. No new privileged
+    /// `OpenProcess` is needed, and no PID-reuse window opens between
+    /// check and kill: the `Child` handle names the spawn-time process
+    /// object directly. `kill` does not wait; callers keep their
+    /// `wait_child_exit`/`wait_child_status` reaping exactly as before.
+    fn terminate_exact(
+        expected: &ProcSnapshot,
+        child: &mut std::process::Child,
+    ) -> Result<(), String> {
         if expected.pid == 0
             || expected.exe.is_empty()
             || expected.creation.is_empty()
@@ -3472,8 +3485,11 @@ mod probe {
         {
             return Err("refusing kill: incomplete expected identity".to_string());
         }
-        let held = HeldProcess::open_terminate(expected.pid)
-            .map_err(|_| "target process absent".to_string())?;
+        if child.id() != expected.pid {
+            return Err("child pid does not match expected; refusing kill".to_string());
+        }
+        let held =
+            HeldProcess::open(expected.pid).map_err(|_| "target process absent".to_string())?;
         let id = held
             .identity()
             .map_err(|e| format!("target identity: {e}"))?;
@@ -3492,7 +3508,7 @@ mod probe {
         if !exact_identity_match(expected, &live) || live.integrity != MEDIUM_RID {
             return Err("target identity moved; refusing kill".to_string());
         }
-        held.terminate().map_err(|e| format!("terminate: {e}"))?;
+        child.kill().map_err(|e| format!("terminate: {e}"))?;
         Ok(())
     }
 
@@ -4073,7 +4089,7 @@ mod probe {
             std::mem::forget(child);
             return Err(1);
         }
-        if terminate_exact(&snapshot).is_err() {
+        if terminate_exact(&snapshot, &mut child).is_err() {
             eprintln!("measure: writer kill refused for {caller}; preserving");
             std::mem::forget(child);
             return Err(1);
@@ -4412,7 +4428,7 @@ mod probe {
             // Own created child only: stop it before preserving.
             if writer_status.is_none() {
                 if let Ok(snapshot) = proc_snapshot_of(writer.id()) {
-                    let _ = terminate_exact(&snapshot);
+                    let _ = terminate_exact(&snapshot, &mut writer);
                 }
                 std::mem::forget(writer);
             }
@@ -6497,7 +6513,7 @@ mod probe {
             std::mem::forget(child);
             return Err(1);
         }
-        if terminate_exact(&snapshot).is_err() {
+        if terminate_exact(&snapshot, &mut child).is_err() {
             eprintln!("measure: hide writer kill refused for {caller}; preserving");
             std::mem::forget(child);
             return Err(1);
