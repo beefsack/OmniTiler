@@ -506,10 +506,48 @@ thread_local! {
     // Out-of-context callbacks read it on the same installing thread.
     static LOCATION_SNAPSHOT_SUSPENDED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    // Last foreground HWND delivered on this thread (epoch dedup).
+    static LAST_FOREGROUND_HWND: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn set_location_snapshot_suspended(suspended: bool) {
     LOCATION_SNAPSHOT_SUSPENDED.set(suspended);
+}
+
+/// Clear owner-hook TLS at the lifecycle boundaries so a reused thread
+/// inherits neither snapshot suspension nor the previous foreground HWND.
+pub(super) struct LocationSnapshotGuard;
+
+impl LocationSnapshotGuard {
+    pub(super) fn new() -> Self {
+        Self::reset();
+        Self
+    }
+
+    fn reset() {
+        LOCATION_SNAPSHOT_SUSPENDED.set(false);
+        LAST_FOREGROUND_HWND.set(None);
+    }
+}
+
+impl Drop for LocationSnapshotGuard {
+    fn drop(&mut self) {
+        Self::reset();
+    }
+}
+
+/// Owner-thread dedup for foreground deliveries: true only when the HWND
+/// differs from the last delivered one on this thread.
+fn note_foreground_delivery(hwnd: u64) -> bool {
+    LAST_FOREGROUND_HWND.with(|last| {
+        if last.get() == Some(hwnd) {
+            false
+        } else {
+            last.set(Some(hwnd));
+            true
+        }
+    })
 }
 
 /// Owner-loop hook-event sink: the `extern` trampoline lives in
@@ -545,6 +583,12 @@ impl LoopEventSink {
         trace: bool,
         snapshot: impl FnOnce(u32, u64) -> DeliverySnapshot,
     ) {
+        if ev.event == EVENT_SYSTEM_FOREGROUND && note_foreground_delivery(ev.hwnd) {
+            // Before queueing: intermediate deliveries (B accepted, then
+            // keyboard back to A) advance the raw-input epoch even when a
+            // later snapshot only shows the final HWND.
+            crate::ffi::raw_input::note_foreground_change();
+        }
         if ev.event == EVENT_SYSTEM_MOVESIZESTART {
             // Event-time Esc sequence sampled directly from the shared atomic
             // clock, so a physical Esc between the real START and the owner
@@ -1932,6 +1976,33 @@ mod cause_tests {
             );
             assert_eq!(calls, i32::from(expect_capture));
         }
+    }
+
+    #[test]
+    fn location_snapshot_guard_clears_suspended_on_create_and_drop() {
+        set_location_snapshot_suspended(true);
+        let guard = LocationSnapshotGuard::new();
+        assert!(
+            !LOCATION_SNAPSHOT_SUSPENDED.get(),
+            "guard creation must clear a stale suspension"
+        );
+        set_location_snapshot_suspended(true);
+        drop(guard);
+        assert!(
+            !LOCATION_SNAPSHOT_SUSPENDED.get(),
+            "guard drop must clear the suspension"
+        );
+    }
+
+    #[test]
+    fn duplicate_foreground_delivery_does_not_republish() {
+        // Semantic dedup: only a changed HWND publishes an epoch advance;
+        // a repeat of the same delivery must not (it would falsely reset
+        // the raw-input wake latch).
+        assert!(note_foreground_delivery(0xFFC1));
+        assert!(!note_foreground_delivery(0xFFC1));
+        assert!(note_foreground_delivery(0xFFC2));
+        assert!(note_foreground_delivery(0xFFC1));
     }
 
     #[test]

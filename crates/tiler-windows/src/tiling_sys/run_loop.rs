@@ -8,6 +8,9 @@ pub(super) fn run_tile_loop(
     store: &LedgerStore,
     run: TileRun,
 ) -> Result<()> {
+    // Before hooks and every early return: clears stale suspension TLS on
+    // creation; its drop (stop after unhook, or any return) clears again.
+    let location_snapshot_guard = super::observe::LocationSnapshotGuard::new();
     let TileRun {
         seconds,
         trace,
@@ -430,7 +433,6 @@ pub(super) fn run_tile_loop(
     // The `extern` trampoline lives in `crate::ffi`; the safe sink below
     // carries the unchanged hook-queue policy. Guards unhook on drop, so a
     // failed install cleans up simply by returning.
-    super::observe::set_location_snapshot_suspended(false);
     crate::ffi::set_win_event_sink(if trace {
         std::sync::Arc::new(super::observe::JourneyEventSink)
     } else {
@@ -1429,6 +1431,8 @@ pub(super) fn run_tile_loop(
         log_json_at(&log_path, line);
     }
     drop(hooks);
+    // Stop after unhook.
+    drop(location_snapshot_guard);
     // Render admission closes first: invalidate every carrier epoch (a hide
     // on each carrier bumps the shared safety epoch and drops queued Shows)
     // and signal the renderer to stop, before the input stop wait. No stale

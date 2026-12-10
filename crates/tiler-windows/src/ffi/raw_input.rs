@@ -33,8 +33,13 @@
 //!   (`GetAncestor(WindowFromPoint(pt), GA_ROOT)`) with the foreground
 //!   window: wake on a root crossing (including departure), and once on
 //!   motion while the hovered root is not focused; reset that latch whenever
-//!   either value changes. Core remains the sole owner of focus policy and
-//!   resolves the hovered window live on its own turn.
+//!   either value changes or the owner foreground epoch advances (the owner
+//!   thread's hook bumps it per delivered change, deduped by HWND, so a
+//!   B-accepted-then-refocused-to-A round trip still wakes once while a
+//!   refused focus publishes nothing and the latch holds). Probes sample
+//!   the epoch before the native foreground read. Core remains the sole
+//!   owner of focus policy and resolves the hovered window live on its own
+//!   turn.
 //!
 //! The owner receives at most one pending notification at a time through a
 //! dedicated auto-reset event (never the input/render wakes); every full
@@ -278,6 +283,15 @@ pub fn pointer_activity() -> Option<u64> {
     active_guard().as_ref().and_then(|shared| shared.witness())
 }
 
+/// Owner foreground epoch: bumped (Release) signal-free by the owner
+/// thread's deduped foreground-hook delivery; loaded (Acquire) by probes
+/// before the native foreground read.
+static FG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_foreground_change() {
+    FG_SEQ.fetch_add(1, Ordering::Release);
+}
+
 /// One dedicated Raw Input side thread plus its shared witness and wake
 /// state. [`start`](Self::start) is the production entry point; `Drop` stops
 /// and joins the thread. Only one service may be live per process, mirroring
@@ -514,13 +528,15 @@ impl MotionCoalescer {
     }
 }
 
-/// Focus-follows-cursor wake filter over exact root/foreground values. No
-/// managed-window identity or policy lives here; core still resolves the
-/// hovered window live.
+/// Focus-follows-cursor wake filter over exact root/foreground values plus
+/// the owner foreground epoch (`seeded` guards the plain fields).
+/// No managed-window identity or policy lives here; core still resolves
+/// the hovered window live.
 #[derive(Default)]
 struct FfcWakeFilter {
-    last_root: Option<u64>,
-    last_fg: Option<u64>,
+    last_root: u64,
+    last_fg: u64,
+    last_fg_seq: u64,
     woke_unfocused: bool,
     seeded: bool,
 }
@@ -530,25 +546,27 @@ impl FfcWakeFilter {
         *self = Self::default();
     }
 
-    /// Dry-start from the current cursor/foreground so arming itself never
-    /// wakes; the first real motion compares against this baseline.
-    fn seed(&mut self, root: u64, fg: u64) {
-        self.last_root = Some(root);
-        self.last_fg = Some(fg);
+    /// Dry-start baseline so arming itself never wakes.
+    fn seed(&mut self, root: u64, fg: u64, fg_seq: u64) {
+        self.last_root = root;
+        self.last_fg = fg;
+        self.last_fg_seq = fg_seq;
         self.woke_unfocused = false;
         self.seeded = true;
     }
 
-    /// One real-motion probe. Returns whether the owner needs a full turn:
-    /// a root crossing (including departure), or the first motion on an
-    /// unfocused root after a root/foreground change.
-    fn on_probe(&mut self, root: u64, fg: u64) -> bool {
+    /// One real-motion probe: wake on a root crossing (including
+    /// departure), or first motion on an unfocused root after a
+    /// root/foreground/epoch change. Epoch-only change (round trip to the
+    /// identical fg) resets the latch; unchanged epoch+fg (refused focus)
+    /// leaves it latched.
+    fn on_probe(&mut self, root: u64, fg: u64, fg_seq: u64) -> bool {
         if !self.seeded {
-            self.seed(root, fg);
+            self.seed(root, fg, fg_seq);
             return false;
         }
-        let root_changed = self.last_root != Some(root);
-        let fg_changed = self.last_fg != Some(fg);
+        let root_changed = self.last_root != root;
+        let fg_changed = self.last_fg != fg || self.last_fg_seq != fg_seq;
         if root_changed || fg_changed {
             self.woke_unfocused = false;
         }
@@ -557,8 +575,9 @@ impl FfcWakeFilter {
             wake = true;
             self.woke_unfocused = true;
         }
-        self.last_root = Some(root);
-        self.last_fg = Some(fg);
+        self.last_root = root;
+        self.last_fg = fg;
+        self.last_fg_seq = fg_seq;
         wake
     }
 }
@@ -740,9 +759,11 @@ impl ThreadCtx {
             } else {
                 crate::ffi::root_of(hit)
             };
-            self.state
-                .filter
-                .seed(root, crate::ffi::foreground_window());
+            // Epoch before the native fg read: a racing publication stays
+            // unconsumed for the next probe, never folded into this readback.
+            let fg_seq = FG_SEQ.load(Ordering::Acquire);
+            let fg = crate::ffi::foreground_window();
+            self.state.filter.seed(root, fg, fg_seq);
         }
     }
 
@@ -805,8 +826,10 @@ impl ThreadCtx {
         } else {
             crate::ffi::root_of(hit)
         };
+        // Epoch before the native fg read (see `seed`).
+        let fg_seq = FG_SEQ.load(Ordering::Acquire);
         let fg = crate::ffi::foreground_window();
-        if self.state.filter.on_probe(root, fg) && self.shared.claim_notify() {
+        if self.state.filter.on_probe(root, fg, fg_seq) && self.shared.claim_notify() {
             let _ = crate::ffi::signal_event(&self.owner_wake);
         }
     }
@@ -1094,7 +1117,7 @@ mod tests {
     #[test]
     fn steady_same_focused_root_emits_no_notifications() {
         let mut filter = FfcWakeFilter::default();
-        filter.seed(7, 7);
+        filter.seed(7, 7, 0);
         let mut coalescer = MotionCoalescer::default();
         let start = Instant::now();
         let mut notifications = 0u32;
@@ -1104,7 +1127,7 @@ mod tests {
             if coalescer.on_motion(now) == MotionAction::Probe {
                 coalescer.note_probe(now);
                 probes += 1;
-                if filter.on_probe(7, 7) {
+                if filter.on_probe(7, 7, 0) {
                     notifications += 1;
                 }
             }
@@ -1116,38 +1139,71 @@ mod tests {
     #[test]
     fn root_crossings_and_departure_wake_once_each() {
         let mut filter = FfcWakeFilter::default();
-        filter.seed(1, 1);
-        assert!(!filter.on_probe(1, 1));
-        assert!(filter.on_probe(2, 1));
-        assert!(!filter.on_probe(2, 1));
+        filter.seed(1, 1, 0);
+        assert!(!filter.on_probe(1, 1, 0));
+        assert!(filter.on_probe(2, 1, 0));
+        assert!(!filter.on_probe(2, 1, 0));
         // Q3 departure onto the empty desktop/gap.
-        assert!(filter.on_probe(0, 1));
-        assert!(!filter.on_probe(0, 1));
+        assert!(filter.on_probe(0, 1, 0));
+        assert!(!filter.on_probe(0, 1, 0));
         // Crossing back onto the focused root still reports the crossing
         // (core may need to clear/rebind its hover); the next sample is quiet.
-        assert!(filter.on_probe(1, 1));
-        assert!(!filter.on_probe(1, 1));
+        assert!(filter.on_probe(1, 1, 0));
+        assert!(!filter.on_probe(1, 1, 0));
         // Departure while nothing is focused is still a root crossing.
-        assert!(filter.on_probe(0, 0));
-        assert!(!filter.on_probe(0, 0));
+        assert!(filter.on_probe(0, 0, 0));
+        assert!(!filter.on_probe(0, 0, 0));
     }
 
     #[test]
     fn same_root_motion_wakes_once_after_foreground_change() {
         let mut filter = FfcWakeFilter::default();
-        filter.seed(5, 5);
-        assert!(!filter.on_probe(5, 5));
+        filter.seed(5, 5, 0);
+        assert!(!filter.on_probe(5, 5, 0));
         // Keyboard focus moves away while the cursor stays in the same root:
         // the next motion wakes once, then the latch holds.
-        assert!(filter.on_probe(5, 9));
-        assert!(!filter.on_probe(5, 9));
-        assert!(!filter.on_probe(5, 9));
+        assert!(filter.on_probe(5, 9, 0));
+        assert!(!filter.on_probe(5, 9, 0));
+        assert!(!filter.on_probe(5, 9, 0));
         // Focus returns to the hovered root: the latch resets quietly.
-        assert!(!filter.on_probe(5, 5));
-        assert!(!filter.on_probe(5, 5));
+        assert!(!filter.on_probe(5, 5, 0));
+        assert!(!filter.on_probe(5, 5, 0));
         // Focus moves away again: exactly one fresh motion wake.
-        assert!(filter.on_probe(5, 8));
-        assert!(!filter.on_probe(5, 8));
+        assert!(filter.on_probe(5, 8, 0));
+        assert!(!filter.on_probe(5, 8, 0));
+    }
+
+    #[test]
+    fn same_root_b_a_round_trip_wakes_once_after_refocus() {
+        let mut fg_seq = 0u64;
+        let mut filter = FfcWakeFilter::default();
+        filter.seed(1, 1, fg_seq);
+        assert!(!filter.on_probe(1, 1, fg_seq));
+        // Cross onto B while A is foreground: one wake, latch set.
+        assert!(filter.on_probe(2, 1, fg_seq));
+        // B's focus succeeds and a keyboard refocus returns foreground to
+        // A, both delivered on the owner thread (epoch advances twice)
+        // with no intervening probe: identical B/A pair, still one wake.
+        fg_seq += 2;
+        assert!(
+            filter.on_probe(2, 1, fg_seq),
+            "same-root B/A after a refocus round trip must wake once"
+        );
+        assert!(!filter.on_probe(2, 1, fg_seq));
+    }
+
+    #[test]
+    fn refused_focus_same_root_probes_do_not_rewake() {
+        let fg_seq = 0u64;
+        let mut filter = FfcWakeFilter::default();
+        filter.seed(1, 1, fg_seq);
+        assert!(!filter.on_probe(1, 1, fg_seq));
+        // Cross onto B while A is foreground: one wake, latch set.
+        assert!(filter.on_probe(2, 1, fg_seq));
+        // Windows refused the focus change: nothing publishes, so repeated
+        // motion on the same B/A pair (and same epoch) stays quiet.
+        assert!(!filter.on_probe(2, 1, fg_seq));
+        assert!(!filter.on_probe(2, 1, fg_seq));
     }
 
     #[test]
@@ -1155,7 +1211,7 @@ mod tests {
         let start = Instant::now();
         let mut coalescer = MotionCoalescer::default();
         let mut filter = FfcWakeFilter::default();
-        filter.seed(1, 1);
+        filter.seed(1, 1, 0);
         assert_eq!(coalescer.on_motion(start), MotionAction::Probe);
         coalescer.note_probe(start);
         // A second sample inside the window schedules exactly one trailing
@@ -1171,7 +1227,7 @@ mod tests {
         assert!(!coalescer.deadline_due(start + ms(4)));
         // The trailing probe sees the crossing that arrived after the last
         // processed record and stops inside the window.
-        assert!(filter.on_probe(2, 1));
+        assert!(filter.on_probe(2, 1, 0));
         // After the window, fresh motion is a leading probe again.
         assert_eq!(coalescer.on_motion(start + ms(5)), MotionAction::Probe);
     }
@@ -1236,9 +1292,9 @@ mod tests {
         // still wakes once for an unfocused same root.
         assert!(!shared.take_notify());
         let mut filter = FfcWakeFilter::default();
-        filter.seed(1, 1);
-        assert!(filter.on_probe(1, 2));
-        assert!(!filter.on_probe(1, 2));
+        filter.seed(1, 1, 0);
+        assert!(filter.on_probe(1, 2, 0));
+        assert!(!filter.on_probe(1, 2, 0));
     }
 
     #[test]
