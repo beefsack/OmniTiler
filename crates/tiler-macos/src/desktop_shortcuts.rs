@@ -838,12 +838,40 @@ pub(crate) enum LockRefusal {
     Refused(String),
 }
 
+/// Held exclusive transaction lock, released explicitly on drop.
+#[derive(Debug)]
+pub(crate) struct TransactionLock {
+    file: std::fs::File,
+}
+
+impl TransactionLock {
+    /// Duplicate descriptor sharing this lock's open file description:
+    /// what a child between fork and exec holds (tests).
+    #[cfg(all(test, unix))]
+    pub(crate) fn descriptor_copy(&self) -> std::io::Result<std::fs::File> {
+        self.file.try_clone()
+    }
+}
+
+impl Drop for TransactionLock {
+    fn drop(&mut self) {
+        // `flock` belongs to the open file description: a process
+        // spawned by another thread holds a copy of every descriptor
+        // until it execs (`O_CLOEXEC` closes copies only then), so
+        // close alone could leave the lock held after this holder is
+        // gone. Explicit unlock releases it regardless of copies;
+        // process loss still releases via the OS.
+        let _ = self.file.unlock();
+    }
+}
+
 /// Acquire the exclusive transaction lock for a leaf path, creating it
 /// when absent. Portable core over stable std `File::try_lock`:
 /// non-blocking (`WouldBlock` maps to [`LockRefusal::Held`]); holding the
-/// returned `File` holds the lock, close-on-drop releases it, and the OS
+/// returned guard holds the lock for its full scope and its drop
+/// explicitly unlocks (see [`TransactionLock`]), while the OS still
 /// releases on process loss, so a crash can never wedge later runs —
-/// verified by probe on the pinned toolchain plus the release test below.
+/// verified by probe on the pinned toolchain plus the release tests below.
 /// Secure leaf handling: symlink fast-path refusal plus a regular-file
 /// check on both platforms, `O_NOFOLLOW` at open and mode `0600` on Unix.
 /// No unsafe, no dependency. Non-mac live mutations still never reach here
@@ -851,7 +879,7 @@ pub(crate) enum LockRefusal {
 /// per-ID before any publish); the portable core exists so the same
 /// backup discipline is provable on every CI platform over fake temp
 /// paths.
-pub(crate) fn lock_leaf_file(path: &std::path::Path) -> Result<std::fs::File, LockRefusal> {
+pub(crate) fn lock_leaf_file(path: &std::path::Path) -> Result<TransactionLock, LockRefusal> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -896,14 +924,14 @@ pub(crate) fn lock_leaf_file(path: &std::path::Path) -> Result<std::fs::File, Lo
             LockRefusal::Refused(format!("lock try_lock: {error}"))
         }
     })?;
-    Ok(file)
+    Ok(TransactionLock { file })
 }
 
 /// Acquire the transaction lock for a preimage path, held across the full
 /// read/publish/merge/write/remove sequence. Every refusal maps to a
 /// plain error; callers return it before any store or backup touch, so a
 /// locked-out run performs zero writes.
-fn acquire_transaction_lock(preimage_path: &std::path::Path) -> Result<std::fs::File, String> {
+fn acquire_transaction_lock(preimage_path: &std::path::Path) -> Result<TransactionLock, String> {
     let lock_path = lock_path_for(preimage_path);
     lock_leaf_file(&lock_path).map_err(|e| match e {
         LockRefusal::Held => {

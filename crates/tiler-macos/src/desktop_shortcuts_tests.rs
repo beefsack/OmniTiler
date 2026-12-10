@@ -808,9 +808,9 @@ fn transfer_mismatch_warns_without_rewriting_chords() {
 
 #[test]
 fn lock_releases_on_drop_and_relocks() {
-    // The design relies on close-on-drop release (and OS release on
-    // process loss): dropping the guard must free the leaf for the next
-    // transaction, with no stale state.
+    // Dropping the guard explicitly unlocks (and the OS releases on
+    // process loss): the leaf must free for the next transaction,
+    // with no stale state.
     let path = test_path("lock-release");
     clean(&path);
     let lock_path = lock_path_for(&path);
@@ -822,6 +822,24 @@ fn lock_releases_on_drop_and_relocks() {
         );
     }
     lock_leaf_file(&lock_path).expect("re-acquire after drop");
+    clean(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_unlock_releases_despite_duplicate_descriptor() {
+    // A duplicated descriptor shares the lock's open file description,
+    // exactly what a child spawned by another thread holds between
+    // fork and exec: dropping the guard must still free the leaf.
+    let path = test_path("lock-dup");
+    clean(&path);
+    let lock_path = lock_path_for(&path);
+    let held = lock_leaf_file(&lock_path).expect("first acquire");
+    let copy = held.descriptor_copy().expect("duplicate descriptor");
+    drop(held);
+    let again = lock_leaf_file(&lock_path)
+        .expect("re-acquire after explicit unlock despite duplicate descriptor");
+    drop((again, copy));
     clean(&path);
 }
 
