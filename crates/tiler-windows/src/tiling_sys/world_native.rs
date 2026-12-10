@@ -308,6 +308,13 @@ fn real_member_tag(hwnd: u64) -> Option<String> {
     super::pending_seams::live_member_tag(hwnd)
 }
 
+/// Non-consuming pending guard over *promoted* owner queue edges.
+/// Location edges delivered on the dedicated pump thread stay in a
+/// private stash invisible here until an outer owner pump/drain
+/// boundary promotes them, so the owner's own `SetWindowPos` location
+/// echo can never abort sibling writes mid-batch (the historical
+/// same-thread delivery property). Once promoted, this probe still
+/// only peeks: it consumes nothing.
 fn real_hook_pending() -> bool {
     super::hook_edges_pending()
 }

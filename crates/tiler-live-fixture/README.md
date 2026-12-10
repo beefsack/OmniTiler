@@ -169,8 +169,8 @@ queue acceptance, proved the hops. This was not an elevated API audit.
   reached 395.8/s across the enclosing 2.0 s trace interval. A separate
   instrumented burst of 250 moves delivered 250 null-HWND `OBJID_CURSOR`
   location callbacks and 139 filtered message wakes; the Raw Input
-  notification wake counter did not advance in that interval. The
-  owner-thread WinEvent hook receives those callbacks before filtering.
+  notification wake counter did not advance in that interval. The old
+  owner-thread WinEvent hook received those callbacks before filtering.
 - A borderless fixture outside the owner's managed scope triggered
   fullscreen suspension. Four verified moves of another fixture window
   stayed below 2.0 owner waits/s in two runs, with a null pointer witness
@@ -185,6 +185,48 @@ queue acceptance, proved the hops. This was not an elevated API audit.
 These were synthetic, scoped tests, not physical 1000 Hz, shortcut or
 gaming sign-off. They did not establish gap re-entry, physical border-jitter
 feel, Explorer-restart recovery or the elevated G1-B audit.
+
+### Windows LOCATIONCHANGE wake fix (2026-12-11)
+
+In an isolated native test, the global hook saw 29 null-HWND `OBJID_CURSOR`
+callbacks on each pointer sweep. The PID-scoped hook saw all 29 when the
+pointer was over a scoped fixture, whether foreground was another PID, the
+scoped window, or the same window in borderless fullscreen. Crossing only
+the unscoped fixture produced zero scoped callbacks. No window or other
+object callbacks occurred during those sweeps; moving and restoring a
+scoped window produced two `OBJID_WINDOW` callbacks on each hook.
+
+The location-only hook now filters non-window events off the tiling owner
+and signals it only for real window locations. In guarded fixture-only
+tests with a trace build, measured owner waits per second were:
+
+| Stimulus | Before | After, FFC off | After, FFC on |
+| --- | ---: | ---: | ---: |
+| 25 s idle | ~0.5 | ≤1.16 | ≤1.00 |
+| Slow sweep | 4.31–6.23 | ≤1.66 | ≤1.66 |
+| 1,500-move burst | 395.8 | 0.50 | ≤1.75 |
+
+The default burst was fully inside a quiet 2.007-second trace interval:
+one deadline wait, no message or notification waits, and no location
+or apply events. Fixture boundary work inflated other burst samples; the
+quiet interval used no fixture command or geometry nudge. In a separate
+512-move synthetic burst inside the fullscreen cover, the only owner
+wakes in the enclosing sample were two fixture boundary notifications.
+
+Outside moves on a managed fixture reconciled to the prior native frame.
+An unscoped foreground fixture entered and exited borderless fullscreen
+in place without changing HWND or losing foreground; it triggered both
+suspend and resume. Window-location notifications still reached the
+owner during suspension with delivery snapshots skipped. The fixtures and
+owner stopped cleanly and the settings matched their preimage.
+
+The G3 sweep limit is owner-level; the steady-state G3 limit is
+process-level. The named Raw Input helper had 0 idle, 24 slow-sweep and
+207 short-burst context switches/s before the fix with FFC enabled (it
+was not running with FFC and cursor warp both off). Context switches
+are not per-record wake counts. The separate location thread still
+receives cursor callbacks; these owner-wait measurements do not establish
+process-wide idle, physical 1,000 Hz, or full G3 gaming sign-off.
 
 ### macOS bundle launch and scope
 

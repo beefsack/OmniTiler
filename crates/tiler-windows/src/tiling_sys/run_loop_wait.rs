@@ -329,6 +329,13 @@ pub(super) fn drain_hook_edges(
     me: &ProcessIdentity,
     log_path: &Path,
 ) -> EdgeDrain {
+    // Consuming-drain boundary: `run_loop` promoted the per-run
+    // location inbox into the owner queue immediately before this
+    // call, so this turn observes those edges through the existing
+    // queue seam. No promotion happens here or in any generic pump,
+    // and never between writes inside a tick; the take below empties
+    // the queue before any apply runs, so promoted edges cannot trip
+    // the hook-pending guard mid-batch.
     // Trace-only pending-edge peek before the consuming take below: exact
     // kinds joined to managed tokens/classes with no drain and no gate
     // effect. Own-overlay HWNDs are filtered at drain, not here, so the
@@ -927,6 +934,90 @@ mod edge_kind_tests {
         assert_eq!(drain.kind_unknown, 0);
         // Only foreground HWNDs arm the in-flight join.
         assert_eq!(drain.foreground, vec![11u64]);
+    }
+
+    /// Cross-thread location promotion: a producer thread (the
+    /// dedicated-pump role) dispatches into the per-run sink inbox
+    /// and hands off over a channel while still alive; the owner
+    /// thread then promotes and drains through the existing queue
+    /// seam. The inboxed edge stays invisible to the non-consuming
+    /// pending guard (the apply-batch `real_hook_pending`) until
+    /// promotion. Foreground-cover locations (managed or not) dirty
+    /// the pager edge; other locations wake without it. The owner's
+    /// own write echo can therefore never abort sibling writes
+    /// mid-batch.
+    #[test]
+    fn stashed_location_promotes_only_at_drain() {
+        use super::super::observe::{LocationEventSink, hook_edges_pending, hook_queue};
+        use super::drain_hook_edges;
+        use crate::ffi::WinEventSink as _;
+        let mut state = super::super::rmax03_adapter_tests::test_state();
+        state.trace = false;
+        state.last_foreground = 77;
+        if let Ok(mut queue) = hook_queue().lock() {
+            queue.clear();
+        }
+        let wake =
+            std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
+        let sink = std::sync::Arc::new(LocationEventSink::new(std::sync::Arc::clone(&wake), false));
+        let me = crate::model::ProcessIdentity {
+            pid: 9999,
+            process_creation: "test-creation".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        };
+        let log = state.log_path.clone();
+        // Synchronized cross-thread handoff: the producer dispatches
+        // on its own thread, reports over the channel, then stays
+        // parked alive until the owner releases it after the drain.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let producer_sink: std::sync::Arc<dyn crate::ffi::WinEventSink> = sink.clone();
+        let producer = std::thread::spawn(move || {
+            producer_sink.on_win_event(crate::ffi::WinEvent {
+                event: EVENT_OBJECT_LOCATIONCHANGE,
+                hwnd: 77,
+                id_object: 0,
+                thread: 11,
+                time: 12,
+            });
+            done_tx.send(()).expect("producer handoff");
+            release_rx.recv().expect("owner release");
+        });
+        done_rx.recv().expect("producer inboxed its edge");
+        assert!(
+            crate::ffi::event_signaled(&wake),
+            "location wake is signaled at inbox time"
+        );
+        assert!(
+            !hook_edges_pending(),
+            "inboxed edge must not trip the mid-batch pending guard"
+        );
+        // Owner promotion point (run_loop promotes here, right before
+        // the consuming drain), then the real drain counts it.
+        assert_eq!(sink.promote_inbox(), 1);
+        let drain = drain_hook_edges(&mut state, &me, &log);
+        assert!(drain.woke);
+        assert_eq!(drain.kind_location, 1);
+        assert!(drain.pager_edge, "foreground-cover location dirties pager");
+        assert!(!hook_edges_pending(), "drain consumed the promoted edge");
+        release_tx.send(()).expect("release producer");
+        producer.join().expect("producer thread");
+        // Unmanaged/non-foreground location: same wake+drain, no pager.
+        sink.on_win_event(crate::ffi::WinEvent {
+            event: EVENT_OBJECT_LOCATIONCHANGE,
+            hwnd: 78,
+            id_object: 0,
+            thread: 11,
+            time: 13,
+        });
+        assert!(!hook_edges_pending());
+        assert_eq!(sink.promote_inbox(), 1);
+        let drain = drain_hook_edges(&mut state, &me, &log);
+        assert!(drain.woke);
+        assert_eq!(drain.kind_location, 1);
+        assert!(!drain.pager_edge);
     }
 
     /// Trace-only journey capture is recording-only: the drain logs one

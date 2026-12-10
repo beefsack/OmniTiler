@@ -4,10 +4,16 @@ use super::*;
 // Win32 object id for window-scoped events (filters out menu/scrollbar noise).
 const OBJID_WINDOW: i32 = 0;
 
-// Hook delivery: out-of-context callbacks run on the installing (loop) thread
-// while it pumps messages, so the callback and the loop share one queue lock
-// with a strict invariant - the loop never holds it across a message pump -
-// and the callback takes it blocking (never try_lock-and-drop, lossless).
+// Hook delivery: owner-thread out-of-context callbacks (foreground,
+// movesize, create/destroy/show/hide) run on the installing (loop)
+// thread while it pumps messages, sharing one queue lock under a
+// strict invariant - the loop never holds it across a message pump -
+// and taking it blocking (never try_lock-and-drop, lossless).
+// Locationchange is the sole exception: it runs on a dedicated pump
+// thread into that sink's per-run private inbox, promoted into this
+// same queue only in `run_loop` immediately before the consuming
+// drain (see `promote_location_inbox`), so a side-thread edge can
+// never abort an in-flight apply batch through the hook-pending guard.
 //
 // Visibility generation: every window-scoped SHOW/HIDE notification bumps a
 // bounded process-global counter alongside the unchanged `Wake` queue push
@@ -502,20 +508,48 @@ fn snapshot_delivery(event: u32, hwnd_u64: u64) -> DeliverySnapshot {
 }
 
 thread_local! {
-    // The owner updates this at its fullscreen suspension transitions.
-    // Out-of-context callbacks read it on the same installing thread.
-    static LOCATION_SNAPSHOT_SUSPENDED: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
     // Last foreground HWND delivered on this thread (epoch dedup).
     static LAST_FOREGROUND_HWND: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn set_location_snapshot_suspended(suspended: bool) {
-    LOCATION_SNAPSHOT_SUSPENDED.set(suspended);
+/// Fullscreen snapshot suspension for location deliveries. Production
+/// reads it on the dedicated location pump thread while the owner
+/// writes it at suspend/resume transitions, so it is a process-global
+/// atomic (synchronized, no stale per-thread copy). Test builds keep
+/// the historical per-test-thread cell so parallel tests stay isolated;
+/// production callback threads are not test threads.
+#[cfg(not(test))]
+static LOCATION_SNAPSHOT_SUSPENDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCATION_SNAPSHOT_SUSPENDED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
-/// Clear owner-hook TLS at the lifecycle boundaries so a reused thread
+#[cfg(not(test))]
+pub(super) fn set_location_snapshot_suspended(suspended: bool) {
+    LOCATION_SNAPSHOT_SUSPENDED.store(suspended, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(super) fn set_location_snapshot_suspended(suspended: bool) {
+    TEST_LOCATION_SNAPSHOT_SUSPENDED.with(|v| v.set(suspended));
+}
+
+#[cfg(not(test))]
+pub(super) fn location_snapshot_suspended() -> bool {
+    LOCATION_SNAPSHOT_SUSPENDED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(super) fn location_snapshot_suspended() -> bool {
+    TEST_LOCATION_SNAPSHOT_SUSPENDED.with(std::cell::Cell::get)
+}
+
+/// Clear owner-hook state at the lifecycle boundaries so a reused thread
 /// inherits neither snapshot suspension nor the previous foreground HWND.
 pub(super) struct LocationSnapshotGuard;
 
@@ -526,7 +560,7 @@ impl LocationSnapshotGuard {
     }
 
     fn reset() {
-        LOCATION_SNAPSHOT_SUSPENDED.set(false);
+        set_location_snapshot_suspended(false);
         LAST_FOREGROUND_HWND.set(None);
     }
 }
@@ -548,6 +582,171 @@ fn note_foreground_delivery(hwnd: u64) -> bool {
             true
         }
     })
+}
+
+/// Max geometry edges retained in the private per-run location
+/// inbox between promotions. One entry per HWND at most (repeat
+/// moves of the same window coalesce in place), so the bound
+/// is distinct windows moved during one promotion interval, never a
+/// repeat-move flood. Beyond the cap a new HWND's edge is dropped at
+/// stash time, but the owner wake still signals and the owner turn
+/// re-enumerates every window's geometry fresh, so no final geometry
+/// is lost: intermediate edges are notifications, never state.
+pub(super) const MAX_STASHED_LOCATION_EDGES: usize = 128;
+
+/// Private per-run location inbox content: geometry edges delivered
+/// on the dedicated location pump thread wait here, invisible to the
+/// owner hook queue, until `run_loop` promotes them immediately
+/// before its consuming drain (see [`promote_location_inbox`]). This
+/// ordering is load-bearing: the world apply path checks the
+/// non-consuming hook-pending guard before each independent write,
+/// and a location edge appended asynchronously mid-batch (the
+/// owner's own `SetWindowPos` echo) would abort every sibling write.
+/// Inboxed edges never trip that guard; promoted edges are drained
+/// at the same boundary that promotes them, before the next apply
+/// batch starts. Ordering is per-batch: a promoted batch appends
+/// behind owner edges already queued, preserving order within each
+/// side; a delivery arriving after promotion belongs to the next
+/// batch.
+#[derive(Default)]
+pub(super) struct LocationStash {
+    edges: Vec<WakeEdge>,
+}
+
+impl LocationStash {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bounded per-HWND coalescing push: a repeat move for an already
+    /// stashed HWND replaces that entry in place (latest delivery
+    /// facts, original queue position); a new HWND beyond the cap is
+    /// dropped (the wake still signals; see the cap note above).
+    pub(super) fn push(&mut self, edge: WakeEdge) {
+        if let Some(existing) = self.edges.iter_mut().find(|e| e.hwnd == edge.hwnd) {
+            *existing = edge;
+            return;
+        }
+        if self.edges.len() < MAX_STASHED_LOCATION_EDGES {
+            self.edges.push(edge);
+        }
+    }
+
+    fn take(&mut self) -> Vec<WakeEdge> {
+        std::mem::take(&mut self.edges)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+}
+
+/// Promote every edge in one location inbox into the existing owner
+/// hook queue, in inbox order. Called ONLY in `run_loop` immediately
+/// before the consuming drain — never from the generic pre/post
+/// message pumps, the hook-pending guard, or between independent
+/// writes — so a side-thread location edge can never abort an
+/// in-flight apply batch. Ordering is per-batch: the promoted batch
+/// appends behind owner edges already queued at promotion time,
+/// preserving relative order among promoted edges and among those
+/// owner edges; other hook ordering is unchanged. Returns how many
+/// edges were promoted. The inbox lock is released before the queue
+/// lock is taken (the sink only ever locks its inbox), so no lock
+/// ordering exists.
+pub(super) fn promote_location_inbox(inbox: &Mutex<LocationStash>) -> usize {
+    let edges = match inbox.lock() {
+        Ok(mut stash) => stash.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    let count = edges.len();
+    if count == 0 {
+        return 0;
+    }
+    let queue_owner = hook_queue();
+    let mut queue = match queue_owner.lock() {
+        Ok(queue) => queue,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    queue.extend(edges.into_iter().map(HookEvent::Wake));
+    count
+}
+
+/// Location-sink dispatch on the dedicated pump thread: shape-valid
+/// edges (re-checked with the trampoline's pure rule, before any lock
+/// or snapshot) stash privately; shape-invalid edges return false with
+/// no snapshot, no lock, and no owner signal. Trace delivery snapshots
+/// keep the historical gating exactly: captured only when tracing and
+/// not fullscreen-suspended (the synchronized cross-thread flag).
+/// Suspended edges still stash and wake — a fullscreen foreground
+/// resizing changes the suspend verdict the owner rechecks — only the
+/// diagnostic snapshot read is skipped.
+pub(super) fn dispatch_location(
+    inbox: &Mutex<LocationStash>,
+    ev: crate::ffi::WinEvent,
+    trace: bool,
+    snapshot: impl FnOnce(u32, u64) -> DeliverySnapshot,
+) -> bool {
+    if !crate::ffi::hooks::location_shape_accepted(ev.event, ev.hwnd, ev.id_object) {
+        return false;
+    }
+    let delivery = if trace && !location_snapshot_suspended() {
+        snapshot(ev.event, ev.hwnd)
+    } else {
+        DeliverySnapshot::Unknown
+    };
+    if let Ok(mut stash) = inbox.lock() {
+        stash.push(WakeEdge {
+            hwnd: ev.hwnd as isize,
+            cause: wake_cause(ev.event),
+            event: ev.event,
+            id_object: ev.id_object,
+            thread: ev.thread,
+            time: ev.time,
+            queued_mono_ms: super::trace::log_mono_ms(),
+            delivery,
+        });
+    }
+    true
+}
+
+/// Dedicated-pump location sink: stashes each valid geometry edge
+/// into its own per-run inbox, then signals the coalesced auto-reset
+/// owner wake. Push-then-signal ordering plus the owner's staged
+/// queue check at its next boundary make the handoff lossless (no
+/// wake can strand an edge, and a cap-dropped edge still wakes a
+/// turn that re-enumerates geometry). The inbox lives and dies with
+/// this sink instance: no process-global stash survives a run.
+pub(super) struct LocationEventSink {
+    wake: Arc<OwnedHandle>,
+    trace: bool,
+    inbox: Mutex<LocationStash>,
+}
+
+impl LocationEventSink {
+    pub(super) fn new(wake: Arc<OwnedHandle>, trace: bool) -> Self {
+        Self {
+            wake,
+            trace,
+            inbox: Mutex::new(LocationStash::new()),
+        }
+    }
+
+    /// Promote this run's inbox into the owner hook queue. The sole
+    /// call site is `run_loop`, immediately before its consuming
+    /// drain; see [`promote_location_inbox`] for the batch-ordering
+    /// rule.
+    pub(super) fn promote_inbox(&self) -> usize {
+        promote_location_inbox(&self.inbox)
+    }
+}
+
+impl crate::ffi::WinEventSink for LocationEventSink {
+    fn on_win_event(&self, ev: crate::ffi::WinEvent) {
+        if dispatch_location(&self.inbox, ev, self.trace, snapshot_delivery) {
+            let _ = crate::ffi::signal_event(&self.wake);
+        }
+    }
 }
 
 /// Owner-loop hook-event sink: the `extern` trampoline lives in
@@ -583,6 +782,15 @@ impl LoopEventSink {
         trace: bool,
         snapshot: impl FnOnce(u32, u64) -> DeliverySnapshot,
     ) {
+        // Locationchange never arrives here in production: the owner
+        // global range is gone and the dedicated location pump owns it
+        // (private stash, promoted at owner boundaries). Dropping it
+        // here keeps the owner callback free of location snapshots and
+        // preserves foreground/movesize ordering plus the raw-input
+        // foreground epoch exactly as before.
+        if ev.event == EVENT_OBJECT_LOCATIONCHANGE {
+            return;
+        }
         if ev.event == EVENT_SYSTEM_FOREGROUND && note_foreground_delivery(ev.hwnd) {
             // Before queueing: intermediate deliveries (B accepted, then
             // keyboard back to A) advance the raw-input epoch even when a
@@ -622,9 +830,7 @@ impl LoopEventSink {
             // Only short-circuit diagnostics. A fullscreen foreground can
             // resize without changing focus, so keep its ordinary wake:
             // the owner needs to recheck whether fullscreen still blocks.
-            let delivery = if trace
-                && (ev.event != EVENT_OBJECT_LOCATIONCHANGE || !LOCATION_SNAPSHOT_SUSPENDED.get())
-            {
+            let delivery = if trace {
                 snapshot(ev.event, ev.hwnd)
             } else {
                 DeliverySnapshot::Unknown
@@ -645,17 +851,26 @@ impl LoopEventSink {
     }
 }
 
-/// Drain pending loop-thread messages (delivering hook callbacks) without
-/// waiting. Returns true when anything flowed: the caller treats that as a
-/// wake hint, so work staged on this same thread (hook edges, tray picks,
-/// overlay clicks) never strands behind a blocking wait.
+/// Explicit owner pump boundary: drain pending loop-thread messages
+/// (delivering owner hook callbacks), then return. Returns true when
+/// anything flowed: the caller treats that as a wake hint, so work
+/// staged on this thread (hook edges, tray picks, overlay clicks)
+/// never strands behind a blocking wait. Location inbox promotion
+/// deliberately does NOT happen here or in any generic pre/post pump:
+/// `run_loop` promotes its per-run sink inbox once, immediately
+/// before the consuming drain, so a side-thread edge can never abort
+/// sibling writes mid-batch.
 pub(super) fn drain_owner_messages() -> bool {
     crate::ffi::drain_messages()
 }
 
-/// Non-destructive hook-queue probe: true when drained edges already wait.
-/// The blocking wait below still collects them; this only lets the caller
-/// skip the block with a zero-timeout collect when work is already staged.
+/// Non-destructive hook-queue probe over *promoted* edges only: true
+/// when drained edges already wait. The private location stash is
+/// deliberately invisible here — this probe is the apply-batch guard
+/// (`real_hook_pending`), and an unpromoted side-thread location edge
+/// (including the owner's own write echo) must never abort sibling
+/// writes. Once promoted, the guard reads them non-consumingly until
+/// the consuming drain takes the queue at its boundary.
 pub(super) fn hook_edges_pending() -> bool {
     hook_queue()
         .lock()
@@ -951,9 +1166,13 @@ pub(super) fn pump_wait_with_intent(
             }
         }
     }
-    // Dispatched callbacks below may queue hook events: once any
-    // message flows, this turn does full owner work even when the wait
-    // itself returned an ack or timeout reason.
+    // Post-wait delivery boundary: dispatched callbacks below may queue
+    // hook events for this turn's consuming drain. Location inbox
+    // edges are NOT promoted here (generic post-wait pump): `run_loop`
+    // promotes its per-run inbox once, immediately before that drain,
+    // never between writes inside a tick. Once any message flows,
+    // this turn does full owner work even when the wait itself
+    // returned an ack or timeout reason.
     if crate::ffi::drain_messages() {
         woke.message = true;
     }
@@ -1936,8 +2155,9 @@ mod cause_tests {
     }
 
     #[test]
-    fn location_callback_snapshots_only_when_tracing_and_not_suspended() {
+    fn location_dispatch_stashes_and_snapshots_only_when_tracing_and_not_suspended() {
         clear_queue();
+        let inbox = Mutex::new(LocationStash::new());
         let event = crate::ffi::WinEvent {
             event: EVENT_OBJECT_LOCATIONCHANGE,
             hwnd: 42,
@@ -1945,6 +2165,16 @@ mod cause_tests {
             thread: 11,
             time: 12,
         };
+        // The owner sink never handles location anymore: no snapshot,
+        // no queue entry, no stash entry from that route.
+        let mut owner_calls = 0;
+        LoopEventSink::dispatch(event, true, |_, _| {
+            owner_calls += 1;
+            DeliverySnapshot::Unknown
+        });
+        assert_eq!(owner_calls, 0, "owner sink must not snapshot location");
+        assert!(!hook_edges_pending());
+        assert_eq!(promote_location_inbox(&inbox), 0);
         let captured = DeliverySnapshot::DeliveryRead {
             pid: Some(400),
             tag: Some("tag-f".to_string()),
@@ -1956,11 +2186,21 @@ mod cause_tests {
             (true, false, true),
         ] {
             set_location_snapshot_suspended(suspended);
-            LoopEventSink::dispatch(event, trace, |kind, hwnd| {
-                assert_eq!((kind, hwnd), (EVENT_OBJECT_LOCATIONCHANGE, 42));
-                calls += 1;
-                captured.clone()
-            });
+            let before = calls;
+            assert!(
+                dispatch_location(&inbox, event, trace, |kind, hwnd| {
+                    assert_eq!((kind, hwnd), (EVENT_OBJECT_LOCATIONCHANGE, 42));
+                    calls += 1;
+                    captured.clone()
+                }),
+                "valid location (incl. suspended) must stash and wake"
+            );
+            assert_eq!(calls - before, i32::from(expect_capture));
+            // Private stash: invisible to the queue and its pending
+            // guard until an explicit boundary promotes it.
+            assert!(!hook_edges_pending(), "stash must stay invisible");
+            assert_eq!(promote_location_inbox(&inbox), 1);
+            assert!(hook_edges_pending(), "promoted edge is now pending");
             let HookEvent::Wake(edge) = hook_queue().lock().unwrap().pop().unwrap() else {
                 panic!("location must remain a product wake");
             };
@@ -1974,8 +2214,115 @@ mod cause_tests {
                     DeliverySnapshot::Unknown
                 }
             );
-            assert_eq!(calls, i32::from(expect_capture));
         }
+        set_location_snapshot_suspended(false);
+        clear_queue();
+    }
+
+    #[test]
+    fn location_sink_drops_bad_shape_without_signal_or_snapshot() {
+        clear_queue();
+        set_location_snapshot_suspended(false);
+        let wake =
+            std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
+        let sink = LocationEventSink::new(std::sync::Arc::clone(&wake), true);
+        use crate::ffi::WinEventSink as _;
+        for (event, hwnd, id_object) in [
+            (EVENT_OBJECT_LOCATIONCHANGE, 0, OBJID_WINDOW),
+            (EVENT_OBJECT_LOCATIONCHANGE, 42, OBJID_WINDOW + 1),
+            (EVENT_OBJECT_LOCATIONCHANGE, 42, -3),
+            (EVENT_OBJECT_CREATE, 42, OBJID_WINDOW),
+        ] {
+            sink.on_win_event(crate::ffi::WinEvent {
+                event,
+                hwnd,
+                id_object,
+                thread: 11,
+                time: 12,
+            });
+        }
+        assert!(
+            !crate::ffi::event_signaled(&wake),
+            "bad shape must never signal the owner wake"
+        );
+        assert_eq!(sink.promote_inbox(), 0, "bad shape never stashes");
+        assert!(!hook_edges_pending());
+        // Pure dispatch seam: snapshot closure untouched for bad shape.
+        let mut calls = 0;
+        assert!(!dispatch_location(
+            &sink.inbox,
+            crate::ffi::WinEvent {
+                event: EVENT_OBJECT_LOCATIONCHANGE,
+                hwnd: 0,
+                id_object: OBJID_WINDOW,
+                thread: 11,
+                time: 12,
+            },
+            true,
+            |_, _| {
+                calls += 1;
+                DeliverySnapshot::Unknown
+            },
+        ));
+        assert_eq!(calls, 0);
+        // Valid edges signal once (coalesced) and stash one entry per
+        // HWND no matter how often the window moves before promotion.
+        for _ in 0..3 {
+            sink.on_win_event(crate::ffi::WinEvent {
+                event: EVENT_OBJECT_LOCATIONCHANGE,
+                hwnd: 42,
+                id_object: OBJID_WINDOW,
+                thread: 11,
+                time: 12,
+            });
+        }
+        assert!(
+            crate::ffi::event_signaled(&wake),
+            "valid edge must signal the coalesced wake"
+        );
+        assert!(
+            !crate::ffi::event_signaled(&wake),
+            "auto-reset wake coalesces repeats to one pending wake"
+        );
+        assert_eq!(sink.promote_inbox(), 1, "same-HWND moves coalesce");
+        clear_queue();
+    }
+
+    #[test]
+    fn location_stash_coalesces_per_hwnd_and_caps_distinct() {
+        fn edge(hwnd: isize, queued: u64) -> WakeEdge {
+            let mut edge = WakeEdge::test_with_event(
+                hwnd,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                DeliverySnapshot::Unknown,
+            );
+            edge.queued_mono_ms = queued;
+            edge
+        }
+        let mut stash = LocationStash::new();
+        stash.push(edge(42, 1));
+        stash.push(edge(42, 2));
+        stash.push(edge(43, 3));
+        let taken = stash.take();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0].hwnd, 42);
+        assert_eq!(taken[0].queued_mono_ms, 2, "latest delivery facts win");
+        assert_eq!(taken[1].hwnd, 43);
+        assert!(stash.is_empty());
+        // Cap: distinct HWNDs beyond the bound drop, but replacing an
+        // already-stashed HWND still coalesces even at the cap.
+        let mut full = LocationStash::new();
+        for i in 0..MAX_STASHED_LOCATION_EDGES {
+            full.push(edge(1000 + i as isize, i as u64));
+        }
+        full.push(edge(999_999, 1));
+        full.push(edge(1000, 77));
+        let taken_full = full.take();
+        assert_eq!(taken_full.len(), MAX_STASHED_LOCATION_EDGES);
+        assert_eq!(
+            taken_full[0].queued_mono_ms, 77,
+            "at the cap a repeat still coalesces in place"
+        );
     }
 
     #[test]
@@ -1983,13 +2330,13 @@ mod cause_tests {
         set_location_snapshot_suspended(true);
         let guard = LocationSnapshotGuard::new();
         assert!(
-            !LOCATION_SNAPSHOT_SUSPENDED.get(),
+            !location_snapshot_suspended(),
             "guard creation must clear a stale suspension"
         );
         set_location_snapshot_suspended(true);
         drop(guard);
         assert!(
-            !LOCATION_SNAPSHOT_SUSPENDED.get(),
+            !location_snapshot_suspended(),
             "guard drop must clear the suspension"
         );
     }

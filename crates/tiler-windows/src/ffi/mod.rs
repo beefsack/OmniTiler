@@ -92,8 +92,9 @@ pub use fs::{
     watch_raw_handle, watch_signaled,
 };
 pub use hooks::{
-    WinEvent, WinEventHook, WinEventSink, install_taskbar_hook, install_win_event_hook,
-    install_win_event_hook_for_pid, set_win_event_sink, take_taskbar_events,
+    LocationPump, WinEvent, WinEventHook, WinEventSink, install_taskbar_hook,
+    install_win_event_hook, install_win_event_hook_for_pid, set_win_event_sink,
+    take_taskbar_events,
 };
 pub use icons::{AppIcon, IconPixels, class_icon, exe_icon, message_icon, render_icon};
 pub use input::{
@@ -126,7 +127,9 @@ pub use process::{
     open_own_lifecycle, open_process_query, process_liveness, session_of_pid, user_sid_of,
     windows_directory,
 };
-pub use pump::{MsgWaitOutcome, TimerMessage, drain_messages, msg_wait, msg_wait_raw};
+pub use pump::{
+    MsgWaitOutcome, TimerMessage, drain_messages, drain_messages_bounded, msg_wait, msg_wait_raw,
+};
 pub use pump::{kill_thread_timer, prime_thread_queue, set_thread_timer, wait_timer_message};
 pub use raw_input::{RawPointerDiag, RawPointerService, pointer_activity};
 pub use settings_dialog::{DiscardEnd, PreviewEnd, ask_discard, ask_preview, show_info};

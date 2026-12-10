@@ -5,10 +5,13 @@
 //! installed by the owner loop. Hook handles are RAII: drop unhooks.
 //! Event filtering (which edges become wakes) stays with the caller.
 
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle, RawHandle};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_LOCATIONCHANGE;
 
 /// One delivered WinEvent, plain values only.
 #[derive(Debug, Clone, Copy)]
@@ -114,6 +117,224 @@ fn install_win_event_hook_for(event_min: u32, event_max: u32, pid: u32) -> Optio
         return None;
     }
     Some(WinEventHook { raw })
+}
+
+/// Bounded installation-ready handshake for the dedicated location
+/// pump, waited on internally by [`LocationPump::start`] only. The
+/// owner refuses the run on failure before its first read/dispatch, so
+/// no geometry change can be missed between owner startup reads and
+/// hook installation.
+const LOCATION_READY_WAIT: Duration = Duration::from_secs(2);
+
+/// Win32 object id for window-scoped events (`OBJID_WINDOW`).
+const LOCATION_OBJID_WINDOW: i32 = 0;
+
+/// Pure native shape rule for the location trampoline: only a real
+/// `EVENT_OBJECT_LOCATIONCHANGE` with a non-null HWND and a window object
+/// id is a geometry edge. Checked on plain callback values *before* any
+/// shared lock, snapshot read, or owner signal, so menu/scrollbar/client
+/// noise and null-HWND deliveries never reach the sink at all.
+pub(crate) fn location_shape_accepted(event: u32, hwnd: u64, id_object: i32) -> bool {
+    event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != 0 && id_object == LOCATION_OBJID_WINDOW
+}
+
+thread_local! {
+    /// Location sink for trampoline deliveries on this thread. Only
+    /// the dedicated pump thread installs the location hook, and
+    /// [`LocationPump::start`] initializes this slot from its sink
+    /// argument on that thread; the slot is cleared before the thread
+    /// exits, so no process-global retains the sink (and its
+    /// owner-wake event `Arc`) after stop or a startup failure.
+    static LOCATION_SINK: std::cell::RefCell<Option<Arc<dyn WinEventSink>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn set_location_sink_on_current_thread(sink: Option<Arc<dyn WinEventSink>>) {
+    LOCATION_SINK.with(|slot| *slot.borrow_mut() = sink);
+}
+
+/// Location-only trampoline. The shape check runs first on plain
+/// values; rejected deliveries touch no sink slot and signal nothing.
+/// Accepted edges forward to this thread's location sink under the
+/// same panic containment as the main trampoline.
+unsafe extern "system" fn location_trampoline(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    thread: u32,
+    time: u32,
+) {
+    let hwnd_u64 = hwnd as usize as u64;
+    if !location_shape_accepted(event, hwnd_u64, id_object) {
+        return;
+    }
+    let sink = LOCATION_SINK
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten();
+    if let Some(sink) = sink {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sink.on_win_event(WinEvent {
+                event,
+                hwnd: hwnd_u64,
+                id_object,
+                thread,
+                time,
+            });
+        }));
+    }
+}
+
+/// Install the single out-of-context location-only hook (all processes,
+/// all threads) on the calling pump thread; `None` when refused. The
+/// returned handle must be dropped (unhooked) on that same thread.
+fn install_location_hook() -> Option<WinEventHook> {
+    let raw = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            std::ptr::null_mut(),
+            Some(location_trampoline),
+            0,
+            0,
+            windows_sys::Win32::UI::WindowsAndMessaging::WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if raw.is_null() {
+        return None;
+    }
+    Some(WinEventHook { raw })
+}
+
+/// Max messages the location pump dispatches in one
+/// `drain_messages_bounded` pass before rechecking control at the
+/// wait: a message flood cannot starve shutdown behind an unbounded
+/// drain, and the bounded drain also rechecks the control event
+/// between messages.
+const LOCATION_DRAIN_BUDGET: usize = 64;
+
+/// Dedicated location pump thread: takes ownership of the location
+/// sink (thread-local on this thread, cleared when it exits), primes
+/// its message queue, installs the location-only hook, reports
+/// readiness, then blocks in an infinite
+/// `MsgWaitForMultipleObjectsEx` over the control event plus its
+/// message queue (no timer, no poll). Deliveries dispatch through
+/// bounded drains that recheck control during a flood (the
+/// predicate's auto-reset probe consuming a stop signal is safe:
+/// the loop then breaks directly); the hook drops (unhooks) on this
+/// thread when the control event stops the loop.
+fn location_pump_main(
+    control: Arc<OwnedHandle>,
+    sink: Arc<dyn WinEventSink>,
+    ready: std::sync::mpsc::Sender<bool>,
+) {
+    set_location_sink_on_current_thread(Some(sink));
+    crate::ffi::prime_thread_queue();
+    let hook = install_location_hook();
+    let _ = ready.send(hook.is_some());
+    let Some(hook) = hook else {
+        set_location_sink_on_current_thread(None);
+        return;
+    };
+    loop {
+        match crate::ffi::msg_wait(&[control.as_raw_handle()], u32::MAX) {
+            crate::ffi::MsgWaitOutcome::Signaled(_) => break,
+            crate::ffi::MsgWaitOutcome::Message => {
+                if crate::ffi::drain_messages_bounded(
+                    &|| crate::ffi::event_signaled(&control),
+                    LOCATION_DRAIN_BUDGET,
+                ) {
+                    break;
+                }
+            }
+            crate::ffi::MsgWaitOutcome::Timeout => {}
+            crate::ffi::MsgWaitOutcome::Failed => break,
+        }
+    }
+    drop(hook);
+    set_location_sink_on_current_thread(None);
+}
+
+/// Owner handle for exactly one dedicated location pump thread.
+/// [`start`](Self::start) waits internally for installation readiness;
+/// [`stop`](Self::stop) (and `Drop`) signal the control event and join,
+/// so the pump unhooks on its own thread and never outlives the owner
+/// run.
+pub struct LocationPump {
+    control: Arc<OwnedHandle>,
+    owner_wake: Arc<OwnedHandle>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LocationPump {
+    /// Spawn the pump thread around the caller-owned owner wake event
+    /// (the same auto-reset handle the location sink signals) and wait
+    /// inside this call for its installation-ready report: `Some` only
+    /// when the location hook installed on the pump thread. On spawn,
+    /// install, or ready-timeout failure the thread is signaled and
+    /// joined here — failure cleanup on the pump thread, which owns
+    /// the sink thread-locally — before returning `None`; the caller
+    /// decides whether that refuses the run.
+    pub fn start(sink: Arc<dyn WinEventSink>, owner_wake: Arc<OwnedHandle>) -> Option<Self> {
+        let control = Arc::new(crate::ffi::create_auto_reset_event()?);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread_control = Arc::clone(&control);
+        let thread = std::thread::Builder::new()
+            .name("omnitiler-location".to_owned())
+            .spawn(move || location_pump_main(thread_control, sink, ready_tx))
+            .ok()?;
+        if !matches!(ready_rx.recv_timeout(LOCATION_READY_WAIT), Ok(true)) {
+            let _ = crate::ffi::signal_event(&control);
+            let _ = thread.join();
+            return None;
+        }
+        Some(Self {
+            control,
+            owner_wake,
+            thread: Some(thread),
+        })
+    }
+
+    /// Owner notification event for the outer wait: signaled (coalesced
+    /// by the auto-reset event) by the location sink after each valid
+    /// geometry edge is stashed.
+    pub fn owner_raw(&self) -> RawHandle {
+        self.owner_wake.as_raw_handle()
+    }
+
+    /// Stop the pump: signal the control event and join (the hook
+    /// unhooks on the pump thread before it exits). Idempotent.
+    pub fn stop(&mut self) {
+        let _ = crate::ffi::signal_event(&self.control);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for LocationPump {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn drive_location_event(event: u32, hwnd: u64, id_object: i32, thread: u32, time: u32) {
+    // Offline drive through the location trampoline: no hook is
+    // installed, the fabricated handle is only converted to an id.
+    unsafe {
+        location_trampoline(
+            std::ptr::null_mut(),
+            event,
+            hwnd as usize as HWND,
+            id_object,
+            0,
+            thread,
+            time,
+        );
+    }
 }
 
 /// Taskbar-scoped WinEvent queue: only the pid-scoped taskbar hooks below
@@ -457,5 +678,34 @@ mod tests {
         let (again, overflowed) = super::take_taskbar_events();
         assert!(again.is_empty());
         assert!(!overflowed);
+    }
+
+    #[test]
+    fn location_trampoline_drops_bad_shape_before_sink() {
+        // Native shape routing: null HWND, non-window object ids, and
+        // non-location events are dropped by the pure shape rule before
+        // any sink access, so the recording sink stays empty. A valid
+        // window-scoped location edge forwards every field unchanged.
+        // Values use the imported constant so they cannot drift.
+        let record = Arc::new(Record {
+            events: Mutex::new(Vec::new()),
+        });
+        set_location_sink_on_current_thread(Some(record.clone()));
+        super::drive_location_event(EVENT_OBJECT_LOCATIONCHANGE, 0, 0, 42, 7);
+        super::drive_location_event(EVENT_OBJECT_LOCATIONCHANGE, 0x1234, 1, 42, 7);
+        super::drive_location_event(EVENT_OBJECT_LOCATIONCHANGE, 0x1234, -3, 42, 7);
+        super::drive_location_event(0x8005, 0x1234, 0, 42, 7);
+        assert!(
+            record.events.lock().expect("record lock").is_empty(),
+            "bad shape must never reach the sink"
+        );
+        super::drive_location_event(EVENT_OBJECT_LOCATIONCHANGE, 0x1234, 0, 42, 7);
+        let events = record.events.lock().expect("record lock");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, EVENT_OBJECT_LOCATIONCHANGE);
+        assert_eq!(events[0].hwnd, 0x1234);
+        assert_eq!(events[0].id_object, 0);
+        assert_eq!(events[0].thread, 42);
+        assert_eq!(events[0].time, 7);
     }
 }

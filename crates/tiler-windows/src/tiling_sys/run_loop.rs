@@ -425,19 +425,40 @@ pub(super) fn run_tile_loop(
             },
         }),
     );
-    // Hook on this thread; this thread pumps messages, so callbacks run here.
-    // Four narrow hooks keep the callback cheap: foreground wakes, move/size
-    // transitions queue losslessly, object create/destroy/show/hide wakes,
-    // and explicit location-change wakes (a range up to LOCATIONCHANGE would
-    // also pull unrelated state-change noise, so it stays separate).
-    // The `extern` trampoline lives in `crate::ffi`; the safe sink below
-    // carries the unchanged hook-queue policy. Guards unhook on drop, so a
-    // failed install cleans up simply by returning.
+    // Hooks on this thread; this thread pumps messages, so foreground,
+    // move/size, create/destroy/show/hide (and trace-only switch)
+    // callbacks run here with unchanged ordering and epoch semantics.
+    // Locationchange is deliberately NOT an owner-global range here: a
+    // single location-only hook runs on a cheap dedicated pump thread
+    // (below), stashing edges privately for promotion at owner
+    // pump/drain boundaries only. The `extern` trampolines live in
+    // `crate::ffi`; the safe sinks carry the unchanged queue policy.
+    // Guards unhook on drop, so a failed install cleans up by returning.
     crate::ffi::set_win_event_sink(if trace {
         std::sync::Arc::new(super::observe::JourneyEventSink)
     } else {
         std::sync::Arc::new(LoopEventSink)
     });
+    // Dedicated location pump, installed and handshake-confirmed inside
+    // `LocationPump::start` before any owner hook, read, or dispatch
+    // below: the pump thread installs the single location-only hook and
+    // `start` returns `None` (after failure cleanup on that thread) on
+    // spawn or install failure, and the owner refuses the run exactly
+    // like a failed owner hook (a pure external move or a fullscreen
+    // resize may have no other wake). The sink is owned by the pump
+    // thread (thread-local there, dropped with it) and signals the
+    // coalesced auto-reset wake after each inboxed edge; `run_loop`
+    // promotes this run's inbox once per turn, immediately before
+    // the consuming drain.
+    let location_wake = crate::ffi::create_auto_reset_event()
+        .map(Arc::new)
+        .ok_or_else(|| err("error: location wake creation failed"))?;
+    let location_sink = Arc::new(super::observe::LocationEventSink::new(
+        location_wake.clone(),
+        trace,
+    ));
+    let mut location_pump = crate::ffi::LocationPump::start(location_sink.clone(), location_wake)
+        .ok_or_else(|| err("error: location pump start failed"))?;
     // Trace-only Alt-Tab journey capture: SWITCHSTART/SWITCHEND ride the
     // same out-of-context pumped feed (no new input path, no timers or
     // retries); recording only, never core/focus/memory/attribution. The
@@ -453,7 +474,6 @@ pub(super) fn run_tile_loop(
                 .max(EVENT_OBJECT_DESTROY)
                 .max(EVENT_OBJECT_HIDE),
         ),
-        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     ]
     .into_iter()
     .chain(super::observe::switch_hook_range(trace))
@@ -1034,7 +1054,10 @@ pub(super) fn run_tile_loop(
                 }
                 sel.requested_ms
             };
-            let mut extras = [std::ptr::null_mut(); 5];
+            // Wait capacity: input + ack are the 2 reserved handles in
+            // the 8-handle wait, leaving 6 extras (ledger, settings,
+            // pager icon, gaming, cursor, location).
+            let mut extras = [std::ptr::null_mut(); 6];
             let mut extra_count: usize = 0;
             if let Some(watch) = ledger_watch.as_ref() {
                 extras[extra_count] = watch.raw();
@@ -1065,6 +1088,15 @@ pub(super) fn run_tile_loop(
                 && let Some(wake) = state.cursor_wake.owner_event()
             {
                 extras[extra_count] = wake;
+                extra_count += 1;
+            }
+            // Dedicated location-pump wake: one coalesced pending wake
+            // at a time, appended as an extra so a signaled handle is a
+            // full-turn `notify` and never replaces input/render wakes.
+            // The stashed edges themselves promote only at the outer
+            // pump/drain boundaries around this wait.
+            if extra_count < extras.len() {
+                extras[extra_count] = location_pump.owner_raw();
                 extra_count += 1;
             }
             // Trace-only wait-duration sample for early-vs-genuine timeout
@@ -1162,6 +1194,14 @@ pub(super) fn run_tile_loop(
                     ow_counts.note_wait(wait, *diag);
                 }
             }
+            // Sole location promotion point: this run's sink inbox
+            // promotes into the owner queue once, immediately before
+            // the consuming drain (never in generic pre/post pumps or
+            // the hook-pending guard), so a side-thread edge cannot
+            // abort sibling writes mid-batch. Ordering is per-batch:
+            // the promoted batch appends behind already-queued owner
+            // edges, preserving order within each side.
+            location_sink.promote_inbox();
             let drain = drain_hook_edges(&mut state, me, &log_path);
             // The drain strictly precedes observation and apply with no
             // message pump between, so every preserved foreground edge
@@ -1196,6 +1236,12 @@ pub(super) fn run_tile_loop(
                 state.pager_present_dirty = true;
             }
             let mut woke = drain.woke;
+            // No take_wake probe: the location wake handle rides the
+            // outer wait's handle set, so an edge inboxed after the
+            // promotion above signaled that auto-reset handle and the
+            // next wait returns at once; its inbox then promotes at
+            // the next turn's pre-drain point. No stranded edge, and
+            // no duplicate turn from a consumed probe.
             // Trace-only batch breakdown for the owner-work sample; default
             // runs skip the counting.
             let ow_batch_total: u64 = drain.batch_total;
@@ -1430,6 +1476,10 @@ pub(super) fn run_tile_loop(
     for line in state.render_frames.take_end_of_run(Instant::now()) {
         log_json_at(&log_path, line);
     }
+    // Location pump stops first: signal + join unhooks on the pump
+    // thread, so no side-thread edge can stash after this point. The
+    // private stash then dies with the run (no promotion in teardown).
+    location_pump.stop();
     drop(hooks);
     // Stop after unhook.
     drop(location_snapshot_guard);

@@ -14,20 +14,45 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// Drain pending loop-thread messages (delivering hook callbacks) without
 /// waiting. Returns true when anything flowed.
 pub fn drain_messages() -> bool {
+    drain_messages_inner(None, usize::MAX).0
+}
+
+/// Bounded variant of [`drain_messages`] for a thread that must stay
+/// responsive to a stop signal during a message flood: after each
+/// dispatched message (at most `budget` of them) `stop` is rechecked,
+/// and true is returned as soon as it holds instead of draining the
+/// whole queue first. The predicate is the caller's local stop probe
+/// (e.g. an auto-reset control event); when it reports true the caller
+/// owns acting on that signal directly, not re-waiting on it.
+pub fn drain_messages_bounded(stop: &dyn Fn() -> bool, budget: usize) -> bool {
+    drain_messages_inner(Some(stop), budget).1
+}
+
+fn drain_messages_inner(stop: Option<&dyn Fn() -> bool>, budget: usize) -> (bool, bool) {
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     let mut flowed = false;
+    let mut seen: usize = 0;
     loop {
+        if seen >= budget {
+            break;
+        }
+        if let Some(stop) = stop
+            && stop()
+        {
+            return (flowed, true);
+        }
         let has = unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) };
         if has == 0 {
             break;
         }
         flowed = true;
+        seen += 1;
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-    flowed
+    (flowed, false)
 }
 
 /// Outcome of one alertable wait over `handles` plus the thread message
