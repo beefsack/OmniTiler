@@ -513,59 +513,26 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Fullscreen snapshot suspension for location deliveries. Production
-/// reads it on the dedicated location pump thread while the owner
-/// writes it at suspend/resume transitions, so it is a process-global
-/// atomic (synchronized, no stale per-thread copy). Test builds keep
-/// the historical per-test-thread cell so parallel tests stay isolated;
-/// production callback threads are not test threads.
-#[cfg(not(test))]
-static LOCATION_SNAPSHOT_SUSPENDED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Clear the owner-thread foreground HWND dedup at the lifecycle
+/// boundaries so a reused thread does not inherit the previous
+/// foreground HWND. Location snapshot suspension needs no guard:
+/// it lives on the per-run `LocationEventSink`, which starts
+/// unsuspended and dies with its joined pump, so no flag can be
+/// inherited by the next run.
+pub(super) struct ForegroundDeliveryGuard;
 
-#[cfg(test)]
-thread_local! {
-    static TEST_LOCATION_SNAPSHOT_SUSPENDED: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-#[cfg(not(test))]
-pub(super) fn set_location_snapshot_suspended(suspended: bool) {
-    LOCATION_SNAPSHOT_SUSPENDED.store(suspended, std::sync::atomic::Ordering::SeqCst);
-}
-
-#[cfg(test)]
-pub(super) fn set_location_snapshot_suspended(suspended: bool) {
-    TEST_LOCATION_SNAPSHOT_SUSPENDED.with(|v| v.set(suspended));
-}
-
-#[cfg(not(test))]
-pub(super) fn location_snapshot_suspended() -> bool {
-    LOCATION_SNAPSHOT_SUSPENDED.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-#[cfg(test)]
-pub(super) fn location_snapshot_suspended() -> bool {
-    TEST_LOCATION_SNAPSHOT_SUSPENDED.with(std::cell::Cell::get)
-}
-
-/// Clear owner-hook state at the lifecycle boundaries so a reused thread
-/// inherits neither snapshot suspension nor the previous foreground HWND.
-pub(super) struct LocationSnapshotGuard;
-
-impl LocationSnapshotGuard {
+impl ForegroundDeliveryGuard {
     pub(super) fn new() -> Self {
         Self::reset();
         Self
     }
 
     fn reset() {
-        set_location_snapshot_suspended(false);
         LAST_FOREGROUND_HWND.set(None);
     }
 }
 
-impl Drop for LocationSnapshotGuard {
+impl Drop for ForegroundDeliveryGuard {
     fn drop(&mut self) {
         Self::reset();
     }
@@ -672,54 +639,18 @@ pub(super) fn promote_location_inbox(inbox: &Mutex<LocationStash>) -> usize {
     count
 }
 
-/// Location-sink dispatch on the dedicated pump thread: shape-valid
-/// edges (re-checked with the trampoline's pure rule, before any lock
-/// or snapshot) stash privately; shape-invalid edges return false with
-/// no snapshot, no lock, and no owner signal. Trace delivery snapshots
-/// keep the historical gating exactly: captured only when tracing and
-/// not fullscreen-suspended (the synchronized cross-thread flag).
-/// Suspended edges still stash and wake — a fullscreen foreground
-/// resizing changes the suspend verdict the owner rechecks — only the
-/// diagnostic snapshot read is skipped.
-pub(super) fn dispatch_location(
-    inbox: &Mutex<LocationStash>,
-    ev: crate::ffi::WinEvent,
-    trace: bool,
-    snapshot: impl FnOnce(u32, u64) -> DeliverySnapshot,
-) -> bool {
-    if !crate::ffi::hooks::location_shape_accepted(ev.event, ev.hwnd, ev.id_object) {
-        return false;
-    }
-    let delivery = if trace && !location_snapshot_suspended() {
-        snapshot(ev.event, ev.hwnd)
-    } else {
-        DeliverySnapshot::Unknown
-    };
-    if let Ok(mut stash) = inbox.lock() {
-        stash.push(WakeEdge {
-            hwnd: ev.hwnd as isize,
-            cause: wake_cause(ev.event),
-            event: ev.event,
-            id_object: ev.id_object,
-            thread: ev.thread,
-            time: ev.time,
-            queued_mono_ms: super::trace::log_mono_ms(),
-            delivery,
-        });
-    }
-    true
-}
-
 /// Dedicated-pump location sink: stashes each valid geometry edge
 /// into its own per-run inbox, then signals the coalesced auto-reset
 /// owner wake. Push-then-signal ordering plus the owner's staged
 /// queue check at its next boundary make the handoff lossless (no
 /// wake can strand an edge, and a cap-dropped edge still wakes a
 /// turn that re-enumerates geometry). The inbox lives and dies with
-/// this sink instance: no process-global stash survives a run.
+/// this sink instance: no process-global stash survives a run, and
+/// snapshot suspension lives on this instance too, never globally.
 pub(super) struct LocationEventSink {
     wake: Arc<OwnedHandle>,
     trace: bool,
+    suspended: std::sync::atomic::AtomicBool,
     inbox: Mutex<LocationStash>,
 }
 
@@ -728,8 +659,56 @@ impl LocationEventSink {
         Self {
             wake,
             trace,
+            suspended: std::sync::atomic::AtomicBool::new(false),
             inbox: Mutex::new(LocationStash::new()),
         }
+    }
+
+    /// Owner-thread suspend/resume transition for this run's sink
+    /// only: the dedicated pump thread reads the same atomic, so a
+    /// new sink (starting unsuspended) never inherits a prior run's
+    /// suspension.
+    pub(super) fn set_snapshot_suspended(&self, suspended: bool) {
+        self.suspended
+            .store(suspended, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Location-sink dispatch on the dedicated pump thread: shape-valid
+    /// edges (re-checked with the trampoline's pure rule, before any lock,
+    /// suspension read, or snapshot) stash privately into this sink's
+    /// inbox; shape-invalid edges return false with no snapshot, no lock,
+    /// and no owner signal. Returns true for stashed edges (including
+    /// suspended ones, so the caller still wakes the owner — a fullscreen
+    /// foreground resizing changes the suspend verdict the owner
+    /// rechecks); only the diagnostic snapshot read is skipped while
+    /// suspended. Trace snapshots keep the historical gating exactly:
+    /// captured only when this sink traces and is not suspended.
+    fn dispatch_location(
+        &self,
+        ev: crate::ffi::WinEvent,
+        snapshot: impl FnOnce(u32, u64) -> DeliverySnapshot,
+    ) -> bool {
+        if !crate::ffi::hooks::location_shape_accepted(ev.event, ev.hwnd, ev.id_object) {
+            return false;
+        }
+        let delivery = if self.trace && !self.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            snapshot(ev.event, ev.hwnd)
+        } else {
+            DeliverySnapshot::Unknown
+        };
+        if let Ok(mut stash) = self.inbox.lock() {
+            stash.push(WakeEdge {
+                hwnd: ev.hwnd as isize,
+                cause: wake_cause(ev.event),
+                event: ev.event,
+                id_object: ev.id_object,
+                thread: ev.thread,
+                time: ev.time,
+                queued_mono_ms: super::trace::log_mono_ms(),
+                delivery,
+            });
+        }
+        true
     }
 
     /// Promote this run's inbox into the owner hook queue. The sole
@@ -743,7 +722,7 @@ impl LocationEventSink {
 
 impl crate::ffi::WinEventSink for LocationEventSink {
     fn on_win_event(&self, ev: crate::ffi::WinEvent) {
-        if dispatch_location(&self.inbox, ev, self.trace, snapshot_delivery) {
+        if self.dispatch_location(ev, snapshot_delivery) {
             let _ = crate::ffi::signal_event(&self.wake);
         }
     }
@@ -819,7 +798,7 @@ impl LoopEventSink {
         } else if window_edge_wakes(ev.event, ev.id_object) {
             // Window-scoped SHOW/HIDE additionally bumps the bounded visibility
             // generation (the `Wake` push below is unchanged). All other edges -
-            // including foreground/create/destroy/location - leave it alone, so
+            // including foreground/create/destroy - leave it alone, so
             // only genuine visibility notifications can wake a joint batch wait.
             // The cause rides along for trace-only diagnostics; drain and gate
             // semantics treat every wake identically.
@@ -827,9 +806,6 @@ impl LoopEventSink {
             if matches!(cause, HookCause::Visibility) {
                 bump_visibility_generation();
             }
-            // Only short-circuit diagnostics. A fullscreen foreground can
-            // resize without changing focus, so keep its ordinary wake:
-            // the owner needs to recheck whether fullscreen still blocks.
             let delivery = if trace {
                 snapshot(ev.event, ev.hwnd)
             } else {
@@ -2157,7 +2133,8 @@ mod cause_tests {
     #[test]
     fn location_dispatch_stashes_and_snapshots_only_when_tracing_and_not_suspended() {
         clear_queue();
-        let inbox = Mutex::new(LocationStash::new());
+        let wake =
+            std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
         let event = crate::ffi::WinEvent {
             event: EVENT_OBJECT_LOCATIONCHANGE,
             hwnd: 42,
@@ -2166,7 +2143,7 @@ mod cause_tests {
             time: 12,
         };
         // The owner sink never handles location anymore: no snapshot,
-        // no queue entry, no stash entry from that route.
+        // no queue entry from that route.
         let mut owner_calls = 0;
         LoopEventSink::dispatch(event, true, |_, _| {
             owner_calls += 1;
@@ -2174,7 +2151,6 @@ mod cause_tests {
         });
         assert_eq!(owner_calls, 0, "owner sink must not snapshot location");
         assert!(!hook_edges_pending());
-        assert_eq!(promote_location_inbox(&inbox), 0);
         let captured = DeliverySnapshot::DeliveryRead {
             pid: Some(400),
             tag: Some("tag-f".to_string()),
@@ -2185,10 +2161,11 @@ mod cause_tests {
             (true, true, false),
             (true, false, true),
         ] {
-            set_location_snapshot_suspended(suspended);
+            let sink = LocationEventSink::new(std::sync::Arc::clone(&wake), trace);
+            sink.set_snapshot_suspended(suspended);
             let before = calls;
             assert!(
-                dispatch_location(&inbox, event, trace, |kind, hwnd| {
+                sink.dispatch_location(event, |kind, hwnd| {
                     assert_eq!((kind, hwnd), (EVENT_OBJECT_LOCATIONCHANGE, 42));
                     calls += 1;
                     captured.clone()
@@ -2199,7 +2176,7 @@ mod cause_tests {
             // Private stash: invisible to the queue and its pending
             // guard until an explicit boundary promotes it.
             assert!(!hook_edges_pending(), "stash must stay invisible");
-            assert_eq!(promote_location_inbox(&inbox), 1);
+            assert_eq!(sink.promote_inbox(), 1);
             assert!(hook_edges_pending(), "promoted edge is now pending");
             let HookEvent::Wake(edge) = hook_queue().lock().unwrap().pop().unwrap() else {
                 panic!("location must remain a product wake");
@@ -2215,14 +2192,12 @@ mod cause_tests {
                 }
             );
         }
-        set_location_snapshot_suspended(false);
         clear_queue();
     }
 
     #[test]
     fn location_sink_drops_bad_shape_without_signal_or_snapshot() {
         clear_queue();
-        set_location_snapshot_suspended(false);
         let wake =
             std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
         let sink = LocationEventSink::new(std::sync::Arc::clone(&wake), true);
@@ -2249,8 +2224,7 @@ mod cause_tests {
         assert!(!hook_edges_pending());
         // Pure dispatch seam: snapshot closure untouched for bad shape.
         let mut calls = 0;
-        assert!(!dispatch_location(
-            &sink.inbox,
+        assert!(!sink.dispatch_location(
             crate::ffi::WinEvent {
                 event: EVENT_OBJECT_LOCATIONCHANGE,
                 hwnd: 0,
@@ -2258,7 +2232,6 @@ mod cause_tests {
                 thread: 11,
                 time: 12,
             },
-            true,
             |_, _| {
                 calls += 1;
                 DeliverySnapshot::Unknown
@@ -2326,19 +2299,74 @@ mod cause_tests {
     }
 
     #[test]
-    fn location_snapshot_guard_clears_suspended_on_create_and_drop() {
-        set_location_snapshot_suspended(true);
-        let guard = LocationSnapshotGuard::new();
+    fn foreground_delivery_guard_clears_dedup_on_create_and_drop() {
+        assert!(note_foreground_delivery(0xFFC4));
+        assert!(!note_foreground_delivery(0xFFC4));
+        let guard = ForegroundDeliveryGuard::new();
         assert!(
-            !location_snapshot_suspended(),
-            "guard creation must clear a stale suspension"
+            note_foreground_delivery(0xFFC4),
+            "guard creation must clear a stale dedup"
         );
-        set_location_snapshot_suspended(true);
+        assert!(!note_foreground_delivery(0xFFC4));
         drop(guard);
         assert!(
-            !location_snapshot_suspended(),
-            "guard drop must clear the suspension"
+            note_foreground_delivery(0xFFC4),
+            "guard drop must clear the dedup"
         );
+    }
+
+    #[test]
+    fn location_sinks_isolate_suspended_flag_across_threads() {
+        clear_queue();
+        let make_sink = || {
+            std::sync::Arc::new(LocationEventSink::new(
+                std::sync::Arc::new(
+                    crate::ffi::create_auto_reset_event().expect("wake event created"),
+                ),
+                true,
+            ))
+        };
+        let captured = DeliverySnapshot::DeliveryRead {
+            pid: Some(400),
+            tag: Some("tag-f".to_string()),
+        };
+        let suspended_sink = make_sink();
+        suspended_sink.set_snapshot_suspended(true);
+        let live_sink = make_sink();
+        for (sink, expect_capture, hwnd) in
+            [(&suspended_sink, false, 42_u64), (&live_sink, true, 43_u64)]
+        {
+            let pump_sink = std::sync::Arc::clone(sink);
+            let snapshot = captured.clone();
+            let pump = std::thread::spawn(move || {
+                assert!(pump_sink.dispatch_location(
+                    crate::ffi::WinEvent {
+                        event: EVENT_OBJECT_LOCATIONCHANGE,
+                        hwnd,
+                        id_object: OBJID_WINDOW,
+                        thread: 11,
+                        time: 12,
+                    },
+                    |_, _| snapshot,
+                ));
+            });
+            pump.join().expect("pump thread dispatch");
+            assert_eq!(sink.promote_inbox(), 1, "suspended edges still stash");
+            let HookEvent::Wake(edge) = hook_queue().lock().unwrap().pop().unwrap() else {
+                panic!("location must remain a product wake");
+            };
+            assert_eq!(edge.hwnd, hwnd as isize);
+            assert_eq!(
+                edge.delivery,
+                if expect_capture {
+                    captured.clone()
+                } else {
+                    DeliverySnapshot::Unknown
+                },
+                "only this sink's own flag gates its snapshot"
+            );
+        }
+        clear_queue();
     }
 
     #[test]

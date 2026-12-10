@@ -7,8 +7,9 @@
 use std::os::windows::io::RawHandle;
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, KillTimer, MSG, MsgWaitForMultipleObjectsEx, PM_NOREMOVE,
-    PM_REMOVE, PeekMessageW, QS_ALLINPUT, SetTimer, TranslateMessage, WM_TIMER,
+    DispatchMessageW, GetMessageW, KillTimer, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SetTimer,
+    TranslateMessage, WM_TIMER,
 };
 
 /// Drain pending loop-thread messages (delivering hook callbacks) without
@@ -73,6 +74,10 @@ const MAX_WAIT: usize = 8;
 /// then the queue). The caller maps it with its own pure classifier, so
 /// the code (a plain value, never a pointer) crosses safely.
 pub fn msg_wait_raw(handles: &[RawHandle], timeout_ms: u32) -> u32 {
+    msg_wait_raw_flags(handles, timeout_ms, 0)
+}
+
+fn msg_wait_raw_flags(handles: &[RawHandle], timeout_ms: u32, flags: u32) -> u32 {
     let mut native = [std::ptr::null_mut(); MAX_WAIT];
     let mut count: u32 = 0;
     for raw in handles {
@@ -84,10 +89,23 @@ pub fn msg_wait_raw(handles: &[RawHandle], timeout_ms: u32) -> u32 {
     }
     unsafe {
         if count == 0 {
-            MsgWaitForMultipleObjectsEx(0, std::ptr::null(), timeout_ms, QS_ALLINPUT, 0)
+            MsgWaitForMultipleObjectsEx(0, std::ptr::null(), timeout_ms, QS_ALLINPUT, flags)
         } else {
-            MsgWaitForMultipleObjectsEx(count, native.as_ptr(), timeout_ms, QS_ALLINPUT, 0)
+            MsgWaitForMultipleObjectsEx(count, native.as_ptr(), timeout_ms, QS_ALLINPUT, flags)
         }
+    }
+}
+
+fn classify_msg_wait(result: u32, handle_count: usize) -> MsgWaitOutcome {
+    const WAIT_TIMEOUT: u32 = 258;
+    if result == WAIT_TIMEOUT {
+        MsgWaitOutcome::Timeout
+    } else if (result as usize) < handle_count {
+        MsgWaitOutcome::Signaled(result as usize)
+    } else if result as usize == handle_count {
+        MsgWaitOutcome::Message
+    } else {
+        MsgWaitOutcome::Failed
     }
 }
 
@@ -95,17 +113,33 @@ pub fn msg_wait_raw(handles: &[RawHandle], timeout_ms: u32) -> u32 {
 /// owners, e.g. `OwnedHandle`s and watch handles) or a thread message,
 /// up to `timeout_ms`. `u32::MAX` blocks at healthy idle.
 pub fn msg_wait(handles: &[RawHandle], timeout_ms: u32) -> MsgWaitOutcome {
-    const WAIT_TIMEOUT: u32 = 258;
-    let result = msg_wait_raw(handles, timeout_ms);
-    if result == WAIT_TIMEOUT {
-        MsgWaitOutcome::Timeout
-    } else if (result as usize) < handles.len().min(MAX_WAIT) {
-        MsgWaitOutcome::Signaled(result as usize)
-    } else if result as usize == handles.len().min(MAX_WAIT) {
-        MsgWaitOutcome::Message
-    } else {
-        MsgWaitOutcome::Failed
-    }
+    classify_msg_wait(
+        msg_wait_raw(handles, timeout_ms),
+        handles.len().min(MAX_WAIT),
+    )
+}
+
+/// Dedicated wait for the location pump only: same handle/queue outcome
+/// mapping as [`msg_wait`], but with `MWMO_INPUTAVAILABLE` instead of
+/// plain flags `0`. Every other caller keeps the flags-`0` wait.
+///
+/// Bounded-drain pairing (required): `PeekMessageW` clears the
+/// queue's new-input bits even for messages it does not remove, so
+/// after a bounded drain stops at its budget, messages still queued
+/// no longer read as new input to a plain flags-`0` wait, which can
+/// block despite that backlog until another message arrives.
+/// `MWMO_INPUTAVAILABLE` instead reports input already available,
+/// so the next wait returns `Message` at once. Pair it with a
+/// bounded drain after each `Message` wake: a sent/system wake may
+/// leave no removable posted message (the drain then finds none
+/// and the next wait blocks again), whereas leaving posted
+/// messages undrained would make this wait return immediately
+/// and repeat.
+pub(crate) fn msg_wait_input_available(handles: &[RawHandle], timeout_ms: u32) -> MsgWaitOutcome {
+    classify_msg_wait(
+        msg_wait_raw_flags(handles, timeout_ms, MWMO_INPUTAVAILABLE),
+        handles.len().min(MAX_WAIT),
+    )
 }
 
 /// Prime the calling thread's message queue so a message loop can run

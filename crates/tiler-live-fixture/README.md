@@ -220,6 +220,17 @@ suspend and resume. Window-location notifications still reached the
 owner during suspension with delivery snapshots skipped. The fixtures and
 owner stopped cleanly and the settings matched their preimage.
 
+After the bounded-drain fix, 96 guarded cursor moves with focus-follows-cursor
+off produced no owner location or Raw Input wakes. The owner recorded 8 waits
+in 6.022 s (1.33/s), including two notifications and an unrelated
+window-destroy/taskbar wake, so this is not comparable to the quiet burst above.
+A subsequent single fixture move produced a location edge for that fixture
+token in the first post-move trace row, followed by owner observation without
+further input. Native readbacks matched the original frame but did not catch
+the displacement or measure restoration time.
+A repeat stopped before input because the notification pairs recurred about
+every eight seconds and the required quiet interval did not occur.
+
 The G3 sweep limit is owner-level; the steady-state G3 limit is
 process-level. The named Raw Input helper had 0 idle, 24 slow-sweep and
 207 short-burst context switches/s before the fix with FFC enabled (it

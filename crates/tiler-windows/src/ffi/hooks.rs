@@ -6,6 +6,7 @@
 //! Event filtering (which edges become wakes) stays with the caller.
 
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle, RawHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -211,22 +212,84 @@ fn install_location_hook() -> Option<WinEventHook> {
 /// Max messages the location pump dispatches in one
 /// `drain_messages_bounded` pass before rechecking control at the
 /// wait: a message flood cannot starve shutdown behind an unbounded
-/// drain, and the bounded drain also rechecks the control event
-/// between messages.
+/// drain, and the bounded drain also rechecks the stop flag between
+/// messages. Pairing note: `PeekMessageW` clears new-input bits
+/// even for messages it does not remove, so stopping at this budget
+/// can leave queued messages a plain flags-`0` wait would not
+/// report; the location wait therefore uses `MWMO_INPUTAVAILABLE`
+/// (see `pump::msg_wait_input_available`) instead.
 const LOCATION_DRAIN_BUDGET: usize = 64;
+
+struct LocationControl {
+    event: OwnedHandle,
+    stopping: AtomicBool,
+}
+
+impl LocationControl {
+    fn new() -> Option<Self> {
+        Some(Self {
+            event: crate::ffi::create_auto_reset_event()?,
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    fn request_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let _ = crate::ffi::signal_event(&self.event);
+    }
+}
+
+/// Outcome of one location-pump wait+drain step (see
+/// [`location_wait_and_drain_bounded`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocationPumpStep {
+    /// Stop requested: the flag was already set before the wait, the
+    /// control handle signaled, or the flag was observed during the
+    /// drain. The caller breaks without re-waiting.
+    Stop,
+    /// The queue was ready and a bounded drain ran. A sent/system
+    /// wake may leave no removable posted message for it to find.
+    Message,
+    Timeout,
+    Failed,
+}
+
+/// One shared location-pump step: check the stop flag, wait on the
+/// control event plus this thread's message queue with the dedicated
+/// `MWMO_INPUTAVAILABLE` wait, then bounded-drain with the stop flag
+/// as the (non-consuming) drain predicate. Production passes
+/// `u32::MAX`; the regression test passes `0` to prove a backlog
+/// left by a budget-exhausted drain is immediately ready again.
+fn location_wait_and_drain_bounded(control: &LocationControl, timeout_ms: u32) -> LocationPumpStep {
+    let stopping = || control.stopping.load(Ordering::SeqCst);
+    if stopping() {
+        return LocationPumpStep::Stop;
+    }
+    match crate::ffi::pump::msg_wait_input_available(&[control.event.as_raw_handle()], timeout_ms) {
+        crate::ffi::MsgWaitOutcome::Signaled(_) => LocationPumpStep::Stop,
+        crate::ffi::MsgWaitOutcome::Message => {
+            if crate::ffi::drain_messages_bounded(&stopping, LOCATION_DRAIN_BUDGET) {
+                LocationPumpStep::Stop
+            } else {
+                LocationPumpStep::Message
+            }
+        }
+        crate::ffi::MsgWaitOutcome::Timeout => LocationPumpStep::Timeout,
+        crate::ffi::MsgWaitOutcome::Failed => LocationPumpStep::Failed,
+    }
+}
 
 /// Dedicated location pump thread: takes ownership of the location
 /// sink (thread-local on this thread, cleared when it exits), primes
 /// its message queue, installs the location-only hook, reports
-/// readiness, then blocks in an infinite
-/// `MsgWaitForMultipleObjectsEx` over the control event plus its
-/// message queue (no timer, no poll). Deliveries dispatch through
-/// bounded drains that recheck control during a flood (the
-/// predicate's auto-reset probe consuming a stop signal is safe:
-/// the loop then breaks directly); the hook drops (unhooks) on this
-/// thread when the control event stops the loop.
+/// readiness, then blocks in an infinite dedicated
+/// `MsgWaitForMultipleObjectsEx` (`MWMO_INPUTAVAILABLE`) over the
+/// control event plus its message queue (no timer, no poll). The
+/// stop flag is checked before each wait and between dispatched messages.
+/// A stop request sets the flag first, then signals the event to wake the
+/// pump if it is blocked. The hook unhooks on this thread before exit.
 fn location_pump_main(
-    control: Arc<OwnedHandle>,
+    control: Arc<LocationControl>,
     sink: Arc<dyn WinEventSink>,
     ready: std::sync::mpsc::Sender<bool>,
 ) {
@@ -239,18 +302,9 @@ fn location_pump_main(
         return;
     };
     loop {
-        match crate::ffi::msg_wait(&[control.as_raw_handle()], u32::MAX) {
-            crate::ffi::MsgWaitOutcome::Signaled(_) => break,
-            crate::ffi::MsgWaitOutcome::Message => {
-                if crate::ffi::drain_messages_bounded(
-                    &|| crate::ffi::event_signaled(&control),
-                    LOCATION_DRAIN_BUDGET,
-                ) {
-                    break;
-                }
-            }
-            crate::ffi::MsgWaitOutcome::Timeout => {}
-            crate::ffi::MsgWaitOutcome::Failed => break,
+        match location_wait_and_drain_bounded(&control, u32::MAX) {
+            LocationPumpStep::Stop | LocationPumpStep::Failed => break,
+            LocationPumpStep::Message | LocationPumpStep::Timeout => {}
         }
     }
     drop(hook);
@@ -259,11 +313,11 @@ fn location_pump_main(
 
 /// Owner handle for exactly one dedicated location pump thread.
 /// [`start`](Self::start) waits internally for installation readiness;
-/// [`stop`](Self::stop) (and `Drop`) signal the control event and join,
-/// so the pump unhooks on its own thread and never outlives the owner
-/// run.
+/// [`stop`](Self::stop) (and `Drop`) set the atomic stop flag, signal
+/// the control event, and join, so the pump unhooks on its own thread
+/// and never outlives the owner run.
 pub struct LocationPump {
-    control: Arc<OwnedHandle>,
+    control: Arc<LocationControl>,
     owner_wake: Arc<OwnedHandle>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -278,7 +332,7 @@ impl LocationPump {
     /// the sink thread-locally — before returning `None`; the caller
     /// decides whether that refuses the run.
     pub fn start(sink: Arc<dyn WinEventSink>, owner_wake: Arc<OwnedHandle>) -> Option<Self> {
-        let control = Arc::new(crate::ffi::create_auto_reset_event()?);
+        let control = Arc::new(LocationControl::new()?);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread_control = Arc::clone(&control);
         let thread = std::thread::Builder::new()
@@ -286,7 +340,7 @@ impl LocationPump {
             .spawn(move || location_pump_main(thread_control, sink, ready_tx))
             .ok()?;
         if !matches!(ready_rx.recv_timeout(LOCATION_READY_WAIT), Ok(true)) {
-            let _ = crate::ffi::signal_event(&control);
+            control.request_stop();
             let _ = thread.join();
             return None;
         }
@@ -304,10 +358,11 @@ impl LocationPump {
         self.owner_wake.as_raw_handle()
     }
 
-    /// Stop the pump: signal the control event and join (the hook
-    /// unhooks on the pump thread before it exits). Idempotent.
+    /// Stop the pump: set the atomic stop flag, signal the control
+    /// event (waking the blocked wait), and join (the hook unhooks
+    /// on the pump thread before it exits). Idempotent.
     pub fn stop(&mut self) {
-        let _ = crate::ffi::signal_event(&self.control);
+        self.control.request_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -707,5 +762,37 @@ mod tests {
         assert_eq!(events[0].id_object, 0);
         assert_eq!(events[0].thread, 42);
         assert_eq!(events[0].time, 7);
+    }
+
+    #[test]
+    fn location_input_available_wait_drains_aged_backlog() {
+        // Stage one more post than the first pass can drain. PeekMessageW
+        // clears the new-input bits, so a flags-0 wait would report Timeout
+        // on step 2 despite the queued message. No post or signal occurs
+        // between steps, and step 3 confirms the queue is empty.
+        let worker = std::thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_USER};
+
+            crate::ffi::prime_thread_queue();
+            let control = LocationControl::new().expect("control event");
+            let thread_id = unsafe { GetCurrentThreadId() };
+            for _ in 0..=LOCATION_DRAIN_BUDGET {
+                assert_ne!(unsafe { PostThreadMessageW(thread_id, WM_USER, 0, 0) }, 0);
+            }
+            assert_eq!(
+                location_wait_and_drain_bounded(&control, 0),
+                LocationPumpStep::Message
+            );
+            assert_eq!(
+                location_wait_and_drain_bounded(&control, 0),
+                LocationPumpStep::Message
+            );
+            assert_eq!(
+                location_wait_and_drain_bounded(&control, 0),
+                LocationPumpStep::Timeout
+            );
+        });
+        worker.join().unwrap();
     }
 }

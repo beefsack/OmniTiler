@@ -50,10 +50,11 @@ fn enter_suspend(
     now: Instant,
     log_path: &Path,
     limited: bool,
+    location_sink: &super::observe::LocationEventSink,
 ) {
     if !state.suspended {
         state.suspended = true;
-        super::observe::set_location_snapshot_suspended(true);
+        location_sink.set_snapshot_suspended(true);
         state.suspended_limited = limited;
         state.snap_advance = None;
         // The next pump consumes this in committed-suspension mode: hide the
@@ -313,6 +314,7 @@ pub(super) fn run_active_tick(
     migrate_events: Vec<QueuedWorkspaceMigrateIntent>,
     history_events: Vec<QueuedWorkspaceHistoryIntent>,
     tray: &mut Option<crate::tray_sys::TrayOwner>,
+    location_sink: &super::observe::LocationEventSink,
 ) -> Result<TickFlow> {
     // Monitor re-read on the display-broadcast dirty flag and on the
     // windowless fallback cadence: a changed topology relocates Engine
@@ -508,7 +510,17 @@ pub(super) fn run_active_tick(
                 serde_json::json!({"event":"raw-pointer","op":diag.op,"ok":diag.ok}),
             );
         }
-        enter_suspend(state, dir, me, store, snap_want, now, log_path, limited);
+        enter_suspend(
+            state,
+            dir,
+            me,
+            store,
+            snap_want,
+            now,
+            log_path,
+            limited,
+            location_sink,
+        );
         drop_blocked_intents(
             state,
             me,
@@ -547,7 +559,7 @@ pub(super) fn run_active_tick(
     if state.suspended {
         let was_limited = state.suspended_limited;
         state.suspended = false;
-        super::observe::set_location_snapshot_suspended(false);
+        location_sink.set_snapshot_suspended(false);
         state.suspended_limited = false;
         // Resume revalidates the pager once: taskbar facts may have moved
         // while fullscreen hid it, and the gate (cover plus elevation) must

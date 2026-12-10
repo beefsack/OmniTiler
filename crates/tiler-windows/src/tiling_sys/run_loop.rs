@@ -8,9 +8,11 @@ pub(super) fn run_tile_loop(
     store: &LedgerStore,
     run: TileRun,
 ) -> Result<()> {
-    // Before hooks and every early return: clears stale suspension TLS on
-    // creation; its drop (stop after unhook, or any return) clears again.
-    let location_snapshot_guard = super::observe::LocationSnapshotGuard::new();
+    // Before hooks and every early return: clears stale foreground
+    // dedup on creation; its drop (stop after unhook, or any return)
+    // clears again. Snapshot suspension needs no guard: the per-run
+    // sink below starts unsuspended and dies with its joined pump.
+    let foreground_guard = super::observe::ForegroundDeliveryGuard::new();
     let TileRun {
         seconds,
         trace,
@@ -900,7 +902,7 @@ pub(super) fn run_tile_loop(
         }
         if initial_suspend.veto.block {
             state.suspended = true;
-            super::observe::set_location_snapshot_suspended(true);
+            location_sink.set_snapshot_suspended(true);
             state.suspended_limited = initial_limited;
             state.snap_advance = None;
             state.suspend_started = Some(Instant::now());
@@ -1375,6 +1377,7 @@ pub(super) fn run_tile_loop(
                 migrate_events,
                 history_events,
                 &mut tray,
+                &location_sink,
             )?;
             // Taskbar-scope management on the loop thread (normal owner;
             // proof installs no scope), after the tick owns the
@@ -1482,7 +1485,8 @@ pub(super) fn run_tile_loop(
     location_pump.stop();
     drop(hooks);
     // Stop after unhook.
-    drop(location_snapshot_guard);
+    drop(foreground_guard);
+    drop(location_sink);
     // Render admission closes first: invalidate every carrier epoch (a hide
     // on each carrier bumps the shared safety epoch and drops queued Shows)
     // and signal the renderer to stop, before the input stop wait. No stale

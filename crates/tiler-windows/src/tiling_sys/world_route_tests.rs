@@ -1412,6 +1412,9 @@ fn drive_command_lane(
     let mut owner_work = OwnerWorkGuard::begin(false, &log_path, 0, before, None);
     let ow_counts = OwnerWaitCounts::default();
     let mut snap_primed = false;
+    let location_wake =
+        std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("location wake created"));
+    let location_sink = super::observe::LocationEventSink::new(location_wake, false);
     let flow = run_active_tick(
         state,
         me,
@@ -1442,6 +1445,7 @@ fn drive_command_lane(
         Vec::new(),
         Vec::new(),
         &mut None,
+        &location_sink,
     )
     .expect("active turn completes");
     assert!(
