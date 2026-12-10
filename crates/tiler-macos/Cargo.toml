@@ -18,6 +18,9 @@ path = "src/bin/probe_target.rs"
 name = "integration"
 path = "tests/integration/main.rs"
 
+[features]
+test-support = []
+
 [dependencies]
 libc = "0.2"
 signal-hook = "0.3"
@@ -33,6 +36,11 @@ tiler-core = { path = "../tiler-core", features = ["test-support"] }
 # `tiler_windows::tiling` predicates against `tiler-core::window_policy`
 # without a core dependency cycle and without rewiring either adapter.
 tiler-windows = { path = "../tiler-windows" }
+# Self dev-dependency: this crate's own unit/integration tests build the
+# lib with `test-support` (non-Unix portable session tokens; see
+# `world_runtime::session_tokens`). Production builds never enable it.
+# Mirrors tiler-core's self dev-dependency for its `test-support`.
+tiler-macos = { path = ".", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

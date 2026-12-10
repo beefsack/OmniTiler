@@ -392,18 +392,22 @@ fn bundle_paths_refuse_missing_sibling_and_foreign_markers() {
     );
     let err = resolve_fixture_bundle(&foreign_exe, None).expect_err("foreign fixture refuses");
     assert!(err.contains("marker mismatch"), "{err}");
-    // A symlinked fixture bundle path refuses.
+    // A symlinked fixture bundle path refuses. Creation and assertion
+    // gate together (the `live_leg` symlink-segment pattern): Windows
+    // symlink creation needs privilege the portable segments do not.
     let link_parent = bundle_test_parent("links");
     let _ = assemble_sibling_bundles(&link_parent);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        link_parent.join(FIXTURE_BUNDLE_FILE_NAME),
-        link_parent.join("FixtureLink.app"),
-    )
-    .expect("test symlink");
-    let linked = link_parent.join("FixtureLink.app");
-    let err = check_fixture_bundle(&linked).expect_err("symlinked fixture refuses");
-    assert!(err.contains("symlink"), "{err}");
+    {
+        std::os::unix::fs::symlink(
+            link_parent.join(FIXTURE_BUNDLE_FILE_NAME),
+            link_parent.join("FixtureLink.app"),
+        )
+        .expect("test symlink");
+        let linked = link_parent.join("FixtureLink.app");
+        let err = check_fixture_bundle(&linked).expect_err("symlinked fixture refuses");
+        assert!(err.contains("symlink"), "{err}");
+    }
     let _ = std::fs::remove_dir_all(&parent);
     let _ = std::fs::remove_dir_all(&fixture_parent);
     let _ = std::fs::remove_dir_all(&link_parent);

@@ -374,9 +374,11 @@ pub fn send_fixture_shutdown(socket_path: &str, nonce: &str) -> Result<serde_jso
 
 /// Absolute deadline for one socket exchange (connect through matched
 /// reply). Genuine deadline: a wedged server must not hang the harness.
+#[cfg(unix)]
 const SOCKET_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Per-operation socket timeout inside the absolute deadline.
+#[cfg(unix)]
 const SOCKET_OP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bound for one `codesign` invocation (validity plus requirement read).

@@ -50,13 +50,12 @@ use tiler_core::geometry::Rect;
 use tiler_core::gesture::{GestureIngress, GestureSettled};
 use tiler_core::session::DomainKey;
 use tiler_core::world_engine::WorldEngine;
-#[cfg(unix)]
-use tiler_core::world_report::IntentRecord;
 use tiler_core::world_report::{
     FocusFeedback, FrameAttempt, FramePurpose, FrameSetter, HoldReason, MemberAttempt,
-    NativeCreationAttempt, OperationEvent, SwitchEvent, ViewAttempt, WorldCommand, WorldReplyV4,
-    WorldReportV4,
+    NativeCreationAttempt, OperationEvent, SwitchEvent, ViewAttempt, WorldCommand, WorldReportV4,
 };
+#[cfg(unix)]
+use tiler_core::world_report::{IntentRecord, WorldReplyV4};
 
 use crate::focus_route::FocusRoute;
 use crate::runtime::{NativeContext, ObservedWindow, parse_window_id, window_id};
@@ -85,12 +84,53 @@ use crate::world_sequencer::{ObservationClock, WorldSequencer};
 ///
 /// `None` when entropy is unavailable: the caller builds a fail-closed
 /// unbound session that never binds, never reports, never actuates.
+/// The one exception is non-Unix test builds (`cfg(all(not(unix),
+/// any(test, feature = "test-support")))`, enabled for this crate's own
+/// tests by the self dev-dependency): there entropy failure falls back
+/// to `test_session_nonce` so mock/runtime tests bind on platforms
+/// without `/dev/urandom` (e.g. Windows). Unix builds (test included)
+/// and production builds without `test-support` keep the fail-closed
+/// `None` on genuine entropy failure.
 fn session_tokens() -> Option<(String, String)> {
-    let nonce = crate::probe_target::mint_nonce().ok()?;
-    Some((
-        format!("macos-{nonce}"),
-        format!("{PHASE1_GENERATION}-{nonce}"),
-    ))
+    match crate::probe_target::mint_nonce() {
+        Ok(nonce) => Some((
+            format!("macos-{nonce}"),
+            format!("{PHASE1_GENERATION}-{nonce}"),
+        )),
+        Err(_) => {
+            #[cfg(all(not(unix), any(test, feature = "test-support")))]
+            {
+                let nonce = test_session_nonce();
+                Some((
+                    format!("macos-{nonce}"),
+                    format!("{PHASE1_GENERATION}-{nonce}"),
+                ))
+            }
+            #[cfg(not(all(not(unix), any(test, feature = "test-support"))))]
+            {
+                None
+            }
+        }
+    }
+}
+
+/// Non-Unix test-build portable uniqueness for [`session_tokens`]: time,
+/// PID, and an atomic counter (the `watchdog` test pattern), shaped as
+/// 32 hex chars like a CSPRNG nonce. The counter half guarantees
+/// distinct tokens for successive sessions in one process, preserving
+/// restart fencing; this is never a production entropy source.
+#[cfg(all(not(unix), any(test, feature = "test-support")))]
+fn test_session_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEST_SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() << 32) ^ u64::from(d.subsec_nanos()))
+        .unwrap_or(0);
+    let mix = nanos ^ u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("{mix:016x}{seq:016x}")
 }
 
 /// Sentinel tokens for an entropy-failure session: valid-shaped but never

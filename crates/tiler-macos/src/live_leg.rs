@@ -3917,11 +3917,14 @@ mod tests {
         let pid = 4242u32;
         std::fs::write(
             run.join("announcement.json"),
-            format!(
-                "{{\"socket\":\"{}/fixture.sock\",\"pid\":{pid},\"nonce\":\"{}\"}}",
-                run.display(),
-                "a".repeat(64)
-            ),
+            // Serialize instead of interpolating `run.display()`: Windows
+            // path backslashes are not JSON-safe unescaped.
+            serde_json::json!({
+                "socket": run.join("fixture.sock").to_string_lossy(),
+                "pid": pid,
+                "nonce": "a".repeat(64),
+            })
+            .to_string(),
         )
         .expect("announcement writes");
         let mut transport = ScriptLeg::passing(dir.clone());
