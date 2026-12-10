@@ -1,10 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect x="2" y="2" width="60" height="60" rx="10" fill="#1e2a38"/>
-  <rect x="2" y="2" width="60" height="60" rx="10" fill="none" stroke="#7fb4d8" stroke-width="4"/>
-  <rect x="8" y="8" width="22" height="22" rx="3" fill="#e67e22"/>
-  <rect x="34" y="8" width="22" height="22" rx="3" fill="#1e2a38" stroke="#7fb4d8" stroke-width="3"/>
-  <rect x="8" y="34" width="22" height="22" rx="3" fill="#1e2a38" stroke="#7fb4d8" stroke-width="3"/>
-  <rect x="34" y="34" width="22" height="22" rx="3" fill="#1e2a38" stroke="#7fb4d8" stroke-width="3"/>
-  <line x1="32" y1="6" x2="32" y2="58" stroke="#7fb4d8" stroke-width="3"/>
-  <line x1="6" y1="32" x2="58" y2="32" stroke="#7fb4d8" stroke-width="3"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="squircleOuter">
+      <rect x="112" y="112" width="800" height="800" rx="192" ry="192" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircleOuter)">
+    <rect x="112" y="112" width="236" height="800" fill="#00D2FF" rx="12" />
+    <rect x="396" y="112" width="232" height="236" fill="#64748B" rx="12" />
+    <rect x="396" y="676" width="232" height="236" fill="#64748B" rx="12" />
+    <rect x="676" y="112" width="236" height="376" fill="#64748B" rx="12" />
+    <rect x="676" y="536" width="236" height="376" fill="#64748B" rx="12" />
+  </g>
 </svg>
