@@ -151,6 +151,41 @@ No fixture code defect was found. Exclusive fullscreen/display-mode changes
 and physical input acceptance were not exercised. See the
 [first-use record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-live-fixture-first-use.md).
 
+### Windows Raw Input and focus evidence (2026-12-11)
+
+Native fixture-only checks used stock gaps and explicitly enabled
+focus-follows-cursor (off by default). Windows fixture focus and initial
+fullscreen no longer use winit's synthetic Alt priming path. Background
+directional CLI hops landed between owned fixture windows without opening
+Start or taking the owner's Alt-mask path. Native foreground readback, not
+queue acceptance, proved the hops. This was not an elevated API audit.
+
+- Idle owner waits were about 0.5/s. Guarded injected motion advanced the
+  Raw Input witness and drove focus across fixture windows. A cursor warp
+  alone did not focus the other window; subsequent motion recoupled focus
+  after a CLI refocus. Slow-sweep wait rates varied between 4.31 and
+  6.23/s (5.0/s target).
+- A guarded burst accepted 1,500 injected moves in 0.94 s. Owner waits
+  reached 395.8/s across the enclosing 2.0 s trace interval. A separate
+  instrumented burst of 250 moves delivered 250 null-HWND `OBJID_CURSOR`
+  location callbacks and 139 filtered message wakes; the Raw Input
+  notification wake counter did not advance in that interval. The
+  owner-thread WinEvent hook receives those callbacks before filtering.
+- A borderless fixture outside the owner's managed scope triggered
+  fullscreen suspension. Four verified moves of another fixture window
+  stayed below 2.0 owner waits/s in two runs, with a null pointer witness
+  in fresh suspended reports. A short guarded motion burst inside the cover
+  lacked a separate wait-rate sample. Returning the cover to windowed mode
+  resumed the owner and subsequent motion advanced the re-armed witness.
+  Silence from the registration diagnostics did not prove deregistration.
+- Native taskbar auto-hide toggles refreshed pager facts. Fixture and owner
+  processes stopped cleanly; settings, auto-hide and Mouse Snap readbacks
+  matched their preimages and no recovery markers remained.
+
+These were synthetic, scoped tests, not physical 1000 Hz, shortcut or
+gaming sign-off. They did not establish gap re-entry, physical border-jitter
+feel, Explorer-restart recovery or the elevated G1-B audit.
+
 ### macOS bundle launch and scope
 
 Standalone Cargo/direct-executable launch works, but has no LaunchServices
