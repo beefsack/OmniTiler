@@ -375,11 +375,14 @@ pub(super) fn refresh_active_border(state: &mut TileLoop, me: &ProcessIdentity, 
     };
     let hidden_workspace = state.hidden_claims.contains_key(&key)
         && state.member_home(&key).is_some_and(|loc| loc.hidden);
-    // Targeted shell-popup gate (border-only): base tiling shell plus
-    // Start/taskbar-flyout/Alt+Tab/TaskView analogues. Ordinary dialogs,
-    // tool windows, and owned windows stay eligible here.
-    let exe_file = exe_file_name(&window.identity.exe_path).to_ascii_lowercase();
-    let border_shell = window.facts.shell || is_border_shell_popup(&class_of(hwnd), &exe_file);
+    // Targeted shell-popup gate (border-only): the observation's own
+    // recognizer verdict (base tiling shell plus Start/taskbar-flyout/
+    // Alt+Tab/TaskView analogues, generic-XAML hosts gated on the shell
+    // process, and the supported unknown fail-closed). No second class
+    // read on this fast path: the observed facts already carry the class
+    // and executable reads. Ordinary dialogs, tool windows, and owned
+    // windows are `Clear` here and stay eligible on this gate.
+    let border_shell = window.facts.shell_kind.border_suppressed();
     // Core-owned eligibility from normalized fresh facts (the same pure
     // policy the core evaluates tick-side for the reply ingress):
     // ordinary floats and scoped unmanaged foregrounds carry no tiled

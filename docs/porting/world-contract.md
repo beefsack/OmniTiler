@@ -258,7 +258,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `windowSuppression` | bool | no | Independent recoverable per-window hide mechanism. |
 | | `maximize,fullscreen,nativeSticky,above,warp` | bool | no | Native state/stacking/cursor actuation support, not semantic command support or permission. |
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
-| | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=21 entries. |
+| | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=22 entries. |
 | | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
 | | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS declares true; KDE and Windows declare false. |
 
@@ -604,6 +604,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | `type` | WindowType | yes | Mechanically normalized native kind, not admission or eligibility. |
 | `activationPolicy` | `regular/accessory/prohibited` | yes | Native application activation policy, not inferred from acceptsInput. |
 | `layer` | signed 32-bit integer | yes | Native window layer, not a tiling or above verdict. |
+| `shellSurface` | bool | required nullable | Native shell surface without an admission consequence; affects only border eligibility. |
 | `fullscreenOwner` | `tiler/app` | yes | Unknown does not mean app-owned or exitable. |
 | `fullscreenExitable` | bool | yes | Whether neutral core-authorized exit can be performed. |
 | `suppressionAvailable` | bool | yes | Per-window recoverable hide support/readability. |
@@ -670,10 +671,13 @@ identical bare ID in a Desktop position remains a Desktop ID.
   splash map to those arms; remaining known kinds map to other. AXSheet maps to
   sheet; AXWindow with AXStandardWindow/AXDialog or AXSystemDialog/AXFloatingWindow
   maps to normal/dialog/utility; other known AX kinds map to other. Win32
-  generic dialog class `#32770` maps to dialog, other ordinary top-level windows
-  to normal; WS_POPUP/WS_EX_TOOLWINDOW/ownership alone do not manufacture a
-  dialog/utility verdict. Native text stays in role/class; shell class checks, exceptions and
-  type-based admission remain core policy. Unreadable kind is null, not other.
+  generic dialog class `#32770` maps to `dialog` when a row is supplied;
+  Windows withholds unowned generic dialogs in ordinary window capture.
+  Other ordinary top-level Win32 windows map to `normal`;
+  WS_POPUP/WS_EX_TOOLWINDOW/ownership alone do not manufacture a
+  dialog/utility verdict. Native text stays in role/class. Adapters normalize
+  native shell kinds; admission remains core policy. Unreadable kind is null,
+  not `other`.
 - `managed` is the native host's management flag (KWin isClient), not whether
   OmniTiler controls the window. `acceptsInput` is a native keyboard-input
   preference/capability (KWin wantsInput); it does not imply activation safety.
@@ -689,7 +693,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   placement, not a persistent below flag. GetParent can return a popup's owner;
   do not publish that as a parent relationship without distinguishing the arms.
 - `FactName` is closed, in order:
-  `privileged,managed,acceptsInput,activationInhibited,toolWindow,owned,transient,modal,resizable,above,below,owner,parent,role,appId,executable,processId,class,title,activationPolicy,layer`.
+  `privileged,managed,acceptsInput,activationInhibited,toolWindow,owned,transient,modal,resizable,above,below,owner,parent,role,appId,executable,processId,class,title,activationPolicy,layer,shellSurface`.
   A listed unavailable fact must be null in every window row; a non-null
   contradiction holds that row as conflicting-fact. Unknown names, duplicates,
   wrong ordering/types or missing unavailableFacts refuse the handshake.
@@ -715,22 +719,35 @@ identical bare ID in a Desktop position remains a Desktop ID.
   Available managed=false excludes host-unmanaged candidates. Available native
   privileged/toolWindow/owned/activationInhibited facts feed their existing
   safety gates; owned is not inferred from a KDE transient relationship.
-  Core derives shell/generic-Win32-dialog safety from native class/type/executable, with
-  existing product exceptions; KDE dialogs and AX dialogs/sheets remain float
-  origins, not Windows owned-dialog exclusions. Existing transient/modal and
+  A reported `dialog` uses the same core float rule on all platforms;
+  independent safety gates still win. Existing transient/modal and
   fixed-size predicates remain core-owned; resizable is carried without a new
   admission rule. acceptsInput is carried separately, not a replacement for the
   no-activate safety gate. Existing application activation-policy/layer gates
   use activationPolicy/layer where provided, with recognized float exceptions
   preceding the nonordinary-layer gate. No native policy verdict is needed.
+- W4 shell classification (D1.1 approved by User 2026-12-02; W4 amended
+  by User 2026-12-11): `desktop` and `dock` exclude the window from
+  management and suppress its foreground border. For other kinds,
+  `shellSurface:true` suppresses the border; supported-but-null also
+  suppresses it, while `false` or declared unavailable has no effect.
+  `shellSurface` is strictly a border-presentation signal: it never affects
+  membership, floating, fit exclusion or hold. Adapters normalize recognizable
+  desktops and docks to those kinds and other recognizable shell surfaces
+  (such as a shell-hosted popup) to `shellSurface`. Core does not interpret
+  class or executable text for this policy. Ordinary file browsers and
+  non-shell windows reusing a native class are not shell surfaces by
+  resemblance. Adapters never encode Settings or own-process identity in
+  `shellSurface`; the separate `processId` rule is authoritative for identity.
 - Initial source-fit declarations: KDE lacks independent privileged,
-  activationInhibited/toolWindow/owned flags and activationPolicy/layer; the
-  reviewed Windows Win32 route lacks managed/acceptsInput/transient/modal/below/
-  role/activationPolicy/layer inputs. Its appId/title readers are also absent;
-  API-readable metadata needs producers or an unavailable declaration, not
-  fabricated negatives. This is route support, not proof of OS impossibility;
-  macOS lacks privileged/managed/acceptsInput/activationInhibited/toolWindow/owned/
-  transient/above/below/owner/parent producers. These are source-fit inputs for
+  activationInhibited/toolWindow/owned flags and activationPolicy/layer/
+  shellSurface; the reviewed Windows Win32 route lacks managed/acceptsInput/
+  transient/modal/below/role/activationPolicy/layer inputs. Its appId/title
+  readers are also absent; API-readable metadata needs producers or an
+  unavailable declaration, not fabricated negatives. This is route support,
+  not proof of OS impossibility; macOS lacks privileged/managed/acceptsInput/
+  activationInhibited/toolWindow/owned/transient/above/below/owner/parent/
+  shellSurface producers. These are source-fit inputs for
   platform review, not fabricated negatives or live acceptance. The
   [Windows review](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#phase-0b-windows-platform-fit-review)
   records the W2-W4 technical resolutions approved 2026-11-02.
@@ -757,19 +774,15 @@ identical bare ID in a Desktop position remains a Desktop ID.
   lowercase, exactly the existing executable comparison. Do not canonicalize
   dot segments, resolve relative paths, consult the filesystem or Unicode-fold.
   Executable equality is not an own-process or Settings classification rule.
-  The existing generic-dialog membership gate still refuses unowned `#32770`,
-  not arbitrary dialog types or reuse of the Settings class.
-- Core preserves the border-only generic-XAML exception: exact classes
-  `Windows.UI.Core.CoreWindow` or `XamlExplorerHostIslandWindow` require basename
-  `startmenuexperiencehost.exe,shellexperiencehost.exe,searchhost.exe,searchui.exe,widgets.exe,textinputhost.exe`.
-  Split executable on either slash; normalized Windows values already have
-  lowercase basenames. Exact unconditional shell classes remain unchanged;
-  ordinary explorer file browsers and foreign generic-XAML windows are not
-  excluded by executable/class resemblance. This is not a membership verdict.
+- Windows recognizes its shell-hosted generic-XAML surfaces in the adapter
+  using both the native class and executable basename. When the class
+  is unreadable, or the class is generic XAML and the executable cannot be
+  read, `shellSurface` is null.
 - KDE/macOS may supply native executable identity when available; otherwise
   declare it unavailable. Identity stays on the local wire only: do not add it
   to logs, telemetry or persisted intent. Fixtures use synthetic identities.
-  W4 is a technical resolution approved 2026-11-02, not native acceptance.
+  The W4 technical resolution dates to 2026-11-02; the D1.1 amendment above
+  supersedes its raw-metadata classification rule, not the identity encoding.
 
 ### Process identity and own-process exclusion
 
@@ -795,7 +808,6 @@ identical bare ID in a Desktop position remains a Desktop ID.
   alone. Settings is ordinary on every platform: resizable ordinary windows tile;
   fixed-size/dialog windows follow the same admission rules as any application.
   There is no Settings-class exception or appId/executable self-exclusion.
-  Generic-dialog and generic-XAML shell rules above are unchanged.
   [User decision 2026-11-02](../decisions/contract.md#own-process-ui-and-ordinary-settings)
   supersedes the Windows Settings-class exemption and amends M1/W4. Windows
   Settings resizability and macOS Settings process separation or a neutral marker

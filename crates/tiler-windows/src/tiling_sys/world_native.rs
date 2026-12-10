@@ -894,7 +894,7 @@ impl<'a> LiveNative<'a> {
                     gate_identity,
                     kind: "readable-fullscreen",
                     readable: true,
-                    shell: Some(w.facts.shell),
+                    shell: Some(w.facts.shell_kind.is_membership_shell()),
                     fullscreen: Some(w.facts.captionless_fullscreen),
                     visible: Some(w.facts.visible),
                     exe: exe_basename(&w.identity.exe_path),
@@ -988,7 +988,7 @@ impl<'a> LiveNative<'a> {
             gate_identity,
             kind: "hidden-departure",
             readable: false,
-            shell: Some(w.facts.shell),
+            shell: Some(w.facts.shell_kind.is_membership_shell()),
             fullscreen: Some(w.facts.captionless_fullscreen),
             // Gate-time visibility from the existing decision read, not
             // the hidden read: `is_visible` was false on entry here.

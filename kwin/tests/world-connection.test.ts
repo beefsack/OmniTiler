@@ -82,7 +82,7 @@ describe("v4 connection codecs (handshake + settings)", () => {
         const order = [
             "privileged", "managed", "acceptsInput", "activationInhibited", "toolWindow", "owned",
             "transient", "modal", "resizable", "above", "below", "owner", "parent", "role", "appId",
-            "executable", "processId", "class", "title", "activationPolicy", "layer",
+            "executable", "processId", "class", "title", "activationPolicy", "layer", "shellSurface",
         ];
         let prev = -1;
         for (const fact of caps.unavailableFacts) {
@@ -95,6 +95,7 @@ describe("v4 connection codecs (handshake + settings)", () => {
         // (src/window.h:541 at the v6.6.0 floor pin).
         assert.ok(caps.unavailableFacts.indexOf("processId") < 0);
         assert.ok(caps.unavailableFacts.indexOf("executable") >= 0);
+        assert.ok(caps.unavailableFacts.indexOf("shellSurface") >= 0);
         assert.ok(caps.unavailableFacts.indexOf("resizable") < 0);
     });
 

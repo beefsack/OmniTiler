@@ -91,6 +91,7 @@ fn fact(window: &str, output: &str, frame: Rect) -> tiler_core::world_report::Wi
         window_type: Some(tiler_core::world_report::WindowType::Normal),
         activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
         layer: Some(0),
+        shell_surface: Some(false),
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,

@@ -57,7 +57,7 @@ pub(super) fn plain_facts() -> WindowFacts {
         maximized: false,
         cloaked: false,
         elevated: false,
-        shell: false,
+        shell_kind: crate::tiling::ShellKind::Clear,
         tool_window: false,
         owned: false,
         captionless_fullscreen: false,
@@ -1103,7 +1103,9 @@ fn per_flag_live_divergence_holds_without_writes() {
         ),
         (
             "shell",
-            Box::new(|w: &mut FreshWindow| w.facts.as_mut().unwrap().shell = true),
+            Box::new(|w: &mut FreshWindow| {
+                w.facts.as_mut().unwrap().shell_kind = crate::tiling::ShellKind::Desktop
+            }),
         ),
         (
             "tool",

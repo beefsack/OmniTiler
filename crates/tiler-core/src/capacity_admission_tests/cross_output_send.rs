@@ -63,6 +63,7 @@ fn send_refused_when_target_unrepresentable_source_preserved() {
         window_type: Some(WindowType::Normal),
         activation_policy: Some(ActivationPolicy::Regular),
         layer: Some(0),
+        shell_surface: Some(false),
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,

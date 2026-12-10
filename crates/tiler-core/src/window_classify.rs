@@ -25,23 +25,23 @@
 //! layer holds only the non-float candidate the layer gate would actually
 //! judge.
 //!
-//! Shell rules (no Settings exemption, no metadata-self heuristic):
-//! known-unowned generic Win32 dialog class `#32770` refuses membership
-//! (never a blanket type-dialog rule); exactly the five unconditional
-//! shell classes refuse; popup, product-hide-only, and generic-XAML
-//! shell-host surfaces are flagged border-only (signal only: never
-//! membership, floating, or fit-exclusion input; consumed by the
-//! foreground-border policy). A generic-XAML surface whose executable
-//! is supported-but-unreadable fails the signal closed (border hides)
-//! while membership proceeds; only a known non-shell executable shows
-//! the border. Ordinary explorer file browsers and foreign
-//! generic-XAML windows are not excluded by resemblance. Activation policy
+//! Shell rules (no metadata-self exemption or heuristic): `Desktop` and
+//! `Dock` kinds refuse membership, with precedence over holds, and
+//! suppress the foreground border regardless of `shellSurface` support.
+//! For other kinds, a supported `shellSurface` that is not known-false
+//! (`Some(true)` or supported-null) suppresses only the border (signal
+//! only: never membership, floating, or fit-exclusion input; consumed
+//! by the foreground-border policy); known-false and declared-
+//! unavailable values have no shell effect. Class and executable text
+//! carry no shell authority, and no class value holds classification:
+//! `Dialog` kind floats uniformly like the other float kinds, subject
+//! only to the ordinary safety holds/exclusions. Activation policy
 //! `accessory`/`prohibited` refuses; a nonordinary (nonzero) layer refuses
 //! only after the recognized float exceptions. Process identity excludes
 //! only on known equality with this connection's own process id; the
 //! window-only absent token is known-not-own and neither excludes nor
-//! holds by itself, a separate process of the same executable is never
-//! excluded by identity alone, and Settings is ordinary on every platform.
+//! holds by itself, and a separate process of the same executable is never
+//! excluded by identity alone.
 
 use crate::connection::FactName;
 use crate::size_hints::{FixedSizePredicate, is_fixed_size_with};
@@ -145,74 +145,12 @@ pub struct ClassifiedWindow {
     /// (the window-only absent token is never equality). The engine drops
     /// these facts before closes.
     pub own_excluded: bool,
-    /// Generic-XAML shell-host surface signal. Separate from membership
-    /// and fit: never tiled, floated, or excluded by this flag. The
-    /// foreground-border policy consumes it for fact-backed foregrounds.
+    /// Border-suppression signal: `Desktop`/`Dock` kind, or (on other
+    /// kinds) a supported `shellSurface` that is not known-false. On
+    /// other kinds it is presentation-only: never membership, floating,
+    /// or fit input by itself. The foreground-border policy consumes it
+    /// for fact-backed foregrounds.
     pub border_only: bool,
-}
-
-/// Exact unconditional shell classes: never tile targets, class alone
-/// suffices. Exactly the five `is_shell_class` members; popup and
-/// product-hide-only classes affect the border signal only, never
-/// membership.
-const UNCONDITIONAL_SHELL_CLASSES: &[&str] = &[
-    "Progman",
-    "WorkerW",
-    "Shell_TrayWnd",
-    "Shell_SecondaryTrayWnd",
-    "DV2ControlHost",
-];
-
-/// Exact popup shell classes: border-only (task view, switcher, tray
-/// flyout, shell flyout), never membership exclusions.
-const POPUP_SHELL_CLASSES: &[&str] = &[
-    "MultitaskingViewFrame",
-    "TaskSwitcherWnd",
-    "NotifyIconOverflowWindow",
-    "Shell_Flyout",
-];
-
-/// Product-hide shell classes (the five unconditional members plus the
-/// product-hide-only `MSCTFIME UI` and `SystemTray_Main`): border-only,
-/// never membership exclusions.
-const PRODUCT_HIDE_BORDER_CLASSES: &[&str] = &[
-    "Progman",
-    "WorkerW",
-    "Shell_TrayWnd",
-    "Shell_SecondaryTrayWnd",
-    "DV2ControlHost",
-    "MSCTFIME UI",
-    "SystemTray_Main",
-];
-
-/// Generic Win32 dialog class: known-unowned top-level dialogs never take
-/// membership. Known-owned ones refuse on the owned-alone gate instead.
-const GENERIC_DIALOG_CLASS: &str = "#32770";
-
-/// Generic-XAML island shell classes: flagged border-only when the
-/// executable basename is a shell experience host, never a membership
-/// or fit exclusion.
-const XAML_SHELL_CLASSES: &[&str] = &["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"];
-
-/// Shell experience host basenames (lowercase; Windows values already
-/// normalize): only these make a generic-XAML surface border-only.
-const XAML_SHELL_BASENAMES: &[&str] = &[
-    "startmenuexperiencehost.exe",
-    "shellexperiencehost.exe",
-    "searchhost.exe",
-    "searchui.exe",
-    "widgets.exe",
-    "textinputhost.exe",
-];
-
-/// Executable basename on either slash; `None` when unknown.
-fn executable_basename(executable: &Option<String>) -> Option<String> {
-    executable.as_deref().map(|path| {
-        path.rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(path)
-            .to_ascii_lowercase()
-    })
 }
 
 /// Pure classification of one raw window fact. Exclusion (fail closed)
@@ -291,39 +229,28 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     {
         excluded = true;
     }
-    if let Some(class) = fact.class.as_deref() {
-        if UNCONDITIONAL_SHELL_CLASSES.contains(&class) {
-            excluded = true;
-        }
-        // Known-unowned generic dialogs refuse membership; known-owned
-        // ones refuse on the owned-alone gate below, and unknown-owned
-        // ones hold there.
-        if class == GENERIC_DIALOG_CLASS && owned == PredicateState::Applicable(false) {
-            excluded = true;
-        }
+    // `Desktop`/`Dock` refuse membership here, before any hold is
+    // consulted: unknown fields cannot soften the kind verdict.
+    let desktop_or_dock = matches!(
+        fact.window_type,
+        Some(WindowType::Desktop) | Some(WindowType::Dock)
+    );
+    if desktop_or_dock {
+        excluded = true;
     }
     // Owned alone excludes (existing host safety gate, no marker needed).
     if owned == PredicateState::Applicable(true) {
         excluded = true;
     }
 
-    // Border-only shell signal: the five unconditional members, the
-    // popup four, and the product-hide-only classes are border-only by
-    // class alone; generic-XAML islands additionally need a shell
-    // experience host basename, or a supported-but-unreadable executable
-    // (the shell-host match is undecidable, so the signal fails closed).
-    // Never a membership, floating, or fit-exclusion input: the
-    // foreground-border policy consumes it.
-    let executable_supported = !skipped(FactName::Executable);
-    let border_only = fact.class.as_deref().is_some_and(|class| {
-        PRODUCT_HIDE_BORDER_CLASSES.contains(&class)
-            || POPUP_SHELL_CLASSES.contains(&class)
-            || (XAML_SHELL_CLASSES.contains(&class)
-                && (executable_basename(&fact.executable)
-                    .as_deref()
-                    .is_some_and(|base| XAML_SHELL_BASENAMES.contains(&base))
-                    || (executable_supported && fact.executable.is_none())))
-    });
+    // Border-suppression signal, presentation only for non-Desktop/Dock
+    // kinds: supported `shellSurface` known-true or supported-null
+    // suppresses the border (fails closed) without holding or excluding
+    // membership; known-false and skipped (declared unavailable) have
+    // no shell effect. `Desktop`/`Dock` suppress regardless of support.
+    // This flag is never a membership, floating, or fit-exclusion input.
+    let border_only =
+        desktop_or_dock || (!skipped(FactName::ShellSurface) && fact.shell_surface != Some(false));
 
     // Float origins (transient, modal, dialog/sheet/utility/splash kind).
     // Evaluated before the layer gate so recognized float exceptions
@@ -386,33 +313,27 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
         hold = true;
     }
     // Kind is required but nullable: a null kind holds the dependent
-    // membership, period, independent of Class support. Normal, dialog,
-    // sheet, utility, and splash admission is normative (utility/splash
-    // float as ordinary members); every other nonordinary kind is
+    // membership, period. Normal, dialog, sheet, utility, and splash
+    // admission is normative (dialog/sheet/utility/splash float as
+    // ordinary members); `Desktop`/`Dock` never reach here (excluded
+    // above with precedence over holds); every other nonordinary kind is
     // undecided this increment, so those hold narrowly rather than tiling
     // or excluding by default.
     match fact.window_type {
         None
-        | Some(WindowType::Desktop)
-        | Some(WindowType::Dock)
         | Some(WindowType::Menu)
         | Some(WindowType::Tooltip)
         | Some(WindowType::Notification)
         | Some(WindowType::Other) => {
             hold = true;
         }
+        // Unreachable: the exclusion return above fires first.
+        Some(WindowType::Desktop) | Some(WindowType::Dock) => {}
         Some(WindowType::Normal)
         | Some(WindowType::Dialog)
         | Some(WindowType::Sheet)
         | Some(WindowType::Utility)
         | Some(WindowType::Splash) => {}
-    }
-    // Class feeds the shell gates; a null executable never holds
-    // membership: it feeds only the border-only signal above, which fails
-    // closed (shell) while membership proceeds. An unavailable executable
-    // leaves the default non-shell signal.
-    if !skipped(FactName::Class) && fact.class.is_none() {
-        hold = true;
     }
     // Activation policy feeds its gate when supported.
     if !skipped(FactName::ActivationPolicy) && fact.activation_policy.is_none() {

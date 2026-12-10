@@ -355,7 +355,7 @@ fn window_json_at(id: &str, x: i32) -> String {
           \"owner\":null,\"parent\":null,\"role\":null,\"appId\":null,\
           \"executable\":null,\"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
-          \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
+          \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
           \"detachedSurface\":null}}"
@@ -433,6 +433,7 @@ fn typed_window(id: &str, x: i32) -> WindowFact {
         window_type: Some(WindowType::Normal),
         activation_policy: Some(ActivationPolicy::Regular),
         layer: Some(0),
+        shell_surface: Some(false),
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,

@@ -49,7 +49,7 @@ fn window_json(id: &str, rect: &str, native_ws: Option<&str>) -> String {
           \"owner\":null,\"parent\":null,\"role\":null,\"appId\":null,\
           \"executable\":null,\"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
-          \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
+          \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
           \"detachedSurface\":null}}",

@@ -859,7 +859,7 @@ pub(super) fn holdable_key(
     // generic unowned `#32770` dialogs still refuse here while owned
     // windows (including owned dialogs) refuse at the owned gate below.
     let owned_live = crate::ffi::owner_of(hwnd_u64) != 0;
-    if is_shell_class(&class)
+    if crate::tiling::shell_kind_of(&class, &live.exe_path).is_membership_shell()
         || crate::tiling::workspace_dialog_refuses(&class, owned_live, &live.exe_path, &me.exe_path)
     {
         return None;

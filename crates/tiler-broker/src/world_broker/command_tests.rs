@@ -222,7 +222,7 @@ fn command_consumed_close_reconciles_pinned_settled_assoc_and_reparks_batch() {
         \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
         \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
-        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\
+        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
         \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
     // Seed one observation-only capture so win-a is admitted and ready
@@ -450,7 +450,7 @@ fn wake_epoch_exhaustion_rotates_before_partial_publish_or_settle() {
         \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
         \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
-        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\
+        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
         \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
     let inner = format!(
@@ -547,7 +547,7 @@ fn remember_response_byte_cap_evicts_oldest_preserves_replay_and_resets_with_gen
                 \"hints\":{{\"minW\":10,\"minH\":10,\"maxW\":1920,\"maxH\":1080}},\"hostHidden\":false,\"privileged\":false,\"managed\":true,\"acceptsInput\":true,\
                 \"activationInhibited\":false,\"toolWindow\":false,\"owned\":false,\"transient\":false,\"modal\":false,\"resizable\":true,\"above\":null,\"below\":null,\
                 \"owner\":null,\"parent\":null,\"role\":\"normal\",\"appId\":\"org.example.cap\",\"executable\":\"/usr/bin/cap\",\"processId\":\"pid-cap-1\",\
-                \"class\":\"Synthetic\",\"title\":\"{title_tag}-{i:04}-{title_pad}\",\"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"fullscreenOwner\":null,\
+                \"class\":\"Synthetic\",\"title\":\"{title_tag}-{i:04}-{title_pad}\",\"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\
                 \"fullscreenExitable\":null,\"suppressionAvailable\":false,\"visibility\":{{\"visible\":true,\"suppressionOwned\":false}},\"detachedSurface\":null}}"
             ));
         }

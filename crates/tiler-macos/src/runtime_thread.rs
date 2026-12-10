@@ -11605,6 +11605,7 @@ mod trailing_join_tests {
             window_type: Some(WindowType::Normal),
             activation_policy: Some(ActivationPolicy::Regular),
             layer: Some(0),
+            shell_surface: None,
             fullscreen_owner: None,
             fullscreen_exitable: None,
             suppression_available: None,

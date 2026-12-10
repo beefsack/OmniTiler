@@ -28,7 +28,11 @@ fn overlay_free_facts(facts: &core::SafetyFacts) -> win::WindowFacts {
         maximized: false,
         cloaked: facts.cloaked,
         elevated: facts.privileged,
-        shell: facts.shell,
+        shell_kind: if facts.shell {
+            win::ShellKind::Desktop
+        } else {
+            win::ShellKind::Clear
+        },
         tool_window: facts.tool,
         owned: facts.owned_dialog,
         captionless_fullscreen: false,

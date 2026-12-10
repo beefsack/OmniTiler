@@ -64,6 +64,7 @@ export const FACT_NAME_CATALOG: ReadonlyArray<string> = [
     "title",
     "activationPolicy",
     "layer",
+    "shellSurface",
 ];
 
 // Fixed KWin host capabilities (hard host limits, never per-report
@@ -87,7 +88,7 @@ export const FACT_NAME_CATALOG: ReadonlyArray<string> = [
 // never warps, warpRequest stays null, desired warps only log). Unavailable
 // classification inputs are exactly the script-unreadable ones: no
 // privileged, activationInhibited, toolWindow, or owned flags, no
-// activationPolicy/layer, and no executable identity producer (processId
+// activationPolicy/layer/shellSurface, and no executable identity producer (processId
 // IS supported via the pid map below; `resizable` stays supported via the
 // script `resizeable` bool, src/window.h:541 at the v6.6.0 pin).
 export const KWIN_UNAVAILABLE_FACTS: ReadonlyArray<string> = [
@@ -98,6 +99,7 @@ export const KWIN_UNAVAILABLE_FACTS: ReadonlyArray<string> = [
     "executable",
     "activationPolicy",
     "layer",
+    "shellSurface",
 ];
 
 export interface KwinApplicationIdentity {

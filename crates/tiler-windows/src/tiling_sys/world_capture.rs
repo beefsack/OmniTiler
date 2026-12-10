@@ -65,14 +65,23 @@
 //!   facts the recorded observation proves ride: `tool_window`
 //!   (`WS_EX_TOOLWINDOW`), `owned` (`GW_OWNER`), `above` (`WS_EX_TOPMOST`),
 //!   `executable` (the bound/observed process image), `process_id` (the
-//!   lifetime key's pid) and `window_type: Dialog` for the proven generic
-//!   dialog class. Every other neutral fact stays `None`: `privileged`
-//!   because the observation never reads integrity, `class`/`title`/`role`/
-//!   `app_id` because the class and title reads are not carried into the
-//!   observation this pure capture consumes, and the remaining lanes because
-//!   Windows has no producer. Never a fabricated `false`. `hints` is the
-//!   recorded constraint (`hint_logged`) or `None`, never an empty-hint
-//!   stand-in. Two fresh-read lanes supply these facts: the ordinary visible
+//!   lifetime key's pid), `window_type: Dialog` for the proven generic
+//!   dialog class, and the nullable `shellSurface` recognizer verdict
+//!   projected only from fresh facts already riding a direct row
+//!   (`Some(true)` proven shell surface including border-only popups and
+//!   gated generic-XAML hosts, `Some(false)` known non-shell, `None` the
+//!   supported unknown for an unreadable class or a generic-XAML class
+//!   with unreadable executable identity; never a fabricated `false`).
+//!   Held rows carry no facts lane, so shell-only refusals keep their
+//!   exact prior unreadable hold and carry no shell verdict.
+//!   Every other neutral fact stays `None`: `privileged` because the
+//!   observation never reads integrity, `class`/`title`/`role`/`app_id`
+//!   because the class and title reads are not carried into the
+//!   observation this pure capture consumes, and the remaining lanes
+//!   because Windows has no producer. Never a fabricated `false`.
+//!   `hints` is the recorded constraint (`hint_logged`) or `None`, never
+//!   an empty-hint stand-in. Two fresh-read lanes supply these facts: the
+//!   ordinary visible
 //!   observation (`WindowFacts`) and the lightweight per-claim read for a
 //!   project-suppressed member with no live observed row ([`HiddenClaimRead`]).
 //!   `host_hidden` is the fresh native cloak read (never project
@@ -93,9 +102,15 @@
 //!   scoping or classifying another process.
 //! - Fresh native facts ride only when the typed report can express them:
 //!   eligible, or an overlay (`fullscreen`/`maximized`) with a dedicated
-//!   lane. Cloaked, elevated, shell, tool, owned, dialog, no-activate,
-//!   hidden, or minimized facts have no window authority lane, so the
-//!   domain holds instead of authorizing geometry, membership, or effects.
+//!   lane. Shell-only refusals keep the unreadable hold exactly as
+//!   before (sole-refusal desktop/dock surfaces included); core proves
+//!   `Desktop`/`Dock` typing generally, this host emits it only when
+//!   fresh facts already ride a direct row.
+//!   Cloaked, elevated, tool, owned, dialog, no-activate, hidden, or
+//!   minimized facts have no window authority lane, so the domain holds
+//!   instead of authorizing geometry, membership, or effects. Unowned
+//!   dialogs keep that hold on the visible/retained lanes exactly as
+//!   before; only lifetime-verified hidden claims may carry `Dialog`.
 //!   Scope exclusion holds the same way: the typed report has no scope
 //!   authority lane, so riding would authorize writes.
 //! - Hidden members additionally prove the claim association: the
@@ -904,6 +919,32 @@ fn window_fact(seed: FactSeed<'_>) -> WindowFact {
         Some(true) => (Some(FullscreenOwner::App), Some(false)),
         _ => (None, None),
     };
+    // Shell projection from the fresh facts already riding this direct
+    // row only: `Desktop`/`Dock` name the window type (core excludes
+    // them); every other verdict keeps the dialog/Normal mapping below
+    // and rides only the nullable `shellSurface` fact (`Some(true)`
+    // proven shell, `Some(false)` known non-shell, `None` supported
+    // unknown when the class read or the generic-XAML executable
+    // identity was unreadable). Rows without a facts lane (held,
+    // minimized, lightweight hidden-claim) carry no shell verdict: `None`.
+    let kind = flags.map(|facts| facts.shell_kind);
+    let shell_surface = kind.and_then(|kind| kind.surface_fact());
+    let window_type = match kind {
+        Some(crate::tiling::ShellKind::Desktop) => {
+            Some(tiler_core::world_report::WindowType::Desktop)
+        }
+        Some(crate::tiling::ShellKind::Dock) => Some(tiler_core::world_report::WindowType::Dock),
+        _ => flags
+            .map(|facts| facts.dialog)
+            .or_else(|| live.map(|read| read.dialog))
+            .map(|dialog| {
+                if dialog {
+                    tiler_core::world_report::WindowType::Dialog
+                } else {
+                    tiler_core::world_report::WindowType::Normal
+                }
+            }),
+    };
     WindowFact {
         window: WindowId(token.to_owned()),
         output,
@@ -947,19 +988,15 @@ fn window_fact(seed: FactSeed<'_>) -> WindowFact {
         process_id: Some(key.pid.to_string()),
         class: None,
         title: None,
-        // Normal for an eligible ordinary window; `#32770` dialog rows keep
-        // their dialog kind. Shell/tool/owned/dialog rows never reach this
-        // direct-fact constructor (capture holds them as unreadable).
-        window_type: flags
-            .map(|facts| facts.dialog)
-            .or_else(|| live.map(|read| read.dialog))
-            .map(|dialog| {
-                if dialog {
-                    tiler_core::world_report::WindowType::Dialog
-                } else {
-                    tiler_core::world_report::WindowType::Normal
-                }
-            }),
+        // Desktop/Dock only when fresh facts riding this direct row
+        // named them (above); Normal for an eligible ordinary window;
+        // `#32770` dialog rows keep their dialog kind. Tool/owned/dialog
+        // safety rows never reach this direct-fact constructor on the
+        // visible/retained lanes (capture holds them as unreadable);
+        // lifetime-verified hidden claims may still carry `Dialog`
+        // here, exactly as before.
+        window_type,
+        shell_surface,
         activation_policy: None,
         layer: None,
         fullscreen_owner,
@@ -1608,6 +1645,11 @@ pub(super) fn capture_world(
                 continue;
             }
             if !capture_facts_rideable(&window.facts) {
+                // Every non-rideable refusal — shell-only surfaces and
+                // unowned dialogs included — keeps the exact unreadable
+                // hold it had before shell typing existed: identity
+                // rides, no facts lane, domain held. Scope, token, and
+                // lifetime gates above already passed; no gate changes.
                 unreadable_fact!(
                     facts,
                     held_members,
@@ -1700,6 +1742,9 @@ pub(super) fn capture_world(
                 continue;
             };
             if !capture_facts_rideable(&row_facts) {
+                // Same exact unreadable hold as the visible lane:
+                // shell-only and dialog refusals included, no typed
+                // bypass and no gate change.
                 unreadable_fact!(
                     facts,
                     held_members,
@@ -2178,7 +2223,7 @@ mod foreground_output_tests {
             maximized: false,
             cloaked: false,
             elevated: false,
-            shell: false,
+            shell_kind: crate::tiling::ShellKind::Clear,
             tool_window: false,
             owned: false,
             captionless_fullscreen: false,
@@ -2501,7 +2546,7 @@ mod tests {
                 maximized: overlay,
                 cloaked: false,
                 elevated: false,
-                shell: false,
+                shell_kind: crate::tiling::ShellKind::Clear,
                 tool_window: false,
                 owned: false,
                 captionless_fullscreen: false,
@@ -2877,6 +2922,387 @@ mod tests {
             assert_eq!(
                 captured.presentation.pager_frames[1].live,
                 Some(observed[1].visible)
+            );
+        }
+    }
+
+    /// Shell-surface capture parity (exact before/after): shell-only
+    /// desktop/dock refusals keep the precise unreadable hold on the
+    /// visible and retained-member lanes and stay omitted for
+    /// non-members, exactly as before shell typing existed. The
+    /// recognizer verdict projects only where fresh facts already ride
+    /// a direct row that was always emitted (eligible observed rows:
+    /// border-only popups, foreign/unknown generic XAML), and the
+    /// unowned-dialog boundary is unchanged (visible/retained hold,
+    /// lifetime-verified hidden claim may still carry `Dialog`).
+    mod shell_fact_capture_tests {
+        use super::super::super::rmax03_adapter_tests::test_state;
+        use super::super::super::{
+            HiddenRecord, MonitorArea, ObservedTarget, ObservedWindow, RetainedRow,
+        };
+        use super::super::{HiddenClaimRead, capture_world};
+        use crate::model::{ProcessIdentity, WindowIdentity};
+        use crate::native_guards::WindowKey;
+        use crate::tiling::{ShellKind, WindowFacts, shell_kind_of};
+        use tiler_core::geometry::Rect;
+        use tiler_core::world_report::{WindowFact, WindowType};
+
+        fn area() -> MonitorArea {
+            MonitorArea {
+                device: "DEV-A".to_owned(),
+                work: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1040,
+                },
+                full: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+                dpi: 96,
+            }
+        }
+
+        fn key(hwnd: u64, pid: u32, creation: &str) -> WindowKey {
+            WindowKey {
+                hwnd,
+                pid,
+                creation: creation.to_owned(),
+            }
+        }
+
+        fn facts(kind: ShellKind) -> WindowFacts {
+            WindowFacts {
+                visible: true,
+                minimized: false,
+                maximized: false,
+                cloaked: false,
+                elevated: false,
+                shell_kind: kind,
+                tool_window: false,
+                owned: false,
+                captionless_fullscreen: false,
+                no_activate: false,
+                topmost: false,
+                dialog: false,
+            }
+        }
+
+        fn observed_with(
+            hwnd: u64,
+            token: &str,
+            pid: u32,
+            creation: &str,
+            exe_path: &str,
+            facts: WindowFacts,
+        ) -> ObservedWindow {
+            let visible = Rect {
+                x: 10,
+                y: 10,
+                w: 300,
+                h: 200,
+            };
+            let outer = Rect {
+                x: 2,
+                y: 2,
+                w: 316,
+                h: 216,
+            };
+            ObservedWindow {
+                hwnd,
+                token: token.to_owned(),
+                outer,
+                visible,
+                insets: crate::tiling::FrameInsets::measure(outer, visible),
+                identity: ObservedTarget {
+                    hwnd,
+                    pid,
+                    process_creation: creation.to_owned(),
+                    exe_path: exe_path.to_owned(),
+                    user_sid: "S-1-5-21-1000".to_owned(),
+                    session_id: 1,
+                    tag: "0123456789abcdef".to_owned(),
+                },
+                facts,
+                member_tag: Some("0123456789abcdef".to_owned()),
+            }
+        }
+
+        fn fact_of<'a>(captured: &'a super::super::CapturedWorld, token: &str) -> &'a WindowFact {
+            captured
+                .windows
+                .iter()
+                .find(|fact| fact.window.0 == token)
+                .expect("fact row rides")
+        }
+
+        #[test]
+        fn visible_desktop_and_dock_keep_exact_hold() {
+            let mut state = test_state();
+            state.ensure_device("DEV-A");
+            let desktop_exe = "C:\\Windows\\explorer.exe";
+            let observed = vec![
+                observed_with(
+                    901,
+                    "w-desktop",
+                    1901,
+                    "proc-desktop",
+                    desktop_exe,
+                    facts(shell_kind_of("Progman", desktop_exe)),
+                ),
+                observed_with(
+                    902,
+                    "w-dock",
+                    1902,
+                    "proc-dock",
+                    desktop_exe,
+                    facts(shell_kind_of("Shell_TrayWnd", desktop_exe)),
+                ),
+            ];
+            let captured = capture_world(&state.inputs(), Some(&observed), &[], &[area()], 0);
+            for token in ["w-desktop", "w-dock"] {
+                let fact = fact_of(&captured, token);
+                assert_eq!(fact.window_type, None, "{token}: hold carries no type");
+                assert_eq!(
+                    fact.shell_surface, None,
+                    "{token}: held row carries no shell verdict"
+                );
+                assert_eq!(fact.rect, None, "{token}");
+                assert_eq!(fact.output, None, "{token}");
+                assert_eq!(fact.tool_window, None, "{token}: no flags lane");
+                assert_eq!(fact.suppression_available, None, "{token}");
+                assert_eq!(fact.visibility.visible, None, "{token}");
+                assert!(
+                    captured.held_members.iter().any(|t| t == token),
+                    "{token}: exact prior hold"
+                );
+            }
+            assert!(
+                !captured.inventory_complete,
+                "shell-only refusals hold completeness exactly as before"
+            );
+        }
+
+        #[test]
+        fn desktop_with_cloak_keeps_unreadable_hold() {
+            let mut state = test_state();
+            state.ensure_device("DEV-A");
+            let exe = "C:\\Windows\\explorer.exe";
+            let mut desktop = facts(shell_kind_of("WorkerW", exe));
+            desktop.cloaked = true;
+            let observed = vec![observed_with(
+                903,
+                "w-cloaked",
+                1903,
+                "proc-c",
+                exe,
+                desktop,
+            )];
+            let captured = capture_world(&state.inputs(), Some(&observed), &[], &[area()], 0);
+            let fact = fact_of(&captured, "w-cloaked");
+            assert_eq!(
+                fact.window_type, None,
+                "cloaked shell still holds, never typed"
+            );
+            assert_eq!(
+                fact.shell_surface, None,
+                "held row carries no shell verdict"
+            );
+            assert!(!captured.inventory_complete);
+            assert!(captured.held_members.iter().any(|t| t == "w-cloaked"));
+        }
+
+        #[test]
+        fn xaml_popup_foreign_and_unknown_ride_their_verdicts() {
+            let mut state = test_state();
+            state.ensure_device("DEV-A");
+            let popup_exe = "C:\\Windows\\System32\\ShellExperienceHost.exe";
+            let foreign_exe = "C:\\Windows\\explorer.exe";
+            let observed = vec![
+                observed_with(
+                    911,
+                    "w-xaml-shell",
+                    1911,
+                    "proc-xs",
+                    popup_exe,
+                    facts(shell_kind_of("Windows.UI.Core.CoreWindow", popup_exe)),
+                ),
+                observed_with(
+                    912,
+                    "w-xaml-foreign",
+                    1912,
+                    "proc-xf",
+                    foreign_exe,
+                    facts(shell_kind_of("Windows.UI.Core.CoreWindow", foreign_exe)),
+                ),
+                observed_with(
+                    913,
+                    "w-xaml-unknown",
+                    1913,
+                    "proc-xu",
+                    "",
+                    facts(shell_kind_of("Windows.UI.Core.CoreWindow", "")),
+                ),
+            ];
+            let captured = capture_world(&state.inputs(), Some(&observed), &[], &[area()], 0);
+            let shell = fact_of(&captured, "w-xaml-shell");
+            assert_eq!(shell.window_type, Some(WindowType::Normal));
+            assert_eq!(shell.shell_surface, Some(true));
+            assert!(shell.rect.is_some(), "popup membership unchanged");
+            let foreign = fact_of(&captured, "w-xaml-foreign");
+            assert_eq!(foreign.window_type, Some(WindowType::Normal));
+            assert_eq!(foreign.shell_surface, Some(false));
+            let unknown = fact_of(&captured, "w-xaml-unknown");
+            assert_eq!(unknown.window_type, Some(WindowType::Normal));
+            assert_eq!(
+                unknown.shell_surface, None,
+                "supported unknown, never fake false"
+            );
+            assert!(unknown.rect.is_some());
+        }
+
+        #[test]
+        fn retained_member_desktop_keeps_exact_hold() {
+            let mut state = test_state();
+            state.ensure_device("DEV-A");
+            let owned_key = key(920, 1920, "proc-ret");
+            state
+                .member_tokens
+                .insert(owned_key.clone(), "w-ret-desktop".to_owned());
+            let exe = "C:\\Windows\\explorer.exe";
+            let retained = vec![RetainedRow {
+                key: owned_key,
+                token: "w-ret-desktop".to_owned(),
+                rect: Some(Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }),
+                maximized: false,
+                fullscreen: false,
+                facts: Some(facts(shell_kind_of("WorkerW", exe))),
+            }];
+            let captured = capture_world(&state.inputs(), Some(&[]), &retained, &[area()], 0);
+            let fact = fact_of(&captured, "w-ret-desktop");
+            assert_eq!(fact.window_type, None, "retained shell keeps its hold");
+            assert_eq!(
+                fact.shell_surface, None,
+                "held row carries no shell verdict"
+            );
+            assert_eq!(fact.rect, None, "held row carries no frame");
+            assert!(!captured.inventory_complete);
+            assert!(captured.held_members.iter().any(|t| t == "w-ret-desktop"));
+        }
+
+        #[test]
+        fn retained_nonmember_desktop_stays_ignored() {
+            // Exact parity (documented, unchanged): retained rows for
+            // lifetimes that never became members are not managed
+            // inventory and carry no executable for a scope fence, so
+            // they stay omitted. Shell typing adds no retained
+            // reachability on any lane.
+            let mut state = test_state();
+            state.ensure_device("DEV-A");
+            let exe = "C:\\Windows\\explorer.exe";
+            let retained = vec![RetainedRow {
+                key: key(921, 1921, "proc-nonmember"),
+                token: "w-nonmember".to_owned(),
+                rect: Some(Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }),
+                maximized: false,
+                fullscreen: false,
+                facts: Some(facts(shell_kind_of("Progman", exe))),
+            }];
+            let captured = capture_world(&state.inputs(), Some(&[]), &retained, &[area()], 0);
+            assert!(
+                captured.windows.iter().all(|f| f.window.0 != "w-nonmember"),
+                "non-member retained occupancy stays ignored"
+            );
+            assert!(captured.inventory_complete);
+        }
+
+        #[test]
+        fn visible_dialog_holds_hidden_claim_dialog_rides() {
+            let mut state = test_state();
+            state.ensure_device("DEV-A");
+            // Visible unowned dialog: exactly the former hold.
+            let mut dialog_facts = facts(ShellKind::Clear);
+            dialog_facts.dialog = true;
+            let observed = vec![observed_with(
+                930,
+                "w-dialog",
+                1930,
+                "proc-dialog",
+                "C:\\Apps\\app.exe",
+                dialog_facts,
+            )];
+            let captured = capture_world(&state.inputs(), Some(&observed), &[], &[area()], 0);
+            let held = fact_of(&captured, "w-dialog");
+            assert_eq!(held.window_type, None, "visible dialog keeps its hold");
+            assert!(!captured.inventory_complete);
+            // Lifetime-verified hidden claim: may still carry Dialog.
+            let claim_key = key(931, 1931, "proc-claim-dialog");
+            state
+                .member_tokens
+                .insert(claim_key.clone(), "w-claim-dialog".to_owned());
+            state
+                .member_tags
+                .insert(claim_key.clone(), "0123456789abcdef".to_owned());
+            state.member_rects.insert(
+                "w-claim-dialog".to_owned(),
+                Rect {
+                    x: 20,
+                    y: 20,
+                    w: 400,
+                    h: 300,
+                },
+            );
+            state.hidden_claims.insert(
+                claim_key.clone(),
+                HiddenRecord {
+                    claim: WindowIdentity {
+                        hwnd: claim_key.hwnd,
+                        process: ProcessIdentity {
+                            pid: claim_key.pid,
+                            process_creation: claim_key.creation.clone(),
+                            user_sid: "S-1-5-21-1000".to_owned(),
+                            session_id: 1,
+                            exe_path: "C:\\Apps\\app.exe".to_owned(),
+                        },
+                        tag: "0123456789abcdef".to_owned(),
+                        kind: crate::model::WindowClaimKind::Helper,
+                        show: crate::model::WindowShowState::default(),
+                    },
+                    iconic: false,
+                },
+            );
+            let reads = std::collections::BTreeMap::from([(
+                claim_key.clone(),
+                HiddenClaimRead {
+                    visible: false,
+                    cloaked: false,
+                    owned: false,
+                    tool_window: false,
+                    topmost: false,
+                    dialog: true,
+                },
+            )]);
+            let mut inputs = state.inputs();
+            inputs.hidden_reads = Some(&reads);
+            let captured = capture_world(&inputs, Some(&[]), &[], &[area()], 0);
+            let fact = fact_of(&captured, "w-claim-dialog");
+            assert_eq!(fact.window_type, Some(WindowType::Dialog));
+            assert_eq!(
+                fact.shell_surface, None,
+                "hidden-claim lane has no facts lane: no shell verdict, gate unchanged"
             );
         }
     }

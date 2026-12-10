@@ -948,7 +948,7 @@ fn late_oversize_rolls_back_and_reparks_batch_in_order() {
         \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
         \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
-        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\
+        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
         \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
     let inner = format!(
@@ -1071,7 +1071,7 @@ fn defensive_duplicate_reparks_without_installing_broker_state() {
         \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
         \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
-        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\
+        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
         \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
     let inner = format!(
@@ -1222,7 +1222,7 @@ fn unit_p_bound_and_projection_error_classification_vs_oversize() {
         \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
         \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
-        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\
+        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
         \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
     let inner = format!(

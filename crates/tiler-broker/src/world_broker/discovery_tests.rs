@@ -346,7 +346,7 @@ fn settings_reply_overflow_within_request_bound_refuses_without_mutating_readine
             \"hints\":{{\"minW\":400,\"minH\":100,\"maxW\":400,\"maxH\":900}},\"hostHidden\":false,\"privileged\":false,\"managed\":true,\"acceptsInput\":true,\
             \"activationInhibited\":false,\"toolWindow\":false,\"owned\":false,\"transient\":false,\"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\
             \"owner\":null,\"parent\":null,\"role\":\"normal\",\"appId\":\"org.example.fw\",\"executable\":\"/usr/bin/fw\",\"processId\":\"pid-foreign-1\",\
-            \"class\":\"Synthetic\",\"title\":\"FW\",\"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"fullscreenOwner\":null,\
+            \"class\":\"Synthetic\",\"title\":\"FW\",\"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\
             \"fullscreenExitable\":null,\"suppressionAvailable\":false,\"visibility\":{{\"visible\":true,\"suppressionOwned\":false}},\"detachedSurface\":null}}],\
             \"closed\":[],\"native\":[],\"focused\":\"{win}\",\"foregroundKnown\":true,\"complete\":true,\"gesture\":false,\"cursor\":[100,100],\
             \"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":\"DP-1\",\"actionCached\":\"DP-1\",\"actionOutputs\":[\"DP-1\"],\"presentation\":{{\"foreground\":\"{win}\",\"minimized\":false,\

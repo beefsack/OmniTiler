@@ -35,7 +35,7 @@ fn window_json(id: &str) -> String {
           \"owner\":null,\"parent\":null,\"role\":null,\"appId\":null,\
           \"executable\":null,\"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
-          \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
+          \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
           \"detachedSurface\":null}}"
@@ -57,7 +57,7 @@ fn window_json_native(id: &str) -> String {
           \"owner\":null,\"parent\":null,\"role\":null,\"appId\":null,\
           \"executable\":null,\"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
-          \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
+          \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
           \"detachedSurface\":null}}"
@@ -194,7 +194,7 @@ fn window_json_at(id: &str, x: i32) -> String {
           \"owner\":null,\"parent\":null,\"role\":null,\"appId\":null,\
           \"executable\":null,\"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
-          \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
+          \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
           \"detachedSurface\":null}}"

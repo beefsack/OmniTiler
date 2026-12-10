@@ -23,10 +23,11 @@ pub enum FactName {
     Title,
     ActivationPolicy,
     Layer,
+    ShellSurface,
 }
 
 impl FactName {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Privileged,
         Self::Managed,
         Self::AcceptsInput,
@@ -48,6 +49,7 @@ impl FactName {
         Self::Title,
         Self::ActivationPolicy,
         Self::Layer,
+        Self::ShellSurface,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -73,6 +75,7 @@ impl FactName {
             Self::Title => "title",
             Self::ActivationPolicy => "activationPolicy",
             Self::Layer => "layer",
+            Self::ShellSurface => "shellSurface",
         }
     }
 

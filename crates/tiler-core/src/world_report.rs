@@ -2070,6 +2070,7 @@ pub struct WindowFact {
     pub window_type: Option<WindowType>,
     pub activation_policy: Option<ActivationPolicy>,
     pub layer: Option<i32>,
+    pub shell_surface: Option<bool>,
     pub fullscreen_owner: Option<FullscreenOwner>,
     pub fullscreen_exitable: Option<bool>,
     pub suppression_available: Option<bool>,
@@ -3139,6 +3140,7 @@ pub(crate) fn conflicting_window(
         FactName::Title => fact.title.is_some(),
         FactName::ActivationPolicy => fact.activation_policy.is_some(),
         FactName::Layer => fact.layer.is_some(),
+        FactName::ShellSurface => fact.shell_surface.is_some(),
     })
 }
 

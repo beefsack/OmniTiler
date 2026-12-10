@@ -84,6 +84,7 @@ something looks subtle or surprising.
 - Whenever a commit modifies existing test assertions, confirm the change reflects intended spec/contract semantics rather than hiding a regression.
 - Verify offline vs live evidence honesty: live-untested items must not be marked fully closed without keeping deferred live verification tracked in `docs/backlog.md` or port notes.
 - Run fast read-only checks when the working tree is not contending with active builds (for example `git ls-files docs/changes/archive`, `node scripts/check-anti-cheat.mjs`, `node --test scripts/*.test.mjs`, or targeted read-only linters/tests).
+- **Cross-OS wire-shape audit:** When reviewing a v4 wire-format change from a host that skips OS-specific workspace crates (such as Linux-only `tiler-broker`/`omnitiler` on Windows/macOS), sweep inline JSON window/handshake literals and `WindowFact`/`FactName` struct literals/patterns across the uncompiled crates so missing required fields are caught before pushing to CI.
 
 ### F. Repository Records & Governance (`AGENTS.md`, `docs/principles.md#project-records`)
 - **No `docs/changes/archive/`:** Completed `docs/changes/` files are deleted, never archived; Git is the only archive. Cited deleted evidence keeps a one-line summary plus a GitHub permalink pinned to the last commit containing the file.

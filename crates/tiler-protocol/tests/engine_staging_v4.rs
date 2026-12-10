@@ -352,7 +352,7 @@ fn output_scope(out: &str) -> AuthorityScope {
 }
 
 /// Unavailable-fact contradiction grades the window to a narrow hold: the
-/// `managed` fact is non-null while `handshake-unavailable-facts` (21 names,
+/// `managed` fact is non-null while `handshake-unavailable-facts` (22 names,
 /// maximize/nativeSticky true) declares it unavailable. The permissive
 /// control keeps the same row live, proving the hold came from the declared
 /// capabilities rather than the row shape.
@@ -396,6 +396,46 @@ fn v4_staging_grades_executable_unavailable_value() {
         "executable unavailable"
     );
     assert_eq!(report.windows.len(), 1);
+    let census = engine_for_handshake(caps).stage_report_v4_census(&report);
+    assert_eq!(census.facts, 0, "contradicting window held");
+    assert_eq!(census.held_windows, 1);
+    assert_eq!(census.diagnostics.len(), 1);
+    assert_eq!(census.diagnostics[0].scope, output_scope("out-a"));
+    assert_eq!(census.diagnostics[0].row, RowDiagnosticLane::Window);
+    assert_eq!(census.diagnostics[0].id.as_deref(), Some("win-a"));
+    assert_eq!(
+        census.diagnostics[0].kind,
+        RowDiagnosticKind::ConflictingFact
+    );
+
+    let control = permissive_engine().stage_report_v4_census(&report);
+    assert_eq!(control.facts, 1, "permissive control keeps the row live");
+    assert!(control.diagnostics.is_empty());
+}
+
+/// Shell-surface unavailable contradiction grades the same way: the
+/// window carries a non-null `shellSurface` while the handshake declares
+/// it unavailable. Same single Window ConflictingFact shape, same
+/// permissive control. Inline-built from the observe witness so no new
+/// fixture vector is needed.
+#[test]
+fn v4_staging_grades_shell_surface_unavailable_contradiction() {
+    let root = active_fixture_root();
+    let mut doc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("messages/report-observe.json"))
+            .expect("observe fixture reads"),
+    )
+    .expect("observe fixture parses");
+    doc["windows"][0]["shellSurface"] = serde_json::json!(false);
+    let report = decode_report_v4(&doc.to_string())
+        .expect("observe report decodes")
+        .report;
+    assert_eq!(report.windows.len(), 1);
+    assert_eq!(report.windows[0].shell_surface, Some(false));
+    let caps = HostCapabilities {
+        unavailable_facts: vec![FactName::ShellSurface],
+        ..HostCapabilities::default()
+    };
     let census = engine_for_handshake(caps).stage_report_v4_census(&report);
     assert_eq!(census.facts, 0, "contradicting window held");
     assert_eq!(census.held_windows, 1);

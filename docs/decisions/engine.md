@@ -53,7 +53,7 @@
 - Why: preserves One Core platform independence so platform shell quirks never leak into shared classification logic.
 - Rejected: retaining Windows-specific shell class strings in `tiler-core/src/window_classify.rs`.
 - Assumes / revisit if: host cannot apply core state may require rough edges; work through UX. Frame/convergence extractions and native attempt outcome ownership are independently detailed in source delivery records.
-- Status: active, 2026-10-20; OS-string removal approved 2026-12-02 (D1.1).
+- Status: active, 2026-10-20; D1.1 completed under the [W4 amendment](../porting/world-contract.md#neutral-classification-vocabulary-and-applicability) approved by User 2026-12-11.
 - Evidence: [Layering](../principles.md#layering), [world model](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md).
 
 ### Shared Linux broker (`tiler-broker`)

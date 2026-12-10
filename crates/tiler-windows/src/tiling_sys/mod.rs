@@ -166,7 +166,7 @@ use self::settings::{
     TileRun, is_limited_fullscreen, poll_live_settings, suspend_limited, suspend_read,
     suspend_read_inner,
 };
-use self::shell::{exe_file_name, is_border_shell_popup, is_shell_class, rect_from_win};
+use self::shell::rect_from_win;
 use self::trace::{log_json_at, log_mono_ms, refresh_border_timed};
 #[cfg(test)]
 use self::visibility_diag::{

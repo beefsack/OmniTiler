@@ -186,6 +186,8 @@ pub fn report_estimate_v4_with_residual(
                 .activation_policy
                 .map_or(4, |policy| json_string_len(policy.as_str()))
             + fact.layer.map_or(4, int_len)
+            + ",\"shellSurface\":".len()
+            + fact.shell_surface.map_or(4, bool_len)
             + fact
                 .fullscreen_owner
                 .map_or(4, |owner| json_string_len(owner.as_str()))

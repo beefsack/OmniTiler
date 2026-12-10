@@ -59,12 +59,17 @@ pub(super) const WARP_SUPPORTED: bool = true;
 ///   [`FactName`] order: `managed`, `acceptsInput`, `activationInhibited`,
 ///   `transient`, `modal`, `resizable`, `below`, `owner`, `parent`, `role`,
 ///   `appId`, `title`, `activationPolicy`, `layer`, `privileged`, and
-///   `class`. The remaining five lanes (`toolWindow`, `owned`, `above`,
-///   `executable`, `processId`) are the exact capture-emitted producer set;
-///   an available fact may still be `None` when a single read is honestly
-///   unknown, so availability is a producer claim, never a value claim.
-///   Capture produces the `above` fact from the topmost style read; the
-///   typed handshake routes `above: true` to core after the Task 9 live proof.
+///   `class`. The remaining six lanes (`toolWindow`, `owned`, `above`,
+///   `executable`, `processId`, `shellSurface`) are the exact
+///   capture-emitted producer set; an available fact may still be `None`
+///   when a single read is honestly unknown, so availability is a
+///   producer claim, never a value claim. `shellSurface` is supported
+///   with that nullable meaning: capture emits the recognizer verdict
+///   (`Some(true)`/`Some(false)`) or `None` for an unreadable class or a
+///   generic-XAML class with unreadable executable identity, and it is
+///   deliberately not declared unavailable. Capture produces the `above`
+///   fact from the topmost style read; the typed handshake routes
+///   `above: true` to core after the Task 9 live proof.
 ///   `executable`/`processId` also stay available because [`own_identity`]
 ///   supplies both (the support-consistency gate). `privileged` is not
 ///   emitted (observe hardcodes `false` as a projected negative) and

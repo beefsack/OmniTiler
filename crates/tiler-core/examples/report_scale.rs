@@ -117,6 +117,7 @@ fn fact(window: &str, output: &str, x: i32, y: i32, native: Option<&str>) -> Win
         window_type: Some(WindowType::Normal),
         activation_policy: Some(ActivationPolicy::Regular),
         layer: Some(0),
+        shell_surface: Some(false),
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,

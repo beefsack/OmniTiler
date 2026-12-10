@@ -6817,7 +6817,8 @@
       "class",
       "title",
       "activationPolicy",
-      "layer"
+      "layer",
+      "shellSurface"
     ],
     "WindowType": [
       "normal",
@@ -10440,6 +10441,13 @@
             "fixture": "handshake-unavailable-facts",
             "pointer": "/capabilities/unavailableFacts/20",
             "value": "layer"
+          }
+        ],
+        "shellSurface": [
+          {
+            "fixture": "handshake-unavailable-facts",
+            "pointer": "/capabilities/unavailableFacts/21",
+            "value": "shellSurface"
           }
         ]
       },

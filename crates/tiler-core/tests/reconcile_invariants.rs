@@ -156,6 +156,7 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
             window_type: Some(WindowType::Normal),
             activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
             layer: Some(0),
+            shell_surface: Some(false),
             fullscreen_owner: None,
             fullscreen_exitable: None,
             suppression_available: None,

@@ -5654,6 +5654,7 @@ mod tests {
             window_type: None,
             activation_policy: None,
             layer: None,
+            shell_surface: None,
             fullscreen_owner: None,
             fullscreen_exitable: None,
             suppression_available: None,

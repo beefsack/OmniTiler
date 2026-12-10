@@ -769,6 +769,7 @@ fn identity_fact(
         window_type: Some(crate::world_report::WindowType::Normal),
         activation_policy: Some(crate::world_report::ActivationPolicy::Regular),
         layer: Some(0),
+        shell_surface: Some(false),
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,

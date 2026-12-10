@@ -37,7 +37,7 @@ pub fn encode_held_screen_canonical(
 /// `acceptsInput`, `activationInhibited`, `toolWindow`, `owned`,
 /// `transient`, `modal`, `resizable`, `above`, `below`, `owner`, `parent`,
 /// `role`, `appId`, `executable`, `processId`, `class`, `title`, `type`,
-/// `activationPolicy`, `layer`, `fullscreenOwner`, `fullscreenExitable`,
+/// `activationPolicy`, `layer`, `shellSurface`, `fullscreenOwner`, `fullscreenExitable`,
 /// `suppressionAvailable`, `visibility`, then any other carried keys
 /// lexicographically, with nested `hints` and `visibility` in schema order).
 /// Checked: a non-finite retained number is an error, never a silent `null`.
@@ -64,7 +64,7 @@ pub fn encode_held_window_canonical(
 /// `activationInhibited`, `toolWindow`, `owned`, `transient`, `modal`,
 /// `resizable`, `above`, `below`, `owner`, `parent`, `role`, `appId`,
 /// `executable`, `processId`, `class`, `title`, `type`, `activationPolicy`,
-/// `layer`, `fullscreenOwner`, `fullscreenExitable`, `suppressionAvailable`,
+/// `layer`, `shellSurface`, `fullscreenOwner`, `fullscreenExitable`, `suppressionAvailable`,
 /// `visibility`, with nested `hints` and `visibility` in schema order).
 /// Reuses [`retained_window_fields`] so spelling cannot drift from the
 /// held-row writer.
@@ -140,7 +140,7 @@ pub fn encode_screen_canonical(screen: &ScreenReport) -> Result<String, NonFinit
 /// `activationInhibited`, `toolWindow`, `owned`, `transient`, `modal`,
 /// `resizable`, `above`, `below`, `owner`, `parent`, `role`, `appId`,
 /// `executable`, `processId`, `class`, `title`, `type`, `activationPolicy`,
-/// `layer`, `fullscreenOwner`, `fullscreenExitable`, `suppressionAvailable`,
+/// `layer`, `shellSurface`, `fullscreenOwner`, `fullscreenExitable`, `suppressionAvailable`,
 /// `visibility`), with nested `hints` and `visibility` in schema order.
 pub(crate) fn retained_window_fields(fact: &WindowFact) -> Vec<(String, RawSettingValue)> {
     fn opt_bool(value: Option<bool>) -> RawSettingValue {
@@ -298,6 +298,7 @@ pub(crate) fn retained_window_fields(fact: &WindowFact) -> Vec<(String, RawSetti
                 RawSettingValue::Number(f64::from(layer))
             }),
         ),
+        ("shellSurface".to_owned(), opt_bool(fact.shell_surface)),
         (
             "fullscreenOwner".to_owned(),
             fact.fullscreen_owner

@@ -219,14 +219,14 @@ fn fact_json(id: &str, x: i32) -> String {
          \"owner\":null,\"parent\":null,\"role\":null,\"appId\":null,\
          \"executable\":null,\"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\
          \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
-         \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
+         \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
          \"suppressionAvailable\":null,\
          \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null}}"
     )
 }
 
 /// Canonical v4 raw window row as JSON: every REQUIRED key present with
-/// hold-healthy values (class/type/policy/layer known so the core admits
+/// hold-healthy values (class/type/policy/layer/shellSurface known so the core admits
 /// the row; identity/role nulls stay unknown). Callers override keys
 /// (e.g. `nativeWs`, `out`) for the case under test.
 fn v4_window(win: &str, out: &str, rect: [i32; 4]) -> serde_json::Value {
@@ -242,7 +242,7 @@ fn v4_window(win: &str, out: &str, rect: [i32; 4]) -> serde_json::Value {
         "owner": null, "parent": null, "role": null, "appId": null,
         "executable": null, "processId": "pid-foreign-1", "class": "Synthetic",
         "title": null, "type": "normal", "activationPolicy": "regular",
-        "layer": 0, "fullscreenOwner": null, "fullscreenExitable": null,
+        "layer": 0, "shellSurface": false, "fullscreenOwner": null, "fullscreenExitable": null,
         "suppressionAvailable": null,
         "visibility": {"visible": true, "suppressionOwned": null},
         "detachedSurface": null,
@@ -1455,7 +1455,7 @@ fn retired_clear_attempts_refuse_and_directional_clear_uses_maximized_false_stat
           \"owner\":null,\"parent\":null,\"role\":null,\"appId\":null,\
           \"executable\":null,\"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
-          \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
+          \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
     let mut value: serde_json::Value = serde_json::from_str(&request_json(

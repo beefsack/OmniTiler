@@ -3262,7 +3262,7 @@ function encodeV4WindowRow(w: RawWindowFact, hostOwned: boolean, shown: boolean)
         `"class":${w.class === null ? "null" : esc(w.class)},` +
         `"title":${w.title === null ? "null" : esc(w.title)},` +
         `"type":${esc(w.windowType)},` +
-        `"activationPolicy":null,"layer":null,` +
+        `"activationPolicy":null,"layer":null,"shellSurface":null,` +
         `"fullscreenOwner":null,"fullscreenExitable":${encodeV4NullableBool(w.fullScreenable)},` +
         `"suppressionAvailable":false,` +
         `"visibility":{"visible":${encodeV4NullableBool(visible)},"suppressionOwned":false},` +

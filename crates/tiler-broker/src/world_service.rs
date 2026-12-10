@@ -1298,7 +1298,7 @@ mod tests {
             "owner": null, "parent": null, "role": null, "appId": null,
             "executable": null, "processId": "pid-foreign-1", "class": "Synthetic",
             "title": null, "type": "normal", "activationPolicy": "regular",
-            "layer": 0, "fullscreenOwner": null, "fullscreenExitable": null,
+            "layer": 0, "shellSurface": false, "fullscreenOwner": null, "fullscreenExitable": null,
             "suppressionAvailable": null,
             "visibility": {"visible": true, "suppressionOwned": null},
             "detachedSurface": null,
@@ -1640,7 +1640,7 @@ mod tests {
             \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
             \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
             \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
-            \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\
+            \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
             \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
             \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
         let win_2 = "{\"win\":\"win-2\",\"out\":\"DP-1\",\"rect\":[480,0,480,1040],\
@@ -1651,7 +1651,7 @@ mod tests {
             \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
             \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
             \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
-            \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\
+            \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
             \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
             \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
 
@@ -2023,7 +2023,7 @@ mod tests {
             \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
             \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
             \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
-            \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\
+            \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
             \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
             \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
         let plain_inner = format!(

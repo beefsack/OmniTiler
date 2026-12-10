@@ -65,7 +65,7 @@ fn plain_facts() -> WindowFacts {
         maximized: false,
         cloaked: false,
         elevated: false,
-        shell: false,
+        shell_kind: crate::tiling::ShellKind::Clear,
         tool_window: false,
         owned: false,
         captionless_fullscreen: false,
@@ -3395,7 +3395,7 @@ fn focus_write_veto_diag_readable_fullscreen_shell() {
     let fg_key = win_key(110_321, 2321, "proc-321");
     let mut fg_facts = plain_facts();
     fg_facts.captionless_fullscreen = true;
-    fg_facts.shell = true;
+    fg_facts.shell_kind = crate::tiling::ShellKind::Desktop;
     S_OBSERVE.with(|m| {
         m.borrow_mut().insert(
             fg_key.hwnd,
@@ -4160,7 +4160,7 @@ fn selection_return_past_desktop_foreground_dispatches_setter() {
     let desktop = win_key(120_002, 2402, "proc-402");
     let mut fg_facts = plain_facts();
     fg_facts.captionless_fullscreen = true;
-    fg_facts.shell = true;
+    fg_facts.shell_kind = crate::tiling::ShellKind::Desktop;
     S_OBSERVE.with(|m| {
         m.borrow_mut().insert(
             desktop.hwnd,
@@ -4271,7 +4271,7 @@ fn script_arrival_target(env: &mut Env, key: &WindowKey, token: &str, ws: &str) 
 fn script_healthy_desktop(desktop: &WindowKey) {
     let mut fg_facts = plain_facts();
     fg_facts.captionless_fullscreen = true;
-    fg_facts.shell = true;
+    fg_facts.shell_kind = crate::tiling::ShellKind::Desktop;
     S_OBSERVE.with(|m| {
         m.borrow_mut().insert(
             desktop.hwnd,
@@ -4503,7 +4503,7 @@ fn selection_arrival_spoof_progman_vetoes() {
     script_arrival_target(&mut env, &target, "w6", &ws);
     let mut fg_facts = plain_facts();
     fg_facts.captionless_fullscreen = true;
-    fg_facts.shell = true;
+    fg_facts.shell_kind = crate::tiling::ShellKind::Desktop;
     S_OBSERVE.with(|m| {
         m.borrow_mut().insert(
             spoof.hwnd,
@@ -4557,7 +4557,7 @@ fn selection_arrival_workerw_surface_vetoes() {
     script_arrival_target(&mut env, &target, "w6", &ws);
     let mut fg_facts = plain_facts();
     fg_facts.captionless_fullscreen = true;
-    fg_facts.shell = true;
+    fg_facts.shell_kind = crate::tiling::ShellKind::Desktop;
     S_OBSERVE.with(|m| {
         m.borrow_mut().insert(
             worker.hwnd,

@@ -47,7 +47,8 @@ pub(crate) const NON_OVERLAY_PAGER: bool = true;
 ///   [`FactName`] catalog order, plus `Executable` (own executable path is
 ///   not read yet, so the null own value stays support-consistent) and
 ///   `Class`/`Title` (no native class source is read; titles are never
-///   read for privacy, so both stay null).
+///   read for privacy, so both stay null) and `ShellSurface` (no neutral
+///   shell-surface source is read, so it stays null).
 ///   Remaining facts (`Modal`, `Resizable`, `Role`, `AppId`, `ProcessId`,
 ///   `ActivationPolicy`, `Layer`) are claimed available: the scoped native
 ///   readers thread raw `AXRole`/`AXModal`/`AXSize`-settability/`CG` layer,
@@ -83,6 +84,7 @@ pub(crate) fn macos_capabilities() -> HostCapabilities {
             FactName::Executable,
             FactName::Class,
             FactName::Title,
+            FactName::ShellSurface,
         ],
         detached_fullscreen_view: DETACHED_FULLSCREEN_VIEW,
         non_overlay_pager: NON_OVERLAY_PAGER,
@@ -302,6 +304,16 @@ mod tests {
                 .expect("bound capabilities")
                 .non_overlay_pager,
             "the detached-view seam leaves the host pager fact untouched"
+        );
+    }
+
+    #[test]
+    fn shell_surface_declared_unavailable() {
+        assert!(
+            macos_capabilities()
+                .unavailable_facts
+                .contains(&FactName::ShellSurface),
+            "macOS has no shell-surface producer, so the null fact is declared unavailable"
         );
     }
 

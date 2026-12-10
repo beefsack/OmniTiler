@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use tiler_core::connection::{HostCapabilities, RawSettingValue};
+use tiler_core::connection::{FactName, HostCapabilities, RawSettingValue};
 use tiler_core::world_report::{
     AttemptLaneV4, PresentationRowV4, RowDiagnosticKind, RowDiagnosticLane,
 };
@@ -205,6 +205,7 @@ const WINDOW_SCHEMA: &[&str] = &[
     "type",
     "activationPolicy",
     "layer",
+    "shellSurface",
     "fullscreenOwner",
     "fullscreenExitable",
     "suppressionAvailable",
@@ -988,6 +989,89 @@ fn v4_bounded_text_accepts_empty_nul_controls() {
             RowDiagnosticKind::InvalidFact
         );
     }
+}
+
+/// Strict `shellSurface` codec coverage: known true/false/null values
+/// round-trip typed and re-encode in canonical position (after `layer`,
+/// before `fullscreenOwner`); a missing key or a wrong-typed value holds
+/// the identifiable row as `InvalidFact`; a declared-unavailable
+/// contradiction is not graded by the shape codec (it stays a valid typed
+/// row for the staged engine, like the other named nullable facts).
+#[test]
+fn v4_shell_surface_strict_codec() {
+    let base = "messages/report-observe.json";
+    for (value, expected) in [
+        (serde_json::json!(false), Some(false)),
+        (serde_json::json!(true), Some(true)),
+        (serde_json::Value::Null, None),
+    ] {
+        let mut doc = fixture_value(base);
+        doc["windows"][0]["shellSurface"] = value.clone();
+        let decoded = decode_report_v4(&doc.to_string()).expect("known value decodes");
+        assert!(
+            decoded.report.held_windows.is_empty(),
+            "{value} holds no row"
+        );
+        assert_eq!(decoded.report.windows.len(), 1, "{value} stays valid");
+        assert_eq!(
+            decoded.report.windows[0].shell_surface, expected,
+            "{value} typed"
+        );
+        let encoded = encode_report_v4(&decoded).expect("report encodes");
+        let spelled = format!("\"shellSurface\":{value}");
+        assert!(encoded.contains(&spelled), "re-encodes {spelled}");
+        assert!(
+            encoded.contains(&format!("\"layer\":0,{spelled},\"fullscreenOwner\"")),
+            "canonical shellSurface position in {encoded}"
+        );
+        let round = decode_report_v4(&encoded).expect("re-decode");
+        assert_eq!(
+            round.report.windows[0].shell_surface, expected,
+            "{value} round trip"
+        );
+    }
+    // Missing key holds the identifiable row.
+    let mut doc = fixture_value(base);
+    doc["windows"][0]
+        .as_object_mut()
+        .expect("window object")
+        .remove("shellSurface");
+    let decoded = decode_report_v4(&doc.to_string()).expect("missing holds");
+    assert_eq!(decoded.report.windows.len(), 0);
+    assert_eq!(decoded.report.held_windows.len(), 1);
+    assert_eq!(
+        decoded.report.held_windows[0].kind,
+        RowDiagnosticKind::InvalidFact
+    );
+    // Wrong-typed values hold the identifiable row.
+    for value in [
+        serde_json::json!("false"),
+        serde_json::json!(0),
+        serde_json::json!([false]),
+    ] {
+        let mut doc = fixture_value(base);
+        doc["windows"][0]["shellSurface"] = value.clone();
+        let decoded = decode_report_v4(&doc.to_string()).expect("wrong type holds");
+        assert_eq!(decoded.report.windows.len(), 0, "{value} leaves valid");
+        assert_eq!(
+            decoded.report.held_windows.len(),
+            1,
+            "{value} holds one row"
+        );
+        assert_eq!(
+            decoded.report.held_windows[0].kind,
+            RowDiagnosticKind::InvalidFact
+        );
+    }
+    // Declared-unavailable contradiction: valid typed row at the codec,
+    // with the carried value preserved (engine staging grades it).
+    let caps = HostCapabilities {
+        unavailable_facts: vec![FactName::ShellSurface],
+        ..HostCapabilities::default()
+    };
+    let decoded = decode_report_v4_for_host(&fixture_text(base), &caps).expect("deferral decodes");
+    assert!(decoded.report.held_windows.is_empty());
+    assert_eq!(decoded.report.windows[0].shell_surface, Some(false));
 }
 
 fn expected_reject(rule: &str) -> (&'static str, &'static str) {

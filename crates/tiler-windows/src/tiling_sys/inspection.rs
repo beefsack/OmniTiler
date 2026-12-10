@@ -243,7 +243,7 @@ pub fn cmd_inspect(options: &InspectOptions) -> Result<String> {
                         "maximized": window.facts.maximized,
                         "cloaked": window.facts.cloaked,
                         "elevated": window.facts.elevated,
-                        "shell": window.facts.shell,
+                        "shell": window.facts.shell_kind.is_membership_shell(),
                         "tool_window": window.facts.tool_window,
                         "owned": window.facts.owned,
                         "captionless_fullscreen": window.facts.captionless_fullscreen,

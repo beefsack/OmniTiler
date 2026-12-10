@@ -22,8 +22,9 @@ mod reconcile;
 mod workspace;
 
 pub use classification::{
-    GENERIC_DIALOG_CLASS, OWN_SETTINGS_WINDOW_CLASS, ObservedTargetRef, SkipReason, TokenMap,
-    WindowFacts, classify, fingerprint, is_own_settings_window, workspace_dialog_refuses,
+    GENERIC_DIALOG_CLASS, OWN_SETTINGS_WINDOW_CLASS, ObservedTargetRef, ShellKind, SkipReason,
+    TokenMap, WindowFacts, classify, fingerprint, is_own_settings_window, shell_kind_of,
+    workspace_dialog_refuses,
 };
 pub use cli::{
     CaptureOptions, CliOverrides, HideProofOptions, ScopeHostChild, ShortcutProofOptions,

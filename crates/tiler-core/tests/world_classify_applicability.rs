@@ -1,18 +1,21 @@
 //! Supported-null applicability narrowing (contract 468-482): a
 //! supported-but-null input holds ONLY the dependent predicate. Real-engine
 //! coverage through `WorldEngine` (not the predicate enum alone):
-//! - A: generic-XAML class + null executable + foreign pid keeps ordinary
-//!   tile membership; the border signal fails closed (hidden, shell).
+//! - A: supported-null and known-true `shellSurface` keep ordinary tile
+//!   membership and fit; the border signal fails closed (hidden, shell).
+//!   Known-false and declared-unavailable values have no shell effect, and
+//!   `Desktop`/`Dock` kinds exclude regardless of unknown fields.
 //! - B: recognized float origins (dialog/sheet kind, known modal) keep
 //!   float membership when the layer is null and the irrelevant
 //!   transient/modal counterpart is null.
-//! - Guards: unknown own pid still holds regardless of executable,
-//!   unowned `#32770` refusal and remaining TBD nonordinary kind holds are
+//! - Guards: unknown own pid still holds; a known-unowned `Dialog` is an
+//!   ordinary float member and remaining TBD nonordinary kind holds are
 //!   unchanged; utility/splash float as ordinary members with safety gates
 //!   retained; PiP title/class alone tiles while ordinary float facts float;
 //!   already-tiled infeasible min-hint raises and geometry drift retain
 //!   authoritative allocations.
 
+use tiler_core::connection::{FactName, HostCapabilities};
 use tiler_core::directional::{OutputId, WindowId};
 use tiler_core::geometry::Rect;
 use tiler_core::size_hints::WindowSizeHints;
@@ -72,6 +75,7 @@ fn healthy(window: &str) -> WindowFact {
         window_type: Some(WindowType::Normal),
         activation_policy: Some(ActivationPolicy::Regular),
         layer: Some(0),
+        shell_surface: Some(false),
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,
@@ -176,12 +180,12 @@ fn foreground_presentation(window: &str) -> PresentationIngressV4 {
 }
 
 #[test]
-fn xaml_unknown_executable_tiles_with_hidden_border() {
+fn supported_null_shell_surface_tiles_with_hidden_border() {
+    // Supported-null `shellSurface` suppresses only the border: ordinary
+    // tile membership and fit proceed next to the healthy sibling.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
-    let mut target = healthy("win-xaml");
-    target.class = Some("Windows.UI.Core.CoreWindow".to_owned());
-    target.executable = None;
-    target.process_id = Some("pid-foreign-xaml".to_owned());
+    let mut target = healthy("win-shell-null");
+    target.shell_surface = None;
     let sibling = healthy("win-control");
     let reply = accepted(
         &mut engine,
@@ -192,9 +196,7 @@ fn xaml_unknown_executable_tiles_with_hidden_border() {
             PresentationIngressV4::default(),
         ),
     );
-    // Ordinary foreign XAML with unreadable executable keeps tile
-    // membership next to the healthy same-output sibling.
-    for win in ["win-xaml", "win-control"] {
+    for win in ["win-shell-null", "win-control"] {
         let row = row_of(&reply, win);
         assert_eq!(
             row.membership_authority,
@@ -204,15 +206,13 @@ fn xaml_unknown_executable_tiles_with_hidden_border() {
         assert!(!row.floating, "{win}");
         assert!(row.allocation.is_some(), "{win}: tiled, got {row:?}");
     }
-    // The undecidable shell-host match fails the border closed (hidden
-    // with the shell reason) instead of holding the member/frame.
     let hidden = accepted(
         &mut engine,
         &report(
             2,
             2,
             vec![target, healthy("win-control")],
-            foreground_presentation("win-xaml"),
+            foreground_presentation("win-shell-null"),
         ),
     );
     assert!(!hidden.presentation.border.visible);
@@ -220,79 +220,178 @@ fn xaml_unknown_executable_tiles_with_hidden_border() {
         hidden.presentation.border.reason,
         Some(BorderHideReasonV4::Shell)
     );
-    // A known foreign executable on the same class still hides without a
-    // joined witness (R20 anchored border; eligible but unjoined). Visible
-    // rows port via settings+witness in
-    // world_presentation_v4_tests::genuine_descriptor_positive.
-    let mut known = healthy("win-xaml-known");
-    known.class = Some("Windows.UI.Core.CoreWindow".to_owned());
-    known.executable = Some("c:\\synthetic\\example.exe".to_owned());
+    // Identical synthetic native metadata, only `shellSurface` differs:
+    // neither window is excluded or floated by resemblance, and only the
+    // known-true surface loses its border to the shell reason.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut shared_false = healthy("win-shared-false");
+    shared_false.class = Some("Synthetic.SharedSurface".to_owned());
+    shared_false.executable = Some("c:\\synthetic\\shared.exe".to_owned());
+    shared_false.title = Some("Synthetic Shared".to_owned());
+    let mut shared_true = healthy("win-shared-true");
+    shared_true.class = Some("Synthetic.SharedSurface".to_owned());
+    shared_true.executable = Some("c:\\synthetic\\shared.exe".to_owned());
+    shared_true.title = Some("Synthetic Shared".to_owned());
+    shared_true.shell_surface = Some(true);
     let reply = accepted(
         &mut engine,
         &report(
             1,
             1,
-            vec![known, healthy("win-control")],
+            vec![shared_false.clone(), shared_true.clone()],
             PresentationIngressV4::default(),
         ),
     );
-    assert!(row_of(&reply, "win-xaml-known").allocation.is_some());
-    let shown = accepted(
+    for win in ["win-shared-false", "win-shared-true"] {
+        let row = row_of(&reply, win);
+        assert_eq!(
+            row.membership_authority,
+            ScopeAuthority::Controlled,
+            "{win}"
+        );
+        assert!(!row.floating, "{win}");
+        assert!(row.allocation.is_some(), "{win}: tiled, got {row:?}");
+    }
+    let shelled = accepted(
         &mut engine,
         &report(
             2,
             2,
-            vec![
-                {
-                    let mut fact = healthy("win-xaml-known");
-                    fact.class = Some("Windows.UI.Core.CoreWindow".to_owned());
-                    fact.executable = Some("c:\\synthetic\\example.exe".to_owned());
-                    fact
-                },
-                healthy("win-control"),
-            ],
-            foreground_presentation("win-xaml-known"),
+            vec![shared_false.clone(), shared_true.clone()],
+            foreground_presentation("win-shared-true"),
         ),
     );
-    assert!(!shown.presentation.border.visible);
-    assert_eq!(shown.presentation.border.reason, None);
-    // A known shell host executable keeps the existing hidden border.
-    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
-    let mut shell = healthy("win-shell");
-    shell.class = Some("Windows.UI.Core.CoreWindow".to_owned());
-    shell.executable = Some("c:\\synthetic\\searchhost.exe".to_owned());
-    accepted(
+    assert!(!shelled.presentation.border.visible);
+    assert_eq!(
+        shelled.presentation.border.reason,
+        Some(BorderHideReasonV4::Shell)
+    );
+    // Known-false has no shell effect: hidden here only for lack of a
+    // joined witness (reason `None`, never `Shell`). The positive
+    // visible border lives in world_presentation_v4_tests.
+    let unshelled = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            vec![shared_false, shared_true],
+            foreground_presentation("win-shared-false"),
+        ),
+    );
+    assert!(!unshelled.presentation.border.visible);
+    assert_eq!(unshelled.presentation.border.reason, None);
+    // Declared-unavailable `shellSurface` (null) likewise has no shell
+    // effect and never holds membership.
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            unavailable_facts: vec![FactName::ShellSurface],
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+    let mut unavailable = healthy("win-shell-unavailable");
+    unavailable.shell_surface = None;
+    let mut control = healthy("win-control");
+    control.shell_surface = None;
+    let reply = accepted(
         &mut engine,
         &report(
             1,
             1,
-            vec![shell, healthy("win-control")],
+            vec![unavailable.clone(), control.clone()],
             PresentationIngressV4::default(),
         ),
     );
+    for win in ["win-shell-unavailable", "win-control"] {
+        let row = row_of(&reply, win);
+        assert_eq!(
+            row.membership_authority,
+            ScopeAuthority::Controlled,
+            "{win}"
+        );
+        assert!(row.allocation.is_some(), "{win}: tiled, got {row:?}");
+    }
     let reply = accepted(
         &mut engine,
         &report(
             2,
             2,
-            vec![
-                {
-                    let mut fact = healthy("win-shell");
-                    fact.class = Some("Windows.UI.Core.CoreWindow".to_owned());
-                    fact.executable = Some("c:\\synthetic\\searchhost.exe".to_owned());
-                    fact
-                },
-                healthy("win-control"),
-            ],
-            foreground_presentation("win-shell"),
+            vec![unavailable, control],
+            foreground_presentation("win-shell-unavailable"),
         ),
     );
     assert!(!reply.presentation.border.visible);
-    assert_eq!(
-        reply.presentation.border.reason,
-        Some(BorderHideReasonV4::Shell)
+    assert_eq!(reply.presentation.border.reason, None);
+}
+
+#[test]
+fn desktop_and_dock_exclude_over_unknown_fields_and_suppress_border() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    // Supported-null fields that would otherwise hold (managed, process
+    // identity, activation policy, layer, transient) cannot soften the
+    // kind exclusion; known-false `shellSurface` cannot restore the border.
+    let mut desktop = healthy("win-desktop");
+    desktop.window_type = Some(WindowType::Desktop);
+    desktop.shell_surface = Some(false);
+    desktop.managed = None;
+    desktop.process_id = None;
+    desktop.class = None;
+    desktop.activation_policy = None;
+    desktop.layer = None;
+    desktop.transient = None;
+    let mut dock = healthy("win-dock");
+    dock.window_type = Some(WindowType::Dock);
+    dock.shell_surface = None;
+    dock.privileged = None;
+    dock.hints = None;
+    let reply = accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            vec![desktop.clone(), dock.clone(), healthy("win-control")],
+            PresentationIngressV4::default(),
+        ),
     );
+    assert!(
+        reply.diagnostics.is_empty(),
+        "no refusal: {:?}",
+        reply.diagnostics
+    );
+    for win in ["win-desktop", "win-dock"] {
+        for row in reply.windows.iter().filter(|row| row.lifetime.0 == win) {
+            assert_ne!(
+                row.membership_authority,
+                ScopeAuthority::Controlled,
+                "{win} never controlled, got {row:?}"
+            );
+            assert_eq!(row.allocation, None, "{win}: no geometry, got {row:?}");
+        }
+    }
+    let control = row_of(&reply, "win-control");
+    assert_eq!(control.membership_authority, ScopeAuthority::Controlled);
+    assert!(control.allocation.is_some());
+    for (seq, win) in [(2, "win-desktop"), (3, "win-dock")] {
+        let reply = accepted(
+            &mut engine,
+            &report(
+                seq,
+                seq,
+                vec![desktop.clone(), dock.clone(), healthy("win-control")],
+                foreground_presentation(win),
+            ),
+        );
+        assert!(!reply.presentation.border.visible, "{win}");
+        assert_eq!(
+            reply.presentation.border.reason,
+            Some(BorderHideReasonV4::Shell),
+            "{win}"
+        );
+    }
 }
 
 #[test]
@@ -331,18 +430,18 @@ fn float_origin_survives_unknown_layer_and_irrelevant_transient() {
 }
 
 #[test]
-fn unknown_own_pid_holds_and_dialog_refusal_unchanged() {
+fn unknown_own_pid_holds_but_unowned_dialog_floats() {
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
-    // Supported-but-unreadable process identity holds regardless of the
-    // executable state (here also unreadable on a generic-XAML class).
+    // Supported-but-unreadable process identity holds on its own; the
+    // fixture's neutral class/executable text carries no authority.
     let mut unknown_own = healthy("win-unknown-own");
-    unknown_own.class = Some("Windows.UI.Core.CoreWindow".to_owned());
-    unknown_own.executable = None;
     unknown_own.process_id = None;
-    // Known-unowned generic dialog still refuses membership.
-    let mut dialog = healthy("win-32770");
-    dialog.class = Some("#32770".to_owned());
+    // A known-unowned `Dialog` floats uniformly in core, even with a
+    // null class: no class value excludes or holds it.
+    let mut dialog = healthy("win-dialog-unowned");
     dialog.window_type = Some(WindowType::Dialog);
+    dialog.owned = Some(false);
+    dialog.class = None;
     // Remaining nonordinary kinds (e.g. menu) stay in the TBD hold.
     let mut menu = healthy("win-menu");
     menu.window_type = Some(WindowType::Menu);
@@ -355,15 +454,15 @@ fn unknown_own_pid_holds_and_dialog_refusal_unchanged() {
             PresentationIngressV4::default(),
         ),
     );
-    // Held/excluded newcomers publish no controlled membership and no
-    // managed geometry (a retained member would publish a Hold row; a
-    // newcomer has no home to retain).
+    // Held newcomers publish no controlled membership and no managed
+    // geometry (a retained member would publish a Hold row; a newcomer
+    // has no home to retain).
     assert!(
         reply.diagnostics.is_empty(),
         "no refusal: {:?}",
         reply.diagnostics
     );
-    for win in ["win-unknown-own", "win-32770", "win-menu"] {
+    for win in ["win-unknown-own", "win-menu"] {
         for row in reply.windows.iter().filter(|row| row.lifetime.0 == win) {
             assert_ne!(
                 row.membership_authority,
@@ -373,6 +472,14 @@ fn unknown_own_pid_holds_and_dialog_refusal_unchanged() {
             assert_eq!(row.allocation, None, "{win}: no geometry, got {row:?}");
         }
     }
+    let dialog = row_of(&reply, "win-dialog-unowned");
+    assert_eq!(
+        dialog.membership_authority,
+        ScopeAuthority::Untouched,
+        "unowned dialog is an ordinary float member, got {dialog:?}"
+    );
+    assert!(dialog.floating, "dialog: floats, got {dialog:?}");
+    assert_eq!(dialog.allocation, None, "dialog: no tile geometry");
     let control = row_of(&reply, "win-control");
     assert_eq!(control.membership_authority, ScopeAuthority::Controlled);
     assert!(control.allocation.is_some());

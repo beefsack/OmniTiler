@@ -126,7 +126,7 @@ fn n5_raw_full(
           \"owner\":null,\"parent\":null,\"role\":null,\"appId\":null,\
           \"executable\":null,\"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\
           \"title\":null,\"type\":\"{kind}\",\"activationPolicy\":\"regular\",\
-          \"layer\":0,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
+          \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
           \"detachedSurface\":null}}"

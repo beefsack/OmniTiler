@@ -480,7 +480,7 @@ describe("v4 inner report shape", () => {
             "managed", "acceptsInput", "activationInhibited", "toolWindow",
             "owned", "transient", "modal", "resizable", "above", "below",
             "owner", "parent", "role", "appId", "executable", "processId",
-            "class", "title", "type", "activationPolicy", "layer",
+            "class", "title", "type", "activationPolicy", "layer", "shellSurface",
             "fullscreenOwner", "fullscreenExitable", "suppressionAvailable",
             "visibility", "detachedSurface",
         ]);
@@ -496,7 +496,7 @@ describe("v4 inner report shape", () => {
         assert.equal(row["managed"], true);
         assert.equal(row["resizable"], true);
         for (const key of ["privileged", "activationInhibited", "toolWindow", "owned",
-            "executable", "activationPolicy", "layer", "fullscreenOwner",
+            "executable", "activationPolicy", "layer", "shellSurface", "fullscreenOwner",
             "fullscreenExitable", "owner", "parent"]) {
             assert.equal(row[key], null, `${key} must ride null`);
         }

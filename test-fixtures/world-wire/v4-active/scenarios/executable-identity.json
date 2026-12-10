@@ -181,6 +181,7 @@
               "type": "normal",
               "activationPolicy": "regular",
               "layer": 0,
+              "shellSurface": true,
               "fullscreenOwner": null,
               "fullscreenExitable": null,
               "suppressionAvailable": true,
@@ -263,7 +264,7 @@
         "assertions": [
           ".output.message.presentation.border.reason == \"shell\"",
           ".output.actions == []",
-          ".output.message.windows | any(.win == \"identity-1\" and .member_auth == \"controlled\")"
+          ".output.message.windows | any(.win == \"identity-1\" and .member_auth == \"controlled\" and .floating == false)"
         ]
       },
       "rules": [
@@ -353,6 +354,7 @@
               "type": "normal",
               "activationPolicy": "regular",
               "layer": 0,
+              "shellSurface": false,
               "fullscreenOwner": null,
               "fullscreenExitable": null,
               "suppressionAvailable": true,
@@ -527,6 +529,7 @@
               "type": "normal",
               "activationPolicy": "regular",
               "layer": 0,
+              "shellSurface": false,
               "fullscreenOwner": null,
               "fullscreenExitable": null,
               "suppressionAvailable": true,
@@ -701,6 +704,7 @@
               "type": "normal",
               "activationPolicy": "regular",
               "layer": 0,
+              "shellSurface": false,
               "fullscreenOwner": null,
               "fullscreenExitable": null,
               "suppressionAvailable": true,
@@ -875,6 +879,7 @@
               "type": "normal",
               "activationPolicy": "regular",
               "layer": 0,
+              "shellSurface": false,
               "fullscreenOwner": null,
               "fullscreenExitable": null,
               "suppressionAvailable": true,
@@ -1049,6 +1054,7 @@
               "type": "normal",
               "activationPolicy": "regular",
               "layer": 0,
+              "shellSurface": false,
               "fullscreenOwner": null,
               "fullscreenExitable": null,
               "suppressionAvailable": true,
@@ -1218,11 +1224,12 @@
               "appId": "example.app",
               "executable": "c:\\synthetic\\example.exe",
               "processId": "pid-foreign-7",
-              "class": "#32770",
+              "class": "ExampleDialog",
               "title": "Window",
               "type": "dialog",
               "activationPolicy": "regular",
               "layer": 0,
+              "shellSurface": false,
               "fullscreenOwner": null,
               "fullscreenExitable": null,
               "suppressionAvailable": true,
@@ -1274,6 +1281,7 @@
               "type": "normal",
               "activationPolicy": "regular",
               "layer": 0,
+              "shellSurface": false,
               "fullscreenOwner": null,
               "fullscreenExitable": null,
               "suppressionAvailable": true,
@@ -1358,7 +1366,7 @@
         "assertions": [
           ".output.message.presentation.border.reason != \"shell\"",
           ".output.actions == []",
-          ".output.message.windows | all(.win != \"identity-7\" or .member_auth != \"controlled\")",
+          ".output.message.windows | any(.win == \"identity-7\" and .member_auth == \"untouched\" and .floating == true)",
           ".output.message.windows | any(.win == \"win-control\" and .member_auth == \"controlled\")"
         ]
       },

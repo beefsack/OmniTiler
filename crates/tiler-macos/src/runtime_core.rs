@@ -386,6 +386,7 @@ fn v4_fact(
         ),
         activation_policy: raw.activation_policy,
         layer: raw.layer,
+        shell_surface: None,
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,

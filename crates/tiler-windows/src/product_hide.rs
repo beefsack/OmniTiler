@@ -16,19 +16,13 @@
 
 use crate::model::{ProcessIdentity, WindowClaimKind, WindowIdentity, WindowShowState};
 
-/// Shell classes that are never hide targets.
+/// Shell classes that are never hide targets: exactly the recognizer's
+/// hide-excluded verdicts (the desktop/dock membership classes plus the
+/// hide-only classes), class alone. Border-only popups stay hideable by
+/// this gate and keep their own independent refusals.
 #[must_use]
 pub fn shell_class_excluded(class: &str) -> bool {
-    matches!(
-        class,
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "DV2ControlHost"
-            | "MSCTFIME UI"
-            | "SystemTray_Main"
-    )
+    crate::tiling::shell_kind_of(class, "").hide_excluded()
 }
 
 /// Generic dialog class: unowned top-level dialogs are never hide targets.

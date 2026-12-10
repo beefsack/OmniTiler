@@ -1,0 +1,115 @@
+{
+  "format": "world-wire-v4-neutral-shell-conformance",
+  "id": "neutral-shell-surface",
+  "adapter": "adapter-a",
+  "generation": "generation-a",
+  "assembly": "Each step report is baseReport with windows[0] as the per-window template (the valid report-observe shape): a case's windows are field overrides on that template, the step seq stamps obs/reqSeq/witness.obs and req=request-<seq>, and the step foreground stamps focused plus presentation foreground/witness/pager. Every other byte rides baseReport verbatim, so each assembled report is genuine strict wire.",
+  "baseReport": {"v":4,"adapter":"adapter-a","gen":"generation-a","obs":"1","reqSeq":"1","req":"request-a","cmdSeq":null,"command":null,"screens":[{"out":"out-a","full":[0,0,1920,1080],"work":[0,0,1920,1040],"complete":true,"scale":1,"identity":{"manufacturer":"Example","model":"Panel","serial":"serial-a","connector":"connector-a"}}],"windows":[{"win":"win-a","out":"out-a","rect":[8,8,800,600],"fullscreen":false,"maximized":false,"sticky":false,"minimized":false,"hints":{"minW":1,"minH":1,"maxW":null,"maxH":null},"hostHidden":false,"privileged":false,"managed":true,"acceptsInput":true,"activationInhibited":false,"toolWindow":false,"owned":false,"transient":false,"modal":false,"resizable":true,"above":false,"below":false,"owner":null,"parent":null,"role":"normal","appId":"example.app","executable":"c:\\synthetic\\example.exe","processId":"pid-foreign-1","class":"Example","title":"Window","type":"normal","activationPolicy":"regular","layer":0,"shellSurface":false,"fullscreenOwner":null,"fullscreenExitable":null,"suppressionAvailable":true,"visibility":{"visible":true,"suppressionOwned":false},"detachedSurface":null}],"closed":[],"native":[],"focused":"win-a","foregroundKnown":true,"focusChanges":null,"complete":true,"gesture":false,"cursor":[20,30],"pointerActivity":null,"warpSpent":null,"actionForeground":"out-a","actionCached":"out-a","actionOutputs":["out-a"],"presentation":{"foreground":"win-a","minimized":false,"maximized":false,"fullscreen":false,"hostHidden":false,"hiddenWorkspace":false,"frame":[8,8,800,600],"chordHeld":false,"moveWindow":"","pagerOrder":["win-a"],"pagerFrames":[{"win":"win-a","live":[8,8,800,600]}],"witness":{"win":"win-a","obs":"1","frame":[8,8,800,600],"foreground":"win-a"},"foregroundOut":"out-a"},"intentRecords":[],"propertyAttempts":[],"focusFeedback":[],"rendererInput":null},
+  "settings": {"type":"settings","v":4,"adapter":"adapter-a","gen":"generation-a","req":"settings-a","rev":"1","values":{"gap":8,"outer":8,"defaultTiled":true,"mode":"per-output-local","sameAxis":"group-with-neighbor","bornMaximized":"tile-on-launch","predicate":"both-axes-fixed","refill":"last-remaining-workspace","switchTarget":"cursor-output","freshPlacement":"cursor-output-last-focused","focusFollowsCursor":false,"cursorWarp":false,"borderEnabled":true,"underlayEnabled":true,"borderWidth":3,"borderGap":0,"borderRadius":6,"underlayExtension":-1}},
+  "handshakes": {
+    "supported": {"type":"handshake","v":4,"adapter":"adapter-a","req":"handshake-a","applicationIdentity":{"appId":null,"executable":"c:\\synthetic\\omnitiler.exe","processId":"pid-own-1"},"capabilities":{"hostOwned":false,"equalCount":false,"sharedNativeRoster":false,"birthClear":true,"nativeSelectorScope":"per-output","windowSuppression":true,"maximize":true,"fullscreen":true,"nativeSticky":true,"above":true,"warp":true,"tiledFloatTransfer":true,"unavailableFacts":[],"detachedFullscreenView":false,"nonOverlayPager":false}},
+    "unavailable": {"type":"handshake","v":4,"adapter":"adapter-a","req":"handshake-a","applicationIdentity":{"appId":null,"executable":"c:\\synthetic\\omnitiler.exe","processId":"pid-own-1"},"capabilities":{"hostOwned":false,"equalCount":false,"sharedNativeRoster":false,"birthClear":true,"nativeSelectorScope":"per-output","windowSuppression":true,"maximize":true,"fullscreen":true,"nativeSticky":true,"above":true,"warp":true,"tiledFloatTransfer":true,"unavailableFacts":["shellSurface"],"detachedFullscreenView":false,"nonOverlayPager":false}}
+  },
+  "cases": [
+    {
+      "id": "desktop-dock-exclude-and-shell-border",
+      "shellSurfaceUnavailable": false,
+      "handshake": "supported",
+      "windows": [
+        {"win": "win-desktop", "type": "desktop", "shellSurface": false, "title": "Desktop"},
+        {"win": "win-dock", "type": "dock", "shellSurface": null, "title": "Dock"},
+        {"win": "win-own", "type": "normal", "shellSurface": false, "processId": "pid-own-1", "title": "Own process"},
+        {"win": "win-ordinary", "type": "normal", "shellSurface": false, "title": "Ordinary"}
+      ],
+      "steps": [
+        {"id": "seed-ordinary-foreground", "seq": "1", "foreground": "win-ordinary",
+         "expect": {"border": {"visible": true, "reason": null, "subject": "win-ordinary"}, "windows": {
+           "win-desktop": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-dock": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-own": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}},
+        {"id": "foreground-desktop", "seq": "2", "foreground": "win-desktop",
+         "expect": {"border": {"visible": false, "reason": "shell", "subject": null}, "windows": {
+           "win-desktop": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-dock": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-own": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}},
+        {"id": "foreground-dock", "seq": "3", "foreground": "win-dock",
+         "expect": {"border": {"visible": false, "reason": "shell", "subject": null}, "windows": {
+           "win-desktop": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-dock": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-own": {"authority": "not-controlled", "floating": false, "allocated": false},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}}
+      ]
+    },
+    {
+      "id": "normal-shell-surface-supported-shared-metadata",
+      "shellSurfaceUnavailable": false,
+      "handshake": "supported",
+      "windows": [
+        {"win": "win-shared-true", "type": "normal", "shellSurface": true, "class": "Synthetic.XamlSettingsSurface", "executable": "c:\\synthetic\\shared-surface.exe", "title": "Settings"},
+        {"win": "win-shared-false", "type": "normal", "shellSurface": false, "class": "Synthetic.XamlSettingsSurface", "executable": "c:\\synthetic\\shared-surface.exe", "title": "Settings"},
+        {"win": "win-shell-null", "type": "normal", "shellSurface": null, "title": "Shell unknown"},
+        {"win": "win-ordinary", "type": "normal", "shellSurface": false, "title": "Ordinary"}
+      ],
+      "steps": [
+        {"id": "seed-shared-false-foreground", "seq": "1", "foreground": "win-shared-false",
+         "expect": {"border": {"visible": true, "reason": null, "subject": "win-shared-false"}, "windows": {
+           "win-shared-true": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-shared-false": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-shell-null": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}},
+        {"id": "foreground-shared-true", "seq": "2", "foreground": "win-shared-true",
+         "expect": {"border": {"visible": false, "reason": "shell", "subject": null}, "windows": {
+           "win-shared-true": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-shared-false": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-shell-null": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}},
+        {"id": "foreground-shell-null", "seq": "3", "foreground": "win-shell-null",
+         "expect": {"border": {"visible": false, "reason": "shell", "subject": null}, "windows": {
+           "win-shared-true": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-shared-false": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-shell-null": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}}
+      ]
+    },
+    {
+      "id": "normal-shell-surface-unavailable",
+      "shellSurfaceUnavailable": true,
+      "handshake": "unavailable",
+      "windows": [
+        {"win": "win-unavailable", "type": "normal", "shellSurface": null, "title": "Unavailable shell fact"},
+        {"win": "win-ordinary", "type": "normal", "shellSurface": null, "title": "Ordinary unavailable"}
+      ],
+      "steps": [
+        {"id": "seed-ordinary-foreground", "seq": "1", "foreground": "win-ordinary",
+         "expect": {"border": {"visible": true, "reason": null, "subject": "win-ordinary"}, "windows": {
+           "win-unavailable": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}},
+        {"id": "foreground-unavailable", "seq": "2", "foreground": "win-unavailable",
+         "expect": {"border": {"visible": true, "reason": null, "subject": "win-unavailable"}, "windows": {
+           "win-unavailable": {"authority": "controlled", "floating": false, "allocated": true},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}}
+      ]
+    },
+    {
+      "id": "unowned-dialog-float",
+      "shellSurfaceUnavailable": false,
+      "handshake": "supported",
+      "windows": [
+        {"win": "win-dialog", "type": "dialog", "shellSurface": false, "owned": false, "title": "Dialog"},
+        {"win": "win-ordinary", "type": "normal", "shellSurface": false, "title": "Ordinary"}
+      ],
+      "steps": [
+        {"id": "seed-ordinary-foreground", "seq": "1", "foreground": "win-ordinary",
+         "expect": {"border": {"visible": true, "reason": null, "subject": "win-ordinary"}, "windows": {
+           "win-dialog": {"authority": "untouched", "floating": true, "allocated": false},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}},
+        {"id": "foreground-dialog", "seq": "2", "foreground": "win-dialog",
+         "expect": {"border": {"visible": true, "reason": null, "subject": "win-dialog"}, "windows": {
+           "win-dialog": {"authority": "untouched", "floating": true, "allocated": false},
+           "win-ordinary": {"authority": "controlled", "floating": false, "allocated": true}}}}
+      ]
+    }
+  ]
+}

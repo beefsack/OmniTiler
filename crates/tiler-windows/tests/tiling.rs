@@ -10,8 +10,8 @@ use tiler_core::window_policy::{
 use tiler_windows::tiling::{
     CaptureOptions, DirectionalOp, DirectionalRequest, FrameInsets, FullscreenToggle,
     OWN_SETTINGS_WINDOW_CLASS, ObservedTarget, ObservedTargetRef, ResizeOptions, ResizeRepeat,
-    ResizeRequest, ScopeHostChild, SendOutputRequest, SkipReason, StatelessVerdict, TokenMap,
-    WindowFacts, WorkspaceAction, WorkspaceRequest, allow_match, allowlist_digest,
+    ResizeRequest, ScopeHostChild, SendOutputRequest, ShellKind, SkipReason, StatelessVerdict,
+    TokenMap, WindowFacts, WorkspaceAction, WorkspaceRequest, allow_match, allowlist_digest,
     canonical_retained_rect, classify, classify_focus, fingerprint, float_topmost_restore_needed,
     fullscreen_toggle_decision, hosted_child_allows, inspect_stateless_verdict,
     is_borderless_fullscreen, is_own_settings_window, min_hints_from_outer, normalize_min_track,
@@ -41,7 +41,7 @@ fn eligible_facts() -> WindowFacts {
         maximized: false,
         cloaked: false,
         elevated: false,
-        shell: false,
+        shell_kind: ShellKind::Clear,
         tool_window: false,
         owned: false,
         captionless_fullscreen: false,
@@ -183,7 +183,7 @@ fn safety_of(facts: &WindowFacts) -> SafetyFacts {
         minimized: facts.minimized,
         cloaked: facts.cloaked,
         privileged: facts.elevated,
-        shell: facts.shell,
+        shell: facts.shell_kind.is_membership_shell(),
         tool: facts.tool_window,
         owned_dialog: facts.owned,
         dialog: facts.dialog,
@@ -694,7 +694,7 @@ fn focus_allows_managed_overlays_never_geometry() {
     base.elevated = true;
     check(base, SkipReason::Elevated);
     base = eligible_facts();
-    base.shell = true;
+    base.shell_kind = ShellKind::Desktop;
     check(base, SkipReason::Shell);
     base = eligible_facts();
     base.tool_window = true;
@@ -759,7 +759,11 @@ fn shared_window_policy_fixture_projection_matches_core_order() {
             maximized: bit("maximized"),
             cloaked: bit("cloaked"),
             elevated: bit("privileged"),
-            shell: bit("shell"),
+            shell_kind: if bit("shell") {
+                ShellKind::Desktop
+            } else {
+                ShellKind::Clear
+            },
             tool_window: bit("tool"),
             owned: bit("owned_dialog"),
             captionless_fullscreen: bit("fullscreen"),
@@ -792,7 +796,7 @@ fn windows_classifier_normalization_exhaustive_matches_oracle_and_core() {
         maximized: false,
         cloaked: true,
         elevated: true,
-        shell: true,
+        shell_kind: ShellKind::Desktop,
         tool_window: true,
         owned: true,
         captionless_fullscreen: false,
@@ -823,7 +827,11 @@ fn windows_classifier_normalization_exhaustive_matches_oracle_and_core() {
                 maximized,
                 cloaked: bits & 4 != 0,
                 elevated: bits & 8 != 0,
-                shell: bits & 16 != 0,
+                shell_kind: if bits & 16 != 0 {
+                    ShellKind::Desktop
+                } else {
+                    ShellKind::Clear
+                },
                 tool_window: bits & 32 != 0,
                 owned: bits & 64 != 0,
                 captionless_fullscreen: fullscreen,
@@ -839,7 +847,7 @@ fn windows_classifier_normalization_exhaustive_matches_oracle_and_core() {
                 Err(SkipReason::Cloaked)
             } else if facts.elevated {
                 Err(SkipReason::Elevated)
-            } else if facts.shell {
+            } else if facts.shell_kind.is_membership_shell() {
                 Err(SkipReason::Shell)
             } else if facts.tool_window {
                 Err(SkipReason::Tool)
@@ -864,7 +872,7 @@ fn windows_classifier_normalization_exhaustive_matches_oracle_and_core() {
                 Err(SkipReason::Cloaked)
             } else if facts.elevated {
                 Err(SkipReason::Elevated)
-            } else if facts.shell {
+            } else if facts.shell_kind.is_membership_shell() {
                 Err(SkipReason::Shell)
             } else if facts.tool_window {
                 Err(SkipReason::Tool)

@@ -84,7 +84,15 @@ pub struct WindowFacts {
     pub maximized: bool,
     pub cloaked: bool,
     pub elevated: bool,
-    pub shell: bool,
+    /// Shell-surface recognizer verdict from the same class/executable
+    /// reads: `Desktop`/`Dock` are the membership classes (the local
+    /// safety bit derives from them in `safety_facts_of`), `Popup`/
+    /// `HideOnly` are border-only shell surfaces, `Clear` is a known
+    /// non-shell class, and `Unknown` is an unreadable class or a
+    /// generic XAML class whose executable identity could not be read.
+    /// Capture projects this verdict to the neutral `shellSurface`
+    /// fact and the `Desktop`/`Dock` window types on direct rows.
+    pub shell_kind: ShellKind,
     pub tool_window: bool,
     pub owned: bool,
     pub captionless_fullscreen: bool,
@@ -187,6 +195,124 @@ pub fn workspace_dialog_refuses(
     !owned && class == GENERIC_DIALOG_CLASS
 }
 
+/// Exact shell-surface verdict for one top-level window, from its native
+/// class name and executable path only. This is the single recognizer
+/// shared by observation fact production, capture projection, the live
+/// border gate, and the product-hide shell exclusion; the three exact
+/// class sets it preserves are: membership (`Desktop`/`Dock`), border
+/// only (`Popup` plus the gated generic-XAML hosts, which also land in
+/// `Popup`), and product-hide exclusion (`Desktop`/`Dock`/`HideOnly`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    /// Base desktop surface (`Progman`, `WorkerW`): never a member.
+    Desktop,
+    /// Taskbar/dock surface (`Shell_TrayWnd`, `Shell_SecondaryTrayWnd`,
+    /// `DV2ControlHost`): never a member.
+    Dock,
+    /// Border-only shell popup (task view, switcher, tray/shell flyouts)
+    /// or a generic-XAML island proven to run in a shell experience
+    /// host. Membership is unaffected.
+    Popup,
+    /// Border-only shell class that product hiding also refuses
+    /// (`MSCTFIME UI`, `SystemTray_Main`). Membership unaffected.
+    HideOnly,
+    /// Known non-shell class (ordinary windows, foreign generic-XAML
+    /// hosts, `explorer.exe` browsers, dialogs): shell-clear.
+    Clear,
+    /// Unreadable class, or a known generic-XAML class whose executable
+    /// identity could not be read: the shell verdict is undecidable.
+    Unknown,
+}
+
+impl ShellKind {
+    /// Membership refusal: exactly the `Desktop`/`Dock` classes behind
+    /// the local safety bit (`safety_facts_of` derives it from this).
+    #[must_use]
+    pub const fn is_membership_shell(self) -> bool {
+        matches!(self, Self::Desktop | Self::Dock)
+    }
+
+    /// Product-hide exclusion: the membership classes plus the
+    /// hide-only classes, never the border-only popups.
+    #[must_use]
+    pub const fn hide_excluded(self) -> bool {
+        matches!(self, Self::Desktop | Self::Dock | Self::HideOnly)
+    }
+
+    /// Neutral `shellSurface` projection: `Some(true)` for every proven
+    /// shell surface, `Some(false)` for a known non-shell, and `None`
+    /// for the supported unknown (core treats a supported unknown as
+    /// border-suppressing; availability is the capability declaration,
+    /// never this value).
+    #[must_use]
+    pub const fn surface_fact(self) -> Option<bool> {
+        match self {
+            Self::Desktop | Self::Dock | Self::Popup | Self::HideOnly => Some(true),
+            Self::Clear => Some(false),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Border suppression: every verdict except a known non-shell,
+    /// including the supported unknown (fail closed on the ring).
+    #[must_use]
+    pub const fn border_suppressed(self) -> bool {
+        !matches!(self, Self::Clear)
+    }
+}
+
+/// Shell experience host basenames (lowercase): only these make a
+/// generic-XAML island class (`Windows.UI.Core.CoreWindow`,
+/// `XamlExplorerHostIslandWindow`) a shell surface. The classes alone
+/// are generic (store apps, browsers), so the executable identity is
+/// required and an unreadable one stays `Unknown`, never `Clear`.
+const XAML_SHELL_BASENAMES: [&str; 6] = [
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "searchui.exe",
+    "widgets.exe",
+    "textinputhost.exe",
+];
+
+/// Recognize the shell surface of one window from its native class name
+/// and executable path. Exact class matches only; the executable is
+/// reduced to its basename on either slash and compared ASCII
+/// case-insensitively in place (no allocation, no case-folded copy).
+/// An empty `class` is the unreadable-class sentinel (the native class
+/// read yields `""` on failure and a real class name is never empty);
+/// an empty executable basename is an unreadable identity. Both stay
+/// [`ShellKind::Unknown`] rather than guessing either way.
+#[must_use]
+pub fn shell_kind_of(class: &str, exe_path: &str) -> ShellKind {
+    if class.is_empty() {
+        return ShellKind::Unknown;
+    }
+    match class {
+        "Progman" | "WorkerW" => ShellKind::Desktop,
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "DV2ControlHost" => ShellKind::Dock,
+        "MultitaskingViewFrame"
+        | "TaskSwitcherWnd"
+        | "NotifyIconOverflowWindow"
+        | "Shell_Flyout" => ShellKind::Popup,
+        "MSCTFIME UI" | "SystemTray_Main" => ShellKind::HideOnly,
+        "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" => {
+            let basename = exe_path.rsplit(['/', '\\']).next().unwrap_or(exe_path);
+            if basename.is_empty() {
+                ShellKind::Unknown
+            } else if XAML_SHELL_BASENAMES
+                .iter()
+                .any(|host| basename.eq_ignore_ascii_case(host))
+            {
+                ShellKind::Popup
+            } else {
+                ShellKind::Clear
+            }
+        }
+        _ => ShellKind::Clear,
+    }
+}
+
 /// Eligibility gate over host facts. Thin normalization over the shared
 /// core ordered classification ([`tiler_core::window_policy::classify_geometry`]):
 /// terminal windows are ordinary tile targets (KDE parity) and dimensions
@@ -212,7 +338,7 @@ pub(super) fn safety_facts_of(facts: &WindowFacts) -> tiler_core::window_policy:
         minimized: facts.minimized,
         cloaked: facts.cloaked,
         privileged: facts.elevated,
-        shell: facts.shell,
+        shell: facts.shell_kind.is_membership_shell(),
         tool: facts.tool_window,
         owned_dialog: facts.owned,
         dialog: facts.dialog,

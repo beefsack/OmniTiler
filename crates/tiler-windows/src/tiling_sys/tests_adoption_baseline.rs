@@ -65,7 +65,7 @@ fn facts() -> WindowFacts {
         maximized: false,
         cloaked: false,
         elevated: false,
-        shell: false,
+        shell_kind: crate::tiling::ShellKind::Clear,
         tool_window: false,
         owned: false,
         captionless_fullscreen: false,

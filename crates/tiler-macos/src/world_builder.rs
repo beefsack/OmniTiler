@@ -638,6 +638,7 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
             ),
             activation_policy: raw.activation_policy,
             layer: raw.layer,
+            shell_surface: None,
             fullscreen_owner: None,
             fullscreen_exitable: None,
             suppression_available: None,
@@ -1616,6 +1617,10 @@ mod tests {
         ] {
             assert_eq!(fact.maximized, None, "macOS declares no maximize fact");
             assert_eq!(fact.sticky, None, "macOS declares no native sticky fact");
+            assert_eq!(
+                fact.shell_surface, None,
+                "macOS declares no shell-surface fact"
+            );
             assert_eq!(fact.role.as_deref(), Some(crate::classifier::ROLE_WINDOW));
             assert_eq!(fact.layer, Some(0));
             assert_eq!(fact.app_id.as_deref(), Some("com.example.app"));

@@ -1,49 +1,10 @@
 #![forbid(unsafe_code)]
 use super::*;
 
-/// Shell classes that are never tile targets.
-pub(super) fn is_shell_class(class: &str) -> bool {
-    matches!(
-        class,
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "DV2ControlHost"
-    )
-}
-
-/// Border-only shell-popup exclusion: the KDE `isAppletPopup` analogue.
-/// Targeted, never blanket: ordinary dialogs (`#32770`), tool windows,
-/// owned windows, and `explorer.exe` file browsers stay eligible. Only exact
-/// shell classes plus XAML-island shell hosts gated on the shell process
-/// suppress the ring. Task View suspension also hides the owned surface.
-pub(super) fn is_border_shell_popup(class: &str, exe_file: &str) -> bool {
-    if crate::product_hide::shell_class_excluded(class) {
-        return true;
-    }
-    if matches!(
-        class,
-        "MultitaskingViewFrame" | "TaskSwitcherWnd" | "NotifyIconOverflowWindow" | "Shell_Flyout"
-    ) {
-        return true;
-    }
-    // XAML-island shell surfaces (Start, Search, Widgets): class alone is
-    // generic, so require the shell experience process. Never matches
-    // explorer.exe file browsers or ApplicationFrameHost store apps.
-    if class == "Windows.UI.Core.CoreWindow" || class == "XamlExplorerHostIslandWindow" {
-        return matches!(
-            exe_file,
-            "startmenuexperiencehost.exe"
-                | "shellexperiencehost.exe"
-                | "searchhost.exe"
-                | "searchui.exe"
-                | "widgets.exe"
-                | "textinputhost.exe"
-        );
-    }
-    false
-}
-
-pub(super) fn exe_file_name(exe_path: &str) -> &str {
-    exe_path.rsplit(['/', '\\']).next().unwrap_or(exe_path)
-}
+// The shell-surface recognizer lives in
+// [`crate::tiling::shell_kind_of`]: observation, capture, the live border
+// gate, foreground admission, and product hiding all read that one
+// verdict instead of re-deriving class sets here.
 
 pub(super) fn rect_from_win(rect: RECT) -> Option<Rect> {
     let w = (rect.right as i64 - rect.left as i64).try_into().ok()?;

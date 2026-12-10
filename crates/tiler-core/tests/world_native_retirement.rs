@@ -108,6 +108,7 @@ fn fact_native(window: &str, output: &str, native: Option<&str>) -> WindowFact {
         window_type: Some(tiler_core::world_report::WindowType::Normal),
         activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
         layer: Some(0),
+        shell_surface: Some(false),
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,

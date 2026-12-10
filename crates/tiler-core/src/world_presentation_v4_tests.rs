@@ -11,7 +11,7 @@ use crate::world_presentation::{GroupHideReason, PresentationUnderlay};
 use crate::world_report::{
     BorderHideReasonV4, PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4,
     RowDiagnosticKind, RowDiagnosticLane, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact,
-    WorldReplyV4, WorldReportV4,
+    WindowType, WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{fact, report_full as report_full_v4, screen};
@@ -582,27 +582,82 @@ fn known_hide_reasons_via_intake() {
 
 #[test]
 fn shell_and_disabled_hides() {
-    let mut engine = engine_with(vec![
-        ("borderWidth".to_owned(), RawSettingValue::Number(4.0)),
-        ("borderGap".to_owned(), RawSettingValue::Number(2.0)),
-        ("borderRadius".to_owned(), RawSettingValue::Number(6.0)),
-    ]);
-    let mut shell_fact = fact("win-a", "out-a", 0);
-    shell_fact.class = Some("Progman".to_owned());
-    let mut windows = facts_pair();
-    windows[0] = shell_fact;
-    seeded(
-        &mut engine,
-        1,
-        screens_pair(),
-        windows,
-        "win-a",
-        ingress_v4("win-a"),
-    );
-    let ingress = staged_ingress(&engine);
-    let border = engine.tx(|tx| tx.presentation_border_v4(&ingress, None));
-    assert!(!border.visible);
-    assert_eq!(border.reason, Some(BorderHideReasonV4::Shell));
+    // Supported `shellSurface` true/null suppresses only the border;
+    // `Desktop`/`Dock` suppress it even when `shellSurface` is known-false.
+    // The fixture's neutral class/executable text carries no authority.
+    for (label, shell_surface, window_type) in [
+        ("shell true", Some(true), WindowType::Normal),
+        ("shell supported null", None, WindowType::Normal),
+        ("desktop shell false", Some(false), WindowType::Desktop),
+        ("dock shell false", Some(false), WindowType::Dock),
+    ] {
+        let mut engine = engine_with(vec![
+            ("borderWidth".to_owned(), RawSettingValue::Number(4.0)),
+            ("borderGap".to_owned(), RawSettingValue::Number(2.0)),
+            ("borderRadius".to_owned(), RawSettingValue::Number(6.0)),
+        ]);
+        let mut windows = facts_pair();
+        windows[0].shell_surface = shell_surface;
+        windows[0].window_type = Some(window_type);
+        seeded(
+            &mut engine,
+            1,
+            screens_pair(),
+            windows,
+            "win-a",
+            ingress_v4("win-a"),
+        );
+        let ingress = staged_ingress(&engine);
+        let border = engine.tx(|tx| tx.presentation_border_v4(&ingress, None));
+        assert!(!border.visible, "{label}");
+        assert_eq!(border.reason, Some(BorderHideReasonV4::Shell), "{label}");
+    }
+    // Declared-unavailable `shellSurface` has no effect: a normal null
+    // window shows the border on the positive witness, while `Dock`
+    // still suppresses it regardless of fact support.
+    for (label, window_type, expect_visible) in [
+        ("unavailable normal", WindowType::Normal, true),
+        ("unavailable dock", WindowType::Dock, false),
+    ] {
+        let mut engine = engine_with_caps(
+            HostCapabilities {
+                unavailable_facts: vec![FactName::ShellSurface],
+                ..caps_full()
+            },
+            vec![
+                ("borderWidth".to_owned(), RawSettingValue::Number(4.0)),
+                ("borderGap".to_owned(), RawSettingValue::Number(2.0)),
+                ("borderRadius".to_owned(), RawSettingValue::Number(6.0)),
+            ],
+        );
+        let mut windows = facts_pair();
+        for fact in &mut windows {
+            fact.shell_surface = None;
+        }
+        windows[0].window_type = Some(window_type);
+        seeded(
+            &mut engine,
+            1,
+            screens_pair(),
+            windows,
+            "win-a",
+            ingress_v4("win-a"),
+        );
+        let ingress = staged_ingress(&engine);
+        let border = engine.tx(|tx| tx.presentation_border_v4(&ingress, None));
+        if expect_visible {
+            assert!(border.visible, "{label}");
+            assert_eq!(border.reason, None, "{label}");
+            assert_eq!(
+                border.subject,
+                Some(WindowId("win-a".to_owned())),
+                "{label}"
+            );
+        } else {
+            assert!(!border.visible, "{label}");
+            assert_eq!(border.reason, Some(BorderHideReasonV4::Shell), "{label}");
+        }
+    }
 
     let mut off = engine_with(vec![(
         "borderEnabled".to_owned(),

@@ -1811,6 +1811,7 @@ fn observe_window_inner(
     };
     let owned = crate::ffi::owner_of(hwnd_u64) != 0;
     let class = class_of(hwnd);
+    let shell_kind = crate::tiling::shell_kind_of(&class, &identity.exe_path);
     let captionless = style & WS_CAPTION == 0;
     let facts = WindowFacts {
         visible: crate::ffi::is_visible(hwnd_u64),
@@ -1818,7 +1819,7 @@ fn observe_window_inner(
         maximized: crate::ffi::is_zoomed(hwnd_u64),
         cloaked,
         elevated: false,
-        shell: is_shell_class(&class),
+        shell_kind,
         tool_window: exstyle & WS_EX_TOOLWINDOW != 0,
         owned,
         captionless_fullscreen: is_borderless_fullscreen(captionless, visible, fulls),

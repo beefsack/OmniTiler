@@ -55,9 +55,7 @@ fn pager_fg_surface(class: Option<&str>, desktop: bool) -> &'static str {
     }
     match class {
         None => "class-unreadable",
-        Some(name) if is_shell_class(name) || crate::product_hide::shell_class_excluded(name) => {
-            "known-shell-class"
-        }
+        Some(name) if crate::product_hide::shell_class_excluded(name) => "known-shell-class",
         Some(
             "MultitaskingViewFrame"
             | "TaskSwitcherWnd"
@@ -2245,7 +2243,7 @@ mod pager_host_tests {
                 maximized: false,
                 cloaked: false,
                 elevated: false,
-                shell: false,
+                shell_kind: crate::tiling::ShellKind::Clear,
                 tool_window: false,
                 owned: false,
                 captionless_fullscreen: false,
@@ -2339,7 +2337,7 @@ mod pager_host_tests {
                 maximized: false,
                 cloaked: false,
                 elevated: false,
-                shell: false,
+                shell_kind: crate::tiling::ShellKind::Clear,
                 tool_window: false,
                 owned: false,
                 captionless_fullscreen: false,
@@ -2372,7 +2370,7 @@ mod pager_host_tests {
                 maximized: false,
                 cloaked: false,
                 elevated: false,
-                shell: false,
+                shell_kind: crate::tiling::ShellKind::Clear,
                 tool_window: false,
                 owned: false,
                 captionless_fullscreen: true,

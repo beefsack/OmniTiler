@@ -564,6 +564,7 @@ fn send_to_output_refused_when_target_unknown_source_preserved() {
         window_type: Some(WindowType::Normal),
         activation_policy: Some(ActivationPolicy::Regular),
         layer: Some(0),
+        shell_surface: Some(false),
         fullscreen_owner: None,
         fullscreen_exitable: None,
         suppression_available: None,
