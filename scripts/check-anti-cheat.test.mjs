@@ -1516,7 +1516,16 @@ test("J1 process-memory tokens and Nt*VirtualMemory family are blocked in Rust a
 });
 
 test("J1 linux tokens, libei, portal and literal-only tools follow scope and literal forms", () => {
-  const exact = ["ei_device", "zwp_virtual_keyboard", "zwlr_virtual_pointer"];
+  const inputSymbols = [
+    "ei_device",
+    "ei_device_keyboard_key",
+    "zwp_virtual_keyboard",
+    "zwp_virtual_keyboard_v1",
+    "zwp_virtual_keyboard_manager_v1",
+    "zwlr_virtual_pointer",
+    "zwlr_virtual_pointer_v1",
+    "zwlr_virtual_pointer_manager_v1",
+  ];
   const family = [
     "XTestFake",
     "XTestFakeKeyEvent",
@@ -1526,19 +1535,19 @@ test("J1 linux tokens, libei, portal and literal-only tools follow scope and lit
     "XTestFakeFoo123",
   ];
   let result = auditFixture({
-    "crates/tiler-core/src/a.rs": `pub fn f() { ${[...exact, ...family, "libei"].join("; ")}; }\n`,
+    "crates/tiler-core/src/a.rs": `pub fn f() { ${[...inputSymbols, ...family, "libei"].join("; ")}; }\n`,
   });
-  assert.deepEqual(patterns(result), [...exact, ...family, "libei"].sort());
+  assert.deepEqual(patterns(result), [...inputSymbols, ...family, "libei"].sort());
 
   result = auditFixture({
-    "kwin/native-effect/a.cpp": "void f() { ei_device(); XTestFakeKeyEvent(); libei(); }\n",
+    "kwin/native-effect/a.cpp": "void f() { zwp_virtual_keyboard_v1(); XTestFakeKeyEvent(); libei(); }\n",
   });
-  assert.deepEqual(patterns(result), ["XTestFakeKeyEvent", "ei_device", "libei"].sort());
+  assert.deepEqual(patterns(result), ["XTestFakeKeyEvent", "zwp_virtual_keyboard_v1", "libei"].sort());
 
   // Linux scope is every scanned tree except the Windows/macOS roots.
   for (const file of ["crates/tiler-windows/src/a.rs", "crates/tiler-macos/src/a.rs"]) {
     result = auditFixture({
-      [file]: "pub fn f() { ei_device(); XTestFakeKeyEvent(); libei(); }\n",
+      [file]: 'pub fn f() { ei_device_keyboard_key(); XTestFakeKeyEvent(); libei(); let _ = "zwlr_virtual_pointer_v1"; }\n',
     });
     assert.equal(result.violations.length, 0, file);
   }
@@ -1599,15 +1608,19 @@ test("J1 linux tokens, libei, portal and literal-only tools follow scope and lit
   });
   assert.equal(result.violations.length, 0);
 
-  const codeTokens = [...exact, ...family, "libei"];
+  const codeTokens = [...inputSymbols, ...family, "libei"];
   const commented = [...codeTokens, "wtype", "dotool", "org.freedesktop.portal.RemoteDesktop"].flatMap((token) => [
     `    // ${token}`,
     `    /* ${token} */`,
   ]);
-  const quoted = [...exact, ...family].map((token) => `    let _ = "${token}";`);
+  const quoted = family.map((token) => `    let _ = "${token}";`);
   const nearMisses = [
-    ...[...exact, "libei"].flatMap((token) => [
-      `${token}Ex`,
+    "rei_device_keyboard_key",
+    "ei_deviceExtra",
+    "zwp_virtual_keyboardHelper",
+    "zwlr_virtual_pointerHelper",
+    "libeiEx",
+    ...[...inputSymbols, "libei"].flatMap((token) => [
       `My${token}`,
       `${token}$foo`,
       `${token}é`,
@@ -1663,6 +1676,37 @@ test("J1 linux tokens, libei, portal and literal-only tools follow scope and lit
     ].join("\n"),
   });
   assert.equal(result.violations.length, 0);
+});
+
+test("J1 input-family literals require a complete decoded symbol and baseline by member", () => {
+  const file = "kwin/src/a.ts";
+  const members = ["ei_device_keyboard_key", "zwlr_virtual_pointer_manager_v1", "zwp_virtual_keyboard_v1"];
+  const files = {
+    [file]: [
+      'const a = "ei_device\\x5fkeyboard_key\\0";',
+      'const b = "zwp_virtual_keyboard\\u005fv1";',
+      'const c = "zwlr_virtual_pointer_manager_v1";',
+      'const d = "rei_device_keyboard_key";',
+      'const e = "zwp_virtual_keyboardHelper";',
+      'const f = "no zwlr_virtual_pointer_manager_v1";',
+      'const g = "/tmp/ei_device_keyboard_key";',
+      'const h = "ei_device_keyboard_key=1";',
+      'const i = `zwp_virtual_keyboard_v1${suffix}`;',
+      "",
+    ].join("\n"),
+  };
+  const baseline = members.map((member) => entry("linux-injection", file, member));
+  const result = auditFixture(files, baseline);
+  assert.equal(result.ok, true, errorText(result));
+  assert.deepEqual(patterns(result), members);
+
+  const swapped = auditFixture(files, [
+    entry("linux-injection", file, "ei_device_pointer_motion"),
+    ...baseline.slice(1),
+  ]);
+  assert.equal(swapped.ok, false);
+  assert.match(errorText(swapped), /new violation/);
+  assert.match(errorText(swapped), /stale baseline entry/);
 });
 
 test("J1 macOS synthetic-event tokens are blocked in method and associated forms without broadening allows", () => {

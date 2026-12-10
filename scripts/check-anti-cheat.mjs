@@ -165,9 +165,13 @@ export const RULES = [
       "process_vm_readv",
       "process_vm_writev",
     ].map((text) => id(text)).concat(
-      ["ei_device", "zwp_virtual_keyboard", "zwlr_virtual_pointer"].map((text) =>
-        id(text, { wholeIdentifier: true }),
-      ),
+      // Match the bare name or an underscore-delimited ASCII suffix, never
+      // a substring of a code identifier or a decoded symbol literal.
+      ["ei_device", "zwp_virtual_keyboard", "zwlr_virtual_pointer"].map((prefix) => ({
+        text: `${prefix}*`,
+        family: new RegExp(`^${prefix}(?:_[A-Za-z0-9_]+)?$`),
+        literal: true,
+      })),
       // Family: reported and baselined by the actual matched token.
       [{ text: "XTestFake*", family: /^XTestFake[A-Za-z0-9_]*$/ }],
       [
@@ -372,9 +376,11 @@ function stripCString(value) {
 // never proves an exact value, and its command word counts only when a
 // separator inside the prefix fixes that word; otherwise the substitution
 // can still extend it.
+// Families with literals require a complete decoded symbol, not a path,
+// command word, assignment or interpolated prefix.
 // An `exactLiteral` pattern proves only the exact value above.
-function literalTokenMatches(value, pattern, partial = false) {
-  const text = stripCString(decodeEscapes(value));
+function literalTokenMatches(text, pattern, partial = false) {
+  if (pattern.family) return !partial && pattern.family.test(text);
   if (!partial && text === pattern.text) return true;
   if (pattern.exactLiteral) return false;
   if (pattern.text.includes("/")) return false;
@@ -1743,13 +1749,16 @@ function findOccurrences(prepared, pattern, tokens, rulePatterns = [pattern]) {
       // `/dev/uinput` does not also count as a bare `uinput` occurrence.
       const candidates = rulePatterns.filter((candidate) => candidate.literal && !candidate.custom);
       for (const literal of literals) {
+        const text = stripCString(decodeEscapes(literal.value));
         const matches = candidates.filter((candidate) =>
-          literalTokenMatches(literal.value, candidate, literal.partial === true),
+          literalTokenMatches(text, candidate, literal.partial === true),
         );
         if (matches.length === 0) continue;
         const longest = Math.max(...matches.map((candidate) => candidate.text.length));
         if (matches.some((candidate) => candidate.text === pattern.text && candidate.text.length === longest)) {
-          found.push({ start: literal.start, end: literal.end });
+          const occurrence = { start: literal.start, end: literal.end };
+          if (pattern.family) occurrence.pattern = text;
+          found.push(occurrence);
         }
       }
     }
