@@ -37,6 +37,20 @@ path = "LICENSE-APACHE"
 license = "Apache-2.0"
 checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 
+# miniz_oxide ships the same MIT text in both LICENSE (two blank lines
+# after the copyright block) and LICENSE-MIT.md (one). cargo-about keeps
+# only the first candidate per license on a confidence tie, so the winner
+# depended on directory scan order and regenerated notices flipped
+# between the two texts. Pin the explicit MIT file; the checksum guards
+# against upstream drift.
+[miniz_oxide.clarify]
+license = "MIT"
+
+[[miniz_oxide.clarify.files]]
+path = "LICENSE-MIT.md"
+license = "MIT"
+checksum = "799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d"
+
 # The windows-* crates ship lowercase license-mit files that cargo-about's
 # license-file detector does not recognize. Clarify the upstream-packaged
 # MIT text. The checksum is identical for every version in the closure (the
