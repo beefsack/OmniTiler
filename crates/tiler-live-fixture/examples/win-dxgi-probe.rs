@@ -6,8 +6,9 @@
 //! target and no `ResizeTarget`/mode change.
 //!
 //! Focused/pumped leg: the window runs on a pumped winit event loop, requests
-//! foreground via the safe `focus_window` API (no synthetic input), verifies
-//! the grant natively, presents one windowed frame, then issues the bounded
+//! foreground via a plain native `SetForegroundWindow` (no synthetic input;
+//! winit's Windows `focus_window` would inject an Alt pair), verifies the
+//! grant natively, presents one windowed frame, then issues the bounded
 //! fullscreen request. The request always ends with `SetFullscreenState(FALSE)`
 //! plus a FALSE readback, best-effort prior-foreground restoration, window
 //! destruction with a native absence check, and a before/after comparison of
@@ -38,6 +39,7 @@ mod probe {
     // Reviewed DXGI wrappers live in the fixture's approved Windows FFI root,
     // shared with `win-probe` instead of per-example `allow(unsafe_code)`.
     use tiler_live_fixture::pipe_win::dxgi as nat;
+    use tiler_live_fixture::pipe_win::{foreground, set_foreground};
     use winit::application::ApplicationHandler;
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::window::{Window, WindowId};
@@ -57,7 +59,7 @@ mod probe {
             .min(MAX_HOLD_MS);
 
         // Baseline foreground BEFORE any window exists.
-        let pre_create_foreground = nat::foreground();
+        let pre_create_foreground = foreground();
         let mut app = ProbeApp::new(hold_ms, pre_create_foreground);
         // `EventLoop::new` also installs the process PMv2 DPI awareness that
         // keeps the native geometry below in physical pixels.
@@ -172,7 +174,7 @@ mod probe {
                 "window_rect": window_rect,
                 "monitor": monitor,
                 "mode": mode,
-                "foreground": nat::foreground(),
+                "foreground": foreground(),
                 "dpi": nat::dpi(hwnd),
                 "scale_factor": window.scale_factor(),
                 "client_px": [client.width, client.height],
@@ -239,7 +241,7 @@ mod probe {
                 "output": nat::containing_output(&swap.chain),
                 "window_rect": nat::window_rect(hwnd),
                 "monitor": nat::monitor_info(hwnd),
-                "foreground": nat::foreground(),
+                "foreground": foreground(),
             });
             if let Some(m) = nat::monitor_info(hwnd) {
                 self.report["after_true"]["mode"] =
@@ -263,7 +265,7 @@ mod probe {
                 .and_then(|m| nat::display_mode(Some(&m.device)));
             // Best-effort prior-foreground restore without synthetic input:
             // a direct request that the OS may deny; the readback decides.
-            let restore_ok = nat::set_foreground(self.pre_create_foreground);
+            let restore_ok = set_foreground(self.pre_create_foreground);
             self.report["final"] = serde_json::json!({
                 "get_state_hr": final_hr,
                 "fullscreen": final_fullscreen,
@@ -280,7 +282,7 @@ mod probe {
             self.window = None;
             let absent_native = !nat::is_window(hwnd);
             self.report["window_absent_native"] = serde_json::json!(absent_native);
-            self.report["foreground_after_destroy"] = serde_json::json!(nat::foreground());
+            self.report["foreground_after_destroy"] = serde_json::json!(foreground());
 
             let mode_match = serde_json::json!(final_mode.clone()) == self.baseline["mode"];
             let monitor_match =
@@ -317,11 +319,16 @@ mod probe {
                 .with_inner_size(winit::dpi::LogicalSize::new(640.0, 480.0));
             match el.create_window(attrs) {
                 Ok(window) => {
-                    // Safe activation request only; the OS decides. No
-                    // synthetic input is ever injected.
-                    window.focus_window();
-                    self.focus_requested = true;
+                    // Plain native foreground request only; the OS decides.
+                    // No synthetic input is ever injected (winit's Windows
+                    // `focus_window` would inject an Alt pair), and a refusal
+                    // is never retried with input: the settling loop's native
+                    // foreground readback reports the actual grant.
                     self.hwnd = window_hwnd(&window);
+                    if let Some(hwnd) = self.hwnd {
+                        let _ = set_foreground(hwnd);
+                        self.focus_requested = true;
+                    }
                     self.window = Some(window);
                     self.phase = Phase::Settling {
                         since: Instant::now(),
@@ -357,13 +364,13 @@ mod probe {
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
             match &self.phase {
                 Phase::Settling { since } => {
-                    let granted = self.hwnd == Some(nat::foreground()) && self.hwnd != Some(0);
+                    let granted = self.hwnd == Some(foreground()) && self.hwnd != Some(0);
                     if granted {
                         self.focus_granted = Some(true);
                         self.report["focus"] = serde_json::json!({
                             "requested": self.focus_requested,
                             "granted": true,
-                            "foreground_at_grant": nat::foreground(),
+                            "foreground_at_grant": foreground(),
                         });
                         self.issue_request(el);
                     } else if since.elapsed() >= Duration::from_millis(FOCUS_WAIT_MS) {
@@ -371,7 +378,7 @@ mod probe {
                         self.report["focus"] = serde_json::json!({
                             "requested": self.focus_requested,
                             "granted": false,
-                            "foreground_at_timeout": nat::foreground(),
+                            "foreground_at_timeout": foreground(),
                         });
                         self.issue_request(el);
                     } else {

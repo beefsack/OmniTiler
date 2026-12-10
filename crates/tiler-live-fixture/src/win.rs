@@ -336,6 +336,14 @@ impl Windows {
                 );
             }
         }
+
+        // Initial fullscreen is deferred to a post-create `set_fullscreen`
+        // on Windows only: winit 0.30.13's Windows creation path follows
+        // its internal `set_fullscreen` with `force_window_active` (an
+        // injected Alt down/up pair), while the runtime setter never calls
+        // it. Non-Windows keeps the creation attribute unchanged.
+        #[cfg(windows)]
+        let mut deferred_fullscreen: Option<Fullscreen> = None;
         let mode = requested.mode.unwrap_or(WindowMode::Windowed);
         match mode {
             WindowMode::Windowed | WindowMode::Minimized => {
@@ -346,14 +354,29 @@ impl Windows {
                 accept(&mut outcomes, "mode");
             }
             WindowMode::BorderlessFullscreen => {
-                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+                #[cfg(windows)]
+                {
+                    deferred_fullscreen = Some(Fullscreen::Borderless(None));
+                }
+                #[cfg(not(windows))]
+                {
+                    attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
                 accept(&mut outcomes, "mode");
             }
             WindowMode::ExclusiveFullscreen => {
                 if caps.exclusive_fullscreen {
                     match exclusive_mode(event_loop) {
                         Some(video_mode) => {
-                            attrs = attrs.with_fullscreen(Some(Fullscreen::Exclusive(video_mode)));
+                            #[cfg(windows)]
+                            {
+                                deferred_fullscreen = Some(Fullscreen::Exclusive(video_mode));
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                attrs =
+                                    attrs.with_fullscreen(Some(Fullscreen::Exclusive(video_mode)));
+                            }
                             accept(&mut outcomes, "mode");
                         }
                         None => deny(
@@ -472,24 +495,18 @@ impl Windows {
         if mode == WindowMode::Minimized {
             window.set_minimized(true);
         }
+        // Deferred initial fullscreen (Windows; see the mode match above):
+        // the runtime setter applies the same Borderless or Exclusive mode
+        // without winit's creation-time forced activation.
+        #[cfg(windows)]
+        if let Some(fullscreen) = deferred_fullscreen {
+            window.set_fullscreen(Some(fullscreen));
+        }
         // Post-creation actions: no winit creation attribute exists for
         // these, so they run against the fresh window. Outcomes stay in
         // field order (focus/attention/cursor) exactly like the fake host.
         if let Some(focus) = requested.focus {
-            if focus && !caps.focus {
-                deny(
-                    &mut outcomes,
-                    &mut unsupported,
-                    "focus",
-                    "focus",
-                    "focus requests are not supported on Wayland",
-                );
-            } else {
-                if focus {
-                    window.focus_window();
-                }
-                accept(&mut outcomes, "focus");
-            }
+            apply_focus_request(&window, focus, caps.focus, &mut outcomes, &mut unsupported);
         }
         if let Some(attention) = requested.attention {
             if attention == Attention::Clear && backend == "wayland" {
@@ -687,20 +704,7 @@ impl Windows {
             }
         }
         if let Some(focus) = patch.focus {
-            if focus && !caps.focus {
-                deny(
-                    &mut outcomes,
-                    &mut unsupported,
-                    "focus",
-                    "focus",
-                    "focus requests are not supported on Wayland",
-                );
-            } else {
-                if focus {
-                    window.focus_window();
-                }
-                accept(&mut outcomes, "focus");
-            }
+            apply_focus_request(&window, focus, caps.focus, &mut outcomes, &mut unsupported);
         }
         if let Some(attention) = patch.attention {
             let backend_name = self.backend_name();
@@ -1139,6 +1143,95 @@ fn describe_handle(window: &Window) -> String {
     match window.window_handle() {
         Ok(handle) => format!("{:?}", handle.as_raw()),
         Err(e) => format!("unavailable:{e}"),
+    }
+}
+
+/// Apply one `focus` field request and record its outcome. Shared by
+/// spawn and set: `false` is an accepted no-op, `true` on a backend
+/// without focus support (Wayland) is unsupported, and `true` elsewhere
+/// is accepted only when the foreground request is actually granted —
+/// a refusal is reported as refused, never retried with input. The
+/// two-status outcome protocol is unchanged; the refusal detail says
+/// why.
+fn apply_focus_request(
+    window: &Window,
+    want: bool,
+    caps_focus: bool,
+    outcomes: &mut Vec<FieldOutcome>,
+    unsupported: &mut Vec<String>,
+) {
+    if !want {
+        accept(outcomes, "focus");
+        return;
+    }
+    if !caps_focus {
+        deny(
+            outcomes,
+            unsupported,
+            "focus",
+            "focus",
+            "focus requests are not supported on Wayland",
+        );
+        return;
+    }
+    if request_focus(window) {
+        accept(outcomes, "focus");
+    } else {
+        deny(
+            outcomes,
+            unsupported,
+            "focus",
+            "focus",
+            "foreground request was not granted (hidden/minimized window or OS refusal); observed.focused reports the actual state",
+        );
+    }
+}
+
+/// Request keyboard focus without synthetic input. On Windows this is a
+/// plain `SetForegroundWindow` through the shared `pipe_win` helper:
+/// winit's `focus_window` there injects an Alt down/up pair via
+/// `SendInput` (verified against winit 0.30.13 source), which a
+/// keystroke-filtered live session must never emit, and the OS is free
+/// to refuse. No retry with injected input follows a refusal.
+///
+/// Eligibility mirrors winit's own guard: hidden or minimized windows
+/// are never foregrounded, and an already-foreground window needs no
+/// setter call at all. Fixture requests run on the winit event-loop
+/// thread, where winit's thread executor executes queued setters
+/// inline (`execute_in_thread`, verified in winit 0.30.13), so the
+/// native reads below already reflect same-request hide/minimize
+/// changes applied earlier in spawn/set handling.
+///
+/// Other platforms keep winit, which synthesizes no input there.
+/// Returns whether the request was sent and (on Windows) granted;
+/// `observed.focused` remains the actual-state readback.
+fn request_focus(window: &Window) -> bool {
+    #[cfg(windows)]
+    {
+        if window.is_visible() != Some(true) || window.is_minimized() == Some(true) {
+            return false;
+        }
+        match native_hwnd(window) {
+            Some(raw) if raw != 0 => {
+                raw == tiler_live_fixture::pipe_win::foreground()
+                    || tiler_live_fixture::pipe_win::set_foreground(raw)
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.focus_window();
+        true
+    }
+}
+
+#[cfg(windows)]
+fn native_hwnd(window: &Window) -> Option<isize> {
+    use winit::raw_window_handle::RawWindowHandle;
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
     }
 }
 

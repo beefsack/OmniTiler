@@ -17,8 +17,8 @@
 //! Tokio (MIT, maintained) supplies the safe async pipe API but deliberately
 //! leaves the security descriptor to the caller
 //! (`create_with_security_attributes_raw`), so this module builds exactly
-//! that one descriptor plus the two small Win32 helpers the transport needs
-//! (current-user SID, pipe wait).
+//! that one descriptor plus the small Win32 helpers shared with the live
+//! paths (current-user SID, pipe wait, plain foreground request).
 //!
 //! Fixture-only live probes add reviewed wrappers in two child modules
 //! (`ffi_ext` for `win-probe`, `dxgi` for `win-dxgi-probe`). They are safe
@@ -51,6 +51,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 /// Encode an `OsStr` as NUL-terminated UTF-16 for Win32 `PCWSTR` parameters.
 fn wide_nul(s: &OsStr) -> Vec<u16> {
@@ -234,6 +235,29 @@ pub fn wait_for_pipe(pipe_name: &OsStr, timeout_ms: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Current foreground window handle as a raw integer (0 when there is
+/// none): the already-foreground check and native readbacks. Shared with
+/// the DXGI probe.
+pub fn foreground() -> isize {
+    // SAFETY: scalar handle read with no arguments.
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Plain foreground request shared by the live fixture and the DXGI probe:
+/// a direct `SetForegroundWindow`, never synthetic input (winit's Windows
+/// `focus_window` injects an Alt down/up pair via `SendInput`, which a
+/// keystroke-filtered live session must never emit). Returns whether the
+/// OS granted the request; a refusal is the caller's to report, never a
+/// cue to retry with injected input. A null handle is never targeted.
+pub fn set_foreground(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    // SAFETY: non-null caller handle; a dead handle is a no-op failure
+    // inside Win32, reported as `false`.
+    unsafe { SetForegroundWindow(raw as *mut core::ffi::c_void) != 0 }
+}
+
 /// Fixture-only Win32 gap helpers for `win-probe` (checked exstyle read,
 /// title text, client rect, virtual desktop, synthetic mouse, DWM cloak).
 pub mod ffi_ext {
@@ -413,9 +437,7 @@ pub mod dxgi {
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
     };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowRect, IsWindow, SetForegroundWindow,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
     use windows::core::{BOOL, PCWSTR};
 
     pub struct SwapPair {
@@ -480,21 +502,6 @@ pub mod dxgi {
                 .ok()
                 .map(|()| rect4(&rect))
         }
-    }
-
-    pub fn foreground() -> isize {
-        // SAFETY: scalar handle read with no arguments.
-        unsafe { GetForegroundWindow().0 as isize }
-    }
-
-    /// Best-effort foreground restore without synthetic input; returns
-    /// whether the OS granted the request. Never targets a null handle.
-    pub fn set_foreground(raw: isize) -> bool {
-        if raw == 0 {
-            return false;
-        }
-        // SAFETY: non-null caller handle; a dead handle is a no-op failure.
-        unsafe { SetForegroundWindow(hwnd(raw)) != FALSE }
     }
 
     /// Point-in-time native existence check; call only after drop.
