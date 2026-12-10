@@ -1442,6 +1442,363 @@ test("strict mode requires zero actual violations even with an exact baseline", 
   assert.equal(auditFixture({}, [], true).ok, true);
 });
 
+test("J1 process-memory tokens and Nt*VirtualMemory family are blocked in Rust and C++ only", () => {
+  const exact = [
+    "NtOpenProcess",
+    "ZwOpenProcess",
+    "OpenThread",
+    "SuspendThread",
+    "ResumeThread",
+    "RtlCreateUserThread",
+  ];
+  const family = [
+    "NtVirtualMemory",
+    "NtAllocateVirtualMemory",
+    "NtReadVirtualMemory",
+    "NtWriteVirtualMemory",
+    "NtProtectVirtualMemory",
+    "NtFreeVirtualMemory",
+    "NtQueryVirtualMemory",
+    "NtFoo123VirtualMemory",
+  ];
+  let result = auditFixture({
+    "crates/tiler-core/src/a.rs": `pub fn f() { ${[...exact, ...family].join("; ")}; }\n`,
+  });
+  assert.deepEqual(patterns(result), [...exact, ...family].sort());
+
+  result = auditFixture({
+    "kwin/native-effect/a.cpp": "void f() { NtOpenProcess(); NtQueryVirtualMemory(); OpenThread(); }\n",
+  });
+  assert.deepEqual(patterns(result), ["NtOpenProcess", "NtQueryVirtualMemory", "OpenThread"].sort());
+
+  // The process-memory rule is Rust/C++ only, so TS/JS trees are out of scope.
+  result = auditFixture({
+    "kwin/src/a.ts": "NtOpenProcess(); NtQueryVirtualMemory();\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  const tokens = [...exact, ...family];
+  const commentedAndQuoted = tokens.flatMap((token) => [
+    `    // ${token}`,
+    `    /* ${token} */`,
+    `    let _ = "${token}";`,
+  ]);
+  const nearMisses = tokens.flatMap((token) => [
+    `${token}Ex`,
+    `${token}1`,
+    `My${token}`,
+    `${token}$foo`,
+    `${token}é`,
+    `é${token}`,
+    ...(token[0] >= "A" && token[0] <= "Z" ? [`${token[0].toLowerCase()}${token.slice(1)}`] : []),
+  ]);
+  // Near misses generation does not produce, plus astral Unicode neighbours
+  // (U+1D7CE, an Nd/ID_Continue digit) on both sides of exact and family tokens.
+  nearMisses.push(
+    "ZwAllocateVirtualMemory",
+    "NtAllocate$VirtualMemory",
+    "NtAllocatevirtualMemory",
+    "NtOpenProcess\u{1D7CE}",
+    "\u{1D7CE}NtOpenProcess",
+    "NtQueryVirtualMemory\u{1D7CE}",
+    "\u{1D7CE}NtQueryVirtualMemory",
+  );
+  result = auditFixture({
+    "crates/tiler-core/src/a.rs": [
+      "pub fn f() {",
+      ...commentedAndQuoted,
+      ...nearMisses.map((token) => `    ${token}();`),
+      "}",
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 0);
+});
+
+test("J1 linux tokens, libei, portal and literal-only tools follow scope and literal forms", () => {
+  const exact = ["ei_device", "zwp_virtual_keyboard", "zwlr_virtual_pointer"];
+  const family = [
+    "XTestFake",
+    "XTestFakeKeyEvent",
+    "XTestFakeButtonEvent",
+    "XTestFakeMotionEvent",
+    "XTestFakeInput",
+    "XTestFakeFoo123",
+  ];
+  let result = auditFixture({
+    "crates/tiler-core/src/a.rs": `pub fn f() { ${[...exact, ...family, "libei"].join("; ")}; }\n`,
+  });
+  assert.deepEqual(patterns(result), [...exact, ...family, "libei"].sort());
+
+  result = auditFixture({
+    "kwin/native-effect/a.cpp": "void f() { ei_device(); XTestFakeKeyEvent(); libei(); }\n",
+  });
+  assert.deepEqual(patterns(result), ["XTestFakeKeyEvent", "ei_device", "libei"].sort());
+
+  // Linux scope is every scanned tree except the Windows/macOS roots.
+  for (const file of ["crates/tiler-windows/src/a.rs", "crates/tiler-macos/src/a.rs"]) {
+    result = auditFixture({
+      [file]: "pub fn f() { ei_device(); XTestFakeKeyEvent(); libei(); }\n",
+    });
+    assert.equal(result.violations.length, 0, file);
+  }
+
+  result = auditFixture({
+    "kwin/src/a.ts": ['const a = "libei";', 'const b = "org.freedesktop.portal.RemoteDesktop";', ""].join("\n"),
+  });
+  assert.deepEqual(patterns(result), ["libei", "org.freedesktop.portal.RemoteDesktop"].sort());
+
+  result = auditFixture({
+    "kwin/src/a.ts": 'const a = "wtype"; const b = "dotool";\n',
+  });
+  assert.deepEqual(patterns(result), ["dotool", "wtype"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": 'const a = "/usr/bin/wtype"; const b = "/usr/bin/dotool key ctrl+l";\n',
+  });
+  assert.deepEqual(patterns(result), ["dotool", "wtype"]);
+
+  result = auditFixture({
+    "kwin/src/a.ts": 'const a = " wtype -P a"; const b = "dotool key tab";\n',
+  });
+  assert.deepEqual(patterns(result), ["dotool", "wtype"]);
+
+  // Command patterns skip simple NAME=value assignments before the
+  // executable word; env-name patterns keep assignment matching.
+  result = auditFixture({
+    "kwin/src/a.ts": [
+      'const a = "FOO=1 wtype -P a";',
+      'const b = "FOO=1 BAR=2 /usr/bin/dotool key tab";',
+      'const c = "  FOO=1   xdotool   key ctrl+l";',
+      'const d = "LD_PRELOAD=/tmp/override.so";',
+      "",
+    ].join("\n"),
+  });
+  assert.deepEqual(patterns(result), ["LD_PRELOAD", "dotool", "wtype", "xdotool"].sort());
+
+  // In a partial template the executable word counts only when a separator
+  // after it is already inside the static prefix.
+  result = auditFixture({
+    "kwin/src/a.ts": [
+      'const a = `FOO=1 wtype ${suffix}`;',
+      'const b = `FOO=1 /usr/bin/dotool ${suffix}`;',
+      "",
+    ].join("\n"),
+  });
+  assert.deepEqual(patterns(result), ["dotool", "wtype"]);
+
+  // wtype/dotool are literal-only: code identifiers never match.
+  result = auditFixture({
+    "kwin/src/a.ts": "wtype(); dotool(); wtypefoo(); my_dotool();\n",
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "crates/tiler-windows/src/a.rs":
+      'pub fn f() { let a = "wtype"; let b = "dotool"; let c = "libei"; let d = "org.freedesktop.portal.RemoteDesktop"; }\n',
+  });
+  assert.equal(result.violations.length, 0);
+
+  const codeTokens = [...exact, ...family, "libei"];
+  const commented = [...codeTokens, "wtype", "dotool", "org.freedesktop.portal.RemoteDesktop"].flatMap((token) => [
+    `    // ${token}`,
+    `    /* ${token} */`,
+  ]);
+  const quoted = [...exact, ...family].map((token) => `    let _ = "${token}";`);
+  const nearMisses = [
+    ...[...exact, "libei"].flatMap((token) => [
+      `${token}Ex`,
+      `My${token}`,
+      `${token}$foo`,
+      `${token}é`,
+      `é${token}`,
+    ]),
+    ...family.flatMap((token) => [
+      `My${token}`,
+      `${token}$foo`,
+      `${token}é`,
+      `é${token}`,
+      `${token[0].toLowerCase()}${token.slice(1)}`,
+      token.replace(/^XTestFake/, "XTestFak"),
+    ]),
+    "XTestFakeKeyEvent\u{1D7CE}",
+    "\u{1D7CE}XTestFakeKeyEvent",
+    "ei_device\u{1D7CE}",
+    "\u{1D7CE}ei_device",
+  ];
+  result = auditFixture({
+    "crates/tiler-core/src/a.rs": [
+      "pub fn f() {",
+      ...commented,
+      ...quoted,
+      ...nearMisses.map((token) => `    ${token}();`),
+      "}",
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 0);
+
+  result = auditFixture({
+    "kwin/src/a.ts": [
+      'const a = "do not use libei";',
+      'const b = "libei is a library";',
+      'const c = "libei.so";',
+      'const d = "the org.freedesktop.portal.RemoteDesktop interface";',
+      'const e = "/opt/org.freedesktop.portal.RemoteDesktop";',
+      'const f = "do not use wtype";',
+      'const g = "wtypeish";',
+      'const h = "./wtype";',
+      'const i = "bin/dotool";',
+      'const j = "never run dotool here";',
+      'const k = `wtype${suffix}`;',
+      'const l = `org.freedesktop.portal.RemoteDesktop${suffix}`;',
+      'const m = "wtype=1";',
+      'const n = "dotool=enabled";',
+      'const o = "FOO=1 wtype=1";',
+      'const p = "FOO=1 BAR=2";',
+      'const q = `FOO=1 wtype${suffix}`;',
+      'const r = `wtype=1 ${suffix}`;',
+      'const s = `FOO=1 ${suffix}`;',
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 0);
+});
+
+test("J1 macOS synthetic-event tokens are blocked in method and associated forms without broadening allows", () => {
+  const snake = ["post_to_pid", "post_to_psn", "tap_post_event"];
+  const cSymbols = ["CGEventPostToPSN", "CGEventTapPostEvent", "AXUIElementPostKeyboardEvent"];
+  let result = auditFixture({
+    "crates/tiler-macos/src/a.rs":
+      "pub fn f() { event.post_to_pid(pid); event.post_to_psn(psn); tap.tap_post_event(event); }\n",
+  });
+  assert.deepEqual(patterns(result), [...snake].sort());
+
+  result = auditFixture({
+    "crates/tiler-macos/src/a.rs":
+      "pub fn f() { CGEvent::post_to_pid(event, pid); CGEvent::post_to_psn(event, psn); CGEventTap::tap_post_event(tap, event); }\n",
+  });
+  assert.deepEqual(patterns(result), [...snake].sort());
+
+  result = auditFixture({
+    "crates/tiler-macos/src/a.rs": `pub fn f() { ${cSymbols.join("; ")}(); }\n`,
+  });
+  assert.deepEqual(patterns(result), [...cSymbols].sort());
+
+  // No broadening: the existing posting and SLPS allows do not cover the
+  // new tokens even in their allowlisted files.
+  result = auditFixture({
+    "crates/tiler-macos/src/space_switch_edges.rs":
+      "pub fn f() { CGEvent::post(tap, None); event.post_to_pid(pid); }\n",
+  });
+  assert.deepEqual(patterns(result), ["post_to_pid"]);
+
+  result = auditFixture({
+    "crates/tiler-macos/src/ffi.rs":
+      'pub fn f() { let f = resolve("SLPSPostEventRecordTo"); event.post_to_pid(pid); }\n',
+  });
+  assert.deepEqual(patterns(result), ["post_to_pid"]);
+
+  for (const file of ["crates/tiler-core/src/a.rs", "crates/tiler-windows/src/a.rs", "kwin/src/a.ts"]) {
+    result = auditFixture({
+      [file]: "post_to_pid(); post_to_psn(); tap_post_event(); CGEventPostToPSN(); CGEventTapPostEvent(); AXUIElementPostKeyboardEvent();\n",
+    });
+    assert.equal(result.violations.length, 0, file);
+  }
+
+  const tokens = [...snake, ...cSymbols];
+  const commentedAndQuoted = tokens.flatMap((token) => [
+    `    // ${token}`,
+    `    /* ${token} */`,
+    `    let _ = "${token}";`,
+  ]);
+  const nearMisses = [
+    ...tokens.flatMap((token) => [
+      `${token}Ex`,
+      `${token}1`,
+      `My${token}`,
+      `${token}$foo`,
+      `${token}é`,
+      `é${token}`,
+      ...(token[0] >= "A" && token[0] <= "Z" ? [`${token[0].toLowerCase()}${token.slice(1)}`] : []),
+    ]),
+    "postToPid",
+    "post_to_pid\u{1D7CE}",
+    "\u{1D7CE}post_to_pid",
+    "CGEventPostToPSN\u{1D7CE}",
+    "\u{1D7CE}CGEventPostToPSN",
+  ];
+  result = auditFixture({
+    "crates/tiler-macos/src/a.rs": [
+      "pub fn f() {",
+      ...commentedAndQuoted,
+      ...nearMisses.map((token) => `    ${token}();`),
+      "}",
+      "",
+    ].join("\n"),
+  });
+  assert.equal(result.violations.length, 0);
+});
+
+test("J1 family baselines are keyed by the actual matched member", () => {
+  const winFile = "crates/tiler-windows/src/a.rs";
+  const winContent = "pub fn f() { NtQueryVirtualMemory(); }\n";
+  let result = auditFixture(
+    { [winFile]: winContent },
+    [entry("process-memory-injection", winFile, "NtQueryVirtualMemory", 1)],
+  );
+  assert.equal(result.ok, true);
+  assert.deepEqual(patterns(result), ["NtQueryVirtualMemory"]);
+
+  // Swapping in a different family member does not satisfy the baseline.
+  result = auditFixture(
+    { [winFile]: winContent },
+    [entry("process-memory-injection", winFile, "NtAllocateVirtualMemory", 1)],
+  );
+  assert.equal(result.ok, false);
+  assert.match(errorText(result), /new violation/);
+  assert.match(errorText(result), /stale baseline entry/);
+
+  // The wildcard label itself is not a baseline pattern.
+  assert.throws(
+    () =>
+      auditFixture(
+        { [winFile]: winContent },
+        [entry("process-memory-injection", winFile, "Nt*VirtualMemory", 1)],
+      ),
+    /not part of rule/,
+  );
+
+  result = auditFixture(
+    { [winFile]: `${winContent}pub fn g() { NtQueryVirtualMemory(); }\n` },
+    [entry("process-memory-injection", winFile, "NtQueryVirtualMemory", 1)],
+  );
+  assert.equal(result.ok, false);
+  assert.match(errorText(result), /new occurrence/);
+
+  const linuxFile = "crates/tiler-core/src/a.rs";
+  const linuxContent = "pub fn f() { XTestFakeKeyEvent(); }\n";
+  result = auditFixture(
+    { [linuxFile]: linuxContent },
+    [entry("linux-injection", linuxFile, "XTestFakeKeyEvent", 1)],
+  );
+  assert.equal(result.ok, true);
+  assert.deepEqual(patterns(result), ["XTestFakeKeyEvent"]);
+
+  assert.throws(
+    () => auditFixture({ [linuxFile]: linuxContent }, [entry("linux-injection", linuxFile, "XTestFake*", 1)]),
+    /not part of rule/,
+  );
+
+  result = auditFixture(
+    { [linuxFile]: linuxContent },
+    [entry("linux-injection", linuxFile, "XTestFakeButtonEvent", 1)],
+  );
+  assert.equal(result.ok, false);
+  assert.match(errorText(result), /new violation/);
+  assert.match(errorText(result), /stale baseline entry/);
+});
+
 test("standalone CLI documents usage and returns ratchet/strict exit codes", () => {
   const file = "crates/tiler-windows/src/winarrow/sys.rs";
   const one = `pub fn f() { crate::ffi::send_key_pair(0xE8); }\n`;

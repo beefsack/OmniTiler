@@ -98,6 +98,11 @@ function id(text, extra = {}) {
 // C/byte-string value (after NUL termination), an absolute-path basename, an
 // env assignment name, or the first word of a command for `command: true`
 // executable patterns. Near-words inside ordinary prose stay unmatched.
+// `literalOnly` skips code tokens; `exactLiteral` limits literal matching to
+// the exact string value. `wholeIdentifier` rejects a code token touching a
+// `$` or Unicode identifier continuation. A `family` regex matches a whole
+// code token; the matched token text is reported and baselined as the actual
+// pattern, never the wildcard label in `text`.
 export const RULES = [
   {
     id: "process-memory-injection",
@@ -125,7 +130,13 @@ export const RULES = [
       "LoadLibraryExW",
       "DetourAttach",
       "MH_CreateHook",
-    ].map((text) => id(text)),
+    ].map((text) => id(text)).concat(
+      ["NtOpenProcess", "ZwOpenProcess", "OpenThread", "SuspendThread", "ResumeThread", "RtlCreateUserThread"].map(
+        (text) => id(text, { wholeIdentifier: true }),
+      ),
+      // Family: reported and baselined by the actual matched token.
+      [{ text: "Nt*VirtualMemory", family: /^Nt[A-Za-z0-9_]*VirtualMemory$/ }],
+    ),
   },
   {
     id: "macos-injection",
@@ -153,13 +164,27 @@ export const RULES = [
       "ptrace",
       "process_vm_readv",
       "process_vm_writev",
-    ].map((text) => id(text)).concat([
-      id("/dev/uinput", { literal: true }),
-      id("uinput", { literal: true }),
-      id("ydotool", { literal: true, command: true }),
-      id("xdotool", { literal: true, command: true }),
-      id("LD_PRELOAD", { literal: true }),
-    ]),
+    ].map((text) => id(text)).concat(
+      ["ei_device", "zwp_virtual_keyboard", "zwlr_virtual_pointer"].map((text) =>
+        id(text, { wholeIdentifier: true }),
+      ),
+      // Family: reported and baselined by the actual matched token.
+      [{ text: "XTestFake*", family: /^XTestFake[A-Za-z0-9_]*$/ }],
+      [
+        id("/dev/uinput", { literal: true }),
+        id("uinput", { literal: true }),
+        id("ydotool", { literal: true, command: true }),
+        id("xdotool", { literal: true, command: true }),
+        id("LD_PRELOAD", { literal: true }),
+        // libei: exact code token plus the exact library-name string.
+        id("libei", { literal: true, exactLiteral: true, wholeIdentifier: true }),
+        // Portal name: only the exact literal, never a code token.
+        id("org.freedesktop.portal.RemoteDesktop", { literal: true, literalOnly: true, exactLiteral: true }),
+        // Executable names: literal forms only, never code identifiers.
+        id("wtype", { literal: true, command: true, literalOnly: true }),
+        id("dotool", { literal: true, command: true, literalOnly: true }),
+      ],
+    ),
   },
   {
     id: "windows-thread-attach",
@@ -252,6 +277,12 @@ export const RULES = [
       }),
       "CGEventPost",
       "CGEventPostToPid",
+      id("post_to_pid", { wholeIdentifier: true }),
+      id("post_to_psn", { wholeIdentifier: true }),
+      id("tap_post_event", { wholeIdentifier: true }),
+      id("CGEventPostToPSN", { wholeIdentifier: true }),
+      id("CGEventTapPostEvent", { wholeIdentifier: true }),
+      id("AXUIElementPostKeyboardEvent", { wholeIdentifier: true }),
       id("SLPSPostEventRecordTo", {
         literal: true,
         allow: ["crates/tiler-macos/src/ffi.rs"],
@@ -332,16 +363,34 @@ function stripCString(value) {
 }
 
 // A literal is an exact value, an absolute path basename, a command's first
-// word (only for executable patterns), or an env assignment name. This keeps
-// command strings and NUL-terminated C/byte strings visible without matching
-// near-words inside prose. A partial literal (an interpolated-template prefix)
+// executable word (only for executable patterns), or an env assignment
+// name (only for non-executable patterns). This keeps command strings and
+// NUL-terminated C/byte strings visible without matching near-words inside
+// prose. Before a command word, simple whitespace-delimited `NAME=value`
+// assignments are skipped (no shell/quote parsing); assignments alone never
+// prove a command. A partial literal (an interpolated-template prefix)
 // never proves an exact value, and its command word counts only when a
-// separator inside the prefix fixes that word; otherwise the substitution can
-// still extend it.
+// separator inside the prefix fixes that word; otherwise the substitution
+// can still extend it.
+// An `exactLiteral` pattern proves only the exact value above.
 function literalTokenMatches(value, pattern, partial = false) {
   const text = stripCString(decodeEscapes(value));
   if (!partial && text === pattern.text) return true;
+  if (pattern.exactLiteral) return false;
   if (pattern.text.includes("/")) return false;
+
+  if (pattern.command) {
+    const words = text.trimStart().split(/\s+/);
+    let index = 0;
+    while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index])) index += 1;
+    const command = words[index];
+    if (!command) return false;
+    // A partial prefix proves the command word only when a separator after
+    // it is already inside the prefix.
+    if (partial && index === words.length - 1) return false;
+    if (command.startsWith("/") && path.posix.basename(command) === pattern.text) return true;
+    return command === pattern.text;
+  }
 
   const command = text.trimStart().split(/\s+/, 1)[0];
   if (!command) return false;
@@ -350,11 +399,9 @@ function literalTokenMatches(value, pattern, partial = false) {
   if (partial) {
     const fixed = /^\s*(\S+)\s/.exec(text)?.[1];
     if (!fixed) return false;
-    if (fixed.startsWith("/") && path.posix.basename(fixed) === pattern.text) return true;
-    return pattern.command === true && fixed === pattern.text;
+    return fixed.startsWith("/") && path.posix.basename(fixed) === pattern.text;
   }
-  if (command.startsWith("/") && path.posix.basename(command) === pattern.text) return true;
-  return pattern.command === true && command === pattern.text;
+  return command.startsWith("/") && path.posix.basename(command) === pattern.text;
 }
 
 // Rust raw string opener at `i`: r"..." / r#"..."# / br"..." / cr"..."#.
@@ -1275,6 +1322,25 @@ function tokensOf(code) {
   }));
 }
 
+const IDENTIFIER_CONTINUATION = /[$_\p{ID_Continue}\u200C\u200D]/u;
+
+function isIdentifierContinuationAt(code, index) {
+  if (index < 0 || index >= code.length) return false;
+  return IDENTIFIER_CONTINUATION.test(String.fromCodePoint(code.codePointAt(index)));
+}
+
+// tokensOf is ASCII/`$` based, so a token can still touch a Unicode
+// identifier continuation; whole-identifier checks reject those neighbours.
+function hasWholeIdentifierBoundaries(code, start, end) {
+  let before = start - 1;
+  // A preceding astral character ends in a low surrogate; step to its start.
+  if (before >= 1) {
+    const unit = code.charCodeAt(before);
+    if (unit >= 0xdc00 && unit <= 0xdfff) before -= 1;
+  }
+  return !isIdentifierContinuationAt(code, before) && !isIdentifierContinuationAt(code, end);
+}
+
 function isCallToken(code, tokens, index) {
   const token = tokens[index];
   const next = skipWhitespace(code, token.end);
@@ -1638,10 +1704,9 @@ function patternRegex(pattern) {
   return new RegExp(`\\b${pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/::/g, "\\s*::\\s*")}\\b`, "g");
 }
 
-function findOccurrences(prepared, pattern, rulePatterns = [pattern]) {
+function findOccurrences(prepared, pattern, tokens, rulePatterns = [pattern]) {
   const { code, literals, rel } = prepared;
   if (pattern.custom) return [];
-  const tokens = tokensOf(code);
   const functionSpans = pattern.allow && pattern.allow.some((entry) => typeof entry !== "string" && entry.function)
     ? findFunctionSpans(code, tokens)
     : [];
@@ -1658,8 +1723,20 @@ function findOccurrences(prepared, pattern, rulePatterns = [pattern]) {
       if (isCallToken(code, tokens, i)) found.push({ start: token.start, end: token.end });
     }
   } else {
-    for (const token of tokens) {
-      if (token.text === pattern.text) found.push({ start: token.start, end: token.end });
+    if (!pattern.literalOnly) {
+      for (const token of tokens) {
+        const matched = pattern.family ? pattern.family.test(token.text) : token.text === pattern.text;
+        if (!matched) continue;
+        if (
+          (pattern.family || pattern.wholeIdentifier) &&
+          !hasWholeIdentifierBoundaries(code, token.start, token.end)
+        ) {
+          continue;
+        }
+        const occurrence = { start: token.start, end: token.end };
+        if (pattern.family) occurrence.pattern = token.text;
+        found.push(occurrence);
+      }
     }
     if (pattern.literal) {
       // One literal contributes only its most specific blocked token, so
@@ -1754,6 +1831,7 @@ export function scanRepository(root = REPO_ROOT) {
   for (const file of prepared) {
     if (excluded.has(file.rel)) continue;
     if (excludedPrefixes.some((prefix) => file.rel.startsWith(prefix))) continue;
+    const tokens = tokensOf(file.code);
     for (const rule of RULES) {
       const tree = trees.find((candidate) => file.rel === candidate.root || file.rel.startsWith(`${candidate.root}/`));
       if (!tree || !treeInScope(tree, rule.scope)) continue;
@@ -1771,10 +1849,10 @@ export function scanRepository(root = REPO_ROOT) {
       }
       for (const pattern of rule.patterns) {
         if (pattern.custom) continue;
-        for (const occurrence of findOccurrences(file, pattern, rule.patterns)) {
+        for (const occurrence of findOccurrences(file, pattern, tokens, rule.patterns)) {
           violations.push({
             rule: rule.id,
-            pattern: pattern.text,
+            pattern: occurrence.pattern ?? pattern.text,
             file: file.rel,
             line: lineOf(file.code, occurrence.start),
           });
@@ -1804,6 +1882,12 @@ function normalizeBaselineFile(value, origin) {
     throw new Error(`${origin}: entry.file must be repository-relative without '..'`);
   }
   return normalized;
+}
+
+// A family pattern is baselined by its actual matched member, never by the
+// wildcard label; the label itself does not match the family regex.
+function baselinePatternMatches(pattern, entryPattern) {
+  return pattern.family ? pattern.family.test(entryPattern) : pattern.text === entryPattern;
 }
 
 function loadBaseline(file) {
@@ -1842,7 +1926,7 @@ function loadBaseline(file) {
       throw new Error(`${origin}: unknown rule '${entry.rule}'`);
     }
     const rule = RULES_BY_ID.get(entry.rule);
-    if (typeof entry.pattern !== "string" || !rule.patterns.some((pattern) => pattern.text === entry.pattern)) {
+    if (typeof entry.pattern !== "string" || !rule.patterns.some((pattern) => baselinePatternMatches(pattern, entry.pattern))) {
       throw new Error(`${origin}: pattern '${entry.pattern}' is not part of rule '${entry.rule}'`);
     }
     if (!Number.isInteger(entry.count) || entry.count < 1) {

@@ -93,31 +93,36 @@ personal SKU identifiers, or session controls:
 
 ### 2.1 Part G1-A: Automated Static Symbol & API Guardrail in CI
 
-Add a fail-closed static guardrail test (modeled on
-[crates/tiler-core/tests/unsafe_guardrail.rs](../../crates/tiler-core/tests/unsafe_guardrail.rs):
-strip comments and string literals, scan production source trees, fail on any
-unallowlisted symbol hit) running in CI on every PR across all four OSes.
+The static guardrail masks comments and literal text before matching whole
+code tokens, and checks decoded string values separately for rules that name
+runtime strings. CI runs the shrinking ratchet on pushes and pull requests:
+unlisted, increased, or stale baseline entries fail. `--strict` requires zero
+findings. The scan is lexical; it does not prove runtime behavior.
 
-**Scanned production trees** (test-only files `*_tests.rs` and `#[cfg(test)]`
-blocks excluded; `crates/tiler-macos-harness/` excluded after `D3.4`;
-`crates/tiler-windows/src/{ffi/cloak.rs,winarrow}` deleted in `D4.3`):
-- Rust: `crates/tiler-core/src`, `crates/tiler-protocol/src`, `crates/tiler-broker/src`, `crates/tiler-log/src`, `crates/tiler-settings/src`, `crates/tiler-settings-ui/src`, `crates/omnitiler/src`, `crates/tiler-windows/src`, `crates/tiler-macos/src` (`crates/tiler-macos-harness/` declares `role = "fixture"` after `D3.4`).
+**Scanned production trees**:
+- Rust: `src/` in Cargo workspace members with the product role (the default).
+  Fixture and release-tool members, non-members such as
+  `crates/tiler-macos-harness/`, and Rust test-only files and items are excluded.
 - C++/TS/JS: `kwin/native-effect/`, `kwin/src/`, `gnome/src/`.
 
 **Exact Static Blocklist & Narrow Allowlist**:
 
 | Category | Blocked Symbols / APIs / Patterns | Scope | Narrow Allowlist (Only Permitted Sites) |
 | --- | --- | --- | --- |
-| **Process memory & code injection** | `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, `PROCESS_ALL_ACCESS`, `PROCESS_CREATE_THREAD`, `ReadProcessMemory`, `WriteProcessMemory`, `VirtualAllocEx`, `VirtualProtectEx`, `CreateRemoteThread`, `CreateRemoteThreadEx`, `NtCreateThreadEx`, `NtOpenProcess`, `ZwOpenProcess`, `NtReadVirtualMemory`, `NtWriteVirtualMemory`, `NtAllocateVirtualMemory`, `NtProtectVirtualMemory`, `OpenThread`, `SuspendThread`, `ResumeThread`, `RtlCreateUserThread`, `QueueUserAPC`, `SetThreadContext`, `LoadLibraryA`, `LoadLibraryW`, `LoadLibraryEx`, `DetourAttach`, `MH_CreateHook` | All Rust + C++ | **NONE (0 allowed)** |
+| **Process memory & code injection** | `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, `PROCESS_ALL_ACCESS`, `PROCESS_CREATE_THREAD`, `ReadProcessMemory`, `WriteProcessMemory`, `VirtualAllocEx`, `VirtualProtectEx`, `CreateRemoteThread`, `CreateRemoteThreadEx`, `NtCreateThreadEx`, `NtOpenProcess`, `ZwOpenProcess`, `Nt*VirtualMemory` (code token: `Nt`, zero or more `[A-Za-z0-9_]`, then `VirtualMemory` at the end), `OpenThread`, `SuspendThread`, `ResumeThread`, `RtlCreateUserThread`, `QueueUserAPC`, `SetThreadContext`, `LoadLibraryA`, `LoadLibraryW`, `LoadLibraryEx`, `LoadLibraryExA`, `LoadLibraryExW`, `DetourAttach`, `MH_CreateHook` | All Rust + C++ | **NONE (0 allowed)** |
 | **macOS injection & debugger APIs** | `task_for_pid`, `mach_vm_read`, `mach_vm_write`, `mach_vm_allocate`, `mach_vm_protect`, `thread_create_running`, `ptrace`, `DYLD_INSERT_LIBRARIES`, `NSAppleScript`, `osascript` | `tiler-macos` + all | **NONE (0 allowed)** |
-| **Linux injection & synthetic input** | `ptrace`, `process_vm_readv`, `process_vm_writev`, `/dev/uinput`, `uinput`, `ydotool`, `xdotool`, `wtype`, `dotool`, `XTestFakeKeyEvent`, `XTestFakeButtonEvent`, `XTestFakeMotionEvent`, `libei`, `ei_device`, `zwp_virtual_keyboard`, `zwlr_virtual_pointer`, `org.freedesktop.portal.RemoteDesktop`, `LD_PRELOAD` | `omnitiler`, `tiler-broker`, `kwin/`, `gnome/` | **NONE (0 allowed)** in production binaries/scripts (`ydotool` is live-test harness only) |
+| **Linux injection & synthetic input** | `ptrace`, `process_vm_readv`, `process_vm_writev`, `/dev/uinput`, `uinput`, `ydotool`, `xdotool`, `wtype` and `dotool` (executable literals), `XTestFake*` (code token: `XTestFake` plus zero or more `[A-Za-z0-9_]`), `libei` (code token or exact library-name literal), `ei_device`, `zwp_virtual_keyboard`, `zwlr_virtual_pointer`, `org.freedesktop.portal.RemoteDesktop` (exact string value), `LD_PRELOAD` | All scanned trees except the Windows and macOS platform roots | **NONE (0 allowed)** in production binaries/scripts (`ydotool` is live-test harness only) |
 | **Thread attach & DLL-injecting hooks** | `AttachThreadInput`, `WH_CALLWNDPROC`, `WH_CALLWNDPROCRET`, `WH_GETMESSAGE`, `WH_CBT`, `WH_SHELL`, `WINEVENT_INCONTEXT` | `tiler-windows` | **NONE (0 allowed)** (`AttachThreadInput` deleted from `ffi/window.rs:71` in `D4.3`; `SetWinEventHook` uses `WINEVENT_OUTOFCONTEXT` only) |
 | **Low-level Win32 hook install** | `SetWindowsHookExW`, `SetWindowsHookExA` | `tiler-windows` | `crates/tiler-windows/src/ffi/llhook.rs` ONLY (`WH_KEYBOARD_LL` only; `SetWindowsHookExA` forbidden) |
 | **Private COM cloaking & DWM writes** | `IVirtualDesktopManagerInternal`, `IApplicationViewCollection`, `IApplicationView`, `SetCloak`, `DwmSetWindowAttribute` | `tiler-windows` | **NONE (0 allowed)** (`ffi/cloak.rs` deleted in `D4.3`; all `DwmSetWindowAttribute` calls rejected per `docs/decisions/gaming.md:18`; read-only `DwmGetWindowAttribute(DWMWA_CLOAKED)` stays allowed) |
 | **Windows synthetic input (`D4.1`)** | `SendInput`, `keybd_event`, `mouse_event` | `tiler-windows` | `SendInput` in `crates/tiler-windows/src/ffi/input.rs` ONLY, called strictly from `snapkey` `0xE8` Win-up release mask after an explicitly consumed `Win` chord (`keybd_event`/`mouse_event` forbidden; `prime_foreground_key` eliminated with zero synthetic retry on `SetForegroundWindow` failure per User 2026-12-04; test mouse helper gated `#[cfg(test)]`) |
 | **Windows process handles** | `OpenProcess`, `PROCESS_SYNCHRONIZE`, `PROCESS_TERMINATE` | `tiler-windows` | `OpenProcess` only in `crates/tiler-windows/src/ffi/process.rs`; foreign opens strictly `PROCESS_QUERY_LIMITED_INFORMATION`. `PROCESS_SYNCHRONIZE` and `PROCESS_TERMINATE` only in constant `OpenProcess` arguments in `open_own_lifecycle`, after verifying the same executable, same user SID, same session, medium integrity, and exact creation key on a query-limited handle held across the privileged open. |
-| **macOS synthetic events & focus** | `CGEvent::post`, `CGEvent::post_to_pid`, `CGEvent::post_to_psn`, `CGEvent::tap_post_event`, `CGEventPost`, `CGEventPostToPid`, `CGEventPostToPSN`, `CGEventTapPostEvent`, `AXUIElementPostKeyboardEvent`, `SLPSPostEventRecordTo` | `tiler-macos` | `CGEvent::post` in `crates/tiler-macos/src/space_switch_edges.rs` ONLY (Dock Space swipe & drag-transfer fallback per `docs/decisions/gaming.md`); `SLPSPostEventRecordTo` narrowed to its dedicated focus-raise wrapper once `D3.4` splits `ffi/`; all other postings forbidden |
+| **macOS synthetic events & focus** | `CGEvent::post`, code tokens `post_to_pid`, `post_to_psn`, `tap_post_event` (method or associated syntax), `CGEventPost`, `CGEventPostToPid`, `CGEventPostToPSN`, `CGEventTapPostEvent`, `AXUIElementPostKeyboardEvent`, `SLPSPostEventRecordTo` | `tiler-macos` | `CGEvent::post` in `crates/tiler-macos/src/space_switch_edges.rs` ONLY (Dock Space swipe & drag-transfer fallback per `docs/decisions/gaming.md`); `SLPSPostEventRecordTo` currently allowed in `crates/tiler-macos/src/ffi.rs`, to be narrowed to the dedicated focus-raise wrapper when `D3.4` splits `ffi/`; all other postings forbidden |
 | **GNOME direct-scanout killer** | `disable_unredirect_for_display`, `disable_unredirect` | `gnome/src/` | **NONE (0 allowed)** |
+
+Executable literals match the command word or an absolute path's basename,
+including after simple `NAME=value` assignments. An assignment name alone
+does not name an executable.
 
 ### 2.2 Part G1-B: Dynamic Runtime Anti-Cheat Verification (30 s Game + 1000 Hz Sweep)
 
