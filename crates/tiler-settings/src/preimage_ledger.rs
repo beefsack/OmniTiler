@@ -1352,10 +1352,12 @@ mod tests {
         );
     }
 
+    // Directory sync is a no-op off Unix (`sync_directory`), so an
+    // un-syncable parent can only be constructed on Unix.
+    #[cfg(unix)]
     #[test]
-    fn unsynced_ledger_is_fenced_until_directory_resync_succeeds() {
+    fn unsynced_ledger_with_unsyncable_parent_stays_fenced() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = ledger_path(&dir);
 
         // Fenced with an un-syncable parent (does not exist): mutators
         // refuse and mutate nothing.
@@ -1370,6 +1372,12 @@ mod tests {
         assert!(matches!(error, PreimageLedgerError::Io { .. }));
         assert!(fenced.entries().is_empty());
         assert!(fenced.unsynced, "still fenced after failed resync");
+    }
+
+    #[test]
+    fn unsynced_ledger_unfences_once_directory_resync_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = ledger_path(&dir);
 
         // Fencing clears once a directory sync succeeds (the tempdir
         // exists, so syncing it succeeds), and work proceeds normally.
