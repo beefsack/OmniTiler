@@ -96,6 +96,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-11: User decision: ratify the [D1.1 W4 neutral shell classification amendment](porting/world-contract.md#neutral-classification-vocabulary-and-applicability) and the [J1 Wayland/libei prefix families](decisions/gaming.md#pre-01-gaming-verification-thresholds-and-tooling).
 - 2026-12-11: User decision: KDE tray snapshot validity is event-driven, with no heartbeat or elapsed expiry; the tray shows last authenticated state, not a continuous script-health guarantee ([Settings](decisions/settings.md#tray-ownership-and-status)).
 - 2026-12-11: User decision: ratify [Settings control-plane v1](porting/settings-control-plane.md) (S1): bounded typed JSON lines on Windows/macOS and named Linux D-Bus methods, with existing diagnostics signatures unchanged and no Linux `NotifySettingsChanged`.
+- 2026-12-11: User decision: ratify [S3 per-app rules](decisions/settings.md#unified-settings-app-and-save-model) ([REQ-FLT-15](spec/functional-spec.md#floating)): exact slash-first executable basenames, the optional v4 [`appRules` settings leaf](porting/world-contract.md#settings-values) with sanitized diagnostics, and the live-only rule-only sticky exception.
 
 ## Tentative decisions
 
