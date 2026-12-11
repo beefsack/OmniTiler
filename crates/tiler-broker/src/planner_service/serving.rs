@@ -2,6 +2,8 @@
 //! service lifetime.
 
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use tiler_log::panic_hook::{PanicRole, set_current_thread_role};
 use zbus::blocking::{Connection, MessageIterator};
@@ -471,6 +473,23 @@ pub(super) fn publish_serving_endpoint_inner(
         connection
             .object_server()
             .at(OBJECT, ServingEndpoint { endpoint })?;
+        // `at` only spawns the object-server dispatch task; that task
+        // registers its match channel asynchronously (`add_match` inserts
+        // the channel sender into the socket reader's sender map). A method
+        // call arriving before registration is never broadcast to the
+        // dispatch stream, so its caller would wait forever. Proving our
+        // own Ping is answered (bounded; see `await_dispatch_live`) shows
+        // the dispatch channel is registered before publication completes
+        // and before the planner name is requested below. (zbus's builder
+        // started-event synchronizes the same way for `serve_at` users;
+        // the post-build `object_server()` path has no equivalent.) No
+        // unique name means no proof is possible: fail closed.
+        let Some(our_unique) = connection.unique_name() else {
+            return Err(zbus::Error::Failure(
+                "serving connection has no unique name; dispatch readiness cannot be proven".into(),
+            ));
+        };
+        await_dispatch_live(connection, &auth, our_unique.as_str())?;
         // DoNotQueue is preserved: another live planner is a startup failure,
         // never a name acquisition deferred behind it.
         request_planner_name(connection)?;
@@ -601,6 +620,85 @@ pub(super) fn run_serving_receive_loop(
     log.broker_fault(BrokerFault::ReceiveEnded);
     auth.close();
     Err(owner_monitor_ended_error())
+}
+
+/// Overall bound for proving dispatch readiness during publication.
+///
+/// The deadline protects startup, not serving: if the dispatch task
+/// never registers its channel (a wedged executor, or a connection that
+/// breaks without surfacing an error), publication must fail closed
+/// through the caller's observer shutdown instead of blocking the
+/// publisher forever. It is far above legitimate registration latency
+/// (task scheduling plus at most a few Ping round trips, normally
+/// milliseconds), and far below any caller-facing timeout, so a wedge
+/// surfaces as a startup failure rather than a hang. Expiry is an error,
+/// never a silent pass: readiness is either proven by a reply or
+/// publication does not happen.
+const DISPATCH_READY_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long one readiness Ping attempt waits for its reply before the
+/// attempt is dropped (cancelling its pending-call registration) and a
+/// fresh Ping is sent. A Ping sent before registration is skipped by
+/// the dispatch stream and its serial will never be answered, so
+/// retrying promptly matters more than waiting on any single attempt;
+/// once registered, the next Ping is answered within milliseconds.
+const DISPATCH_READY_ATTEMPT: Duration = Duration::from_millis(250);
+
+/// Prove the object-server dispatch channel is registered by pinging
+/// ourselves until a Ping is answered, bounded by
+/// [`DISPATCH_READY_DEADLINE`]. Aborts fail-closed if the terminal
+/// barrier closes or the connection drops while waiting. Dispatch
+/// generates replies only once its channel is registered, so a reply
+/// is positive proof; every other outcome (deadline, closed barrier or
+/// connection, call error) is an error and publication fails.
+fn await_dispatch_live(
+    connection: &Connection,
+    auth: &ServingAuth,
+    our_unique: &str,
+) -> zbus::Result<()> {
+    async_io::block_on(async {
+        let mut deadline = Box::pin(async_io::Timer::after(DISPATCH_READY_DEADLINE));
+        loop {
+            if auth.is_closed() || connection.is_closed() {
+                return Err(serving_connection_lost_error());
+            }
+            let mut ping = Box::pin(connection.inner().call_method(
+                Some(our_unique),
+                "/",
+                Some("org.freedesktop.DBus.Peer"),
+                "Ping",
+                &(),
+            ));
+            let mut attempt = Box::pin(async_io::Timer::after(DISPATCH_READY_ATTEMPT));
+            enum Outcome {
+                Replied(zbus::Result<zbus::message::Message>),
+                Retry,
+                Expired,
+            }
+            let outcome = std::future::poll_fn(|cx| match ping.as_mut().poll(cx) {
+                Poll::Ready(reply) => Poll::Ready(Outcome::Replied(reply)),
+                Poll::Pending => {
+                    if deadline.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Outcome::Expired);
+                    }
+                    match attempt.as_mut().poll(cx) {
+                        Poll::Ready(_) => Poll::Ready(Outcome::Retry),
+                        Poll::Pending => Poll::Pending,
+                    }
+                }
+            })
+            .await;
+            match outcome {
+                Outcome::Replied(reply) => return reply.map(|_| ()),
+                Outcome::Retry => {}
+                Outcome::Expired => {
+                    return Err(zbus::Error::Failure(
+                        "object-server dispatch did not become ready before the deadline".into(),
+                    ));
+                }
+            }
+        }
+    })
 }
 
 fn serve(endpoint: PlannerEndpoint) -> zbus::Result<()> {
