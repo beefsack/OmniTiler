@@ -425,6 +425,12 @@ run --compact --wait-ms 3000 --expect '{"a":{"size_px":[800,600]}}' \
   `size_px`, `position_outer_px`, `mode`, `visible`, `focused`,
   `scale_factor`, `logical_size_px`. Unknown/null never matches. Unsupported
   readbacks can therefore reach the deadline even after an accepted setter.
+- On Wayland, fullscreen and maximized come from compositor configures.
+  With neither state set, `observed.mode` is `windowed` only while the window
+  has keyboard focus. Without focus it is `null`: Wayland cannot tell the
+  fixture whether the window is in the background or minimized. In that
+  case `--expect '{"a":{"mode":"windowed"}}'` waits for a matching observation
+  or times out; an accepted setter is not a match.
 - `--wait-ms` and `--expect` are required together. A positive caller-chosen
   deadline bounds the whole socket exchange: hosts can clamp/ignore requests
   or withhold state, so scripts must not hang. No fixed sleep or read polling:

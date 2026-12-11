@@ -999,20 +999,25 @@ fn apply_mode(
     outcomes: &mut Vec<FieldOutcome>,
     unsupported: &mut Vec<String>,
 ) {
-    // Restoring from minimized means explicitly un-minimizing first: no
-    // caller before this change ever called `set_minimized(false)`, so a
-    // minimized window could never come back on supporting backends.
+    // Restorable backends need an explicit unminimize. Wayland has no such
+    // request; leave fullscreen before clearing maximize, since maximize
+    // requests while fullscreen need not take effect.
+    let unminimize = |window: &Window| {
+        if caps.restore_from_minimize {
+            window.set_minimized(false);
+        }
+    };
     match mode {
         WindowMode::Windowed => {
             window.set_fullscreen(None);
             window.set_maximized(false);
-            window.set_minimized(false);
+            unminimize(window);
             outcomes.push(FieldOutcome::accepted("mode"));
         }
         WindowMode::Maximized => {
             window.set_fullscreen(None);
             window.set_maximized(true);
-            window.set_minimized(false);
+            unminimize(window);
             outcomes.push(FieldOutcome::accepted("mode"));
         }
         WindowMode::Minimized => {
@@ -1020,7 +1025,7 @@ fn apply_mode(
             outcomes.push(FieldOutcome::accepted("mode"));
         }
         WindowMode::BorderlessFullscreen => {
-            window.set_minimized(false);
+            unminimize(window);
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
             outcomes.push(FieldOutcome::accepted("mode"));
         }
@@ -1040,7 +1045,7 @@ fn apply_mode(
                 .or_else(|| window.primary_monitor());
             match monitor.and_then(|m| m.video_modes().next()) {
                 Some(video_mode) => {
-                    window.set_minimized(false);
+                    unminimize(window);
                     window.set_fullscreen(Some(Fullscreen::Exclusive(video_mode)));
                     outcomes.push(FieldOutcome::accepted("mode"));
                 }
@@ -1078,6 +1083,25 @@ fn mode_from_zoom_state(
     }
 }
 
+/// Wayland mode where the minimized bit is unknowable.
+///
+/// xdg-shell has no minimized query and winit `is_minimized` always
+/// returns `None` there. A maximized configure stands alone. Positive
+/// keyboard focus (`wl_keyboard` enter on this backend) proves the
+/// window is not minimized, so with no fullscreen and no maximized
+/// configure it is windowed; no focus cannot distinguish a background
+/// window from a minimized one, so the mode stays unknown.
+fn mode_from_wayland_state(maximized: bool, focused: bool) -> Option<WindowMode> {
+    if maximized {
+        return Some(WindowMode::Maximized);
+    }
+    if focused {
+        Some(WindowMode::Windowed)
+    } else {
+        None
+    }
+}
+
 /// Read back only what the host offers, never the request echoed.
 ///
 /// Focus comes from the real `has_focus` readback on every backend, so
@@ -1098,6 +1122,9 @@ fn read_observed(window: &Window, backend: &str) -> Observed {
     let size = window.inner_size();
     let scale = window.scale_factor();
     let position = window.outer_position().ok().map(|p| [p.x, p.y]);
+    // Sampled once: the same read backs both `observed.focused` and, on
+    // Wayland only, the windowed inference in `mode_from_wayland_state`.
+    let focused = window.has_focus();
     // Verified in winit 0.30.13 source: Wayland `fullscreen()` reads
     // `last_configure.is_fullscreen()` (platform_impl/linux/wayland/
     // window/mod.rs), while X11 `fullscreen()` returns
@@ -1112,6 +1139,7 @@ fn read_observed(window: &Window, backend: &str) -> Observed {
             Some(WindowMode::ExclusiveFullscreen)
         }
         Some(_) => None,
+        None if compositor_fullscreen => mode_from_wayland_state(window.is_maximized(), focused),
         None => {
             // macOS `is_maximized` calls `is_zoomed`, which temporarily
             // sets Titled|Resizable and restores the mask for borderless
@@ -1134,7 +1162,7 @@ fn read_observed(window: &Window, backend: &str) -> Observed {
         visible: window.is_visible(),
         scale_factor: Some(scale),
         logical_size_px: Some(logical_size_for([size.width, size.height], scale)),
-        focused: Some(window.has_focus()),
+        focused: Some(focused),
     }
 }
 
@@ -1440,6 +1468,27 @@ mod tests {
         assert_eq!(mode_from_zoom_state(false, false, Some(false)), None);
         assert_eq!(mode_from_zoom_state(false, false, None), None);
         assert_eq!(mode_from_zoom_state(false, true, Some(false)), None);
+    }
+
+    #[test]
+    fn wayland_mode_uses_positive_focus_for_windowed_only() {
+        // Focused, neither maximized nor fullscreen configure: windowed.
+        assert_eq!(
+            mode_from_wayland_state(false, true),
+            Some(WindowMode::Windowed)
+        );
+        // Unfocused: background and minimized are indistinguishable on
+        // Wayland, so the mode stays unknown, never windowed.
+        assert_eq!(mode_from_wayland_state(false, false), None);
+        // A verified maximized configure reports regardless of focus.
+        assert_eq!(
+            mode_from_wayland_state(true, false),
+            Some(WindowMode::Maximized)
+        );
+        assert_eq!(
+            mode_from_wayland_state(true, true),
+            Some(WindowMode::Maximized)
+        );
     }
 
     #[test]
