@@ -80,6 +80,8 @@ pub(crate) mod world_selection;
 pub(crate) mod world_sends;
 pub(crate) mod world_settle;
 pub(crate) mod world_settlement_state;
+pub(crate) mod world_stage_capture;
+#[cfg(any(test, feature = "test-support"))]
 pub mod world_stage_v4;
 pub(crate) mod world_staged;
 pub(crate) mod world_state;

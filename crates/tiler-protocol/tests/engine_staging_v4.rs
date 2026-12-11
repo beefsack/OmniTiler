@@ -119,7 +119,6 @@ fn assert_conserved(id: &str, report: &WorldReportV4, census: &StagedV4Census) {
         census.renderer_input, report.renderer_input,
         "{id} renderer_input"
     );
-    assert_eq!(census.echoes, 0, "{id} echoes");
     // Counting pre-resolution held diagnostics is sound for this corpus:
     // the engine is fresh (no retained home, empty prior homing), so an
     // output-less held row keeps `None`, and the decoder only emits a held
@@ -667,7 +666,6 @@ fn v4_staging_covers_capability_context_scenarios() {
                                     "held_attempts"
                                 );
                                 assert_eq!(census.closes, decoded.report.closed.len(), "closes");
-                                assert_eq!(census.echoes, 0, "echoes");
                                 assert_eq!(census.diagnostics.len(), 1);
                                 assert_eq!(census.diagnostics[0].row, RowDiagnosticLane::Window);
                                 assert_eq!(census.diagnostics[0].id.as_deref(), Some("win-a"));

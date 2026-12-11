@@ -1,0 +1,493 @@
+//! Held lifetime rows and workspace/output planning for `super`
+//! publication.
+//!
+//! Split from [`crate::world_publish`]: explicit lifetime/hold rows for
+//! held scopes, planner-owned logical workspace rows, output views, and
+//! the cross-output migration placement helper they share.
+
+use crate::world_transaction::WorldTransaction;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::directional::{OutputId, WindowId, WorkspaceId};
+use crate::geometry::Rect;
+use crate::session::DomainKey;
+use crate::world_report::{
+    HoldReason, OutputDesire, ScopeAuthority, ScopeStatus, TilingMode, TransferKind, WindowDesire,
+    WorkspaceDesire, workspace_authority_scope,
+};
+
+impl WorldTransaction<'_> {
+    /// Retained lifetime rows for a held scope: tiled windows, exceptions,
+    /// and minimized slots homed on `key`, each with narrow holds. Skips
+    /// live lifetimes (they carry their own rows) and already-emitted ids,
+    /// so every window keeps exactly one homing. Tiles emit before exceptions
+    /// before slots, each in window-id order, with every home derived from
+    /// `key`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_held_lifetimes(
+        &self,
+        born_paused: bool,
+        key: &DomainKey,
+        reason: HoldReason,
+        live: &BTreeSet<String>,
+        emitted: &mut BTreeSet<String>,
+        windows: &mut Vec<WindowDesire>,
+    ) {
+        let layout = self.world.layout();
+        for window in layout.tiled_windows(key) {
+            // Exclusions never ride held rows: no slot, no control, even
+            // when the surrounding scope holds for another lifetime.
+            if self.is_excluded_window(window) {
+                continue;
+            }
+            if live.contains(&window.0) || !emitted.insert(window.0.clone()) {
+                continue;
+            }
+            windows.push(WindowDesire {
+                lifetime: window.clone(),
+                output: key.output.clone(),
+                workspace: key.workspace.0.clone(),
+                allocation: None,
+                effective_frame: None,
+                frame_authority: ScopeAuthority::Hold(reason),
+                membership_authority: ScopeAuthority::Hold(reason),
+                frame_operation: None,
+                floating: false,
+                float_origin: None,
+                command_seq: None,
+                visibility: None,
+                visibility_authority: ScopeAuthority::Untouched,
+                state: Vec::new(),
+            });
+            if let Some(desire) = windows.last_mut() {
+                self.decorate_automatic_clear_target(
+                    desire,
+                    crate::world_maximize::AutomaticClearRoute::HeldBorn { born_paused },
+                );
+            }
+        }
+        for window in layout.exception_windows(key) {
+            if self.is_excluded_window(window) {
+                continue;
+            }
+            if live.contains(&window.0) || !emitted.insert(window.0.clone()) {
+                continue;
+            }
+            windows.push(WindowDesire {
+                lifetime: window.clone(),
+                output: key.output.clone(),
+                workspace: key.workspace.0.clone(),
+                allocation: None,
+                effective_frame: None,
+                frame_authority: ScopeAuthority::Hold(reason),
+                membership_authority: ScopeAuthority::Hold(reason),
+                frame_operation: None,
+                floating: false,
+                float_origin: None,
+                command_seq: None,
+                visibility: None,
+                visibility_authority: ScopeAuthority::Untouched,
+                state: Vec::new(),
+            });
+            if let Some(desire) = windows.last_mut() {
+                self.decorate_automatic_clear_target(
+                    desire,
+                    crate::world_maximize::AutomaticClearRoute::HeldBorn { born_paused },
+                );
+            }
+        }
+        for window in layout.minimized_windows(key) {
+            if self.is_excluded_window(window) {
+                continue;
+            }
+            if live.contains(&window.0) || !emitted.insert(window.0.clone()) {
+                continue;
+            }
+            windows.push(WindowDesire {
+                lifetime: window.clone(),
+                output: key.output.clone(),
+                workspace: key.workspace.0.clone(),
+                allocation: None,
+                effective_frame: None,
+                frame_authority: ScopeAuthority::Hold(HoldReason::Minimized),
+                membership_authority: ScopeAuthority::Hold(reason),
+                frame_operation: None,
+                floating: false,
+                float_origin: None,
+                command_seq: None,
+                visibility: None,
+                visibility_authority: ScopeAuthority::Untouched,
+                state: Vec::new(),
+            });
+        }
+    }
+
+    /// Retained tiling mode for one logical workspace: absent means tiled.
+    /// Seeding keeps every ringed id present, so absence here is only a
+    /// backstop. Set through the planner-owned tiling command or the
+    /// saved-default seed; the adapter never decides.
+    pub(crate) fn workspace_tiling_mode(&self, output: &OutputId, workspace: &str) -> TilingMode {
+        self.world
+            .workspace
+            .tiling
+            .get(&DomainKey {
+                output: output.clone(),
+                workspace: WorkspaceId(workspace.to_owned()),
+            })
+            .copied()
+            .unwrap_or(TilingMode::Tiled)
+    }
+
+    /// Planner-owned logical workspace rows: every retained ring id gets
+    /// one row in ring order with scope, order, and tiling mode. Rings
+    /// already converged (bootstrap, lifecycle, displacement, commands),
+    /// so rows publish the retained set directly. A ring row reads
+    /// `existence:false` only when the global native-retirement set names
+    /// it (completely empty everywhere, unprotected, above the floor):
+    /// eligibility only, the adapter re-enumerates before deleting.
+    /// Locally retired natives publish after the ring rows as native-only
+    /// retirement intents: one `existence:false` row per tombstone pair
+    /// reusing the removed logical id plus its native binding, derived
+    /// from tombstone state only and never counted as a live
+    /// ring/spare/occupancy row. The adapter re-enumerates occupants,
+    /// visibility and its own floor before deleting; omission alone never
+    /// removes. Incomplete screens hold their rows without authorizing
+    /// writes.
+    pub(crate) fn plan_workspaces(&mut self, scopes: &[ScopeStatus]) -> Vec<WorkspaceDesire> {
+        let mut outputs: Vec<String> = self.world.workspace.mapping.keys().cloned().collect();
+        outputs.sort();
+        let staged = self.world.staged.clone();
+        let slots = self.connection.shared_roster_slots();
+        let doomed = if slots {
+            BTreeSet::new()
+        } else {
+            self.retirement_deletion_set()
+        };
+        let mut rows = Vec::new();
+        for output in outputs {
+            // A static primary-only secondary's one workspace is the
+            // static surface: it is never removal-eligible and no
+            // secondary native delete is authorized.
+            let static_output = self.primary_only_static_output(&output);
+            let ring = if let Some(plan) = self.world.settlement.shared_roster.plan() {
+                plan.projections.get(&OutputId(output.clone()))
+            } else if slots && self.shared_slot_transition_unproved() {
+                self.world
+                    .settlement
+                    .shared_roster
+                    .settled_ring(&OutputId(output.clone()))
+            } else {
+                self.world.workspace.mapping.get(&output)
+            };
+            let Some(ring) = ring else { continue };
+            let marked = self.trailing_marked_id(&output);
+            let held = !staged
+                .screens
+                .iter()
+                .any(|screen| screen.output.0 == output && screen.complete);
+            for (index, id) in ring.iter().enumerate() {
+                let native_binding = if slots {
+                    self.shared_desired_binding(&output, id)
+                } else if self.connection.host_owned_workspace_domains() {
+                    self.native_binding_for(&output, id)
+                } else {
+                    None
+                };
+                // An incompatible fresh shared projection holds its
+                // workspace rows through the existing Unreadable lane;
+                // ordinary incomplete screens keep IncompleteInventory.
+                // Capability-named note: ambiguous creations hold as
+                // AmbiguousCreation (producer) and never blind-recreate.
+                let hold = if held {
+                    Some(HoldReason::IncompleteInventory)
+                } else if self.native_order_conflict() {
+                    Some(HoldReason::Unreadable)
+                } else if self.creation_hold_for(&output, id) {
+                    Some(HoldReason::AmbiguousCreation)
+                } else {
+                    None
+                };
+                rows.push(WorkspaceDesire {
+                    id: id.clone(),
+                    output: OutputId(output.clone()),
+                    native_binding,
+                    scope: if scopes.iter().any(|scope| {
+                        scope.scope
+                            == crate::world_report::AuthorityScope::Output(OutputId(output.clone()))
+                    }) {
+                        crate::world_report::AuthorityScope::Output(OutputId(output.clone()))
+                    } else {
+                        workspace_authority_scope(&OutputId(output.clone()), id)
+                    },
+                    order: index,
+                    tiling_mode: self.workspace_tiling_mode(&OutputId(output.clone()), id),
+                    existence: static_output || !doomed.contains(&(output.clone(), id.clone())),
+                    hold,
+                    trailing: marked.as_deref() == Some(id.as_str()),
+                });
+            }
+        }
+        // Native-only retirement intents: one `existence:false` row per
+        // locally retired `(output, native)` pair, reusing the removed
+        // logical id as correlation plus its native binding. Derived from
+        // tombstone state only: never live mapping/ring/spare/occupancy.
+        // No new wire field: the adapter re-enumerates occupants,
+        // visibility and its own floor before deleting, and omission alone
+        // never removes.
+        if self.connection.host_owned_workspace_domains()
+            && !slots
+            && !self.scratch.primary_only_role_changed
+        {
+            let mut per_output_index: BTreeMap<String, usize> = BTreeMap::new();
+            let retired: Vec<((String, String), String)> = self
+                .world
+                .settlement
+                .retired_natives
+                .iter()
+                .map(|((output, native), logical)| {
+                    ((output.clone(), native.clone()), logical.clone())
+                })
+                .collect();
+            for ((output, native), logical) in retired {
+                if self.primary_only_static_output(&output) {
+                    // No secondary native delete is authorized under a
+                    // primary-only selector.
+                    continue;
+                }
+                if self
+                    .world
+                    .workspace
+                    .mapping
+                    .get(&output)
+                    .is_some_and(|ring| ring.contains(&logical))
+                {
+                    continue;
+                }
+                let ring_len = self
+                    .world
+                    .workspace
+                    .mapping
+                    .get(&output)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let slot = per_output_index.entry(output.clone()).or_insert(0);
+                let order = ring_len + *slot;
+                *slot += 1;
+                // Tombstone absence intents never authorize actuation without
+                // a complete, readable, unheld readback: partial inventory,
+                // gesture, missing/coverage-gap native rows, and order
+                // conflict all fence the row. A native desktop still
+                // live-bound on another live output fences too: shared
+                // global native ids surface one creation on every output,
+                // so an output-local retirement must not authorize global
+                // deletion while a sibling output still rings the native
+                // (deleting it would orphan the sibling's live binding and
+                // re-mint spare backing indefinitely). The adapter
+                // re-enumerates occupants, visibility, and its own floor
+                // before deleting.
+                let native_entry = staged
+                    .observation
+                    .native
+                    .iter()
+                    .find(|entry| entry.output.0 == output);
+                let held = if !staged
+                    .screens
+                    .iter()
+                    .any(|screen| screen.output.0 == output && screen.complete)
+                    || !staged.observation.inventory_complete
+                {
+                    Some(HoldReason::IncompleteInventory)
+                } else if staged.gesture_barrier {
+                    Some(HoldReason::GestureBarrier)
+                } else if self.native_order_conflict() {
+                    Some(HoldReason::Unreadable)
+                } else if native_entry.is_none()
+                    || native_entry
+                        .is_some_and(|entry| entry.occupancy.len() != entry.native_order.len())
+                {
+                    Some(HoldReason::IncompleteInventory)
+                } else if self.creation_hold_for(&output, &logical) {
+                    Some(HoldReason::AmbiguousCreation)
+                } else if self.native_bound_elsewhere(&output, &native) {
+                    Some(HoldReason::Unreadable)
+                } else {
+                    None
+                };
+                let out = OutputId(output);
+                rows.push(WorkspaceDesire {
+                    id: logical.clone(),
+                    output: out.clone(),
+                    native_binding: Some(native.clone()),
+                    scope: workspace_authority_scope(&out, &logical),
+                    order,
+                    tiling_mode: self.workspace_tiling_mode(&out, &logical),
+                    existence: false,
+                    hold: held,
+                    trailing: false,
+                });
+            }
+        }
+        rows
+    }
+
+    /// Output-view core over explicit inputs: `style_held_output` is the
+    /// narrow v4 presentation-style hold (v4 path only; legacy passes
+    /// `None`), and `held_scopes` carries pre-existing held domains.
+    pub(crate) fn plan_outputs_inner(
+        &self,
+        style_held_output: Option<&OutputId>,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> Vec<OutputDesire> {
+        self.world
+            .staged
+            .screens
+            .iter()
+            .map(|screen| {
+                let pending_view = if self.primary_only_static_output(&screen.output.0) {
+                    // Static secondaries authorize no native view writes,
+                    // including redundant retained selects.
+                    None
+                } else {
+                    self.world
+                        .settlement
+                        .retained
+                        .iter()
+                        .find_map(|r| match &r.target.kind {
+                            TransferKind::View if r.target.target_output == screen.output => {
+                                Some(r.target.target_workspace.clone())
+                            }
+                            _ => None,
+                        })
+                };
+                let logical_view: Option<String> = pending_view.or_else(|| {
+                    self.world
+                        .workspace
+                        .views
+                        .get(&screen.output.0)
+                        .filter(|view| {
+                            self.world
+                                .workspace
+                                .mapping
+                                .get(&screen.output.0)
+                                .is_some_and(|ring| ring.contains(view))
+                        })
+                        .cloned()
+                });
+                let tiling_mode = logical_view.as_deref().map_or(TilingMode::Tiled, |view| {
+                    self.workspace_tiling_mode(&screen.output, view)
+                });
+                let style_only = style_held_output.is_some_and(|output| *output == screen.output);
+                let legacy_hold =
+                    !screen.complete || held_scopes.iter().any(|key| key.output == screen.output);
+                let hold = if legacy_hold {
+                    Some(HoldReason::IncompleteInventory)
+                } else if style_only {
+                    Some(HoldReason::Unreadable)
+                } else {
+                    None
+                };
+                OutputDesire {
+                    output: screen.output.clone(),
+                    logical_view,
+                    tiling_mode,
+                    hold,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Constrain one preserved-size rect inside the destination work area:
+/// the origin clamps into the area when the rect fits, else pins to the
+/// area origin (size preserved, never resized). Pure [`Rect`] math, no
+/// platform-channel checks.
+fn constrain_rect_to_area(rect: Rect, area: Rect) -> Rect {
+    let x = if rect.w <= area.w {
+        rect.x.clamp(area.x, area.x + area.w - rect.w)
+    } else {
+        area.x
+    };
+    let y = if rect.h <= area.h {
+        rect.y.clamp(area.y, area.y + area.h - rect.h)
+    } else {
+        area.y
+    };
+    Rect {
+        x,
+        y,
+        w: rect.w,
+        h: rect.h,
+    }
+}
+
+/// Portable cross-output placement for one sessionless migration member:
+/// the observed source frame FULL-delta translated onto the target output,
+/// then constrained to the destination work area. The translation grounds
+/// on the RAW observed screen (`staged.fact_output`), never the logical
+/// homing: midflight facts may read on another output than the homing
+/// (host-owned receipts hold a member at the source while its frame
+/// already shows at the target). An already-target frame takes no
+/// placement (never a double translation); the membership row alone
+/// suffices and the sweep re-tiles. `None` for same-output members
+/// (shared-screen view batch proves, ordering unchanged), floats, sticky,
+/// overlays, minimized, unreadable frames, unknown homing, and unreadable
+/// or incomplete screens (hold, never an invented placement). Ordinary
+/// float sends and tiled-to-floating crossings never reach here (migration
+/// members only, chosen by the caller).
+pub(super) fn migration_cross_output_placement(
+    staged: &crate::world_engine::StagedReport,
+    window: &WindowId,
+    target: &DomainKey,
+) -> Option<Rect> {
+    let home = staged.homing.get(window)?;
+    if home.output == target.output {
+        return None;
+    }
+    let fact = staged.facts.get(window)?;
+    fact.maximized?;
+    let derived = staged.derived.get(window)?;
+    if derived.hidden
+        || derived.hold
+        || derived.excluded
+        || derived.sticky
+        || derived.floating
+        || derived.overlay_fullscreen
+        || derived.overlay_maximized
+        || derived.fit_excluded
+    {
+        return None;
+    }
+    let source_rect = fact.rect?;
+    if source_rect.w <= 0 || source_rect.h <= 0 {
+        return None;
+    }
+    // Raw observation grounds the source screen: the index is total over
+    // staged facts, so a missing entry means unknown geometry and takes
+    // no placement, never a guess.
+    let observed_output = staged.fact_output.get(window)?.as_ref()?;
+    if observed_output == &target.output {
+        return None;
+    }
+    let source_screen = staged
+        .screens
+        .iter()
+        .find(|s| &s.output == observed_output)?;
+    let target_screen = staged.screens.iter().find(|s| s.output == target.output)?;
+    if !source_screen.complete || !target_screen.complete {
+        return None;
+    }
+    let source_full = source_screen.full_rect?;
+    let target_full = target_screen.full_rect?;
+    let target_area = target_screen.work_area?;
+    if target_area.w <= 0 || target_area.h <= 0 {
+        return None;
+    }
+    let translated = Rect {
+        x: source_rect.x - source_full.x + target_full.x,
+        y: source_rect.y - source_full.y + target_full.y,
+        w: source_rect.w,
+        h: source_rect.h,
+    };
+    let placed = constrain_rect_to_area(translated, target_area);
+    crate::bounds::valid_carried_rect(placed.x, placed.y, placed.w, placed.h).then_some(placed)
+}

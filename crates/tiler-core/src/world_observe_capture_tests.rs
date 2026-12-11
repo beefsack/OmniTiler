@@ -11234,10 +11234,9 @@ fn staged_output_plan_follows_staged_screens() {
     v4report.inventory_complete = true;
     let mut engine = engine();
     stage_v4_ingested(&mut engine, &v4report);
-    // Staged screens win: the v4 path passes no view echoes (retired
-    // echo lane retired), so the staged complete screen authorizes
+    // Staged screens win: the staged complete screen authorizes
     // with no hold (positive control).
-    let rows = engine.tx(|tx| tx.plan_outputs_inner(&[], None, &BTreeSet::new()));
+    let rows = engine.tx(|tx| tx.plan_outputs_inner(None, &BTreeSet::new()));
     assert_eq!(rows.len(), 1, "staged screen plans");
     assert_eq!(rows[0].output.0, "out-a");
     assert_eq!(rows[0].hold, None, "clean staged screen holds nothing");

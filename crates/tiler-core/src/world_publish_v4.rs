@@ -39,8 +39,7 @@ impl WorldTransaction<'_> {
     /// (output/workspace rows, transfer `held`, suppressed write lanes)
     /// lives on this reply alone. `born_paused` is always false here:
     /// presentation suspension is not a write hold, and v4 carries no
-    /// pause lane. View echoes always pass empty: the unknown-echo guard
-    /// stays on the legacy path. Never retains pager presentation (7d) and
+    /// pause lane. Never retains pager presentation (7d) and
     /// never touches candidate adoption (7e).
     pub(crate) fn publish_v4(
         &mut self,
@@ -112,7 +111,7 @@ impl WorldTransaction<'_> {
         // Output views read the caller's held scopes only: the style hold
         // arrives via `style_output` so a style-only hold yields
         // `Unreadable` while pre-existing holds keep `IncompleteInventory`.
-        let mut outputs = self.plan_outputs_inner(&[], style_output.as_ref(), held_scopes);
+        let mut outputs = self.plan_outputs_inner(style_output.as_ref(), held_scopes);
         if roster_unproved {
             for row in &mut outputs {
                 if !self.shared_output_write_held(&row.output) {
