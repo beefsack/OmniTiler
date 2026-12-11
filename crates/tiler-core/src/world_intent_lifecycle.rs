@@ -83,7 +83,7 @@ impl WorldTransaction<'_> {
     /// A native pin can inherit a rule-only origin only across an observed
     /// non-sticky rule float -> sticky edge. A current match is not proof
     /// of the prior membership of an adopted pin.
-    pub(crate) fn settle_adopted_sticky_origin(&mut self, next: &StagedReport) {
+    pub(crate) fn settle_adopted_sticky_origin(&mut self, next: &mut StagedReport) {
         let prior = &self.world.staged;
         if (self.world.intent.live_rule_only_sticky.is_empty() && !prior.has_rule_floats)
             || next.observation.observation_seq <= prior.observation.observation_seq
@@ -92,7 +92,7 @@ impl WorldTransaction<'_> {
             return;
         }
         let intent = &mut self.world.intent;
-        for (id, classified) in &next.derived {
+        for (id, classified) in &mut next.derived {
             let Some(raw_sticky) = next.facts.get(id).and_then(|fact| fact.sticky) else {
                 continue;
             };
@@ -122,6 +122,7 @@ impl WorldTransaction<'_> {
                         .is_some_and(|member| member.floating))
             {
                 intent.live_rule_only_sticky.insert(id.clone());
+                classified.keep_adopted_rule_float();
             }
         }
     }

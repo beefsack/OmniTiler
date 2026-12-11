@@ -40,6 +40,7 @@ pub(crate) struct StageClassificationContext<'a> {
     pub(crate) retained_floats: &'a [RetainedFloat],
     pub(crate) restored_floats: &'a BTreeSet<WindowId>,
     pub(crate) restored_sticky: &'a BTreeMap<WindowId, bool>,
+    live_rule_only_sticky: &'a BTreeSet<WindowId>,
     pub(crate) prior_homing: &'a BTreeMap<WindowId, DomainKey>,
 }
 
@@ -64,8 +65,20 @@ impl<'a> StageClassificationContext<'a> {
             retained_floats: world.settlement.retained_floats.as_slice(),
             restored_floats: &world.intent.restored_floats,
             restored_sticky: &world.intent.restored_sticky,
+            live_rule_only_sticky: &world.intent.live_rule_only_sticky,
             prior_homing: &world.staged.homing,
         }
+    }
+}
+
+impl ClassifiedWindow {
+    /// Preserve the admitted rule-only float through a healthy native pin.
+    /// This is not a semantic sticky import and cannot relax a fact hold.
+    pub(crate) fn keep_adopted_rule_float(&mut self) {
+        self.floating = true;
+        self.fixed_auto = false;
+        self.fixed_suppress = false;
+        self.retained_tile_pin = false;
     }
 }
 
@@ -356,6 +369,12 @@ pub(crate) fn classify_stage(
         }
         if classified.excluded {
             excluded.insert(fact.window.clone());
+        } else if native_sticky_supported
+            && fact.sticky == Some(true)
+            && !classified.hold
+            && ctx.live_rule_only_sticky.contains(&fact.window)
+        {
+            classified.keep_adopted_rule_float();
         }
         fact_output.insert(fact.window.clone(), fact.output.clone());
         facts.insert(fact.window.clone(), fact.clone());

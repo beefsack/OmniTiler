@@ -1978,10 +1978,10 @@ fn select_first_layout_sticky_skips_to_later_arrival() {
     );
     assert_eq!(
         first_leaf_window(&engine, "out-a", &other).as_deref(),
-        Some("win-a"),
-        "the sticky first arrival does not occupy a tiled leaf"
+        Some("win-b"),
+        "layout order starts at the first arrival"
     );
-    // Selecting the arrival workspace focuses its tile, not the pinned float.
+    // Selecting the arrival workspace skips sticky win-b for win-a.
     let mut sticky_select = fact("win-b", "out-a", 100);
     sticky_select.sticky = Some(true);
     let shown = accepted(

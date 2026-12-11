@@ -155,9 +155,10 @@ pub(super) fn classify_observed_windows(
     // sticky/suppress origin rules. Hint changes never reclassify.
     let mut to_tile: Vec<WindowId> = Vec::new();
     for id in original_exceptions {
-        if observed_by_id.get(id).is_some_and(|entry| {
-            !entry.floating && !entry.sticky && (!fixed_admission || !entry.fullscreen)
-        }) && domains.contains_exception(id)
+        if observed_by_id
+            .get(id)
+            .is_some_and(|entry| !entry.floating && (!fixed_admission || !entry.fullscreen))
+            && domains.contains_exception(id)
         {
             to_tile.push(id.clone());
         }
@@ -172,7 +173,13 @@ pub(super) fn classify_observed_windows(
             flags_adopted += 1;
             continue;
         }
-        if fixed_admission && !was_automatic && !suppressed && !overridden && fixed_now {
+        if fixed_admission
+            && !was_automatic
+            && !suppressed
+            && !overridden
+            && !entry.sticky
+            && fixed_now
+        {
             automatic_fixed.insert(id.clone());
             flags_adopted += 1;
             continue;

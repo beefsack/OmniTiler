@@ -124,7 +124,7 @@ impl WorldTransaction<'_> {
                 (None, Some(_)) => true,
                 _ => false,
             };
-        self.settle_adopted_sticky_origin(&staged);
+        self.settle_adopted_sticky_origin(&mut staged);
         self.world.staged = staged;
     }
 

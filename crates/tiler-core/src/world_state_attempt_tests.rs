@@ -260,13 +260,7 @@ fn exact_match_success_confirms_sticky() {
     assert!(reply.diagnostics.is_empty());
     assert!(settlements.is_empty());
     assert!(reply.operation_settled.is_empty());
-    // Adoption as a sticky float can acquire the independent above lane.
-    // An unattributed attempt must never authorize a sticky target.
-    assert!(reply.windows.iter().all(|row| {
-        row.state
-            .iter()
-            .all(|target| target.property != StateProperty::Sticky)
-    }));
+    assert!(reply.windows.iter().all(|row| row.state.is_empty()));
     assert!(reply.windows.iter().all(|row| row.visibility.is_none()));
 }
 
