@@ -144,7 +144,8 @@ crates/tiler-core/          (0 deps, #![forbid(unsafe_code)])
 crates/tiler-settings/      (non-GUI domain/persistence/IPC, #![forbid(unsafe_code)])
   |- schema_v2.rs           (unified typed settings model & JSON v2 schema, Windows v1 & macOS DevSettings migration)
   |- storage.rs             (atomic temp-write + rename, optimistic expected_revision, corrupt & valid backup/reset)
-  |- host_backend.rs        (SettingsHostBackend, ShortcutHostBackend, DaemonControlClient, CapturePauseClient, descriptors)
+  |- host_backend.rs        (SettingsHostBackend, ShortcutHostBackend, descriptors)
+  |- daemon_control.rs      (DaemonControlClient, Settings control-plane v1)
   |- preimage_ledger.rs     (shared ShortcutPreimageLedger: chord-level stripping, first-touch original, conditional restore)
   |- update_check.rs        (D7.4 opt-out passive daily GitHub Releases check, Win/macOS feature-gated)
   |- backend/
@@ -260,44 +261,27 @@ remain Wave 2. KDE and GNOME do not adopt JSON v2.
   daemon has adopted the change.
 - A corrupt document returns a distinct load error with the path and reason,
   so callers can run with safe defaults. Merely loading does not overwrite
-  the file. Explicit reset backs up the corrupt original as
-  `settings.json.corrupt.<ts>.bak` before publishing defaults. Unsupported
-  versions are not corruption and are not reset.
+  the file. Explicit reset backs up a corrupt original as
+  `settings.json.corrupt.<unix-seconds>.bak`, or a valid original as
+  `settings.json.reset.<unix-seconds>.bak`, before publishing defaults. On a
+  same-second collision, append `.<n>` before `.bak` without replacing the
+  existing backup. Valid reset publishes the original revision plus one.
+  Unsupported versions are not corruption and are not reset.
 
 ### 2.3 Control IPC Wire Messages (`DaemonControlClient`, `S1`)
 
-All four platforms implement ONE shared `DaemonControlClient` trait + versioned
-control-plane request/reply enum in `crates/tiler-settings/` (mapped to
-`com.omnitiler.Planner1` on KDE/GNOME, JSON-lines named pipe on Windows, and
-JSON-lines `control.sock` on macOS):
+All four platforms use the shared `DaemonControlClient` trait and
+[Settings control-plane v1](../porting/settings-control-plane.md) from
+`crates/tiler-settings/`. Windows and macOS use the versioned JSON-lines codec;
+KDE/GNOME map the logical operations onto named `com.omnitiler.Planner1`
+methods. The existing Linux diagnostics methods remain unchanged.
+`NotifySettingsChanged` is Windows/macOS-only: KDE uses dual `/KWin reconfigure`
+and `/Effects reconfigureEffect`, and GNOME uses GSettings `changed::*`.
 
-1. **`GetHealthSnapshot() -> DaemonHealthSnapshot`**:
-   - Returns daemon running/version, connected compositor/Shell version (for
-     GNOME 48+ floor checks), active startup `workspace.mode`, live
-     compositor/hook/tap armed state, host-specific health flags (effect ABI,
-     `PerOutputVirtualDesktops`, `workspaces-only-on-primary`, Xbox positive-only
-     state, macOS TCC/Spaces/`mru-spaces`/Stage Manager/native-Spaces
-     availability), and count of active host preimages.
-   - If the daemon is unreachable, `omnitiler-settings` still opens cleanly in
-     **offline config mode**, displays a clear `"OmniTiler daemon is not
-     running"` health item, and allows full editing and saving.
-2. **`NotifySettingsChanged { revision: u64 }`**:
-   - Tells the daemon to reload settings immediately (used on Windows/macOS;
-     KDE uses dual `/KWin reconfigure` + `/Effects reconfigureEffect` and GNOME
-     uses GSettings `changed::*`).
-3. **`BeginCapturePause { client_pid: u32, lease_id: u64, ttl_ms: u32 } -> CapturePauseAck`**,
-   **`RenewCapturePause { lease_id: u64, ttl_ms: u32 }`**, and
-   **`EndCapturePause { lease_id: u64 }`** (with typed `RecordedKeyEvent` relay
-   stream on Windows/macOS):
-   - Fail-open chord-recording pause lease (detailed in Section 3).
-4. **`SetLogLevel { level: "info" | "debug" }`** and
-   **`GetSanitizedWorldSummary() -> String`**:
-   - Live manual `Debug logging` toggle and 1-click Diagnostics export
-     ([observability-and-diagnostics.md](observability-and-diagnostics.md)).
-5. **`RestoreShortcutPreimage()` (GNOME Linux broker)**:
-   - Invoked by `extension.disable()` when `!Main.sessionMode.isLocked` to run
-     the shared Rust `ShortcutPreimageLedger` conditional restore with zero
-     foreign GSettings writes in GNOME TS (`GN2`).
+If the daemon is unreachable, Settings opens in offline config mode, displays
+an `"OmniTiler daemon is not running"` health item, and still allows editing
+and saving. GNOME uses the broker's `RestoreShortcutPreimage` on non-lock
+extension disable, without making foreign GSettings writes in GNOME TS.
 
 Single-instance **`FocusExistingSettings { page: Option<SettingsPageId> }`**
 lives on `omnitiler-settings`'s own single-instance IPC channel (not the tiling
@@ -416,9 +400,10 @@ pub trait SettingsHostBackend: Send + Sync {
 }
 ```
 
-Wave 1 hardens this trait, `DaemonControlClient`, `ShortcutPreimageLedger`, and
-its typed descriptors in
-[`tiler_settings::host_backend`](../../crates/tiler-settings/src/host_backend.rs)
+Wave 1 defines the shared contracts in
+[`tiler_settings::host_backend`](../../crates/tiler-settings/src/host_backend.rs),
+[`daemon_control`](../../crates/tiler-settings/src/daemon_control.rs), and
+[`preimage_ledger`](../../crates/tiler-settings/src/preimage_ledger.rs)
 (`S1`, `GN2`); host backend implementations land in Wave 2 / Wave 3.
 
 Example placements via `platform_sections(page)`:
@@ -492,8 +477,8 @@ Five independent fail-open release triggers (zero-wedge guarantee):
 | --- | --- | --- |
 | **KDE Plasma (Wayland)** | KWin/`kglobalacceld` grabs registered `Meta+*` shortcuts before Wayland clients see them. | The **broker** (`omnitiler`) calls `org.kde.KGlobalAccel /kglobalaccel blockGlobalShortcuts(true)` on `BeginCapturePause` and `blockGlobalShortcuts(false)` on release/crash/TTL. Holding the block in the broker (not directly in `omnitiler-settings`) guarantees `kglobalacceld` is unblocked even if `omnitiler-settings` is `SIGKILL`ed. `omnitiler-settings` receives normal `iced::keyboard::Event::KeyPressed` events directly. |
 | **GNOME (Wayland)** | Mutter's `Main.wm.addKeybinding` grabs OmniTiler chords before Wayland clients see them; Wayland `zwp_keyboard_shortcuts_inhibit_v1` triggers a jarring GNOME permission modal. | The **broker** emits `CapturePauseChanged(true)` to the GNOME extension, which temporarily calls `Main.wm.removeKeybinding` on OmniTiler's own actions and re-adds them on `CapturePauseChanged(false)`, broker disconnect, `disable()`, or 10 s TTL. Zero permission modals; `omnitiler-settings` receives `iced` `KeyPressed` directly. Stock Mutter grabs that remain enabled (e.g. `Super+Arrows`, `Super+1..9`) cannot reach `iced`, so inline `[Manual entry]` is surfaced alongside `[Record]` (`S4`). |
-| **Windows (`WH_KEYBOARD_LL`)** | Passing `Win+E` or `Win+Left` through to Windows Shell would open File Explorer or Snap the Settings window instead of recording the chord. | While the lease is active **and** `GetForegroundWindow()` belongs to `client_pid` (`omnitiler-settings.exe`), `WH_KEYBOARD_LL` runs in **Recorder-Capture Mode**: consumes any non-OS-locked chord (suppressing Explorer/Snap/Start menu via `vkE8`, never touching unshifted `Win+L` or `Ctrl+Alt+Del`) and streams one typed `RecordedKeyEvent { scan_code, vk_code, modifiers }` over the control pipe, translated via the foreground thread's active HKL (`MapVirtualKeyExW`/`ToUnicodeEx`) off-hook (`S4`). |
-| **macOS (`CGEventTap`)** | Passing `Ctrl+Left` / `Ctrl+1..9` through triggers Mission Control / Space switch instead of recording the chord. | While the lease is active **and** `frontmost_pid == client_pid`, `CGEventTap` runs in **Recorder-Capture Mode**: consumes non-system-abort modifier+key chords (never blocking `Escape` or `Cmd+Q`) and streams `RecordedKeyEvent { cg_keycode, flags, base_char }` over `control.sock` using the `TIS`/`UCKeyTranslate` table refreshed on `kTISNotifySelectedKeyboardInputSourceChanged` (`S4`). |
+| **Windows (`WH_KEYBOARD_LL`)** | Passing `Win+E` or `Win+Left` through to Windows Shell would open File Explorer or Snap the Settings window instead of recording the chord. | While the lease is active **and** `GetForegroundWindow()` belongs to `client_pid` (`omnitiler-settings.exe`), `WH_KEYBOARD_LL` runs in **Recorder-Capture Mode**: consumes any non-OS-locked chord (suppressing Explorer/Snap/Start menu via `vkE8`, never touching unshifted `Win+L` or `Ctrl+Alt+Del`) and relays a [typed key event](../porting/settings-control-plane.md#json-lines), translated via the foreground thread's active HKL (`MapVirtualKeyExW`/`ToUnicodeEx`) off-hook (`S4`). |
+| **macOS (`CGEventTap`)** | Passing `Ctrl+Left` / `Ctrl+1..9` through triggers Mission Control / Space switch instead of recording the chord. | While the lease is active **and** `frontmost_pid == client_pid`, `CGEventTap` runs in **Recorder-Capture Mode**: consumes non-system-abort modifier+key chords (never blocking `Escape` or `Cmd+Q`) and relays a [typed key event](../porting/settings-control-plane.md#json-lines) using the `TIS`/`UCKeyTranslate` table refreshed on `kTISNotifySelectedKeyboardInputSourceChanged` (`S4`). |
 
 **Universal Offline / OS-Grabbed Fallback**: When the daemon is stopped, or when
 a user wants to bind a chord held by the OS shell itself (e.g., GNOME Shell

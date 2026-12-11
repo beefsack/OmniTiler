@@ -414,7 +414,7 @@ pub fn emit_descriptors_header() -> String {
             max_value,
             options,
             count,
-            section.tab
+            kde_adapter::legacy_tab_id(section.page)
         ));
     }
     out.push_str("};\n\n");

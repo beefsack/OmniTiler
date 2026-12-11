@@ -25,10 +25,13 @@
 //! resolve host capabilities or physical collisions; that stays with the
 //! backend's `resolve_keymap` / `detect_duplicates` step.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use tiler_core::settings_catalog::{self as catalog, FieldDef, FieldType, SettingValue, Timing};
@@ -40,6 +43,81 @@ use crate::shortcuts::HostPlatform;
 
 /// Supported JSON document version.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
+
+/// Opaque optimistic-concurrency token for one settings backend.
+///
+/// Equality is semantic only: tokens compare equal when they were minted by
+/// the same backend constructor over the same observed state, and never
+/// across backends. The payload is not exposed; callers must not order,
+/// serialize, or arithmetic on a token. JSON v2 tokens are minted by
+/// `storage` loads/saves; the KDE/GNOME constructors are reserved for those
+/// backends' future native implementations (no hashing or native storage
+/// happens here) and exist so the shared host-backend trait can name one
+/// token type across all hosts.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct RevisionToken {
+    kind: RevisionTokenKind,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RevisionTokenKind {
+    JsonV2(u64),
+    KdeKwinrcDigest([u8; 32]),
+    GnomeSchemaDigest([u8; 32]),
+}
+
+impl RevisionToken {
+    /// Token backed by the persisted JSON v2 `revision` (`0` = missing file).
+    #[must_use]
+    pub fn json_v2(revision: u64) -> Self {
+        Self {
+            kind: RevisionTokenKind::JsonV2(revision),
+        }
+    }
+
+    /// Token backed by a digest of the `kwinrc` groups OmniTiler owns.
+    /// Reserved for the future KDE backend; pass the backend's digest of the
+    /// owned groups as observed at load time.
+    #[must_use]
+    pub fn kde_kwinrc_digest(digest: [u8; 32]) -> Self {
+        Self {
+            kind: RevisionTokenKind::KdeKwinrcDigest(digest),
+        }
+    }
+
+    /// Token backed by a digest of the OmniTiler GSettings schema keys.
+    /// Reserved for the future GNOME backend; pass the backend's digest of
+    /// the schema keys as observed at load time.
+    #[must_use]
+    pub fn gnome_schema_digest(digest: [u8; 32]) -> Self {
+        Self {
+            kind: RevisionTokenKind::GnomeSchemaDigest(digest),
+        }
+    }
+
+    /// The persisted revision behind a JSON v2 token; `None` for native
+    /// backend tokens. Crate-private: the numeric projection is published
+    /// only through the JSON storage adapter seam (`storage::json_revision`),
+    /// never on the generic token type.
+    #[must_use]
+    pub(crate) fn json_revision(&self) -> Option<u64> {
+        match self.kind {
+            RevisionTokenKind::JsonV2(revision) => Some(revision),
+            RevisionTokenKind::KdeKwinrcDigest(_) | RevisionTokenKind::GnomeSchemaDigest(_) => None,
+        }
+    }
+}
+
+impl fmt::Debug for RevisionToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Name the backend kind only; the payload is opaque.
+        f.write_str(match self.kind {
+            RevisionTokenKind::JsonV2(_) => "RevisionToken(json-v2)",
+            RevisionTokenKind::KdeKwinrcDigest(_) => "RevisionToken(kde-kwinrc-digest)",
+            RevisionTokenKind::GnomeSchemaDigest(_) => "RevisionToken(gnome-schema-digest)",
+        })
+    }
+}
 
 /// One refused document leaf, with the dotted catalog/JSON path and a
 /// UI-readable reason. Paths follow the document shape, for example
@@ -210,41 +288,19 @@ impl Serialize for ShortcutSettings {
     }
 }
 
-/// Portable settings in the settled JSON v2 nesting.
+/// Catalog-only staged edits, type-separated from [`ShortcutSettings`].
 ///
-/// Catalog values are sparse: absent means the catalog default. Read with
-/// [`PortableSettingsV2::get`] (or the typed getters) and write with
-/// [`PortableSettingsV2::set`] (or the typed setters), which validates through
-/// the shared catalog without clamping.
+/// This is the ordinary-settings draft handed to the ordinary save lane: it
+/// reuses the same sparse catalog storage as [`PortableSettingsV2`] but has
+/// no shortcut section, so an ordinary save cannot express — and therefore
+/// cannot leak — staged shortcut edits into the persisted document. Absent
+/// entries are the authoritative `FieldDef::default`.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct PortableSettingsV2 {
+pub struct OrdinarySettingsDraft {
     values: BTreeMap<&'static str, PortableValue>,
-    pub shortcuts: ShortcutSettings,
 }
 
-impl PortableSettingsV2 {
-    /// Host-aware seed for a missing file or a fresh in-memory document.
-    ///
-    /// Catalog leaves stay at their shared defaults; only the shortcut primary
-    /// role follows the host capability policy, so macOS seeds Control while
-    /// Linux/Windows seed their fixed Super role.
-    #[must_use]
-    pub fn platform_default(host: HostPlatform) -> Self {
-        let shortcuts = ShortcutSettings {
-            primary_modifier: host.capabilities().default_primary_role,
-            ..ShortcutSettings::default()
-        };
-        Self::with_shortcuts(shortcuts)
-    }
-
-    /// Build catalog defaults with a host-specific shortcut seed.
-    pub(crate) fn with_shortcuts(shortcuts: ShortcutSettings) -> Self {
-        Self {
-            values: BTreeMap::new(),
-            shortcuts,
-        }
-    }
-
+impl OrdinarySettingsDraft {
     /// Effective value for one catalog leaf. Unknown IDs return `None`.
     #[must_use]
     pub fn get(&self, field_id: &str) -> Option<PortableValue> {
@@ -291,7 +347,7 @@ impl PortableSettingsV2 {
 
     /// Validate and store one catalog value. Wrong types, unknown IDs,
     /// malformed colors, unknown enum tokens, and out-of-range numbers refuse
-    /// without changing the document or clamping.
+    /// without changing the draft or clamping.
     pub fn set(&mut self, field_id: &str, value: PortableValue) -> Result<(), SettingsRefusal> {
         let Some(field) = catalog::find_field(field_id) else {
             return Err(SettingsRefusal::new(field_id, "unknown settings field"));
@@ -331,16 +387,9 @@ impl PortableSettingsV2 {
         self.set(field_id, PortableValue::Text(value.into()))
     }
 
-    fn effective(&self, field: &FieldDef) -> PortableValue {
-        self.values
-            .get(field.id)
-            .cloned()
-            .unwrap_or_else(|| catalog_default(field))
-    }
-
-    /// Validate every effective catalog value and the shortcut chords. Empty =
-    /// valid. Values are never clamped. Host capability and physical-collision
-    /// policy deliberately stays out of schema validation.
+    /// Validate every effective catalog value. Shortcut chords are not part
+    /// of this draft and are never validated here. Empty = valid. Values are
+    /// never clamped.
     #[must_use]
     pub fn validate(&self) -> Vec<SettingsRefusal> {
         let mut refusals = Vec::new();
@@ -350,6 +399,153 @@ impl PortableSettingsV2 {
                 refusals.push(SettingsRefusal::new(field.id, reason));
             }
         }
+        refusals
+    }
+
+    fn effective(&self, field: &FieldDef) -> PortableValue {
+        self.values
+            .get(field.id)
+            .cloned()
+            .unwrap_or_else(|| catalog_default(field))
+    }
+
+    fn to_json_map(&self) -> Map<String, Value> {
+        let mut root = Map::new();
+        for field in catalog::ALL_FIELDS {
+            insert_path(&mut root, field.id, portable_to_json(self.effective(field)));
+        }
+        root
+    }
+}
+
+/// Portable settings in the settled JSON v2 nesting.
+///
+/// Catalog values are sparse: absent means the catalog default. Read with
+/// [`PortableSettingsV2::get`] (or the typed getters) and write with
+/// [`PortableSettingsV2::set`] (or the typed setters), which validates through
+/// the shared catalog without clamping. This is the combined loaded view;
+/// staged edits go through the type-separated [`OrdinarySettingsDraft`] and
+/// [`ShortcutSettings`] lanes instead of mutating a loaded document before a
+/// combined save.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PortableSettingsV2 {
+    ordinary: OrdinarySettingsDraft,
+    pub shortcuts: ShortcutSettings,
+}
+
+impl PortableSettingsV2 {
+    /// Host-aware seed for a missing file or a fresh in-memory document.
+    ///
+    /// Catalog leaves stay at their shared defaults; only the shortcut primary
+    /// role follows the host capability policy, so macOS seeds Control while
+    /// Linux/Windows seed their fixed Super role.
+    #[must_use]
+    pub fn platform_default(host: HostPlatform) -> Self {
+        let shortcuts = ShortcutSettings {
+            primary_modifier: host.capabilities().default_primary_role,
+            ..ShortcutSettings::default()
+        };
+        Self::from_parts(OrdinarySettingsDraft::default(), shortcuts)
+    }
+
+    pub(crate) fn from_parts(ordinary: OrdinarySettingsDraft, shortcuts: ShortcutSettings) -> Self {
+        Self {
+            ordinary,
+            shortcuts,
+        }
+    }
+
+    /// Catalog-only copy of this document for the ordinary save lane. The
+    /// shortcut section is deliberately not carried over.
+    #[must_use]
+    pub fn ordinary_draft(&self) -> OrdinarySettingsDraft {
+        self.ordinary.clone()
+    }
+
+    /// Effective value for one catalog leaf. Unknown IDs return `None`.
+    #[must_use]
+    pub fn get(&self, field_id: &str) -> Option<PortableValue> {
+        self.ordinary.get(field_id)
+    }
+
+    /// Effective boolean for one catalog leaf; `None` for unknown or non-bool.
+    #[must_use]
+    pub fn get_bool(&self, field_id: &str) -> Option<bool> {
+        match self.get(field_id)? {
+            PortableValue::Bool(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Effective integer for one catalog leaf; `None` for unknown or non-int.
+    #[must_use]
+    pub fn get_int(&self, field_id: &str) -> Option<i32> {
+        match self.get(field_id)? {
+            PortableValue::Int(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Effective number for one catalog leaf; `None` for unknown or non-float.
+    #[must_use]
+    pub fn get_float(&self, field_id: &str) -> Option<f64> {
+        match self.get(field_id)? {
+            PortableValue::Float(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Effective text token/color for one catalog leaf; `None` for unknown or
+    /// non-text.
+    #[must_use]
+    pub fn get_text(&self, field_id: &str) -> Option<String> {
+        match self.get(field_id)? {
+            PortableValue::Text(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Validate and store one catalog value. Wrong types, unknown IDs,
+    /// malformed colors, unknown enum tokens, and out-of-range numbers refuse
+    /// without changing the document or clamping.
+    pub fn set(&mut self, field_id: &str, value: PortableValue) -> Result<(), SettingsRefusal> {
+        self.ordinary.set(field_id, value)
+    }
+
+    /// Validated boolean setter.
+    pub fn set_bool(&mut self, field_id: &str, value: bool) -> Result<(), SettingsRefusal> {
+        self.set(field_id, PortableValue::Bool(value))
+    }
+
+    /// Validated integer setter.
+    pub fn set_int(&mut self, field_id: &str, value: i32) -> Result<(), SettingsRefusal> {
+        self.set(field_id, PortableValue::Int(value))
+    }
+
+    /// Validated number setter.
+    pub fn set_float(&mut self, field_id: &str, value: f64) -> Result<(), SettingsRefusal> {
+        self.set(field_id, PortableValue::Float(value))
+    }
+
+    /// Validated text token/color setter.
+    pub fn set_text(
+        &mut self,
+        field_id: &str,
+        value: impl Into<String>,
+    ) -> Result<(), SettingsRefusal> {
+        self.set(field_id, PortableValue::Text(value.into()))
+    }
+
+    fn effective(&self, field: &FieldDef) -> PortableValue {
+        self.ordinary.effective(field)
+    }
+
+    /// Validate every effective catalog value and the shortcut chords. Empty =
+    /// valid. Values are never clamped. Host capability and physical-collision
+    /// policy deliberately stays out of schema validation.
+    #[must_use]
+    pub fn validate(&self) -> Vec<SettingsRefusal> {
+        let mut refusals = self.ordinary.validate();
         validate_chords(&self.shortcuts, &mut refusals);
         refusals
     }
@@ -363,10 +559,7 @@ impl PortableSettingsV2 {
     }
 
     fn to_json_value(&self) -> Value {
-        let mut root = Map::new();
-        for field in catalog::ALL_FIELDS {
-            insert_path(&mut root, field.id, portable_to_json(self.effective(field)));
-        }
+        let mut root = self.ordinary.to_json_map();
         root.insert("shortcuts".to_owned(), self.shortcuts.to_json_value());
         Value::Object(root)
     }
@@ -511,6 +704,13 @@ fn json_leaf(field: &FieldDef, value: &Value) -> Result<PortableValue, String> {
     Ok(portable)
 }
 
+/// Validate one staged shortcut section on its own (the shortcut save lane).
+pub(crate) fn validate_shortcut_settings(shortcuts: &ShortcutSettings) -> Vec<SettingsRefusal> {
+    let mut refusals = Vec::new();
+    validate_chords(shortcuts, &mut refusals);
+    refusals
+}
+
 fn validate_chords(shortcuts: &ShortcutSettings, refusals: &mut Vec<SettingsRefusal>) {
     for (action, chords) in &shortcuts.overrides {
         for (index, chord) in chords.iter().enumerate() {
@@ -545,10 +745,64 @@ pub(crate) struct ParsedDocument {
     pub(crate) refusals: Vec<SettingsRefusal>,
 }
 
-pub(crate) fn parse_document(
-    bytes: &[u8],
-    defaults: &PortableSettingsV2,
-) -> Result<ParsedDocument, DocumentError> {
+/// Borrowed top-level envelope for the save/reset lanes: the persisted
+/// revision plus every top-level section as a borrowed raw fragment.
+///
+/// Keys are `Cow`: borrowed for plain keys, owned only when serde_json had
+/// to unescape a key (e.g. `"\u0076ersion"`), which a borrowed `&str` key
+/// cannot represent. Values always borrow the input text.
+///
+/// Callers must classify with [`envelope_revision`] first: the raw scanner
+/// alone is more lenient than `Value` validation (number range, string
+/// escapes such as lone surrogates, nesting depth), so byte preservation
+/// via this envelope is only sound on already-validated input. The typed
+/// load path does not use it and retains no raw fragments.
+#[derive(Debug)]
+pub(crate) struct RawEnvelope<'a> {
+    pub(crate) revision: u64,
+    pub(crate) sections: BTreeMap<Cow<'a, str>, &'a RawValue>,
+}
+
+pub(crate) fn parse_envelope(text: &str) -> Result<RawEnvelope<'_>, DocumentError> {
+    let sections: BTreeMap<Cow<'_, str>, &RawValue> =
+        serde_json::from_str(text).map_err(|error| {
+            DocumentError::Corrupt(bounded_reason(format!("invalid JSON: {error}")))
+        })?;
+    let version = raw_envelope_u64(&sections, "version")?;
+    if version != u64::from(SETTINGS_SCHEMA_VERSION) {
+        return Err(DocumentError::UnknownVersion(version));
+    }
+    let revision = raw_envelope_u64(&sections, "revision")?;
+    Ok(RawEnvelope { revision, sections })
+}
+
+fn raw_envelope_u64(
+    sections: &BTreeMap<Cow<'_, str>, &RawValue>,
+    key: &str,
+) -> Result<u64, DocumentError> {
+    let Some(raw) = sections.get(key) else {
+        return Err(DocumentError::Corrupt(format!("missing `{key}`")));
+    };
+    serde_json::from_str::<u64>(raw.get())
+        .map_err(|_| DocumentError::Corrupt(format!("`{key}` must be a non-negative integer")))
+}
+
+/// The one envelope classification shared by typed load, both save lanes,
+/// and Backup & Reset: UTF-8, full JSON validity, object root, supported
+/// `version`, non-negative integer `revision`. Returns the revision.
+///
+/// This is a full `Value` parse, so every number, string escape, and
+/// nesting level is validated exactly as typed load validates it — the
+/// save/reset lanes therefore cannot classify a document valid that load
+/// would refuse (or vice versa). Disagreement between lanes is impossible
+/// by construction; the borrowed raw parse afterwards only recovers
+/// byte-exact fragments from already-validated text.
+pub(crate) fn envelope_revision(bytes: &[u8]) -> Result<u64, DocumentError> {
+    let (_root, revision) = parse_root_value(bytes)?;
+    Ok(revision)
+}
+
+fn parse_root_value(bytes: &[u8]) -> Result<(Map<String, Value>, u64), DocumentError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| DocumentError::Corrupt("settings file is not valid UTF-8".to_owned()))?;
     let root: Value = serde_json::from_str(text).map_err(|error| {
@@ -559,17 +813,24 @@ pub(crate) fn parse_document(
             "settings root must be a JSON object".to_owned(),
         ));
     };
-
     let version = envelope_u64(&root, "version")?;
     if version != u64::from(SETTINGS_SCHEMA_VERSION) {
         return Err(DocumentError::UnknownVersion(version));
     }
     let revision = envelope_u64(&root, "revision")?;
+    Ok((root, revision))
+}
+
+pub(crate) fn parse_document(
+    bytes: &[u8],
+    defaults: &PortableSettingsV2,
+) -> Result<ParsedDocument, DocumentError> {
+    let (root, revision) = parse_root_value(bytes)?;
 
     // Catalog leaves absent from the file are always the shared catalog
     // defaults. `defaults` only seeds the host shortcut section, so an invalid
     // or absent leaf can never inherit a stale catalog value.
-    let mut settings = PortableSettingsV2::with_shortcuts(defaults.shortcuts.clone());
+    let mut ordinary = OrdinarySettingsDraft::default();
     let mut refusals = Vec::new();
     let mut reported_sections = BTreeSet::new();
     for field in catalog::ALL_FIELDS {
@@ -579,9 +840,9 @@ pub(crate) fn parse_document(
             Ok(Some(value)) => match json_leaf(field, value) {
                 Ok(value) => {
                     if value == catalog_default(field) {
-                        settings.values.remove(field.id);
+                        ordinary.values.remove(field.id);
                     } else {
-                        settings.values.insert(field.id, value);
+                        ordinary.values.insert(field.id, value);
                     }
                 }
                 Err(reason) => refusals.push(SettingsRefusal::new(field.id, reason)),
@@ -594,16 +855,17 @@ pub(crate) fn parse_document(
         }
     }
 
+    let mut shortcuts = defaults.shortcuts.clone();
     match root.get("shortcuts") {
         None => {}
         Some(Value::Object(map)) => {
-            settings.shortcuts = parse_shortcuts(map, &settings.shortcuts, &mut refusals);
+            shortcuts = parse_shortcuts(map, &shortcuts, &mut refusals);
         }
         Some(_) => refusals.push(SettingsRefusal::new("shortcuts", "must be a JSON object")),
     }
 
     Ok(ParsedDocument {
-        settings,
+        settings: PortableSettingsV2::from_parts(ordinary, shortcuts),
         revision,
         refusals,
     })
@@ -1002,6 +1264,112 @@ pub(crate) fn document_bytes(
     revision: u64,
 ) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec_pretty(&document_value(settings, revision))
+}
+
+/// One section of a mixed document encoding: structured values serialize
+/// directly, borrowed raw fragments pass through byte-for-byte. No raw
+/// value is cloned and no structured value is pre-serialized.
+enum Section<'a> {
+    Structured(&'a Value),
+    Raw(&'a RawValue),
+}
+
+impl Serialize for Section<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Section::Structured(value) => value.serialize(serializer),
+            Section::Raw(raw) => raw.serialize(serializer),
+        }
+    }
+}
+
+struct MixedDocument<'a> {
+    revision: u64,
+    sections: BTreeMap<&'a str, Section<'a>>,
+}
+
+impl Serialize for MixedDocument<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.sections.len() + 2))?;
+        map.serialize_entry("version", &SETTINGS_SCHEMA_VERSION)?;
+        map.serialize_entry("revision", &self.revision)?;
+        for (key, section) in &self.sections {
+            map.serialize_entry(key, section)?;
+        }
+        map.end()
+    }
+}
+
+fn serialize_mixed(
+    revision: u64,
+    sections: BTreeMap<&str, Section<'_>>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec_pretty(&MixedDocument { revision, sections })
+}
+
+/// Ordinary-lane encoding replaces catalog-owned sections. Persisted sections
+/// outside the catalog, including `shortcuts`, retain their exact raw values.
+pub(crate) fn document_bytes_replacing_ordinary(
+    ordinary: &OrdinarySettingsDraft,
+    revision: u64,
+    envelope: Option<&RawEnvelope<'_>>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let ordinary_map = ordinary.to_json_map();
+    let mut sections: BTreeMap<&str, Section<'_>> = ordinary_map
+        .iter()
+        .map(|(key, value)| (key.as_str(), Section::Structured(value)))
+        .collect();
+    if let Some(envelope) = envelope {
+        for (key, raw) in &envelope.sections {
+            if !matches!(key.as_ref(), "version" | "revision") {
+                sections.entry(key.as_ref()).or_insert(Section::Raw(raw));
+            }
+        }
+    }
+    serialize_mixed(revision, sections)
+}
+
+/// Encoding for a fresh document created by the shortcut lane: catalog
+/// defaults plus the typed shortcut section, both structured.
+pub(crate) fn document_bytes_with_new_shortcuts(
+    ordinary: &OrdinarySettingsDraft,
+    revision: u64,
+    shortcuts: &ShortcutSettings,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let ordinary_map = ordinary.to_json_map();
+    let shortcuts_value = shortcuts.to_json_value();
+    let mut sections: BTreeMap<&str, Section<'_>> = ordinary_map
+        .iter()
+        .map(|(key, value)| (key.as_str(), Section::Structured(value)))
+        .collect();
+    sections.insert("shortcuts", Section::Structured(&shortcuts_value));
+    serialize_mixed(revision, sections)
+}
+
+/// Shortcut-lane encoding: every persisted top-level section except
+/// `version`/`revision`/`shortcuts` is spliced back borrowed-verbatim, so
+/// ordinary leaves (including refused ones) are never rewritten by this
+/// lane; only the revision and the typed shortcut section change.
+pub(crate) fn document_bytes_replacing_shortcuts(
+    envelope: &RawEnvelope<'_>,
+    revision: u64,
+    shortcuts: &ShortcutSettings,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let shortcuts_value = shortcuts.to_json_value();
+    let mut sections: BTreeMap<&str, Section<'_>> = BTreeMap::new();
+    for (key, raw) in &envelope.sections {
+        if !matches!(&**key, "version" | "revision" | "shortcuts") {
+            sections.insert(key.as_ref(), Section::Raw(raw));
+        }
+    }
+    sections.insert("shortcuts", Section::Structured(&shortcuts_value));
+    serialize_mixed(revision, sections)
 }
 
 #[cfg(test)]
@@ -1547,5 +1915,94 @@ mod tests {
                 .all(|refusal| !refusal.path.chars().any(char::is_control)),
             "no refusal path carries a raw control character"
         );
+    }
+
+    #[test]
+    fn revision_token_equality_is_backend_and_value_semantic() {
+        assert_eq!(RevisionToken::json_v2(3), RevisionToken::json_v2(3));
+        assert_ne!(RevisionToken::json_v2(3), RevisionToken::json_v2(4));
+        assert_ne!(
+            RevisionToken::json_v2(3),
+            RevisionToken::kde_kwinrc_digest([3; 32])
+        );
+        assert_eq!(
+            RevisionToken::kde_kwinrc_digest([7; 32]),
+            RevisionToken::kde_kwinrc_digest([7; 32])
+        );
+        assert_ne!(
+            RevisionToken::kde_kwinrc_digest([7; 32]),
+            RevisionToken::gnome_schema_digest([7; 32]),
+            "the same digest bytes from different backends are different tokens"
+        );
+    }
+
+    #[test]
+    fn ordinary_draft_validates_catalog_only_and_reuses_catalog_storage() {
+        use tiler_core::shortcuts::{KeyCode, ModifierMask};
+
+        let mut draft = OrdinarySettingsDraft::default();
+        assert_eq!(
+            draft.get_int(catalog::FIELD_INNER_GAP),
+            Some(catalog::DEFAULT_GAP)
+        );
+        draft.set_int(catalog::FIELD_INNER_GAP, 12).expect("valid");
+        assert_eq!(draft.get_int(catalog::FIELD_INNER_GAP), Some(12));
+        assert!(draft.validate().is_empty());
+
+        // The draft carries no shortcut section: an invalid chord in the
+        // combined view refuses there but never in the ordinary draft.
+        let mut settings = PortableSettingsV2::default();
+        settings.shortcuts.overrides.insert(
+            ActionId::FocusLeft,
+            vec![Chord {
+                modifiers: ModifierMask::EMPTY,
+                key: KeyCode::KeyG,
+            }],
+        );
+        assert!(
+            !settings.validate().is_empty(),
+            "combined view still validates chords"
+        );
+        assert!(
+            settings.ordinary_draft().validate().is_empty(),
+            "ordinary draft has no chords to validate"
+        );
+    }
+
+    #[test]
+    fn envelope_borrows_sections_verbatim_without_typed_parse() {
+        let raw = "{\n  \"profile\" : \"bogus\",   \"future\": [1,  2]\n}";
+        let text = format!("{{\"version\":2,\"revision\":5,\"shortcuts\":{raw}}}");
+        let envelope = parse_envelope(&text).expect("sound envelope");
+        assert_eq!(envelope.revision, 5);
+        assert_eq!(
+            envelope.sections.get("shortcuts").expect("present").get(),
+            raw,
+            "borrowed envelope keeps the fragment byte-for-byte"
+        );
+
+        let absent = parse_envelope(r#"{"version":2,"revision":5}"#).expect("sound envelope");
+        assert!(
+            !absent.sections.contains_key("shortcuts"),
+            "absence stays absence"
+        );
+
+        // Escaped keys decode to owned Cow keys instead of failing the
+        // borrowed parse the way a borrowed &str key would.
+        let escaped =
+            parse_envelope(r#"{"\u0076ersion":2,"revision":5}"#).expect("escaped keys decode");
+        assert_eq!(escaped.revision, 5);
+        assert!(escaped.sections.contains_key("version"));
+
+        // Envelope classification does not typed-parse leaves: a bogus
+        // profile is still a sound envelope (typed load refuses the leaf).
+        assert!(matches!(
+            parse_envelope(r#"{"version":3,"revision":5}"#),
+            Err(DocumentError::UnknownVersion(3))
+        ));
+        assert!(matches!(
+            parse_envelope(r#"{"version":2,"revision":5,"future":"bad\q"}"#),
+            Err(DocumentError::Corrupt(_))
+        ));
     }
 }

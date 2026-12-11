@@ -1,22 +1,15 @@
 //! Host-supplied controls and health for the shared Settings pages.
 
 use std::error::Error;
+use std::sync::mpsc::Receiver;
 
-use crate::schema_v2::{PortableSettingsV2, ShortcutSettings};
+use crate::daemon_control::DaemonControlClient;
+use crate::schema_v2::{OrdinarySettingsDraft, RevisionToken, ShortcutSettings};
 use crate::storage::{LoadedSettings, SettingsLoadError};
+use tiler_core::settings_catalog::SettingsPageId;
 use tiler_core::shortcuts::{
     ConflictReport, HostConflict, ResolvedKeymap, ShortcutHostCapabilities,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SettingsPageId {
-    Tiling,
-    Workspaces,
-    Appearance,
-    Keybindings,
-    AppsAndGaming,
-    System,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlatformFieldKind {
@@ -114,14 +107,49 @@ pub struct HealthCheckItem {
     pub remediation: HealthRemediation,
 }
 
+/// A read-only preview of one host field operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformMutationPlan {
+    pub token: SnapshotToken,
+    pub field_id: String,
+    pub value: PlatformFieldValue,
+    pub changes: Vec<PlatformMutationPreview>,
+}
+
+/// One native change that the user will review before authorizing a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformMutationPreview {
+    pub label: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// Invalidation hints, not snapshots or acknowledgements. Receivers reread the
+/// relevant source; neither notification ordering nor delivery proves adoption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalChange {
+    SettingsChanged,
+    DaemonHealthChanged,
+}
+
+pub type ExternalChangeWatch = Receiver<ExternalChange>;
 pub type SettingsBackendError = Box<dyn Error + Send + Sync>;
 
 pub trait SettingsHostBackend: Send + Sync {
     fn platform_name(&self) -> &'static str;
     fn load_portable(&self) -> Result<LoadedSettings, SettingsLoadError>;
-    /// Saves ordinary OmniTiler settings only; does not mutate external OS settings.
-    fn save_portable(&self, draft: &PortableSettingsV2) -> Result<u64, SettingsBackendError>;
-    fn backup_and_reset_corrupt(&self) -> Result<LoadedSettings, SettingsBackendError>;
+    /// Save only ordinary settings against the observed revision. JSON-backed
+    /// implementations preserve the persisted `shortcuts` section verbatim.
+    /// Native KDE/GNOME stores compare immediately before writing but do not
+    /// provide atomic compare-and-write across independent host writers.
+    fn save_ordinary(
+        &self,
+        expected: &RevisionToken,
+        draft: &OrdinarySettingsDraft,
+    ) -> Result<RevisionToken, SettingsBackendError>;
+    /// Preserve the original config before resetting; a valid JSON v2 reset
+    /// advances the revision rather than reusing earlier tokens.
+    fn backup_and_reset(&self) -> Result<LoadedSettings, SettingsBackendError>;
     fn platform_sections(&self, page: SettingsPageId) -> Vec<PlatformSettingsSection>;
     /// Updates ordinary platform fields only; host mutations require explicit preview and Apply.
     fn set_platform_field(
@@ -129,11 +157,31 @@ pub trait SettingsHostBackend: Send + Sync {
         id: &str,
         value: PlatformFieldValue,
     ) -> Result<(), SettingsBackendError>;
+    /// Observe native state and produce a preview without writing. Bind the
+    /// token to both the observed native state and the exact proposed field
+    /// and value.
+    fn plan_platform_field(
+        &self,
+        id: &str,
+        value: PlatformFieldValue,
+    ) -> Result<PlatformMutationPlan, SettingsBackendError>;
+    /// After explicit confirmation, revalidate the preview before the first
+    /// write and durably record the host preimage. A stale or modified plan
+    /// writes nothing.
+    fn execute_platform_field(
+        &self,
+        plan: &PlatformMutationPlan,
+    ) -> Result<String, SettingsBackendError>;
     fn run_platform_action(&self, action_id: &str) -> Result<String, SettingsBackendError>;
     fn health_items(&self) -> Vec<HealthCheckItem>;
     fn shortcuts(&self) -> &dyn ShortcutHostBackend;
-    fn capture_pause(&self) -> &dyn CapturePauseClient;
+    fn control(&self) -> &dyn DaemonControlClient;
+    fn first_run_completed(&self) -> Result<bool, SettingsBackendError>;
+    fn set_first_run_completed(&self, completed: bool) -> Result<(), SettingsBackendError>;
     fn update_check_supported(&self) -> bool;
+    fn update_check_enabled(&self) -> Result<bool, SettingsBackendError>;
+    fn set_update_check_enabled(&self, enabled: bool) -> Result<(), SettingsBackendError>;
+    fn subscribe_external_changes(&self) -> Option<ExternalChangeWatch>;
 }
 
 /// Opaque proof of the host state observed during a read-only preview.
@@ -231,22 +279,4 @@ pub trait ShortcutHostBackend: Send + Sync {
     fn execute_restore(&self, plan: &RestorePlan) -> Result<ApplyOutcome, ShortcutBackendError>;
     /// Idempotent restore of owned OS changes for uninstall.
     fn restore_all_for_uninstall(&self) -> Result<ApplyOutcome, ShortcutBackendError>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapturePauseAck {
-    Direct,
-    Relayed,
-}
-
-/// Fail-open pause control; closing the peer or expiry must release a lease.
-/// Recorded-key delivery is separate from these request/reply operations.
-pub trait CapturePauseClient: Send + Sync {
-    fn begin_capture_pause(
-        &self,
-        client_pid: u32,
-        lease_id: u64,
-        ttl_ms: u32,
-    ) -> Result<CapturePauseAck, SettingsBackendError>;
-    fn end_capture_pause(&self, lease_id: u64) -> Result<(), SettingsBackendError>;
 }

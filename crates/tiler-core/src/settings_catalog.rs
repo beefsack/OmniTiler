@@ -1,6 +1,6 @@
 //! Shared portable settings catalog: static dependency-free descriptors.
 //!
-//! Portable field/tab/section/type/default/bounds/token/label/help/timing
+//! Portable field/page/section/type/default/bounds/token/label/help/timing
 //! metadata plus explicit validity outcomes. No toolkit types, no serialized
 //! JSON, no storage I/O, no native operations here. Platform adapters own
 //! exposure, map these stable field IDs to their own storage keys, and own
@@ -16,44 +16,65 @@ use crate::size_hints::FixedSizePredicate;
 use crate::workspace_scope;
 
 // ---------------------------------------------------------------------------
-// Tabs (exactly four)
+// Pages (exactly six canonical pages)
 // ---------------------------------------------------------------------------
 
-/// Tiling and workspaces tab.
-pub const TAB_TILING_WORKSPACES: &str = "tiling-workspaces";
-/// Appearance tab.
-pub const TAB_APPEARANCE: &str = "appearance";
-/// Shortcuts tab (portable fields: none; native panels live in adapters).
-pub const TAB_SHORTCUTS: &str = "shortcuts";
-/// Desktop integration tab (portable fields: none; native panels in adapters).
-pub const TAB_DESKTOP_INTEGRATION: &str = "desktop-integration";
-
-/// One settings tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TabDef {
-    pub id: &'static str,
-    pub label: &'static str,
+/// Canonical settings page. Adapters group these pages into their own
+/// native presentation (for example legacy tab strips) in adapter-owned
+/// code; no legacy page grouping lives here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsPageId {
+    Tiling,
+    Workspaces,
+    Appearance,
+    Keybindings,
+    AppsAndGaming,
+    System,
 }
 
-/// All four tabs in stable order.
-pub const ALL_TABS: &[TabDef] = &[
-    TabDef {
-        id: TAB_TILING_WORKSPACES,
-        label: "Tiling & Workspaces",
-    },
-    TabDef {
-        id: TAB_APPEARANCE,
-        label: "Appearance",
-    },
-    TabDef {
-        id: TAB_SHORTCUTS,
-        label: "Shortcuts",
-    },
-    TabDef {
-        id: TAB_DESKTOP_INTEGRATION,
-        label: "Desktop Integration",
-    },
-];
+impl SettingsPageId {
+    /// All six canonical pages in stable order.
+    pub const ALL: [Self; 6] = [
+        Self::Tiling,
+        Self::Workspaces,
+        Self::Appearance,
+        Self::Keybindings,
+        Self::AppsAndGaming,
+        Self::System,
+    ];
+
+    /// Stable page ID.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Tiling => "tiling",
+            Self::Workspaces => "workspaces",
+            Self::Appearance => "appearance",
+            Self::Keybindings => "keybindings",
+            Self::AppsAndGaming => "apps-and-gaming",
+            Self::System => "system",
+        }
+    }
+
+    /// Sidebar label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tiling => "Tiling",
+            Self::Workspaces => "Workspaces & Displays",
+            Self::Appearance => "Appearance",
+            Self::Keybindings => "Keybindings",
+            Self::AppsAndGaming => "Apps & Gaming",
+            Self::System => "System",
+        }
+    }
+
+    /// Page for one stable ID, if known.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|page| page.id() == id)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Sections
@@ -81,11 +102,11 @@ pub const SECTION_DRAG_PREVIEW: &str = "appearance.drag-preview";
 /// Pager-highlight section.
 pub const SECTION_PAGER_HIGHLIGHT: &str = "appearance.pager-highlight";
 
-/// One section inside a tab.
+/// One section inside a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionDef {
     pub id: &'static str,
-    pub tab: &'static str,
+    pub page: SettingsPageId,
     pub label: &'static str,
 }
 
@@ -93,52 +114,52 @@ pub struct SectionDef {
 pub const ALL_SECTIONS: &[SectionDef] = &[
     SectionDef {
         id: SECTION_GAPS,
-        tab: TAB_TILING_WORKSPACES,
+        page: SettingsPageId::Tiling,
         label: "Gaps",
     },
     SectionDef {
         id: SECTION_WORKSPACES,
-        tab: TAB_TILING_WORKSPACES,
+        page: SettingsPageId::Workspaces,
         label: "Workspaces",
     },
     SectionDef {
         id: SECTION_MOVE,
-        tab: TAB_TILING_WORKSPACES,
+        page: SettingsPageId::Tiling,
         label: "Same-axis move",
     },
     SectionDef {
         id: SECTION_ADMISSION,
-        tab: TAB_TILING_WORKSPACES,
+        page: SettingsPageId::Tiling,
         label: "Admission",
     },
     SectionDef {
         id: SECTION_MIGRATION_REFILL,
-        tab: TAB_TILING_WORKSPACES,
+        page: SettingsPageId::Workspaces,
         label: "Migration refill",
     },
     SectionDef {
         id: SECTION_OUTPUT_TARGETING,
-        tab: TAB_TILING_WORKSPACES,
+        page: SettingsPageId::Workspaces,
         label: "Output targeting",
     },
     SectionDef {
         id: SECTION_BORDER,
-        tab: TAB_APPEARANCE,
+        page: SettingsPageId::Appearance,
         label: "Active border",
     },
     SectionDef {
         id: SECTION_UNDERLAY,
-        tab: TAB_APPEARANCE,
+        page: SettingsPageId::Appearance,
         label: "Group underlay",
     },
     SectionDef {
         id: SECTION_DRAG_PREVIEW,
-        tab: TAB_APPEARANCE,
+        page: SettingsPageId::Appearance,
         label: "Drag preview",
     },
     SectionDef {
         id: SECTION_PAGER_HIGHLIGHT,
-        tab: TAB_APPEARANCE,
+        page: SettingsPageId::Appearance,
         label: "Pager highlight",
     },
 ];
@@ -226,7 +247,7 @@ pub struct FieldDef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelSlot {
     pub id: &'static str,
-    pub tab: &'static str,
+    pub page: SettingsPageId,
     pub section: &'static str,
     pub label: &'static str,
 }
@@ -903,12 +924,6 @@ pub fn find_field(id: &str) -> Option<&'static FieldDef> {
     ALL_FIELDS.iter().find(|field| field.id == id)
 }
 
-/// Find one tab by stable ID.
-#[must_use]
-pub fn find_tab(id: &str) -> Option<&'static TabDef> {
-    ALL_TABS.iter().find(|tab| tab.id == id)
-}
-
 /// Find one section by stable ID.
 #[must_use]
 pub fn find_section(id: &str) -> Option<&'static SectionDef> {
@@ -1039,40 +1054,53 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn four_tabs_with_stable_ids() {
-        let ids: Vec<&str> = ALL_TABS.iter().map(|tab| tab.id).collect();
+    fn six_pages_with_stable_ids() {
+        let ids: Vec<&str> = SettingsPageId::ALL.iter().map(|page| page.id()).collect();
         assert_eq!(
             ids,
             vec![
-                TAB_TILING_WORKSPACES,
-                TAB_APPEARANCE,
-                TAB_SHORTCUTS,
-                TAB_DESKTOP_INTEGRATION
+                "tiling",
+                "workspaces",
+                "appearance",
+                "keybindings",
+                "apps-and-gaming",
+                "system"
             ]
         );
         let mut seen = BTreeSet::new();
-        for tab in ALL_TABS {
-            assert!(seen.insert(tab.id), "duplicate {}", tab.id);
-            assert!(!tab.label.is_empty(), "{}", tab.id);
+        for page in SettingsPageId::ALL {
+            assert!(seen.insert(page.id()), "duplicate {}", page.id());
+            assert!(!page.label().is_empty(), "{}", page.id());
+            assert_eq!(SettingsPageId::from_id(page.id()), Some(page));
         }
-        let labels: Vec<&str> = ALL_TABS.iter().map(|tab| tab.label).collect();
+        assert_eq!(SettingsPageId::from_id("tiling-workspaces"), None);
+        let labels: Vec<&str> = SettingsPageId::ALL
+            .iter()
+            .map(|page| page.label())
+            .collect();
         assert_eq!(
             labels,
             vec![
-                "Tiling & Workspaces",
+                "Tiling",
+                "Workspaces & Displays",
                 "Appearance",
-                "Shortcuts",
-                "Desktop Integration"
+                "Keybindings",
+                "Apps & Gaming",
+                "System"
             ]
         );
     }
 
     #[test]
-    fn sections_point_at_known_tabs() {
+    fn sections_point_at_known_pages() {
         let mut seen = BTreeSet::new();
         for section in ALL_SECTIONS {
             assert!(seen.insert(section.id), "duplicate {}", section.id);
-            assert!(find_tab(section.tab).is_some(), "{}", section.id);
+            assert!(
+                SettingsPageId::ALL.contains(&section.page),
+                "{}",
+                section.id
+            );
             assert!(!section.label.is_empty(), "{}", section.id);
         }
     }
@@ -1244,14 +1272,16 @@ mod tests {
     }
 
     #[test]
-    fn timing_and_tab_placement_are_explicit() {
+    fn timing_and_page_placement_are_explicit() {
         for field in ALL_FIELDS {
             let section = find_section(field.section).expect("section");
             assert!(
-                section.tab == TAB_TILING_WORKSPACES || section.tab == TAB_APPEARANCE,
-                "portable {} on native tab {}",
+                section.page == SettingsPageId::Tiling
+                    || section.page == SettingsPageId::Workspaces
+                    || section.page == SettingsPageId::Appearance,
+                "portable {} on native page {}",
                 field.id,
-                section.tab
+                section.page.id()
             );
         }
     }

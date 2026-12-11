@@ -439,7 +439,7 @@ fn windows_keep_os_uses_only_approved_safe_fallbacks() {
         ActionId::LaunchTerminal,
         &["Primary+Ctrl+Q"],
     );
-    assert_binding(&hyprland_keep, ActionId::ToggleSticky, &["Primary+Shift+V"]);
+    assert_binding(&hyprland_keep, ActionId::ToggleSticky, &[]);
 
     let sway_keep = resolve_with(
         HostPlatform::Windows,
@@ -495,6 +495,44 @@ fn windows_keep_os_uses_only_approved_safe_fallbacks() {
     let lock = find_conflict(&cosmic_override, ActionId::FocusRight, c("Primary+L"))
         .expect("Windows profile lock chord must still require native opt-in");
     assert_eq!(lock.severity, ConflictSeverity::UninterceptableOptIn);
+}
+
+#[test]
+fn windows_override_os_warns_that_shift_v_cycles_notifications() {
+    let windows_override = resolve_with(
+        HostPlatform::Windows,
+        ShortcutProfile::Hyprland,
+        ConflictMode::OverrideOs,
+        PrimaryModifierRole::Super,
+        &ShortcutOverrides::new(),
+        &[],
+    );
+    assert_binding(
+        &windows_override,
+        ActionId::ToggleSticky,
+        &["Primary+Shift+V"],
+    );
+    assert_binding(&windows_override, ActionId::ToggleFloat, &["Primary+V"]);
+    let cycle = find_conflict(
+        &windows_override,
+        ActionId::ToggleSticky,
+        c("Primary+Shift+V"),
+    )
+    .expect("Windows notifications cycle override warning");
+    assert_eq!(cycle.severity, ConflictSeverity::Overrideable);
+    assert_eq!(cycle.holder_label, "Windows Notifications Cycle");
+    assert_eq!(cycle.safe_fallback, None);
+
+    let kde_keep = resolve_with(
+        HostPlatform::Kde,
+        ShortcutProfile::Hyprland,
+        ConflictMode::KeepOs,
+        PrimaryModifierRole::Super,
+        &ShortcutOverrides::new(),
+        &[],
+    );
+    assert_binding(&kde_keep, ActionId::ToggleSticky, &["Primary+Shift+V"]);
+    assert!(find_conflict(&kde_keep, ActionId::ToggleSticky, c("Primary+Shift+V")).is_none());
 }
 
 #[test]

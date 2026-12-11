@@ -4,15 +4,14 @@ use crate::settings::{
     NATIVE_PANELS, WINDOWS_FIELD_MAPPINGS, WINDOWS_ONLY_FIELDS, WINDOWS_UNSUPPORTED_FIELDS,
 };
 use std::collections::BTreeSet;
-use tiler_core::settings_catalog::{ALL_FIELDS, ALL_TABS, find_section, find_tab};
+use tiler_core::settings_catalog::{ALL_FIELDS, SettingsPageId, find_section};
 
 fn px(value: i32, dpi: u32) -> i32 {
     ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32
 }
 
 #[test]
-fn four_tabs_come_from_the_catalog() {
-    assert_eq!(TAB_COUNT, ALL_TABS.len());
+fn legacy_tabs_group_canonical_pages() {
     assert_eq!(TAB_COUNT, 4);
     let titles = tab_titles();
     assert_eq!(
@@ -24,10 +23,15 @@ fn four_tabs_come_from_the_catalog() {
             "Desktop Integration"
         ]
     );
-    for (index, title) in titles.iter().enumerate() {
-        let tab = find_tab(ALL_TABS[index].id).expect("known tab");
-        assert_eq!(&tab.label, title);
-    }
+    assert_eq!(legacy_tab_index(SettingsPageId::Tiling), TAB_TILING);
+    assert_eq!(legacy_tab_index(SettingsPageId::Workspaces), TAB_TILING);
+    assert_eq!(legacy_tab_index(SettingsPageId::Appearance), TAB_APPEARANCE);
+    assert_eq!(legacy_tab_index(SettingsPageId::Keybindings), TAB_SHORTCUTS);
+    assert_eq!(
+        legacy_tab_index(SettingsPageId::AppsAndGaming),
+        TAB_SHORTCUTS
+    );
+    assert_eq!(legacy_tab_index(SettingsPageId::System), TAB_DESKTOP);
 }
 
 #[test]
@@ -36,7 +40,11 @@ fn windows_sections_point_at_known_tabs() {
     let mut seen = BTreeSet::new();
     for section in WINDOWS_SECTIONS {
         assert!(seen.insert(section.id), "duplicate {}", section.id);
-        assert!(find_tab(section.tab).is_some(), "{}", section.id);
+        assert!(
+            SettingsPageId::ALL.contains(&section.page),
+            "{}",
+            section.id
+        );
         assert!(!section.label.is_empty(), "{}", section.id);
         assert!(section_tab_index(section.id).is_some(), "{}", section.id);
     }

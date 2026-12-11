@@ -10,13 +10,14 @@
 //! storage semantics, no native operations, no generic field setter
 //! triggers an operation here.
 //!
-//! Tabs (from `ALL_TABS`): 0 Tiling & Workspaces, 1 Appearance,
-//! 2 Shortcuts, 3 Desktop Integration. `None` tab means window chrome
+//! Legacy tabs (adapter-owned grouping of the six canonical pages):
+//! 0 Tiling & Workspaces, 1 Appearance, 2 Shortcuts,
+//! 3 Desktop Integration. `None` tab means window chrome
 //! (tab strip, global badge, status, buttons): always visible.
 
 use tiler_core::settings_catalog::{
-    ALL_SECTIONS, ALL_TABS, FIELD_PAGER_HIGHLIGHT_COLOR, FIELD_PAGER_HIGHLIGHT_USE_THEME,
-    FieldType, SECTION_PAGER_HIGHLIGHT, find_section,
+    ALL_SECTIONS, FIELD_PAGER_HIGHLIGHT_COLOR, FIELD_PAGER_HIGHLIGHT_USE_THEME, FieldType,
+    SECTION_PAGER_HIGHLIGHT, SettingsPageId, find_section,
 };
 
 use crate::settings::{NATIVE_PANELS, WINDOWS_SECTIONS, windows_field_def};
@@ -83,8 +84,8 @@ pub const LINE_PX: i32 = 16;
 /// conflict plus warning counts stay fully visible instead of clipping.
 pub const BADGE_MAX_CHARS: usize = 154;
 
-/// Number of tabs; always the catalog length, never a second count.
-pub const TAB_COUNT: usize = ALL_TABS.len();
+/// Number of legacy tabs in this adapter-owned grouping.
+pub const TAB_COUNT: usize = 4;
 
 /// Tab index for Tiling & Workspaces.
 pub const TAB_TILING: usize = 0;
@@ -95,15 +96,29 @@ pub const TAB_SHORTCUTS: usize = 2;
 /// Tab index for Desktop Integration.
 pub const TAB_DESKTOP: usize = 3;
 
-/// Tab titles in order, straight from the portable catalog.
+/// Legacy tab titles in order. See [`legacy_tab_index`] for the grouping.
 #[must_use]
 pub fn tab_titles() -> [&'static str; TAB_COUNT] {
     [
-        ALL_TABS[TAB_TILING].label,
-        ALL_TABS[TAB_APPEARANCE].label,
-        ALL_TABS[TAB_SHORTCUTS].label,
-        ALL_TABS[TAB_DESKTOP].label,
+        "Tiling & Workspaces",
+        "Appearance",
+        "Shortcuts",
+        "Desktop Integration",
     ]
+}
+
+/// Legacy tab index for one canonical page. Tiling and Workspaces share
+/// the legacy Tiling & Workspaces tab; Keybindings and Apps & Gaming
+/// share the legacy Shortcuts tab (where gaming operations already
+/// live); System uses the legacy Desktop Integration tab.
+#[must_use]
+pub const fn legacy_tab_index(page: SettingsPageId) -> usize {
+    match page {
+        SettingsPageId::Tiling | SettingsPageId::Workspaces => TAB_TILING,
+        SettingsPageId::Appearance => TAB_APPEARANCE,
+        SettingsPageId::Keybindings | SettingsPageId::AppsAndGaming => TAB_SHORTCUTS,
+        SettingsPageId::System => TAB_DESKTOP,
+    }
 }
 
 /// Cycle tabs for Ctrl+Tab (`forward`) / Ctrl+Shift+Tab (backward). Wraps.
@@ -125,17 +140,17 @@ pub fn section_tab_index(section: &str) -> Option<usize> {
     if section == SECTION_PAGER_HIGHLIGHT {
         return Some(TAB_DESKTOP);
     }
-    let tab = ALL_SECTIONS
+    let page = ALL_SECTIONS
         .iter()
         .find(|known| known.id == section)
-        .map(|known| known.tab)
+        .map(|known| known.page)
         .or_else(|| {
             WINDOWS_SECTIONS
                 .iter()
                 .find(|known| known.id == section)
-                .map(|known| known.tab)
+                .map(|known| known.page)
         })?;
-    ALL_TABS.iter().position(|known| known.id == tab)
+    Some(legacy_tab_index(page))
 }
 
 /// Tab index for one native panel id, through its section.
@@ -147,8 +162,9 @@ pub fn panel_tab_index(panel: &str) -> Option<usize> {
 
 /// Which tab owns one automated control id, derived from the field
 /// section (scalars) or the panel slot section (actions) through the
-/// catalog tab tables. `None` means window chrome (always visible): tab
-/// strip, global badge, status, Apply/Revert/Close.
+/// catalog pages and this adapter's legacy grouping. `None` means
+/// window chrome (always visible): tab strip, global badge, status,
+/// Apply/Revert/Close.
 #[must_use]
 pub fn control_tab(id: u32) -> Option<usize> {
     if matches!(

@@ -11,9 +11,8 @@
 
 use tiler_core::settings_catalog::{
     FIELD_PAGER_HIGHLIGHT_COLOR, FIELD_PAGER_HIGHLIGHT_USE_THEME, FieldDef, PanelSlot, SectionDef,
-    SettingValue, Timing, Validity, find_field,
+    SettingValue, SettingsPageId, Timing, Validity, find_field,
 };
-use tiler_core::settings_catalog::{TAB_DESKTOP_INTEGRATION, TAB_SHORTCUTS};
 
 use super::{Settings, validate_settings};
 
@@ -21,51 +20,52 @@ use super::{Settings, validate_settings};
 // Windows-only sections and panels
 // ---------------------------------------------------------------------------
 
-/// Takeover and Win+L section on the Shortcuts tab.
+/// Takeover and Win+L section on the Keybindings page.
 pub const SECTION_SHORTCUTS_TAKEOVER: &str = "shortcuts.takeover";
-/// Preset section on the Shortcuts tab.
+/// Preset section on the Keybindings page.
 pub const SECTION_SHORTCUTS_PRESETS: &str = "shortcuts.presets";
-/// Binding editor section on the Shortcuts tab.
+/// Binding editor section on the Keybindings page.
 pub const SECTION_SHORTCUTS_BINDINGS: &str = "shortcuts.bindings";
-/// Gaming operations section on the Shortcuts tab.
+/// Gaming operations section on the Apps & Gaming page.
 pub const SECTION_SHORTCUTS_GAMING: &str = "shortcuts.gaming";
-/// Snap policy section on the Desktop Integration tab.
+/// Snap policy section on the System page.
 pub const SECTION_DESKTOP_SNAP: &str = "desktop.snap";
-/// Taskbar pager section on the Desktop Integration tab.
+/// Taskbar pager section on the System page.
 pub const SECTION_DESKTOP_PAGER: &str = "desktop.pager";
 
 /// Windows-only sections in stable order. Lets renderers derive each
-/// Windows field/panel tab from its section (like the portable
-/// `ALL_SECTIONS`) instead of keeping a second hardcoded tab list.
+/// Windows field/panel legacy tab from its section page (like the
+/// portable `ALL_SECTIONS`) instead of keeping a second hardcoded tab
+/// list.
 pub const WINDOWS_SECTIONS: &[SectionDef] = &[
     SectionDef {
         id: SECTION_SHORTCUTS_TAKEOVER,
-        tab: TAB_SHORTCUTS,
+        page: SettingsPageId::Keybindings,
         label: "Takeover",
     },
     SectionDef {
         id: SECTION_SHORTCUTS_PRESETS,
-        tab: TAB_SHORTCUTS,
+        page: SettingsPageId::Keybindings,
         label: "Presets",
     },
     SectionDef {
         id: SECTION_SHORTCUTS_BINDINGS,
-        tab: TAB_SHORTCUTS,
+        page: SettingsPageId::Keybindings,
         label: "Binding editor",
     },
     SectionDef {
         id: SECTION_SHORTCUTS_GAMING,
-        tab: TAB_SHORTCUTS,
+        page: SettingsPageId::AppsAndGaming,
         label: "Gaming operations",
     },
     SectionDef {
         id: SECTION_DESKTOP_SNAP,
-        tab: TAB_DESKTOP_INTEGRATION,
+        page: SettingsPageId::System,
         label: "Snap policy",
     },
     SectionDef {
         id: SECTION_DESKTOP_PAGER,
-        tab: TAB_DESKTOP_INTEGRATION,
+        page: SettingsPageId::System,
         label: "Taskbar pager",
     },
 ];
@@ -287,37 +287,37 @@ pub const WINDOWS_FIELD_MAPPINGS: &[FieldStorageMap] = &[
 pub const NATIVE_PANELS: &[PanelSlot] = &[
     PanelSlot {
         id: "native.takeover-policy",
-        tab: tiler_core::settings_catalog::TAB_SHORTCUTS,
+        page: SettingsPageId::Keybindings,
         section: SECTION_SHORTCUTS_TAKEOVER,
         label: "Takeover policy",
     },
     PanelSlot {
         id: "native.win-l-remediation",
-        tab: tiler_core::settings_catalog::TAB_SHORTCUTS,
+        page: SettingsPageId::Keybindings,
         section: SECTION_SHORTCUTS_TAKEOVER,
         label: "Win+L remediation",
     },
     PanelSlot {
         id: "native.shortcut-presets",
-        tab: tiler_core::settings_catalog::TAB_SHORTCUTS,
+        page: SettingsPageId::Keybindings,
         section: SECTION_SHORTCUTS_PRESETS,
         label: "Shortcut presets",
     },
     PanelSlot {
         id: "native.binding-editor",
-        tab: tiler_core::settings_catalog::TAB_SHORTCUTS,
+        page: SettingsPageId::Keybindings,
         section: SECTION_SHORTCUTS_BINDINGS,
         label: "Binding editor",
     },
     PanelSlot {
         id: "native.gaming-operations",
-        tab: tiler_core::settings_catalog::TAB_SHORTCUTS,
+        page: SettingsPageId::AppsAndGaming,
         section: SECTION_SHORTCUTS_GAMING,
         label: "Gaming operations",
     },
     PanelSlot {
         id: "native.snap-policy",
-        tab: tiler_core::settings_catalog::TAB_DESKTOP_INTEGRATION,
+        page: SettingsPageId::System,
         section: SECTION_DESKTOP_SNAP,
         label: "Snap policy",
     },
@@ -489,7 +489,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use tiler_core::settings_catalog::{
-        ALL_FIELDS, ALL_SECTIONS, ALL_TABS, FieldType, SettingValue, Validity, validate_text,
+        ALL_FIELDS, ALL_SECTIONS, FieldType, SettingValue, SettingsPageId, Validity, validate_text,
     };
 
     /// All scalar leaves under `core`: flattens the serialized `CoreSettings`
@@ -814,11 +814,14 @@ mod tests {
 
     #[test]
     fn windows_sections_and_fields_are_valid() {
-        let tabs: BTreeSet<&str> = ALL_TABS.iter().map(|tab| tab.id).collect();
         let mut seen_sections = BTreeSet::new();
         for section in WINDOWS_SECTIONS {
             assert!(seen_sections.insert(section.id), "duplicate {}", section.id);
-            assert!(tabs.contains(section.tab), "{}", section.id);
+            assert!(
+                SettingsPageId::ALL.contains(&section.page),
+                "{}",
+                section.id
+            );
             assert!(!section.label.is_empty(), "{}", section.id);
         }
         assert_eq!(WINDOWS_SECTIONS.len(), 6);
@@ -853,9 +856,9 @@ mod tests {
     #[test]
     fn portable_and_windows_ids_share_no_collisions() {
         let mut seen = BTreeSet::new();
-        for id in ALL_TABS
+        for id in SettingsPageId::ALL
             .iter()
-            .map(|tab| tab.id)
+            .map(|page| page.id())
             .chain(ALL_SECTIONS.iter().map(|section| section.id))
             .chain(WINDOWS_SECTIONS.iter().map(|section| section.id))
             .chain(ALL_FIELDS.iter().map(|field| field.id))
@@ -867,8 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn native_panels_declared_exactly_once_with_valid_tabs() {
-        let tabs: BTreeSet<&str> = ALL_TABS.iter().map(|tab| tab.id).collect();
+    fn native_panels_declared_exactly_once_with_valid_pages() {
         let sections: BTreeSet<&str> = ALL_SECTIONS
             .iter()
             .map(|section| section.id)
@@ -885,7 +887,7 @@ mod tests {
         let mut seen = BTreeSet::new();
         for panel in NATIVE_PANELS {
             assert!(seen.insert(panel.id), "duplicate {}", panel.id);
-            assert!(tabs.contains(panel.tab), "{}", panel.id);
+            assert!(SettingsPageId::ALL.contains(&panel.page), "{}", panel.id);
             assert!(sections.contains(panel.section), "{}", panel.id);
             assert!(!panel.label.is_empty(), "{}", panel.id);
         }

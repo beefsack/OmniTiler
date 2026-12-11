@@ -95,6 +95,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-10: User decision: use Certum Open Source Code Signing (SimplySign Cloud) for Windows `v0.1.0` releases (local `SimplySign Desktop` + `signtool.exe` fallback), with SignPath.io OSS as a post-0.1 migration option once an initial public release exists ([Windows distribution](decisions/windows.md#windows-01-distribution-signing-and-uninstall-revert)).
 - 2026-12-11: User decision: ratify the [D1.1 W4 neutral shell classification amendment](porting/world-contract.md#neutral-classification-vocabulary-and-applicability) and the [J1 Wayland/libei prefix families](decisions/gaming.md#pre-01-gaming-verification-thresholds-and-tooling).
 - 2026-12-11: User decision: KDE tray snapshot validity is event-driven, with no heartbeat or elapsed expiry; the tray shows last authenticated state, not a continuous script-health guarantee ([Settings](decisions/settings.md#tray-ownership-and-status)).
+- 2026-12-11: User decision: ratify [Settings control-plane v1](porting/settings-control-plane.md) (S1): bounded typed JSON lines on Windows/macOS and named Linux D-Bus methods, with existing diagnostics signatures unchanged and no Linux `NotifySettingsChanged`.
 
 ## Tentative decisions
 

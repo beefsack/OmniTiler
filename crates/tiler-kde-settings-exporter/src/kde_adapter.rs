@@ -22,7 +22,7 @@
 //! hidden `shortcutProfile` schema entry remains KDE-native-only. Shared
 //! catalog metadata is unchanged.
 
-use tiler_core::settings_catalog::{self, EnumOption, FieldDef};
+use tiler_core::settings_catalog::{self, EnumOption, FieldDef, SettingsPageId};
 
 // ---------------------------------------------------------------------------
 // Config groups (unchanged KDE storage locations)
@@ -37,7 +37,29 @@ pub const GROUP_EFFECT: &str = "Effect-omnitiler-active-border";
 // Tabs (native order and titles preserved)
 // ---------------------------------------------------------------------------
 
-/// One KDE settings tab: catalog tab id plus native page widget and title.
+/// Legacy KDE tab id grouping the canonical Tiling and Workspaces pages.
+pub const LEGACY_TAB_TILING_WORKSPACES: &str = "tiling-workspaces";
+/// Legacy KDE tab id for the canonical Appearance page.
+pub const LEGACY_TAB_APPEARANCE: &str = "appearance";
+/// Legacy KDE tab id grouping the canonical Keybindings and
+/// Apps & Gaming pages.
+pub const LEGACY_TAB_SHORTCUTS: &str = "shortcuts";
+/// Legacy KDE tab id for the canonical System page.
+pub const LEGACY_TAB_DESKTOP_INTEGRATION: &str = "desktop-integration";
+
+/// Legacy KDE tab id for one canonical page. Adapter-owned grouping:
+/// the retained dialog keeps its four tabs and their ids unchanged.
+#[must_use]
+pub const fn legacy_tab_id(page: SettingsPageId) -> &'static str {
+    match page {
+        SettingsPageId::Tiling | SettingsPageId::Workspaces => LEGACY_TAB_TILING_WORKSPACES,
+        SettingsPageId::Appearance => LEGACY_TAB_APPEARANCE,
+        SettingsPageId::Keybindings | SettingsPageId::AppsAndGaming => LEGACY_TAB_SHORTCUTS,
+        SettingsPageId::System => LEGACY_TAB_DESKTOP_INTEGRATION,
+    }
+}
+
+/// One KDE settings tab: legacy tab id plus native page widget and title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdeTab {
     pub tab_id: &'static str,
@@ -54,22 +76,22 @@ pub const TILING_TAB_UI_SOURCE: &str = "Tiling &amp;&amp; Workspaces";
 /// All four tabs in native page order.
 pub const KDE_TABS: &[KdeTab] = &[
     KdeTab {
-        tab_id: settings_catalog::TAB_TILING_WORKSPACES,
+        tab_id: LEGACY_TAB_TILING_WORKSPACES,
         page_widget: "tilingTab",
         native_title: "Tiling && Workspaces",
     },
     KdeTab {
-        tab_id: settings_catalog::TAB_APPEARANCE,
+        tab_id: LEGACY_TAB_APPEARANCE,
         page_widget: "appearanceTab",
         native_title: "Appearance",
     },
     KdeTab {
-        tab_id: settings_catalog::TAB_SHORTCUTS,
+        tab_id: LEGACY_TAB_SHORTCUTS,
         page_widget: "shortcutsTab",
         native_title: "Shortcuts",
     },
     KdeTab {
-        tab_id: settings_catalog::TAB_DESKTOP_INTEGRATION,
+        tab_id: LEGACY_TAB_DESKTOP_INTEGRATION,
         page_widget: "desktopTab",
         native_title: "Desktop Integration",
     },
@@ -436,61 +458,61 @@ pub struct KdePanel {
 pub const KDE_NATIVE_PANELS: &[KdePanel] = &[
     KdePanel {
         panel_id: "native.shortcut-status",
-        tab_id: settings_catalog::TAB_SHORTCUTS,
+        tab_id: legacy_tab_id(SettingsPageId::Keybindings),
         placement: PLACEMENT_TAB,
         widget: "shortcutStatusLabel",
     },
     KdePanel {
         panel_id: "native.shortcut-error",
-        tab_id: settings_catalog::TAB_SHORTCUTS,
+        tab_id: legacy_tab_id(SettingsPageId::Keybindings),
         placement: PLACEMENT_TAB,
         widget: "shortcutErrorLabel",
     },
     KdePanel {
         panel_id: "native.shortcut-conflicts",
-        tab_id: settings_catalog::TAB_SHORTCUTS,
+        tab_id: legacy_tab_id(SettingsPageId::Keybindings),
         placement: PLACEMENT_TAB,
         widget: "shortcutConflictList",
     },
     KdePanel {
         panel_id: "native.shortcut-presets",
-        tab_id: settings_catalog::TAB_SHORTCUTS,
+        tab_id: legacy_tab_id(SettingsPageId::Keybindings),
         placement: PLACEMENT_TAB,
         widget: "shortcutAuthenticButton",
     },
     KdePanel {
         panel_id: "native.shortcut-presets-compatible",
-        tab_id: settings_catalog::TAB_SHORTCUTS,
+        tab_id: legacy_tab_id(SettingsPageId::Keybindings),
         placement: PLACEMENT_TAB,
         widget: "shortcutCompatibleButton",
     },
     KdePanel {
         panel_id: "native.shortcut-apply",
-        tab_id: settings_catalog::TAB_SHORTCUTS,
+        tab_id: legacy_tab_id(SettingsPageId::Keybindings),
         placement: PLACEMENT_TAB,
         widget: "shortcutApplyButton",
     },
     KdePanel {
         panel_id: "native.shortcut-revert",
-        tab_id: settings_catalog::TAB_SHORTCUTS,
+        tab_id: legacy_tab_id(SettingsPageId::Keybindings),
         placement: PLACEMENT_TAB,
         widget: "shortcutRevertButton",
     },
     KdePanel {
         panel_id: "native.window-tiling-conflict",
-        tab_id: settings_catalog::TAB_DESKTOP_INTEGRATION,
+        tab_id: legacy_tab_id(SettingsPageId::System),
         placement: PLACEMENT_TAB,
         widget: "windowTilingRow",
     },
     KdePanel {
         panel_id: "native.window-maximize-conflict",
-        tab_id: settings_catalog::TAB_DESKTOP_INTEGRATION,
+        tab_id: legacy_tab_id(SettingsPageId::System),
         placement: PLACEMENT_TAB,
         widget: "windowMaximizeRow",
     },
     KdePanel {
         panel_id: "native.window-borders-conflict",
-        tab_id: settings_catalog::TAB_DESKTOP_INTEGRATION,
+        tab_id: legacy_tab_id(SettingsPageId::System),
         placement: PLACEMENT_TAB,
         widget: "windowBordersRow",
     },
@@ -521,7 +543,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use tiler_core::settings_catalog::{
-        ALL_FIELDS, ALL_TABS, FieldType, SettingValue, find_section, find_tab,
+        ALL_FIELDS, FieldType, SettingValue, SettingsPageId, find_section,
     };
 
     /// Independent golden expectations: rendered default, schema type and
@@ -838,12 +860,16 @@ mod tests {
         let ui = std::fs::read_to_string(root.join("kwin/native-effect/unifiedsettings.ui"))
             .expect("ui readable");
         assert!(ui.contains(TILING_TAB_UI_SOURCE));
+        let legacy_tab_ids: BTreeSet<&str> = SettingsPageId::ALL
+            .iter()
+            .map(|page| legacy_tab_id(*page))
+            .collect();
         for tab in KDE_TABS {
             assert!(ui.contains(tab.page_widget), "{}", tab.page_widget);
-            if tab.tab_id != settings_catalog::TAB_TILING_WORKSPACES {
+            if tab.tab_id != LEGACY_TAB_TILING_WORKSPACES {
                 assert!(ui.contains(tab.native_title), "{}", tab.native_title);
             }
-            assert!(find_tab(tab.tab_id).is_some(), "{}", tab.tab_id);
+            assert!(legacy_tab_ids.contains(tab.tab_id), "{}", tab.tab_id);
         }
         for label in GOLDEN_UI_LABELS {
             assert!(ui.contains(label), "{label}");
@@ -859,7 +885,12 @@ mod tests {
     #[test]
     fn tabs_and_native_panels_match_native_structure() {
         let ids: Vec<&str> = KDE_TABS.iter().map(|tab| tab.tab_id).collect();
-        let want: Vec<&str> = ALL_TABS.iter().map(|tab| tab.id).collect();
+        let want: Vec<&str> = vec![
+            "tiling-workspaces",
+            "appearance",
+            "shortcuts",
+            "desktop-integration",
+        ];
         assert_eq!(ids, want);
         assert_eq!(KDE_TABS.len(), 4);
         let mut seen_panels = BTreeSet::new();
@@ -876,7 +907,17 @@ mod tests {
                 panel.panel_id
             );
             if panel.placement == PLACEMENT_TAB {
-                assert!(find_tab(panel.tab_id).is_some(), "{}", panel.panel_id);
+                assert!(
+                    [
+                        LEGACY_TAB_TILING_WORKSPACES,
+                        LEGACY_TAB_APPEARANCE,
+                        LEGACY_TAB_SHORTCUTS,
+                        LEGACY_TAB_DESKTOP_INTEGRATION,
+                    ]
+                    .contains(&panel.tab_id),
+                    "{}",
+                    panel.panel_id
+                );
             } else {
                 // Below-strip panels sit outside every tab; claiming a tab
                 // would misplace them on integration.
@@ -887,8 +928,9 @@ mod tests {
             let def = kde_catalog_def(field).expect("catalog def");
             let section = find_section(def.section).expect("section");
             assert!(
-                section.tab == settings_catalog::TAB_TILING_WORKSPACES
-                    || section.tab == settings_catalog::TAB_APPEARANCE,
+                section.page == SettingsPageId::Tiling
+                    || section.page == SettingsPageId::Workspaces
+                    || section.page == SettingsPageId::Appearance,
                 "{}",
                 field.field_id
             );

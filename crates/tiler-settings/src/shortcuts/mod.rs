@@ -699,6 +699,10 @@ static WINDOWS_CONFLICT_RULES: &[StaticConflictRule] = &[
         "Windows Clipboard History",
         chord_of(PC, KeyCode::KeyV),
     ),
+    drop_rule(
+        physical_chord(SUPER_CMD_SHIFT, KeyCode::KeyV),
+        "Windows Notifications Cycle",
+    ),
     fallback_rule(
         physical_chord(SUPER_CMD, KeyCode::KeyF),
         "Windows Feedback Hub",
