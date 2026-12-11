@@ -46,6 +46,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <utility>
 
 namespace KWin
@@ -60,7 +61,9 @@ namespace KWin
 // race that post and deliver into freed memory. Each query therefore
 // gets its own heap receiver, which deletes itself after its one slot.
 // A tracker destroyed mid-query only detaches the receiver, which then
-// absorbs the reply and deletes itself.
+// absorbs the reply and deletes itself. A detached receiver has no
+// QObject parent: if the event loop exits before its reply arrives, that
+// one receiver is leaked at process exit (expected under LSan).
 class KwinNameOwnerQueryReceiver : public QObject
 {
     Q_OBJECT
@@ -163,16 +166,16 @@ private:
             QStringLiteral("GetNameOwner"));
         message.setArguments({QStringLiteral("org.kde.KWin")});
         m_queryEpoch = m_epoch;
-        m_query = new KwinNameOwnerQueryReceiver([this](bool replied, const QString &owner) {
+        auto query = std::make_unique<KwinNameOwnerQueryReceiver>([this](bool replied, const QString &owner) {
             applyQueryResult(replied, owner);
         });
         // Receiver registered before the send: the reply is posted to
-        // this thread in receive order (see the header comment).
-        if (!m_connection.callWithCallback(message, m_query, SLOT(replied(QString)),
+        // this thread in receive order (see the header comment). Ownership
+        // passes to the receiver itself only once a call references it; an
+        // unsent query (connection down) is destroyed by the unique_ptr.
+        if (m_connection.callWithCallback(message, query.get(), SLOT(replied(QString)),
                 SLOT(failed(QDBusError)))) {
-            // Not sent (connection down): no call references the
-            // receiver, so it can be destroyed now.
-            delete std::exchange(m_query, nullptr);
+            m_query = query.release();
         }
     }
 
