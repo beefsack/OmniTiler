@@ -788,7 +788,12 @@ void ActiveWindowBorderEffect::setTrackedWindow(EffectWindow *window)
         connect(m_trackedWindow, &EffectWindow::minimizedChanged, this, &ActiveWindowBorderEffect::updateGroupVisibility);
         connect(m_trackedWindow, &EffectWindow::windowFullScreenChanged, this, &ActiveWindowBorderEffect::updateGroupVisibility);
     } else {
-        m_borderItem.setParentItem(effects->scene()->overlayItem());
+        // No tracked window: detach from the scene graph entirely (null
+        // parent, like the group underlay with no anchor) so the hidden
+        // ring is never visited or damaged as a screen overlay. The item
+        // is a value member with effect lifetime, so detaching only
+        // reparents; the next tracked window re-parents it above.
+        m_borderItem.setParentItem(nullptr);
     }
     retargetTrackedOutput();
 }

@@ -7,7 +7,9 @@
 // delivery (Cancelled, never a premature Released), consumed-Esc Released,
 // unacked-terminal retention across newer starts with exact-identity ack,
 // abort without invented terminals, supersession, foreign-caller denial
-// without displacement, malformed/oversize no-mutation, idle lease, and
+// without displacement, malformed/oversize no-mutation, idle lease,
+// asynchronous KWin-owner tracking (fail-closed while unowned, released
+// owner denied on wait and ack, superseded owner never resurrected), and
 // shutdown invalidation.
 //
 // The harness provides the private bus (run the binary under
@@ -34,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace
@@ -143,6 +146,28 @@ QString currentRevision(KWin::GestureFactsSource *source)
     return QString::number(source->revision());
 }
 
+// One authorization probe: valid calls must reply, denied calls must fail
+// with AccessDenied. The asynchronous owner-tracking legs assert on the
+// reply itself, never on timing.
+void expectGestureReply(Fixture *f, QDBusPendingCallWatcher *watcher, bool valid,
+                        const std::function<void()> &done)
+{
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [f, watcher, valid, done]() {
+        QDBusPendingReply<QString> reply = *watcher;
+        watcher->deleteLater();
+        if (valid) {
+            if (!reply.isValid()) {
+                f->fail("expected an authorized gesture reply", __FILE__, __LINE__);
+                return;
+            }
+        } else if (!reply.isError() || reply.error().type() != QDBusError::AccessDenied) {
+            f->fail("expected AccessDenied from a gesture call", __FILE__, __LINE__);
+            return;
+        }
+        done();
+    });
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -183,7 +208,11 @@ int main(int argc, char **argv)
         TCHECK(&f, f.effect->registerObject(QStringLiteral("/com/omnitiler/Gesture"), f.source,
                                             QDBusConnection::ExportScriptableContents));
         TCHECK(&f, f.effect->interface()->registerService(QStringLiteral("com.omnitiler.Gesture")));
-        TCHECK(&f, f.script->interface()->registerService(QStringLiteral("org.kde.KWin")));
+        // org.kde.KWin deliberately registers on the script connection in
+        // the next step, after the fail-closed probe: the script peer
+        // takes that name there, exactly like production, so its sender
+        // matches the live bus owner only once the asynchronous
+        // name-change signal lands.
         f.next();
     });
 
@@ -193,6 +222,29 @@ int main(int argc, char **argv)
         scriptCaller.emplace(Caller{*f.script, f.effect->baseService()});
         foreignCaller.emplace(Caller{*f.foreign, f.effect->baseService()});
     };
+
+    // Asynchronous owner tracking: while org.kde.KWin is unowned (the
+    // source was constructed before any peer registered it), authorization
+    // fails closed; registering the name on the script connection then
+    // authorizes the script caller through the name-change signal.
+    f.steps.push_back([&]() {
+        makeIfaces();
+        expectGestureReply(&f, asyncWaitGesture(*scriptCaller, gestureRequest(QString(), QString(), 20000)), false, [&]() {
+            TCHECK(&f, f.script->interface()->registerService(QStringLiteral("org.kde.KWin")));
+            f.next();
+        });
+    });
+
+    // Teardown with an unresolved owner query: construct and immediately
+    // destroy a throwaway source in the same turn (its initial GetNameOwner
+    // is still in flight). Tracker teardown must destroy the query watcher
+    // exactly once through service-watcher ownership (ASan-verified, no
+    // double delete).
+    f.steps.push_back([&]() {
+        auto *throwaway = new KWin::GestureFactsSource(*f.effect, &app);
+        delete throwaway;
+        f.next();
+    });
 
     // Step 1: immediate bootstrap on unknown identity: idle names no
     // gesture (serial "0"), never a fabricated terminal.
@@ -577,6 +629,72 @@ int main(int argc, char **argv)
             TCHECK(&f, body.value(QStringLiteral("serial")).toString() == QStringLiteral("0"));
             TCHECK(&f, body.value(QStringLiteral("phase")).toString() == QStringLiteral("idle"));
             f.next();
+        });
+    });
+
+    // Step 12b: asynchronous owner flip (never a synchronous re-resolution
+    // on the serving thread): a waiter armed by the current owner is
+    // cancelled with AccessDenied and no fact payload the moment
+    // org.kde.KWin is released, so the superseded owner receives no later
+    // data. The released/re-registered name still denies the old script
+    // caller on wait and ack (the superseded owner is never resurrected);
+    // the successor foreign owner can arm and receive the next snapshot;
+    // restoring the name to the script connection authorizes the script
+    // caller again.
+    f.steps.push_back([&]() {
+        const QString unknownRequest = gestureRequest(QString(), QString(), 20000);
+        const QString ackRequest = gestureRequest(f.instance, QStringLiteral("1"), 20000);
+        auto *held = asyncWaitGesture(*scriptCaller,
+            gestureRequestRev(f.instance, QStringLiteral("0"), currentRevision(f.source), 20000));
+        QTimer::singleShot(200, &app, [&, held]() {
+            TCHECK(&f, !held->isFinished());
+            TCHECK(&f, f.script->unregisterService(QStringLiteral("org.kde.KWin")));
+        });
+        QObject::connect(held, &QDBusPendingCallWatcher::finished, &app, [&, held, unknownRequest, ackRequest]() {
+            QDBusPendingReply<QString> reply = *held;
+            held->deleteLater();
+            TCHECK(&f, reply.isError());
+            TCHECK(&f, reply.error().type() == QDBusError::AccessDenied);
+            TCHECK(&f, !reply.value().contains(QStringLiteral("\"instance\"")));
+            expectGestureReply(&f, asyncWaitGesture(*scriptCaller, unknownRequest), false, [&, unknownRequest, ackRequest]() {
+                expectGestureReply(&f, asyncAckGesture(*scriptCaller, ackRequest), false, [&, unknownRequest, ackRequest]() {
+                    TCHECK(&f, f.foreign->interface()->registerService(QStringLiteral("org.kde.KWin")));
+                    expectGestureReply(&f, asyncWaitGesture(*scriptCaller, unknownRequest), false, [&, unknownRequest, ackRequest]() {
+                        // Successor arms as the new owner and receives the
+                        // next snapshot on the next gesture transition.
+                        auto *successor = asyncWaitGesture(*foreignCaller, gestureRequestRev(f.instance,
+                            QStringLiteral("0"), currentRevision(f.source), 20000));
+                        auto successorSerial = std::make_shared<QString>();
+                        QTimer::singleShot(100, &app, [&, successor, successorSerial]() {
+                            TCHECK(&f, !successor->isFinished());
+                            *successorSerial = QString::number(f.source->gestureStarted(
+                                QStringLiteral("win-successor"), QStringLiteral("move"), QRect(0, 0, 40, 40), true, QPoint(1, 1), false));
+                            TCHECK(&f, *successorSerial != QStringLiteral("0"));
+                        });
+                        QObject::connect(successor, &QDBusPendingCallWatcher::finished, &app,
+                            [&, successor, successorSerial, unknownRequest]() {
+                                QDBusPendingReply<QString> successorReply = *successor;
+                                successor->deleteLater();
+                                TCHECK(&f, successorReply.isValid());
+                                const QJsonObject body = parsePayload(successorReply.value());
+                                TCHECK(&f, body.value(QStringLiteral("changed")).toInt(-1) == 1);
+                                TCHECK(&f, body.value(QStringLiteral("serial")).toString() == *successorSerial);
+                                TCHECK(&f, body.value(QStringLiteral("phase")).toString() == QStringLiteral("started"));
+                                TCHECK(&f, !successorSerial->isEmpty());
+                                TCHECK(&f, f.source->gestureFinished(QStringLiteral("win-successor"), true, QPoint(2, 2))
+                                    == KWin::GesturePhase::Released);
+                                expectGestureReply(&f, asyncAckGesture(*foreignCaller,
+                                    gestureRequest(f.instance, *successorSerial, 20000)), true, [&, unknownRequest]() {
+                                    TCHECK(&f, f.foreign->unregisterService(QStringLiteral("org.kde.KWin")));
+                                    TCHECK(&f, f.script->interface()->registerService(QStringLiteral("org.kde.KWin")));
+                                    expectGestureReply(&f, asyncWaitGesture(*scriptCaller, unknownRequest), true, [&]() {
+                                        f.next();
+                                    });
+                                });
+                            });
+                    });
+                });
+            });
         });
     });
 

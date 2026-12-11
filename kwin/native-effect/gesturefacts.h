@@ -21,7 +21,11 @@
 // terminal waits. A newer Wait supersedes a pending one, which completes
 // unchanged with superseded:1. Only the current KWin bus owner
 // (org.kde.KWin) may wait or ack: any other sender gets AccessDenied with
-// no slot mutation. Malformed requests complete immediately with the
+// no slot mutation. The owner identity is tracked asynchronously
+// (per-service watcher plus initial GetNameOwner reply, applied in
+// receive order; see kwinnamesowner.h): authorization never performs a
+// synchronous RPC on this thread and fails closed while the owner is
+// unknown or unowned. Malformed requests complete immediately with the
 // current snapshot (no mutation, no hold); oversized requests are refused
 // as InvalidArgs.
 //
@@ -60,6 +64,8 @@
 #include <QRect>
 #include <QString>
 #include <QTimer>
+
+#include "kwinnamesowner.h"
 
 namespace KWin
 {
@@ -120,6 +126,12 @@ public:
 private:
     QString currentSnapshot(bool changed, bool superseded, bool available) const;
     void completePending(bool changed, bool superseded, bool available);
+    // Owner-change cancellation for an armed waiter: when the tracked
+    // owner moves away from the waiter's sender, clear the slot and lease
+    // and reply AccessDenied with no fact payload, so a superseded owner
+    // never receives a snapshot (not even an unavailable one carrying
+    // gesture fields). Normal teardown keeps completePending.
+    void cancelPendingForOwnerChange(const QString &newOwner);
     void armWaiter(const QDBusMessage &message, int leaseMs);
     bool isOwnerCaller(const QDBusMessage &message) const;
 
@@ -128,6 +140,11 @@ private:
     QDBusMessage m_waitMessage;
     QTimer m_leaseTimer;
     bool m_waitArmed = false;
+    // Asynchronously tracked org.kde.KWin owner (per-service watcher plus
+    // single-flight initial query, receive-order state, fail-closed
+    // while unknown; see kwinnamesowner.h). The owner-changed callback
+    // resolves a waiter armed by a superseded owner as inactive.
+    KwinNameOwnerTracker m_kwinOwner;
 };
 
 } // namespace KWin

@@ -4,8 +4,10 @@
 // real private bus. Proves the production topology (effect-owned dedicated
 // connection plus the script's sessionBus caller), immediate bootstrap,
 // change wake, idle lease, supersession, foreign-caller denial without
-// displacement, malformed/oversize no-mutation, instance fencing, and
-// shutdown invalidation.
+// displacement, malformed/oversize no-mutation, instance fencing,
+// asynchronous KWin-owner tracking (fail-closed while unowned, released
+// owner denied, superseded owner never resurrected), and shutdown
+// invalidation.
 //
 // The harness provides the private bus (run the binary under
 // dbus-run-session, or any private bus via DBUS_SESSION_BUS_ADDRESS);
@@ -125,6 +127,63 @@ QString waitRequest(const QString &instance, const QString &rev, int leaseMs)
     return QStringLiteral("{\"instance\":\"%1\",\"rev\":\"%2\",\"leaseMs\":%3}").arg(instance, rev).arg(leaseMs);
 }
 
+// One authorization probe: valid waits must reply, denied waits must fail
+// with AccessDenied. The asynchronous owner-tracking legs assert on the
+// reply itself, never on timing.
+void expectFactsReply(Fixture *f, QDBusPendingCallWatcher *watcher, bool valid,
+                      const std::function<void()> &done)
+{
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [f, watcher, valid, done]() {
+        QDBusPendingReply<QString> reply = *watcher;
+        watcher->deleteLater();
+        if (valid) {
+            if (!reply.isValid()) {
+                f->fail("expected an authorized WaitPresentationFacts reply", __FILE__, __LINE__);
+                return;
+            }
+        } else if (!reply.isError() || reply.error().type() != QDBusError::AccessDenied) {
+            f->fail("expected AccessDenied from WaitPresentationFacts", __FILE__, __LINE__);
+            return;
+        }
+        done();
+    });
+}
+
+// Deterministic owner-settle barrier for legs whose source was constructed
+// after org.kde.KWin already had an owner: the cached owner then comes
+// only from the asynchronous initial GetNameOwner reply, whose watcher
+// completion is queued behind the socket burst that may also carry the
+// first Wait. Two Introspect round-trips through the effect connection
+// (the barrier pattern the stage-5 recovery harness already uses) drain
+// that queued completion before the real Wait is sent; authorization
+// itself stays fail-closed in production and is never primed there.
+void primeOwnerRound(Fixture *f, const Caller &caller, int roundsLeft, const std::function<void()> &done);
+
+void primeOwner(Fixture *f, const Caller &caller, const std::function<void()> &done)
+{
+    primeOwnerRound(f, caller, 2, done);
+}
+
+void primeOwnerRound(Fixture *f, const Caller &caller, int roundsLeft, const std::function<void()> &done)
+{
+    if (roundsLeft == 0) {
+        done();
+        return;
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(caller.dest, caller.path,
+        QStringLiteral("org.freedesktop.DBus.Introspectable"), QStringLiteral("Introspect"));
+    auto *watcher = new QDBusPendingCallWatcher(caller.conn.asyncCall(msg));
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [f, watcher, &caller, roundsLeft, done]() {
+        QDBusPendingReply<QString> reply = *watcher;
+        watcher->deleteLater();
+        if (!reply.isValid()) {
+            f->fail("owner priming Introspect barrier failed", __FILE__, __LINE__);
+            return;
+        }
+        primeOwnerRound(f, caller, roundsLeft - 1, done);
+    });
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -163,6 +222,7 @@ int main(int argc, char **argv)
         TCHECK(&f, session.registerObject(QStringLiteral("/com/omnitiler/ActiveBorder"), sharedSource,
                                            QDBusConnection::ExportScriptableContents));
         sharedCaller.emplace(Caller{session, session.baseService()});
+        primeOwner(&f, *sharedCaller, [&]() {
         auto *watcher = asyncWait(*sharedCaller, waitRequest(QString(), QString(), 20000));
         QObject::connect(watcher, &QDBusPendingCallWatcher::finished, &app, [&, watcher]() {
             QDBusPendingReply<QString> reply = *watcher;
@@ -176,6 +236,7 @@ int main(int argc, char **argv)
             TCHECK(&f, !sharedInstance.isEmpty());
             TCHECK(&f, body.value(QStringLiteral("rev")).toString() == QStringLiteral("0"));
             f.next();
+        });
         });
     });
     f.steps.push_back([&]() {
@@ -237,10 +298,11 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
         TCHECK(&f, f.effect->registerObject(QStringLiteral("/com/omnitiler/ActiveBorder"), f.source,
                                             QDBusConnection::ExportScriptableContents));
         TCHECK(&f, f.effect->interface()->registerService(QStringLiteral("com.omnitiler.ActiveBorder")));
-        // The script route runs on KWin's own session connection, which
-        // owns the KWin name: the script peer takes that name here, exactly
-        // like production, so its sender matches the live bus owner.
-        TCHECK(&f, f.script->interface()->registerService(QStringLiteral("org.kde.KWin")));
+        // org.kde.KWin deliberately registers on the script connection in
+        // the next step, after the fail-closed probe: the script peer
+        // takes that name there, exactly like production, so its sender
+        // matches the live bus owner only once the asynchronous
+        // name-change signal lands.
         f.next();
     });
 
@@ -250,6 +312,18 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
         scriptCaller.emplace(Caller{*f.script, f.effect->baseService()});
         foreignCaller.emplace(Caller{*f.foreign, f.effect->baseService()});
     };
+
+    // Asynchronous owner tracking: while org.kde.KWin is unowned (the
+    // source was constructed before any peer registered it), authorization
+    // fails closed; registering the name on the script connection then
+    // authorizes the script caller through the name-change signal.
+    f.steps.push_back([&]() {
+        makeIfaces();
+        expectFactsReply(&f, asyncWait(*scriptCaller, waitRequest(QString(), QString(), 20000)), false, [&]() {
+            TCHECK(&f, f.script->interface()->registerService(QStringLiteral("org.kde.KWin")));
+            f.next();
+        });
+    });
 
     // Preseed leg: a fresh source with no style seed must not claim
     // available:true (no guessed defaults). The first real style push
@@ -264,6 +338,7 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
                                             QDBusConnection::ExportScriptableContents));
         probeCaller.emplace(Caller{*f.script, f.effect->baseService(),
                                         QStringLiteral("/com/omnitiler/ActiveBorderProbe")});
+        primeOwner(&f, *probeCaller, [&]() {
         auto *watcher = asyncWait(*probeCaller, waitRequest(QString(), QString(), 20000));
         QObject::connect(watcher, &QDBusPendingCallWatcher::finished, &app, [&, watcher]() {
             QDBusPendingReply<QString> reply = *watcher;
@@ -278,6 +353,7 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
             probeSource->noteStyle(0.0, 3.0, -1.0, 0.0, true, true);
             TCHECK(&f, probeSource->revision() == 0);
             f.next();
+        });
         });
     });
     f.steps.push_back([&]() {
@@ -295,6 +371,17 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
             probeSource = nullptr;
             f.next();
         });
+    });
+
+    // Teardown with an unresolved owner query: construct and immediately
+    // destroy a throwaway source in the same turn (its initial GetNameOwner
+    // is still in flight). Tracker teardown must destroy the query watcher
+    // exactly once through service-watcher ownership (ASan-verified, no
+    // double delete).
+    f.steps.push_back([&]() {
+        auto *throwaway = new KWin::PresentationFactsSource(*f.effect, &app);
+        delete throwaway;
+        f.next();
     });
 
     // Step 1: immediate bootstrap on unknown identity.
@@ -498,6 +585,57 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
         });
     });
 
+    // Step 7b: asynchronous owner flip (never a synchronous re-resolution
+    // on the serving thread): a waiter armed by the current owner is
+    // cancelled with AccessDenied and no fact payload the moment
+    // org.kde.KWin is released, so the superseded owner receives no later
+    // data. The released/re-registered name still denies the old script
+    // caller (the superseded owner is never resurrected); the successor
+    // foreign owner can arm and receive the next snapshot; restoring the
+    // name to the script connection authorizes the script caller again.
+    f.steps.push_back([&]() {
+        const QString unknownRequest = waitRequest(QStringLiteral("unknown-instance"), QStringLiteral("9"), 20000);
+        auto *held = asyncWait(*scriptCaller, waitRequest(f.instance, QString::number(f.rev), 20000));
+        QTimer::singleShot(200, &app, [&, held]() {
+            TCHECK(&f, !held->isFinished());
+            TCHECK(&f, f.script->unregisterService(QStringLiteral("org.kde.KWin")));
+        });
+        QObject::connect(held, &QDBusPendingCallWatcher::finished, &app, [&, held, unknownRequest]() {
+            QDBusPendingReply<QString> reply = *held;
+            held->deleteLater();
+            TCHECK(&f, reply.isError());
+            TCHECK(&f, reply.error().type() == QDBusError::AccessDenied);
+            TCHECK(&f, !reply.value().contains(QStringLiteral("\"instance\"")));
+            TCHECK(&f, f.source->revision() == f.rev);
+            expectFactsReply(&f, asyncWait(*scriptCaller, unknownRequest), false, [&, unknownRequest]() {
+                TCHECK(&f, f.foreign->interface()->registerService(QStringLiteral("org.kde.KWin")));
+                expectFactsReply(&f, asyncWait(*scriptCaller, unknownRequest), false, [&, unknownRequest]() {
+                    // Successor arms as the new owner and receives the
+                    // next snapshot on the next fact change.
+                    auto *successor = asyncWait(*foreignCaller, waitRequest(f.instance, QString::number(f.rev), 20000));
+                    QTimer::singleShot(100, &app, [&]() {
+                        f.source->noteChord(true, true);
+                    });
+                    QObject::connect(successor, &QDBusPendingCallWatcher::finished, &app, [&, successor, unknownRequest]() {
+                        QDBusPendingReply<QString> successorReply = *successor;
+                        successor->deleteLater();
+                        TCHECK(&f, successorReply.isValid());
+                        const QJsonObject body = parsePayload(successorReply.value());
+                        TCHECK(&f, body.value(QStringLiteral("changed")).toInt(-1) == 1);
+                        TCHECK(&f, body.value(QStringLiteral("rev")).toString() == QString::number(f.source->revision()));
+                        TCHECK(&f, body.value(QStringLiteral("chord")).toInt(-1) == 1);
+                        f.rev = f.source->revision();
+                        TCHECK(&f, f.foreign->unregisterService(QStringLiteral("org.kde.KWin")));
+                        TCHECK(&f, f.script->interface()->registerService(QStringLiteral("org.kde.KWin")));
+                        expectFactsReply(&f, asyncWait(*scriptCaller, unknownRequest), true, [&]() {
+                            f.next();
+                        });
+                    });
+                });
+            });
+        });
+    });
+
     // Step 8: shutdown completes a pending waiter as explicitly
     // unavailable; the client hides immediately instead of holding the
     // dead instance through its lease. Teardown mirrors production: the
@@ -505,7 +643,7 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
     // then that named connection disconnects; the script connection is
     // never unregistered from here.
     f.steps.push_back([&]() {
-        auto *watcher = asyncWait(*scriptCaller, waitRequest(f.instance, QStringLiteral("4"), 20000));
+        auto *watcher = asyncWait(*scriptCaller, waitRequest(f.instance, QString::number(f.rev), 20000));
         QTimer::singleShot(100, &app, [&, watcher]() {
             delete f.source;
             f.source = nullptr;

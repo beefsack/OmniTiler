@@ -66,6 +66,7 @@ kcoreaddons_add_plugin(omnitiler-active-border
         gesture_lifecycle.h
         gesturefacts.h
         gesturefacts.cpp
+        kwinnamesowner.h
         presentation_consumer.h
         presentation_router.h
         presentation_stage5.h

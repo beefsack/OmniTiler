@@ -2,7 +2,6 @@
 
 #include "activeborderlogic.h"
 
-#include <QDBusConnectionInterface>
 #include <QDBusError>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -14,8 +13,16 @@ namespace KWin
 GestureFactsSource::GestureFactsSource(const QDBusConnection &connection, QObject *parent)
     : QObject(parent)
     , m_connection(connection)
+    , m_kwinOwner(connection, this)
 {
     m_store.setInstance(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    // Owner revocation: the moment the tracked org.kde.KWin owner moves
+    // away from an armed waiter's sender, that waiter is cancelled with
+    // AccessDenied and no fact payload (see cancelPendingForOwnerChange),
+    // so it can never receive a later snapshot after revocation.
+    m_kwinOwner.setOwnerChangedCallback([this](const QString &newOwner) {
+        cancelPendingForOwnerChange(newOwner);
+    });
     m_leaseTimer.setSingleShot(true);
     connect(&m_leaseTimer, &QTimer::timeout, this, [this]() {
         // Idle expiry is not teardown: the endpoint is alive with valid
@@ -88,6 +95,19 @@ QString GestureFactsSource::currentSnapshot(bool changed, bool superseded, bool 
     return m_store.currentJson(changed, superseded, available);
 }
 
+void GestureFactsSource::cancelPendingForOwnerChange(const QString &newOwner)
+{
+    if (!m_waitArmed || m_waitMessage.service() == newOwner) {
+        return;
+    }
+    m_waitArmed = false;
+    QDBusMessage message = m_waitMessage;
+    m_waitMessage = QDBusMessage();
+    m_leaseTimer.stop();
+    m_connection.send(message.createErrorReply(QDBusError::AccessDenied,
+        QStringLiteral("gesture facts bus owner changed")));
+}
+
 void GestureFactsSource::completePending(bool changed, bool superseded, bool available)
 {
     if (!m_waitArmed) {
@@ -116,13 +136,11 @@ bool GestureFactsSource::isOwnerCaller(const QDBusMessage &message) const
     // Only the current KWin bus owner may wait or ack: the script route runs
     // on KWin's own session connection, so its sender is the owner identity.
     // Any other sender (foreign same-user callers included) is denied with
-    // no slot mutation. An unreadable owner fails closed.
-    const QString sender = message.service();
-    if (sender.isEmpty()) {
-        return false;
-    }
-    const QString owner = m_connection.interface()->serviceOwner(QStringLiteral("org.kde.KWin"));
-    return !owner.isEmpty() && sender == owner;
+    // no slot mutation. Authorization reads only the asynchronously
+    // tracked cache (per-service watcher plus initial reply): it never
+    // blocks this thread on an RPC, and an unknown/unowned cache fails
+    // closed.
+    return m_kwinOwner.isOwner(message.service());
 }
 
 void GestureFactsSource::WaitGesture(const QString &request, const QDBusMessage &message)
@@ -137,6 +155,10 @@ void GestureFactsSource::WaitGesture(const QString &request, const QDBusMessage 
 void GestureFactsSource::handleWait(const QString &request, const QDBusMessage &message)
 {
     if (!isOwnerCaller(message)) {
+        // Still unknown: kick the single-flight async refresh so the next
+        // call can authorize. Event-driven only (no timer, no recurring
+        // retry); this call fails closed regardless.
+        m_kwinOwner.refreshIfUnknown();
         m_connection.send(message.createErrorReply(QDBusError::AccessDenied,
             QStringLiteral("gesture facts are only served to the KWin bus owner")));
         return;
@@ -194,6 +216,10 @@ QString GestureFactsSource::LastGesture() const
 QString GestureFactsSource::AckGesture(const QString &request, const QDBusMessage &message)
 {
     if (!isOwnerCaller(message)) {
+        // Still unknown: kick the single-flight async refresh so the next
+        // call can authorize. Event-driven only (no timer, no recurring
+        // retry); this call fails closed regardless.
+        m_kwinOwner.refreshIfUnknown();
         m_connection.send(message.createErrorReply(QDBusError::AccessDenied,
             QStringLiteral("gesture facts are only served to the KWin bus owner")));
         return QString();
@@ -245,5 +271,3 @@ QString GestureFactsSource::openSerial() const
 }
 
 } // namespace KWin
-
-#include "gesturefacts.moc"

@@ -340,6 +340,36 @@ void initLeg(Leg &leg, const QString &path)
         std::fprintf(stderr, "HARNESS-ERROR: cannot register facts object %s\n", qPrintable(path));
         std::exit(2);
     }
+    // Owner-settle barrier: org.kde.KWin was registered on the script
+    // connection before this source existed, so its asynchronously cached
+    // owner comes only from the initial GetNameOwner reply, whose watcher
+    // completion is queued behind the socket burst that may also carry
+    // the leg's first Wait. Two Introspect round-trips (the same barrier
+    // armedBumpWait uses) drain that queued completion first. Production
+    // authorization stays fail-closed while the owner is unknown and is
+    // never primed; the script route retries on denial.
+    for (int round = 0; round < 2; ++round) {
+        QDBusMessage barrier = QDBusMessage::createMethodCall(g_effect.baseService(), path,
+            QStringLiteral("org.freedesktop.DBus.Introspectable"), QStringLiteral("Introspect"));
+        QDBusPendingCallWatcher barrierWatcher(g_script.asyncCall(barrier));
+        QEventLoop loop;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        QObject::connect(&barrierWatcher, &QDBusPendingCallWatcher::finished, &loop, &QEventLoop::quit);
+        timer.start(10000);
+        loop.exec();
+        if (!barrierWatcher.isFinished()) {
+            std::fprintf(stderr, "HARNESS-ERROR: facts owner priming barrier timed out\n");
+            std::exit(2);
+        }
+        QDBusPendingReply<QString> barrierReply = barrierWatcher;
+        if (!barrierReply.isValid()) {
+            std::fprintf(stderr, "HARNESS-ERROR: facts owner priming barrier rejected: %s\n",
+                qPrintable(barrierReply.error().message()));
+            std::exit(2);
+        }
+    }
     leg.stage = new KWin::PresentationStage5(leg.router);
     leg.instance = leg.facts->instance();
 }

@@ -2,7 +2,6 @@
 
 #include "activeborderlogic.h"
 
-#include <QDBusConnectionInterface>
 #include <QDBusError>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -15,7 +14,15 @@ PresentationFactsSource::PresentationFactsSource(const QDBusConnection &connecti
     : QObject(parent)
     , m_connection(connection)
     , m_instance(QUuid::createUuid().toString(QUuid::WithoutBraces))
+    , m_kwinOwner(connection, this)
 {
+    // Owner revocation: the moment the tracked org.kde.KWin owner moves
+    // away from an armed waiter's sender, that waiter is cancelled with
+    // AccessDenied and no fact payload (see cancelPendingForOwnerChange),
+    // so it can never receive a later snapshot after revocation.
+    m_kwinOwner.setOwnerChangedCallback([this](const QString &newOwner) {
+        cancelPendingForOwnerChange(newOwner);
+    });
     m_leaseTimer.setSingleShot(true);
     connect(&m_leaseTimer, &QTimer::timeout, this, [this]() {
         // Idle expiry is not teardown: the endpoint is alive with valid
@@ -108,13 +115,24 @@ bool PresentationFactsSource::isOwnerCaller(const QDBusMessage &message) const
     // Only the current KWin bus owner may wait: the script route runs on
     // KWin's own session connection, so its sender is the owner identity.
     // Any other sender (foreign same-user callers included) is denied with
-    // no slot mutation. An unreadable owner fails closed.
-    const QString sender = message.service();
-    if (sender.isEmpty()) {
-        return false;
+    // no slot mutation. Authorization reads only the asynchronously
+    // tracked cache (per-service watcher plus initial reply): it never
+    // blocks this thread on an RPC, and an unknown/unowned cache fails
+    // closed.
+    return m_kwinOwner.isOwner(message.service());
+}
+
+void PresentationFactsSource::cancelPendingForOwnerChange(const QString &newOwner)
+{
+    if (!m_waitArmed || m_waitMessage.service() == newOwner) {
+        return;
     }
-    const QString owner = m_connection.interface()->serviceOwner(QStringLiteral("org.kde.KWin"));
-    return !owner.isEmpty() && sender == owner;
+    m_waitArmed = false;
+    QDBusMessage message = m_waitMessage;
+    m_waitMessage = QDBusMessage();
+    m_leaseTimer.stop();
+    m_connection.send(message.createErrorReply(QDBusError::AccessDenied,
+        QStringLiteral("presentation facts bus owner changed")));
 }
 
 void PresentationFactsSource::completePending(bool changed, bool superseded, bool available)
@@ -152,6 +170,10 @@ void PresentationFactsSource::WaitPresentationFacts(const QString &request, cons
 void PresentationFactsSource::handleWait(const QString &request, const QDBusMessage &message)
 {
     if (!isOwnerCaller(message)) {
+        // Still unknown: kick the single-flight async refresh so the next
+        // call can authorize. Event-driven only (no timer, no recurring
+        // retry); this call fails closed regardless.
+        m_kwinOwner.refreshIfUnknown();
         m_connection.send(message.createErrorReply(QDBusError::AccessDenied,
             QStringLiteral("presentation facts are only served to the KWin bus owner")));
         return;
@@ -199,5 +221,3 @@ quint64 PresentationFactsSource::invalidation() const
 }
 
 } // namespace KWin
-
-#include "presentationfacts.moc"
