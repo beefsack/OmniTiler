@@ -35,10 +35,6 @@ use crate::session::{DomainKey, DragHoverPrior};
 /// carried (`rendererInput` required, `views` removed) and identifiable
 /// bad rows are held narrowly instead of refusing the envelope.
 pub const WORLD_CONTRACT_VERSION: u32 = 4;
-/// Staged v4 world contract version (`rendererInput` carried, `views`
-/// refused, identifiable bad rows held narrowly). Equals
-/// [`WORLD_CONTRACT_VERSION`]: the public contract is v4.
-pub const WORLD_CONTRACT_VERSION_V4: u32 = 4;
 
 /// Typed authority target; wire encoding is a closed tagged record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -268,8 +268,8 @@ mod tests {
     use tiler_core::world_engine::{WorldEngine, WorldOutcome};
     use tiler_core::world_report::{
         BorderHideReasonV4, NativeWorkspaceFact, PresentationIngressV4, PresentationPagerFrameV4,
-        PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact,
-        WorldPresentationV4, WorldReplyV4, WorldReportV4,
+        PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldPresentationV4,
+        WorldReplyV4, WorldReportV4,
     };
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -376,7 +376,7 @@ mod tests {
             .collect();
         ingress.pager_order = windows.iter().map(|w| w.window.clone()).collect();
         WorldReportV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-1".to_owned(),
             core_generation: "gen-1".to_owned(),
             observation_seq,

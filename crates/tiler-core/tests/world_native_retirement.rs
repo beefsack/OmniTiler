@@ -132,7 +132,7 @@ fn report(
     inventory_complete: bool,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION_V4,
+        contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

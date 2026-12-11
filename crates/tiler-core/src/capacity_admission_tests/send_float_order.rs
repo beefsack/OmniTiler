@@ -505,7 +505,7 @@ fn send_to_output_refused_when_target_unknown_source_preserved() {
     use crate::world_report::{
         ActivationPolicy, CommandRejectKind, CommandResult, NativeWorkspaceFact, OutputIdentity,
         PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityFact,
-        WORLD_CONTRACT_VERSION_V4, WindowFact, WindowType, WorldCommand, WorldReportV4,
+        WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReportV4,
     };
 
     let make_screen = |output: &str, x: i32| ScreenReport {
@@ -580,7 +580,7 @@ fn send_to_output_refused_when_target_unknown_source_preserved() {
                        focused: &str,
                        cmd_seq: Option<u64>,
                        command: Option<WorldCommand>| WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

@@ -31,7 +31,7 @@ use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
     ActivationPolicy, BatchSettlement, NativeObservation, NativeOccupancy, NativeWorkspaceFact,
     OutputIdentity, PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityFact,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WindowType, WorldCommand, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -157,7 +157,7 @@ fn report(
     focused: &str,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

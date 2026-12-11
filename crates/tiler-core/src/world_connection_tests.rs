@@ -14,7 +14,7 @@ use crate::world_report_v4_checks::{
 
 fn report(seq: u64, complete: bool) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: crate::world_report::WORLD_CONTRACT_VERSION_V4,
+        contract_version: crate::world_report::WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".into(),
         core_generation: "gen-1".into(),
         observation_seq: seq,

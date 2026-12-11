@@ -319,13 +319,13 @@ mod tests {
     use tiler_core::world_presentation::{GroupHideReason, PresentationUnderlay};
     use tiler_core::world_report::{
         AfterShown, AfterShownMember, BorderPresentationV4, FocusRequest, FocusRequestCause,
-        ScopeAuthority, StateProperty, StateTarget, WORLD_CONTRACT_VERSION_V4, WindowDesire,
+        ScopeAuthority, StateProperty, StateTarget, WORLD_CONTRACT_VERSION, WindowDesire,
         WorldPresentationV4,
     };
 
     fn base_reply() -> WorldReplyV4 {
         WorldReplyV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-a".to_owned(),
             core_generation: "gen-a".to_owned(),
             request_id: "req-a".to_owned(),
@@ -680,7 +680,7 @@ mod tests {
     fn base_report() -> WorldReportV4 {
         use tiler_core::world_report::{PresentationIngressV4, PresentationRowV4};
         WorldReportV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-a".to_owned(),
             core_generation: "gen-a".to_owned(),
             observation_seq: 1,

@@ -289,7 +289,7 @@ pub fn decode_request_with_wire(
 /// V4 world protocol version: `rendererInput` carried, `views` refused,
 /// identifiable bad rows held narrowly. Equals [`WORLD_PROTOCOL_VERSION`]:
 /// the public contract is v4.
-pub const WORLD_PROTOCOL_VERSION_V4: u32 = tiler_core::world_report::WORLD_CONTRACT_VERSION_V4;
+pub const WORLD_PROTOCOL_VERSION_V4: u32 = tiler_core::world_report::WORLD_CONTRACT_VERSION;
 
 /// Per-valid-row creation-receipt wire spelling (lane-level
 /// `creationAttempts[].created`): the normalized

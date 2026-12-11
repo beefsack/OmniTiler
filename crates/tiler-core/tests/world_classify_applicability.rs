@@ -22,7 +22,7 @@ use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
     ActivationPolicy, BorderHideReasonV4, PresentationIngressV4, PresentationRowV4, ScopeAuthority,
-    ScreenReport, VisibilityFact, WORLD_CONTRACT_VERSION_V4, WindowFact, WindowType, WorldReplyV4,
+    ScreenReport, VisibilityFact, WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldReplyV4,
     WorldReportV4,
 };
 
@@ -94,7 +94,7 @@ fn report(
     presentation: PresentationIngressV4,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

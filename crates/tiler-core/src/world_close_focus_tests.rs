@@ -14,7 +14,7 @@ use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     AfterShown, AfterShownMember, BatchSettlement, CommandResult, FocusFeedback, FocusRequestCause,
     OneShotEffect, PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityReason,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_selection::{FrozenArrivalMember, RetainedSelection};
@@ -91,7 +91,7 @@ fn report(
     command: Option<WorldCommand>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: request_seq,

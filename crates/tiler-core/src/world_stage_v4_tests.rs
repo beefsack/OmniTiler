@@ -9,7 +9,7 @@ use crate::world_report::{
     AttemptLaneV4, AuthorityScope, FrameSetter, HeldAttemptRow, HeldNativeRow, HeldPresentationRow,
     HeldScreenRow, HeldWindowRow, PresentationIngressV4, PresentationRowV4, RenderTarget,
     RendererInput, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScreenReport, StateAttempt,
-    StateProperty, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldReportV4,
+    StateProperty, WORLD_CONTRACT_VERSION, WindowFact, WorldReportV4,
 };
 use crate::world_state::state_property_supported;
 use crate::world_v4_support_tests::{
@@ -26,7 +26,7 @@ fn report_v4(
     gesture_barrier: bool,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

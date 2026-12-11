@@ -15,7 +15,7 @@ use crate::world_report::{
     FrameAttempt, FrameSetter, HeldPresentationRow, HeldWindowRow, IntentRecord, NativeObservation,
     NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4, PresentationPagerFrameV4,
     PresentationRowV4, RenderTarget, RendererInput, RowDiagnosticKind, ScopeAuthority,
-    ScreenReport, SendSource, StateAttempt, StateProperty, WORLD_CONTRACT_VERSION_V4, WindowFact,
+    ScreenReport, SendSource, StateAttempt, StateProperty, WORLD_CONTRACT_VERSION, WindowFact,
     WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
@@ -93,7 +93,7 @@ fn report_full(
     action_foreground: Option<&str>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

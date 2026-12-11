@@ -16,7 +16,7 @@ use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_presentation::{PagerWindow, PagerWorkspace, pager_workspace_label};
 use crate::world_report::{
     HeldWindowRow, PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4,
-    RowDiagnosticKind, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldReplyV4,
+    RowDiagnosticKind, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldReplyV4,
     WorldReportV4,
 };
 
@@ -120,7 +120,7 @@ fn pager_report_ordered(
         })
         .collect();
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

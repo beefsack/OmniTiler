@@ -26,7 +26,7 @@ use crate::size_hints::WindowSizeHints;
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
     BatchSettlement, CommandRejectKind, CommandResult, PresentationIngressV4, PresentationRowV4,
-    WORLD_CONTRACT_VERSION_V4, WorldCommand, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{fact, screen};
@@ -246,7 +246,7 @@ fn parent_of(tree: &Node, leaf: &str) -> Option<NodeId> {
 
 fn report_v4(seq: u64, windows: Vec<crate::world_report::WindowFact>) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

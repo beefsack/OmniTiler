@@ -9,7 +9,7 @@ use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
     FrameSetter, MemberAttempt, PresentationIngressV4, PresentationRowV4, ScopeAuthority,
-    ScreenReport, SwitchFocus, SwitchOutcome, TransferKind, WORLD_CONTRACT_VERSION_V4, WindowFact,
+    ScreenReport, SwitchFocus, SwitchOutcome, TransferKind, WORLD_CONTRACT_VERSION, WindowFact,
     WorkspaceRef, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
@@ -106,7 +106,7 @@ fn report(
         views.len()
     );
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

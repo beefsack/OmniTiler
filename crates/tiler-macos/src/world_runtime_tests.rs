@@ -2057,7 +2057,7 @@ fn restart_sessions_mint_distinct_tokens_and_fence_old_traffic() {
     use std::sync::Arc;
 
     use tiler_core::world_engine::WorldOutcome;
-    use tiler_core::world_report::{WORLD_CONTRACT_VERSION_V4, WorldPresentationV4, WorldReplyV4};
+    use tiler_core::world_report::{WORLD_CONTRACT_VERSION, WorldPresentationV4, WorldReplyV4};
 
     use crate::focus_route::FocusRoute;
     use crate::runtime_core::RetainedCore;
@@ -2079,7 +2079,7 @@ fn restart_sessions_mint_distinct_tokens_and_fence_old_traffic() {
         observation_seq: u64,
     ) -> WorldReplyV4 {
         WorldReplyV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: incarnation.to_owned(),
             core_generation: generation.to_owned(),
             request_id: request_id.to_owned(),

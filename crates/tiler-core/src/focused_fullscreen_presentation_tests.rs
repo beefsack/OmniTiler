@@ -17,7 +17,7 @@ use crate::world_presentation::{GroupHideReason, PresentationUnderlay};
 use crate::world_report::{
     BorderHideReasonV4, BorderPresentationV4, DetachedRef, HeldWindowRow, NativeObservation,
     NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4, PresentationPagerFrameV4,
-    PresentationRowV4, RowDiagnosticKind, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact,
+    PresentationRowV4, RowDiagnosticKind, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact,
     WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
@@ -137,7 +137,7 @@ fn report(
         .collect();
     let order: Vec<WindowId> = windows.iter().map(|fact| fact.window.clone()).collect();
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

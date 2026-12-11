@@ -13,8 +13,8 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandResult, PresentationIngressV4, PresentationRowV4, ScreenReport,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    CommandResult, PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION,
+    WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
 pub(crate) fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -121,7 +121,7 @@ pub(crate) fn report_full(
         views.len()
     );
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

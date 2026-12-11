@@ -25,8 +25,8 @@ use crate::world_report::{
     ArrivalBracket, ArrivalLocation, AuthorityScope, FocusFeedback, FrameSetter, HeldScreenRow,
     HeldWindowRow, LastWritePath, MemberAttempt, OneShotEffect, PresentationRowV4, RowDiagnostic,
     RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, SwitchFocus, SwitchOutcome, ViewRef,
-    VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
+    VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample, WORLD_CONTRACT_VERSION,
+    WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
 };
 use crate::world_v4_support_tests::{accepted_with_scratch, empty_ingress};
 
@@ -182,7 +182,7 @@ fn report(
     focused: &str,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,
@@ -9362,7 +9362,7 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
                    view_attempts: Vec<crate::world_report::ViewAttempt>|
      -> crate::world_report::WorldReportV4 {
         crate::world_report::WorldReportV4 {
-            contract_version: crate::world_report::WORLD_CONTRACT_VERSION_V4,
+            contract_version: crate::world_report::WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-1".to_owned(),
             core_generation: "gen-1".to_owned(),
             observation_seq: seq,
@@ -9460,7 +9460,7 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
     );
     assert_eq!(
         boot.contract_version,
-        crate::world_report::WORLD_CONTRACT_VERSION_V4
+        crate::world_report::WORLD_CONTRACT_VERSION
     );
     let away = boot
         .workspaces
@@ -9560,7 +9560,7 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
         );
         assert_eq!(
             reply.contract_version,
-            crate::world_report::WORLD_CONTRACT_VERSION_V4
+            crate::world_report::WORLD_CONTRACT_VERSION
         );
         assert!(reply.switch_settled.is_empty());
         assert!(

@@ -27,7 +27,7 @@ use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
     ActivationPolicy, CommandDisposition, CommandRejectKind, CommandResult, NativeWorkspaceFact,
     OutputIdentity, PresentationIngressV4, PresentationRowV4, ReportIncorporation, ScopeAuthority,
-    ScreenReport, StateProperty, VisibilityFact, WORLD_CONTRACT_VERSION_V4, WindowFact, WindowType,
+    ScreenReport, StateProperty, VisibilityFact, WORLD_CONTRACT_VERSION, WindowFact, WindowType,
     WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use tiler_protocol::world_admission::handle_report_checked;
@@ -447,7 +447,7 @@ fn typed_window(id: &str, x: i32) -> WindowFact {
 
 fn typed_report(generation: &str, seq: u64, focused: &str) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: ADAPTER.to_owned(),
         core_generation: generation.to_owned(),
         observation_seq: seq,

@@ -13,7 +13,7 @@ use crate::world_report::{
     CommandRejectKind, CommandResult, FrameSetter, HoldReason, LastWritePath, MemberAttempt,
     PresentationIngressV4, PresentationRowV4, ScopeAuthority, ScreenReport, SendSource,
     TransferKind, VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -179,7 +179,7 @@ fn report_attempts(
         views.len()
     );
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

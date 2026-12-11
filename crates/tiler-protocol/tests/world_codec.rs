@@ -13,7 +13,7 @@ use tiler_core::connection::{
 };
 use tiler_core::world_engine::{TransitionResult, WorldEngine};
 use tiler_core::world_report::{
-    CommandDisposition, WORLD_CONTRACT_VERSION_V4, WorldReplyV4, WorldReportV4,
+    CommandDisposition, WORLD_CONTRACT_VERSION, WorldReplyV4, WorldReportV4,
 };
 use tiler_core::world_report_v4_checks::{report_digest_v4, validate_report_v4_reason};
 use tiler_protocol::world_admission::ProtocolAdmissionGate;
@@ -324,7 +324,7 @@ fn reply_wire(reply: &WorldReplyV4) -> String {
 #[test]
 fn decode_minimal_observation_only_request() {
     let report: WorldReportV4 = decode_request(&one_window_request()).expect("decodes");
-    assert_eq!(report.contract_version, WORLD_CONTRACT_VERSION_V4);
+    assert_eq!(report.contract_version, WORLD_CONTRACT_VERSION);
     assert_eq!(report.contract_version, 4);
     assert_eq!(report.observation_seq, 1);
     assert_eq!(report.request_seq, 1);

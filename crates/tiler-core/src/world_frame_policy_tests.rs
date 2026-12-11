@@ -13,7 +13,7 @@ use crate::geometry::Rect;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     FrameAttempt, FrameSetter, HoldReason, PresentationIngressV4, PresentationRowV4,
-    ScopeAuthority, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldReportV4,
+    ScopeAuthority, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldReportV4,
 };
 
 pub(crate) fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -1017,7 +1017,7 @@ pub(crate) fn report_with_screens(
     inventory_complete: bool,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: request_seq,

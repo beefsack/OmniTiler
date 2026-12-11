@@ -42,7 +42,7 @@ use crate::world_presentation::{GroupHideReason, PresentationUnderlay};
 use crate::world_reply_validation::validate_reply_v4;
 use crate::world_report::{
     AttemptLaneV4, BatchDisposition, BorderPresentationV4, CommandDisposition, ReportIncorporation,
-    WORLD_CONTRACT_VERSION_V4, WorldCommand, WorldPresentationV4, WorldReplyV4, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WorldCommand, WorldPresentationV4, WorldReplyV4, WorldReportV4,
     validate_focus_request_reason, validate_intent_desired_reason,
 };
 #[cfg(any(test, feature = "structural-bench"))]
@@ -1143,7 +1143,7 @@ impl WorldEngine {
             pager: Vec::new(),
         };
         WorldReplyV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: report.adapter_incarnation.clone(),
             core_generation: report.core_generation.clone(),
             request_id: correlation.as_str().to_owned(),

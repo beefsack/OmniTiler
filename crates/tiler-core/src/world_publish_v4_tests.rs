@@ -19,8 +19,8 @@ use crate::world_report::{
     OneShotEffect, OperationEvent, OperationKind, OperationOutcome, PresentationIngressV4,
     PresentationPagerFrameV4, PresentationRowV4, RowDiagnostic, RowDiagnosticKind,
     RowDiagnosticLane, ScopeAuthority, ScreenReport, SwitchEvent, SwitchFocus, SwitchOutcome,
-    TransferKind, TransferTarget, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand,
-    WorldReplyV4, WorldReportV4,
+    TransferKind, TransferTarget, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4,
+    WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{
@@ -113,7 +113,7 @@ fn report_v4(
     ingress: PresentationIngressV4,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,
@@ -316,7 +316,7 @@ fn clean_publish_authorizes_without_holds() {
             ingress_v4("win-a"),
         ),
     );
-    assert_eq!(reply.contract_version, WORLD_CONTRACT_VERSION_V4);
+    assert_eq!(reply.contract_version, WORLD_CONTRACT_VERSION);
     assert_eq!(reply.adapter_incarnation, "adapter-1");
     assert_eq!(reply.request_id, "req-7");
     assert_eq!(reply.based_on_observation_seq, 7);

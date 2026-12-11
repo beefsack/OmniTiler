@@ -61,7 +61,7 @@ use tiler_core::session::DomainKey;
 use tiler_core::world_report::{
     FrameAttempt, HoldReason, MemberAttempt, NativeCreationAttempt, NativeObservation,
     NativeOccupancy, NativeWorkspaceFact, OutputIdentity, PresentationRowV4, ScreenReport,
-    ViewAttempt, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReportV4,
+    ViewAttempt, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 
 use crate::runtime_core::{LifetimeMemory, MinimizedRecord, collect_window_facts, minimized_fact};
@@ -674,7 +674,7 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
     };
 
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: input.adapter_incarnation.to_owned(),
         core_generation: input.core_generation.to_owned(),
         observation_seq: input.observation_seq,

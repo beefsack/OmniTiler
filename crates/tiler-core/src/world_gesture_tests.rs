@@ -18,7 +18,7 @@ use crate::gesture::{
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     DragPreviewV4, PresentationIngressV4, PresentationRowV4, ScreenReport, TransferKind,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -134,7 +134,7 @@ fn report_on(
     inventory_complete: bool,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

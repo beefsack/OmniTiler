@@ -11,7 +11,7 @@ use crate::workspace_scope::WorkspaceMode;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     PresentationIngressV4, PresentationRowV4, ScopeAuthority, ScreenReport, TransferKind,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -104,7 +104,7 @@ fn report(
         views.len()
     );
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: request_seq,

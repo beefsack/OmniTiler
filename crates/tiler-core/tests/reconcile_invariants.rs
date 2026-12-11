@@ -114,7 +114,7 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
     use tiler_core::world_report::{
         BatchSettlement, CommandRejectKind, CommandResult, NativeWorkspaceFact, OutputIdentity,
         PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityFact,
-        WORLD_CONTRACT_VERSION_V4, WindowFact, WindowType, WorldCommand, WorldReportV4,
+        WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReportV4,
     };
 
     fn make_fact(window: &str, x: i32) -> WindowFact {
@@ -174,7 +174,7 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
         command: Option<WorldCommand>,
     ) -> WorldReportV4 {
         WorldReportV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-1".to_owned(),
             core_generation: "gen-1".to_owned(),
             observation_seq: seq,
@@ -273,7 +273,7 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
         }
         (other, _) => panic!("expected accepted initial reply, got {other:?}"),
     };
-    assert_eq!(first.contract_version, WORLD_CONTRACT_VERSION_V4);
+    assert_eq!(first.contract_version, WORLD_CONTRACT_VERSION);
     assert_eq!(first.core_generation, "gen-1");
     assert_eq!(first.adapter_incarnation, "adapter-1");
     assert_eq!(first.state_revision, 1);

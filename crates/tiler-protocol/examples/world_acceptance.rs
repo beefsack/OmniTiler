@@ -37,7 +37,7 @@ use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
     AuthorityScope, LastWritePath, PresentationIngressV4, PresentationRowV4, ScreenReport,
     VisibilityAttempt, VisibilityDisposition, VisibilityReason, VisibilitySample,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
 // ---------------------------------------------------------------------------
@@ -366,7 +366,7 @@ fn build_report_v4(
     // wire.
     let _ = &step.views;
     Ok(WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: case.adapter.clone(),
         core_generation: case.generation.clone(),
         observation_seq: step.observation,
@@ -680,7 +680,7 @@ fn check(case: &CaseFile, pairs: &[(WorldReportV4, WorldReplyV4)]) -> Result<Vec
         if reply.command_consumed {
             return Err(fail(at, "command consumed without execution"));
         }
-        if reply.contract_version != WORLD_CONTRACT_VERSION_V4
+        if reply.contract_version != WORLD_CONTRACT_VERSION
             || reply.adapter_incarnation != case.adapter
             || reply.core_generation != case.generation
             || report.adapter_incarnation != case.adapter

@@ -577,7 +577,7 @@ pub(crate) fn command_operation_id(command_seq: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tiler_core::world_report::WORLD_CONTRACT_VERSION_V4;
+    use tiler_core::world_report::WORLD_CONTRACT_VERSION;
 
     const INCARNATION: &str = "adapter-1";
     const GENERATION: &str = "gen-1";
@@ -612,7 +612,7 @@ mod tests {
         generation: &str,
     ) -> WorldReplyV4 {
         WorldReplyV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: INCARNATION.to_owned(),
             core_generation: generation.to_owned(),
             request_id: request_id.to_owned(),
@@ -1064,7 +1064,7 @@ mod tests {
         // owner gate, so nothing is admitted and no authority is published.
         let mut unbound = WorldEngine::new(GENERATION).expect("valid generation");
         let report = tiler_core::world_report::WorldReportV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: INCARNATION.to_owned(),
             core_generation: GENERATION.to_owned(),
             observation_seq: 0,

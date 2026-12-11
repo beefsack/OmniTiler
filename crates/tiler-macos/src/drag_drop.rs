@@ -1579,7 +1579,7 @@ mod tests {
     use tiler_core::world_engine::WorldOutcome;
     use tiler_core::world_report::{
         NativeObservation, NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4,
-        PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldReportV4,
+        PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldReportV4,
     };
 
     /// Offline world drag harness: one screen, two tiled windows on one
@@ -1657,7 +1657,7 @@ mod tests {
             self.obs += 1;
             self.req += 1;
             WorldReportV4 {
-                contract_version: WORLD_CONTRACT_VERSION_V4,
+                contract_version: WORLD_CONTRACT_VERSION,
                 adapter_incarnation: "drag-fixture-1".to_owned(),
                 core_generation: "drag-gen".to_owned(),
                 observation_seq: self.obs,

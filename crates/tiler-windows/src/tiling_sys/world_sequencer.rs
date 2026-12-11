@@ -76,7 +76,7 @@ use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
     BatchDisposition, BatchSettlement, CommandDisposition, CommandResult, FocusFeedback,
     FocusRequest, FrameAttempt, FrameWitness, MemberAttempt, PresentationRowV4, RendererInput,
-    StateAttempt, StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION_V4, WorldCommand,
+    StateAttempt, StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION, WorldCommand,
     WorldReplyV4, WorldReportV4,
 };
 
@@ -420,7 +420,7 @@ impl WorldSequencer {
     #[cfg(test)]
     pub(super) fn bootstrap_reply(&self, request_id: &str) -> WorldReplyV4 {
         WorldReplyV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: self.adapter_incarnation.clone(),
             core_generation: self.core_generation.clone(),
             request_id: request_id.to_owned(),
@@ -629,7 +629,7 @@ impl WorldSequencer {
         });
         let focus_feedback: Vec<FocusFeedback> = self.pending_focus.values().cloned().collect();
         WorldReportV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: self.adapter_incarnation.clone(),
             core_generation: self.core_generation.clone(),
             observation_seq: self.current_obs,
@@ -1387,7 +1387,7 @@ mod tests {
 
     fn reply_shell() -> WorldReplyV4 {
         WorldReplyV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-1".to_owned(),
             core_generation: "gen-1".to_owned(),
             request_id: "req-1".to_owned(),

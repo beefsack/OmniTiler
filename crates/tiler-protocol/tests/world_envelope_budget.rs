@@ -17,8 +17,7 @@ use tiler_core::world_engine::{
 use tiler_core::world_report::{
     DetachedRef, FocusRequestCause, FrameSetter, NativeObservation, NativeOccupancy,
     NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4, ScreenReport, StateAttempt,
-    StateProperty, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4,
-    WorldReportV4,
+    StateProperty, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use tiler_protocol::world_admission::ProtocolAdmissionGate;
 use tiler_protocol::world_admission_sizing::{
@@ -104,7 +103,7 @@ fn fact(window: &str, output: &str, x: i32) -> WindowFact {
 
 fn report(request_seq: u64, windows: Vec<WindowFact>) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: request_seq,

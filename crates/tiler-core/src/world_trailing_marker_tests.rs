@@ -11,7 +11,7 @@ use crate::size_hints::WindowSizeHints;
 use crate::workspace_scope::WorkspaceMode;
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
-    PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact,
+    PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact,
     WorldReportV4,
 };
 
@@ -83,7 +83,7 @@ fn report(
     _equal_count: bool,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: 1,

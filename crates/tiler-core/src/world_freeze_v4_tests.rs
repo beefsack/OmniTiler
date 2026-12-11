@@ -20,7 +20,7 @@ use crate::world_engine::{
     RawRouting, WorldEngine,
 };
 use crate::world_report::{
-    PresentationIngressV4, PresentationRowV4, ScreenReport, SendSource, WORLD_CONTRACT_VERSION_V4,
+    PresentationIngressV4, PresentationRowV4, ScreenReport, SendSource, WORLD_CONTRACT_VERSION,
     WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_v4_support_tests::{
@@ -57,7 +57,7 @@ fn v4_full(
     cursor: Option<(i32, i32)>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

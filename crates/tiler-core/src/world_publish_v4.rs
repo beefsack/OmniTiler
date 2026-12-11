@@ -14,7 +14,7 @@ use crate::session::DomainKey;
 use crate::world_presentation::PresentationUnderlay;
 use crate::world_report::{
     BorderPresentationV4, HoldReason, OneShotEffect, TransferKind, TransferTargetV4,
-    WORLD_CONTRACT_VERSION_V4, WorldCommand, WorldPresentationV4, WorldReplyV4,
+    WORLD_CONTRACT_VERSION, WorldCommand, WorldPresentationV4, WorldReplyV4,
 };
 
 /// Direct v4 publication envelope: the reply identity the legacy path reads
@@ -337,7 +337,7 @@ impl WorldTransaction<'_> {
             self.warp_for_publish(&windows, &local_held, envelope.issuing_revision)
         };
         WorldReplyV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: envelope.adapter_incarnation,
             core_generation: self.connection.core_generation_str.clone(),
             request_id: envelope.request_id,

@@ -6205,7 +6205,7 @@ mod tests {
 
     fn empty_reply() -> tiler_core::world_report::WorldReplyV4 {
         tiler_core::world_report::WorldReplyV4 {
-            contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION_V4,
+            contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-1".to_owned(),
             core_generation: "gen-1".to_owned(),
             request_id: "req-0".to_owned(),
@@ -11096,7 +11096,7 @@ mod tests {
         use tiler_core::world_engine::{WorldEngine, WorldOutcome};
         use tiler_core::world_report::{
             HoldReason, NativeWorkspaceFact, PresentationIngressV4, PresentationPagerFrameV4,
-            PresentationRowV4, ScopeAuthority, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact,
+            PresentationRowV4, ScopeAuthority, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact,
             WorldReportV4,
         };
 
@@ -11184,7 +11184,7 @@ mod tests {
             }];
             presentation.pager_order = vec![WindowId("4242_7".to_owned())];
             WorldReportV4 {
-                contract_version: WORLD_CONTRACT_VERSION_V4,
+                contract_version: WORLD_CONTRACT_VERSION,
                 adapter_incarnation: "adapter-1".to_owned(),
                 core_generation: "gen-1".to_owned(),
                 observation_seq: seq,
@@ -12813,7 +12813,7 @@ mod tests {
         use tiler_core::world_engine::{WorldEngine, WorldOutcome};
         use tiler_core::world_report::{
             FocusRequestCause, NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4,
-            ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldReportV4,
+            ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldReportV4,
         };
         fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
             Rect { x, y, w, h }
@@ -12880,7 +12880,7 @@ mod tests {
             focused: &str,
         ) -> WorldReportV4 {
             WorldReportV4 {
-                contract_version: WORLD_CONTRACT_VERSION_V4,
+                contract_version: WORLD_CONTRACT_VERSION,
                 adapter_incarnation: "adapter-1".to_owned(),
                 core_generation: "gen-1".to_owned(),
                 observation_seq: seq,
@@ -13051,7 +13051,7 @@ mod tests {
         use tiler_core::world_engine::{WorldEngine, WorldOutcome};
         use tiler_core::world_report::{
             FocusRequestCause, NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4,
-            ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReportV4,
+            ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
         };
 
         fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -13122,7 +13122,7 @@ mod tests {
             command: Option<WorldCommand>,
         ) -> WorldReportV4 {
             WorldReportV4 {
-                contract_version: WORLD_CONTRACT_VERSION_V4,
+                contract_version: WORLD_CONTRACT_VERSION,
                 adapter_incarnation: incarnation.to_owned(),
                 core_generation: generation.to_owned(),
                 observation_seq: seq,
@@ -13448,7 +13448,7 @@ mod tests {
             focused: &str,
         ) -> WorldReportV4 {
             WorldReportV4 {
-                contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION_V4,
+                contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
                 adapter_incarnation: incarnation.to_owned(),
                 core_generation: generation.to_owned(),
                 observation_seq: seq,
@@ -14346,7 +14346,7 @@ mod tests {
             command: Option<WorldCommand>,
         ) -> WorldReportV4 {
             WorldReportV4 {
-                contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION_V4,
+                contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
                 adapter_incarnation: incarnation.to_owned(),
                 core_generation: generation.to_owned(),
                 observation_seq: seq,
@@ -14719,7 +14719,7 @@ mod tests {
             focused: &str,
         ) -> WorldReportV4 {
             WorldReportV4 {
-                contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION_V4,
+                contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
                 adapter_incarnation: incarnation.to_owned(),
                 core_generation: generation.to_owned(),
                 observation_seq: seq,
@@ -15064,7 +15064,7 @@ mod tests {
             cursor_hit: Option<&str>,
         ) -> WorldReportV4 {
             WorldReportV4 {
-                contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION_V4,
+                contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
                 adapter_incarnation: incarnation.to_owned(),
                 core_generation: generation.to_owned(),
                 observation_seq: seq,
@@ -15437,10 +15437,10 @@ mod tests {
         command: Option<tiler_core::world_report::WorldCommand>,
     ) -> tiler_core::world_report::WorldReportV4 {
         use tiler_core::world_report::{
-            PresentationIngressV4, PresentationRowV4, WORLD_CONTRACT_VERSION_V4, WorldReportV4,
+            PresentationIngressV4, PresentationRowV4, WORLD_CONTRACT_VERSION, WorldReportV4,
         };
         WorldReportV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-1".to_owned(),
             core_generation: "gen-1".to_owned(),
             observation_seq: seq,

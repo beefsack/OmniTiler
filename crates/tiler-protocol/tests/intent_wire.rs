@@ -24,7 +24,7 @@ use tiler_core::connection::{
 use tiler_core::directional::WindowId;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
-    IntentDesire, IntentRecord, WORLD_CONTRACT_VERSION_V4, WorldReplyV4,
+    IntentDesire, IntentRecord, WORLD_CONTRACT_VERSION, WorldReplyV4,
     validate_intent_desired_reason,
 };
 use tiler_core::world_report_v4_checks::{report_digest_v4, validate_report_v4_reason};
@@ -617,7 +617,7 @@ fn estimates_count_escaped_bytes_and_both_arrays() {
         })
         .collect();
     assert!(report_estimate_v4(&heavy) > 4 * 1024 * 1024);
-    assert_eq!(WORLD_CONTRACT_VERSION_V4, 4);
+    assert_eq!(WORLD_CONTRACT_VERSION, 4);
 }
 
 #[test]

@@ -46,7 +46,7 @@ fn switch_settled_v4_writer_emits_exact_bytes() {
         },
     ];
     let reply = tiler_core::world_report::WorldReplyV4 {
-        contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION_V4,
+        contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         request_id: "req-1".to_owned(),

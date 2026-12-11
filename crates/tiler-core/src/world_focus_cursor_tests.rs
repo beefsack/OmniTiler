@@ -13,8 +13,8 @@ use crate::world_engine::{EventIssue, KIND_GENERATION, WorldEngine};
 use crate::world_report::{
     BatchSettlement, CommandRejectKind, CommandResult, FocusFeedback, FocusRequestCause,
     HeldWindowRow, PresentationIngressV4, PresentationRowV4, RowDiagnosticKind, ScopeAuthority,
-    SendSource, StateProperty, StateTarget, VisibilityReason, WORLD_CONTRACT_VERSION_V4,
-    WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    SendSource, StateProperty, StateTarget, VisibilityReason, WORLD_CONTRACT_VERSION, WindowFact,
+    WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{fact, screen};
@@ -66,7 +66,7 @@ fn report(
     command: Option<WorldCommand>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

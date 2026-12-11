@@ -21,7 +21,7 @@ use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
     NativeObservation, NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4,
-    PresentationRowV4, ScopeAuthority, ScreenReport, TilingMode, WORLD_CONTRACT_VERSION_V4,
+    PresentationRowV4, ScopeAuthority, ScreenReport, TilingMode, WORLD_CONTRACT_VERSION,
     WindowDesire, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
@@ -168,7 +168,7 @@ fn build_report(
     command: Option<WorldCommand>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

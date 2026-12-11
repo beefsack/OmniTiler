@@ -1760,7 +1760,7 @@ fn v4_reply_drag_preview_strict_validation_and_bounds() {
     use tiler_core::session::{DomainKey, DragHoverPrior};
     use tiler_core::world_presentation::{GroupHideReason, PresentationUnderlay};
     use tiler_core::world_report::{
-        BorderHideReasonV4, BorderPresentationV4, DragPreviewV4, WORLD_CONTRACT_VERSION_V4,
+        BorderHideReasonV4, BorderPresentationV4, DragPreviewV4, WORLD_CONTRACT_VERSION,
         WorldPresentationV4, WorldReplyV4,
     };
 
@@ -1795,7 +1795,7 @@ fn v4_reply_drag_preview_strict_validation_and_bounds() {
     let base_decoded = DecodedReplyV4 {
         roster_plan: None,
         reply: WorldReplyV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-a".to_owned(),
             core_generation: "generation-a".to_owned(),
             request_id: "request-a".to_owned(),

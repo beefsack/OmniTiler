@@ -11458,11 +11458,11 @@ mod trailing_join_tests {
         native: Vec<tiler_core::world_report::NativeObservation>,
     ) -> tiler_core::world_report::WorldReportV4 {
         use tiler_core::world_report::{
-            PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION_V4,
+            PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION,
         };
         let output = output();
         tiler_core::world_report::WorldReportV4 {
-            contract_version: WORLD_CONTRACT_VERSION_V4,
+            contract_version: WORLD_CONTRACT_VERSION,
             adapter_incarnation: session.incarnation().to_owned(),
             core_generation: session.sequencer().bound_generation().to_owned(),
             observation_seq: seq,

@@ -17,8 +17,8 @@ use crate::workspace_scope::WorkspaceMode;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     FrameSetter, NativeCreationAttempt, NativeObservation, NativeOccupancy, PresentationIngressV4,
-    PresentationRowV4, ScreenReport, SendSource, TransferKind, WORLD_CONTRACT_VERSION_V4,
-    WindowFact, WorldCommand, WorldReportV4,
+    PresentationRowV4, ScreenReport, SendSource, TransferKind, WORLD_CONTRACT_VERSION, WindowFact,
+    WorldCommand, WorldReportV4,
 };
 use std::collections::BTreeMap;
 
@@ -149,7 +149,7 @@ fn report_native_free(
     closed: Vec<WindowId>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

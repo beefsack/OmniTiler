@@ -14,7 +14,7 @@ use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     CommandRejectKind, CommandResult, FrameSetter, HoldReason, MemberAttempt,
     PresentationIngressV4, PresentationRowV4, RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority,
-    ScreenReport, TransferKind, WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef, WorldCommand,
+    ScreenReport, TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorkspaceRef, WorldCommand,
     WorldReportV4,
 };
 use crate::world_report_v4_checks::{
@@ -109,7 +109,7 @@ fn report(
     command: Option<WorldCommand>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

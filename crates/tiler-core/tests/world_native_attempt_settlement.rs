@@ -67,7 +67,7 @@ use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
     FrameSetter, MemberAttempt, NativeCreationAttempt, NativeObservation, NativeOccupancy,
-    ScreenReport, ViewAttempt, ViewRef, WORLD_CONTRACT_VERSION_V4, WorkspaceRef, WorldCommand,
+    ScreenReport, ViewAttempt, ViewRef, WORLD_CONTRACT_VERSION, WorkspaceRef, WorldCommand,
     WorldReportV4,
 };
 
@@ -176,7 +176,7 @@ fn report(
     creation_attempts: Vec<NativeCreationAttempt>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: request_seq,

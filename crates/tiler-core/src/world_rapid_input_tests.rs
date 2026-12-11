@@ -19,7 +19,7 @@ use crate::world_engine::{EventIssue, WorldEngine};
 use crate::world_report::{
     BatchSettlement, CommandResult, IntentDesire, NativeObservation, NativeOccupancy,
     NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4, SendSource, TransferKind,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{fact, screen};
@@ -72,7 +72,7 @@ fn report(
     closed: Vec<&str>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

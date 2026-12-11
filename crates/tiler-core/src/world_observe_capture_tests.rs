@@ -25,9 +25,8 @@ use crate::world_report::{
     OutputIdentity, PresentationIngressV4, PresentationRowV4, RenderTarget, RendererInput,
     RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScreenReport,
     StateAttempt, StateProperty, SwitchOutcome, TransferKind, TransferTarget, ViewAttempt, ViewRef,
-    VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
-    WORLD_CONTRACT_VERSION_V4, WarpRequest, WindowDesire, WindowFact, WorkspaceRef, WorldCommand,
-    WorldReplyV4, WorldReportV4,
+    VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample, WORLD_CONTRACT_VERSION,
+    WarpRequest, WindowDesire, WindowFact, WorkspaceRef, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_selection::{
     FrozenArrivalMember, RetainedSelection, SelectionScope, SelectionTarget, SwitchMember,
@@ -659,7 +658,7 @@ fn assert_conservation(captured: &StagedObservation, lanes: &RichLanes, seq: u64
 /// bare by-id focus (valid without a direction); staging ignores it.
 fn rich_v4(seq: u64, lanes: RichLanes) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,
@@ -1393,7 +1392,7 @@ fn v4_capture_keeps_original_rows_through_capability_grading() {
     plain.sticky = None;
     plain.maximized = None;
     let report = WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: 1,
@@ -1666,7 +1665,7 @@ fn report_v4_simple(
     closed: Vec<WindowId>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

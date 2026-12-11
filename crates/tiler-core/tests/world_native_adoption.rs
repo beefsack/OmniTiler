@@ -14,8 +14,8 @@ use tiler_core::workspace_scope::WorkspaceMode;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
     HoldReason, NativeObservation, NativeOccupancy, PresentationIngressV4, PresentationRowV4,
-    ScopeAuthority, ScreenReport, TransferKind, WORLD_CONTRACT_VERSION_V4, WindowFact,
-    WorldCommand, WorldReportV4,
+    ScopeAuthority, ScreenReport, TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand,
+    WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -151,7 +151,7 @@ fn report(
     inventory_complete: bool,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

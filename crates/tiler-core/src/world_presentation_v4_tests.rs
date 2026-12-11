@@ -10,7 +10,7 @@ use crate::world_engine::{EventIssue, WorldEngine};
 use crate::world_presentation::{GroupHideReason, PresentationUnderlay};
 use crate::world_report::{
     BorderHideReasonV4, PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4,
-    RowDiagnosticKind, RowDiagnosticLane, ScreenReport, WORLD_CONTRACT_VERSION_V4, WindowFact,
+    RowDiagnosticKind, RowDiagnosticLane, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact,
     WindowType, WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
@@ -95,7 +95,7 @@ fn report_v4(
     ingress: PresentationIngressV4,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

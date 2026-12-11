@@ -21,9 +21,8 @@ use crate::world_report::{
     CommandRejectKind, CommandResult, FocusRequest, FocusRequestCause, HeldAttemptRow,
     HeldWindowRow, IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED,
     MAX_FOCUS_VIEWS, PresentationIngressV4, PresentationRowV4, RowDiagnostic, RowDiagnosticKind,
-    RowDiagnosticLane, ScreenReport, SendSource, WORLD_CONTRACT_VERSION_V4, WarpRequest,
-    WindowFact, WorldCommand, WorldReportV4, validate_after_shown_reason,
-    validate_focus_request_reason,
+    RowDiagnosticLane, ScreenReport, SendSource, WORLD_CONTRACT_VERSION, WarpRequest, WindowFact,
+    WorldCommand, WorldReportV4, validate_after_shown_reason, validate_focus_request_reason,
 };
 use crate::world_report_v4_checks::{graded_effective_v4, report_digest_v4};
 use crate::world_run_v4::V4RunOutcome;
@@ -111,7 +110,7 @@ fn report_full(
     inventory_complete: bool,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,

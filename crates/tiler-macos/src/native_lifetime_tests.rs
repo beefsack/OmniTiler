@@ -3760,7 +3760,7 @@ mod stale_anchor_fence {
             member: proof.window.clone(),
         };
         let reply = |transfers: Vec<TransferTargetV4>| WorldReplyV4 {
-            contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION_V4,
+            contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
             adapter_incarnation: "adapter-1".to_owned(),
             core_generation: "gen-1".to_owned(),
             request_id: "req-0".to_owned(),

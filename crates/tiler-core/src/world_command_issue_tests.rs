@@ -28,7 +28,7 @@ use crate::world_engine::{
 use crate::world_members::MemberState;
 use crate::world_report::{
     EffectCause, FocusRequestCause, PresentationIngressV4, PresentationRowV4, SendSource,
-    StateProperty, WORLD_CONTRACT_VERSION_V4, WorldCommand, WorldReportV4,
+    StateProperty, WORLD_CONTRACT_VERSION, WorldCommand, WorldReportV4,
 };
 use crate::world_v4_support_tests::{fact, rect, screen};
 
@@ -78,7 +78,7 @@ fn home_key_ws(output: &str, workspace: &str) -> DomainKey {
 
 fn report_v4_simple(seq: u64, screens: Vec<crate::world_report::ScreenReport>) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

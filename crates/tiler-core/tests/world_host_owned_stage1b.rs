@@ -10,8 +10,8 @@ use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
     FrameSetter, HoldReason, NativeCreationAttempt, NativeObservation, NativeOccupancy,
-    ScopeAuthority, ScreenReport, TransferKind, WORLD_CONTRACT_VERSION_V4, WindowFact,
-    WorldCommand, WorldReportV4,
+    ScopeAuthority, ScreenReport, TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand,
+    WorldReportV4,
 };
 use tiler_core::world_report_v4_checks::validate_report_v4_reason;
 
@@ -143,7 +143,7 @@ fn report(
     inventory_complete: bool,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq,
@@ -1812,7 +1812,7 @@ fn creation_triple_mismatch_is_invalid() {
     // One op naming two different triples is contradictory evidence, never
     // a silent absent-fallback for the wrong row.
     let report = WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: 1,

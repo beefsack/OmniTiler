@@ -8,8 +8,8 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    FocusFeedback, PresentationRowV4, RowDiagnosticKind, VisibilityReason,
-    WORLD_CONTRACT_VERSION_V4, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    FocusFeedback, PresentationRowV4, RowDiagnosticKind, VisibilityReason, WORLD_CONTRACT_VERSION,
+    WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_v4_support_tests::empty_ingress;
 
@@ -82,7 +82,7 @@ fn report(
     cursor_hit: Option<&str>,
 ) -> WorldReportV4 {
     WorldReportV4 {
-        contract_version: WORLD_CONTRACT_VERSION_V4,
+        contract_version: WORLD_CONTRACT_VERSION,
         adapter_incarnation: "adapter-1".to_owned(),
         core_generation: "gen-1".to_owned(),
         observation_seq: seq,

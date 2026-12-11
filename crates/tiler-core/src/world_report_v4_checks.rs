@@ -20,7 +20,7 @@ use crate::world_report::{
     MAX_WORLD_FRAMES, MAX_WORLD_MEMBER_ATTEMPTS, MAX_WORLD_NATIVE, MAX_WORLD_PROPERTY_ATTEMPTS,
     MAX_WORLD_SCREENS, MAX_WORLD_STATE_ATTEMPTS, MAX_WORLD_VIEW_ATTEMPTS,
     MAX_WORLD_VISIBILITY_ATTEMPTS, PresentationRowV4, RenderTarget, RowDiagnosticKind,
-    StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION_V4, WindowFact, WorkspaceRef,
+    StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION, WindowFact, WorkspaceRef,
     WorldCommand, WorldReportV4, check_screen_structure, check_window_structure,
     conflicting_window, gradable_screen, gradable_window, graded_held_row, graded_held_window_row,
     hidden_window_id_violation, valid_command,
@@ -88,7 +88,7 @@ fn held_in_lane(report: &WorldReportV4, lane: crate::world_report::AttemptLaneV4
         .count()
 }
 
-/// V4 report validation: version gate against [`WORLD_CONTRACT_VERSION_V4`], no `views` lane,
+/// V4 report validation: version gate against [`WORLD_CONTRACT_VERSION`], no `views` lane,
 /// section caps mirroring the protocol `decode_report_v4` valid-plus-held
 /// counting (including `held_native` and per-lane
 /// `held_attempts`), the v4 renderer/command pairing
@@ -99,7 +99,7 @@ fn held_in_lane(report: &WorldReportV4, lane: crate::world_report::AttemptLaneV4
 #[must_use]
 pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str> {
     use crate::world_report::AttemptLaneV4;
-    if report.contract_version != WORLD_CONTRACT_VERSION_V4 {
+    if report.contract_version != WORLD_CONTRACT_VERSION {
         return Some("version-mismatch");
     }
     if !is_opaque_id(&report.adapter_incarnation) || !is_opaque_id(&report.request_id) {

@@ -20,8 +20,8 @@ use crate::world_report::{
     MAX_REPLY_SCOPES, MAX_REPLY_SWITCH_EVENTS, MAX_REPLY_TRANSFERS, MAX_REPLY_WINDOWS,
     MAX_REPLY_WORKSPACES, MAX_STATE_TARGETS_PER_WINDOW, NativeCreationDesire, OperationEvent,
     OutputDesire, RowDiagnostic, ScopeStatus, StateProperty, SwitchEvent, TransferKind,
-    TransferTargetV4, WORLD_CONTRACT_VERSION_V4, WindowDesire, WorkspaceDesire,
-    WorldPresentationV4, WorldReplyV4,
+    TransferTargetV4, WORLD_CONTRACT_VERSION, WindowDesire, WorkspaceDesire, WorldPresentationV4,
+    WorldReplyV4,
 };
 
 const KIND_UNKNOWN_VALUE: &str = "unknown-value";
@@ -503,7 +503,7 @@ fn validate_presentation(presentation: &WorldPresentationV4) -> Result<()> {
 /// Validate one typed v4 reply against all semantic rules and optional host
 /// capabilities.
 pub fn validate_reply_v4(reply: &WorldReplyV4, host: Option<&HostCapabilities>) -> Result<()> {
-    if reply.contract_version != WORLD_CONTRACT_VERSION_V4 {
+    if reply.contract_version != WORLD_CONTRACT_VERSION {
         return Err(ReplyValidationError::version());
     }
     if !is_opaque_id(&reply.adapter_incarnation) {
@@ -627,7 +627,7 @@ pub fn validate_reply_v4(reply: &WorldReplyV4, host: Option<&HostCapabilities>) 
 /// Validate the subset of typed v4 reply fields emitted in a renderer
 /// projection.
 pub fn validate_projection_reply_v4(reply: &WorldReplyV4) -> Result<()> {
-    if reply.contract_version != WORLD_CONTRACT_VERSION_V4 {
+    if reply.contract_version != WORLD_CONTRACT_VERSION {
         return Err(ReplyValidationError::version());
     }
     for window in &reply.windows {
