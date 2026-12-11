@@ -417,8 +417,10 @@ export function createDevSession(opts) {
       emit("dev-off-copy", { dir: dest, count: logs.length });
       const ptr = runtimeDir + "/omnitiler-dev/planner-log";
       if (await io.exists(ptr)) {
-        // Line 1 is the structured broker.log, line 2 the fixed core stderr
-        // log. The launcher records the state paths as spelled; the kernel
+        // Line 1 is the structured broker.log (core diagnostics ride
+        // there as payloads), line 2 the fixed planner stderr log for
+        // unstructured process stderr. The launcher records the state
+        // paths as spelled; the kernel
         // resolves symlink components before any '..', so lexical
         // normalization would name the wrong file. Accept the raw absolute
         // spellings instead, keeping the fixed basenames and sibling check so

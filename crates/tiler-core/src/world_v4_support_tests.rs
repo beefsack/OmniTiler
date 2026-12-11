@@ -11,6 +11,7 @@
 use crate::directional::{OutputId, WindowId};
 use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
+use crate::world_diagnostics::DiagnosticSink;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     CommandResult, PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION,
@@ -187,6 +188,18 @@ pub(crate) fn report(
 
 pub(crate) fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> WorldReplyV4 {
     accepted_with_settlements(engine, report).0
+}
+
+/// Like [`accepted`], emitting this run's core diagnostics to `sink`.
+pub(crate) fn accepted_with_sink(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    sink: &mut dyn DiagnosticSink,
+) -> WorldReplyV4 {
+    match engine.handle_report_with_diagnostics(report, &[], sink).0 {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    }
 }
 
 /// Accepted reply plus the transaction-local scratch left after finalization.

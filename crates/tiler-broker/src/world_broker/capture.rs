@@ -392,10 +392,16 @@ impl WorldBroker {
         let settled = &self.settled;
         let retired = &self.retired;
         let log = &self.log;
-        let transition = match gate.dispatch_with_prepare(
+        // Attach this serving lifetime's tiler-log writer as the run's
+        // core diagnostic sink: refusals and (live-gated) traces reach
+        // broker.log as `core` records and stderr verbatim, so no core
+        // diagnostic output is lost on the real prepared capture path.
+        let mut diagnostics = crate::broker_log::BrokerDiagnosticSink::new(log);
+        let transition = match gate.dispatch_with_prepare_and_diagnostics(
             &mut self.engine,
             &plain_decoded.report,
             &batch,
+            Some(&mut diagnostics),
             |candidate| {
                 for disp in candidate.dispositions {
                     if matches!(

@@ -2602,7 +2602,6 @@ mod prior_empty_scope_tests {
         let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
         let refused_focus = WorldCommand::Focus {
             window: crate::directional::WindowSubject::Window(WindowId("win-zzz".to_owned())),
-            direction: None,
         };
         // Empty observation plus a refusing command: the refusal reply
         // still publishes the controlled-empty workspace and consumes the
@@ -2639,7 +2638,6 @@ mod prior_empty_scope_tests {
             Some(1),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-zzz".to_owned())),
-                direction: None,
             }),
         );
         match engine.handle_report(&redelivery, &[]).0 {

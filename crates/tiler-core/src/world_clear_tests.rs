@@ -13,8 +13,8 @@ use crate::world_report::{
     CommandResult, ScopeAuthority, ScreenReport, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_v4_support_tests::{
-    accepted, accepted_with_settlements, desire, fact, float_fact, outcome_str, rect, report,
-    report_full, screen,
+    accepted, accepted_with_settlements, accepted_with_sink, desire, fact, float_fact, outcome_str,
+    rect, report, report_full, screen,
 };
 
 fn retained_clears(engine: &WorldEngine) -> Vec<&crate::world_state::DirectionalClearMeta> {
@@ -3595,25 +3595,26 @@ fn q2_operation_settled_retains_holds_minimize_incomplete_and_prunes_departure_w
     assert_eq!(all_settled.operation_settled.len(), 3);
 
     // 1. Minimized win-max retains both (win-max, clear) and (win-max, float), zero trace.
-    let min_trace = crate::world_engine::with_focus_trace_capture(|| {
-        let min_max = WindowFact {
-            minimized: Some(true),
-            rect: None,
-            ..arrived_max()
-        };
-        let reply = accepted(
-            &mut engine,
-            &report(
-                7,
-                7,
-                vec![screen("out-a", 0)],
-                vec![min_max, arrived_other()],
-                None,
-                None,
-            ),
-        );
-        assert_eq!(reply.operation_settled.len(), 3);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let min_max = WindowFact {
+        minimized: Some(true),
+        rect: None,
+        ..arrived_max()
+    };
+    let reply = accepted_with_sink(
+        &mut engine,
+        &report(
+            7,
+            7,
+            vec![screen("out-a", 0)],
+            vec![min_max, arrived_other()],
+            None,
+            None,
+        ),
+        &mut sink,
+    );
+    assert_eq!(reply.operation_settled.len(), 3);
+    let min_trace = sink.fields();
     assert!(
         min_trace
             .iter()
@@ -3636,26 +3637,26 @@ fn q2_operation_settled_retains_holds_minimize_incomplete_and_prunes_departure_w
     assert_eq!(unmin_reply.operation_settled.len(), 3);
 
     // 2. Held win-max retains both outcomes, zero trace.
-    let held_trace = crate::world_engine::with_focus_trace_capture(|| {
-        let mut held_report = report(
-            9,
-            9,
-            vec![screen("out-a", 0)],
-            vec![arrived_other()],
-            None,
-            None,
-        );
-        held_report.held_windows = vec![HeldWindowRow {
-            window: WindowId("win-max".to_owned()),
-            ordinal: 0,
-            output: Some(OutputId("out-a".to_owned())),
-            has_native_workspace: false,
-            diagnostic: None,
-            kind: crate::world_report::RowDiagnosticKind::InvalidFact,
-        }];
-        let reply = accepted(&mut engine, &held_report);
-        assert_eq!(reply.operation_settled.len(), 3);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let mut held_report = report(
+        9,
+        9,
+        vec![screen("out-a", 0)],
+        vec![arrived_other()],
+        None,
+        None,
+    );
+    held_report.held_windows = vec![HeldWindowRow {
+        window: WindowId("win-max".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: crate::world_report::RowDiagnosticKind::InvalidFact,
+    }];
+    let reply = accepted_with_sink(&mut engine, &held_report, &mut sink);
+    assert_eq!(reply.operation_settled.len(), 3);
+    let held_trace = sink.fields();
     assert!(
         held_trace
             .iter()
@@ -3664,19 +3665,19 @@ fn q2_operation_settled_retains_holds_minimize_incomplete_and_prunes_departure_w
     );
 
     // 3. Incomplete inventory omission retains win-max outcomes, zero trace.
-    let inc_trace = crate::world_engine::with_focus_trace_capture(|| {
-        let mut inc_report = report(
-            10,
-            10,
-            vec![screen("out-a", 0)],
-            vec![arrived_other()],
-            None,
-            None,
-        );
-        inc_report.inventory_complete = false;
-        let reply = accepted(&mut engine, &inc_report);
-        assert_eq!(reply.operation_settled.len(), 3);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let mut inc_report = report(
+        10,
+        10,
+        vec![screen("out-a", 0)],
+        vec![arrived_other()],
+        None,
+        None,
+    );
+    inc_report.inventory_complete = false;
+    let reply = accepted_with_sink(&mut engine, &inc_report, &mut sink);
+    assert_eq!(reply.operation_settled.len(), 3);
+    let inc_trace = sink.fields();
     assert!(
         inc_trace
             .iter()
@@ -3687,21 +3688,22 @@ fn q2_operation_settled_retains_holds_minimize_incomplete_and_prunes_departure_w
     // 4. Proven departure (omitted with inventory_complete=true) prunes win-max
     //    outcomes and emits trace diagnostics carrying final dropped payloads;
     //    win-other remains untouched.
-    let dep_trace = crate::world_engine::with_focus_trace_capture(|| {
-        let reply = accepted(
-            &mut engine,
-            &report(
-                11,
-                11,
-                vec![screen("out-a", 0)],
-                vec![arrived_other()],
-                None,
-                None,
-            ),
-        );
-        assert_eq!(reply.operation_settled.len(), 1);
-        assert_eq!(reply.operation_settled[0].window.0, "win-other");
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_with_sink(
+        &mut engine,
+        &report(
+            11,
+            11,
+            vec![screen("out-a", 0)],
+            vec![arrived_other()],
+            None,
+            None,
+        ),
+        &mut sink,
+    );
+    assert_eq!(reply.operation_settled.len(), 1);
+    assert_eq!(reply.operation_settled[0].window.0, "win-other");
+    let dep_trace = sink.fields();
     assert_eq!(
         dep_trace
             .iter()
@@ -3773,26 +3775,24 @@ fn q2_operation_settled_retains_holds_minimize_incomplete_and_prunes_departure_w
 
     // 5. Explicit close (even under incomplete inventory) prunes win-other;
     //    disabled trace emits zero lines.
-    let disabled_lines = crate::world_engine::with_focus_trace_capture(|| {
-        crate::world_engine::with_focus_trace_disabled(|| {
-            let mut close_report = report(
-                15,
-                15,
-                vec![screen("out-a", 0)],
-                vec![float_fact("win-max", "out-a", 100, 100)],
-                None,
-                None,
-            );
-            close_report.inventory_complete = false;
-            close_report.closed = vec![WindowId("win-other".to_owned())];
-            let reply = accepted(&mut engine, &close_report);
-            assert!(
-                reply.operation_settled.is_empty(),
-                "explicit close prunes win-other even when inventory_complete=false: {:?}",
-                reply.operation_settled
-            );
-        });
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(false);
+    let mut close_report = report(
+        15,
+        15,
+        vec![screen("out-a", 0)],
+        vec![float_fact("win-max", "out-a", 100, 100)],
+        None,
+        None,
+    );
+    close_report.inventory_complete = false;
+    close_report.closed = vec![WindowId("win-other".to_owned())];
+    let reply = accepted_with_sink(&mut engine, &close_report, &mut sink);
+    assert!(
+        reply.operation_settled.is_empty(),
+        "explicit close prunes win-other even when inventory_complete=false: {:?}",
+        reply.operation_settled
+    );
+    let disabled_lines = sink.fields();
     assert!(
         disabled_lines.is_empty(),
         "disabled trace must emit zero lines: {disabled_lines:?}"

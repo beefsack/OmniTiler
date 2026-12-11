@@ -47,6 +47,7 @@ pub(crate) mod world_commands;
 pub(crate) mod world_connection_state;
 pub(crate) mod world_cursor;
 pub(crate) mod world_diagnostics;
+pub use world_diagnostics::{DiagnosticKind, DiagnosticLevel, DiagnosticRecord, DiagnosticSink};
 pub mod world_directional;
 pub mod world_engine;
 pub(crate) mod world_focus;

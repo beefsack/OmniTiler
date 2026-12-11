@@ -710,6 +710,7 @@ pub fn write_run_outcome(run_dir: &Option<String>, body: &str) {
 /// directory's `outcome.json` when `--run-dir` was passed, so an exact-run
 /// launcher observes completion without process attribution.
 pub fn run_tile(request: TileRequest) -> Result<String, (i32, String)> {
+    crate::world_dispatch::legacy_core_trace_enabled();
     request.validate().map_err(|reason| (2, reason))?;
     let run_dir = request.run_dir.clone();
     #[cfg(target_os = "macos")]

@@ -30,6 +30,7 @@
 use std::collections::BTreeSet;
 
 use crate::ids::CorrelationId;
+use crate::world_diagnostics::{DiagnosticSink, reborrow_sink};
 use crate::world_engine::{
     AdmittedReplayV4, EventIssue, KIND_CORRELATION, KIND_GENERATION, KIND_OBS_STALE,
     KIND_OVERSIZED, KIND_OWNER, KIND_REPLY_SIZE, KIND_REUSED, KIND_REVISION_EXHAUSTED,
@@ -372,6 +373,34 @@ impl WorldEngine {
         )
     }
 
+    /// Test-only batched entry carrying a diagnostic sink for the run.
+    #[cfg(test)]
+    pub(crate) fn handle_report_v4_batched_with_diagnostics(
+        &mut self,
+        report: &WorldReportV4,
+        issue: &EventIssue,
+        queued: &[(u64, WorldCommand)],
+        diagnostics: &mut dyn DiagnosticSink,
+    ) -> (V4RunOutcome, Vec<BatchSettlement>) {
+        let mut scratch = TransactionScratch::default();
+        let result = self
+            .admit_report_v4_with_roster_feedback_into(
+                report,
+                issue,
+                queued,
+                &StructuralCoreAdmissionGate,
+                None,
+                |_| Ok::<(), std::convert::Infallible>(()),
+                &mut scratch,
+                Some(diagnostics),
+            )
+            .unwrap_or_else(|e| match e {});
+        (
+            result.outcome,
+            dispositions_to_legacy_settlements(&result.dispositions, queued),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn handle_report_v4_batched_with_gate_and_prepare<
         E,
@@ -393,6 +422,7 @@ impl WorldEngine {
             None,
             prepare,
             &mut scratch,
+            None,
         )
     }
 
@@ -406,6 +436,7 @@ impl WorldEngine {
         feedback: Option<&RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
         scratch: &mut TransactionScratch,
+        mut diagnostics: Option<&mut dyn DiagnosticSink>,
     ) -> Result<TransitionResult, E> {
         // Internal admitted-envelope defense: the bound adapter, generation,
         // owner, and request correlation must match before any estimate,
@@ -550,9 +581,17 @@ impl WorldEngine {
                 }
                 V4Replay::Duplicate => {
                     let cached = replay.reply.clone();
-                    self.world
-                        .emit_published_settlement_trace(None, &cached, true);
-                    self.world.emit_published_drag_preview_trace(&cached, true);
+                    self.world.emit_published_settlement_trace(
+                        reborrow_sink(&mut diagnostics),
+                        None,
+                        &cached,
+                        true,
+                    );
+                    self.world.emit_published_drag_preview_trace(
+                        reborrow_sink(&mut diagnostics),
+                        &cached,
+                        true,
+                    );
                     return Ok(TransitionResult {
                         outcome: V4RunOutcome::Duplicate(cached),
                         incorporation: ReportIncorporation::Replay,
@@ -795,11 +834,16 @@ impl WorldEngine {
             };
             prepare(candidate)?;
             self.world.emit_published_settlement_trace(
+                reborrow_sink(&mut diagnostics),
                 self.replay.as_ref().map(|replay| &replay.reply),
                 &reply,
                 false,
             );
-            self.world.emit_published_drag_preview_trace(&reply, false);
+            self.world.emit_published_drag_preview_trace(
+                reborrow_sink(&mut diagnostics),
+                &reply,
+                false,
+            );
             self.world.intent = staged_intent;
             return Ok(TransitionResult {
                 outcome: V4RunOutcome::Accepted(reply),
@@ -825,18 +869,22 @@ impl WorldEngine {
             .replay
             .as_ref()
             .map(|replay| replay.reply.state_revision);
-        let (outcome, dispositions, run_scratch) =
-            WorldTransaction::new(&self.connection, prev_transfers, &mut staged)
-                .run_accepted_v4_batched(
-                    report,
-                    effective,
-                    issue,
-                    consumed,
-                    next_revision,
-                    predecessor,
-                    queued,
-                    feedback,
-                );
+        let (outcome, dispositions, run_scratch) = WorldTransaction::new_with_diagnostics(
+            &self.connection,
+            prev_transfers,
+            &mut staged,
+            reborrow_sink(&mut diagnostics),
+        )
+        .run_accepted_v4_batched(
+            report,
+            effective,
+            issue,
+            consumed,
+            next_revision,
+            predecessor,
+            queued,
+            feedback,
+        );
         *scratch = run_scratch;
         match outcome {
             V4RunOutcome::Accepted(reply) | V4RunOutcome::CommandConsumed(reply) => {
@@ -851,6 +899,7 @@ impl WorldEngine {
                     feedback,
                     prepare,
                     scratch,
+                    diagnostics,
                 )? {
                     V4RunOutcome::Accepted(reply) => {
                         debug_assert!(!consumed_reply);
@@ -947,24 +996,29 @@ impl WorldEngine {
     /// install the candidate, refresh the typed replay cache, and return
     /// the publication verdict. A refused candidate leaves `self` (state,
     /// watermarks, cache) exactly unchanged.
+    ///
+    /// Carries `diagnostics` for this adoption only.
     #[cfg(test)]
-    pub(crate) fn finalize_v4_candidate(
+    pub(crate) fn finalize_v4_candidate_with_diagnostics(
         &mut self,
         staged: WorldState,
         report: &WorldReportV4,
         digest: u64,
         reply: WorldReplyV4,
         scratch: &mut TransactionScratch,
+        diagnostics: &mut dyn DiagnosticSink,
     ) -> V4RunOutcome {
-        self.finalize_v4_candidate_with_gate_and_prepare(
+        self.finalize_v4_candidate_with_roster_feedback(
             staged,
             report,
             digest,
             reply,
-            scratch,
             &[],
             &StructuralCoreAdmissionGate,
+            None,
             |_| Ok::<(), std::convert::Infallible>(()),
+            scratch,
+            Some(diagnostics),
         )
         .unwrap_or_else(|e| match e {})
     }
@@ -992,6 +1046,7 @@ impl WorldEngine {
             None,
             prepare,
             scratch,
+            None,
         )
     }
 
@@ -1007,6 +1062,7 @@ impl WorldEngine {
         feedback: Option<&RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
         scratch: &mut TransactionScratch,
+        mut diagnostics: Option<&mut dyn DiagnosticSink>,
     ) -> Result<V4RunOutcome, E> {
         if staged.workspace.members.len() > crate::world_report::MAX_RETAINED_MEMBERSHIPS {
             return Ok(V4RunOutcome::Rejected {
@@ -1078,13 +1134,14 @@ impl WorldEngine {
             redundant_detached: &staged.staged.redundant_detached,
         };
         prepare(candidate)?;
-        scratch.emit_staged_dropped_settlement_trace(&reply);
+        scratch.emit_staged_dropped_settlement_trace(reborrow_sink(&mut diagnostics), &reply);
         staged.emit_published_settlement_trace(
+            reborrow_sink(&mut diagnostics),
             self.replay.as_ref().map(|replay| &replay.reply),
             &reply,
             false,
         );
-        staged.emit_published_drag_preview_trace(&reply, false);
+        staged.emit_published_drag_preview_trace(reborrow_sink(&mut diagnostics), &reply, false);
         let consumed_reply = reply.command_consumed;
         self.world = staged;
         // Typed replay cache: mirrors the legacy finish tail, including

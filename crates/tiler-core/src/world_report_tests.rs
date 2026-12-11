@@ -699,11 +699,12 @@ fn command_validation_keeps_closed_vocabularies() {
     let win = WindowId("win-a".to_owned());
     assert!(valid_command(&C::Focus {
         window: crate::directional::WindowSubject::Window(win.clone()),
-        direction: Some(crate::directional::Direction::Left),
+    }));
+    assert!(valid_command(&C::Focus {
+        window: crate::directional::WindowSubject::CurrentFocus,
     }));
     assert!(!valid_command(&C::Focus {
-        window: crate::directional::WindowSubject::Window(win.clone()),
-        direction: None,
+        window: crate::directional::WindowSubject::Window(WindowId("".to_owned())),
     }));
     assert!(valid_command(&C::MigrateWorkspace {
         source_output: out.clone(),

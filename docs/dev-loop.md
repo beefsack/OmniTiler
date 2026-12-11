@@ -157,8 +157,11 @@ rejected outright (the live scope is not provable); changing scope requires
   `broker.log`, which may be absent until the Planner writes its first record
   (an existing non-regular or symlinked path is rejected) and which the
   Planner rotates independently (`tail -F` follows it by name across
-  rotation), and line 2 is the fixed core `planner-stderr.log` (temporary
-  until DiagnosticSink). A fresh `dev-on` starts a new stderr log; `reload`
+  rotation), and line 2 is the fixed `planner-stderr.log` for unstructured
+  process stderr. Core diagnostics (including resize refusals) ride in
+  `broker.log` as `core` records whose `payload=` value percent-escapes the
+  core line (spaces and `=` included); decode that one value once to read
+  the refusal tokens. A fresh `dev-on` starts a new stderr log; `reload`
   appends to it, so an aborted replacement does not erase prior stderr.
   It also tails the owned tray's stderr with the `[tray]` prefix and the KWin
   journal plugin lines (`journalctl --user -f _PID=<kwin-pid>` from the
@@ -334,8 +337,10 @@ Current world-route diagnostics:
   event with the same fields. `persistence-outcome` carries
   `subject`/`op`/`outcome`, optional `reason`, and one `count`. These records
   omit caller-supplied correlation fields, raw payloads, paths, and geometry.
-  Core resize-refusal detail remains on the fixed stderr file described under
-  [Manual Fallback](#manual-fallback) until DiagnosticSink.
+  Core resize refusals are separate `WARN | core | resize-refused` records
+  in `broker.log`: decode the percent-escaped `payload=` value once to
+  recover the bounded core tokens (dir/mode/press/internal/wire/rows and
+  the in-memory subject check). They no longer appear on stderr.
 
 The removed legacy domain path's operation-specific `DescribePlan` journal
 forms are intentionally not documented below; archived records that cite them
@@ -364,10 +369,11 @@ busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
 # Then repeat GetNameOwner and require it to fail before proceeding.
 
 devenv shell --impure -- cargo build
-# Temporary until DiagnosticSink: core stderr (the resize-refusal grammar) goes
-# to a fixed owner-only file next to the Planner's independently rotating
-# broker.log. A relative XDG_STATE_HOME is ignored per the XDG base-directory
-# definition. This standalone fresh launch starts a new stderr log.
+# Unstructured process stderr goes to a fixed owner-only file next to the
+# Planner's independently rotating broker.log; core diagnostics (the
+# resize-refusal grammar included) go to broker.log as payloads. A relative
+# XDG_STATE_HOME is ignored per the XDG base-directory definition. This
+# standalone fresh launch starts a new stderr log.
 PLANNER_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 [[ "$PLANNER_STATE_HOME" == /* ]] || PLANNER_STATE_HOME="$HOME/.local/state"
 PLANNER_STDERR="$PLANNER_STATE_HOME/omnitiler/logs/planner-stderr.log"
@@ -398,7 +404,7 @@ devenv shell --impure -- bash scripts/start-test.sh start
    PID and parent. Do not mask units: the D-Bus descriptor `Exec=` fallback can
    still activate the installed Planner.
 4. Build and start only `target/debug/omnitiler planner-service` from
-   this worktree. Record its core stderr in the fixed file above; derive the
+   this worktree. Record its stderr in the fixed file above; derive the
    Planner PID from the D-Bus
    owner (`GetNameOwner` plus `GetConnectionUnixProcessID`), never from `$!`,
    and require `/proc/<pid>/exe` to be that worktree path or its exact
@@ -507,7 +513,9 @@ per-operation detail on the current path uses the same `omnitiler:world:`
 prefix (see `kwin/src/world-entry.ts`, `kwin/src/world-apply.ts`,
 `kwin/src/world-native.ts`, and `kwin/src/world-drag.ts`). Planner process
 output is not a journal shape: it is the structured `broker.log` vocabulary
-above (`world-call`, `command-refused`, and `persistence-outcome`).
+above (`world-call`, `command-refused`, `resize-refused`, and
+`persistence-outcome`); core lines reach it only as the decoded `payload=`
+of `core` records.
 
 Filter by the recorded KWin PID only: `journalctl --user --no-pager _PID=<kwin-pid>`
 (never `journalctl --system`). All emitted production diagnostics carry the
@@ -532,7 +540,7 @@ existing owner/generation provenance plus the compiled-in source revision;
 - Enable via `just dev trace`: exports `OMNITILER_TRACE=1` for Core and builds KWin with `KWIN_TRACE_ENABLED` (`__OMNITILER_TRACE__="1"`). Ordinary and installed builds strip KWin trace code (`--minify-syntax`) and gate Core trace before formatting/allocation when disabled. Logging is fail-open; no payload/wire changes, setters, retries, behavior changes, or content/titles are added or logged.
 - Shared correlation prefix `<corr>` is `gen=<gen> req=<req> rev=<rev> obs=<obs>`. Always include full `<corr>` when joining Q2 drops to the same published projection.
 
-Core (`OMNITILER_TRACE=1`, `crates/tiler-core/src/world_engine.rs`, `crates/tiler-core/src/world_admit_v4.rs`):
+Core (`OMNITILER_TRACE=1`, `crates/tiler-core/src/world_engine.rs`, `crates/tiler-core/src/world_admit_v4.rs`); forms below are the decoded `payload=` of `DEBUG | core | world-call` broker.log records:
 
 - `omnitiler:core:trace ev=operation-settled-dropped <corr> win=<win> kind=<clear|float> op=<op> outcome=<outcome> cause=<cause|->`
 - `omnitiler:core:trace ev=switch-settled-dropped <corr> out=<out> op=<op> outcome=<outcome> focus=<focus> fallback=<true|false> failed=<ids> [failedOmitted=<N>]`

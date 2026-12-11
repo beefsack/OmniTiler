@@ -11,6 +11,9 @@
 //! Non-focus commands (including refused ones, in any batch) never cancel
 //! the pending request.
 
+use crate::world_diagnostics::{
+    DiagnosticKind, DiagnosticSink, diag_id, emit_trace, reborrow_sink, trace_enabled,
+};
 use crate::world_transaction::WorldTransaction;
 
 use crate::directional::{OutputId, WindowId, WorkspaceId};
@@ -56,6 +59,7 @@ impl PendingFocus {
 }
 
 fn emit_pending_focus_trace(
+    mut sink: Option<&mut dyn DiagnosticSink>,
     report: &WorldReportV4,
     rev: u64,
     pending: &PendingFocus,
@@ -66,28 +70,32 @@ fn emit_pending_focus_trace(
         .cmd_seq
         .map(|seq| seq.to_string())
         .unwrap_or_else(|| "-".to_owned());
-    crate::world_engine::emit_focus_trace(format!(
-        "omnitiler:core:trace ev=focus-eval gen={} req={} obs={} rev={} id={} target={} issuingRev={} cause={} cmdSeq={} decision={decision} reason={reason}",
-        crate::world_engine::diag_id(&report.core_generation),
-        crate::world_engine::diag_id(&report.request_id),
-        report.observation_seq,
-        rev,
-        crate::world_engine::diag_id(&pending.id),
-        crate::world_engine::diag_id(&pending.target.0),
-        pending.issued_revision,
-        pending.cause.as_str(),
-        cmd_seq,
-    ));
+    emit_trace(
+        reborrow_sink(&mut sink),
+        DiagnosticKind::FocusTrace,
+        &format!(
+            "omnitiler:core:trace ev=focus-eval gen={} req={} obs={} rev={} id={} target={} issuingRev={} cause={} cmdSeq={} decision={decision} reason={reason}",
+            diag_id(&report.core_generation),
+            diag_id(&report.request_id),
+            report.observation_seq,
+            rev,
+            diag_id(&pending.id),
+            diag_id(&pending.target.0),
+            pending.issued_revision,
+            pending.cause.as_str(),
+            cmd_seq,
+        ),
+    );
 }
 
 fn trace_foreground_intent(
+    mut sink: Option<&mut dyn DiagnosticSink>,
     report: &WorldReportV4,
     pending: &PendingFocus,
     event_index: Option<usize>,
     win: Option<&str>,
 ) {
-    use crate::world_engine::{core_trace_enabled, diag_id, emit_focus_trace};
-    if !core_trace_enabled() {
+    if !trace_enabled(reborrow_sink(&mut sink)) {
         return;
     }
     let evidence = event_index.map_or_else(|| "snapshot".to_owned(), |index| index.to_string());
@@ -96,13 +104,17 @@ fn trace_foreground_intent(
         Some("") => "<no-client>".to_owned(),
         Some(win) => diag_id(win).to_string(),
     };
-    emit_focus_trace(format!(
-        "omnitiler:core:trace ev=focus-foreground-intent gen={} req={} obs={} id={} eventIndex={evidence} win={win}",
-        diag_id(&report.core_generation),
-        diag_id(&report.request_id),
-        report.observation_seq,
-        diag_id(&pending.id),
-    ));
+    emit_trace(
+        reborrow_sink(&mut sink),
+        DiagnosticKind::FocusTrace,
+        &format!(
+            "omnitiler:core:trace ev=focus-foreground-intent gen={} req={} obs={} id={} eventIndex={evidence} win={win}",
+            diag_id(&report.core_generation),
+            diag_id(&report.request_id),
+            report.observation_seq,
+            diag_id(&pending.id),
+        ),
+    );
 }
 
 /// Whether a first-correlated no-call row is a terminal disposition rather
@@ -507,15 +519,18 @@ impl WorldTransaction<'_> {
         };
         // Native fallback already chose the winner: satisfied, no request.
         if report.focused_global == survivor.0 {
-            if crate::world_engine::core_trace_enabled() {
-                crate::world_engine::emit_focus_trace(format!(
-                    "omnitiler:core:trace ev=focus-eval gen={} req={} obs={} rev={} id=- target={} issuingRev=- cause=positive-close cmdSeq=- decision=equality reason=already-target request=not-created",
-                    crate::world_engine::diag_id(&report.core_generation),
-                    crate::world_engine::diag_id(&report.request_id),
-                    report.observation_seq,
-                    issuing_revision,
-                    crate::world_engine::diag_id(&survivor.0),
-                ));
+            if self.trace_enabled() {
+                self.emit_diagnostic_trace(
+                    DiagnosticKind::FocusTrace,
+                    &format!(
+                        "omnitiler:core:trace ev=focus-eval gen={} req={} obs={} rev={} id=- target={} issuingRev=- cause=positive-close cmdSeq=- decision=equality reason=already-target request=not-created",
+                        diag_id(&report.core_generation),
+                        diag_id(&report.request_id),
+                        report.observation_seq,
+                        issuing_revision,
+                        diag_id(&survivor.0),
+                    ),
+                );
             }
             return;
         }
@@ -697,6 +712,7 @@ impl WorldTransaction<'_> {
         report: &WorldReportV4,
         pending: &PendingFocus,
         predecessor: Option<u64>,
+        mut sink: Option<&mut dyn DiagnosticSink>,
     ) -> Option<FocusEvidenceVerdict> {
         if let Some(changes) = &report.focus_changes {
             let Some(events) = changes
@@ -717,6 +733,7 @@ impl WorldTransaction<'_> {
                         if self.activation_supersedes(win.as_ref(), pending) =>
                     {
                         trace_foreground_intent(
+                            reborrow_sink(&mut sink),
                             report,
                             pending,
                             Some(index),
@@ -740,7 +757,13 @@ impl WorldTransaction<'_> {
             && report.focused_global != self.world.prior_context.prev_focused_global
             && self.activation_supersedes(Some(&WindowId(report.focused_global.clone())), pending)
         {
-            trace_foreground_intent(report, pending, None, Some(&report.focused_global));
+            trace_foreground_intent(
+                reborrow_sink(&mut sink),
+                report,
+                pending,
+                None,
+                Some(&report.focused_global),
+            );
             return Some(FocusEvidenceVerdict::Superseded("foreground-intent"));
         }
         // A positive selector change needs both a previous readable selector
@@ -795,7 +818,14 @@ impl WorldTransaction<'_> {
         } else if pending.cause == FocusRequestCause::PositiveClose && !report.foreground_known {
             ("no-call", "focus-unproven")
         } else {
-            let adjudicated = self.adjudicate_focus_changes(report, &pending, predecessor);
+            let mut diagnostics = self.diagnostics.take();
+            let adjudicated = self.adjudicate_focus_changes(
+                report,
+                &pending,
+                predecessor,
+                reborrow_sink(&mut diagnostics),
+            );
+            self.diagnostics = diagnostics;
             match &adjudicated {
                 Some(FocusEvidenceVerdict::Superseded(reason)) => ("no-call", *reason),
                 // A selection without exact call proof waits for the joint
@@ -849,8 +879,9 @@ impl WorldTransaction<'_> {
                 }
             }
         };
-        if crate::world_engine::core_trace_enabled() {
+        if self.trace_enabled() {
             emit_pending_focus_trace(
+                reborrow_sink(&mut self.diagnostics),
                 report,
                 self.world.staged.revision,
                 &pending,
@@ -878,6 +909,7 @@ impl WorldTransaction<'_> {
         report: &WorldReportV4,
         predecessor: Option<u64>,
         binding: &RetainedSelection,
+        mut sink: Option<&mut dyn DiagnosticSink>,
     ) -> bool {
         let Some(effect) = binding.effect.as_ref() else {
             return false;
@@ -902,7 +934,7 @@ impl WorldTransaction<'_> {
             feedback: None,
         };
         matches!(
-            self.adjudicate_focus_changes(report, &pending, predecessor),
+            self.adjudicate_focus_changes(report, &pending, predecessor, reborrow_sink(&mut sink)),
             Some(FocusEvidenceVerdict::Superseded(_))
         )
     }
@@ -933,8 +965,9 @@ impl WorldTransaction<'_> {
         let Some(pending) = self.world.focus.pending_focus.take() else {
             return;
         };
-        if crate::world_engine::core_trace_enabled() {
+        if self.trace_enabled() {
             emit_pending_focus_trace(
+                reborrow_sink(&mut self.diagnostics),
                 report,
                 self.world.staged.revision,
                 &pending,

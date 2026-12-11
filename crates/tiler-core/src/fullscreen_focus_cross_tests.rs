@@ -1073,7 +1073,6 @@ fn world_fullscreen_float_skips_lattice_and_crosses_remembered() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-t".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1091,7 +1090,6 @@ fn world_fullscreen_float_skips_lattice_and_crosses_remembered() {
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-sub".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1268,7 +1266,6 @@ fn world_explicit_focus_by_window_works_under_fullscreen() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1484,7 +1481,6 @@ fn assert_float_fullscreen_cross(dir: &str, subject: (i32, i32), local: (i32, i3
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-t".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1498,7 +1494,6 @@ fn assert_float_fullscreen_cross(dir: &str, subject: (i32, i32), local: (i32, i3
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-sub".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2031,7 +2026,6 @@ fn world_native_maximized_float_skips_lattice_and_crosses_remembered() {
                 Some(11),
                 Some(WorldCommand::Focus {
                     window: crate::directional::WindowSubject::Window(WindowId("win-t".to_owned())),
-                    direction: None,
                 }),
             ),
         );
@@ -2051,7 +2045,6 @@ fn world_native_maximized_float_skips_lattice_and_crosses_remembered() {
                     window: crate::directional::WindowSubject::Window(WindowId(
                         "win-sub".to_owned(),
                     )),
-                    direction: None,
                 }),
             ),
         );

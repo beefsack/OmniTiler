@@ -445,15 +445,32 @@ impl WorldOwner {
     /// core owns clamped targets; the adapter adds no transfer-remap gate.
     pub(super) fn deliver_production(&mut self, report: &WorldReportV4) -> WorldOutcome {
         let outcome = self.seq.deliver_production(report);
-        // Refresh after every core delivery, before native code can pump.
-        // Diagnostic reads only; neither value controls core or actuation.
+        self.after_delivery();
+        outcome
+    }
+
+    /// Production delivery carrying this delivery's `--trace` control so
+    /// core trace records are formatted only while trace holds; refusal
+    /// records reach the driver sink either way.
+    pub(super) fn deliver_production_traced(
+        &mut self,
+        report: &WorldReportV4,
+        trace: bool,
+    ) -> WorldOutcome {
+        let outcome = self.seq.deliver_production_traced(report, trace);
+        self.after_delivery();
+        outcome
+    }
+
+    /// Refresh after every core delivery, before native code can pump.
+    /// Diagnostic reads only; neither value controls core or actuation.
+    fn after_delivery(&mut self) {
         if super::observe::switch_diag_enabled() {
             super::observe::publish_journey_snapshot(
                 self.seq.next_command_seq().saturating_sub(1),
                 self.engine().state_revision(),
             );
         }
-        outcome
     }
 
     /// Offer one core reply: acknowledge obligations, apply desired state

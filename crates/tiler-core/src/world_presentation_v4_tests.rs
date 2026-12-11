@@ -1908,7 +1908,6 @@ fn edge_output_unrepresentable_underlay_hides_without_blocking_ready_or_neighbor
     );
     let cmd = crate::world_report::WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-c".to_owned())),
-        direction: None,
     };
     let transition = engine
         .handle_report_with_gate_and_prepare(

@@ -1254,7 +1254,6 @@ fn explicit_focus_command_after_withhold_succeeds_without_admission_token() {
             Some(10),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("wf".to_owned())),
-                direction: None,
             }),
         ),
     );

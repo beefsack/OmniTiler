@@ -167,7 +167,6 @@ impl WorldTransaction<'_> {
         match command {
             WorldCommand::Focus {
                 window: WindowSubject::Window(window),
-                direction: _,
             } => {
                 // Hidden targets never take focus: a staged
                 // minimized/host-hidden target refuses with the existing

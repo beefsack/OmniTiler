@@ -196,7 +196,6 @@ fn rejected_focus_unknown_incorporates_observation_with_typed_result() {
         Some(2),
         Some(WorldCommand::Focus {
             window: crate::directional::WindowSubject::Window(WindowId("w-unknown".to_owned())),
-            direction: None,
         }),
     );
     rejected.monotonic_ms = 1000;
@@ -342,7 +341,6 @@ fn rejected_seq_consumed_then_duplicate_replays() {
         Some(5),
         Some(WorldCommand::Focus {
             window: crate::directional::WindowSubject::Window(WindowId("w-ghost".to_owned())),
-            direction: None,
         }),
     );
     let (rejected_reply, rejected_settlements) = match engine.handle_report(&rejected_report, &[]) {
@@ -401,7 +399,6 @@ fn rejected_seq_consumed_then_duplicate_replays() {
             Some(5),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("w-ghost".to_owned())),
-                direction: None,
             }),
         ),
         &[],
@@ -592,7 +589,6 @@ fn creation_exhaustion_stays_envelope_without_adoption() {
         Some(12),
         Some(WorldCommand::Focus {
             window: crate::directional::WindowSubject::Window(WindowId("w-ghost".to_owned())),
-            direction: None,
         }),
     );
     match engine.handle_report(&fresh, &[]) {
@@ -666,7 +662,6 @@ fn precommand_view_transfer_survives_rejection() {
             Some(3),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("w-ghost".to_owned())),
-                direction: None,
             }),
         ),
         &[],
@@ -956,7 +951,6 @@ fn resize_refusal_diagnostic_none_for_non_resize() {
         Some(9),
         Some(WorldCommand::Focus {
             window: crate::directional::WindowSubject::Window(WindowId("w0".to_owned())),
-            direction: None,
         }),
     );
     assert_eq!(resize_diag(&engine, &focus, "focus-unknown"), None);
@@ -1469,7 +1463,6 @@ fn v4_command_refusal_diagnostic_covers_focus_and_move_with_actual_kind() {
     }
     let focus = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("w-ghost".to_owned())),
-        direction: None,
     };
     // A ghost-window send refuses through the operation route.
     let mov = WorldCommand::Send {
@@ -1562,7 +1555,6 @@ fn v4_command_refusal_diagnostic_is_safe_bounded_and_pure() {
     probe.request_id = "evil\nid".to_owned();
     let hostile = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("w\n0".to_owned())),
-        direction: None,
     };
     let line =
         engine.tx(|tx| tx.command_refusal_diagnostic_v4(&probe, &hostile, 11, "weird kind!"));

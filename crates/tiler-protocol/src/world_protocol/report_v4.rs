@@ -48,7 +48,6 @@ pub(crate) fn decode_implicit_command_v4(
             check_keys(map, &["op", "win"])?;
             Ok(C::Focus {
                 window: WindowSubject::CurrentFocus,
-                direction: None,
             })
         }
         "send" => {
@@ -213,16 +212,11 @@ pub(crate) fn decode_command_v4(value: &serde_json::Value) -> Result<WorldComman
     let op = req_str(map, "op")?;
     match op {
         "switch-view" | "operation" => Err(unknown_value()),
-        // v4 by-id focus (R6): the ignored direction is removed from the
-        // wire. The staged record spells the absent direction as the empty
-        // string (absence, never a guessed direction); interpretation
-        // belongs to the staged engine use. An extra `direction` key
-        // refuses as an unknown field.
+        // By-id focus has no direction; an extra `direction` key refuses.
         "focus" => {
             check_keys(map, &["op", "win"])?;
             Ok(WorldCommand::Focus {
                 window: WindowSubject::Window(WindowId(req_id(map, "win")?)),
-                direction: None,
             })
         }
         "toggle-float" => {

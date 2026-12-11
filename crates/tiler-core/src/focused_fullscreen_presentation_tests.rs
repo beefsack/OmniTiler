@@ -1224,7 +1224,6 @@ fn window_actions_and_shortcuts_during_suspension() {
             Some(7),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
             ingress_fullscreen("win-a"),
         ),

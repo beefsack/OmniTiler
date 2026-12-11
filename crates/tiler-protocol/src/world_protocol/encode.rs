@@ -521,9 +521,8 @@ pub(crate) fn push_send_source(out: &mut String, source: &tiler_core::world_repo
 }
 
 /// Checked canonical encode of one v4 command. Only the v4-decodable
-/// shapes encode: the removed `switch-view`, a nonempty v4 focus
-/// direction, and unpromoted core operations refuse as `command-invalid`
-/// instead of emitting unknown wire shapes.
+/// shapes encode: the removed `switch-view` and unpromoted core operations
+/// refuse as `command-invalid` instead of emitting unknown wire shapes.
 pub(crate) fn encode_command_v4(command: &WorldCommand) -> Result<String> {
     let mut out = String::new();
     // Execution-time subjects encode the identical op shape with the
@@ -534,11 +533,7 @@ pub(crate) fn encode_command_v4(command: &WorldCommand) -> Result<String> {
     match command {
         WorldCommand::Focus {
             window: WindowSubject::Window(window),
-            direction,
         } => {
-            if direction.is_some() {
-                return Err(snapshot_invalid("command-invalid"));
-            }
             out.push_str("{\"op\":\"focus\",\"win\":");
             push_json_string(&mut out, &window.0);
             out.push('}');
@@ -792,10 +787,7 @@ pub(crate) fn encode_command_v4(command: &WorldCommand) -> Result<String> {
 pub(crate) fn encode_implicit_command_v4(command: &WorldCommand) -> Result<String> {
     let mut out = String::new();
     match command {
-        WorldCommand::Focus { direction, .. } => {
-            if direction.is_some() {
-                return Err(snapshot_invalid("command-invalid"));
-            }
+        WorldCommand::Focus { .. } => {
             out.push_str("{\"op\":\"focus\",\"win\":{\"currentFocus\":true}}");
         }
         WorldCommand::Send {

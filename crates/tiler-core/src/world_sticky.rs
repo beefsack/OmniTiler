@@ -27,6 +27,7 @@ use crate::geometry::Rect;
 use crate::intent_data::IntentData;
 use crate::session::{DomainKey, OutputDomain};
 use crate::world_commands::CommandApplied;
+use crate::world_diagnostics::reborrow_sink;
 use crate::world_engine::{
     KIND_IN_FLIGHT, KIND_OPERATION, KIND_SCOPE_HELD, MSG_IN_FLIGHT, MSG_OPERATION, MSG_SCOPE_HELD,
 };
@@ -767,10 +768,11 @@ impl WorldTransaction<'_> {
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
         let mut staged_world = self.world.clone();
-        let mut staged = WorldTransaction::new(
+        let mut staged = WorldTransaction::new_with_diagnostics(
             self.connection,
             self.prev_reply_transfers,
             &mut staged_world,
+            reborrow_sink(&mut self.diagnostics),
         );
         let dest_floating = staged.world.floating_scopes.contains(dest);
         staged.world.intent.restored_sticky.remove(window);
@@ -1017,10 +1019,11 @@ impl WorldTransaction<'_> {
         };
         let was_float = self.world.is_exception_window_any(window);
         let mut staged_world = self.world.clone();
-        let mut staged = WorldTransaction::new(
+        let mut staged = WorldTransaction::new_with_diagnostics(
             self.connection,
             self.prev_reply_transfers,
             &mut staged_world,
+            reborrow_sink(&mut self.diagnostics),
         );
         // A sticky clear spends any outstanding sticky-on placement
         // token up front: the sweep below must stage exactly as if no
@@ -1375,10 +1378,11 @@ impl WorldTransaction<'_> {
             return;
         }
         let mut staged_world = self.world.clone();
-        let mut staged = WorldTransaction::new(
+        let mut staged = WorldTransaction::new_with_diagnostics(
             self.connection,
             self.prev_reply_transfers,
             &mut staged_world,
+            reborrow_sink(&mut self.diagnostics),
         );
         match meta.prior_restored_sticky {
             Some(prior) => {

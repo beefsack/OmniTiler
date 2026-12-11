@@ -30,6 +30,7 @@ use tiler_core::world_report::AttemptLaneV4;
 use tiler_core::world_report::{
     FocusNoCallReason, ScopeAuthority, TransferKind, WorldCommand, WorldReplyV4, WorldReportV4,
 };
+use tiler_core::{DiagnosticRecord, DiagnosticSink};
 #[cfg(test)]
 use tiler_protocol::world_protocol::{
     CreationReceiptWire, CursorHitWire, DecodedReportV4, GestureIngressWire, ReportWireOptionals,
@@ -751,6 +752,48 @@ pub(crate) fn decoded_report_for_encode(report: &WorldReportV4) -> DecodedReport
     }
 }
 
+/// Cache the previous Core trace opt-in at driver startup.
+pub(crate) fn legacy_core_trace_enabled() -> bool {
+    use std::sync::LazyLock;
+    static LEGACY_TRACE: LazyLock<bool> = LazyLock::new(|| {
+        legacy_core_trace_requested(std::env::var_os("OMNITILER_TRACE").as_deref())
+    });
+    *LEGACY_TRACE
+}
+
+fn legacy_core_trace_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Narrow bridge from core diagnostics to this driver's existing stderr
+/// sink: each record reaches stderr as its verbatim single-line payload,
+/// byte-for-byte the output core produced before the sink migration, so
+/// the payload grammar (refusal lines, `omnitiler:core:trace ...`) is
+/// unchanged. `Warn` refusals are emitted whenever a sink is attached;
+/// `Debug` traces follow `--log trace` or the legacy `OMNITILER_TRACE=1`
+/// opt-in. When both are off, Core constructs no trace payload.
+pub(crate) struct DriverDiagnosticSink {
+    trace: bool,
+}
+
+impl DriverDiagnosticSink {
+    pub(crate) fn new() -> Self {
+        Self {
+            trace: crate::mc_presentation_trace::enabled() || legacy_core_trace_enabled(),
+        }
+    }
+}
+
+impl DiagnosticSink for DriverDiagnosticSink {
+    fn debug_enabled(&self) -> bool {
+        self.trace
+    }
+
+    fn emit(&mut self, record: DiagnosticRecord<'_>) {
+        eprintln!("{}", record.fields);
+    }
+}
+
 /// Production typed transact: the typed report enters core admission
 /// directly ([`tiler_protocol::world_admission::handle_report_checked`]);
 /// the adapter performs no report or reply JSON encode/decode on the
@@ -759,8 +802,13 @@ pub(crate) fn decoded_report_for_encode(report: &WorldReportV4) -> DecodedReport
 /// and host-capability gates, and the exact canonical reply byte bound, so
 /// every gate applies before sequencer acceptance or any actuation.
 pub(crate) fn typed_transact(session: &mut WorldSession, report: &WorldReportV4) -> WorldOutcome {
-    let transition =
-        tiler_protocol::world_admission::handle_report_checked(session.engine_mut(), report, &[]);
+    let mut diagnostics = DriverDiagnosticSink::new();
+    let transition = tiler_protocol::world_admission::handle_report_checked_with_diagnostics(
+        session.engine_mut(),
+        report,
+        &[],
+        Some(&mut diagnostics),
+    );
     // Test-only typed capture: the dispatcher keeps the same outcome, while
     // regressions can assert the core's typed command disposition rather
     // than a coarse reply token or the reply's absence of an effect.
@@ -1920,22 +1968,29 @@ fn dispatch_ticket_inner(
         let guard_seq = ticket
             .command_seq
             .expect("a stale-anchor fence only runs for a bound select command");
-        let checked = gate.dispatch_with_prepare(session.engine_mut(), &report, &[], |candidate| {
-            if !stale_anchor_receipt_still_current(
-                shared,
-                &dispatch,
-                stale_fence.injection.as_ref(),
-            ) {
-                return Err(());
-            }
-            stale_detached_candidate_guard(
-                candidate.reply.reply(),
-                guard_seq,
-                &stale_fence.homes,
-                stale_fence.injection.as_ref(),
-                candidate.redundant_detached_selection(guard_seq),
-            )
-        });
+        let mut diagnostics = DriverDiagnosticSink::new();
+        let checked = gate.dispatch_with_prepare_and_diagnostics(
+            session.engine_mut(),
+            &report,
+            &[],
+            Some(&mut diagnostics),
+            |candidate| {
+                if !stale_anchor_receipt_still_current(
+                    shared,
+                    &dispatch,
+                    stale_fence.injection.as_ref(),
+                ) {
+                    return Err(());
+                }
+                stale_detached_candidate_guard(
+                    candidate.reply.reply(),
+                    guard_seq,
+                    &stale_fence.homes,
+                    stale_fence.injection.as_ref(),
+                    candidate.redundant_detached_selection(guard_seq),
+                )
+            },
+        );
         match checked {
             Ok(transition) => transition.outcome,
             Err(()) => return refuse_stale_detached_anchor(session, shared),
@@ -5866,6 +5921,17 @@ fn settle_select_transfers(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_core_trace_requires_exact_opt_in() {
+        let requested = |value: Option<&str>| {
+            super::legacy_core_trace_requested(value.map(std::ffi::OsStr::new))
+        };
+        assert!(requested(Some("1")));
+        assert!(!requested(None));
+        assert!(!requested(Some("true")));
+        assert!(!requested(Some("1 ")));
+    }
+
     use super::*;
 
     #[test]
@@ -12510,7 +12576,6 @@ mod tests {
         let reply = close_reply_for(&session, "close-focus-7", 7, 9);
         let ticket = tiler_core::world_report::WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(close_target(8)),
-            direction: Some(tiler_core::directional::Direction::Left),
         };
         consume_close(
             &mut session,
@@ -13227,7 +13292,6 @@ mod tests {
                     window: tiler_core::directional::WindowSubject::Window(WindowId(
                         "4242_9".to_owned(),
                     )),
-                    direction: None,
                 }),
             ),
         );
@@ -14447,7 +14511,6 @@ mod tests {
                     window: tiler_core::directional::WindowSubject::Window(CoreWindowId(
                         "4242_8".to_owned(),
                     )),
-                    direction: None,
                 }),
             ),
         );

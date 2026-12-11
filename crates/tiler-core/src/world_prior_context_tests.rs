@@ -294,7 +294,6 @@ fn unchanged_raw_focus_preserves_command_selected_slot_without_cache() {
     );
     let focus_b = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     let reply = match engine
         .handle_report(
@@ -390,7 +389,6 @@ fn consumed_report_refreshes_prior_focus_and_empty_set() {
     let mut engine = engine();
     let refused = || WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-zzz".to_owned())),
-        direction: None,
     };
     let empty_id = match engine
         .handle_report(

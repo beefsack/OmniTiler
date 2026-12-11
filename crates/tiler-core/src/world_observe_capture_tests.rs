@@ -655,7 +655,7 @@ fn assert_conservation(captured: &StagedObservation, lanes: &RichLanes, seq: u64
 
 /// A v4 report carrying the shared rich lanes plus the v4-only rows.
 /// Renderer input requires a carried command, so the report carries a
-/// bare by-id focus (valid without a direction); staging ignores it.
+/// bare by-id focus; staging ignores it.
 fn rich_v4(seq: u64, lanes: RichLanes) -> WorldReportV4 {
     WorldReportV4 {
         contract_version: WORLD_CONTRACT_VERSION,
@@ -667,7 +667,6 @@ fn rich_v4(seq: u64, lanes: RichLanes) -> WorldReportV4 {
         command_seq: Some(9),
         command: Some(crate::world_report::WorldCommand::Focus {
             window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-            direction: None,
         }),
         screens: vec![
             screen("out-a", 0),

@@ -149,7 +149,6 @@ fn run_batched(
 fn focus_cmd(window: &str) -> WorldCommand {
     WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
-        direction: None,
     }
 }
 
@@ -538,7 +537,6 @@ fn rapid_input_mixed_100_action_burst_single_capture() {
         98,
         WorldCommand::Focus {
             window: crate::directional::WindowSubject::CurrentFocus,
-            direction: None,
         },
     ));
     queued.push((99, focus_cmd("win-b")));

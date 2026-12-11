@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::boundary::CoreCommand;
 use crate::bounds::{is_opaque_id, valid_carried_point, valid_carried_rect};
 use crate::connection::FactName;
-use crate::directional::WindowSubject;
 use crate::geometry::Rect;
 use crate::world_report::{
     ArrivalLocation, AttemptLaneV4, AuthorityScope, HeldAttemptRow, MAX_ARRIVAL_BRACKETS_TOTAL,
@@ -26,22 +25,12 @@ use crate::world_report::{
     hidden_window_id_violation, valid_command,
 };
 
-/// V4 command admissibility: rejects removed `SwitchView`, non-empty `Focus`
-/// direction, and unpromoted `CoreCommand` variants alongside `valid_command`
-/// ID, range, and carried-rect bounds.
+/// V4 command admissibility: rejects removed `SwitchView` and unpromoted
+/// `CoreCommand` variants alongside `valid_command` ID, range, and rect bounds.
 #[must_use]
 pub fn valid_command_v4(command: &WorldCommand) -> bool {
     match command {
         WorldCommand::SwitchView { .. } => false,
-        WorldCommand::Focus { window, direction } => {
-            if direction.is_some() {
-                return false;
-            }
-            match window {
-                WindowSubject::Window(id) => is_opaque_id(&id.0),
-                WindowSubject::CurrentFocus => true,
-            }
-        }
         WorldCommand::Operation(core) => {
             matches!(
                 core,

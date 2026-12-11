@@ -1546,7 +1546,6 @@ fn deterministic_sequence_replay_matches_exactly() {
             Some(7),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ));
         reports
@@ -1951,7 +1950,6 @@ fn unknown_outputs_and_views_hold_fail_closed() {
         Some(91),
         Some(WorldCommand::Focus {
             window: crate::directional::WindowSubject::Window(WindowId("win-ghost".to_owned())),
-            direction: None,
         }),
     );
     match engine.handle_report(&focus_ghost, &[]) {

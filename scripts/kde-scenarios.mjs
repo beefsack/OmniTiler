@@ -257,16 +257,24 @@ export function pointInside(p, o) {
   return p.x >= o.x && p.y >= o.y && p.x < o.x + o.w && p.y < o.y + o.h;
 }
 
-// Planner `omnitiler:resize-refused` diagnostic tokens (world_engine.rs):
-// extract only the bounded closed-vocabulary tokens plus the opaque subject
-// window id (never titles, captions, or focus ids). The subject is compared
-// in memory only and never recorded. Missing keys read undefined (never a
-// guess).
+// Planner resize-refusal diagnostic tokens (world_engine.rs): structured
+// broker.log rows carry the core `omnitiler:resize-refused` line
+// percent-escaped in one `payload=` value; apply exactly one UTF-8
+// percent-decode pass (tiler-log escapes UTF-8 bytes, spaces, and `=`)
+// before token checks. There is no raw-line fallback: every production
+// caller feeds marker-filtered structured rows, and a row without a
+// decodable payload yields no tokens (missing keys read undefined,
+// never a guess). Extract only the bounded closed-vocabulary tokens
+// plus the opaque subject window id (never titles, captions, or focus
+// ids). The subject is compared in memory only and never recorded.
 export function parseResizeRefusalTokens(line) {
   const out = {};
   const re = /(?:^|\s)(internal|wire|dir|mode|press|rowsTotal|rowsShown|tree|subject)=([^\s]+)/g;
   let m;
-  const text = String(line);
+  const pm = /(?:^|\s)payload=([^\s]+)/.exec(String(line));
+  if (!pm) { return out; }
+  let text;
+  try { text = decodeURIComponent(pm[1]); } catch { return out; }
   while ((m = re.exec(text)) !== null) { out[m[1]] = m[2]; }
   return out;
 }
@@ -1065,31 +1073,44 @@ export async function runScenario(o) {
   };
 
   // Planner log path (read-only, through the existing exec boundary, never a
-  // new io primitive). The Planner starts with fd 2 bound to the fixed core
-  // stderr log next to the structured broker.log; resolve it once via the
-  // receipted planner pid's /proc fd. The resolved path must be absolute and
-  // match the production shape, else fail closed. Only
-  // `planner-log-resolved: true` is recorded, never the path itself.
+  // new io primitive). Core resize refusals are structured broker.log
+  // records; fd 2 is only the fixed unstructured stderr log in the same
+  // log directory. Resolve that directory once via the receipted planner
+  // pid's /proc fd, require its production shape, and derive the sibling
+  // broker.log. The resolved path must be absolute, else fail closed.
+  // Only `planner-log-resolved: true` is recorded, never the path itself.
   const PLANNER_LOG_RE = /^(?:\/[^/\n]+)*\/omnitiler\/logs\/planner-stderr\.log$/;
   const resolvePlannerLogPath = async () => {
     const r = await mustExec(["readlink", "/proc/" + S.planner.pid + "/fd/2"], "planner log resolve");
     const p = String(r.stdout).split("\n").map((l) => l.trim()).filter(Boolean).pop() || "";
-    if (!PLANNER_LOG_RE.test(p)) { fail("planner log unresolvable (need an absolute .../omnitiler/logs/planner-stderr.log path)"); }
+    if (!PLANNER_LOG_RE.test(p)) { fail("planner log unresolvable (need an absolute .../omnitiler/logs/planner-stderr.log path with broker.log sibling)"); }
+    const brokerPath = p.replace(/planner-stderr\.log$/, "broker.log");
     // No secret, but transcripts stay generic: later stat/tail argv carrying
     // the path are recorded redacted, and receipts keep only the boolean.
-    S.secrets.push(p);
+    S.secrets.push(brokerPath);
     S.receipts["planner-log-resolved"] = true;
-    return p;
+    return brokerPath;
   };
-  const plannerLogOffset = async (logPath) => {
-    const r = await mustExec(["stat", "-c", "%s", logPath], "planner log size");
-    const n = Number(String(r.stdout).trim());
-    if (!Number.isInteger(n) || n < 0) { fail("planner log size unreadable (" + String(r.stdout).slice(0, 40) + ")"); }
-    return n;
+  // Identity snapshot (device/inode as strings, byte size) for one
+  // refusal-evidence window. broker.log rotates independently: after
+  // tailing, the caller re-stats and rejects a changed identity or a
+  // truncated size as unusable evidence (null) — tailed bytes may
+  // belong to another generation. No rotation replay.
+  const plannerLogStat = async (logPath) => {
+    const r = await mustExec(["stat", "-c", "%d %i %s", logPath], "planner log stat");
+    const parts = String(r.stdout).trim().split(/\s+/);
+    const size = Number(parts[2]);
+    if (parts.length !== 3 || !/^[0-9]+$/.test(parts[0] || "") || !/^[0-9]+$/.test(parts[1] || "") ||
+      !Number.isInteger(size) || size < 0) {
+      fail("planner log stat unreadable (" + String(r.stdout).slice(0, 40) + ")");
+    }
+    return { dev: parts[0], ino: parts[1], size };
   };
-  const plannerLogRefusalsSince = async (logPath, offset) => {
-    const r = await mustExec(["tail", "-c", "+" + (offset + 1), logPath], "planner log tail");
-    return String(r.stdout).split("\n").filter((l) => l.indexOf("omnitiler:resize-refused") >= 0);
+  const plannerLogRefusalsSince = async (logPath, snap) => {
+    const r = await mustExec(["tail", "-c", "+" + (snap.size + 1), logPath], "planner log tail");
+    const after = await plannerLogStat(logPath);
+    if (after.dev !== snap.dev || after.ino !== snap.ino || after.size < snap.size) { return null; }
+    return String(r.stdout).split("\n").filter((l) => l.indexOf("| WARN  | core | resize-refused |") >= 0);
   };
 
   // Shared close-B + reflow oracle, used by tiling-reflow and resize-refusal.
@@ -1518,13 +1539,14 @@ export async function runScenario(o) {
 
   // Resize-refusal journey over the shared context: A left, B right after
   // admission. Step 1 grows B toward the shared boundary (Meta+Alt+Left) and
-  // expects the exact one-press delta with no refusal line; step 2 grows B
+  // expects the exact one-press delta with no refusal record; step 2 grows B
   // toward the outer edge (Meta+Alt+Right) and expects exactly one
-  // `omnitiler:resize-refused` diagnostic with unchanged frames; step 3
+  // structured `| WARN  | core | resize-refused |` broker.log record
+  // (decoded payload tokens) with unchanged frames; step 3
   // closes B exactly as tiling-reflow does, then grows the singleton A
-  // toward its outer edge and expects exactly one refusal line with the
+  // toward its outer edge and expects exactly one refusal record with the
   // reflowed frame unchanged. Native oracles come from getWindowInfo (exact
-  // frames, never tolerance); refusal oracles from the planner log.
+  // frames, never tolerance); refusal oracles from broker.log payloads.
   // Missing/unknown facts are PENDING, never PASS.
   const scenarioResizeRefusal = async () => {
     S.scenario = "resize-refusal";
@@ -1684,6 +1706,7 @@ export async function runScenario(o) {
       const jh = joinHomePair(s);
       if (jh) { return bad(jh); }
       const lines = await plannerLogRefusalsSince(logPath, logOff);
+      if (lines === null) { return bad("planner log rotated or truncated since resize-step1 (identity/size changed); refusal evidence unusable"); }
       if (lines.length) { return bad("unexpected planner refusal line(s) at resize-step1 (" + lines.length + ")"); }
       if (s.infoA.frame === null) { return bad("a native frame unknown (null never matches)"); }
       if (s.infoB.frame === null) { return bad("b native frame unknown (null never matches)"); }
@@ -1724,6 +1747,7 @@ export async function runScenario(o) {
       const bf = nativeAllocFrame(s, uuidB, "b");
       if (bf.fail) { return bad(bf.fail); }
       const lines = await plannerLogRefusalsSince(logPath, logOff);
+      if (lines === null) { return bad("planner log rotated or truncated since resize-step2 (identity/size changed); refusal evidence unusable"); }
       if (lines.length !== 1) {
         return bad("expected exactly one resize refusal line since resize-step2, saw " + lines.length);
       }
@@ -1756,6 +1780,7 @@ export async function runScenario(o) {
         return bad("a native frame != published allocation (" + frameDiff(s.infoA.frame, frameOf(pA.alloc)).join(",") + "): native " + frameStr(s.infoA.frame) + " != alloc " + JSON.stringify(pA.alloc));
       }
       const lines = await plannerLogRefusalsSince(logPath, logOff);
+      if (lines === null) { return bad("planner log rotated or truncated since resize-step3 (identity/size changed); refusal evidence unusable"); }
       if (lines.length !== 1) {
         return bad("expected exactly one resize refusal line since resize-step3, saw " + lines.length);
       }
@@ -1768,13 +1793,13 @@ export async function runScenario(o) {
     };
     event("resize-step1");
     await activateNative("resize-step1", uuidB);
-    const off1 = await plannerLogOffset(logPath);
+    const off1 = await plannerLogStat(logPath);
     await injectResizeChord("resize-step1", "resizeLeft");
     await pollResizeStep("step1", verifyResizeStep1(off1));
     S.receipts.resizeStep1 = step1Frames;
     event("resize-step2");
     await activateNative("resize-step2", uuidB);
-    const off2 = await plannerLogOffset(logPath);
+    const off2 = await plannerLogStat(logPath);
     await injectResizeChord("resize-step2", "resizeRight");
     await pollResizeStep("step2", verifyResizeStep2(off2));
     event("resize-close-b");
@@ -1782,7 +1807,7 @@ export async function runScenario(o) {
     const reflow = await pollReflowAfterClose(step1Frames.a);
     event("resize-step3");
     await activateNative("resize-step3", uuidA);
-    const off3 = await plannerLogOffset(logPath);
+    const off3 = await plannerLogStat(logPath);
     await injectResizeChord("resize-step3", "resizeLeft");
     await pollResizeStep("step3", verifyResizeStep3(off3, reflow));
     S.scenario = "done";

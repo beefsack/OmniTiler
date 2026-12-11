@@ -249,12 +249,7 @@ fn operation_estimate(command: &CoreCommand) -> usize {
 
 pub(crate) fn command_estimate_owned(command: &WorldCommand) -> usize {
     match command {
-        WorldCommand::Focus { window, direction } => {
-            34 + subject_estimate(window)
-                + json_string_len(
-                    direction.map_or("", tiler_core::directional::Direction::as_wire_str),
-                )
-        }
+        WorldCommand::Focus { window } => 36 + subject_estimate(window),
         WorldCommand::Send {
             window,
             target_output,

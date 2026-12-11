@@ -233,6 +233,17 @@ fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> crate::world_re
     accepted_with_settlements(engine, report).0
 }
 
+fn accepted_with_sink(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    sink: &mut dyn crate::world_diagnostics::DiagnosticSink,
+) -> crate::world_report::WorldReplyV4 {
+    match engine.handle_report_with_diagnostics(report, &[], sink).0 {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    }
+}
+
 fn accepted_with_settlements(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
@@ -645,7 +656,6 @@ fn ordinary_direct_focus_grants_no_arrival() {
             Some(2),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
-                direction: None,
             }),
             vec![],
             "",
@@ -8899,21 +8909,21 @@ fn q2_switch_output_retention_and_departure_with_trace_and_reuse() {
     assert_eq!(both_settled.switch_settled.len(), 2);
 
     // 1. Held screen retains out-b switch_settled, zero dropped trace.
-    let held_trace = crate::world_engine::with_focus_trace_capture(|| {
-        let mut r = report_multi(
-            7,
-            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
-            vec![],
-            None,
-            None,
-            vec![],
-            "",
-            vec![screen("out-a", 0)],
-        );
-        r.held_screens = vec![held_screen_row("out-b", 1)];
-        let reply = accepted(&mut engine, &r);
-        assert_eq!(reply.switch_settled.len(), 2);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let mut r = report_multi(
+        7,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        vec![],
+        None,
+        None,
+        vec![],
+        "",
+        vec![screen("out-a", 0)],
+    );
+    r.held_screens = vec![held_screen_row("out-b", 1)];
+    let reply = accepted_with_sink(&mut engine, &r, &mut sink);
+    assert_eq!(reply.switch_settled.len(), 2);
+    let held_trace = sink.fields();
     assert!(
         held_trace
             .iter()
@@ -8922,21 +8932,21 @@ fn q2_switch_output_retention_and_departure_with_trace_and_reuse() {
     );
 
     // 2. Incomplete inventory omission retains out-b switch_settled, zero trace.
-    let inc_trace = crate::world_engine::with_focus_trace_capture(|| {
-        let mut r = report_multi(
-            8,
-            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
-            vec![],
-            None,
-            None,
-            vec![],
-            "",
-            vec![screen("out-a", 0)],
-        );
-        r.inventory_complete = false;
-        let reply = accepted(&mut engine, &r);
-        assert_eq!(reply.switch_settled.len(), 2);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let mut r = report_multi(
+        8,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        vec![],
+        None,
+        None,
+        vec![],
+        "",
+        vec![screen("out-a", 0)],
+    );
+    r.inventory_complete = false;
+    let reply = accepted_with_sink(&mut engine, &r, &mut sink);
+    assert_eq!(reply.switch_settled.len(), 2);
+    let inc_trace = sink.fields();
     assert!(
         inc_trace
             .iter()
@@ -8945,25 +8955,26 @@ fn q2_switch_output_retention_and_departure_with_trace_and_reuse() {
     );
 
     // 3. Minimized occupant on out-b retains switch_settled, zero trace.
-    let min_trace = crate::world_engine::with_focus_trace_capture(|| {
-        let mut w4_min = sfact("w4", "out-b", 900);
-        w4_min.minimized = Some(true);
-        w4_min.rect = None;
-        let reply = accepted(
-            &mut engine,
-            &report_multi(
-                9,
-                vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w4_min],
-                vec![],
-                None,
-                None,
-                vec![],
-                "",
-                screens.clone(),
-            ),
-        );
-        assert_eq!(reply.switch_settled.len(), 2);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let mut w4_min = sfact("w4", "out-b", 900);
+    w4_min.minimized = Some(true);
+    w4_min.rect = None;
+    let reply = accepted_with_sink(
+        &mut engine,
+        &report_multi(
+            9,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w4_min],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            screens.clone(),
+        ),
+        &mut sink,
+    );
+    assert_eq!(reply.switch_settled.len(), 2);
+    let min_trace = sink.fields();
     assert!(
         min_trace
             .iter()
@@ -8973,24 +8984,25 @@ fn q2_switch_output_retention_and_departure_with_trace_and_reuse() {
 
     // 4. Proven output departure (out-b omitted with inventory_complete=true)
     //    prunes out-b, keeps out-a, and emits trace carrying final dropped payload.
-    let dep_trace = crate::world_engine::with_focus_trace_capture(|| {
-        let reply = accepted(
-            &mut engine,
-            &report_multi(
-                10,
-                vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
-                vec![],
-                None,
-                None,
-                vec![],
-                "",
-                vec![screen("out-a", 0)],
-            ),
-        );
-        assert_eq!(reply.switch_settled.len(), 1);
-        assert_eq!(reply.switch_settled[0].output.0, "out-a");
-        assert_eq!(reply.switch_settled[0].operation_id, "op-4");
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_with_sink(
+        &mut engine,
+        &report_multi(
+            10,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            vec![screen("out-a", 0)],
+        ),
+        &mut sink,
+    );
+    assert_eq!(reply.switch_settled.len(), 1);
+    assert_eq!(reply.switch_settled[0].output.0, "out-a");
+    assert_eq!(reply.switch_settled[0].operation_id, "op-4");
+    let dep_trace = sink.fields();
     assert_eq!(
         dep_trace
             .iter()
@@ -9049,24 +9061,23 @@ fn q2_switch_output_retention_and_departure_with_trace_and_reuse() {
     assert_eq!(reused_out.focus_request, None);
 
     // 5. Disabled trace check on output departure: zero lines emitted.
-    let disabled_lines = crate::world_engine::with_focus_trace_capture(|| {
-        crate::world_engine::with_focus_trace_disabled(|| {
-            let reply = accepted(
-                &mut engine,
-                &report_multi(
-                    14,
-                    vec![sfact("w3", "out-b", 800), sfact("w4", "out-b", 900)],
-                    vec![],
-                    None,
-                    None,
-                    vec![],
-                    "",
-                    vec![screen("out-b", 800)],
-                ),
-            );
-            assert!(reply.switch_settled.is_empty());
-        });
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(false);
+    let reply = accepted_with_sink(
+        &mut engine,
+        &report_multi(
+            14,
+            vec![sfact("w3", "out-b", 800), sfact("w4", "out-b", 900)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            vec![screen("out-b", 800)],
+        ),
+        &mut sink,
+    );
+    assert!(reply.switch_settled.is_empty());
+    let disabled_lines = sink.fields();
     assert!(
         disabled_lines.is_empty(),
         "disabled trace must emit zero lines: {disabled_lines:?}"
@@ -10758,7 +10769,6 @@ fn switch_issuing_reserve_covers_zero_event_beside_settling_binding() {
         Some(4),
         Some(WorldCommand::Focus {
             window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
-            direction: None,
         }),
         vec![],
         "",

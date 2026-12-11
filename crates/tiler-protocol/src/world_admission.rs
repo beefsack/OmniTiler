@@ -21,6 +21,7 @@ use crate::world_reply_write::{
 };
 use crate::world_report_residual::WorldReportResidual;
 use crate::world_roster_wire::supports_roster;
+use tiler_core::DiagnosticSink;
 use tiler_core::world_engine::{
     AdmissionGateDecision, CoreAdmissionGate, ExactInnerCheck, ExactInnerDecision,
     FutureReserveGateFacts, PreflightGateFacts, PreparedCandidate, ReplayResidualToken,
@@ -96,12 +97,31 @@ impl<'a> ProtocolAdmissionGate<'a> {
     }
 
     /// Dispatch using the same retained wire evidence for typed proofs, size
-    /// admission and replay identity.
+    /// admission and replay identity. Convenience wrapper passing no
+    /// diagnostic sink (`None`): core emits no refusal or trace records for
+    /// the run and formats nothing for them.
     pub fn dispatch_with_prepare<E>(
         &self,
         engine: &mut WorldEngine,
         report: &WorldReportV4,
         queued: &[(u64, WorldCommand)],
+        prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
+    ) -> Result<TransitionResult, E> {
+        self.dispatch_with_prepare_and_diagnostics(engine, report, queued, None, prepare)
+    }
+
+    /// Same as [`Self::dispatch_with_prepare`], except this run's core
+    /// diagnostics are emitted to `diagnostics` when supplied (`Warn`
+    /// refusal records whenever a sink is attached; `Debug` trace records
+    /// only while `diagnostics.debug_enabled()`). Roster-feedback
+    /// selection, the host-mismatch guard, and the wake/size/prevalidation
+    /// gate ordering are unchanged.
+    pub fn dispatch_with_prepare_and_diagnostics<E>(
+        &self,
+        engine: &mut WorldEngine,
+        report: &WorldReportV4,
+        queued: &[(u64, WorldCommand)],
+        diagnostics: Option<&mut dyn DiagnosticSink>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
         let feedback = self.residual.and_then(|r| r.roster_feedback.as_ref());
@@ -112,14 +132,22 @@ impl<'a> ProtocolAdmissionGate<'a> {
                         == tiler_core::workspace_scope::WorkspaceMode::Shared),
         );
         let result = match feedback {
-            Some(feedback) => engine.handle_report_with_roster_feedback_and_prepare(
+            Some(feedback) => engine
+                .handle_report_with_roster_feedback_and_prepare_with_diagnostics(
+                    report,
+                    queued,
+                    self,
+                    feedback.proof(),
+                    diagnostics,
+                    prepare,
+                ),
+            None => engine.handle_report_with_gate_and_prepare_with_diagnostics(
                 report,
                 queued,
                 self,
-                feedback.proof(),
+                diagnostics,
                 prepare,
             ),
-            None => engine.handle_report_with_gate_and_prepare(report, queued, self, prepare),
         };
         self.roster_host_mismatch.set(false);
         result
@@ -163,19 +191,37 @@ impl<'a> ProtocolAdmissionGate<'a> {
     }
 }
 
+/// Evaluate one typed report through
+/// [`WorldEngine::handle_report_with_gate_and_prepare_with_diagnostics`]
+/// under the checked [`ProtocolAdmissionGate`], emitting this run's core
+/// diagnostics to `diagnostics` when supplied.
+pub fn handle_report_checked_with_diagnostics(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    queued: &[(u64, WorldCommand)],
+    diagnostics: Option<&mut dyn DiagnosticSink>,
+) -> TransitionResult {
+    let gate = ProtocolAdmissionGate::new();
+    engine
+        .handle_report_with_gate_and_prepare_with_diagnostics(
+            report,
+            queued,
+            &gate,
+            diagnostics,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .unwrap_or_else(|e| match e {})
+}
+
 /// Evaluate one typed report through [`WorldEngine::handle_report_with_gate_and_prepare`]
-/// under the checked [`ProtocolAdmissionGate`].
+/// under the checked [`ProtocolAdmissionGate`]. Convenience wrapper passing
+/// no diagnostic sink (`None`).
 pub fn handle_report_checked(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
     queued: &[(u64, WorldCommand)],
 ) -> TransitionResult {
-    let gate = ProtocolAdmissionGate::new();
-    engine
-        .handle_report_with_gate_and_prepare(report, queued, &gate, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        })
-        .unwrap_or_else(|e| match e {})
+    handle_report_checked_with_diagnostics(engine, report, queued, None)
 }
 
 /// Evaluate one decoded v4 report (carrying protocol-owned residual evidence)
@@ -928,7 +974,6 @@ mod tests {
                 window: tiler_core::directional::WindowSubject::Window(WindowId(
                     "win-a".to_owned()
                 )),
-                direction: Some(tiler_core::directional::Direction::Left),
             }))),
             0
         );
@@ -1026,7 +1071,6 @@ mod tests {
                     window: tiler_core::directional::WindowSubject::Window(WindowId(
                         "win-a".to_owned(),
                     )),
-                    direction: None,
                 },
             ),
             (
@@ -1035,7 +1079,6 @@ mod tests {
                     window: tiler_core::directional::WindowSubject::Window(WindowId(
                         "win-b".to_owned(),
                     )),
-                    direction: None,
                 },
             ),
         ];

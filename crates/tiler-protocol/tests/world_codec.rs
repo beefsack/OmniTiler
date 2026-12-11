@@ -431,17 +431,15 @@ fn report_owned_birth_clear_field_is_rejected() {
 
 #[test]
 fn all_commands_decode_typed_and_refuse_bad_vocab() {
-    use tiler_core::world_report::WorldCommand as C;
-    // By-id focus (v4): the ignored direction is removed from the wire;
-    // the staged record spells the absent direction as empty.
+    use tiler_core::{directional::WindowSubject, world_report::WorldCommand as C};
+    // By-id focus carries only a window subject and refuses an extra direction.
     let command_json = serde_json::json!({"op": "focus", "win": "win-a"});
     let report = decode_request(&with_command(&command_json, "7")).expect("focus decodes");
     assert!(matches!(
         report.command,
         Some(C::Focus {
-            direction: None,
-            ..
-        })
+            window: WindowSubject::Window(window),
+        }) if window.0 == "win-a"
     ));
     assert_eq!(report.command_seq, Some(7));
     let bad = serde_json::json!({"op": "focus", "win": "win-a", "direction": "sideways"});

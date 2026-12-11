@@ -24,6 +24,7 @@
 //! discard the candidate when it returns
 //! [`V4RunOutcome::Rejected`], exactly like the legacy staged path.
 
+use crate::world_diagnostics::DiagnosticKind;
 use crate::world_transaction::{TransactionScratch, WorldTransaction};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -741,12 +742,15 @@ impl WorldTransaction<'_> {
             if let Some(reject) = self
                 .validate_renderer_input_v4(entry.renderer_input, latest_published_presentation_rev)
             {
-                crate::world_engine::emit_resize_refusal(self.command_refusal_diagnostic_v4(
-                    report,
-                    command,
-                    command_seq,
-                    reject.as_str(),
-                ));
+                if self.diagnostics.is_some() {
+                    let line = self.command_refusal_diagnostic_v4(
+                        report,
+                        command,
+                        command_seq,
+                        reject.as_str(),
+                    );
+                    self.emit_diagnostic_refusal(DiagnosticKind::CommandRefused, &line);
+                }
                 self.note_command(command_seq);
                 crate::world_cursor::maybe_push_focus_follows(self, &held_scopes, &mut effects);
                 if effects
@@ -886,19 +890,22 @@ impl WorldTransaction<'_> {
                     }
                     *self.world = precommand;
                     self.scratch = precommand_scratch;
-                    crate::world_engine::emit_resize_refusal(self.command_refusal_diagnostic_v4(
-                        report,
-                        dispatched.as_ref(),
-                        command_seq,
-                        kind,
-                    ));
-                    if let Some(line) = self.resize_refusal_diagnostic_v4_for_command(
-                        report,
-                        dispatched.as_ref(),
-                        command_seq,
-                        kind,
-                    ) {
-                        crate::world_engine::emit_resize_refusal(line);
+                    if self.diagnostics.is_some() {
+                        let line = self.command_refusal_diagnostic_v4(
+                            report,
+                            dispatched.as_ref(),
+                            command_seq,
+                            kind,
+                        );
+                        self.emit_diagnostic_refusal(DiagnosticKind::CommandRefused, &line);
+                        if let Some(line) = self.resize_refusal_diagnostic_v4_for_command(
+                            report,
+                            dispatched.as_ref(),
+                            command_seq,
+                            kind,
+                        ) {
+                            self.emit_diagnostic_refusal(DiagnosticKind::ResizeRefused, &line);
+                        }
                     }
                     self.note_command(command_seq);
                     let typed = CommandRejectKind::parse(kind)

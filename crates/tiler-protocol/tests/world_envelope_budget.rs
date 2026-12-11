@@ -608,7 +608,6 @@ fn explicit_focus_with_newcomer_fits_preflight_reserve_and_canonical_count() {
     input.command_seq = Some(2);
     input.command = Some(WorldCommand::Focus {
         window: tiler_core::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-        direction: None,
     });
     let pre_bound = reply_upper_bound_v4(&input, 0, 1, 2, 0, 1);
     let reply = accepted(&mut engine, &input);

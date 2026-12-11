@@ -43,10 +43,7 @@ pub enum FocusDirectionalSubject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldCommand {
     /// One-shot focus attempt (emits an effect, never retained).
-    Focus {
-        window: WindowSubject,
-        direction: Option<Direction>,
-    },
+    Focus { window: WindowSubject },
     /// Window transfer (retained until confirmed/refused/superseded).
     Send {
         window: WindowSubject,

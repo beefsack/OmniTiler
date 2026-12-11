@@ -1015,7 +1015,6 @@ fn check_two_toggle_float_all_six_routes(first_rect: Option<Rect>) {
         }),
         WorldCommand::Focus {
             window: WindowSubject::Window(WindowId("win-missing".to_owned())),
-            direction: None,
         },
     ];
     let broker_cmds = vec![
@@ -1127,14 +1126,12 @@ fn sequence_equivalence_noncommuting_focus_b_then_maximize_all_six_routes_agree(
     let typed_cmds = vec![
         WorldCommand::Focus {
             window: WindowSubject::Window(WindowId("win-b".to_owned())),
-            direction: None,
         },
         WorldCommand::ToggleMaximize {
             window: WindowSubject::CurrentFocus,
         },
         WorldCommand::Focus {
             window: WindowSubject::Window(WindowId("win-missing".to_owned())),
-            direction: None,
         },
     ];
     let broker_cmds = vec![

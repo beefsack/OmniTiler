@@ -55,6 +55,7 @@ use crate::world_attempts::{
     PropertyAttempt, RetentionPolicy, VisibilityAttemptEvidence, retain_candidate,
     retain_matching_attempt, view_evidence_matches, visibility_evidence_matches,
 };
+use crate::world_diagnostics::{DiagnosticSink, reborrow_sink};
 use crate::world_engine::WorldState;
 use crate::world_focus::{FocusVerdict, classify_focus_feedback};
 use crate::world_report::{
@@ -1968,11 +1969,18 @@ impl WorldTransaction<'_> {
             };
             // Snapshot proof lives only on this report. Correlated focus
             // feedback keeps precedence and its own retained arrival.
+            let mut diagnostics = self.diagnostics.take();
             let observed_focus = fresh
                 && current.feedback.is_none()
                 && report.is_some_and(|report| {
-                    self.observed_selection_focus_ready(current, report, predecessor)
+                    self.observed_selection_focus_ready(
+                        current,
+                        report,
+                        predecessor,
+                        reborrow_sink(&mut diagnostics),
+                    )
                 });
+            self.diagnostics = diagnostics;
             let Some(event) = selection_terminal(&output, current, observed_focus) else {
                 continue;
             };
@@ -2185,6 +2193,7 @@ impl WorldTransaction<'_> {
         binding: &RetainedSelection,
         report: &WorldReportV4,
         predecessor: Option<u64>,
+        mut sink: Option<&mut dyn DiagnosticSink>,
     ) -> bool {
         let Some(effect) = binding.effect.as_ref() else {
             return false;
@@ -2203,7 +2212,12 @@ impl WorldTransaction<'_> {
         }
         if !report.foreground_known
             || report.focused_global != effect.target.0
-            || self.observed_selection_focus_superseded(report, predecessor, binding)
+            || self.observed_selection_focus_superseded(
+                report,
+                predecessor,
+                binding,
+                reborrow_sink(&mut sink),
+            )
         {
             return false;
         }

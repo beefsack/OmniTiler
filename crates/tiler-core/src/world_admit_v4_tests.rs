@@ -351,7 +351,6 @@ fn fresh_consumed_command_reconciles_without_reexecution() {
     accepted_reply(1, admit(&mut engine, &observe(1, facts_pair(), "win-a")));
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     let executed = accepted_reply(
         2,
@@ -414,7 +413,6 @@ fn commandless_reports_leave_highwater_alone() {
     accepted_reply(1, admit(&mut engine, &observe(1, facts_pair(), "win-a")));
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     accepted_reply(
         2,
@@ -444,7 +442,6 @@ fn pre_ready_bootstrap_emits_no_authority() {
     let mut engine = engine();
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     let incomplete = report_full(
         1,
@@ -1107,7 +1104,6 @@ fn handshake_resets_typed_admission_state() {
     accepted_reply(1, admit(&mut engine, &observe(1, facts_pair(), "win-a")));
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     accepted_reply(
         2,
@@ -1823,7 +1819,6 @@ fn ingest_sensor_counts_adopted_and_discarded_trials() {
                 Some(1),
                 Some(WorldCommand::Focus {
                     window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                    direction: None,
                 }),
                 Vec::new(),
             ),
@@ -3690,7 +3685,6 @@ fn f4_pre_inspection_not_admitted_distinguishes_preflight_invalid_batch_and_repl
             1,
             WorldCommand::Focus {
                 window: WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             },
         ),
         (
@@ -3865,7 +3859,6 @@ fn f4_pre_inspection_not_admitted_distinguishes_preflight_invalid_batch_and_repl
             3,
             WorldCommand::Focus {
                 window: WindowSubject::Window(WindowId("win-a".to_owned())),
-                direction: None,
             },
         ),
         (

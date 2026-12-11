@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 
 use crate::directional::{OutputId, WindowId};
-use crate::world_diagnostics::core_trace_enabled;
 use crate::world_transaction::WorldTransaction;
 
 impl WorldTransaction<'_> {
@@ -216,13 +215,13 @@ impl WorldTransaction<'_> {
     /// Prune retained `operation_settled` and `switch_settled` outcomes when
     /// their owner departs (Q2 A): runs before `publish_v4` projects the
     /// reply so departed/closed owners' final outcomes are never published on
-    /// the wire. Buffers final dropped outcomes only when `OMNITILER_TRACE=1`
-    /// (`core_trace_enabled()`) so they emit solely after outbound gates
+    /// the wire. Buffers final dropped outcomes only when this transaction's
+    /// sink has trace diagnostics enabled, so they emit solely after outbound gates
     /// succeed at actual publication/adoption. Held, minimized, and incomplete
     /// omissions retain their owners; `gesture_terminal` is generation-scoped
     /// and is never pruned here.
     pub(crate) fn prune_settled_outcomes(&mut self) {
-        let trace = core_trace_enabled();
+        let trace = self.trace_enabled();
         if !self.world.staged.observation.closed.is_empty()
             && !self.world.settlement.operation_settled.is_empty()
         {

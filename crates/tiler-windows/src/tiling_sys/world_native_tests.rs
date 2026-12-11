@@ -5346,7 +5346,6 @@ fn selection_focus_authority_is_explicit_selection_only() {
     let non_selects = [
         WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(CoreWindowId("w6".to_owned())),
-            direction: None,
         },
         WorldCommand::SwitchView {
             output: OutputId(out.clone()),

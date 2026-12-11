@@ -213,7 +213,6 @@ pub fn produce_order_failure() -> Vec<(String, String)> {
         1,
         Some(WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-            direction: None,
         }),
         "win-old",
         true,
@@ -403,7 +402,6 @@ pub fn produce_cross_output() -> Vec<(String, String)> {
         1,
         Some(WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-            direction: None,
         }),
         "win-old",
         true,

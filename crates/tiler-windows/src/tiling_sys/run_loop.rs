@@ -8,6 +8,7 @@ pub(super) fn run_tile_loop(
     store: &LedgerStore,
     run: TileRun,
 ) -> Result<()> {
+    super::world_sequencer::legacy_core_trace_enabled();
     // Before hooks and every early return: clears stale foreground
     // dedup on creation; its drop (stop after unhook, or any return)
     // clears again. Snapshot suspension needs no guard: the per-run

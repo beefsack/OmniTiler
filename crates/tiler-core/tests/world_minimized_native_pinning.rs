@@ -610,7 +610,6 @@ fn minimized_send_focus_and_directional_refuse_without_move() {
         Some(12),
         Some(WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-            direction: None,
         }),
     );
     focus_report.focused_global = "win-a".to_owned();
@@ -1153,7 +1152,6 @@ fn pager_click_minimized_refuses_while_tiled_focus_succeeds() {
         Some(11),
         Some(WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-            direction: None,
         }),
     );
     click_minimized.focused_global = "win-a".to_owned();
@@ -1180,7 +1178,6 @@ fn pager_click_minimized_refuses_while_tiled_focus_succeeds() {
         Some(12),
         Some(WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-            direction: None,
         }),
     );
     click_tiled.focused_global = "win-a".to_owned();

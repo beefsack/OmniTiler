@@ -607,3 +607,72 @@ fn projection_refuses_zero_width_drop_preview_rect() {
         BrokerError::InvalidReply("unknown-value")
     );
 }
+
+#[test]
+fn prepared_capture_diagnostics_follow_the_live_broker_level() {
+    let (mut broker, adapter, generation) = bound_test_broker();
+    let root = std::env::temp_dir().join(broker.generation());
+    std::fs::create_dir(&root).expect("private diagnostics log directory");
+    let session = crate::broker_log::BrokerSession::start_test(Level::Info, &root, false);
+    broker.set_log(session.log());
+
+    // Seed at Info: the prepared capture accepts and emits no core trace
+    // records (core gates trace formatting on the live level itself).
+    let _ = broker
+        .dispatch_capture(&bound_capture_env(adapter, &generation, 1, "[]"))
+        .expect("seed capture");
+
+    // Queue a send to a window core does not retain: the next real
+    // prepared capture refuses it and emits the bounded refusal record,
+    // which reaches broker.log at Info as a Warn core record.
+    let queued = format!(
+        "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\",\
+          \"command\":{{\"op\":\"send\",\"win\":\"win-unknown\",\"out\":\"DP-1\",\
+          \"ws\":\"ws-2\",\"follow\":false}}}}"
+    );
+    let queued_reply: serde_json::Value =
+        serde_json::from_str(&broker.queue_command(":1.42", &queued).expect("queue"))
+            .expect("queue JSON");
+    assert_eq!(queued_reply["outcome"], "queued");
+    let _ = broker
+        .dispatch_capture(&bound_capture_env(adapter, &generation, 2, "[]"))
+        .expect("refusing capture");
+    let take_req =
+        format!("{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\"}}");
+    let take: serde_json::Value =
+        serde_json::from_str(&broker.take_result(":1.42", &take_req).expect("take"))
+            .expect("take JSON");
+    assert_eq!(take["outcome"], "failed", "send to unknown window refuses");
+
+    // Live-toggle to Debug: the next prepared capture emits settlement
+    // traces; toggling back to Info stops them again, no restart.
+    broker.log().set_level(Level::Debug);
+    let _ = broker
+        .dispatch_capture(&bound_capture_env(adapter, &generation, 3, "[]"))
+        .expect("debug capture");
+    broker.log().set_level(Level::Info);
+    let _ = broker
+        .dispatch_capture(&bound_capture_env(adapter, &generation, 4, "[]"))
+        .expect("info capture");
+
+    session.finish();
+    let text = std::fs::read_to_string(root.join("broker.log")).expect("broker log");
+    std::fs::remove_dir_all(&root).expect("remove private diagnostics log");
+    assert!(
+        text.contains("| WARN  | core | command-refused | payload=omnitiler:command-refused"),
+        "refusal reaches broker.log at Info: {text}"
+    );
+    assert!(
+        text.contains("op%3Dsend"),
+        "refusal payload keeps the bounded core evidence: {text}"
+    );
+    assert_eq!(
+        text.matches("ev%3Dsettlement-published").count(),
+        1,
+        "exactly the Debug-window capture traces (live-gated): {text}"
+    );
+    assert!(
+        text.contains("| DEBUG | core | world-call | payload=omnitiler:core:trace"),
+        "trace record shape: {text}"
+    );
+}

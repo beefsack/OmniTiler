@@ -53,14 +53,7 @@ use crate::geometry::Rect;
 use crate::ids::{CorrelationId, GenerationId, OwnerId};
 use crate::session::{DomainKey, OutputDomain};
 use crate::world_connection_state::WorldConnectionState;
-pub(crate) use crate::world_diagnostics::{
-    core_trace_enabled, diag_id, emit_focus_trace, emit_resize_refusal, format_bounded_failed,
-};
-#[cfg(test)]
-pub(crate) use crate::world_diagnostics::{
-    with_drag_preview_trace_capture, with_focus_trace_capture, with_focus_trace_disabled,
-    with_retained_state_trace_capture, with_settlement_trace_capture,
-};
+use crate::world_diagnostics::DiagnosticSink;
 use crate::world_layout::WorldLayout;
 use crate::world_report::{
     AuthorityScope, CommandResult, HoldReason, ScopeAuthority, ScopeStatus, TilingMode,
@@ -71,7 +64,9 @@ use crate::world_run_v4::V4RunOutcome;
 pub(crate) use crate::world_staged::{
     EventIssue, RawRouting, StagedDomain, StagedObservation, StagedReport,
 };
-use crate::world_transaction::{TransactionScratch, WorldTransaction};
+use crate::world_transaction::TransactionScratch;
+#[cfg(test)]
+use crate::world_transaction::WorldTransaction;
 
 pub(crate) const KIND_OWNER: &str = "owner-invalid";
 pub(crate) const KIND_CORRELATION: &str = "correlation-invalid";
@@ -1071,6 +1066,33 @@ impl WorldEngine {
             .unwrap_or_else(|e| match e {})
     }
 
+    /// Same as [`WorldEngine::handle_report`], except core diagnostics
+    /// (refusals and, when `diagnostics.debug_enabled()`, traces) are
+    /// emitted to the supplied sink for this run only. Available only in
+    /// tests or explicit `structural-bench` builds; production hosts use
+    /// the prepared `*_with_diagnostics` entries below.
+    #[cfg(any(test, feature = "structural-bench"))]
+    pub fn handle_report_with_diagnostics(
+        &mut self,
+        report: &WorldReportV4,
+        queued: &[(u64, WorldCommand)],
+        diagnostics: &mut dyn DiagnosticSink,
+    ) -> (V4RunOutcome, Vec<crate::world_report::BatchSettlement>) {
+        let result = self
+            .handle_report_with_gate_and_prepare_with_diagnostics(
+                report,
+                queued,
+                &crate::world_admit_v4::StructuralCoreAdmissionGate,
+                Some(diagnostics),
+                |_| Ok::<(), std::convert::Infallible>(()),
+            )
+            .unwrap_or_else(|e| match e {});
+        (
+            result.outcome,
+            crate::world_admit_v4::dispositions_to_legacy_settlements(&result.dispositions, queued),
+        )
+    }
+
     /// Same as [`WorldEngine::handle_report`], except `prepare` runs once on
     /// the borrowed candidate immediately before candidate adoption.
     /// Available only in tests or explicit `structural-bench` builds.
@@ -1094,6 +1116,8 @@ impl WorldEngine {
     }
 
     /// Prepared report transition without typed native roster feedback.
+    /// Convenience wrapper passing no diagnostic sink (`None`): core emits
+    /// no refusal or trace records for the run.
     pub fn handle_report_with_gate_and_prepare<E, G: CoreAdmissionGate + ?Sized>(
         &mut self,
         report: &WorldReportV4,
@@ -1101,13 +1125,41 @@ impl WorldEngine {
         gate: &G,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
-        self.handle_report_with_optional_roster_feedback(report, queued, gate, None, prepare)
+        self.handle_report_with_optional_roster_feedback_with_diagnostics(
+            report, queued, gate, None, prepare, None,
+        )
+    }
+
+    /// Prepared report transition without typed native roster feedback,
+    /// emitting this run's core diagnostics to `diagnostics` (`Warn`
+    /// refusal records whenever a sink is attached; `Debug` trace records
+    /// only while `diagnostics.debug_enabled()`).
+    pub fn handle_report_with_gate_and_prepare_with_diagnostics<
+        E,
+        G: CoreAdmissionGate + ?Sized,
+    >(
+        &mut self,
+        report: &WorldReportV4,
+        queued: &[(u64, WorldCommand)],
+        gate: &G,
+        diagnostics: Option<&mut dyn DiagnosticSink>,
+        prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
+    ) -> Result<TransitionResult, E> {
+        self.handle_report_with_optional_roster_feedback_with_diagnostics(
+            report,
+            queued,
+            gate,
+            None,
+            prepare,
+            diagnostics,
+        )
     }
 
     /// Prepared report transition carrying correlated native roster feedback.
     ///
     /// Feedback is part of typed request identity and is incorporated only
-    /// when the fresh report's candidate is adopted.
+    /// when the fresh report's candidate is adopted. Convenience wrapper
+    /// passing no diagnostic sink (`None`).
     pub fn handle_report_with_roster_feedback_and_prepare<E, G: CoreAdmissionGate + ?Sized>(
         &mut self,
         report: &WorldReportV4,
@@ -1116,22 +1168,46 @@ impl WorldEngine {
         feedback: &crate::world_roster::RosterFeedback,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
-        self.handle_report_with_optional_roster_feedback(
+        self.handle_report_with_roster_feedback_and_prepare_with_diagnostics(
+            report, queued, gate, feedback, None, prepare,
+        )
+    }
+
+    /// Prepared report transition carrying correlated native roster feedback,
+    /// emitting this run's core diagnostics to `diagnostics`.
+    pub fn handle_report_with_roster_feedback_and_prepare_with_diagnostics<
+        E,
+        G: CoreAdmissionGate + ?Sized,
+    >(
+        &mut self,
+        report: &WorldReportV4,
+        queued: &[(u64, WorldCommand)],
+        gate: &G,
+        feedback: &crate::world_roster::RosterFeedback,
+        diagnostics: Option<&mut dyn DiagnosticSink>,
+        prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
+    ) -> Result<TransitionResult, E> {
+        self.handle_report_with_optional_roster_feedback_with_diagnostics(
             report,
             queued,
             gate,
             Some(feedback),
             prepare,
+            diagnostics,
         )
     }
 
-    fn handle_report_with_optional_roster_feedback<E, G: CoreAdmissionGate + ?Sized>(
+    fn handle_report_with_optional_roster_feedback_with_diagnostics<
+        E,
+        G: CoreAdmissionGate + ?Sized,
+    >(
         &mut self,
         report: &WorldReportV4,
         queued: &[(u64, WorldCommand)],
         gate: &G,
         feedback: Option<&crate::world_roster::RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
+        diagnostics: Option<&mut dyn DiagnosticSink>,
     ) -> Result<TransitionResult, E> {
         let mut scratch = TransactionScratch::default();
         self.handle_report_with_optional_roster_feedback_into(
@@ -1141,6 +1217,7 @@ impl WorldEngine {
             feedback,
             prepare,
             &mut scratch,
+            diagnostics,
         )
     }
 
@@ -1153,6 +1230,7 @@ impl WorldEngine {
         feedback: Option<&crate::world_roster::RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
         scratch: &mut TransactionScratch,
+        diagnostics: Option<&mut dyn DiagnosticSink>,
     ) -> Result<TransitionResult, E> {
         let Some(owner) = self.connection.connection_owner.clone() else {
             return Ok(TransitionResult {
@@ -1185,6 +1263,7 @@ impl WorldEngine {
             feedback,
             prepare,
             scratch,
+            diagnostics,
         )
     }
 }
@@ -1202,6 +1281,27 @@ impl WorldEngine {
             .map(|replay| replay.reply.transfers.as_slice())
             .unwrap_or(&[]);
         let mut tx = WorldTransaction::new(&self.connection, prev_transfers, &mut self.world);
+        f(&mut tx)
+    }
+
+    /// Like [`WorldEngine::tx`], carrying `diagnostics` for this closure's
+    /// transaction only (instance-scoped; nothing is retained on the engine).
+    pub(crate) fn tx_with_diagnostics<T>(
+        &mut self,
+        diagnostics: &mut dyn DiagnosticSink,
+        f: impl FnOnce(&mut WorldTransaction<'_>) -> T,
+    ) -> T {
+        let prev_transfers = self
+            .replay
+            .as_ref()
+            .map(|replay| replay.reply.transfers.as_slice())
+            .unwrap_or(&[]);
+        let mut tx = WorldTransaction::new_with_diagnostics(
+            &self.connection,
+            prev_transfers,
+            &mut self.world,
+            Some(diagnostics),
+        );
         f(&mut tx)
     }
 
@@ -1226,6 +1326,38 @@ impl WorldEngine {
                 None,
                 |_| Ok::<(), std::convert::Infallible>(()),
                 &mut scratch,
+                None,
+            )
+            .unwrap_or_else(|e| match e {});
+        (
+            result.outcome,
+            crate::world_admit_v4::dispositions_to_legacy_settlements(&result.dispositions, queued),
+            scratch,
+        )
+    }
+
+    /// Like [`WorldEngine::handle_report_with_scratch`], carrying
+    /// `diagnostics` for this transition only.
+    pub(crate) fn handle_report_with_scratch_with_diagnostics(
+        &mut self,
+        report: &WorldReportV4,
+        queued: &[(u64, WorldCommand)],
+        diagnostics: &mut dyn DiagnosticSink,
+    ) -> (
+        V4RunOutcome,
+        Vec<crate::world_report::BatchSettlement>,
+        TransactionScratch,
+    ) {
+        let mut scratch = TransactionScratch::default();
+        let result = self
+            .handle_report_with_optional_roster_feedback_into(
+                report,
+                queued,
+                &crate::world_admit_v4::StructuralCoreAdmissionGate,
+                None,
+                |_| Ok::<(), std::convert::Infallible>(()),
+                &mut scratch,
+                Some(diagnostics),
             )
             .unwrap_or_else(|e| match e {});
         (

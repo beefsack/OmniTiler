@@ -1980,15 +1980,13 @@ fn selection_return_core_effect_binds_exact_grant() {
         "effect-free select never arms"
     );
     // An explicit-window focus effect is real but never a selection
-    // arrival. v4 rejects a non-empty `Focus` direction (directional focus
-    // is `FocusDirectional`), and an explicit-window `Focus` executes as a
-    // one-shot effect, never a selection arrival.
+    // arrival: an explicit-window `Focus` executes as a one-shot effect,
+    // never a selection arrival.
     let observed = live_visible_observed();
     let focus_command = WorldCommand::Focus {
         window: tiler_core::directional::WindowSubject::Window(tiler_core::directional::WindowId(
             "w7".to_owned(),
         )),
-        direction: None,
     };
     let directed = live_tick(
         &mut env,

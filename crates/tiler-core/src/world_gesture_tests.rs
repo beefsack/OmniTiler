@@ -185,6 +185,17 @@ fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> crate::world_re
     }
 }
 
+fn accepted_with_sink(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    sink: &mut dyn crate::world_diagnostics::DiagnosticSink,
+) -> crate::world_report::WorldReplyV4 {
+    match engine.handle_report_with_diagnostics(report, &[], sink).0 {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    }
+}
+
 fn rebind(engine: &mut WorldEngine, adapter: &str) {
     let handshake = engine.handshake(&crate::connection::HandshakeRequest {
         adapter: adapter.to_owned(),
@@ -1372,7 +1383,6 @@ fn consumed_command_reports_still_carry_gesture_preview() {
     with_command.command_seq = Some(7);
     with_command.command = Some(WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-        direction: None,
     });
     let first = accepted(&mut engine, &with_command);
     assert!(first.drag_preview.is_some() || first.command_consumed);
@@ -1400,7 +1410,6 @@ fn consumed_command_reports_still_carry_gesture_preview() {
     resend.command_seq = Some(7);
     resend.command = Some(WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-        direction: None,
     });
     match engine.handle_report(&resend, &[]).0 {
         WorldOutcome::CommandConsumed(reply) => {
@@ -3885,11 +3894,9 @@ fn same_output_drag_preview_on_non_first_active_workspace_succeeds() {
         host_native_obs("out-a", &["n0", "n1"], "n1"),
         host_native_obs("out-b", &["b0"], "b0"),
     ];
-    let mut previewed = None;
-    let traces = crate::world_engine::with_drag_preview_trace_capture(|| {
-        previewed = Some(accepted(&mut engine, &move_report));
-    });
-    let previewed = previewed.expect("reply");
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let previewed = accepted_with_sink(&mut engine, &move_report, &mut sink);
+    let traces = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
 
     let preview = previewed.drag_preview.as_ref().unwrap_or_else(|| {
         panic!(
@@ -4186,11 +4193,9 @@ fn omitted_ingress_clears_drag_preview_when_destination_effective_view_changes_w
         host_native_obs("out-a", &["a0"], "a0"),
         host_native_obs("out-b", &["b0", "b1"], "b0"),
     ];
-    let mut switched_reply = None;
-    let traces = crate::world_engine::with_drag_preview_trace_capture(|| {
-        switched_reply = Some(accepted(&mut engine, &switched_view_omitted));
-    });
-    let switched_reply = switched_reply.expect("reply");
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let switched_reply = accepted_with_sink(&mut engine, &switched_view_omitted, &mut sink);
+    let traces = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert!(
         switched_reply.drag_preview.is_none(),
         "omitted ingress after destination effective_view switch must clear drag_preview; view={:?}, traces={traces:?}",

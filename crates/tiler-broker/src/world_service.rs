@@ -2341,7 +2341,7 @@ mod tests {
             .queue_command(
                 ":1.88",
                 &format!(
-                    "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\",\"command\":{{\"op\":\"focus\",\"win\":\"win-missing\",\"direction\":null}}}}"
+                    "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\",\"command\":{{\"op\":\"focus\",\"win\":\"win-missing\"}}}}"
                 ),
             )
             .expect("queue");
@@ -2367,7 +2367,6 @@ mod tests {
                     window: tiler_core::directional::WindowSubject::Window(
                         tiler_core::directional::WindowId("win-missing".to_owned()),
                     ),
-                    direction: None,
                 },
             );
         let cap2 = format!(
@@ -2402,7 +2401,6 @@ mod tests {
                     window: tiler_core::directional::WindowSubject::Window(
                         tiler_core::directional::WindowId("win-missing".to_owned()),
                     ),
-                    direction: None,
                 },
             );
         let cap3 = format!(

@@ -1782,7 +1782,6 @@ fn offroute_diagnostics_survive_command_restage() {
             Some(1),
             Some(crate::world_report::WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-                direction: None,
             }),
         ),
         rows.clone(),

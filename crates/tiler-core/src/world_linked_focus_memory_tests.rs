@@ -252,7 +252,6 @@ fn stale_memory_to(engine: &mut WorldEngine, seq: u64, window: &str, focused: &s
             Some(10),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -299,7 +298,6 @@ fn direct_linked_focus_records_before_native_writes() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -365,7 +363,6 @@ fn view_return_select_records_linked_target_before_native_writes() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -580,7 +577,6 @@ fn rejected_unknown_focus_records_nothing() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-gone".to_owned())),
-                direction: None,
             }),
         ),
         &[],
@@ -664,7 +660,6 @@ fn exception_focus_effect_leaves_memory_unchanged() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-f".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1026,7 +1021,6 @@ fn cross_output_move_records_mover_in_target() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-c".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1208,7 +1202,6 @@ fn send_follow_records_mover_in_target_before_native_writes() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1263,7 +1256,6 @@ fn close_focused_falls_back_to_mru_survivor_without_command_effect() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1472,7 +1464,6 @@ fn send_directional_follow_records_mover_in_target() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-d".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1549,7 +1540,6 @@ fn send_directional_stay_records_survivor_in_source() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1880,7 +1870,6 @@ fn sticky_shown_away_from_home_returns_sticky() {
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-s".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -1995,7 +1984,6 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-s".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2072,7 +2060,6 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
             Some(15),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-t".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2167,7 +2154,6 @@ fn last_active_sticky_after_tile_same_home_returns_sticky() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2182,7 +2168,6 @@ fn last_active_sticky_after_tile_same_home_returns_sticky() {
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-s".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2292,7 +2277,6 @@ fn last_active_sticky_after_tile_on_spare_returns_sticky() {
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-t".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2311,7 +2295,6 @@ fn last_active_sticky_after_tile_on_spare_returns_sticky() {
             Some(13),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-s".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2395,7 +2378,6 @@ fn last_active_later_tile_after_float_returns_tile() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-f".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2410,7 +2392,6 @@ fn last_active_later_tile_after_float_returns_tile() {
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2486,7 +2467,6 @@ fn last_active_unchanged_tile_observation_preserves_float_command() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-f".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2570,7 +2550,6 @@ fn last_active_closed_float_prunes_memory_no_ghost() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-f".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2660,7 +2639,6 @@ fn last_active_no_focus_report_preserves_float_memory() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-f".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2745,7 +2723,6 @@ fn last_active_no_focus_empty_target_with_visible_sticky_stays_quiet() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-s".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2842,7 +2819,6 @@ fn last_active_tiled_operation_focus_supersedes_stale_sticky() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-s".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2862,7 +2838,6 @@ fn last_active_tiled_operation_focus_supersedes_stale_sticky() {
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -2954,7 +2929,6 @@ fn last_active_send_stay_survivor_supersedes_stale_sticky() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-f".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -3063,7 +3037,6 @@ fn last_active_admission_newcomer_supersedes_stale_sticky() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-s".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -3165,7 +3138,6 @@ fn last_active_close_after_tile_supersession_falls_back_to_tiled() {
             Some(11),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-s".to_owned())),
-                direction: None,
             }),
         ),
     );
@@ -3180,7 +3152,6 @@ fn last_active_close_after_tile_supersession_falls_back_to_tiled() {
             Some(12),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
         ),
     );

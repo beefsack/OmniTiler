@@ -295,17 +295,15 @@ fn v4_valid_empty_report_shape() {
 
 #[test]
 fn v4_valid_command_and_renderer_shapes() {
-    // Direction-less by-id focus spells absence as the empty direction.
     let decoded = decode_ok("messages/report-command-focus.json");
     match decoded.report.command {
-        Some(tiler_core::world_report::WorldCommand::Focus { window, direction }) => {
+        Some(tiler_core::world_report::WorldCommand::Focus { window }) => {
             assert_eq!(
                 window,
                 tiler_core::directional::WindowSubject::Window(tiler_core::directional::WindowId(
                     "win-a".to_owned()
                 ))
             );
-            assert_eq!(direction, None);
         }
         other => panic!("focus decodes by id, got {other:?}"),
     }
@@ -2339,19 +2337,8 @@ fn v4_writer_refuses_inconsistent_metadata() {
     let error = encode_report_v4(&decoded).expect_err("clock without key refuses");
     assert_eq!(error.kind, "snapshot-invalid");
     assert_eq!(error.message, "monotonic-inconsistent");
-    // The v4 focus shape spells absence as the empty direction; a nonempty
-    // direction, the removed switch-view, and unpromoted core operations
-    // refuse instead of emitting unknown wire shapes.
-    let mut decoded = decode_ok("messages/report-command-focus.json");
-    decoded.report.command = Some(tiler_core::world_report::WorldCommand::Focus {
-        window: tiler_core::directional::WindowSubject::Window(tiler_core::directional::WindowId(
-            "win-a".to_owned(),
-        )),
-        direction: Some(tiler_core::directional::Direction::Left),
-    });
-    let error = encode_report_v4(&decoded).expect_err("focus direction refuses");
-    assert_eq!(error.kind, "snapshot-invalid");
-    assert_eq!(error.message, "command-invalid");
+    // The removed switch-view and unpromoted core operations refuse
+    // instead of emitting unknown wire shapes.
     let mut decoded = decode_ok("messages/report-empty.json");
     decoded.report.command_seq = Some(1);
     decoded.report.command = Some(tiler_core::world_report::WorldCommand::SwitchView {
@@ -2418,7 +2405,6 @@ fn v4_writer_refuses_inconsistent_metadata() {
         window: tiler_core::directional::WindowSubject::Window(tiler_core::directional::WindowId(
             "!!!".to_owned(),
         )),
-        direction: None,
     });
     let error = encode_report_v4(&decoded).expect_err("bad id refuses");
     assert_eq!(error.kind, "snapshot-invalid");

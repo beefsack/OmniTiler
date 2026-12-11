@@ -447,7 +447,6 @@ fn cross_output_focus_with_unknown_pointer_keeps_static_writes_absent() {
         2,
         WorldCommand::Focus {
             window: WindowSubject::Window(WindowId("win-b".to_owned())),
-            direction: None,
         },
     );
     report.pointer_activity = None;

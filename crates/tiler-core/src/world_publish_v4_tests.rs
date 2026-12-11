@@ -24,7 +24,8 @@ use crate::world_report::{
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{
-    accepted as accepted_v4, fact, report_full as report_full_v4, screen,
+    accepted as accepted_v4, accepted_with_sink as accepted_v4_with_sink, fact,
+    report_full as report_full_v4, screen,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -376,7 +377,6 @@ fn transfer_seq_survives_commandless_and_unrelated() {
     // An unrelated command alongside never rewrites the retained sequence.
     let unrelated = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-        direction: None,
     };
     let second =
         engine.tx(|tx| tx.publish_v4(envelope(8), Some(&unrelated), Vec::new(), &BTreeSet::new()));
@@ -1698,23 +1698,23 @@ fn retained_operation_phase_slots_and_q1_q2_pruning_with_trace() {
         .push(WindowId("win-a".to_owned()));
     let mut r3_opt = None;
     let mut scratch = crate::world_transaction::TransactionScratch::default();
-    let premature = crate::world_engine::with_focus_trace_capture(|| {
-        engine.tx(|tx| {
-            let r3 = tx.publish_v4(envelope(9), None, Vec::new(), &BTreeSet::new());
-            assert!(r3.operation_settled.is_empty());
-            scratch = std::mem::take(&mut tx.scratch);
-            r3_opt = Some(r3);
-        });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    engine.tx_with_diagnostics(&mut sink, |tx| {
+        let r3 = tx.publish_v4(envelope(9), None, Vec::new(), &BTreeSet::new());
+        assert!(r3.operation_settled.is_empty());
+        scratch = std::mem::take(&mut tx.scratch);
+        r3_opt = Some(r3);
     });
+    let premature = sink.fields();
     assert!(
         premature.is_empty(),
         "direct publish_v4 must buffer, not emit premature drops: {premature:?}"
     );
     assert_eq!(scratch.staged_dropped_operations.len(), 2);
     let r3 = r3_opt.expect("r3");
-    let lines = crate::world_engine::with_focus_trace_capture(|| {
-        scratch.emit_staged_dropped_settlement_trace(&r3);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    scratch.emit_staged_dropped_settlement_trace(Some(&mut sink), &r3);
+    let lines = sink.fields();
     assert!(scratch.staged_dropped_operations.is_empty());
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("ev=operation-settled-dropped"));
@@ -1764,23 +1764,23 @@ fn retained_switch_outcome_retains_and_prunes_on_output_departure() {
         .retain(|screen| screen.output != OutputId("out-b".to_owned()));
     let mut r2_opt = None;
     let mut scratch = crate::world_transaction::TransactionScratch::default();
-    let premature = crate::world_engine::with_focus_trace_capture(|| {
-        engine.tx(|tx| {
-            let r2 = tx.publish_v4(envelope(8), None, Vec::new(), &BTreeSet::new());
-            assert!(r2.switch_settled.is_empty());
-            scratch = std::mem::take(&mut tx.scratch);
-            r2_opt = Some(r2);
-        });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    engine.tx_with_diagnostics(&mut sink, |tx| {
+        let r2 = tx.publish_v4(envelope(8), None, Vec::new(), &BTreeSet::new());
+        assert!(r2.switch_settled.is_empty());
+        scratch = std::mem::take(&mut tx.scratch);
+        r2_opt = Some(r2);
     });
+    let premature = sink.fields();
     assert!(
         premature.is_empty(),
         "direct publish_v4 must buffer, not emit premature drops: {premature:?}"
     );
     assert_eq!(scratch.staged_dropped_switches.len(), 1);
     let r2 = r2_opt.expect("r2");
-    let lines = crate::world_engine::with_focus_trace_capture(|| {
-        scratch.emit_staged_dropped_settlement_trace(&r2);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    scratch.emit_staged_dropped_settlement_trace(Some(&mut sink), &r2);
+    let lines = sink.fields();
     assert!(scratch.staged_dropped_switches.is_empty());
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("ev=switch-settled-dropped"));
@@ -2680,19 +2680,20 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
     win_b.maximized = Some(false);
 
     // 1. Initial empty summary.
-    let init_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let r1 = accepted_v4(
-            &mut engine,
-            &report_v4(
-                1,
-                screens.clone(),
-                vec![win_a.clone(), win_b.clone()],
-                "win-a",
-                ingress_v4("win-a"),
-            ),
-        );
-        assert!(r1.operation_settled.is_empty());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let r1 = accepted_v4_with_sink(
+        &mut engine,
+        &report_v4(
+            1,
+            screens.clone(),
+            vec![win_a.clone(), win_b.clone()],
+            "win-a",
+            ingress_v4("win-a"),
+        ),
+        &mut sink,
+    );
+    assert!(r1.operation_settled.is_empty());
+    let init_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         init_lines,
         vec![
@@ -2745,10 +2746,10 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
             prewrite: None,
         },
     }];
-    let settled_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply3 = accepted_v4(&mut engine, &r3);
-        assert_eq!(reply3.operation_settled.len(), 1);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply3 = accepted_v4_with_sink(&mut engine, &r3, &mut sink);
+    assert_eq!(reply3.operation_settled.len(), 1);
+    let settled_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         settled_lines,
         vec![
@@ -2758,10 +2759,10 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
     );
 
     // 3. Cached duplicate of r3 -> dup=true and state=retained (never new).
-    let dup_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let (outcome, _) = engine.handle_report(&r3, &[]);
-        assert!(matches!(outcome, V4RunOutcome::Duplicate(_)));
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let (outcome, _) = engine.handle_report_with_diagnostics(&r3, &[], &mut sink);
+    assert!(matches!(outcome, V4RunOutcome::Duplicate(_)));
+    let dup_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         dup_lines,
         vec![
@@ -2803,10 +2804,10 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
         )),
         float_rect: None,
     }));
-    let pending_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply5 = accepted_v4(&mut engine, &r5);
-        assert_eq!(reply5.operation_settled.len(), 1);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply5 = accepted_v4_with_sink(&mut engine, &r5, &mut sink);
+    assert_eq!(reply5.operation_settled.len(), 1);
+    let pending_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         pending_lines,
         vec![
@@ -2837,10 +2838,10 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
             prewrite: None,
         },
     }];
-    let replaced_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply6 = accepted_v4(&mut engine, &r6);
-        assert_eq!(reply6.operation_settled[0].operation_id, "op-5");
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply6 = accepted_v4_with_sink(&mut engine, &r6, &mut sink);
+    assert_eq!(reply6.operation_settled[0].operation_id, "op-5");
+    let replaced_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         replaced_lines,
         vec![
@@ -2851,55 +2852,53 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
 
     // 6. Late trace toggle: settle win-b (op-7) with trace disabled -> zero lines,
     //    then publish seq 9 with trace enabled -> win-b is state=retained (not new).
-    let disabled_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        crate::world_engine::with_focus_trace_disabled(|| {
-            let mut r7 = report_v4(
-                7,
-                screens.clone(),
-                vec![win_a_floated.clone(), win_b.clone()],
-                "win-b",
-                ingress_v4("win-b"),
-            );
-            r7.command_seq = Some(7);
-            r7.command = Some(WorldCommand::Operation(CoreCommand::ToggleFloat {
-                window: crate::directional::WindowSubject::Window(crate::directional::WindowId(
-                    "win-b".to_owned(),
-                )),
-                float_rect: None,
-            }));
-            let reply7 = accepted_v4(&mut engine, &r7);
-            let target_b = reply7
-                .windows
-                .iter()
-                .find(|w| w.lifetime.0 == "win-b")
-                .and_then(|w| w.effective_frame)
-                .expect("win-b float target");
+    let mut sink = crate::world_diagnostics::VecSink::new(false);
+    let mut r7 = report_v4(
+        7,
+        screens.clone(),
+        vec![win_a_floated.clone(), win_b.clone()],
+        "win-b",
+        ingress_v4("win-b"),
+    );
+    r7.command_seq = Some(7);
+    r7.command = Some(WorldCommand::Operation(CoreCommand::ToggleFloat {
+        window: crate::directional::WindowSubject::Window(crate::directional::WindowId(
+            "win-b".to_owned(),
+        )),
+        float_rect: None,
+    }));
+    let reply7 = accepted_v4_with_sink(&mut engine, &r7, &mut sink);
+    let target_b = reply7
+        .windows
+        .iter()
+        .find(|w| w.lifetime.0 == "win-b")
+        .and_then(|w| w.effective_frame)
+        .expect("win-b float target");
 
-            let mut r8 = report_v4(
-                8,
-                screens.clone(),
-                vec![win_a_floated.clone(), win_b.clone()],
-                "win-b",
-                ingress_v4("win-b"),
-            );
-            r8.windows[1].rect = Some(target_b);
-            r8.frames = vec![FrameAttempt {
-                window: WindowId("win-b".to_owned()),
-                target: target_b,
-                disposition: FrameSetter::Accepted,
-                readback: Some(target_b),
-                dpi_before: None,
-                dpi_after: None,
-                attempt_id: 3,
-                attempt_ms: Some(7),
-                purpose: crate::world_report::FramePurpose::FloatPlacement {
-                    operation_id: "op-7".to_owned(),
-                    prewrite: None,
-                },
-            }];
-            let _ = accepted_v4(&mut engine, &r8);
-        });
-    });
+    let mut r8 = report_v4(
+        8,
+        screens.clone(),
+        vec![win_a_floated.clone(), win_b.clone()],
+        "win-b",
+        ingress_v4("win-b"),
+    );
+    r8.windows[1].rect = Some(target_b);
+    r8.frames = vec![FrameAttempt {
+        window: WindowId("win-b".to_owned()),
+        target: target_b,
+        disposition: FrameSetter::Accepted,
+        readback: Some(target_b),
+        dpi_before: None,
+        dpi_after: None,
+        attempt_id: 3,
+        attempt_ms: Some(7),
+        purpose: crate::world_report::FramePurpose::FloatPlacement {
+            operation_id: "op-7".to_owned(),
+            prewrite: None,
+        },
+    }];
+    let _ = accepted_v4_with_sink(&mut engine, &r8, &mut sink);
+    let disabled_lines = sink.fields();
     assert!(disabled_lines.is_empty());
 
     // 7. Q2 disappearance: close win-a -> win-a dropped, win-b retained.
@@ -2911,14 +2910,15 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
         ingress_v4("win-b"),
     );
     r9.closed = vec![WindowId("win-a".to_owned())];
-    let q2_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply9 = accepted_v4(&mut engine, &r9);
-        assert_eq!(reply9.operation_settled.len(), 1);
-        assert_eq!(reply9.operation_settled[0].window.0, "win-b");
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply9 = accepted_v4_with_sink(&mut engine, &r9, &mut sink);
+    assert_eq!(reply9.operation_settled.len(), 1);
+    assert_eq!(reply9.operation_settled[0].window.0, "win-b");
+    let q2_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         q2_lines,
         vec![
+            "omnitiler:core:trace ev=operation-settled-dropped gen=gen-1 req=req-9 rev=9 obs=9 win=win-a kind=float op=op-5 outcome=float-frame-proven cause=-",
             "omnitiler:core:trace ev=settlement-published gen=gen-1 req=req-9 rev=9 obs=9 ready=true dup=false ops=1 switches=0 gesture=none",
             "omnitiler:core:trace ev=settlement-operation gen=gen-1 req=req-9 rev=9 obs=9 key=win-b:float owner=win-b kind=float op=op-7 outcome=float-frame-proven cause=- state=retained pending=-",
         ]
@@ -2929,20 +2929,20 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
     let mut boot_engine = WorldEngine::new_test_bound("gen-2", "adapter-1").expect("gen-2");
     // Clear initial settings by constructing via new_with_generation? Wait:
     // new_test_bound sets ready=false until initial settings are accepted!
-    let boot_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let mut r_boot = report_v4(
-            1,
-            screens.clone(),
-            vec![win_b.clone()],
-            "win-b",
-            ingress_v4("win-b"),
-        );
-        r_boot.core_generation = "gen-2".to_owned();
-        r_boot.inventory_complete = false;
-        let reply_boot = accepted_v4(&mut boot_engine, &r_boot);
-        assert!(!reply_boot.ready);
-        assert!(reply_boot.operation_settled.is_empty());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let mut r_boot = report_v4(
+        1,
+        screens.clone(),
+        vec![win_b.clone()],
+        "win-b",
+        ingress_v4("win-b"),
+    );
+    r_boot.core_generation = "gen-2".to_owned();
+    r_boot.inventory_complete = false;
+    let reply_boot = accepted_v4_with_sink(&mut boot_engine, &r_boot, &mut sink);
+    assert!(!reply_boot.ready);
+    assert!(reply_boot.operation_settled.is_empty());
+    let boot_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         boot_lines,
         vec![
@@ -3004,11 +3004,11 @@ fn published_settlement_trace_operation_q1_q2_duplicate_late_toggle_and_reset() 
         post: Some(false),
         attempt_ms: 7,
     }];
-    let clear_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply_clear = accepted_v4(&mut clear_engine, &r_clear_proof);
-        assert_eq!(reply_clear.operation_settled.len(), 1);
-        assert_eq!(reply_clear.operation_settled[0].kind, OperationKind::Clear);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply_clear = accepted_v4_with_sink(&mut clear_engine, &r_clear_proof, &mut sink);
+    assert_eq!(reply_clear.operation_settled.len(), 1);
+    assert_eq!(reply_clear.operation_settled[0].kind, OperationKind::Clear);
+    let clear_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         clear_lines,
         vec![
@@ -3164,10 +3164,10 @@ fn published_settlement_trace_switch_q1_lifecycle_genuine() {
         }],
         attempt_ms: 5,
     }];
-    let settled_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply4 = accepted_v4(&mut engine, &r4);
-        assert_eq!(reply4.switch_settled.len(), 1);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply4 = accepted_v4_with_sink(&mut engine, &r4, &mut sink);
+    assert_eq!(reply4.switch_settled.len(), 1);
+    let settled_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         settled_lines,
         vec![
@@ -3189,10 +3189,9 @@ fn published_settlement_trace_switch_q1_lifecycle_genuine() {
         output: OutputId("out-a".to_owned()),
         workspace: crate::directional::WorkspaceId(home),
     });
-    let mut grant5_opt = None;
-    let pending_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        grant5_opt = Some(accepted_v4(&mut engine, &r5));
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let grant5 = accepted_v4_with_sink(&mut engine, &r5, &mut sink);
+    let pending_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         pending_lines,
         vec![
@@ -3202,7 +3201,6 @@ fn published_settlement_trace_switch_q1_lifecycle_genuine() {
     );
 
     // 4. Settle successor op-5 -> replaced with op=op-5 state=new pending=-.
-    let grant5 = grant5_opt.expect("grant5");
     let rev5 = grant5.state_revision;
     let eff5 = grant5.focus_request.clone().expect("focus request 5");
     let frame_a = grant5
@@ -3256,10 +3254,10 @@ fn published_settlement_trace_switch_q1_lifecycle_genuine() {
         }],
         attempt_ms: 5,
     }];
-    let replaced_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply6 = accepted_v4(&mut engine, &r6);
-        assert_eq!(reply6.switch_settled[0].operation_id, "op-5");
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply6 = accepted_v4_with_sink(&mut engine, &r6, &mut sink);
+    assert_eq!(reply6.switch_settled[0].operation_id, "op-5");
+    let replaced_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         replaced_lines,
         vec![
@@ -3301,10 +3299,10 @@ fn published_settlement_trace_bounded_failed_rendering_synthetic() {
     );
 
     let r2 = report_v4(2, screens, windows.clone(), "win-a", ingress_v4("win-a"));
-    let lines_r2 = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply2 = accepted_v4(&mut engine, &r2);
-        assert_eq!(reply2.switch_settled.len(), 1);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply2 = accepted_v4_with_sink(&mut engine, &r2, &mut sink);
+    assert_eq!(reply2.switch_settled.len(), 1);
+    let lines_r2 = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         lines_r2,
         vec![
@@ -3320,10 +3318,14 @@ fn published_settlement_trace_bounded_failed_rendering_synthetic() {
         "win-a",
         ingress_v4("win-a"),
     );
-    let drop_lines = crate::world_engine::with_focus_trace_capture(|| {
-        let reply3 = accepted_v4(&mut engine, &r3);
-        assert!(reply3.switch_settled.is_empty());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply3 = accepted_v4_with_sink(&mut engine, &r3, &mut sink);
+    assert!(reply3.switch_settled.is_empty());
+    let drop_lines: Vec<String> = sink
+        .fields()
+        .into_iter()
+        .filter(|l| l.contains("ev=switch-settled-dropped"))
+        .collect();
     assert_eq!(
         drop_lines,
         vec![
@@ -3393,16 +3395,16 @@ fn published_settlement_trace_gesture_lifecycle_and_rejected_candidate() {
         esc: false,
         modal_move: false,
     });
-    let g1_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply3 = accepted_v4(&mut engine, &r3);
-        assert_eq!(
-            reply3.gesture_settled,
-            Some(GestureSettled {
-                id: 10,
-                committed: false,
-            })
-        );
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply3 = accepted_v4_with_sink(&mut engine, &r3, &mut sink);
+    assert_eq!(
+        reply3.gesture_settled,
+        Some(GestureSettled {
+            id: 10,
+            committed: false,
+        })
+    );
+    let g1_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         g1_lines,
         vec![
@@ -3431,9 +3433,9 @@ fn published_settlement_trace_gesture_lifecycle_and_rejected_candidate() {
         esc: false,
         modal_move: false,
     });
-    let g2_pending_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let _ = accepted_v4(&mut engine, &r4);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let _ = accepted_v4_with_sink(&mut engine, &r4, &mut sink);
+    let g2_pending_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         g2_pending_lines,
         vec![
@@ -3461,16 +3463,16 @@ fn published_settlement_trace_gesture_lifecycle_and_rejected_candidate() {
         esc: false,
         modal_move: false,
     });
-    let g2_settled_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let reply4b = accepted_v4(&mut engine, &r4b);
-        assert_eq!(
-            reply4b.gesture_settled,
-            Some(GestureSettled {
-                id: 11,
-                committed: false,
-            })
-        );
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply4b = accepted_v4_with_sink(&mut engine, &r4b, &mut sink);
+    assert_eq!(
+        reply4b.gesture_settled,
+        Some(GestureSettled {
+            id: 11,
+            committed: false,
+        })
+    );
+    let g2_settled_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert_eq!(
         g2_settled_lines,
         vec![
@@ -3487,11 +3489,17 @@ fn published_settlement_trace_gesture_lifecycle_and_rejected_candidate() {
     }];
     let staged = engine.clone();
     let r5 = report_v4(6, screens, windows, "win-a", ingress_v4("win-a"));
-    let rejected_lines = crate::world_engine::with_settlement_trace_capture(|| {
-        let outcome =
-            engine.finalize_v4_candidate(staged.world, &r5, 0, forged, &mut Default::default());
-        assert!(matches!(outcome, V4RunOutcome::Rejected { .. }));
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let outcome = engine.finalize_v4_candidate_with_diagnostics(
+        staged.world,
+        &r5,
+        0,
+        forged,
+        &mut Default::default(),
+        &mut sink,
+    );
+    assert!(matches!(outcome, V4RunOutcome::Rejected { .. }));
+    let rejected_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::SettlementTrace);
     assert!(rejected_lines.is_empty());
 }
 
@@ -3514,18 +3522,19 @@ fn retained_state_and_pending_op_trace_exposes_unspent_ownership_and_pending_tot
     win_a.below = Some(false);
 
     // 1. Initial floating admission retains `above` binding (spent=false, pending=false).
-    let lines1 = crate::world_engine::with_retained_state_trace_capture(|| {
-        let _ = accepted_v4(
-            &mut engine,
-            &report_v4(
-                1,
-                screens.clone(),
-                vec![win_a.clone()],
-                "win-a",
-                ingress_v4("win-a"),
-            ),
-        );
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let _ = accepted_v4_with_sink(
+        &mut engine,
+        &report_v4(
+            1,
+            screens.clone(),
+            vec![win_a.clone()],
+            "win-a",
+            ingress_v4("win-a"),
+        ),
+        &mut sink,
+    );
+    let lines1 = sink.lines(crate::world_diagnostics::DiagnosticKind::RetainedStateTrace);
     assert!(
         lines1.iter().any(|l| l.starts_with(
             "omnitiler:core:trace ev=settlement-pending gen=gen-1 req=req-1 rev=1 obs=1 ready=true dup=false pendingFloats=0 pendingClears=0 pendingBornClears=0 pendingTransfers=0 pendingCreations=0 retainedStates=1"
@@ -3542,18 +3551,19 @@ fn retained_state_and_pending_op_trace_exposes_unspent_ownership_and_pending_tot
     // 2. Raw above=true without correlated attempt keeps spent=false, pending=false (not settled).
     let mut preowned = win_a.clone();
     preowned.above = Some(true);
-    let lines2 = crate::world_engine::with_retained_state_trace_capture(|| {
-        let _ = accepted_v4(
-            &mut engine,
-            &report_v4(
-                2,
-                screens.clone(),
-                vec![preowned],
-                "win-a",
-                ingress_v4("win-a"),
-            ),
-        );
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let _ = accepted_v4_with_sink(
+        &mut engine,
+        &report_v4(
+            2,
+            screens.clone(),
+            vec![preowned],
+            "win-a",
+            ingress_v4("win-a"),
+        ),
+        &mut sink,
+    );
+    let lines2 = sink.lines(crate::world_diagnostics::DiagnosticKind::RetainedStateTrace);
     assert!(
         lines2.iter().any(|l| l.contains("ev=retained-state") && l.contains("win=win-a prop=above targetRev=1 targetVal=true spent=false pending=false disposition=unattempted latched=0")),
         "raw above=true alone must still trace spent=false pending=false, got {lines2:?}"
@@ -3570,10 +3580,10 @@ fn retained_state_and_pending_op_trace_exposes_unspent_ownership_and_pending_tot
         )),
         float_rect: None,
     }));
-    let lines3 = crate::world_engine::with_retained_state_trace_capture(|| {
-        let reply3 = accepted_v4(&mut engine, &r3);
-        assert!(reply3.operation_settled.is_empty());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply3 = accepted_v4_with_sink(&mut engine, &r3, &mut sink);
+    assert!(reply3.operation_settled.is_empty());
+    let lines3 = sink.lines(crate::world_diagnostics::DiagnosticKind::RetainedStateTrace);
     assert!(
         lines3
             .iter()
@@ -3669,21 +3679,28 @@ fn q2_dropped_trace_rejects_outbound_gate_preserves_same_obs_and_dedups() {
     );
     r4_rej.closed = vec![WindowId("win-a".to_owned())];
     let mut scratch = crate::world_transaction::TransactionScratch::default();
-    let rej_drops = crate::world_engine::with_focus_trace_capture(|| {
-        let mut forged = staged.tx(|tx| {
-            let reply = tx.publish_v4(envelope(4), None, Vec::new(), &BTreeSet::new());
-            scratch = std::mem::take(&mut tx.scratch);
-            reply
-        });
-        assert!(forged.operation_settled.is_empty());
-        assert_eq!(scratch.staged_dropped_operations.len(), 1);
-        forged.intent_desired = vec![crate::world_report::IntentDesire {
-            win: WindowId("bad id".to_owned()),
-            data: None,
-        }];
-        let outcome = engine.finalize_v4_candidate(staged.world, &r4_rej, 0, forged, &mut scratch);
-        assert!(matches!(outcome, V4RunOutcome::Rejected { .. }));
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let mut forged = staged.tx_with_diagnostics(&mut sink, |tx| {
+        let reply = tx.publish_v4(envelope(4), None, Vec::new(), &BTreeSet::new());
+        scratch = std::mem::take(&mut tx.scratch);
+        reply
     });
+    assert!(forged.operation_settled.is_empty());
+    assert_eq!(scratch.staged_dropped_operations.len(), 1);
+    forged.intent_desired = vec![crate::world_report::IntentDesire {
+        win: WindowId("bad id".to_owned()),
+        data: None,
+    }];
+    let outcome = engine.finalize_v4_candidate_with_diagnostics(
+        staged.world,
+        &r4_rej,
+        0,
+        forged,
+        &mut scratch,
+        &mut sink,
+    );
+    assert!(matches!(outcome, V4RunOutcome::Rejected { .. }));
+    let rej_drops = sink.fields();
     assert!(
         rej_drops.is_empty(),
         "rejected candidate must emit no drop trace: {rej_drops:?}"
@@ -3704,10 +3721,10 @@ fn q2_dropped_trace_rejects_outbound_gate_preserves_same_obs_and_dedups() {
         ingress_v4("win-a"),
     );
     r4_keep.request_id = "req-4-keep".to_owned();
-    let keep_drops = crate::world_engine::with_focus_trace_capture(|| {
-        let reply_keep = accepted_v4(&mut engine, &r4_keep);
-        assert_eq!(reply_keep.operation_settled.len(), 1);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply_keep = accepted_v4_with_sink(&mut engine, &r4_keep, &mut sink);
+    assert_eq!(reply_keep.operation_settled.len(), 1);
+    let keep_drops = sink.fields();
     assert!(
         keep_drops
             .iter()
@@ -3720,21 +3737,21 @@ fn q2_dropped_trace_rejects_outbound_gate_preserves_same_obs_and_dedups() {
     let mut r5_drop = report_v4(5, screens, vec![win_b], "win-b", ingress_v4("win-b"));
     r5_drop.request_id = "req-5-drop".to_owned();
     r5_drop.closed = vec![WindowId("win-a".to_owned())];
-    let mut drop_scratch = None;
-    let dep_drops: Vec<String> = crate::world_engine::with_focus_trace_capture(|| {
-        let (outcome, _, scratch) = engine.handle_report_with_scratch(&r5_drop, &[]);
-        let reply_drop = match outcome {
-            V4RunOutcome::Accepted(reply) => reply,
-            other => panic!("accepted report expected, got {other:?}"),
-        };
-        assert!(reply_drop.operation_settled.is_empty());
-        drop_scratch = Some(scratch);
-    })
-    .into_iter()
-    .filter(|l| {
-        l.contains("ev=operation-settled-dropped") || l.contains("ev=switch-settled-dropped")
-    })
-    .collect();
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let (outcome, _, scratch) =
+        engine.handle_report_with_scratch_with_diagnostics(&r5_drop, &[], &mut sink);
+    let reply_drop = match outcome {
+        V4RunOutcome::Accepted(reply) => reply,
+        other => panic!("accepted report expected, got {other:?}"),
+    };
+    assert!(reply_drop.operation_settled.is_empty());
+    let dep_drops: Vec<String> = sink
+        .fields()
+        .into_iter()
+        .filter(|l| {
+            l.contains("ev=operation-settled-dropped") || l.contains("ev=switch-settled-dropped")
+        })
+        .collect();
     assert_eq!(
         dep_drops,
         vec![
@@ -3742,17 +3759,18 @@ fn q2_dropped_trace_rejects_outbound_gate_preserves_same_obs_and_dedups() {
         ]
     );
     assert!(
-        drop_scratch
-            .expect("accepted report scratch")
-            .staged_dropped_operations
-            .is_empty(),
+        scratch.staged_dropped_operations.is_empty(),
         "accepted finalization clears emitted drops"
     );
 
-    let dup_drops = crate::world_engine::with_focus_trace_capture(|| {
-        let (outcome, _) = engine.handle_report(&r5_drop, &[]);
-        assert!(matches!(outcome, V4RunOutcome::Duplicate(_)));
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let (outcome, _) = engine.handle_report_with_diagnostics(&r5_drop, &[], &mut sink);
+    assert!(matches!(outcome, V4RunOutcome::Duplicate(_)));
+    let dup_drops: Vec<String> = sink
+        .fields()
+        .into_iter()
+        .filter(|l| l.contains("settled-dropped"))
+        .collect();
     assert!(
         dup_drops.is_empty(),
         "cached Duplicate must emit no Q2 removal: {dup_drops:?}"
@@ -3777,10 +3795,10 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
     let mut boot = report_v4(1, screens.clone(), Vec::new(), "", ingress_v4(""));
     boot.inventory_complete = false;
     boot.screens[0].complete = false;
-    let boot_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let (outcome, _) = engine.handle_report(&boot, &[]);
-        assert!(matches!(outcome, V4RunOutcome::Accepted(ref r) if !r.ready));
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let (outcome, _) = engine.handle_report_with_diagnostics(&boot, &[], &mut sink);
+    assert!(matches!(outcome, V4RunOutcome::Accepted(ref r) if !r.ready));
+    let boot_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         boot_lines,
         vec![
@@ -3796,19 +3814,16 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
         "win-a",
         ingress_v4("win-a"),
     );
-    let mut reply2_opt = None;
-    let init_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let reply = accepted_v4(&mut engine, &r2);
-        assert!(reply.drag_preview.is_none());
-        reply2_opt = Some(reply);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply2 = accepted_v4_with_sink(&mut engine, &r2, &mut sink);
+    assert!(reply2.drag_preview.is_none());
+    let init_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         init_lines,
         vec![
             "omnitiler:core:trace ev=drag-preview gen=gen-1 req=req-2 rev=1 obs=2 ready=true dup=false preview=none id=- domainOut=- suspendedOut=- reason=no-session"
         ]
     );
-    let reply2 = reply2_opt.expect("reply2");
     for w in &reply2.windows {
         if let Some(target_rect) = w.effective_frame {
             if w.lifetime.0 == "win-a" {
@@ -3867,10 +3882,10 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
     );
     r3.gesture_barrier = true;
     r3.gesture = Some(make_ingress(7, GesturePhase::Started, Some((20, 20))));
-    let bind_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let reply = accepted_v4(&mut engine, &r3);
-        assert!(reply.drag_preview.is_none());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_v4_with_sink(&mut engine, &r3, &mut sink);
+    assert!(reply.drag_preview.is_none());
+    let bind_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         bind_lines,
         vec![
@@ -3888,10 +3903,10 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
     );
     r4.gesture_barrier = true;
     r4.gesture = Some(make_ingress(7, GesturePhase::Updated, Some((20, 20))));
-    let zero_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let reply = accepted_v4(&mut engine, &r4);
-        assert!(reply.drag_preview.is_none());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_v4_with_sink(&mut engine, &r4, &mut sink);
+    assert!(reply.drag_preview.is_none());
+    let zero_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         zero_lines,
         vec![
@@ -3909,10 +3924,11 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
     );
     r5.gesture_barrier = true;
     r5.gesture = Some(make_ingress(7, GesturePhase::Updated, Some((600, 300))));
-    let zero_or_refused_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let reply = accepted_v4(&mut engine, &r5);
-        assert!(reply.drag_preview.is_none());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_v4_with_sink(&mut engine, &r5, &mut sink);
+    assert!(reply.drag_preview.is_none());
+    let zero_or_refused_lines =
+        sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         zero_or_refused_lines,
         vec![
@@ -3931,11 +3947,10 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
     r6.gesture_barrier = true;
     r6.cursor = Some((20, 300));
     r6.gesture = Some(make_ingress(7, GesturePhase::Updated, Some((20, 300))));
-    let mut r6_preview = None;
-    let preview_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let reply = accepted_v4(&mut engine, &r6);
-        r6_preview = reply.drag_preview.as_ref().map(|p| p.id);
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_v4_with_sink(&mut engine, &r6, &mut sink);
+    let r6_preview = reply.drag_preview.as_ref().map(|p| p.id);
+    let preview_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         preview_lines,
         vec![
@@ -3952,10 +3967,10 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
         "win-a",
         ingress_v4("win-a"),
     );
-    let omitted_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let reply = accepted_v4(&mut engine, &r7);
-        assert_eq!(reply.drag_preview.as_ref().map(|p| p.id), Some(7));
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_v4_with_sink(&mut engine, &r7, &mut sink);
+    assert_eq!(reply.drag_preview.as_ref().map(|p| p.id), Some(7));
+    let omitted_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         omitted_lines,
         vec![
@@ -3964,10 +3979,10 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
     );
 
     // 8. Duplicate replay of r7 -> dup=true reason=duplicate.
-    let dup_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let (outcome, _) = engine.handle_report(&r7, &[]);
-        assert!(matches!(outcome, V4RunOutcome::Duplicate(_)));
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let (outcome, _) = engine.handle_report_with_diagnostics(&r7, &[], &mut sink);
+    assert!(matches!(outcome, V4RunOutcome::Duplicate(_)));
+    let dup_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         dup_lines,
         vec![
@@ -3985,10 +4000,10 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
         "win-a",
         ingress_v4("win-a"),
     );
-    let prune_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let reply = accepted_v4(&mut engine, &r8);
-        assert!(reply.drag_preview.is_none());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_v4_with_sink(&mut engine, &r8, &mut sink);
+    assert!(reply.drag_preview.is_none());
+    let prune_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         prune_lines,
         vec![
@@ -4005,10 +4020,10 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
         ingress_v4("win-a"),
     );
     r9.gesture = Some(make_ingress(7, GesturePhase::Cancelled, None));
-    let cancel_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        let reply = accepted_v4(&mut engine, &r9);
-        assert!(reply.drag_preview.is_none());
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let reply = accepted_v4_with_sink(&mut engine, &r9, &mut sink);
+    assert!(reply.drag_preview.is_none());
+    let cancel_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert_eq!(
         cancel_lines,
         vec![
@@ -4018,12 +4033,9 @@ fn drag_preview_trace_emits_correlated_branch_reasons_and_is_gated() {
 
     // 11. Trace disabled -> zero emissions.
     let r10 = report_v4(11, screens, windows, "win-a", ingress_v4("win-a"));
-    let disabled_lines = crate::world_engine::with_drag_preview_trace_capture(|| {
-        crate::world_engine::with_focus_trace_disabled(|| {
-            assert!(!crate::world_engine::core_trace_enabled());
-            let _ = accepted_v4(&mut engine, &r10);
-        });
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(false);
+    let _ = accepted_v4_with_sink(&mut engine, &r10, &mut sink);
+    let disabled_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::DragPreviewTrace);
     assert!(disabled_lines.is_empty());
 }
 

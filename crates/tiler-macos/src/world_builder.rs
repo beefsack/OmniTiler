@@ -2694,12 +2694,10 @@ mod tests {
     }
 
     /// Direct-target focus seam proof (option B): the public direct-target
-    /// command is `WorldCommand::Focus { window, direction }`
+    /// command is `WorldCommand::Focus { window }`
     /// (`crates/tiler-core/src/world_commands.rs:69-99` checks the window
-    /// is known then mints `explicit_focus` targeting that same window;
-    /// `WorldCommand::Operation(CoreCommand::Focus { .. })` with a local
-    /// route is the sibling ticket accepted by `dispatch_focus_effects` in
-    /// `crates/tiler-macos/src/world_dispatch.rs:1377-1380`). Targeting the
+    /// is known then mints `explicit_focus` targeting that same window).
+    /// Targeting the
     /// minimized-reported hidden lifetime must refuse `focus-unknown` with
     /// no focus effect, and the minimized hold survives. The refusal rides
     /// either the top-level `Rejected` outcome (no revision) or, on an
@@ -2783,10 +2781,6 @@ mod tests {
         input.command_seq = Some(3);
         input.command = Some(WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(WindowId("1001_7".to_owned())),
-            // v4 direct-target focus names the window with no direction;
-            // a directional command is `FocusDirectional` and is invalid
-            // here (`world_report_v4_checks::valid_command_v4`).
-            direction: None,
         });
         let report = build_report(&mut input);
         assert!(validate_report_v4_reason(&report).is_none());
@@ -3047,8 +3041,6 @@ mod tests {
                 window: tiler_core::directional::WindowSubject::Window(WindowId(
                     "1001_7".to_owned(),
                 )),
-                // Direct-target focus is directionless in v4.
-                direction: None,
             });
             let raw = realistic_raw_for(&hidden_members);
             input.raw = &raw;

@@ -674,9 +674,10 @@ function makeFake(opts) {
         return { status: 0, stdout: lines.join("\n") + (lines.length ? "\n" : ""), stderr: "" };
       }
     }
-    // Planner log boundary (read-only): readlink resolves the fixed core
-    // stderr log, stat sizes it, tail reads new bytes. Faults model
-    // unreadable logs.
+    // Planner log boundary (read-only): readlink resolves the fixed
+    // stderr log whose directory holds broker.log; stat reports the
+    // broker.log sibling's dev/inode/size identity, tail reads new
+    // bytes. Faults model unreadable logs and rotation (inode change).
     if (argv[0] === "readlink") {
       const rf = (F.fail && F.fail.resizeFault) || null;
       if (rf === "logReadlinkFail") { return { status: 1, stdout: "", stderr: "no such file" }; }
@@ -685,11 +686,11 @@ function makeFake(opts) {
     }
     if (argv[0] === "stat") {
       if ((F.fail && F.fail.resizeFault) === "logStatFail") { return { status: 1, stdout: "", stderr: "boom" }; }
-      if (argv[argv.length - 1] !== F.plannerLogPath) { return { status: 1, stdout: "", stderr: "no such file" }; }
-      return { status: 0, stdout: String(F.plannerLog.length) + "\n", stderr: "" };
+      if (argv[argv.length - 1] !== F.brokerLogPath) { return { status: 1, stdout: "", stderr: "no such file" }; }
+      return { status: 0, stdout: F.logDev + " " + F.logIno + " " + String(F.plannerLog.length) + "\n", stderr: "" };
     }
     if (argv[0] === "tail") {
-      if (argv[argv.length - 1] !== F.plannerLogPath) { return { status: 1, stdout: "", stderr: "no such file" }; }
+      if (argv[argv.length - 1] !== F.brokerLogPath) { return { status: 1, stdout: "", stderr: "no such file" }; }
       const cArg = argv.filter((a) => a.indexOf("+") === 0)[0] || "+1";
       const off = Number(cArg.slice(1)) - 1;
       return { status: 0, stdout: F.plannerLog.slice(off), stderr: "" };
@@ -932,6 +933,11 @@ function makeFake(opts) {
         if (rf === "step1SpuriousRefusal") {
           F.plannerLog += F.makeRefusalLine({ dir: "left", mode: "outwards", internal: "unchanged", wire: "operation-refused", rowsTotal: "2", rowsShown: "2" }) + "\n";
         }
+        if (rf === "step1Rotated") {
+          // broker.log rotation mid-step: fresh generation, new inode.
+          F.logIno = String(Number(F.logIno) + 1);
+          F.plannerLog = "";
+        }
       } else if (kind === "resizeRight" && !F.closedB) {
         // Step 2: outer edge, no neighbour: refused, frames stay at step 1.
         if (rf !== "step2NoRefusal") {
@@ -1075,16 +1081,25 @@ function makeFake(opts) {
   // boundary (readlink/stat/tail), refusal lines, and the 12px boundary
   // move. Faults via F.fail.resizeFault target one oracle each.
   F.plannerLogPath = "/home/tester/.local/state/omnitiler/logs/planner-stderr.log";
+  F.brokerLogPath = "/home/tester/.local/state/omnitiler/logs/broker.log";
+  F.logDev = "64800";
+  F.logIno = "777001";
   F.plannerLog = "";
   F.resized12 = false;
   F.resizeStarted = false;
-  F.makeRefusalLine = (o) => (
-    "omnitiler:resize-refused req=r1 reqseq=1 obsseq=2 cmdseq=3 op=resize subject=" +
-    (o.subject || BARE(UUID_B)) + " dir=" + o.dir + " mode=" + o.mode + " press=" + (o.press || "0") +
-    " internal=" + o.internal + " wire=" + o.wire + " focused=f1 homing=out-1/ws-1 focus=f1 tree=root" +
-    " subjgeom=948,0,972x1080 subjhints=- rowsTotal=" + o.rowsTotal + " rowsShown=" + o.rowsShown +
-    " rows=[a@0,0,948x1080/- b@948,0,972x1080/-]"
-  );
+  F.makeRefusalLine = (o) => {
+    const raw =
+      "omnitiler:resize-refused req=r1 reqseq=1 obsseq=2 cmdseq=3 op=resize subject=" +
+      (o.subject || BARE(UUID_B)) + " dir=" + o.dir + " mode=" + o.mode + " press=" + (o.press || "0") +
+      " internal=" + o.internal + " wire=" + o.wire + " focused=f1 homing=out-1/ws-1 focus=f1 tree=root" +
+      " subjgeom=948,0,972x1080 subjhints=- rowsTotal=" + o.rowsTotal + " rowsShown=" + o.rowsShown +
+      " rows=[a@0,0,948x1080/- b@948,0,972x1080/-]";
+    // Mirror tiler-log escaping: bytes outside printable ASCII plus
+    // space, `%`, `|`, `=` become uppercase %HH in the payload value.
+    const esc = (s) => s.replace(/[^\x21-\x7e]|[%|=]/g,
+      (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
+    return "2026-01-01T00:00:00.000Z | WARN  | core | resize-refused | payload=" + esc(raw);
+  };
   // KGlobalAccel holder model: the real captured component roster is replayed
   // verbatim; kwin rows carry the two wanted workspace actions with the live
   // observed actives (Meta+1, Meta+3 for the default two-desktop fake),
@@ -1939,16 +1954,25 @@ test("RR-BUILDER: resize chord keycodes and exact argv", () => {
     ["ydotool", "key", "125:1", "56:1", "106:1", "106:0", "56:0", "125:0"]);
 });
 
-test("RR-TOKENS: refusal token parser keeps only the bounded vocabulary", () => {
-  const line = "omnitiler:resize-refused req=r1 reqseq=1 obsseq=2 cmdseq=3 op=resize subject=deadbeef " +
-    "dir=right mode=outwards press=0 internal=unchanged wire=operation-refused focused=f1 homing=o/w " +
-    "focus=f1 tree=root subjgeom=1,2,3x4 subjhints=- rowsTotal=2 rowsShown=2 rows=[a b]";
+test("RR-TOKENS: refusal token parser decodes broker payload, keeps bounded vocabulary", () => {
+  const line = "2026-01-01T00:00:00.000Z | WARN  | core | resize-refused | payload=" +
+    "omnitiler:resize-refused%20req%3Dr1%20reqseq%3D1%20obsseq%3D2%20cmdseq%3D3%20op%3Dresize%20subject%3Ddeadbeef%20" +
+    "dir%3Dright%20mode%3Doutwards%20press%3D0%20internal%3Dunchanged%20wire%3Doperation-refused%20focused%3Df1%20homing%3Do/w%20" +
+    "focus%3Df1%20tree%3Droot%20subjgeom%3D1,2,3x4%20subjhints%3D-%20rowsTotal%3D2%20rowsShown%3D2%20rows%3D[a%20b]";
   const tok = parseResizeRefusalTokens(line);
   assert.deepEqual(tok, {
     internal: "unchanged", wire: "operation-refused", dir: "right", mode: "outwards",
     press: "0", rowsTotal: "2", rowsShown: "2", tree: "root", subject: "deadbeef",
   });
+  // One UTF-8 decode pass: %C3%A9 is one é code point, not two bytes.
+  assert.equal(parseResizeRefusalTokens(
+    "2026-01-01T00:00:00.000Z | WARN  | core | resize-refused | payload=omnitiler%3Aresize-refused%20tree%3Dcaf%C3%A9"
+  ).tree, "café");
+  // No payload / non-refusal payload: no tokens, never a raw-line guess.
   assert.equal(parseResizeRefusalTokens("no refusal here").internal, undefined);
+  assert.equal(parseResizeRefusalTokens(
+    "2026-01-01T00:00:00.000Z | DEBUG | core | world-call | payload=omnitiler%3Acore%3Atrace%20ev%3Dsettlement"
+  ).internal, undefined);
 });
 
 test("RR-PASS: grow/refuse/close/refuse journey passes with exact events and checks", async () => {
@@ -2001,7 +2025,7 @@ test("RR-PASS: grow/refuse/close/refuse journey passes with exact events and che
   // The log path and whole refusal lines are never recorded; no leakage.
   const blob = J(res) +
     [...f.files.values()].map((x) => String(x.data)).join("\n");
-  assert.ok(!blob.includes("/omnitiler/logs/planner-stderr.log"), "planner log path recorded");
+  assert.ok(!blob.includes("/omnitiler/logs/broker.log"), "planner log path recorded");
   assert.ok(!blob.includes("omnitiler:resize-refused"), "refusal line recorded");
   assert.ok(!blob.includes(FIX_NONCE), "fixture nonce leaked");
   assert.ok(!/helper-[0-9a-f]{32}/.test(J(res)), "helper nonce leaked into evidence");
@@ -2015,6 +2039,7 @@ test("RR-NEG: step-1 faults fail closed at resize-step1 with no retry", async ()
     ["step1Delta11", /stepped allocation/],
     ["step1AllocMismatch", /published allocation/],
     ["step1SpuriousRefusal", /unexpected planner refusal line/],
+    ["step1Rotated", /refusal evidence unusable/],
     ["extraRow", /not exactly \{A,B\}/],
   ]) {
     const f = makeFake({ fail: { resizeFault: fault } });

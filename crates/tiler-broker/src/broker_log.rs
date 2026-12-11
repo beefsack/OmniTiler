@@ -9,11 +9,14 @@
 //! Records carry only closed tokens and safe counters. Owner-signal skips use
 //! `op`/`outcome`/`reason`; persistence uses `subject`/`op`/`outcome`/`reason`
 //! plus one numeric `count`. Correlations, client ids, paths, bus names, and
-//! arbitrary error strings are never passed.
+//! arbitrary error strings are never passed. Core diagnostic records are the
+//! sole payload exception: one `payload` field carrying core's sanitized,
+//! bounded line (see [`BrokerDiagnosticSink`]).
 
 use std::fmt;
 use std::path::Path;
 
+use tiler_core::{DiagnosticKind, DiagnosticLevel, DiagnosticRecord, DiagnosticSink};
 use tiler_log::panic_hook::PanicDiagGuard;
 use tiler_log::{Component, Event, Field, FieldKey, Level, Logger, LoggerHandle, Stream};
 
@@ -114,6 +117,14 @@ impl BrokerLog {
         }
     }
 
+    /// Emit one record as the `core` component through the same writer
+    /// and live level gate (core diagnostic sink records).
+    pub(crate) fn log_core(&self, level: Level, event: Event, fields: &[Field<'_>]) {
+        if let Some(logger) = &self.logger {
+            logger.log(level, Component::Core, event, fields);
+        }
+    }
+
     /// One lifecycle record for this serving lifetime.
     pub(crate) fn session_started(&self, selection: ServiceSelection) {
         let fields = [
@@ -180,6 +191,59 @@ impl BrokerLog {
             len += 1;
         }
         self.log(level, Event::PersistenceOutcome, &fields[..len]);
+    }
+}
+
+/// Core diagnostic sink for one prepared capture run. Forwards each core
+/// record to this serving lifetime's tiler-log writer as a `core` record
+/// whose single `payload` field carries core's already-sanitized,
+/// bounded single-line evidence verbatim (percent-escaped by `tiler-log`
+/// into one decodable value, so no resize/refusal context is dropped by
+/// closed field-key vocabulary). There is no stderr mirror:
+/// unstructured process stderr stays with the launcher's fixed
+/// stderr log, while core diagnostics live only in this serving
+/// lifetime's structured stream as `payload` values.
+///
+/// `debug_enabled` reads the shared live level on every call, so the
+/// existing live log-level toggle gates core trace formatting with no
+/// restart and no cached flag: at the default level core constructs no
+/// trace payload at all, while `Warn` refusal records pass the live
+/// gate whenever a sink is attached. A disabled handle (no session
+/// writer) drops the tiler-log record.
+pub(crate) struct BrokerDiagnosticSink<'a> {
+    log: &'a BrokerLog,
+}
+
+impl<'a> BrokerDiagnosticSink<'a> {
+    pub(crate) fn new(log: &'a BrokerLog) -> Self {
+        Self { log }
+    }
+}
+
+impl DiagnosticSink for BrokerDiagnosticSink<'_> {
+    fn debug_enabled(&self) -> bool {
+        Level::Debug.is_enabled(self.log.level())
+    }
+
+    fn emit(&mut self, record: DiagnosticRecord<'_>) {
+        let level = match record.level {
+            DiagnosticLevel::Warn => Level::Warn,
+            DiagnosticLevel::Info => Level::Info,
+            DiagnosticLevel::Debug => Level::Debug,
+        };
+        let event = match record.kind {
+            DiagnosticKind::CommandRefused => Event::CommandRefused,
+            DiagnosticKind::ResizeRefused => Event::ResizeRefused,
+            DiagnosticKind::FocusTrace
+            | DiagnosticKind::SettlementTrace
+            | DiagnosticKind::DragPreviewTrace
+            | DiagnosticKind::RetainedStateTrace => Event::WorldCall,
+        };
+        self.log.log_core(
+            level,
+            event,
+            &[Field::text(FieldKey::Payload, record.fields)],
+        );
     }
 }
 
@@ -384,6 +448,28 @@ mod tests {
             text.matches("| DEBUG | broker | world-call | mode=probe")
                 .count(),
             1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn resize_refused_reaches_broker_log_as_core_warn() {
+        let dir = TestDir::new();
+        let session = open_test_session(&dir.0);
+        let log = session.log();
+        let mut sink = BrokerDiagnosticSink::new(&log);
+        sink.emit(DiagnosticRecord {
+            level: DiagnosticLevel::Warn,
+            kind: DiagnosticKind::ResizeRefused,
+            fields: "omnitiler:resize-refused req=r1 op=resize subject=win-1 dir=right mode=outwards press=0 internal=unchanged wire=operation-refused rowsTotal=2",
+        });
+        session.finish();
+
+        let text = read(&dir.0, Stream::Broker.file_name());
+        assert!(
+            text.contains(
+                "| WARN  | core | resize-refused | payload=omnitiler:resize-refused%20req%3Dr1%20op%3Dresize%20subject%3Dwin-1%20dir%3Dright%20mode%3Doutwards%20press%3D0%20internal%3Dunchanged%20wire%3Doperation-refused%20rowsTotal%3D2"
+            ),
             "{text}"
         );
     }

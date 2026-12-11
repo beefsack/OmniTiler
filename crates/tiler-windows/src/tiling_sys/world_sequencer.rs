@@ -79,6 +79,7 @@ use tiler_core::world_report::{
     StateAttempt, StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION, WorldCommand,
     WorldReplyV4, WorldReportV4,
 };
+use tiler_core::{DiagnosticRecord, DiagnosticSink};
 
 /// One outstanding sequenced report: the exact facts the core incorporation
 /// acknowledgement must settle. Closes are snapshots of what the
@@ -227,6 +228,43 @@ pub(super) struct WorldSequencer {
     last_accepted_req: String,
     has_accepted: bool,
     observation_only_catchup: bool,
+}
+
+/// Cache the previous Core trace opt-in before the native run starts.
+pub(super) fn legacy_core_trace_enabled() -> bool {
+    use std::sync::LazyLock;
+    static LEGACY_TRACE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("OMNITILER_TRACE").is_some_and(|v| v == "1"));
+    *LEGACY_TRACE
+}
+
+/// Narrow bridge from core diagnostics to this driver's existing stderr
+/// sink: each record reaches stderr as its verbatim single-line payload,
+/// byte-for-byte the output core produced before the sink migration, so
+/// the payload grammar (refusal lines, `omnitiler:core:trace ...`) is
+/// unchanged. `Warn` refusals are emitted whenever a sink is attached;
+/// `Debug` traces follow `--trace` or the legacy `OMNITILER_TRACE=1`
+/// opt-in. When both are off, Core constructs no trace payload.
+pub(super) struct DriverDiagnosticSink {
+    trace: bool,
+}
+
+impl DriverDiagnosticSink {
+    fn new(trace: bool) -> Self {
+        Self {
+            trace: trace || legacy_core_trace_enabled(),
+        }
+    }
+}
+
+impl DiagnosticSink for DriverDiagnosticSink {
+    fn debug_enabled(&self) -> bool {
+        self.trace
+    }
+
+    fn emit(&mut self, record: DiagnosticRecord<'_>) {
+        eprintln!("{}", record.fields);
+    }
 }
 
 impl WorldSequencer {
@@ -769,8 +807,20 @@ impl WorldSequencer {
     /// The v4 reply carries no command result: the per-command settlement is
     /// retained from the returned dispositions.
     pub(super) fn deliver(&mut self, report: &WorldReportV4) -> WorldOutcome {
-        let transition =
-            tiler_protocol::world_admission::handle_report_checked(&mut self.engine, report, &[]);
+        self.deliver_inner(report, None)
+    }
+
+    fn deliver_inner(
+        &mut self,
+        report: &WorldReportV4,
+        diagnostics: Option<&mut dyn DiagnosticSink>,
+    ) -> WorldOutcome {
+        let transition = tiler_protocol::world_admission::handle_report_checked_with_diagnostics(
+            &mut self.engine,
+            report,
+            &[],
+            diagnostics,
+        );
         self.last_command_seq = report.command_seq;
         self.last_command = match &transition.outcome {
             WorldOutcome::Accepted(_) => report.command.clone(),
@@ -1332,6 +1382,18 @@ impl WorldSequencer {
         self.deliver(report)
     }
 
+    /// Production delivery carrying this delivery's core diagnostics:
+    /// refusals always reach the driver stderr sink, traces only while
+    /// the run's `--trace` control holds.
+    pub(super) fn deliver_production_traced(
+        &mut self,
+        report: &WorldReportV4,
+        trace: bool,
+    ) -> WorldOutcome {
+        let mut diagnostics = DriverDiagnosticSink::new(trace);
+        self.deliver_inner(report, Some(&mut diagnostics))
+    }
+
     #[must_use]
     #[cfg(test)]
     pub(super) fn last_desired(&self) -> Option<&WorldReplyV4> {
@@ -1567,7 +1629,6 @@ mod tests {
 
         let focus = WorldCommand::Focus {
             window: WindowSubject::Window(WindowId(TARGET.to_owned())),
-            direction: None,
         };
         seq.track_selection_authority(
             Some(&focus),
@@ -1641,7 +1702,6 @@ mod tests {
         assert!(seq.selection_focus_authority(&reply));
         let focus = WorldCommand::Focus {
             window: WindowSubject::Window(WindowId(TARGET.to_owned())),
-            direction: None,
         };
         seq.track_selection_authority(
             Some(&focus),

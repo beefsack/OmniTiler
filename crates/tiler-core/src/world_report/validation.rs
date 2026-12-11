@@ -357,10 +357,7 @@ fn valid_window_subject(subject: &WindowSubject) -> bool {
 #[must_use]
 pub fn valid_command(command: &WorldCommand) -> bool {
     match command {
-        WorldCommand::Focus { window, direction } => {
-            valid_window_subject(window)
-                && (matches!(window, WindowSubject::CurrentFocus) || direction.is_some())
-        }
+        WorldCommand::Focus { window } => valid_window_subject(window),
         WorldCommand::Send {
             window,
             target_output,
@@ -514,10 +511,8 @@ impl WorldCommand {
         match self {
             Self::Focus {
                 window: WindowSubject::CurrentFocus,
-                direction,
             } => Some(Self::Focus {
                 window: WindowSubject::Window(window),
-                direction: *direction,
             }),
             Self::Send {
                 window: WindowSubject::CurrentFocus,

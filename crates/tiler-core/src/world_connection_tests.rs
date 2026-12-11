@@ -294,7 +294,6 @@ fn pre_settings_command_sequence_is_not_consumed_or_retained() {
     commanded.command_seq = Some(7);
     commanded.command = Some(WorldCommand::Focus {
         window: crate::directional::WindowSubject::CurrentFocus,
-        direction: None,
     });
     let WorldOutcome::Accepted(bootstrap) = engine.handle_report(&commanded, &[]).0 else {
         panic!("valid pre-settings commanded report should receive a bootstrap reply");
@@ -326,7 +325,6 @@ fn pre_settings_command_sequence_is_not_consumed_or_retained() {
     replay.command_seq = Some(7);
     replay.command = Some(WorldCommand::Focus {
         window: crate::directional::WindowSubject::CurrentFocus,
-        direction: None,
     });
     let WorldOutcome::CommandConsumed(consumed) = engine.handle_report(&replay, &[]).0 else {
         panic!("reused command sequence must report consumed");

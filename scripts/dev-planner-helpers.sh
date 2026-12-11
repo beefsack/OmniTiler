@@ -35,7 +35,7 @@ planner_check_stderr_node() {
   fi
 }
 
-# Resolve the fixed log paths and keep any existing core stderr file
+# Resolve the fixed log paths and keep any existing planner stderr file
 # byte-for-byte intact, proving the node is openable for append without
 # truncating it and creating it owner-only if absent. Reload uses this so a
 # replacement attempt, including an abort, preserves the previous Planner's
@@ -47,8 +47,8 @@ planner_prepare_logs_keep_stderr() {
   chmod 600 -- "$PLANNER_STDERR" || return 5
 }
 
-# Resolve the fixed log paths and recreate the owner-only core stderr file.
-# A fresh dev-on starts a new stderr log; the fixed path stays the same.
+# Resolve the fixed log paths and recreate the owner-only planner stderr
+# file. A fresh dev-on starts a new stderr log; the fixed path stays the same.
 planner_prepare_logs() {
   planner_log_paths || return $?
   planner_check_stderr_node || return 3

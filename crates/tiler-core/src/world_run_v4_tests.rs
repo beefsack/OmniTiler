@@ -280,17 +280,22 @@ fn pager_frames(reply: &crate::world_report::WorldReplyV4) -> Vec<(String, Rect)
 }
 
 #[test]
-fn bare_focus_direction_gate_splits_legacy_and_v4_envelopes() {
-    // The bare v4 by-id Focus shape (empty direction) stays invalid in
-    // the legacy envelope but valid in the v4 envelope; only the shared
-    // dispatch gate admits it.
-    let bare = WorldCommand::Focus {
+fn explicit_focus_is_valid_in_legacy_and_v4_envelopes() {
+    // An explicit by-id Focus carries no direction: an opaque target (or
+    // execution-time current focus) is structurally valid in both the
+    // legacy and v4 envelopes; only an empty target is invalid.
+    let focus = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-        direction: None,
     };
     assert!(
-        !crate::world_report::valid_command(&bare),
-        "legacy envelope still refuses empty-direction Focus"
+        crate::world_report::valid_command(&focus),
+        "legacy envelope admits the explicit Focus shape"
+    );
+    assert!(
+        !crate::world_report::valid_command(&WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("".to_owned())),
+        }),
+        "legacy envelope refuses an empty Focus target"
     );
     let envelope = report(
         1,
@@ -298,14 +303,14 @@ fn bare_focus_direction_gate_splits_legacy_and_v4_envelopes() {
         "win-a",
         ingress("win-a"),
         Some(1),
-        Some(bare),
+        Some(focus),
         None,
         Vec::new(),
     );
     assert_eq!(
         crate::world_report_v4_checks::validate_report_v4_reason(&envelope),
         None,
-        "v4 envelope admits the bare Focus shape"
+        "v4 envelope admits the explicit Focus shape"
     );
 }
 
@@ -504,7 +509,6 @@ fn ordinary_focus_command_dispatches_effect() {
     );
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     let (outcome, settlements) = run_with_settlements(
         &mut engine,
@@ -547,7 +551,6 @@ fn consumed_command_reconciles_without_reexecution() {
     );
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     let command_report = report(
         2,
@@ -584,7 +587,6 @@ fn consumed_rerun_with_new_observation_reconciles_without_revalidation() {
     );
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     accepted_reply(
         2,
@@ -692,7 +694,6 @@ fn consumed_command_skips_renderer_validation() {
     };
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     let command_report = report(
         2,
@@ -1026,7 +1027,6 @@ fn renderer_valid_target_proceeds_to_normal_command_gates() {
     };
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-gone".to_owned())),
-        direction: None,
     };
     let (outcome, settlements) = run_with_settlements(
         &mut engine,
@@ -1076,7 +1076,6 @@ fn renderer_unissued_revision_refuses_command() {
     };
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     let (outcome, settlements) = run_with_settlements(
         &mut engine,
@@ -1150,7 +1149,6 @@ fn renderer_older_unchanged_target_executes_after_intervening_observation() {
             Some(1),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-                direction: None,
             }),
             Some(older),
             Vec::new(),
@@ -1242,7 +1240,6 @@ fn renderer_target_rehomed_during_genuine_run_refuses_as_stale() {
             Some(2),
             Some(WorldCommand::Focus {
                 window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
-                direction: None,
             }),
             Some(old_renderer),
             Vec::new(),
@@ -1291,7 +1288,6 @@ fn renderer_equal_revision_with_exact_row_executes() {
     };
     let command = WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
-        direction: None,
     };
     let (outcome, settlements) = run_with_settlements(
         &mut engine,
@@ -2784,7 +2780,6 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
     let gate = StructuralCoreAdmissionGate;
     let focus_a = || WorldCommand::Focus {
         window: WindowSubject::Window(WindowId("win-a".to_owned())),
-        direction: None,
     };
 
     // 1. Cap 128 including inline: 1 inline + 127 queued succeeds;
@@ -2901,8 +2896,7 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
             vec![(
                 201,
                 WorldCommand::Focus {
-                    window: WindowSubject::Window(WindowId("win-a".to_owned())),
-                    direction: Some(crate::directional::Direction::Right),
+                    window: WindowSubject::Window(WindowId("".to_owned())),
                 },
             )],
             "command-invalid",
@@ -3115,14 +3109,12 @@ fn ac1_first_entry_queued_frozen_migration_source_vintage() {
                     1,
                     WorldCommand::Focus {
                         window: WindowSubject::Window(WindowId("win-missing".to_owned())),
-                        direction: None,
                     },
                 ),
                 (
                     2,
                     WorldCommand::Focus {
                         window: WindowSubject::Window(WindowId("win-missing".to_owned())),
-                        direction: None,
                     },
                 ),
                 (3, migrate_right),
@@ -3162,7 +3154,6 @@ fn ac2_incorporation_variants_dispositions_and_rollback() {
     let gate = StructuralCoreAdmissionGate;
     let focus_a = WorldCommand::Focus {
         window: WindowSubject::Window(WindowId("win-a".to_owned())),
-        direction: None,
     };
     let toggle_a = WorldCommand::Operation(CoreCommand::ToggleFloat {
         window: WindowSubject::Window(WindowId("win-a".to_owned())),
@@ -3249,8 +3240,7 @@ fn ac2_incorporation_variants_dispositions_and_rollback() {
     // Exact report replay with a different/invalid queued command must return
     // Replay + Duplicate and mark the supplied queue NotRun without executing.
     let invalid_queued = WorldCommand::Focus {
-        window: WindowSubject::Window(WindowId("win-a".to_owned())),
-        direction: Some(crate::directional::Direction::Right),
+        window: WindowSubject::Window(WindowId("".to_owned())),
     };
     let replay_res = eng
         .handle_report_with_gate_and_prepare(&r1, &[(3, invalid_queued)], &gate, |_| {

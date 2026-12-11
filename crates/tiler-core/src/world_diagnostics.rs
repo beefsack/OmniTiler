@@ -1,12 +1,17 @@
 //! Internal resize/trace diagnostics: bounded refusal lines and trace-only
-//! stderr writes (or isolated thread-local capture under unit tests).
+//! records routed through an optional, instance-scoped [`DiagnosticSink`]
+//! supplied by the host per run (see §2.1 of
+//! `docs/changes/observability-and-diagnostics.md`). Core never writes to
+//! process stderr and holds no process-global trace gate: with no sink
+//! attached, or with a sink whose `debug_enabled()` is false, trace
+//! helpers return before constructing any payload.
 
 use crate::directional::WindowId;
 use crate::world_engine::WorldState;
 use crate::world_report::{CommandRejectKind, WorldCommand, WorldReportV4};
 use crate::world_transaction::WorldTransaction;
 
-/// Diagnostic bound for one resize-refusal stderr line, suffix included.
+/// Diagnostic bound for one resize-refusal record payload, suffix included.
 const RESIZE_REFUSAL_DIAG_MAX: usize = 960;
 /// Staged domain rows rendered into one resize-refusal line.
 const RESIZE_REFUSAL_DIAG_ROWS: usize = 4;
@@ -17,11 +22,167 @@ const RESIZE_REFUSAL_DIAG_LEAVES: usize = 16;
 /// Truncation marker; the byte cap reserves exactly this length.
 const RESIZE_REFUSAL_DIAG_CUT: &str = "...";
 
-/// Diagnostic bound for one generic per-command refusal stderr line, suffix
+/// Diagnostic bound for one generic per-command refusal payload, suffix
 /// included. Covers the whole rejected-command evidence (executing identity
 /// plus the verbatim internal kind); resize commands additionally keep their
 /// existing detail line below.
 const COMMAND_REFUSAL_DIAG_MAX: usize = 512;
+
+/// Severity of a [`DiagnosticRecord`]. `Warn` records (command and resize
+/// refusals) are emitted whenever a sink is attached; `Debug` records are
+/// gated on [`DiagnosticSink::debug_enabled`] before any formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiagnosticLevel {
+    Warn,
+    Info,
+    Debug,
+}
+
+/// Closed vocabulary of core diagnostic records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    CommandRefused,
+    ResizeRefused,
+    FocusTrace,
+    SettlementTrace,
+    DragPreviewTrace,
+    RetainedStateTrace,
+}
+
+/// One sanitized diagnostic record. `fields` is a pre-sanitized, bounded,
+/// single-line `key=value` payload carrying no titles or paths; it borrows
+/// the caller's formatting buffer and is valid only for the `emit` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticRecord<'a> {
+    pub level: DiagnosticLevel,
+    pub kind: DiagnosticKind,
+    pub fields: &'a str,
+}
+
+/// Optional host-supplied diagnostic sink.
+///
+/// Core performs zero formatting and zero allocations for `Debug` records
+/// when `debug_enabled()` returns `false` or when no sink is attached.
+/// Emission takes `&mut self` (spec §2.1), so plain collecting sinks need
+/// no interior mutability; `debug_enabled` stays `&self` so callers can
+/// gate formatting through shared references. `Option<&mut dyn
+/// DiagnosticSink>` is the entry path: a sink is handed to one run at a
+/// time and reborrowed down the call chain. Implementations must not
+/// panic on `emit` in production paths; the host owns pacing, buffering,
+/// and failure isolation.
+pub trait DiagnosticSink {
+    fn debug_enabled(&self) -> bool;
+    fn emit(&mut self, record: DiagnosticRecord<'_>);
+}
+
+/// Whether trace (Debug-level) records are enabled for `sink`: attached
+/// and reporting `debug_enabled()`. Callers gate formatting on this so the
+/// disabled path constructs no `String` or `Vec`.
+pub(crate) fn trace_enabled(sink: Option<&mut dyn DiagnosticSink>) -> bool {
+    sink.is_some_and(|sink| sink.debug_enabled())
+}
+
+/// Reborrow an optional sink with the trait-object lifetime shortened to
+/// the reborrow region `'b`. Plain `Option::as_deref_mut` keeps the
+/// original object bound, which forces maximal-region inference at
+/// sequential gate+emit sites; the explicit coercion here keeps each
+/// reborrow scoped to its call while the underlying sink outlives it.
+pub(crate) fn reborrow_sink<'b, 'd>(
+    sink: &'b mut Option<&'d mut dyn DiagnosticSink>,
+) -> Option<&'b mut (dyn DiagnosticSink + 'b)> {
+    match sink {
+        Some(sink) => Some(&mut **sink as &mut (dyn DiagnosticSink + 'b)),
+        None => None,
+    }
+}
+
+/// Emit one already-formatted trace record when a sink is attached (the
+/// caller has already gated formatting on [`trace_enabled`]).
+pub(crate) fn emit_trace(sink: Option<&mut dyn DiagnosticSink>, kind: DiagnosticKind, line: &str) {
+    if let Some(sink) = sink {
+        sink.emit(DiagnosticRecord {
+            level: DiagnosticLevel::Debug,
+            kind,
+            fields: line,
+        });
+    }
+}
+
+/// Emit one already-formatted refusal record when a sink is attached.
+/// Refusals are `Warn`-level: they are not gated on `debug_enabled()`, so
+/// a caller formats them only when a sink is present at all.
+pub(crate) fn emit_refusal(
+    sink: Option<&mut dyn DiagnosticSink>,
+    kind: DiagnosticKind,
+    line: &str,
+) {
+    if let Some(sink) = sink {
+        sink.emit(DiagnosticRecord {
+            level: DiagnosticLevel::Warn,
+            kind,
+            fields: line,
+        });
+    }
+}
+
+/// Test sink collecting records in emission order. `emit` records
+/// unconditionally when called, so a test asserting emptiness with
+/// `debug_enabled == false` pins the core-side gate, not this sink.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct VecSink {
+    enabled: bool,
+    pub(crate) records: Vec<(DiagnosticLevel, DiagnosticKind, String)>,
+}
+
+#[cfg(test)]
+impl VecSink {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            records: Vec::new(),
+        }
+    }
+
+    /// Payloads of one kind, in emission order.
+    pub(crate) fn lines(&self, kind: DiagnosticKind) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|(_, k, _)| *k == kind)
+            .map(|(_, _, fields)| fields.clone())
+            .collect()
+    }
+
+    /// All payloads, in emission order.
+    pub(crate) fn fields(&self) -> Vec<String> {
+        self.records
+            .iter()
+            .map(|(_, _, fields)| fields.clone())
+            .collect()
+    }
+
+    /// Record count across all kinds and levels.
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether any record was emitted.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+#[cfg(test)]
+impl DiagnosticSink for VecSink {
+    fn debug_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn emit(&mut self, record: DiagnosticRecord<'_>) {
+        self.records
+            .push((record.level, record.kind, record.fields.to_owned()));
+    }
+}
 
 /// Sanitized opaque id for diagnostics: the validated value or `-`.
 pub(crate) fn diag_id(value: &str) -> &str {
@@ -152,9 +313,6 @@ fn diag_command_subject(command: &WorldCommand) -> Option<&str> {
 /// the call site through [`diag_token`].
 fn diag_command_dir(command: &WorldCommand) -> Option<&str> {
     match command {
-        WorldCommand::Focus { direction, .. } => {
-            direction.map(crate::directional::Direction::as_wire_str)
-        }
         WorldCommand::FocusDirectional { direction, .. }
         | WorldCommand::MoveDirectional { direction, .. }
         | WorldCommand::SendDirectional { direction, .. }
@@ -240,12 +398,6 @@ fn diag_hints(hints: crate::size_hints::WindowSizeHints) -> String {
     )
 }
 
-/// Best-effort diagnostic write; stderr failure never fails the command.
-pub(crate) fn emit_resize_refusal(line: String) {
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
 const TRACE_FAILED_CAP: usize = 8;
 
 pub(crate) fn format_bounded_failed(failed: &[WindowId]) -> (String, usize) {
@@ -259,242 +411,12 @@ pub(crate) fn format_bounded_failed(failed: &[WindowId]) -> (String, usize) {
     (shown, omitted)
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static TEST_FOCUS_TRACE_SINK: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-    static TEST_SETTLEMENT_TRACE_SINK: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-    static TEST_DRAG_PREVIEW_TRACE_SINK: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-    static TEST_RETAINED_STATE_TRACE_SINK: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-    static TEST_FOCUS_TRACE_OVERRIDE: std::cell::RefCell<Option<bool>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Cached process-level `OMNITILER_TRACE=1` gate for core trace-only
-/// diagnostics (zero formatting/allocation/output when disabled).
-pub(crate) fn core_trace_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = TEST_FOCUS_TRACE_OVERRIDE.with(|flag| *flag.borrow()) {
-        return enabled;
-    }
-    #[cfg(test)]
-    if TEST_FOCUS_TRACE_SINK.with(|sink| sink.borrow().is_some())
-        || TEST_SETTLEMENT_TRACE_SINK.with(|sink| sink.borrow().is_some())
-        || TEST_DRAG_PREVIEW_TRACE_SINK.with(|sink| sink.borrow().is_some())
-        || TEST_RETAINED_STATE_TRACE_SINK.with(|sink| sink.borrow().is_some())
-    {
-        return true;
-    }
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("OMNITILER_TRACE").is_some_and(|v| v == "1"))
-}
-
-/// Best-effort trace-only focus diagnostic write (or isolated thread-local
-/// capture in unit tests).
-pub(crate) fn emit_focus_trace(line: String) {
-    #[cfg(test)]
-    {
-        if TEST_FOCUS_TRACE_OVERRIDE.with(|flag| *flag.borrow() == Some(false)) {
-            return;
-        }
-        let captured = TEST_FOCUS_TRACE_SINK.with(|sink| {
-            let mut borrow = sink.borrow_mut();
-            if let Some(lines) = borrow.as_mut() {
-                lines.push(line.clone());
-                true
-            } else {
-                false
-            }
-        });
-        if captured {
-            return;
-        }
-    }
-    emit_resize_refusal(line);
-}
-
-/// Best-effort trace-only published-settlement diagnostic write (or isolated
-/// thread-local capture in unit tests).
-pub(crate) fn emit_settlement_trace(line: String) {
-    #[cfg(test)]
-    {
-        if TEST_FOCUS_TRACE_OVERRIDE.with(|flag| *flag.borrow() == Some(false)) {
-            return;
-        }
-        let captured = TEST_SETTLEMENT_TRACE_SINK.with(|sink| {
-            let mut borrow = sink.borrow_mut();
-            if let Some(lines) = borrow.as_mut() {
-                lines.push(line.clone());
-                true
-            } else {
-                false
-            }
-        });
-        if captured {
-            return;
-        }
-        if TEST_FOCUS_TRACE_SINK.with(|sink| sink.borrow().is_some()) {
-            return;
-        }
-    }
-    emit_resize_refusal(line);
-}
-
-/// Best-effort trace-only published drag-preview diagnostic write (or isolated
-/// thread-local capture in unit tests).
-pub(crate) fn emit_drag_preview_trace(line: String) {
-    #[cfg(test)]
-    {
-        if TEST_FOCUS_TRACE_OVERRIDE.with(|flag| *flag.borrow() == Some(false)) {
-            return;
-        }
-        let captured = TEST_DRAG_PREVIEW_TRACE_SINK.with(|sink| {
-            let mut borrow = sink.borrow_mut();
-            if let Some(lines) = borrow.as_mut() {
-                lines.push(line.clone());
-                true
-            } else {
-                false
-            }
-        });
-        if captured {
-            return;
-        }
-        if TEST_FOCUS_TRACE_SINK.with(|sink| sink.borrow().is_some())
-            || TEST_SETTLEMENT_TRACE_SINK.with(|sink| sink.borrow().is_some())
-        {
-            return;
-        }
-    }
-    emit_resize_refusal(line);
-}
-
-/// Best-effort trace-only published retained-state and pending-op diagnostic
-/// write (or isolated thread-local capture in unit tests).
-pub(crate) fn emit_retained_state_trace(line: String) {
-    #[cfg(test)]
-    {
-        if TEST_FOCUS_TRACE_OVERRIDE.with(|flag| *flag.borrow() == Some(false)) {
-            return;
-        }
-        let captured = TEST_RETAINED_STATE_TRACE_SINK.with(|sink| {
-            let mut borrow = sink.borrow_mut();
-            if let Some(lines) = borrow.as_mut() {
-                lines.push(line.clone());
-                true
-            } else {
-                false
-            }
-        });
-        if captured {
-            return;
-        }
-        if TEST_FOCUS_TRACE_SINK.with(|sink| sink.borrow().is_some())
-            || TEST_SETTLEMENT_TRACE_SINK.with(|sink| sink.borrow().is_some())
-            || TEST_DRAG_PREVIEW_TRACE_SINK.with(|sink| sink.borrow().is_some())
-        {
-            return;
-        }
-    }
-    emit_resize_refusal(line);
-}
-
-#[cfg(test)]
-pub(crate) fn with_focus_trace_capture<F: FnOnce()>(f: F) -> Vec<String> {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_FOCUS_TRACE_SINK.with(|sink| {
-                *sink.borrow_mut() = None;
-            });
-        }
-    }
-    TEST_FOCUS_TRACE_SINK.with(|sink| {
-        *sink.borrow_mut() = Some(Vec::new());
-    });
-    let _reset = Reset;
-    f();
-    TEST_FOCUS_TRACE_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default())
-}
-
-#[cfg(test)]
-pub(crate) fn with_settlement_trace_capture<F: FnOnce()>(f: F) -> Vec<String> {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_SETTLEMENT_TRACE_SINK.with(|sink| {
-                *sink.borrow_mut() = None;
-            });
-        }
-    }
-    TEST_SETTLEMENT_TRACE_SINK.with(|sink| {
-        *sink.borrow_mut() = Some(Vec::new());
-    });
-    let _reset = Reset;
-    f();
-    TEST_SETTLEMENT_TRACE_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default())
-}
-
-#[cfg(test)]
-pub(crate) fn with_drag_preview_trace_capture<F: FnOnce()>(f: F) -> Vec<String> {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_DRAG_PREVIEW_TRACE_SINK.with(|sink| {
-                *sink.borrow_mut() = None;
-            });
-        }
-    }
-    TEST_DRAG_PREVIEW_TRACE_SINK.with(|sink| {
-        *sink.borrow_mut() = Some(Vec::new());
-    });
-    let _reset = Reset;
-    f();
-    TEST_DRAG_PREVIEW_TRACE_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default())
-}
-
-#[cfg(test)]
-pub(crate) fn with_retained_state_trace_capture<F: FnOnce()>(f: F) -> Vec<String> {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_RETAINED_STATE_TRACE_SINK.with(|sink| {
-                *sink.borrow_mut() = None;
-            });
-        }
-    }
-    TEST_RETAINED_STATE_TRACE_SINK.with(|sink| {
-        *sink.borrow_mut() = Some(Vec::new());
-    });
-    let _reset = Reset;
-    f();
-    TEST_RETAINED_STATE_TRACE_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default())
-}
-
-#[cfg(test)]
-pub(crate) fn with_focus_trace_disabled<F: FnOnce()>(f: F) {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_FOCUS_TRACE_OVERRIDE.with(|flag| {
-                *flag.borrow_mut() = self.0;
-            });
-        }
-    }
-    let prev = TEST_FOCUS_TRACE_OVERRIDE.with(|flag| flag.borrow_mut().replace(false));
-    let _reset = Reset(prev);
-    f();
-}
-
 impl WorldTransaction<'_> {
     /// Diagnostic-only generic refusal line for one rejected v4 batch
     /// command: the executing command sequence, the resolved bookkeeping
     /// identity (op/subject/dir), the verbatim internal `kind`, the same
     /// `parse`-or-default wire token production maps to, and the retained
-    /// focus. Pure formatting; the caller owns the stderr write and the
+    /// focus. Pure formatting; the caller owns the sink emission and the
     /// requester outcome is untouched. Always renders (never `None`), so
     /// every refusal joins to its command even when the report carries no
     /// inline command (queued entries) or the command is not a resize.
@@ -663,10 +585,33 @@ impl WorldTransaction<'_> {
 }
 
 impl WorldTransaction<'_> {
+    /// Whether trace (Debug-level) diagnostics are enabled for this
+    /// transaction's sink (attached and `debug_enabled()`).
+    pub(crate) fn trace_enabled(&self) -> bool {
+        self.diagnostics
+            .as_deref()
+            .is_some_and(|sink| sink.debug_enabled())
+    }
+
+    /// Emit one trace record through this transaction's sink, when
+    /// attached. The caller gates formatting on [`Self::trace_enabled`]
+    /// (or checks `self.diagnostics.is_some()` for `Warn` refusals) so the
+    /// disabled path constructs no payload.
+    pub(crate) fn emit_diagnostic_trace(&mut self, kind: DiagnosticKind, line: &str) {
+        emit_trace(reborrow_sink(&mut self.diagnostics), kind, line);
+    }
+
+    /// Emit one refusal record through this transaction's sink, when
+    /// attached. Refusals are `Warn`-level and are not gated on
+    /// `debug_enabled()`; the caller formats only when a sink is present.
+    pub(crate) fn emit_diagnostic_refusal(&mut self, kind: DiagnosticKind, line: &str) {
+        emit_refusal(reborrow_sink(&mut self.diagnostics), kind, line);
+    }
+
     /// Record the current staged run's `drag_preview` branch reason when core
     /// tracing is enabled (zero cost when disabled).
     pub(crate) fn set_drag_preview_trace_reason(&mut self, reason: &'static str) {
-        if core_trace_enabled() {
+        if self.trace_enabled() {
             self.world.gesture.staged_drag_preview_reason = Some(reason);
         }
     }
@@ -674,14 +619,15 @@ impl WorldTransaction<'_> {
 
 impl WorldState {
     /// Emit trace-only per-published-reply retained settlement summary and
-    /// carried outcome rows (`OMNITILER_TRACE=1`, zero cost when disabled).
+    /// carried outcome rows (zero cost when `sink` is absent or disabled).
     pub(crate) fn emit_published_settlement_trace(
         &self,
+        mut sink: Option<&mut dyn DiagnosticSink>,
         prev_reply: Option<&crate::world_report::WorldReplyV4>,
         reply: &crate::world_report::WorldReplyV4,
         is_duplicate: bool,
     ) {
-        if !core_trace_enabled() {
+        if !trace_enabled(reborrow_sink(&mut sink)) {
             return;
         }
         let gen_str = diag_id(&reply.core_generation);
@@ -693,18 +639,22 @@ impl WorldState {
         } else {
             "none"
         };
-        emit_settlement_trace(format!(
-            "omnitiler:core:trace ev=settlement-published gen={} req={} rev={} obs={} ready={} dup={} ops={} switches={} gesture={}",
-            gen_str,
-            req_str,
-            rev,
-            obs,
-            reply.ready,
-            is_duplicate,
-            reply.operation_settled.len(),
-            reply.switch_settled.len(),
-            gesture_state,
-        ));
+        emit_trace(
+            reborrow_sink(&mut sink),
+            DiagnosticKind::SettlementTrace,
+            &format!(
+                "omnitiler:core:trace ev=settlement-published gen={} req={} rev={} obs={} ready={} dup={} ops={} switches={} gesture={}",
+                gen_str,
+                req_str,
+                rev,
+                obs,
+                reply.ready,
+                is_duplicate,
+                reply.operation_settled.len(),
+                reply.switch_settled.len(),
+                gesture_state,
+            ),
+        );
         if let Some(gesture) = &reply.gesture_settled {
             let state = if !is_duplicate
                 && prev_reply.and_then(|prev| prev.gesture_settled.as_ref()) != Some(gesture)
@@ -719,22 +669,26 @@ impl WorldState {
                 .as_ref()
                 .map(|g| g.id.to_string())
                 .unwrap_or_else(|| "-".to_owned());
-            emit_settlement_trace(format!(
-                "omnitiler:core:trace ev=settlement-gesture gen={} req={} rev={} obs={} id={} owner={} kind=gesture outcome={} state={} pending={}",
-                gen_str,
-                req_str,
-                rev,
-                obs,
-                gesture.id,
-                gen_str,
-                if gesture.committed {
-                    "committed"
-                } else {
-                    "uncommitted"
-                },
-                state,
-                pending,
-            ));
+            emit_trace(
+                reborrow_sink(&mut sink),
+                DiagnosticKind::SettlementTrace,
+                &format!(
+                    "omnitiler:core:trace ev=settlement-gesture gen={} req={} rev={} obs={} id={} owner={} kind=gesture outcome={} state={} pending={}",
+                    gen_str,
+                    req_str,
+                    rev,
+                    obs,
+                    gesture.id,
+                    gen_str,
+                    if gesture.committed {
+                        "committed"
+                    } else {
+                        "uncommitted"
+                    },
+                    state,
+                    pending,
+                ),
+            );
         }
         for event in &reply.operation_settled {
             let win_str = diag_id(&event.window.0);
@@ -754,22 +708,26 @@ impl WorldState {
                 .settlement
                 .pending_operation_id(&event.window, event.kind)
                 .map_or("-", diag_id);
-            emit_settlement_trace(format!(
-                "omnitiler:core:trace ev=settlement-operation gen={} req={} rev={} obs={} key={}:{} owner={} kind={} op={} outcome={} cause={} state={} pending={}",
-                gen_str,
-                req_str,
-                rev,
-                obs,
-                win_str,
-                kind_str,
-                win_str,
-                kind_str,
-                diag_id(&event.operation_id),
-                event.outcome.as_str(),
-                event.cause.as_deref().map_or("-", diag_id),
-                state,
-                pending,
-            ));
+            emit_trace(
+                reborrow_sink(&mut sink),
+                DiagnosticKind::SettlementTrace,
+                &format!(
+                    "omnitiler:core:trace ev=settlement-operation gen={} req={} rev={} obs={} key={}:{} owner={} kind={} op={} outcome={} cause={} state={} pending={}",
+                    gen_str,
+                    req_str,
+                    rev,
+                    obs,
+                    win_str,
+                    kind_str,
+                    win_str,
+                    kind_str,
+                    diag_id(&event.operation_id),
+                    event.outcome.as_str(),
+                    event.cause.as_deref().map_or("-", diag_id),
+                    state,
+                    pending,
+                ),
+            );
         }
         for event in &reply.switch_settled {
             let out_str = diag_id(&event.output.0);
@@ -791,75 +749,87 @@ impl WorldState {
                 .map_or("-", |retained| diag_id(&retained.parent_op));
             let (failed_shown, omitted) = format_bounded_failed(&event.failed);
             if omitted > 0 {
-                emit_settlement_trace(format!(
-                    "omnitiler:core:trace ev=settlement-switch gen={} req={} rev={} obs={} key={} owner={} kind=switch op={} outcome={} focus={} fallback={} state={} pending={} failed={} failedOmitted={}",
-                    gen_str,
-                    req_str,
-                    rev,
-                    obs,
-                    out_str,
-                    out_str,
-                    diag_id(&event.operation_id),
-                    event.outcome.as_str(),
-                    event.focus.as_str(),
-                    event.fallback,
-                    state,
-                    pending,
-                    failed_shown,
-                    omitted,
-                ));
+                emit_trace(
+                    reborrow_sink(&mut sink),
+                    DiagnosticKind::SettlementTrace,
+                    &format!(
+                        "omnitiler:core:trace ev=settlement-switch gen={} req={} rev={} obs={} key={} owner={} kind=switch op={} outcome={} focus={} fallback={} state={} pending={} failed={} failedOmitted={}",
+                        gen_str,
+                        req_str,
+                        rev,
+                        obs,
+                        out_str,
+                        out_str,
+                        diag_id(&event.operation_id),
+                        event.outcome.as_str(),
+                        event.focus.as_str(),
+                        event.fallback,
+                        state,
+                        pending,
+                        failed_shown,
+                        omitted,
+                    ),
+                );
             } else {
-                emit_settlement_trace(format!(
-                    "omnitiler:core:trace ev=settlement-switch gen={} req={} rev={} obs={} key={} owner={} kind=switch op={} outcome={} focus={} fallback={} state={} pending={} failed={}",
-                    gen_str,
-                    req_str,
-                    rev,
-                    obs,
-                    out_str,
-                    out_str,
-                    diag_id(&event.operation_id),
-                    event.outcome.as_str(),
-                    event.focus.as_str(),
-                    event.fallback,
-                    state,
-                    pending,
-                    failed_shown,
-                ));
+                emit_trace(
+                    reborrow_sink(&mut sink),
+                    DiagnosticKind::SettlementTrace,
+                    &format!(
+                        "omnitiler:core:trace ev=settlement-switch gen={} req={} rev={} obs={} key={} owner={} kind=switch op={} outcome={} focus={} fallback={} state={} pending={} failed={}",
+                        gen_str,
+                        req_str,
+                        rev,
+                        obs,
+                        out_str,
+                        out_str,
+                        diag_id(&event.operation_id),
+                        event.outcome.as_str(),
+                        event.focus.as_str(),
+                        event.fallback,
+                        state,
+                        pending,
+                        failed_shown,
+                    ),
+                );
             }
         }
-        emit_retained_state_trace(format!(
-            "omnitiler:core:trace ev=settlement-pending gen={} req={} rev={} obs={} ready={} dup={} pendingFloats={} pendingClears={} pendingBornClears={} pendingTransfers={} pendingCreations={} retainedStates={}",
-            gen_str,
-            req_str,
-            rev,
-            obs,
-            reply.ready,
-            is_duplicate,
-            self.settlement.retained_floats.len(),
-            self.settlement
-                .retained_states
-                .values()
-                .filter(|b| {
-                    matches!(
-                        b.clear_meta(),
-                        Some(crate::world_state::ClearProvenance::Directional(_))
-                    )
-                })
-                .count(),
-            self.settlement
-                .retained_states
-                .values()
-                .filter(|b| {
-                    matches!(
-                        b.clear_meta(),
-                        Some(crate::world_state::ClearProvenance::Born(_))
-                    )
-                })
-                .count(),
-            self.settlement.retained.len(),
-            self.settlement.retained_creations.len(),
-            self.settlement.retained_states.len(),
-        ));
+        emit_trace(
+            reborrow_sink(&mut sink),
+            DiagnosticKind::RetainedStateTrace,
+            &format!(
+                "omnitiler:core:trace ev=settlement-pending gen={} req={} rev={} obs={} ready={} dup={} pendingFloats={} pendingClears={} pendingBornClears={} pendingTransfers={} pendingCreations={} retainedStates={}",
+                gen_str,
+                req_str,
+                rev,
+                obs,
+                reply.ready,
+                is_duplicate,
+                self.settlement.retained_floats.len(),
+                self.settlement
+                    .retained_states
+                    .values()
+                    .filter(|b| {
+                        matches!(
+                            b.clear_meta(),
+                            Some(crate::world_state::ClearProvenance::Directional(_))
+                        )
+                    })
+                    .count(),
+                self.settlement
+                    .retained_states
+                    .values()
+                    .filter(|b| {
+                        matches!(
+                            b.clear_meta(),
+                            Some(crate::world_state::ClearProvenance::Born(_))
+                        )
+                    })
+                    .count(),
+                self.settlement.retained.len(),
+                self.settlement.retained_creations.len(),
+                self.settlement.retained_states.len(),
+            ),
+        );
         for binding in self
             .settlement
             .retained_states
@@ -890,34 +860,39 @@ impl WorldState {
                 ),
                 None => ("absent", "-"),
             };
-            emit_retained_state_trace(format!(
-                "omnitiler:core:trace ev=retained-state gen={} req={} rev={} obs={} win={} prop={} targetRev={} targetVal={} spent={} pending={} disposition={} latched={} pubAuth={} pubHold={}",
-                gen_str,
-                req_str,
-                rev,
-                obs,
-                win_str,
-                prop_str,
-                binding.target.revision,
-                binding.target.value,
-                binding.spent,
-                binding.pending.is_some(),
-                binding.disposition.as_str(),
-                latched,
-                pub_auth,
-                pub_hold,
-            ));
+            emit_trace(
+                reborrow_sink(&mut sink),
+                DiagnosticKind::RetainedStateTrace,
+                &format!(
+                    "omnitiler:core:trace ev=retained-state gen={} req={} rev={} obs={} win={} prop={} targetRev={} targetVal={} spent={} pending={} disposition={} latched={} pubAuth={} pubHold={}",
+                    gen_str,
+                    req_str,
+                    rev,
+                    obs,
+                    win_str,
+                    prop_str,
+                    binding.target.revision,
+                    binding.target.value,
+                    binding.spent,
+                    binding.pending.is_some(),
+                    binding.disposition.as_str(),
+                    latched,
+                    pub_auth,
+                    pub_hold,
+                ),
+            );
         }
     }
 
     /// Emit trace-only per-published-reply `drag_preview` decision summary
-    /// (`OMNITILER_TRACE=1`, zero cost when disabled).
+    /// (zero cost when `sink` is absent or disabled).
     pub(crate) fn emit_published_drag_preview_trace(
         &self,
+        mut sink: Option<&mut dyn DiagnosticSink>,
         reply: &crate::world_report::WorldReplyV4,
         is_duplicate: bool,
     ) {
-        if !core_trace_enabled() {
+        if !trace_enabled(reborrow_sink(&mut sink)) {
             return;
         }
         let gen_str = diag_id(&reply.core_generation);
@@ -945,19 +920,81 @@ impl WorldState {
         } else {
             self.gesture.staged_drag_preview_reason.unwrap_or("unknown")
         };
-        emit_drag_preview_trace(format!(
-            "omnitiler:core:trace ev=drag-preview gen={} req={} rev={} obs={} ready={} dup={} preview={} id={} domainOut={} suspendedOut={} reason={}",
-            gen_str,
-            req_str,
-            rev,
-            obs,
-            reply.ready,
-            is_duplicate,
-            preview_state,
-            id_str,
-            domain_out,
-            suspended_out,
-            reason,
-        ));
+        emit_trace(
+            reborrow_sink(&mut sink),
+            DiagnosticKind::DragPreviewTrace,
+            &format!(
+                "omnitiler:core:trace ev=drag-preview gen={} req={} rev={} obs={} ready={} dup={} preview={} id={} domainOut={} suspendedOut={} reason={}",
+                gen_str,
+                req_str,
+                rev,
+                obs,
+                reply.ready,
+                is_duplicate,
+                preview_state,
+                id_str,
+                domain_out,
+                suspended_out,
+                reason,
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warn_refusal_is_emitted_with_debug_off() {
+        let mut sink = VecSink::new(false);
+        assert!(!sink.debug_enabled());
+        emit_refusal(
+            Some(&mut sink),
+            DiagnosticKind::CommandRefused,
+            "ev=command-refused",
+        );
+        assert_eq!(sink.records.len(), 1);
+        assert_eq!(sink.records[0].0, DiagnosticLevel::Warn);
+        assert_eq!(sink.records[0].1, DiagnosticKind::CommandRefused);
+        assert_eq!(sink.records[0].2, "ev=command-refused");
+    }
+
+    #[test]
+    fn debug_trace_is_suppressed_when_disabled() {
+        // Production callers gate formatting and emission on
+        // `trace_enabled(sink)`; with debug off the gated path emits
+        // nothing.
+        let mut off = VecSink::new(false);
+        assert!(!trace_enabled(Some(&mut off)));
+        if trace_enabled(Some(&mut off)) {
+            emit_trace(Some(&mut off), DiagnosticKind::FocusTrace, "ev=focus");
+        }
+        assert!(off.is_empty());
+
+        let mut on = VecSink::new(true);
+        assert!(trace_enabled(Some(&mut on)));
+        if trace_enabled(Some(&mut on)) {
+            emit_trace(Some(&mut on), DiagnosticKind::FocusTrace, "ev=focus");
+        }
+        assert_eq!(on.lines(DiagnosticKind::FocusTrace), vec!["ev=focus"]);
+        assert_eq!(on.records[0].0, DiagnosticLevel::Debug);
+    }
+
+    #[test]
+    fn sinks_are_instance_isolated_and_none_drops() {
+        let mut a = VecSink::new(true);
+        let b = VecSink::new(true);
+        emit_refusal(
+            Some(&mut a),
+            DiagnosticKind::ResizeRefused,
+            "ev=resize-refused",
+        );
+        emit_trace(Some(&mut a), DiagnosticKind::FocusTrace, "ev=focus");
+        emit_refusal(None, DiagnosticKind::CommandRefused, "ev=dropped");
+        emit_trace(None, DiagnosticKind::FocusTrace, "ev=dropped");
+        assert!(!trace_enabled(None));
+        assert_eq!(a.len(), 2);
+        assert!(b.is_empty());
     }
 }

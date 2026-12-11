@@ -7,9 +7,11 @@ use std::collections::BTreeMap;
 use crate::directional::{OutputId, WindowId};
 use crate::session::DomainKey;
 use crate::world_connection_state::WorldConnectionState;
-use crate::world_engine::{
-    WorldState, core_trace_enabled, diag_id, emit_focus_trace, format_bounded_failed,
+use crate::world_diagnostics::{
+    DiagnosticKind, DiagnosticSink, diag_id, emit_trace, format_bounded_failed, reborrow_sink,
+    trace_enabled,
 };
+use crate::world_engine::WorldState;
 use crate::world_report::{
     OperationEvent, OperationKind, SwitchEvent, TilingMode, TransferTargetV4, WorldReplyV4,
 };
@@ -38,9 +40,14 @@ pub(crate) struct TransactionScratch {
 impl TransactionScratch {
     /// Emit and clear trace-only Q2 dropped outcome diagnostics at actual
     /// final publication/adoption, correlated to the final published reply's
-    /// `(gen, req, rev, obs)` (`OMNITILER_TRACE=1`, zero cost when disabled).
-    pub(crate) fn emit_staged_dropped_settlement_trace(&mut self, reply: &WorldReplyV4) {
-        if !core_trace_enabled() {
+    /// `(gen, req, rev, obs)` (zero cost when `sink` is absent or disabled;
+    /// the staged buffers are still drained).
+    pub(crate) fn emit_staged_dropped_settlement_trace(
+        &mut self,
+        mut sink: Option<&mut dyn DiagnosticSink>,
+        reply: &WorldReplyV4,
+    ) {
+        if !trace_enabled(reborrow_sink(&mut sink)) {
             self.staged_dropped_operations.clear();
             self.staged_dropped_switches.clear();
             return;
@@ -50,50 +57,62 @@ impl TransactionScratch {
         let rev = reply.state_revision;
         let obs = reply.based_on_observation_seq;
         for event in self.staged_dropped_operations.values() {
-            emit_focus_trace(format!(
-                "omnitiler:core:trace ev=operation-settled-dropped gen={} req={} rev={} obs={} win={} kind={} op={} outcome={} cause={}",
-                gen_str,
-                req_str,
-                rev,
-                obs,
-                diag_id(&event.window.0),
-                event.kind.as_str(),
-                diag_id(&event.operation_id),
-                event.outcome.as_str(),
-                event.cause.as_deref().map_or("-", diag_id),
-            ));
+            emit_trace(
+                reborrow_sink(&mut sink),
+                DiagnosticKind::SettlementTrace,
+                &format!(
+                    "omnitiler:core:trace ev=operation-settled-dropped gen={} req={} rev={} obs={} win={} kind={} op={} outcome={} cause={}",
+                    gen_str,
+                    req_str,
+                    rev,
+                    obs,
+                    diag_id(&event.window.0),
+                    event.kind.as_str(),
+                    diag_id(&event.operation_id),
+                    event.outcome.as_str(),
+                    event.cause.as_deref().map_or("-", diag_id),
+                ),
+            );
         }
         for event in self.staged_dropped_switches.values() {
             let (failed_shown, omitted) = format_bounded_failed(&event.failed);
             if omitted > 0 {
-                emit_focus_trace(format!(
-                    "omnitiler:core:trace ev=switch-settled-dropped gen={} req={} rev={} obs={} out={} op={} outcome={} focus={} fallback={} failed={} failedOmitted={}",
-                    gen_str,
-                    req_str,
-                    rev,
-                    obs,
-                    diag_id(&event.output.0),
-                    diag_id(&event.operation_id),
-                    event.outcome.as_str(),
-                    event.focus.as_str(),
-                    event.fallback,
-                    failed_shown,
-                    omitted,
-                ));
+                emit_trace(
+                    reborrow_sink(&mut sink),
+                    DiagnosticKind::SettlementTrace,
+                    &format!(
+                        "omnitiler:core:trace ev=switch-settled-dropped gen={} req={} rev={} obs={} out={} op={} outcome={} focus={} fallback={} failed={} failedOmitted={}",
+                        gen_str,
+                        req_str,
+                        rev,
+                        obs,
+                        diag_id(&event.output.0),
+                        diag_id(&event.operation_id),
+                        event.outcome.as_str(),
+                        event.focus.as_str(),
+                        event.fallback,
+                        failed_shown,
+                        omitted,
+                    ),
+                );
             } else {
-                emit_focus_trace(format!(
-                    "omnitiler:core:trace ev=switch-settled-dropped gen={} req={} rev={} obs={} out={} op={} outcome={} focus={} fallback={} failed={}",
-                    gen_str,
-                    req_str,
-                    rev,
-                    obs,
-                    diag_id(&event.output.0),
-                    diag_id(&event.operation_id),
-                    event.outcome.as_str(),
-                    event.focus.as_str(),
-                    event.fallback,
-                    failed_shown,
-                ));
+                emit_trace(
+                    reborrow_sink(&mut sink),
+                    DiagnosticKind::SettlementTrace,
+                    &format!(
+                        "omnitiler:core:trace ev=switch-settled-dropped gen={} req={} rev={} obs={} out={} op={} outcome={} focus={} fallback={} failed={}",
+                        gen_str,
+                        req_str,
+                        rev,
+                        obs,
+                        diag_id(&event.output.0),
+                        diag_id(&event.operation_id),
+                        event.outcome.as_str(),
+                        event.focus.as_str(),
+                        event.fallback,
+                        failed_shown,
+                    ),
+                );
             }
         }
         self.staged_dropped_operations.clear();
@@ -110,6 +129,9 @@ pub(crate) struct WorldTransaction<'a> {
     pub(crate) prev_reply_transfers: &'a [TransferTargetV4],
     pub(crate) world: &'a mut WorldState,
     pub(crate) scratch: TransactionScratch,
+    /// Optional per-run diagnostic sink (see
+    /// [`crate::world_diagnostics`]); `None` pays zero diagnostic cost.
+    pub(crate) diagnostics: Option<&'a mut dyn DiagnosticSink>,
 }
 
 impl<'a> WorldTransaction<'a> {
@@ -122,11 +144,24 @@ impl<'a> WorldTransaction<'a> {
         prev_reply_transfers: &'a [TransferTargetV4],
         world: &'a mut WorldState,
     ) -> Self {
+        Self::new_with_diagnostics(connection, prev_reply_transfers, world, None)
+    }
+
+    /// Transaction carrying the run's diagnostic sink; trace helpers gate
+    /// formatting on it, so a `None` or disabled sink pays zero cost.
+    #[must_use]
+    pub(crate) fn new_with_diagnostics(
+        connection: &'a WorldConnectionState,
+        prev_reply_transfers: &'a [TransferTargetV4],
+        world: &'a mut WorldState,
+        diagnostics: Option<&'a mut dyn DiagnosticSink>,
+    ) -> Self {
         Self {
             connection,
             prev_reply_transfers,
             world,
             scratch: TransactionScratch::default(),
+            diagnostics,
         }
     }
 

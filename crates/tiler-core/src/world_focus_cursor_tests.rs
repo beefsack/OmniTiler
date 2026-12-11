@@ -132,10 +132,22 @@ fn run_batched(
     }
 }
 
+fn run_batched_with_sink(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    queued: &[(u64, WorldCommand)],
+    sink: &mut dyn crate::world_diagnostics::DiagnosticSink,
+) -> (WorldReplyV4, Vec<BatchSettlement>) {
+    match engine.handle_report_v4_batched_with_diagnostics(report, &issue_for(report), queued, sink)
+    {
+        (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
+        (other, _) => panic!("expected accepted batch, got {other:?}"),
+    }
+}
+
 fn focus_cmd(window: &str) -> WorldCommand {
     WorldCommand::Focus {
         window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
-        direction: None,
     }
 }
 
@@ -275,23 +287,28 @@ fn earlier_destination_intent_then_own_target_uses_observed_target_for_toggle_fl
         attempt_ms: 0,
         arrival: Vec::new(),
     });
-    let trace = crate::world_engine::with_focus_trace_capture(|| {
-        let (reply, settled) = run_batched(&mut engine, &capture, &[(2, toggle_current_float())]);
-        assert_not_rejected(&settled[0].result, "implicit float");
-        assert!(reply.focus_request.is_none());
-        assert!(
-            reply
-                .windows
-                .iter()
-                .any(|row| row.lifetime.0 == "win-b" && row.floating)
-        );
-        assert!(
-            reply
-                .windows
-                .iter()
-                .any(|row| row.lifetime.0 == "win-d" && !row.floating)
-        );
-    });
+    let mut sink = crate::world_diagnostics::VecSink::new(true);
+    let (reply, settled) = run_batched_with_sink(
+        &mut engine,
+        &capture,
+        &[(2, toggle_current_float())],
+        &mut sink,
+    );
+    assert_not_rejected(&settled[0].result, "implicit float");
+    assert!(reply.focus_request.is_none());
+    assert!(
+        reply
+            .windows
+            .iter()
+            .any(|row| row.lifetime.0 == "win-b" && row.floating)
+    );
+    assert!(
+        reply
+            .windows
+            .iter()
+            .any(|row| row.lifetime.0 == "win-d" && !row.floating)
+    );
+    let trace = sink.lines(crate::world_diagnostics::DiagnosticKind::FocusTrace);
     let evals: Vec<_> = trace
         .iter()
         .filter(|line| line.contains(" ev=focus-eval "))
@@ -324,14 +341,14 @@ fn first_decisive_foreground_event_classifies_retirement() {
         assert!(issued.focus_request.is_some());
         let mut capture = observe(3, windows(), events[1]);
         capture.focus_changes = Some(interval(Some(issued.state_revision), &events));
-        let trace = crate::world_engine::with_focus_trace_capture(|| {
-            let (settled, _) = run_batched(&mut engine, &capture, &[]);
-            assert!(settled.focus_request.is_none());
-            assert_eq!(
-                engine.tx(|tx| tx.execution_subject()),
-                Some(WindowId(events[1].to_owned()))
-            );
-        });
+        let mut sink = crate::world_diagnostics::VecSink::new(true);
+        let (settled, _) = run_batched_with_sink(&mut engine, &capture, &[], &mut sink);
+        assert!(settled.focus_request.is_none());
+        assert_eq!(
+            engine.tx(|tx| tx.execution_subject()),
+            Some(WindowId(events[1].to_owned()))
+        );
+        let trace = sink.lines(crate::world_diagnostics::DiagnosticKind::FocusTrace);
         let evals: Vec<_> = trace
             .iter()
             .filter(|line| line.contains(" ev=focus-eval "))

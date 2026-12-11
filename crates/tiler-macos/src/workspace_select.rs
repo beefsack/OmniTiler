@@ -2534,10 +2534,12 @@ pub(crate) fn run_batch_step(
             "spaces-select refuses: no native context to report; no actuation".to_owned(),
         ));
     };
-    let reply = match tiler_protocol::world_admission::handle_report_checked(
+    let mut diagnostics = crate::world_dispatch::DriverDiagnosticSink::new();
+    let reply = match tiler_protocol::world_admission::handle_report_checked_with_diagnostics(
         session.engine_mut(),
         &report,
         &[],
+        Some(&mut diagnostics),
     )
     .outcome
     {
@@ -2633,6 +2635,7 @@ pub(crate) fn run_batch_step(
 }
 
 pub fn run(display: usize, actions: &[InputSemanticAction]) -> Result<String, (i32, String)> {
+    crate::world_dispatch::legacy_core_trace_enabled();
     if actions.is_empty()
         || actions.len() > 16
         || actions.iter().any(|a| {

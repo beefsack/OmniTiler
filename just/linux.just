@@ -12,7 +12,7 @@
 #   $XDG_RUNTIME_DIR/omnitiler-dev/planner-log: line 1 is the structured
 #     ${XDG_STATE_HOME:-$HOME/.local/state}/omnitiler/logs/broker.log path
 #     (the Planner rotates it independently), line 2 is the fixed
-#     .../planner-stderr.log path (core stderr). A relative XDG_STATE_HOME is
+#     .../planner-stderr.log path (unstructured process stderr). A relative XDG_STATE_HOME is
 #     ignored per the XDG base-directory definition.
 # The controller receipt itself is a per-run file under $XDG_RUNTIME_DIR
 # (omnitiler-controller.XXXXXX/ownership), derived dynamically via
@@ -522,7 +522,7 @@ reload:
       devenv shell --impure -- cargo build -p omnitiler || { echo "error: cargo build failed (via devenv shell --impure); old planner $OLD_PID left running" >&2; exit 1; }
     fi
     [[ -x "$BIN" ]] || { echo "error: worktree Planner binary missing after build: $BIN" >&2; exit 1; }
-    # Temporary until DiagnosticSink: validate the fixed stderr path without
+    # Validate the fixed stderr path without
     # touching the running Planner's bytes. A bad log path fails closed with
     # the old Planner still running, and an aborted swap preserves its stderr.
     # The Planner's structured broker.log keeps rotating by name.
