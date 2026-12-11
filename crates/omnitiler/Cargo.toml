@@ -19,7 +19,7 @@ time = "0.3"
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["system"] }
+rustix = { version = "1", features = ["system", "fs", "event", "pipe"] }
 
 [lints]
 workspace = true

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use omnitiler::tray_endpoint::{FRESHNESS_MS, Snapshot, StateView, TrayError, TrayState};
+use omnitiler::tray_endpoint::{Snapshot, StateView, TrayError, TrayState};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -19,8 +19,6 @@ struct Contract {
     schema: i32,
     #[serde(rename = "generationPattern")]
     generation_pattern: String,
-    #[serde(rename = "freshnessMs")]
-    freshness_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,7 +82,6 @@ fn fixture_defines_the_fixed_route_and_signature() {
         fixture.contract.generation_pattern,
         "^[a-z0-9-]{1,32}$(?![\\s\\S])"
     );
-    assert_eq!(fixture.contract.freshness_ms, FRESHNESS_MS);
     assert_eq!(fixture.routes.accepted.method, "PublishSnapshot");
     assert_eq!(fixture.routes.rejected.len(), 4);
     for route in &fixture.routes.rejected {
@@ -93,7 +90,7 @@ fn fixture_defines_the_fixed_route_and_signature() {
 }
 
 #[test]
-fn fixture_vectors_drive_cache_owner_and_freshness_transitions() {
+fn fixture_vectors_drive_cache_owner_and_lifetime_transitions() {
     let fixture = fixture();
 
     for scenario in fixture.scenarios {
@@ -217,7 +214,7 @@ fn schema2_workspace_fields_drive_menu_state_without_identity_logging() {
 }
 
 #[test]
-fn stale_lower_revision_is_refused_without_state_change_and_heartbeat_refreshes() {
+fn stale_lower_revision_is_refused_without_state_change_and_identical_replay_refreshes() {
     let mut state = TrayState::default();
     state.owner_changed(Some(":kwin"));
     state

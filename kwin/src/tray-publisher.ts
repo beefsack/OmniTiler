@@ -1,11 +1,18 @@
 export const TRAY_SCHEMA = 2;
-export const TRAY_HEARTBEAT_MS = 1000;
 export const MAX_SIGNED_REVISION = 2147483647;
 // Join-identity gate: mirrors the tray-bridge contract generation pattern
 // ([a-z0-9-]{1,32}). Only locally owned generations matching this pattern
 // are carried in diagnostics; anything else is omitted, never echoed.
 const GENERATION_PATTERN = /^[a-z0-9-]{1,32}$/;
 
+// Event-driven tray publisher: no timer, no recurring publication. The
+// snapshot is sent at start, on enabled/workspace state changes, and on
+// explicit resync events only (KWin configChanged from a tray startup
+// reconfigure, and planner generation changes). Loss of the KWin owner
+// revokes tray state at the endpoint; a replacement tray is seeded by the
+// tray-startup reconfigure resync or the next generation bind, never by a
+// heartbeat. Resync republishes the identical snapshot at the same
+// revision, which the endpoint accepts as an identical replay.
 export interface TrayPublisherEnvironment {
     readonly isEnabled: () => boolean;
     readonly publishSnapshot: (
@@ -17,7 +24,6 @@ export interface TrayPublisherEnvironment {
         tiled: boolean,
         defaultTiled: boolean,
     ) => void;
-    readonly scheduleOnce: (delayMs: number, callback: () => void) => (() => void) | void;
     readonly createGeneration?: () => string;
     readonly getScope?: () => string;
     readonly isTiled?: () => boolean;
@@ -68,12 +74,11 @@ export class TrayPublisher {
     private defaultTiled = true;
     private started = false;
     private disposed = false;
-    private cancelHeartbeat: (() => void) | undefined;
     // Change-driven bridge failure memory only: the snapshot identity key of
     // the last emitted send failure, or undefined when the last attempt
-    // succeeded. Heartbeat failures for an already-reported snapshot stay
-    // silent; a new snapshot identity or a recovery success emits. Schedule,
-    // state, publication, and retry behavior are unchanged.
+    // succeeded. Resync failures for an already-reported snapshot stay
+    // silent; a new snapshot identity or a recovery success emits. State,
+    // publication, and retry-on-next-event behavior are unchanged.
     private lastBridgeFailure: string | undefined;
 
     constructor(private readonly environment: TrayPublisherEnvironment) {}
@@ -90,21 +95,6 @@ export class TrayPublisher {
         this.defaultTiled = readDefaultTiled(this.environment);
         this.diag("tray", "started", "ok");
         this.publish(true);
-        this.scheduleHeartbeat();
-    }
-
-    private scheduleHeartbeat(): void {
-        if (this.disposed) {
-            return;
-        }
-        this.cancelHeartbeat = this.environment.scheduleOnce(TRAY_HEARTBEAT_MS, () => {
-            this.cancelHeartbeat = undefined;
-            if (this.disposed) {
-                return;
-            }
-            this.heartbeat();
-            this.scheduleHeartbeat();
-        }) ?? undefined;
     }
 
     notifyEnabledChanged(enabled: boolean): void {
@@ -118,7 +108,8 @@ export class TrayPublisher {
     }
 
     // Workspace menu state changed (scope, tiled, or default). Advances the
-    // revision and publishes immediately.
+    // revision and publishes immediately. Ordinary per-reply notification:
+    // change-filtered, so steady-state replies publish nothing.
     notifyWorkspaceChanged(): void {
         if (!this.started || this.disposed) {
             return;
@@ -129,6 +120,27 @@ export class TrayPublisher {
         this.advanceRevision();
         this.diag("tray", "workspace-changed", "ok");
         this.publish(true);
+    }
+
+    // Explicit resync event (tray startup reconfigure via configChanged, or
+    // a changed planner generation): seed a replacement tray by
+    // republishing the current snapshot. Drift advances the revision and
+    // announces like any state change; an identical snapshot republishes
+    // at the same revision silently (endpoint identical replay), with
+    // failures change-driven exactly like state-change sends. Never wired
+    // to ordinary world replies, which would republish per cursor-driven
+    // reply under focus-follows-cursor.
+    resync(): void {
+        if (!this.started || this.disposed) {
+            return;
+        }
+        if (this.refreshWorkspace()) {
+            this.advanceRevision();
+            this.diag("tray", "workspace-changed", "ok");
+            this.publish(true);
+            return;
+        }
+        this.publish(false);
     }
 
     private refreshWorkspace(): boolean {
@@ -142,18 +154,6 @@ export class TrayPublisher {
         this.tiled = tiled;
         this.defaultTiled = defaultTiled;
         return true;
-    }
-
-    private heartbeat(): void {
-        // Steady-state heartbeat stays silent; scope/state/default drift
-        // still advances the revision so the menu never projects stale state.
-        if (this.refreshWorkspace()) {
-            this.advanceRevision();
-            this.diag("tray", "workspace-changed", "ok");
-            this.publish(true);
-            return;
-        }
-        this.publish(false);
     }
 
     private advanceRevision(): void {
@@ -171,15 +171,13 @@ export class TrayPublisher {
         }
         this.disposed = true;
         this.diag("tray", "stopped", "ok");
-        this.cancelHeartbeat?.();
-        this.cancelHeartbeat = undefined;
     }
 
     // Bounded best-effort publication diagnostics. Fixed vocabulary only:
     // component=tray, stage=tray|bridge, lifecycle/change/send events,
     // ok/failed outcomes. Only lifecycle transitions, state-change sends, the
-    // first heartbeat failure per snapshot, and heartbeat recovery emit;
-    // steady-state heartbeat sends stay silent. Snapshot transport errors are
+    // first resync failure per snapshot, and resync recovery emit;
+    // steady-state identical resync sends stay silent. Snapshot transport errors are
     // never logged. Bridge send lines carry the existing-protocol snapshot
     // identity (validated generation token, revision, enabled, tiled,
     // default) so one publication can be joined with the endpoint record;
@@ -227,9 +225,9 @@ export class TrayPublisher {
                 this.tiled,
                 this.defaultTiled,
             );
-            // Bridge outcome for state-change sends only; heartbeat sends
-            // stay silent to avoid per-second spam, except the recovery that
-            // follows a recorded failure. Payload never logged.
+            // Bridge outcome for state-change sends only; identical resync
+            // sends stay silent to avoid resync spam, except the recovery
+            // that follows a recorded failure. Payload never logged.
             // Fire-and-forget send initiation only: publishSnapshot hands the
             // snapshot to callDBus with no reply, so this record never implies
             // endpoint acceptance.
@@ -250,8 +248,8 @@ export class TrayPublisher {
                     void ignored;
                 }
             } else if (key !== this.lastBridgeFailure) {
-                // First heartbeat failure for this snapshot is visible;
-                // identical repeats stay silent to bound 1 Hz failure spam.
+                // First resync failure for this snapshot is visible;
+                // identical repeats stay silent.
                 this.lastBridgeFailure = key;
                 try {
                     this.diag("bridge", "send-failed", "failed", detail);

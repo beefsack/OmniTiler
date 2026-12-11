@@ -177,73 +177,6 @@ fn kwriteconfig_argv_for(executable: &str, default_tiled: bool) -> Vec<String> {
     ]
 }
 
-/// Host-conflict detection for `kwinrc [Windows]` edge settings. Read-only.
-/// Other owner: `kwin/native-effect/unifiedsettings_module.cpp`.
-pub const WINDOW_CONFLICT_GROUP: &str = "Windows";
-pub const KREADCONFIG_EXECUTABLE: &str = "kreadconfig6";
-const KREADCONFIG_BAKED: Option<&str> = option_env!("OMNITILER_KREADCONFIG6");
-
-fn kreadconfig_executable() -> &'static str {
-    KREADCONFIG_BAKED
-        .filter(|path| std::path::Path::new(path).is_absolute())
-        .unwrap_or(KREADCONFIG_EXECUTABLE)
-}
-
-fn read_kwin_bool(key: &str, default: bool) -> Option<bool> {
-    let status = std::process::Command::new(kreadconfig_executable())
-        .args([
-            "--file",
-            "kwinrc",
-            "--group",
-            WINDOW_CONFLICT_GROUP,
-            "--key",
-            key,
-            "--type",
-            "bool",
-            "--default",
-            if default { "true" } else { "false" },
-            "--include-globals",
-        ])
-        .status()
-        .ok()?;
-    match status.code() {
-        Some(0) => Some(true),
-        Some(1) => Some(false),
-        _ => None,
-    }
-}
-
-fn read_kwin_int(key: &str, default: i64) -> Option<i64> {
-    let output = std::process::Command::new(kreadconfig_executable())
-        .args([
-            "--file",
-            "kwinrc",
-            "--group",
-            WINDOW_CONFLICT_GROUP,
-            "--key",
-            key,
-            "--default",
-            &default.to_string(),
-            "--include-globals",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
-}
-
-/// Effective `[Windows]` conflict: `Some(true)` on conflict, `Some(false)`
-/// when all match, `None` when unavailable.
-pub fn read_window_conflicts() -> Option<bool> {
-    Some(
-        read_kwin_bool("ElectricBorderTiling", true)?
-            || read_kwin_bool("ElectricBorderMaximize", true)?
-            || read_kwin_int("ElectricBorders", 0)? != 0,
-    )
-}
-
 /// Real KGlobalAccel toggle dispatch: resolve the `kwin` component, then
 /// invoke the workspace-tiling toggle action by name (default-bound to
 /// `Meta+Y`; the tray itself sends no key). Fire-and-forget; any transport
@@ -1274,9 +1207,8 @@ fn owned_string(value: &str) -> OwnedValue {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::time::Duration;
-
-    use crate::tray_endpoint::FRESHNESS_MS;
 
     use super::*;
 
@@ -1327,20 +1259,57 @@ mod tests {
     }
 
     #[test]
-    fn stale_endpoint_state_is_passive_and_unavailable() {
-        let started = Instant::now() - Duration::from_millis(FRESHNESS_MS);
-        let stale = projection(Some(true), started);
-        assert_eq!(stale.status(), "NeedsAttention");
+    fn invalidated_endpoint_state_is_needs_attention() {
+        // Lifetime validity: age alone never expires a snapshot; owner
+        // loss (explicit invalidation) does, immediately.
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.owner_changed(Some(":kwin"));
+            guard
+                .publish_snapshot(
+                    2,
+                    "generation".to_owned(),
+                    0,
+                    true,
+                    "ws-1".to_owned(),
+                    true,
+                    true,
+                    0,
+                )
+                .unwrap();
+        }
+        let projection = TrayProjection::new(Arc::clone(&state), Instant::now());
+        assert_eq!(projection.status(), "Active");
+        state.lock().unwrap().owner_changed(None);
+        assert_eq!(projection.status(), "NeedsAttention");
     }
 
     #[test]
-    fn expired_active_state_is_not_suppressed_by_the_status_cache() {
-        let started = Instant::now() - Duration::from_millis(FRESHNESS_MS);
-        let stale = projection(Some(true), started);
-        stale.remember_status("Active".to_owned());
+    fn invalidated_active_state_is_not_suppressed_by_the_status_cache() {
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.owner_changed(Some(":kwin"));
+            guard
+                .publish_snapshot(
+                    2,
+                    "generation".to_owned(),
+                    0,
+                    true,
+                    "ws-1".to_owned(),
+                    true,
+                    true,
+                    0,
+                )
+                .unwrap();
+        }
+        let projection = TrayProjection::new(Arc::clone(&state), Instant::now());
+        projection.remember_status("Active".to_owned());
+        state.lock().unwrap().owner_changed(None);
 
-        assert_eq!(stale.status(), "NeedsAttention");
-        assert!(stale.should_emit_status("NeedsAttention"));
+        assert_eq!(projection.status(), "NeedsAttention");
+        assert!(projection.should_emit_status("NeedsAttention"));
     }
 
     #[test]
@@ -1619,7 +1588,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_snapshot_disables_toggle_and_radios_but_keeps_settings() {
+    fn missing_snapshot_disables_toggle_and_radios_but_keeps_settings() {
         let stale = TrayProjection::new(
             {
                 let state = Arc::new(Mutex::new(TrayState::default()));
@@ -1657,14 +1626,9 @@ mod tests {
             Some(true)
         );
 
-        let expired = projection_full(
-            Some(true),
-            Some(true),
-            Some(true),
-            Instant::now() - Duration::from_millis(FRESHNESS_MS),
-        );
-        assert!(expired.fresh_workspace_state().is_none());
-        assert!(!expired.tile_toggle_enabled());
+        let absent = projection_full(None, None, None, Instant::now());
+        assert!(absent.fresh_workspace_state().is_none());
+        assert!(!absent.tile_toggle_enabled());
     }
 
     #[test]

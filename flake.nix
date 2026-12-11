@@ -292,8 +292,6 @@
             "${pkgs.kdePackages.kcmutils}/bin/kcmshell6";
           env.OMNITILER_KWRITECONFIG6 =
             "${pkgs.kdePackages.kconfig}/bin/kwriteconfig6";
-          env.OMNITILER_KREADCONFIG6 =
-            "${pkgs.kdePackages.kconfig}/bin/kreadconfig6";
           # Shared compile-time identity: self.rev or local-dev.
           env.OMNITILER_SOURCE_REV = sourceRev;
           preCheck = ''

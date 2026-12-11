@@ -413,6 +413,10 @@ export interface WorldEntryOverrides {
     readonly generation?: unknown;
     readonly floatIntent?: boolean;
     readonly onWorkspaceTilingChanged?: (snapshot: { scope: string; tiled: boolean; defaultTiled: boolean }) => void;
+    // Tray-only seeding seam: invoked once on a changed planner generation
+    // (authenticated discovery bind) and on KWin configChanged, never per
+    // applied reply. Production entry republishes the tray snapshot there.
+    readonly onTraySnapshotResync?: () => void;
 }
 
 export interface WorldEntryHandle {
@@ -4448,6 +4452,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         // of holding a pre-restart paint.
                         try {
                             presentationSubscriber.notifyGeneration(parsed.gen);
+                        } catch (error) {
+                            void error;
+                        }
+                    }
+                    if (changed) {
+                        try {
+                            overrides.onTraySnapshotResync?.();
                         } catch (error) {
                             void error;
                         }
@@ -9196,6 +9207,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // same-axis, refill, born-maximized, default-tiling) re-resolve
             // per dispatch independently.
             const onConfigChanged = (): void => {
+                try {
+                    overrides.onTraySnapshotResync?.();
+                } catch (error) {
+                    void error;
+                }
                 try {
                     const drifted = settings.checkStartupDrift();
                     if (drifted.length > 0) {

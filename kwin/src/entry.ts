@@ -14,8 +14,6 @@ import { TrayPublisher } from "./tray-publisher";
 // feed one debounced fresh-snapshot resync. The legacy plan route is
 // removed; only the world route exists on this path.
 
-const trayTimers = new Set<QTimer>();
-
 // The world adapter owns no tiling state locally; the tray snapshot projects
 // the live scope from the latest accepted Planner mapping. The tray invokes
 // the toggle over KGlobalAccel; the menu waits for the next published state.
@@ -67,6 +65,16 @@ const planHandle = startWorldAdapterEntry({
             void error;
         }
     },
+    // Tray seeding events only: KWin configChanged (fired by the tray's one
+    // startup reconfigure) and changed planner generations. Never wired to
+    // ordinary applied replies.
+    onTraySnapshotResync: () => {
+        try {
+            trayHolder.current?.resync();
+        } catch (error) {
+            void error;
+        }
+    },
 });
 
 const trayPublisher = new TrayPublisher({
@@ -89,24 +97,6 @@ const trayPublisher = new TrayPublisher({
             tiled,
             defaultTiled,
         );
-    },
-    scheduleOnce: (delayMs, callback) => {
-        const timer = new QTimer();
-        trayTimers.add(timer);
-        timer.interval = delayMs;
-        timer.singleShot = true;
-        timer.timeout.connect(() => {
-            try {
-                callback();
-            } finally {
-                trayTimers.delete(timer);
-            }
-        });
-        timer.start();
-        return () => {
-            timer.stop();
-            trayTimers.delete(timer);
-        };
     },
 });
 

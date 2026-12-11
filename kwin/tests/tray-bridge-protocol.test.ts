@@ -41,7 +41,6 @@ type Fixture = {
     signature: string;
     schema: number;
     generationPattern: string;
-    freshnessMs: number;
   };
   routes: { accepted: Route; rejected: Route[] };
   scenarios: { name: string; events: Event[] }[];
@@ -124,9 +123,10 @@ function rememberGeneration(history: string[], generation: string): void {
   }
 }
 
-function isCurrent(state: State, now: number, freshnessMs: number): boolean {
-  return state.owner && state.snapshot !== null && state.refreshedAt !== null &&
-    now - state.refreshedAt < freshnessMs;
+function isCurrent(state: State): boolean {
+  // Lifetime freshness: current while the owner epoch and snapshot stand;
+  // elapsed time alone never expires a healthy idle snapshot.
+  return state.owner && state.snapshot !== null && state.refreshedAt !== null;
 }
 
 function applyPublish(state: State, route: Route, args: unknown[], now: number, contract: Fixture["contract"]): void {
@@ -174,11 +174,11 @@ function applyPublish(state: State, route: Route, args: unknown[], now: number, 
   }
 }
 
-function assertState(state: State, now: number, expected: ExpectedState, freshnessMs: number): void {
+function assertState(state: State, expected: ExpectedState): void {
   assert.equal(state.owner, expected.owner);
   assert.deepEqual(state.snapshot, expected.snapshot);
   assert.equal(state.refreshedAt, expected.refreshedAt);
-  assert.equal(isCurrent(state, now, freshnessMs), expected.current);
+  assert.equal(isCurrent(state), expected.current);
 }
 
 test("tray bridge fixture defines one method and rejects other routes", () => {
@@ -190,7 +190,6 @@ test("tray bridge fixture defines one method and rejects other routes", () => {
     signature: "isibsbb",
     schema: 2,
      generationPattern: "^[a-z0-9-]{1,32}$(?![\\s\\S])",
-    freshnessMs: 30000,
   });
   assert.equal(fixture.routes.rejected.length, 4);
 
@@ -306,7 +305,7 @@ test("tray bridge fixture proves the local codec and state machine", () => {
         case "transport-failure":
           break;
       }
-      assertState(state, now, event.expected, fixture.contract.freshnessMs);
+      assertState(state, event.expected);
     }
   }
 });

@@ -40,9 +40,6 @@ function entrySource(): string {
 function setup(initialEnabled = true, generations = ["first", "second"]): {
     readonly publisher: TrayPublisher;
     readonly snapshots: Snapshot[];
-    readonly heartbeat: () => void;
-    readonly scheduleCount: () => number;
-    readonly cancelCount: () => number;
     readonly setEnabled: (value: boolean) => void;
     readonly setScope: (value: string) => void;
     readonly setTiled: (value: boolean) => void;
@@ -52,9 +49,6 @@ function setup(initialEnabled = true, generations = ["first", "second"]): {
     let scope = "";
     let tiled = true;
     let defaultTiled = true;
-    let heartbeat: (() => void) | undefined;
-    let schedules = 0;
-    let cancellations = 0;
     const snapshots: Snapshot[] = [];
     const publisher = new TrayPublisher({
         isEnabled: () => enabled,
@@ -64,13 +58,6 @@ function setup(initialEnabled = true, generations = ["first", "second"]): {
         publishSnapshot: (schema, generation, revision, currentEnabled, currentScope, currentTiled, currentDefault) => {
             snapshots.push({ schema, generation, revision, enabled: currentEnabled, currentScope, tiled: currentTiled, defaultTiled: currentDefault });
         },
-        scheduleOnce: (_delayMs, callback) => {
-            schedules += 1;
-            heartbeat = callback;
-            return () => {
-                cancellations += 1;
-            };
-        },
         createGeneration: () => {
             const generation = generations.shift();
             assert.ok(generation);
@@ -78,13 +65,9 @@ function setup(initialEnabled = true, generations = ["first", "second"]): {
         },
     });
     publisher.start();
-    assert.ok(heartbeat);
     return {
         publisher,
         snapshots,
-        heartbeat,
-        scheduleCount: () => schedules,
-        cancelCount: () => cancellations,
         setEnabled: (value) => {
             enabled = value;
         },
@@ -100,14 +83,21 @@ function setup(initialEnabled = true, generations = ["first", "second"]): {
     };
 }
 
-test("publishes the startup snapshot and retries it on each heartbeat", () => {
+test("publishes the startup snapshot once and only republishes on resync", () => {
     const contract = fixture().contract;
     const state = setup();
 
     assert.deepEqual(state.snapshots, [{ schema: 2, generation: "first", revision: 0, enabled: true, currentScope: "", tiled: true, defaultTiled: true }]);
     assert.match("first", new RegExp(contract.generationPattern));
 
-    state.heartbeat();
+    // No recurring publication: an environment-only change publishes
+    // nothing until an explicit event (notify or resync) occurs.
+    state.setEnabled(false);
+    assert.equal(state.snapshots.length, 1);
+
+    // Resync republishes the identical snapshot at the same revision so a
+    // replacement tray seeds without waiting for a state change.
+    state.publisher.resync();
     assert.deepEqual(state.snapshots[state.snapshots.length - 1], {
         schema: 2,
         generation: "first",
@@ -118,18 +108,6 @@ test("publishes the startup snapshot and retries it on each heartbeat", () => {
         defaultTiled: true,
     });
     assert.equal(state.snapshots.length, 2);
-
-    state.setEnabled(false);
-    state.heartbeat();
-    assert.deepEqual(state.snapshots[state.snapshots.length - 1], {
-        schema: 2,
-        generation: "first",
-        revision: 0,
-        enabled: true,
-        currentScope: "",
-        tiled: true,
-        defaultTiled: true,
-    });
 });
 
 test("increments revision only when enabled changes", () => {
@@ -191,9 +169,8 @@ test("rolls generation when an enabled transition reaches the signed revision li
     });
 });
 
-test("retries after a one-way transport failure", () => {
+test("retries after a one-way transport failure on the next event", () => {
     let enabled = true;
-    let heartbeat: (() => void) | undefined;
     let attempts = 0;
     const publisher = new TrayPublisher({
         isEnabled: () => enabled,
@@ -203,24 +180,20 @@ test("retries after a one-way transport failure", () => {
                 throw new Error("transport unavailable");
             }
         },
-        scheduleOnce: (_delayMs, callback) => {
-            heartbeat = callback;
-        },
         createGeneration: () => "first",
     });
 
     publisher.start();
-    assert.ok(heartbeat);
-    heartbeat();
+    assert.equal(attempts, 1);
+    publisher.resync();
     assert.equal(attempts, 2);
     enabled = false;
     publisher.notifyEnabledChanged(false);
     assert.equal(attempts, 3);
 });
 
-test("retries a failed immediate transition on heartbeat without another revision", () => {
+test("retries a failed immediate transition on resync without another revision", () => {
     let enabled = true;
-    let heartbeat: (() => void) | undefined;
     let attempts = 0;
     const publisher = new TrayPublisher({
         isEnabled: () => enabled,
@@ -230,9 +203,6 @@ test("retries a failed immediate transition on heartbeat without another revisio
                 throw new Error("transition transport unavailable");
             }
         },
-        scheduleOnce: (_delayMs, callback) => {
-            heartbeat = callback;
-        },
         createGeneration: () => "first",
     });
 
@@ -240,44 +210,39 @@ test("retries a failed immediate transition on heartbeat without another revisio
     enabled = false;
     publisher.notifyEnabledChanged(false);
     assert.equal(attempts, 2);
-    assert.ok(heartbeat);
 
-    heartbeat();
+    publisher.resync();
     assert.equal(attempts, 3);
     const internals = publisher as unknown as { revision: number; enabled: boolean };
     assert.equal(internals.revision, 1);
     assert.equal(internals.enabled, false);
 });
 
-test("retains each tray timer through its timeout callback", () => {
+test("entry tray hookup uses no timer and wires resync only to tray seeding events", () => {
     const source = entrySource();
-    const scheduleOnce = source.slice(source.lastIndexOf("const trayTimers ="));
+    const traySlice = source.slice(source.indexOf("new TrayPublisher"), source.indexOf("trayPublisher.start()"));
 
-    assert.match(scheduleOnce, /const trayTimers = new Set<QTimer>\(\);/);
-    assert.match(
-        scheduleOnce,
-        /trayTimers\.add\(timer\);[\s\S]*timer\.timeout\.connect\(\(\) => \{[\s\S]*callback\(\);[\s\S]*finally \{[\s\S]*trayTimers\.delete\(timer\);/,
-    );
+    assert.ok(!source.includes("trayTimers"), "entry must not retain a tray timer set");
+    assert.ok(!source.includes("TRAY_HEARTBEAT"), "entry must not reference a heartbeat");
+    assert.ok(!traySlice.includes("scheduleOnce"), "tray publisher construction must not schedule");
+    assert.match(source, /onTraySnapshotResync: \(\) => \{[\s\S]*trayHolder\.current\?\.resync\(\);/);
+    assert.match(source, /onWorkspaceTilingChanged: \(\) => \{[\s\S]*trayHolder\.current\?\.notifyWorkspaceChanged\(\);/);
+    assert.ok(!/onWorkspaceTilingChanged: \(\) => \{[^}]*resync\(\)/.test(source), "ordinary replies must not resync");
 });
 
 function setupWithLog(initialEnabled = true, generations = ["first", "second"]): {
     readonly publisher: TrayPublisher;
     readonly snapshots: Snapshot[];
     readonly lines: string[];
-    readonly heartbeat: () => void;
     readonly setEnabled: (value: boolean) => void;
 } {
     let enabled = initialEnabled;
-    let heartbeat: (() => void) | undefined;
     const snapshots: Snapshot[] = [];
     const lines: string[] = [];
     const publisher = new TrayPublisher({
         isEnabled: () => enabled,
         publishSnapshot: (schema, generation, revision, currentEnabled, currentScope, currentTiled, currentDefault) => {
             snapshots.push({ schema, generation, revision, enabled: currentEnabled, currentScope, tiled: currentTiled, defaultTiled: currentDefault });
-        },
-        scheduleOnce: (_delayMs, callback) => {
-            heartbeat = callback;
         },
         createGeneration: () => {
             const generation = generations.shift();
@@ -289,12 +254,10 @@ function setupWithLog(initialEnabled = true, generations = ["first", "second"]):
         },
     });
     publisher.start();
-    assert.ok(heartbeat);
     return {
         publisher,
         snapshots,
         lines,
-        heartbeat,
         setEnabled: (value) => {
             enabled = value;
         },
@@ -309,7 +272,7 @@ test("emits bounded lifecycle and send-initiation lines only for state changes",
         "omnitiler:route-diag component=tray stage=bridge event=send-initiated outcome=ok generation=first revision=0 enabled=true tiled=true defaultTiled=true",
     ]);
 
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.lines.length, 2);
     assert.equal(state.snapshots.length, 2);
 
@@ -369,14 +332,10 @@ test("emits bounded lifecycle and send-initiation lines only for state changes",
 
 test("send failure emits a bounded refusal without error text", () => {
     const lines: string[] = [];
-    let heartbeat: (() => void) | undefined;
     const publisher = new TrayPublisher({
         isEnabled: () => true,
         publishSnapshot: () => {
             throw new Error("transport unavailable: secret-payload");
-        },
-        scheduleOnce: (_delayMs, callback) => {
-            heartbeat = callback;
         },
         createGeneration: () => "first",
         log: (message) => {
@@ -393,20 +352,18 @@ test("send failure emits a bounded refusal without error text", () => {
         assert.ok(!line.includes("transport") && !line.includes("secret"));
     }
 
-    assert.ok(heartbeat);
-    heartbeat();
+    // Identical resync retry of the same failing snapshot stays silent.
+    publisher.resync();
     assert.equal(lines.length, 2);
 });
 
 function setupFlakyTransport(): {
     readonly publisher: TrayPublisher;
     readonly lines: string[];
-    readonly heartbeat: () => void;
     failNext: (value: boolean) => void;
     readonly attempts: () => number;
 } {
     const lines: string[] = [];
-    let heartbeat: (() => void) | undefined;
     let failing = false;
     let attempts = 0;
     const publisher = new TrayPublisher({
@@ -417,20 +374,15 @@ function setupFlakyTransport(): {
                 throw new Error("transport unavailable");
             }
         },
-        scheduleOnce: (_delayMs, callback) => {
-            heartbeat = callback;
-        },
         createGeneration: () => "first",
         log: (message) => {
             lines.push(message);
         },
     });
     publisher.start();
-    assert.ok(heartbeat);
     return {
         publisher,
         lines,
-        heartbeat,
         failNext: (value) => {
             failing = value;
         },
@@ -438,7 +390,7 @@ function setupFlakyTransport(): {
     };
 }
 
-test("a heartbeat failure after an initial success becomes visible once", () => {
+test("a resync failure after an initial success becomes visible once", () => {
     const state = setupFlakyTransport();
     assert.deepEqual(state.lines, [
         "omnitiler:route-diag component=tray stage=tray event=started outcome=ok",
@@ -446,63 +398,63 @@ test("a heartbeat failure after an initial success becomes visible once", () => 
     ]);
 
     state.failNext(true);
-    state.heartbeat();
+    state.publisher.resync();
     assert.deepEqual(state.lines.slice(2), [
         "omnitiler:route-diag component=tray stage=bridge event=send-failed outcome=failed generation=first revision=0 enabled=true tiled=true defaultTiled=true",
     ]);
     assert.equal(state.attempts(), 2);
 });
 
-test("repeated identical heartbeat failures stay silent", () => {
+test("repeated identical resync failures stay silent", () => {
     const state = setupFlakyTransport();
     state.failNext(true);
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.lines.length, 3);
 
-    state.heartbeat();
-    state.heartbeat();
+    state.publisher.resync();
+    state.publisher.resync();
     assert.equal(state.lines.length, 3);
     assert.equal(state.attempts(), 4);
 });
 
-test("heartbeat recovery to success is visible, then steady state is silent", () => {
+test("resync recovery to success is visible, then steady state is silent", () => {
     const state = setupFlakyTransport();
     state.failNext(true);
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.lines.length, 3);
 
     state.failNext(false);
-    state.heartbeat();
+    state.publisher.resync();
     assert.deepEqual(state.lines.slice(3), [
         "omnitiler:route-diag component=tray stage=bridge event=send-initiated outcome=ok generation=first revision=0 enabled=true tiled=true defaultTiled=true",
     ]);
 
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.lines.length, 4);
 });
 
-test("a later distinct heartbeat failure is visible again", () => {
+test("a later distinct resync failure is visible again", () => {
     const state = setupFlakyTransport();
     state.failNext(true);
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.lines.length, 3);
 
     // Same snapshot keeps failing silently.
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.lines.length, 3);
 
     // Recovery clears the memory; the next failure for any snapshot emits.
     state.failNext(false);
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.lines.length, 4);
 
     state.failNext(true);
-    state.heartbeat();
+    state.publisher.resync();
     assert.deepEqual(state.lines.slice(4), [
         "omnitiler:route-diag component=tray stage=bridge event=send-failed outcome=failed generation=first revision=0 enabled=true tiled=true defaultTiled=true",
     ]);
     // Identical repeats after the second report stay silent again.
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.lines.length, 5);
 });
 
@@ -511,7 +463,6 @@ test("an unvalidated generation token is omitted from diagnostics, never echoed"
     const publisher = new TrayPublisher({
         isEnabled: () => true,
         publishSnapshot: () => {},
-        scheduleOnce: () => {},
         createGeneration: () => "BAD\ninjected generation=true",
         log: (message) => {
             lines.push(message);
@@ -534,7 +485,6 @@ test("a throwing log sink never interferes with publication", () => {
         publishSnapshot: (schema, generation, revision, enabled, currentScope, tiled, defaultTiled) => {
             snapshots.push({ schema, generation, revision, enabled, currentScope, tiled, defaultTiled });
         },
-        scheduleOnce: () => {},
         createGeneration: () => "first",
         log: () => {
             throw new Error("sink down");
@@ -549,16 +499,15 @@ test("a throwing log sink never interferes with publication", () => {
         { schema: 2, generation: "first", revision: 1, enabled: false, currentScope: "", tiled: true, defaultTiled: true },
     ]);
 });
-test("does not publish or reschedule after disposal", () => {
+test("does not publish after disposal", () => {
     const state = setup();
-    const schedules = state.scheduleCount();
     state.publisher.dispose();
 
-    state.heartbeat();
+    state.publisher.resync();
+    state.publisher.notifyWorkspaceChanged();
+    state.publisher.notifyEnabledChanged(false);
 
     assert.equal(state.snapshots.length, 1);
-    assert.equal(state.scheduleCount(), schedules);
-    assert.equal(state.cancelCount(), 1);
 });
 
 test("publishes schema v2 with scope, tiled, and default; empty scope when none", () => {
@@ -585,17 +534,19 @@ test("publishes schema v2 with scope, tiled, and default; empty scope when none"
     assert.equal(state.snapshots[state.snapshots.length - 1]?.revision, 1);
 });
 
-test("heartbeat converges scope drift with a revision bump, then stays silent", () => {
+test("resync converges scope drift with a revision bump, then republishes identically", () => {
     const state = setup();
     state.setScope("ws-2");
     const before = state.snapshots.length;
-    state.heartbeat();
+    state.publisher.resync();
     assert.equal(state.snapshots.length, before + 1);
     assert.deepEqual(
         [state.snapshots[state.snapshots.length - 1]?.currentScope, state.snapshots[state.snapshots.length - 1]?.revision],
         ["ws-2", 1],
     );
-    state.heartbeat();
+    // Identical resync republishes at the same revision (endpoint
+    // identical replay); it does not bump again.
+    state.publisher.resync();
     assert.equal(state.snapshots[state.snapshots.length - 1]?.revision, 1);
 });
 

@@ -6,8 +6,7 @@
     "method": "PublishSnapshot",
     "signature": "isibsbb",
     "schema": 2,
-    "generationPattern": "^[a-z0-9-]{1,32}$(?![\\s\\S])",
-    "freshnessMs": 30000
+    "generationPattern": "^[a-z0-9-]{1,32}$(?![\\s\\S])"
   },
   "routes": {
     "accepted": {
@@ -155,7 +154,7 @@
               "defaultTiled": true
             },
             "refreshedAt": 0,
-            "current": false
+            "current": true
           }
         },
         {
