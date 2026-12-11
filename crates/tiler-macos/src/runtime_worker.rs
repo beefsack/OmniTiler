@@ -1333,8 +1333,15 @@ pub(crate) fn app_worker_main(
     // Backend exists: queue admission before marking ready, so `Ready`
     // implies the engine `Launch` is already in the control lane. Dropped on
     // a stopped runtime (the entry is gone; the engine rejects it as stale).
-    let _ = inbox.send_control(EngineJob::Launch { pid, generation });
-    *ready.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Ok(()));
+    // The readiness lock is held across the (nonblocking) enqueue so the
+    // converse also holds: anything the engine does with this `Launch`
+    // (such as logging its registration) happens after a reader of
+    // `worker_ready` can only observe `Ready`.
+    {
+        let mut ready = ready.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _ = inbox.send_control(EngineJob::Launch { pid, generation });
+        *ready = Some(Ok(()));
+    }
     // A stop that raced creation must not begin AX work: readiness was
     // already reported, so fall through to honest teardown instead.
     if stop.load(Ordering::SeqCst) || frames.is_stopped() {

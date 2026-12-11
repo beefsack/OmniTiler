@@ -2563,10 +2563,10 @@ fn async_launch_reports_readiness_without_blocking() {
         .handle
         .launch_app_async(APP_A)
         .expect("async admits");
-    // The worker queues its engine Launch before marking ready, and the
-    // engine logs registration synchronously - so the ring entry proves
-    // readiness without polling the record. (No sleep: every ring append
-    // notifies the parked waiter.)
+    // The worker queues its engine Launch and marks ready under the
+    // readiness lock, and the engine logs registration synchronously after
+    // dequeuing it - so the ring entry proves readiness without polling the
+    // record. (No sleep: every ring append notifies the parked waiter.)
     wait_log_entries(
         &fixture.handle,
         |log| {
