@@ -22,7 +22,7 @@
   Adapters choose which fields to expose and on which surfaces; the shared catalog carries no host exposure flags.
 - Why: shared semantics stay consistent without duplicating the exposure already described by adapter UI and storage mappings.
 - Assumes / revisit if: KDE catalog migration uses generated descriptors and drift checking; macOS participation stays consumer-driven. Existing platform storage/adoption contracts remain authoritative.
-- Status: active, 2026-10-16
+- Status: active, 2026-10-16, amended User 2026-12-07 (S4: canonical pages replace legacy tabs in the core catalog)
 - Evidence: [Windows catalog](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/shared-settings-catalog-windows-tabs.md), [KDE catalog](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-settings-core-catalog.md).
 
 ### Settings correction and proof-owner boundary
