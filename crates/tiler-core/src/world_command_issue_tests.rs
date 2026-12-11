@@ -1974,7 +1974,7 @@ fn local_preconvergence_persists_after_invalid_direction_refusal() {
 }
 
 #[test]
-fn local_composed_maximize_rollback_and_pointer_half_pair_refusal() {
+fn local_composed_maximize_rollback() {
     let mut engine = new_composed_engine();
     let mut bootstrap = focus_report_v4();
     for row in &mut bootstrap.windows {
@@ -2040,27 +2040,6 @@ fn local_composed_maximize_rollback_and_pointer_half_pair_refusal() {
         engine.world.runtime.composed_maximized.contains(&win_a),
         "composed_maximized bit must be restored on post-inset rejection"
     );
-
-    let same_axis_pair = engine.tx(|tx| {
-        tx.run_local_operation(
-            3,
-            &CoreCommand::PointerResize {
-                window: crate::directional::WindowId("win-b".to_owned()),
-                direction: crate::directional::Direction::Right,
-                boundary: 250,
-                second: Some((crate::directional::Direction::Left, 250)),
-            },
-            &empty_by_id,
-            &BTreeSet::new(),
-        )
-    });
-    match same_axis_pair {
-        CommandApplied::Rejected { kind, message } => {
-            assert_eq!(kind, "direction-invalid");
-            assert_eq!(message, "direction is invalid");
-        }
-        _ => panic!("expected direction-invalid refusal"),
-    }
 }
 
 /// Composed-sticky exclusion: on hosts without a native sticky fact the raw

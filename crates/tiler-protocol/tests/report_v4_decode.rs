@@ -2364,7 +2364,12 @@ fn v4_writer_refuses_inconsistent_metadata() {
     let mut decoded = decode_ok("messages/report-empty.json");
     decoded.report.command_seq = Some(1);
     decoded.report.command = Some(tiler_core::world_report::WorldCommand::Operation(
-        tiler_core::boundary::CoreCommand::Reconcile,
+        tiler_core::boundary::CoreCommand::Move {
+            window: tiler_core::directional::WindowId("win-a".to_owned()),
+            direction: tiler_core::directional::Direction::Right,
+            cross_output_transfer: false,
+            same_axis_move: tiler_core::directional::SameAxisMove::GroupWithNeighbor,
+        },
     ));
     let error = encode_report_v4(&decoded).expect_err("unpromoted operation refuses");
     assert_eq!(error.kind, "snapshot-invalid");

@@ -794,8 +794,7 @@ applicable unknowns are queued, evidenced absent verbs are not.
   proposals, keyboard and pointer alike; adapter only gates
   fullscreen/maximize); host KWin interactive move/resize is the
   applicable journey, untraced. `S(S-ours-fltrefuse)`; host journey queued.
-- Then Ours Windows: project route refused (shared-Engine `NotTiled`;
-  gesture maps to `CoreCommand::PointerResize` but the float proposal
-  refuses); host Win32 move/size is the applicable journey, untraced.
+- Then Ours Windows: project route refused (shared-Engine `NotTiled`);
+  host Win32 move/size is the applicable journey, untraced.
   `S(S-ours-winbind)` + `S(S-ours-fltrefuse)`; host journey queued.
 - Variant hook: provisional/TBD (semantic snap stays R-FLT-10/11).

@@ -1,13 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use crate::boundary::CoreCommand;
 use crate::directional::{Direction, Node, NodeId, OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
-use crate::ids::{CorrelationId, OwnerId};
 use crate::seed::EngineWindow;
 use crate::session::{DomainKey, ExceptionFlags, OutputDomain, RefusalKind};
 use crate::size_hints::WindowSizeHints;
-use crate::world_engine::{EventIssue, KIND_OPERATION, StagedDomain, WorldEngine};
 
 use super::outcome::{LayoutFailure, PairOperationFailure};
 use super::pair::PairAssemblyFailure;
@@ -326,7 +321,7 @@ fn float_cross_edge_conditions_refuse_without_mutation() {
         assert_eq!(layout.focus_leaf(&k1), Some(&nid("la")));
     }
 
-    // Missing adjacency refuses at both layout pair assembly and WorldEngine boundary.
+    // Missing adjacency refuses at layout pair assembly.
     let lone_dom = domain_ws("out-1", "ws-a", vec![]);
     let lone_ctx = PairOperationContext {
         source_domain: &lone_dom,
@@ -339,50 +334,6 @@ fn float_cross_edge_conditions_refuse_without_mutation() {
             PairAssemblyFailure::DomainMismatch
         ))
     );
-
-    let mut engine = WorldEngine::new("gen-1").expect("valid generation");
-    let issue = EventIssue {
-        owner: OwnerId::parse("owner-1").expect("valid owner"),
-        correlation: CorrelationId::parse("corr-1").expect("valid correlation"),
-    };
-    engine
-        .world
-        .workspace
-        .live_topology
-        .insert("out-1".to_owned(), lone_dom.bounds);
-    let win_a = eng("win-a", &k1, false);
-    let win_f = eng("win-f", &k1, true);
-    engine.world.staged.domains = vec![StagedDomain {
-        key: k1.clone(),
-        bounds: lone_dom.bounds,
-        gap: lone_dom.gap,
-        outer_gap: 0,
-        resize: crate::policy::ScaledResize::unscaled(),
-        windows: vec![win_a.clone(), win_f.clone()],
-        focused: win("win-f"),
-        minimized: Vec::new(),
-        unreadable: Vec::new(),
-        closed: Vec::new(),
-        readable: true,
-        hold: None,
-    }];
-    let mut by_id = BTreeMap::new();
-    by_id.insert(&win_a.window, &win_a);
-    by_id.insert(&win_f.window, &win_f);
-    let held = BTreeSet::new();
-    let cmd = CoreCommand::Focus {
-        window: crate::directional::WindowId("win-f".to_owned()),
-        direction: Direction::Right,
-        cross_output_transfer: true,
-        float_subject: true,
-    };
-    assert!(matches!(
-        engine.tx(|tx| tx.execute_operation(&issue, 1, &cmd, &by_id, &held)),
-        crate::world_commands::CommandApplied::Rejected {
-            kind: KIND_OPERATION,
-            ..
-        }
-    ));
 
     // An empty target output refuses without crossing.
     let mut empty_layout = WorldLayout::new();

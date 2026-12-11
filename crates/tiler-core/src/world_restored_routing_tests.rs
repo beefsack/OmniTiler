@@ -1169,98 +1169,6 @@ fn move_and_resize_ride_the_snapshot() {
 }
 
 #[test]
-fn drag_drop_pair_resolves_pointer_target() {
-    // Two side-by-side outputs: the mover still homes the source (native
-    // reassignment has not happened) while the pointer names the
-    // destination. The world op resolves the pointer domain, never the
-    // mover homing.
-    let screens = vec![
-        screen_full("out-a", rect(0, 0, 300, 100)),
-        screen_full("out-b", rect(800, 0, 300, 100)),
-    ];
-    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("valid generation");
-    let first = accepted(
-        &mut engine,
-        &report(
-            1,
-            1,
-            screens.clone(),
-            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
-            "win-a",
-            None,
-            None,
-        ),
-    );
-    let view_a = output_view(&first, "out-a").expect("view a");
-    let drop = report(
-        2,
-        2,
-        screens,
-        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
-        "win-a",
-        None,
-        None,
-    );
-    let (drop_outcome, _) = engine.handle_report(&drop, &[]);
-    assert!(matches!(drop_outcome, WorldOutcome::Accepted(_)));
-    let applied = engine.tx(|tx| {
-        tx.execute_command(
-            &crate::world_engine::EventIssue {
-                owner: crate::ids::OwnerId::parse("adapter-1").expect("owner"),
-                correlation: crate::ids::CorrelationId::parse("req-2").expect("corr"),
-            },
-            87,
-            &WorldCommand::Operation(CoreCommand::DragDrop {
-                window: crate::directional::WindowId("win-a".to_owned()),
-                x: 810,
-                y: 50,
-                hover_prior: None,
-                source: Some(crate::session::DomainKey {
-                    output: OutputId("out-a".to_owned()),
-                    workspace: WorkspaceId(view_a),
-                }),
-            }),
-            &std::collections::BTreeSet::new(),
-            None,
-            None,
-        )
-    });
-    assert!(matches!(
-        applied,
-        crate::world_commands::CommandApplied::NoEffect
-    ));
-    let mut follow = drop.clone();
-    follow.observation_seq = 3;
-    follow.request_seq = 3;
-    follow.request_id = "req-3".to_owned();
-    let (drop_outcome, drop_settlements) = engine.handle_report(&follow, &[]);
-    let reply = match drop_outcome {
-        WorldOutcome::Accepted(reply) => reply,
-        other => panic!("expected accepted drop, got {other:?}"),
-    };
-    assert!(drop_settlements.is_empty());
-    assert!(
-        matches!(
-            reply.transfers.as_slice(),
-            [t] if matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-a")
-                && t.target_output.0 == "out-b"
-                && t.operation_id == "op-87"
-        ),
-        "pointer-domain transfer: {:?}",
-        reply.transfers
-    );
-    assert_eq!(row_of(&reply, "win-a").output.0, "out-b");
-    assert_eq!(
-        reply
-            .windows
-            .iter()
-            .filter(|w| w.lifetime.0 == "win-a")
-            .count(),
-        1
-    );
-}
-
-#[test]
 fn operation_send_retains_and_foreign_routes_refuse() {
     let (mut engine, screens, view_a, ring) = two_output_world();
     // Read-only operation reconciles with no effect.
@@ -2164,9 +2072,9 @@ fn assert_pair_gaps(engine: &WorldEngine, key_a: &DomainKey, key_b: &DomainKey) 
 }
 
 #[test]
-fn operation_drag_pair_preserves_configured_outer_across_outputs() {
-    // Preview-then-drop and direct-drop over distinct work areas: both
-    // retain the configured outer gap, the drop commits the previewed slot,
+fn gesture_pair_drop_preserves_configured_outer_across_outputs() {
+    // Preview-then-release and direct-release over distinct work areas: both
+    // retain the configured outer gap, the release commits the previewed slot,
     // and a follow-up same-output placement on the destination routes locally.
     for chained in [false, true] {
         let (mut engine, screens, view_a, view_b, _) = bootstrap_gapped_pair();
@@ -2183,7 +2091,6 @@ fn operation_drag_pair_preserves_configured_outer_across_outputs() {
             &report(2, 2, screens.clone(), facts.clone(), "win-a", None, None),
         );
         assert_pair_gaps(&engine, &key_a, &key_b);
-        let source = Some(key_a.clone());
         // Both outputs use the configured outer gap 8.
         let source_inset = rect(8, 28, 784, 544);
         let dest_inset = rect(818, 18, 764, 554);
@@ -2212,59 +2119,61 @@ fn operation_drag_pair_preserves_configured_outer_across_outputs() {
             preview_rect = Some(rect);
             assert_pair_gaps(&engine, &key_a, &key_b);
         }
-        let drop_seq = if chained { 82 } else { 81 };
-        let mut drop = report(4, 4, screens.clone(), facts, "win-a", None, None);
-        if chained {
-            drop.gesture = Some(GestureIngress {
-                id: 1,
-                window: WindowId("win-a".to_owned()),
-                kind: GestureKind::Move,
-                cursor: None,
-                start_cursor: Some((10, 40)),
-                phase: GesturePhase::Cancelled,
-                esc: false,
-                modal_move: false,
-                start_frame: rect(10, 40, 40, 90),
-            });
-        }
-        let _ = accepted(&mut engine, &drop);
-        let applied = engine.tx(|tx| {
-            tx.execute_command(
-                &crate::world_engine::EventIssue {
-                    owner: crate::ids::OwnerId::parse("adapter-1").expect("owner"),
-                    correlation: crate::ids::CorrelationId::parse("req-4").expect("corr"),
-                },
-                drop_seq,
-                &WorldCommand::Operation(CoreCommand::DragDrop {
-                    window: crate::directional::WindowId("win-a".to_owned()),
-                    x: 860,
-                    y: 120,
-                    hover_prior: None,
-                    source: source.clone(),
-                }),
-                &std::collections::BTreeSet::new(),
-                None,
-                None,
-            )
+        // Release through the live gesture pair route at the same live
+        // coordinates: the natively moved frame (same size, new origin on
+        // the destination) classifies as a move drop, and the pair drop
+        // commits the previewed slot with follow settlement. The chained
+        // branch binds from the preview above; the direct branch binds
+        // implicitly on the terminal ingress.
+        let moved = rect(destination_left.x + 60, destination_left.y + 60, 40, 90);
+        let drop_facts = vec![
+            fact_rect("win-a", "out-b", moved),
+            fact_rect("win-s", "out-a", rect(100, 40, 40, 90)),
+            fact_rect("win-b", "out-b", rect(850, 60, 40, 90)),
+        ];
+        let mut drop = report(4, 4, screens.clone(), drop_facts, "win-a", None, None);
+        drop.gesture = Some(GestureIngress {
+            id: 1,
+            window: WindowId("win-a".to_owned()),
+            kind: GestureKind::Move,
+            cursor: Some((860, 120)),
+            start_cursor: Some((10, 40)),
+            phase: GesturePhase::Released,
+            esc: false,
+            modal_move: false,
+            start_frame: rect(10, 40, 40, 90),
         });
-        assert!(matches!(
-            applied,
-            crate::world_commands::CommandApplied::NoEffect
-        ));
-        let mut follow = drop.clone();
-        follow.observation_seq = 5;
-        follow.request_seq = 5;
-        follow.request_id = "req-5".to_owned();
-        follow.gesture = None;
-        let reply = accepted(&mut engine, &follow);
+        let drop_reply = accepted(&mut engine, &drop);
+        assert_eq!(
+            drop_reply.gesture_settled.map(|t| (t.id, t.committed)),
+            Some((1, true)),
+            "move release records a committed terminal"
+        );
+        let transfer = drop_reply
+            .transfers
+            .iter()
+            .find(|t| matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-a"))
+            .expect("pointer-domain transfer");
+        assert_eq!(transfer.target_output.0, "out-b");
+        assert_eq!(transfer.operation_id, "gesture-1");
+        assert!(transfer.follow, "cross drop keeps follow settlement");
+        // Arrival receipt at the committed slot retires the transfer with
+        // the mover geometry pinned at the slot.
+        let arrival_facts = vec![
+            fact_rect("win-a", "out-b", destination_left),
+            fact_rect("win-s", "out-a", rect(100, 40, 40, 90)),
+            fact_rect("win-b", "out-b", rect(850, 60, 40, 90)),
+        ];
+        let reply = accepted(
+            &mut engine,
+            &report(5, 5, screens.clone(), arrival_facts, "win-a", None, None),
+        );
         assert!(
-            matches!(
-                reply.transfers.as_slice(),
-                [t] if matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-a")
-                    && t.target_output.0 == "out-b"
-                    && t.operation_id == format!("op-{drop_seq}")
-            ),
-            "pointer-domain transfer: {:?}",
+            reply
+                .transfers
+                .iter()
+                .all(|t| !matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-a")),
+            "arrival receipt retires the gesture transfer: {:?}",
             reply.transfers
         );
         assert_eq!(row_of(&reply, "win-a").output.0, "out-b");
@@ -2552,21 +2461,28 @@ fn exec_send_to_output_with_effect(
     CommandRejectKind,
 > {
     let applied = engine.tx(|tx| {
-        tx.execute_command(
-            &crate::world_engine::EventIssue {
-                owner: crate::ids::OwnerId::parse("adapter-1").expect("owner"),
-                correlation: crate::ids::CorrelationId::parse(&format!("req-{seq}")).expect("corr"),
-            },
+        let issue = crate::world_engine::EventIssue {
+            owner: crate::ids::OwnerId::parse("adapter-1").expect("owner"),
+            correlation: crate::ids::CorrelationId::parse(&format!("req-{seq}")).expect("corr"),
+        };
+        let owned: Vec<crate::seed::EngineWindow> = tx
+            .world
+            .staged
+            .domains
+            .iter()
+            .flat_map(|domain| domain.windows.iter().cloned())
+            .collect();
+        let by_id: std::collections::BTreeMap<&WindowId, &crate::seed::EngineWindow> =
+            owned.iter().map(|row| (&row.window, row)).collect();
+        tx.start_output_send(
+            &issue,
             cmd_seq,
-            &WorldCommand::Operation(CoreCommand::SendToOutput {
-                window: crate::directional::WindowId(window.to_owned()),
-                target_output: crate::directional::OutputId(target_output.to_owned()),
-                target_workspace: crate::directional::WorkspaceId(target_workspace.to_owned()),
-                follow,
-            }),
+            &crate::directional::WindowId(window.to_owned()),
+            &crate::directional::OutputId(target_output.to_owned()),
+            target_workspace,
+            follow,
+            &by_id,
             &std::collections::BTreeSet::new(),
-            None,
-            None,
         )
     });
     match applied {
@@ -2620,9 +2536,9 @@ fn exec_send_to_output(
 
 #[test]
 fn explicit_output_send_uses_output_route() {
-    // Explicit Operation(SendToOutput) cross-output must use the
-    // cross-output builder (SendToOutput/MoveToOutput), not the
-    // same-output workspace builder: the configured gap over non-full work
+    // Explicit cross-output sends must use the cross-output builder
+    // (SendToOutput/MoveToOutput), not the same-output workspace
+    // builder: the configured gap over non-full work
     // areas has exact inset layout, follow is honored, and logical parity
     // with the directional output-send route. Table-driven over follow.
     let source_inset = rect(8, 28, 784, 544);
@@ -2658,7 +2574,7 @@ fn explicit_output_send_uses_output_route() {
         ) {
             Ok(pair) => pair,
             Err(kind) => {
-                panic!("follow={follow}: explicit SendToOutput must accept, got {kind:?}")
+                panic!("follow={follow}: explicit output send must accept, got {kind:?}")
             }
         };
         let transfer = reply

@@ -761,14 +761,14 @@ fn world_directional_pair_refusal_priority_and_preflight_order() {
     // 1) Missing source row refuses KIND_OPERATION before direction parsing.
     let empty_by_id: BTreeMap<&WindowId, &EngineWindow> = BTreeMap::new();
     let empty_held: BTreeSet<DomainKey> = BTreeSet::new();
-    let missing_focus = CoreCommand::Focus {
+    let missing_move = CoreCommand::Move {
         window: crate::directional::WindowId("missing".to_owned()),
         direction: Direction::Right,
         cross_output_transfer: true,
-        float_subject: false,
+        same_axis_move: SameAxisMove::GroupWithNeighbor,
     };
     assert!(matches!(
-        engine.tx(|tx| tx.execute_operation(&issue, 1, &missing_focus, &empty_by_id, &empty_held)),
+        engine.tx(|tx| tx.execute_operation(&issue, 1, &missing_move, &empty_by_id, &empty_held)),
         CommandApplied::Rejected {
             kind: KIND_OPERATION,
             ..
@@ -797,21 +797,21 @@ fn world_directional_pair_refusal_priority_and_preflight_order() {
 
     // 3) Pair world preflight runs before is_opaque_id gate:
     //    without staged pair/topology, non-opaque id still refuses KIND_OPERATION.
-    let bad_id_focus = CoreCommand::Focus {
+    let bad_id_move = CoreCommand::Move {
         window: crate::directional::WindowId("bad/id".to_owned()),
         direction: Direction::Right,
         cross_output_transfer: true,
-        float_subject: false,
+        same_axis_move: SameAxisMove::GroupWithNeighbor,
     };
     assert!(matches!(
-        engine.tx(|tx| tx.execute_operation(&issue, 3, &bad_id_focus, &by_id, &empty_held)),
+        engine.tx(|tx| tx.execute_operation(&issue, 3, &bad_id_move, &by_id, &empty_held)),
         CommandApplied::Rejected {
             kind: KIND_OPERATION,
             ..
         }
     ));
 
-    // Once world preflight succeeds, is_opaque_id gate fires for Focus and Move.
+    // Once world preflight succeeds, the is_opaque_id gate fires for Move.
     let src_dom = source_output_domain();
     let dst_dom = target_output_domain();
     engine
@@ -854,19 +854,6 @@ fn world_directional_pair_refusal_priority_and_preflight_order() {
             hold: None,
         },
     ];
-    assert!(matches!(
-        engine.tx(|tx| tx.execute_operation(&issue, 4, &bad_id_focus, &by_id, &empty_held)),
-        CommandApplied::Rejected {
-            kind: "focus-window-invalid",
-            ..
-        }
-    ));
-    let bad_id_move = CoreCommand::Move {
-        window: crate::directional::WindowId("bad/id".to_owned()),
-        direction: Direction::Right,
-        cross_output_transfer: true,
-        same_axis_move: SameAxisMove::GroupWithNeighbor,
-    };
     assert!(matches!(
         engine.tx(|tx| tx.execute_operation(&issue, 5, &bad_id_move, &by_id, &empty_held)),
         CommandApplied::Rejected {

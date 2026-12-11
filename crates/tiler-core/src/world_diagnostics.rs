@@ -129,15 +129,7 @@ fn diag_command_subject(command: &WorldCommand) -> Option<&str> {
         | WorldCommand::ToggleFullscreen {
             window: WindowSubject::Window(window),
         } => Some(window.0.as_str()),
-        WorldCommand::Operation(
-            CoreCommand::Move { window, .. }
-            | CoreCommand::Focus { window, .. }
-            | CoreCommand::PointerResize { window, .. }
-            | CoreCommand::SendToWorkspace { window, .. }
-            | CoreCommand::SendToOutput { window, .. }
-            | CoreCommand::DragDrop { window, .. }
-            | CoreCommand::DragPreview { window, .. },
-        ) => Some(window.0.as_str()),
+        WorldCommand::Operation(CoreCommand::Move { window, .. }) => Some(window.0.as_str()),
         WorldCommand::Operation(
             CoreCommand::Resize {
                 window: WindowSubject::Window(window),
@@ -169,10 +161,7 @@ fn diag_command_dir(command: &WorldCommand) -> Option<&str> {
         | WorldCommand::MigrateDirectional { direction } => Some(direction.as_wire_str()),
         WorldCommand::Operation(
             crate::boundary::CoreCommand::Move { direction, .. }
-            | crate::boundary::CoreCommand::Focus { direction, .. }
-            | crate::boundary::CoreCommand::Resize { direction, .. }
-            | crate::boundary::CoreCommand::PointerResize { direction, .. }
-            | crate::boundary::CoreCommand::MigrateWorkspace { direction },
+            | crate::boundary::CoreCommand::Resize { direction, .. },
         ) => Some(direction.as_wire_str()),
         WorldCommand::Operation(_) => None,
         _ => None,

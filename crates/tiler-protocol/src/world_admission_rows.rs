@@ -5,7 +5,7 @@ use tiler_core::boundary::CoreCommand;
 use tiler_core::connection::RawSettingValue;
 use tiler_core::geometry::Rect;
 use tiler_core::gesture::GestureIngress;
-use tiler_core::session::{DomainKey, DragHoverPrior};
+
 use tiler_core::world_report::{
     ArrivalBracket, ArrivalLocation, DetachedRef, FocusFeedback, FrameWitness, IntentRecord,
     PresentationIngressV4, PresentationRowV4, RenderTarget, RendererInput, SendSource, ViewRef,
@@ -196,29 +196,6 @@ fn send_source_estimate(source: &SendSource) -> usize {
     }
 }
 
-fn hover_estimate(hover: &Option<DragHoverPrior>) -> usize {
-    let Some(hover) = hover else {
-        return 4;
-    };
-    let prior = hover.prior.as_ref().map_or(4, |edge| {
-        18 + json_string_len(&edge.group.0) + json_string_len(edge.edge.as_str())
-    });
-    85 + u64_len(hover.revision)
-        + json_string_len(&hover.domain.output.0)
-        + json_string_len(&hover.domain.workspace.0)
-        + json_string_len(&hover.source_leaf.0)
-        + json_string_len(&hover.source_window.0)
-        + prior
-        + json_string_len(&hover.prior_domain.output.0)
-        + json_string_len(&hover.prior_domain.workspace.0)
-}
-
-fn drag_source_estimate(source: &Option<DomainKey>) -> usize {
-    source.as_ref().map_or(4, |key| {
-        14 + json_string_len(&key.output.0) + json_string_len(&key.workspace.0)
-    })
-}
-
 fn subject_estimate(subject: &tiler_core::directional::WindowSubject) -> usize {
     match subject {
         tiler_core::directional::WindowSubject::Window(w) => json_string_len(&w.0),
@@ -238,9 +215,6 @@ fn focus_directional_subject_estimate(
 
 fn operation_estimate(command: &CoreCommand) -> usize {
     match command {
-        CoreCommand::Reconcile => 7 + json_string_len("reconcile"),
-        CoreCommand::UpdateGaps => 7 + json_string_len("update-gaps"),
-        CoreCommand::ReleaseDomain => 7 + json_string_len("release-domain"),
         CoreCommand::Move {
             window,
             direction,
@@ -251,17 +225,6 @@ fn operation_estimate(command: &CoreCommand) -> usize {
                 + json_string_len(&window.0)
                 + json_string_len(direction.as_wire_str())
                 + json_string_len(same_axis_move.as_wire_str())
-        }
-        CoreCommand::Focus {
-            window,
-            direction,
-            cross_output_transfer,
-            float_subject,
-        } => {
-            65 + bool_len(*cross_output_transfer)
-                + bool_len(*float_subject)
-                + json_string_len(&window.0)
-                + json_string_len(direction.as_wire_str())
         }
         CoreCommand::Resize {
             window,
@@ -274,17 +237,6 @@ fn operation_estimate(command: &CoreCommand) -> usize {
                 + json_string_len(mode.as_wire_str())
                 + u64_len(u64::from(*press_index))
         }
-        CoreCommand::PointerResize {
-            window,
-            direction,
-            boundary,
-            second,
-        } => {
-            76 + json_string_len(&window.0)
-                + json_string_len(direction.as_wire_str())
-                + int_len(*boundary)
-                + second.map_or(8, |(d, b)| json_string_len(d.as_wire_str()) + int_len(b))
-        }
         CoreCommand::ToggleFloat { window, float_rect } => {
             36 + subject_estimate(window)
                 + float_rect.map_or(4, |r| {
@@ -292,56 +244,6 @@ fn operation_estimate(command: &CoreCommand) -> usize {
                 })
         }
         CoreCommand::ToggleOrientation { window } => 34 + subject_estimate(window),
-        CoreCommand::SendToWorkspace {
-            window,
-            target_output,
-            target_workspace,
-            follow,
-        } => {
-            56 + bool_len(*follow)
-                + json_string_len(&window.0)
-                + json_string_len(&target_output.0)
-                + json_string_len(&target_workspace.0)
-        }
-        CoreCommand::SendToOutput {
-            window,
-            target_output,
-            target_workspace,
-            follow,
-        } => {
-            53 + bool_len(*follow)
-                + json_string_len(&window.0)
-                + json_string_len(&target_output.0)
-                + json_string_len(&target_workspace.0)
-        }
-        CoreCommand::MigrateWorkspace { direction } => {
-            38 + json_string_len(direction.as_wire_str())
-        }
-        CoreCommand::DragDrop {
-            window,
-            x,
-            y,
-            hover_prior,
-            source,
-        }
-        | CoreCommand::DragPreview {
-            window,
-            x,
-            y,
-            hover_prior,
-            source,
-        } => {
-            let op_len = match command {
-                CoreCommand::DragDrop { .. } => json_string_len("drag-drop"),
-                _ => json_string_len("drag-preview"),
-            };
-            43 + op_len
-                + json_string_len(&window.0)
-                + int_len(*x)
-                + int_len(*y)
-                + hover_estimate(hover_prior)
-                + drag_source_estimate(source)
-        }
     }
 }
 

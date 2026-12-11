@@ -602,7 +602,7 @@ impl WorldTransaction<'_> {
         // Cross-output points resolve through the pair preview (occupied
         // destinations) exactly like the operation route; same-output
         // points keep the local route. The pointer domain resolves over
-        // staged work-area bounds, matching `operation_drag`. The pair
+        // staged work-area bounds. The pair
         // route carries the capture domain as its source; the local route
         // carries none.
         if let Some((pointer_key, _)) =

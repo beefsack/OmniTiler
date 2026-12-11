@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::boundary::CoreCommand;
-use crate::bounds::{COORDINATE_BOUND, is_opaque_id, valid_carried_point, valid_carried_rect};
+use crate::bounds::{is_opaque_id, valid_carried_rect};
 use crate::directional::{WindowId, WindowSubject};
 
 use super::{
@@ -644,62 +644,12 @@ impl WorldCommand {
 #[must_use]
 pub fn valid_operation(command: &CoreCommand) -> bool {
     match command {
-        CoreCommand::Reconcile | CoreCommand::UpdateGaps | CoreCommand::ReleaseDomain => true,
-        CoreCommand::Move { window, .. } | CoreCommand::Focus { window, .. } => {
-            is_opaque_id(&window.0)
-        }
+        CoreCommand::Move { window, .. } => is_opaque_id(&window.0),
         CoreCommand::Resize { window, .. } => valid_window_subject(window),
-        CoreCommand::PointerResize {
-            window,
-            boundary,
-            second,
-            ..
-        } => {
-            is_opaque_id(&window.0)
-                && (-COORDINATE_BOUND..=COORDINATE_BOUND).contains(boundary)
-                && second.is_none_or(|(_, b)| (-COORDINATE_BOUND..=COORDINATE_BOUND).contains(&b))
-        }
         CoreCommand::ToggleFloat { window, float_rect } => {
             valid_window_subject(window)
                 && float_rect.is_none_or(|r| valid_carried_rect(r.x, r.y, r.w, r.h))
         }
         CoreCommand::ToggleOrientation { window } => valid_window_subject(window),
-        CoreCommand::SendToWorkspace {
-            window,
-            target_output,
-            target_workspace,
-            ..
-        }
-        | CoreCommand::SendToOutput {
-            window,
-            target_output,
-            target_workspace,
-            ..
-        } => {
-            is_opaque_id(&window.0)
-                && is_opaque_id(&target_output.0)
-                && is_opaque_id(&target_workspace.0)
-        }
-        CoreCommand::MigrateWorkspace { .. } => true,
-        CoreCommand::DragDrop {
-            window,
-            x,
-            y,
-            source,
-            ..
-        }
-        | CoreCommand::DragPreview {
-            window,
-            x,
-            y,
-            source,
-            ..
-        } => {
-            is_opaque_id(&window.0)
-                && valid_carried_point(*x, *y)
-                && source
-                    .as_ref()
-                    .is_none_or(|key| is_opaque_id(&key.output.0) && is_opaque_id(&key.workspace.0))
-        }
     }
 }
