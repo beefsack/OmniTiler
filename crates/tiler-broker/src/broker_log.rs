@@ -239,6 +239,11 @@ impl DiagnosticSink for BrokerDiagnosticSink<'_> {
             | DiagnosticKind::DragPreviewTrace
             | DiagnosticKind::RetainedStateTrace => Event::WorldCall,
         };
+        // Refused commands intentionally produce two records, both kept:
+        // this core `WARN core command-refused payload=` (bounded refusal
+        // evidence) and the broker's `INFO broker command-refused`
+        // (gen/cmdseq/reason correlation, see world_broker/capture.rs).
+        // Their fields do not overlap.
         self.log.log_core(
             level,
             event,

@@ -729,11 +729,11 @@ fn kwinrc_watch_setup_failed_line() -> String {
     )
 }
 
-/// Bounded kwinrc directory-watch loss record. Emitted once when the
-/// watch thread's wait reports the terminal loss (the directory was
-/// deleted or moved, or the kernel removed the watch); the thread then
-/// stops cleanly — no polling re-arm exists under the single
-/// parent-directory watch topology. The error and path are never
+/// Bounded kwinrc watch loss record. Emitted once per loss episode for
+/// both wait outcomes: `WatchLost` (a target watch was lost and re-armed
+/// from its anchor, or awaits a replacement; the thread rescans and keeps
+/// watching) and `WatchLostTerminal` (no re-arm is possible; the thread
+/// rescans once and then stops cleanly). The error and path are never
 /// carried.
 fn kwinrc_watch_lost_line() -> String {
     format!(
