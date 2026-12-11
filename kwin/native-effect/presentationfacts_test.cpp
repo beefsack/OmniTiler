@@ -149,38 +149,39 @@ void expectFactsReply(Fixture *f, QDBusPendingCallWatcher *watcher, bool valid,
     });
 }
 
-// Deterministic owner-settle barrier for legs whose source was constructed
-// after org.kde.KWin already had an owner: the cached owner then comes
-// only from the asynchronous initial GetNameOwner reply, whose watcher
-// completion is queued behind the socket burst that may also carry the
-// first Wait. Two Introspect round-trips through the effect connection
-// (the barrier pattern the stage-5 recovery harness already uses) drain
-// that queued completion before the real Wait is sent; authorization
-// itself stays fail-closed in production and is never primed there.
-void primeOwnerRound(Fixture *f, const Caller &caller, int roundsLeft, const std::function<void()> &done);
-
-void primeOwner(Fixture *f, const Caller &caller, const std::function<void()> &done)
+// Causal owner-settle barrier for legs whose source was constructed after
+// org.kde.KWin already had an owner: that source learns the owner only
+// from its asynchronous initial GetNameOwner reply (no later name change
+// reaches its watcher). The barrier repeats that query on the source's
+// own connection, after the source issued its own. The bus daemon answers
+// one connection's calls in order, and the tracker applies its reply in
+// receive order (posted when received; see kwinnamesowner.h). The
+// barrier's completion can only run after its own reply was received, so
+// the source has already applied its reply by then. The barrier value
+// must be the expected caller, which is the owner the source now holds.
+// org.freedesktop.DBus is never a local-loop destination, so this also
+// holds when the caller and the source share one connection (the
+// diagnostic leg). There, a call to the connection's own unique name is
+// served in-process without touching the bus, so it cannot order the
+// source's pending reply. Authorization itself stays fail-closed in
+// production and is never primed there.
+void primeOwner(Fixture *f, const QDBusConnection &sourceConnection, const QString &expectedOwner,
+                const std::function<void()> &done)
 {
-    primeOwnerRound(f, caller, 2, done);
-}
-
-void primeOwnerRound(Fixture *f, const Caller &caller, int roundsLeft, const std::function<void()> &done)
-{
-    if (roundsLeft == 0) {
-        done();
-        return;
-    }
-    QDBusMessage msg = QDBusMessage::createMethodCall(caller.dest, caller.path,
-        QStringLiteral("org.freedesktop.DBus.Introspectable"), QStringLiteral("Introspect"));
-    auto *watcher = new QDBusPendingCallWatcher(caller.conn.asyncCall(msg));
-    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [f, watcher, &caller, roundsLeft, done]() {
+    QDBusMessage msg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("/org/freedesktop/DBus"), QStringLiteral("org.freedesktop.DBus"),
+        QStringLiteral("GetNameOwner"));
+    msg.setArguments({QStringLiteral("org.kde.KWin")});
+    auto *watcher = new QDBusPendingCallWatcher(sourceConnection.asyncCall(msg));
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, watcher, [f, watcher, expectedOwner, done]() {
         QDBusPendingReply<QString> reply = *watcher;
         watcher->deleteLater();
-        if (!reply.isValid()) {
-            f->fail("owner priming Introspect barrier failed", __FILE__, __LINE__);
+        if (!reply.isValid() || reply.value() != expectedOwner) {
+            f->fail("owner priming GetNameOwner barrier must observe the caller as org.kde.KWin owner",
+                    __FILE__, __LINE__);
             return;
         }
-        primeOwnerRound(f, caller, roundsLeft - 1, done);
+        done();
     });
 }
 
@@ -222,7 +223,7 @@ int main(int argc, char **argv)
         TCHECK(&f, session.registerObject(QStringLiteral("/com/omnitiler/ActiveBorder"), sharedSource,
                                            QDBusConnection::ExportScriptableContents));
         sharedCaller.emplace(Caller{session, session.baseService()});
-        primeOwner(&f, *sharedCaller, [&]() {
+        primeOwner(&f, session, session.baseService(), [&]() {
         auto *watcher = asyncWait(*sharedCaller, waitRequest(QString(), QString(), 20000));
         QObject::connect(watcher, &QDBusPendingCallWatcher::finished, &app, [&, watcher]() {
             QDBusPendingReply<QString> reply = *watcher;
@@ -338,7 +339,7 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
                                             QDBusConnection::ExportScriptableContents));
         probeCaller.emplace(Caller{*f.script, f.effect->baseService(),
                                         QStringLiteral("/com/omnitiler/ActiveBorderProbe")});
-        primeOwner(&f, *probeCaller, [&]() {
+        primeOwner(&f, *f.effect, f.script->baseService(), [&]() {
         auto *watcher = asyncWait(*probeCaller, waitRequest(QString(), QString(), 20000));
         QObject::connect(watcher, &QDBusPendingCallWatcher::finished, &app, [&, watcher]() {
             QDBusPendingReply<QString> reply = *watcher;
@@ -375,9 +376,9 @@ TCHECK(&f, f.effect->isConnected() && f.script->isConnected() && f.foreign->isCo
 
     // Teardown with an unresolved owner query: construct and immediately
     // destroy a throwaway source in the same turn (its initial GetNameOwner
-    // is still in flight). Tracker teardown must destroy the query watcher
-    // exactly once through service-watcher ownership (ASan-verified, no
-    // double delete).
+    // is still in flight). The reply lands while later steps run and must
+    // never be delivered into the destroyed tracker (ASan-verified, no
+    // use after free).
     f.steps.push_back([&]() {
         auto *throwaway = new KWin::PresentationFactsSource(*f.effect, &app);
         delete throwaway;

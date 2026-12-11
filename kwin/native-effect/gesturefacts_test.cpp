@@ -237,9 +237,9 @@ int main(int argc, char **argv)
 
     // Teardown with an unresolved owner query: construct and immediately
     // destroy a throwaway source in the same turn (its initial GetNameOwner
-    // is still in flight). Tracker teardown must destroy the query watcher
-    // exactly once through service-watcher ownership (ASan-verified, no
-    // double delete).
+    // is still in flight). The reply lands while later steps run and must
+    // never be delivered into the destroyed tracker (ASan-verified, no
+    // use after free).
     f.steps.push_back([&]() {
         auto *throwaway = new KWin::GestureFactsSource(*f.effect, &app);
         delete throwaway;

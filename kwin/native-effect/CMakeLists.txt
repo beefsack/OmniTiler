@@ -215,6 +215,7 @@ if(BUILD_TESTING)
         presentation_stage5_test.cpp
         presentation_stage5.cpp
         presentationfacts.cpp
+        kwinnamesowner.h
     )
     target_link_libraries(omnitiler-active-border-stage5-test PRIVATE
         Qt6::Core
@@ -239,6 +240,7 @@ if(BUILD_TESTING)
         presentation_stage5_recovery_test.cpp
         presentation_stage5.cpp
         presentationfacts.cpp
+        kwinnamesowner.h
     )
     target_link_libraries(omnitiler-active-border-stage5-recovery-test PRIVATE
         Qt6::Core
@@ -262,6 +264,7 @@ if(BUILD_TESTING)
         presentation_borderchain_test.cpp
         presentation_stage5.cpp
         presentationfacts.cpp
+        kwinnamesowner.h
     )
     target_link_libraries(omnitiler-active-border-chain-test PRIVATE
         Qt6::Core
@@ -283,6 +286,7 @@ if(BUILD_TESTING)
     add_executable(omnitiler-active-border-facts-test
         presentationfacts_test.cpp
         presentationfacts.cpp
+        kwinnamesowner.h
     )
     target_link_libraries(omnitiler-active-border-facts-test PRIVATE
         Qt6::Core
@@ -317,6 +321,7 @@ if(BUILD_TESTING)
     add_executable(omnitiler-gesture-facts-test
         gesturefacts_test.cpp
         gesturefacts.cpp
+        kwinnamesowner.h
     )
     target_link_libraries(omnitiler-gesture-facts-test PRIVATE
         Qt6::Core
