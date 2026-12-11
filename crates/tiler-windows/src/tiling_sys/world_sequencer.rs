@@ -805,7 +805,9 @@ impl WorldSequencer {
     /// for the transport round trip). Core gates -- size, validation,
     /// generation, freshness, command consumption -- run here, unmodified.
     /// The v4 reply carries no command result: the per-command settlement is
-    /// retained from the returned dispositions.
+    /// retained from the returned dispositions. Test-only: production uses
+    /// [`Self::deliver_production_traced`].
+    #[cfg(test)]
     pub(super) fn deliver(&mut self, report: &WorldReportV4) -> WorldOutcome {
         self.deliver_inner(report, None)
     }
@@ -1374,10 +1376,13 @@ impl WorldSequencer {
             .collect()
     }
 
-    /// Production delivery: run one report through the sequenced engine and
-    /// retain its command settlement. v4 core owns cross-output capacity
-    /// handling (a clamped target holds the scope instead of floating a
-    /// transferred row), so no adapter-side transfer remap gate exists.
+    /// Production-shaped delivery without diagnostics: run one report
+    /// through the sequenced engine and retain its command settlement. v4
+    /// core owns cross-output capacity handling (a clamped target holds the
+    /// scope instead of floating a transferred row), so no adapter-side
+    /// transfer remap gate exists. Test-only: production uses
+    /// [`Self::deliver_production_traced`].
+    #[cfg(test)]
     pub(super) fn deliver_production(&mut self, report: &WorldReportV4) -> WorldOutcome {
         self.deliver(report)
     }

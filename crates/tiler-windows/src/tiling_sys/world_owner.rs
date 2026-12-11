@@ -441,8 +441,11 @@ impl WorldOwner {
         )
     }
 
-    /// Production delivery: one report through the sequenced engine. v4
-    /// core owns clamped targets; the adapter adds no transfer-remap gate.
+    /// Production-shaped delivery without diagnostics: one report through
+    /// the sequenced engine. v4 core owns clamped targets; the adapter adds
+    /// no transfer-remap gate. Test-only: production uses
+    /// [`Self::deliver_production_traced`].
+    #[cfg(test)]
     pub(super) fn deliver_production(&mut self, report: &WorldReportV4) -> WorldOutcome {
         let outcome = self.seq.deliver_production(report);
         self.after_delivery();
