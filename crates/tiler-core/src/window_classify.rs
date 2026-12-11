@@ -482,3 +482,185 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
         border_only,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directional::{OutputId, WindowId};
+    use crate::geometry::Rect;
+    use crate::size_hints::WindowSizeHints;
+    use crate::world_report::{NativeWorkspaceFact, VisibilityFact};
+
+    /// Fully known ordinary standard window: every gate input readable,
+    /// no float origin, layer 0, regular owner, empty (non-fixed) hints.
+    fn ordinary() -> WindowFact {
+        WindowFact {
+            window: WindowId("win".to_owned()),
+            output: Some(OutputId("out-a".to_owned())),
+            rect: Some(Rect {
+                x: 0,
+                y: 0,
+                w: 40,
+                h: 90,
+            }),
+            fullscreen: Some(false),
+            maximized: Some(false),
+            sticky: Some(false),
+            minimized: Some(false),
+            hints: Some(WindowSizeHints::none()),
+            native_workspace: NativeWorkspaceFact::Omitted,
+            host_hidden: Some(false),
+            privileged: Some(false),
+            managed: Some(true),
+            accepts_input: Some(true),
+            activation_inhibited: Some(false),
+            tool_window: Some(false),
+            owned: Some(false),
+            transient: Some(false),
+            modal: Some(false),
+            resizable: Some(true),
+            above: Some(false),
+            below: Some(false),
+            owner: None,
+            parent: None,
+            role: None,
+            app_id: None,
+            executable: None,
+            process_id: Some("foreign-pid".to_owned()),
+            class: None,
+            title: None,
+            window_type: Some(WindowType::Normal),
+            activation_policy: Some(ActivationPolicy::Regular),
+            layer: Some(0),
+            shell_surface: Some(false),
+            fullscreen_owner: None,
+            fullscreen_exitable: None,
+            suppression_available: None,
+            visibility: VisibilityFact {
+                visible: Some(true),
+                suppression_owned: None,
+            },
+            detached_surface: None,
+        }
+    }
+
+    fn classify(fact: &WindowFact) -> ClassifiedWindow {
+        classify_window(ClassifyInput {
+            fact,
+            unavailable: &[],
+            fixed_predicate: FixedSizePredicate::BothAxes,
+            maximize_supported: true,
+            native_sticky_supported: true,
+            retained_tiled: false,
+            automatic_fixed: false,
+            tile_override: false,
+            explicit_float: false,
+            semantic_sticky: false,
+            own_process_id: Some("test-own-pid"),
+        })
+    }
+
+    fn assert_tiles(label: &str, c: &ClassifiedWindow) {
+        assert!(
+            !c.floating && !c.fixed_auto && !c.excluded && !c.hold && !c.fit_excluded,
+            "{label}: {c:?}"
+        );
+    }
+
+    fn assert_floats(label: &str, c: &ClassifiedWindow) {
+        assert!(
+            c.floating && !c.excluded && !c.hold && !c.fit_excluded,
+            "{label}: {c:?}"
+        );
+    }
+
+    fn assert_excluded(label: &str, c: &ClassifiedWindow) {
+        assert!(
+            c.excluded && c.fit_excluded && !c.floating && !c.hold,
+            "{label}: {c:?}"
+        );
+    }
+
+    #[test]
+    fn axsize_settability_alone_keeps_shared_hint_admission() {
+        // macOS projects raw AXSize settability onto core `resizable`;
+        // it must never become an admission input in either direction.
+        let unsettable = classify(&WindowFact {
+            resizable: Some(false),
+            ..ordinary()
+        });
+        let settable = classify(&WindowFact {
+            resizable: Some(true),
+            ..ordinary()
+        });
+        assert_eq!(unsettable, settable, "settability alone changed admission");
+        assert_tiles("unsettable ordinary hints", &unsettable);
+
+        // The shared admission stays hint-based: pinned min==max hints
+        // float as automatic-fixed regardless of settability.
+        let fixed = WindowSizeHints {
+            min_w: Some(40),
+            min_h: Some(90),
+            max_w: Some(40),
+            max_h: Some(90),
+        };
+        for resizable in [Some(false), Some(true)] {
+            let c = classify(&WindowFact {
+                resizable,
+                hints: Some(fixed),
+                ..ordinary()
+            });
+            assert!(
+                c.floating && c.fixed_auto && !c.excluded && !c.hold,
+                "resizable={resizable:?} fixed hints: {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accessory_and_prohibited_owners_excluded_despite_float_origin() {
+        for policy in [ActivationPolicy::Accessory, ActivationPolicy::Prohibited] {
+            for window_type in [WindowType::Normal, WindowType::Dialog] {
+                let c = classify(&WindowFact {
+                    activation_policy: Some(policy),
+                    window_type: Some(window_type),
+                    ..ordinary()
+                });
+                assert_excluded(&format!("{policy:?} {:?}", window_type.as_str()), &c);
+            }
+        }
+    }
+
+    #[test]
+    fn elevated_standard_window_excluded_after_float_origins() {
+        let standard = classify(&WindowFact {
+            layer: Some(3),
+            ..ordinary()
+        });
+        assert_excluded("elevated standard layer=3", &standard);
+
+        // Recognized float origins at the same elevated layer still float.
+        for window_type in [WindowType::Dialog, WindowType::Utility] {
+            let c = classify(&WindowFact {
+                layer: Some(3),
+                window_type: Some(window_type),
+                ..ordinary()
+            });
+            assert_floats(&format!("elevated {:?} layer=3", window_type.as_str()), &c);
+        }
+    }
+
+    #[test]
+    fn dialog_sheet_and_floating_roles_float_generically() {
+        // Dialog / sheet / floating kinds float on the kind alone (no
+        // transient/modal origin, no app identity on the fact).
+        for window_type in [WindowType::Dialog, WindowType::Sheet, WindowType::Utility] {
+            let c = classify(&WindowFact {
+                window_type: Some(window_type),
+                ..ordinary()
+            });
+            assert_floats(window_type.as_str(), &c);
+            assert!(!c.fixed_auto, "{}: {c:?}", window_type.as_str());
+        }
+    }
+}
