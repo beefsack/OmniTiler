@@ -145,11 +145,12 @@ fn insert_sticky(
         prior_saved: None,
         prior_restored_sticky: None,
         prior_restored_floats: false,
+        prior_live_rule_only_sticky: false,
         prior_float: false,
         home: home.clone(),
         dest: home,
         requested: value,
-        requested_save: crate::intent_data::IntentData::new(Some(true), None),
+        requested_save: Some(crate::intent_data::IntentData::new(Some(true), None)),
         is_toggle_float_clear: false,
         followup_done,
     };

@@ -34,6 +34,14 @@ pub(crate) struct WorldLayout {
     pub(super) admission_seq_next: u64,
     /// Layout configuration held once, never propagated into domains.
     pub(super) config: LayoutConfig,
+    /// Retained-tile fixed-hint pins (S3): lifetimes admitted tiled whose
+    /// fixed-size hints the retained-tile pin suppressed. The pin bridges a
+    /// rule-only float so rule removal retiles instead of reclassifying as
+    /// an automatic fixed float. It is layout provenance only, never an
+    /// explicit user tile preference: pinned retries insert no
+    /// `fixed_tile_override` marker. Lifetime-keyed (like membership), so
+    /// domain moves need no carry.
+    pub(super) fixed_pins: BTreeSet<WindowId>,
 }
 
 /// Layout configuration, owned once by [`WorldLayout`].
@@ -136,6 +144,7 @@ impl WorldLayout {
                 fresh_placement: FreshPlacement::default(),
                 fresh_cursor: None,
             },
+            fixed_pins: BTreeSet::new(),
         }
     }
 

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Portable settings storage, host interfaces, and local diagnostics export.
 
+pub mod app_rules;
 pub mod daemon_control;
 pub mod diagnostics;
 pub mod host_backend;

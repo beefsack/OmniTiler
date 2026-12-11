@@ -16,6 +16,17 @@ pub(crate) struct IntentState {
     pub(crate) intent_admitted: BTreeSet<WindowId>,
     pub(crate) restored_floats: BTreeSet<WindowId>,
     pub(crate) restored_sticky: BTreeMap<WindowId, bool>,
+    /// Live-only rule-only sticky origin (S3 D3): the window became
+    /// sticky while floated only by an app rule, so sticky-off clears the
+    /// intent slot and re-evaluates current rules instead of saving
+    /// manual float/tile provenance. Captured by command-driven
+    /// sticky-on and latched for adopted native sticky observations;
+    /// never imported, so a restart while sticky loses it (the saved
+    /// `stickyPrior:true` then keeps the float on unstick, per the
+    /// ratified exception). Rides the restored-sticky episode (or an
+    /// adopted native-sticky episode) and carries no separate ledger
+    /// charge in `ledger_used`.
+    pub(crate) live_rule_only_sticky: BTreeSet<WindowId>,
     pub(crate) intent_desired: BTreeMap<WindowId, Option<IntentData>>,
     pub(crate) sticky_saved_incomplete: bool,
     pub(crate) sticky_visible_rev: BTreeMap<WindowId, u64>,
@@ -43,6 +54,7 @@ impl IntentState {
             intent_admitted: BTreeSet::new(),
             restored_floats: BTreeSet::new(),
             restored_sticky: BTreeMap::new(),
+            live_rule_only_sticky: BTreeSet::new(),
             intent_desired: BTreeMap::new(),
             sticky_saved_incomplete: false,
             sticky_visible_rev: BTreeMap::new(),
@@ -140,6 +152,7 @@ impl IntentState {
             self.intent_admitted.remove(id);
             self.restored_floats.remove(id);
             self.restored_sticky.remove(id);
+            self.live_rule_only_sticky.remove(id);
             self.intent_sticky_blocks.remove(id);
             self.intent_desired.remove(id);
             self.sticky_visible_rev.remove(id);
@@ -157,6 +170,7 @@ impl IntentState {
             self.intent_conflicts.remove(id);
             self.restored_floats.remove(id);
             self.restored_sticky.remove(id);
+            self.live_rule_only_sticky.remove(id);
             self.intent_sticky_blocks.remove(id);
             self.intent_desired.remove(id);
             self.sticky_visible_rev.remove(id);
@@ -259,6 +273,8 @@ impl IntentState {
             .retain(|id| live.contains(id) || held.contains(id));
         self.restored_sticky
             .retain(|id, _| live.contains(id) || held.contains(id));
+        self.live_rule_only_sticky
+            .retain(|id| live.contains(id) || held.contains(id));
         self.intent_admitted
             .retain(|id| live.contains(id) || held.contains(id));
         self.intent_sticky_blocks

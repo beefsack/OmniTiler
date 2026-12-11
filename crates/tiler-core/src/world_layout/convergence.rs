@@ -210,6 +210,7 @@ impl WorldLayout {
             &original.fixed_tile_override,
             &mut automatic_fixed,
             &mut fixed_tile_override,
+            &self.fixed_pins,
             config.fixed_size_admission,
             config.fixed_size_predicate,
         );
@@ -322,6 +323,7 @@ impl WorldLayout {
                 None,
                 &mut automatic_fixed,
                 &mut fixed_tile_override,
+                &self.fixed_pins,
                 &mut capacity_floats,
                 &mut admission_order,
                 &mut new_counter,

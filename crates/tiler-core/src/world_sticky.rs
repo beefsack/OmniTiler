@@ -420,10 +420,11 @@ impl WorldTransaction<'_> {
         home: DomainKey,
         dest: DomainKey,
         command_seq: Option<u64>,
-        requested_save: IntentData,
+        requested_save: Option<IntentData>,
         prior_saved: Option<IntentData>,
         prior_restored_sticky: Option<bool>,
         prior_restored_floats: bool,
+        prior_live_rule_only_sticky: bool,
         prior_float: bool,
     ) {
         let revision = self.world.state_revision + 1;
@@ -432,6 +433,7 @@ impl WorldTransaction<'_> {
             prior_saved,
             prior_restored_sticky,
             prior_restored_floats,
+            prior_live_rule_only_sticky,
             prior_float,
             home,
             dest: dest.clone(),
@@ -502,8 +504,9 @@ impl WorldTransaction<'_> {
             .get(window)
             .and_then(|entry| *entry);
         let prior_restored_floats = self.world.intent.restored_floats.contains(window);
+        let prior_live_rule_only_sticky = self.world.intent.live_rule_only_sticky.contains(window);
         let prior_float = self.world.is_exception_window_any(window);
-        let requested_save = IntentData::new(Some(true), Some(prior));
+        let requested_save = Some(IntentData::new(Some(true), Some(prior)));
         // Rollback preserve: the snapshot keeps the just-committed import,
         // so a proven refusal restores (not erases) sticky provenance.
         self.mint_native_sticky_on_binding(
@@ -515,6 +518,7 @@ impl WorldTransaction<'_> {
             prior_saved,
             Some(prior),
             prior_restored_floats,
+            prior_live_rule_only_sticky,
             prior_float,
         );
     }
@@ -541,6 +545,7 @@ impl WorldTransaction<'_> {
         // any transition or write-cache mutation.
         let snap_restored = self.world.intent.restored_sticky.get(window).copied();
         let snap_floats = self.world.intent.restored_floats.contains(window);
+        let snap_marker = self.world.intent.live_rule_only_sticky.contains(window);
         let snap_float = self.world.is_exception_window_any(window);
         // Spent-ambiguous retry on the same semantic: the composed
         // transition would no-op with no queued save, yet a new target is
@@ -552,7 +557,7 @@ impl WorldTransaction<'_> {
                 Some(prior) => prior,
                 None => return refused(KIND_OPERATION, MSG_OPERATION),
             };
-            let requested_save = IntentData::new(Some(true), Some(prior));
+            let requested_save = Some(IntentData::new(Some(true), Some(prior)));
             if !self.world.intent.intent_desired.contains_key(window)
                 && (self.world.intent.intent_desired.len()
                     >= crate::world_report::MAX_INTENT_DESIRED
@@ -561,7 +566,10 @@ impl WorldTransaction<'_> {
             {
                 return refused(KIND_OPERATION, MSG_OPERATION);
             }
-            self.upsert_retained_intent_desire(window, Some(requested_save));
+            // Reauthorize preserves the live rule-only marker untouched:
+            // the classifier reports no rule origin while sticky
+            // dominates, so recapturing here would lose it (S3 D3).
+            self.upsert_retained_intent_desire(window, requested_save);
             self.mint_native_sticky_on_binding(
                 window,
                 home,
@@ -571,6 +579,7 @@ impl WorldTransaction<'_> {
                 prior_saved,
                 snap_restored,
                 snap_floats,
+                snap_marker,
                 snap_float,
             );
             self.note_command(command_seq);
@@ -587,7 +596,7 @@ impl WorldTransaction<'_> {
             .intent_desired
             .get(window)
             .and_then(|entry| *entry)
-            .unwrap_or(IntentData::new(Some(true), Some(snap_float)));
+            .or(Some(IntentData::new(Some(true), Some(snap_float))));
         self.mint_native_sticky_on_binding(
             window,
             home,
@@ -597,6 +606,7 @@ impl WorldTransaction<'_> {
             prior_saved,
             snap_restored,
             snap_floats,
+            snap_marker,
             snap_float,
         );
         CommandApplied::NoEffect
@@ -620,15 +630,38 @@ impl WorldTransaction<'_> {
         // Pre-mutation snapshot for settlement/rollback.
         let snap_restored = self.world.intent.restored_sticky.get(window).copied();
         let snap_floats = self.world.intent.restored_floats.contains(window);
+        let snap_marker = self.world.intent.live_rule_only_sticky.contains(window);
         let snap_float = self.world.is_exception_window_any(window);
+        // Live rule-only sticky-off (S3 D3): the marker captured at
+        // sticky-on (or latched for adopted native sticky) clears the
+        // intent slot instead of saving the prior, so the Applied
+        // followup re-evaluates current rules with no manual
+        // provenance. An adopted window with no marker yet is judged by
+        // its current classification: no semantic sticky dominates it,
+        // so a rule-only float still reads `app_rule_float` here.
+        // `ToggleFloat` clearing keeps its explicit tile authority and
+        // never takes this lane.
+        let adopted_rule_only = !is_toggle_float_clear
+            && snap_restored.is_none()
+            && self
+                .world
+                .staged
+                .facts
+                .get(window)
+                .and_then(|fact| fact.sticky)
+                == Some(true)
+            && self.derived_for(window).app_rule_float;
+        let rule_only_off = !is_toggle_float_clear && (snap_marker || adopted_rule_only);
         let requested_save = if is_toggle_float_clear {
-            IntentData::new(Some(false), None)
+            Some(IntentData::new(Some(false), None))
+        } else if rule_only_off {
+            None
         } else {
             let prior_bool = match self.sticky_prior_for_off(window) {
                 Some(prior) => prior,
                 None => return refused(KIND_OPERATION, MSG_OPERATION),
             };
-            IntentData::new(Some(prior_bool), None)
+            Some(IntentData::new(Some(prior_bool), None))
         };
         if !self.world.intent.intent_desired.contains_key(window)
             && (self.world.intent.intent_desired.len() >= crate::world_report::MAX_INTENT_DESIRED
@@ -662,13 +695,20 @@ impl WorldTransaction<'_> {
                 .intent
                 .restored_sticky
                 .insert(window.clone(), true);
+            if rule_only_off {
+                self.world
+                    .intent
+                    .live_rule_only_sticky
+                    .insert(window.clone());
+            }
         }
-        self.upsert_retained_intent_desire(window, Some(requested_save));
+        self.upsert_retained_intent_desire(window, requested_save);
         let meta = NativeStickyMeta {
             command_seq: Some(command_seq),
             prior_saved,
             prior_restored_sticky: snap_restored,
             prior_restored_floats: snap_floats,
+            prior_live_rule_only_sticky: snap_marker,
             prior_float: snap_float,
             home,
             dest: dest_key.clone(),
@@ -776,6 +816,10 @@ impl WorldTransaction<'_> {
         );
         let dest_floating = staged.world.floating_scopes.contains(dest);
         staged.world.intent.restored_sticky.remove(window);
+        // Explicit `ToggleFloat` keeps tile authority over any rule
+        // (S3 D3): the live rule-only origin ends here, never clears
+        // the slot for rule re-evaluation.
+        staged.world.intent.live_rule_only_sticky.remove(window);
         staged.world.intent.pending_intent.remove(window);
         staged.world.intent.intent_conflicts.remove(window);
         staged.world.intent.intent_sticky_blocks.remove(window);
@@ -820,7 +864,7 @@ impl WorldTransaction<'_> {
                 );
             }
         }
-        staged.restage_classification();
+        staged.restage_classification_for_unfloat(Some(window));
         staged.build_staged_domains();
         if staged.staged_homing(window).as_ref() != Some(dest) {
             return refused(KIND_OPERATION, MSG_OPERATION);
@@ -1018,6 +1062,15 @@ impl WorldTransaction<'_> {
             }
         };
         let was_float = self.world.is_exception_window_any(window);
+        // Live rule-only origins (S3 D3), judged on the pre-transition
+        // classification: sticky-on captures whether the rule alone
+        // floated the window (`app_rule_float` is set only where the
+        // rule changed an otherwise tiled outcome); sticky-off reads
+        // the marker that capture (or the adopted-native latch) left.
+        // Same-state returns above never recapture, so reauthorize
+        // preserves the marker. Imported sticky carries no marker.
+        let rule_only_on = desired && self.derived_for(window).app_rule_float;
+        let rule_only_off = !desired && self.world.intent.live_rule_only_sticky.contains(window);
         let mut staged_world = self.world.clone();
         let mut staged = WorldTransaction::new_with_diagnostics(
             self.connection,
@@ -1073,14 +1126,30 @@ impl WorldTransaction<'_> {
         // no session is forced until a retiling. Every other path lands
         // exactly as desired.
         let dest_floating = staged.world.floating_scopes.contains(dest);
-        let landing_float =
-            desired || off_prior == Some(true) || (off_prior.is_some() && dest_floating);
-        let save = if desired {
+        // Rule-only off lands wherever the current rules put the window
+        // (recomputed from the restaged classification below), never
+        // where the saved prior points; a floating destination still
+        // cannot host a tile.
+        let mut landing_float = if rule_only_off {
+            dest_floating
+        } else {
+            desired || off_prior == Some(true) || (off_prior.is_some() && dest_floating)
+        };
+        let save: Option<IntentData> = if desired {
             staged
                 .world
                 .intent
                 .restored_sticky
                 .insert(window.clone(), was_float);
+            if rule_only_on {
+                staged
+                    .world
+                    .intent
+                    .live_rule_only_sticky
+                    .insert(window.clone());
+            } else {
+                staged.world.intent.live_rule_only_sticky.remove(window);
+            }
             staged.world.intent.pending_intent.remove(window);
             staged.world.intent.intent_conflicts.remove(window);
             staged.world.intent.intent_sticky_blocks.remove(window);
@@ -1090,10 +1159,25 @@ impl WorldTransaction<'_> {
                 .intent
                 .sticky_visible_rev
                 .insert(window.clone(), staged.world.state_revision + 1);
-            IntentData::new(Some(true), Some(was_float))
+            // Rule-only sticky-on saves the existing float prior
+            // (`stickyPrior:true`): the v1 record shape is unchanged.
+            Some(IntentData::new(Some(true), Some(was_float)))
+        } else if rule_only_off {
+            off_prior.expect("off always resolves a prior");
+            staged.world.intent.restored_sticky.remove(window);
+            staged.world.intent.live_rule_only_sticky.remove(window);
+            staged.world.intent.pending_intent.remove(window);
+            staged.world.intent.intent_conflicts.remove(window);
+            staged.world.intent.intent_sticky_blocks.remove(window);
+            staged.world.intent.sticky_visible_rev.remove(window);
+            // No manual float/tile provenance: the cleared slot lets
+            // current rules (and later rule changes) classify freely.
+            staged.world.intent.restored_floats.remove(window);
+            None
         } else {
             let prior = off_prior.expect("off always resolves a prior");
             staged.world.intent.restored_sticky.remove(window);
+            staged.world.intent.live_rule_only_sticky.remove(window);
             staged.world.intent.pending_intent.remove(window);
             staged.world.intent.intent_conflicts.remove(window);
             staged.world.intent.intent_sticky_blocks.remove(window);
@@ -1107,7 +1191,7 @@ impl WorldTransaction<'_> {
             } else {
                 staged.world.intent.restored_floats.remove(window);
             }
-            IntentData::new(Some(prior), None)
+            Some(IntentData::new(Some(prior), None))
         };
         if staged.intent_ledger_used() > crate::world_report::MAX_INTENT_RECORDS {
             return refused(KIND_OPERATION, MSG_OPERATION);
@@ -1115,7 +1199,7 @@ impl WorldTransaction<'_> {
         if staged.world.intent.intent_desired.contains_key(window)
             || staged.world.intent.intent_desired.len() < crate::world_report::MAX_INTENT_DESIRED
         {
-            staged.upsert_retained_intent_desire(window, Some(save));
+            staged.upsert_retained_intent_desire(window, save);
         } else {
             return refused(KIND_OPERATION, MSG_OPERATION);
         }
@@ -1159,6 +1243,17 @@ impl WorldTransaction<'_> {
         if staged.staged_homing(window).as_ref() != Some(dest) {
             return refused(KIND_OPERATION, MSG_OPERATION);
         }
+        if rule_only_off {
+            // Re-evaluate current rules on the restaged classification:
+            // a still-matching `Float` rule keeps the window floated
+            // (no restored-float mark was saved), a removed rule lets
+            // it tile. Align membership with that landing before the
+            // sweep converges it.
+            landing_float = dest_floating || staged.derived_for(window).floating;
+            if let Some(state) = staged.world.workspace.members.get_mut(window) {
+                state.floating = landing_float;
+            }
+        }
         let mut held = held_scopes.clone();
         let mut affected = vec![src.clone()];
         if dest != src {
@@ -1197,7 +1292,11 @@ impl WorldTransaction<'_> {
             staged.world.layout.is_tiled_window(dest, window)
         };
         if !converged {
-            if landing_float {
+            if landing_float || rule_only_off {
+                // Rule-only off never rides the explicit-unfloat
+                // fallback: forcing a tile there would mint the manual
+                // tile provenance this lane exists to avoid. Refuse
+                // atomically (the clone drops) for a later retry.
                 return refused(KIND_OPERATION, MSG_OPERATION);
             }
             let floated_carrier = staged
@@ -1262,7 +1361,7 @@ impl WorldTransaction<'_> {
                 _ => return refused(KIND_OPERATION, MSG_OPERATION),
             }
         }
-        if !landing_float {
+        if !landing_float && !rule_only_off {
             staged.world.layout.commit_fixed_tile_override(window);
         }
         if tile_origin_on && let Some(target) = float_placement {
@@ -1400,6 +1499,19 @@ impl WorldTransaction<'_> {
             staged.world.intent.restored_floats.insert(window.clone());
         } else {
             staged.world.intent.restored_floats.remove(&window);
+        }
+        // Exact prior live rule-only origin (S3 D3): an ON refusal drops
+        // the marker its transition inserted, an OFF/`ToggleFloat`
+        // refusal keeps it, and an adopted provisional insert (prior
+        // marker absent) is undone with the provisional provenance.
+        if meta.prior_live_rule_only_sticky {
+            staged
+                .world
+                .intent
+                .live_rule_only_sticky
+                .insert(window.clone());
+        } else {
+            staged.world.intent.live_rule_only_sticky.remove(&window);
         }
         // A fresh ON inserted the stable visibility revision; a reauth ON
         // (already sticky) and every OFF/clear never touched it.

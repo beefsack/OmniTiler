@@ -6,7 +6,8 @@ use tiler_core::connection::{
     ApplicationIdentity, FactName, HandshakeRequest, HostCapabilities, NativeSelectorScope,
     RawSettingValue, SettingsStatus,
 };
-use tiler_core::settings_state::SettingsState;
+use tiler_core::settings_catalog::FIELD_INNER_GAP;
+use tiler_core::settings_state::{EffectiveSetting, SettingsState};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-fixtures/world-wire/v4-active")
@@ -912,5 +913,180 @@ fn route_connection_request_bounded_refuses_overflow_without_consuming_revision(
         fit_reply.to_string().len() < 512,
         "ordinary 18-field settings reply must be tiny: {} bytes",
         fit_reply.to_string().len()
+    );
+}
+
+#[test]
+fn routed_settings_preserve_duplicate_app_rules_keys_for_core_diagnosis() {
+    // Every valid sibling field at a changed value, so a committed sibling
+    // is observable in the engine's effective settings after the route.
+    let siblings = "\"gap\":9,\"outer\":8,\"defaultTiled\":true,\"mode\":\"shared\",\"sameAxis\":\"group-with-neighbor\",\"bornMaximized\":\"tile-on-launch\",\"predicate\":\"both-axes-fixed\",\"refill\":\"last-remaining-workspace\",\"switchTarget\":\"cursor-output\",\"freshPlacement\":\"cursor-output-last-focused\",\"focusFollowsCursor\":false,\"cursorWarp\":false,\"borderEnabled\":false,\"underlayEnabled\":false,\"borderWidth\":2,\"borderGap\":0,\"borderRadius\":0,\"underlayExtension\":0";
+    let cases = [
+        (
+            "duplicate rule field",
+            r#"[{"key":{"kind":"app-id","value":"code"},"action":"float","action":"exclude"}]"#,
+        ),
+        (
+            "duplicate key field",
+            r#"[{"key":{"kind":"class","\u006bind":"executable","value":"Code"},"action":"exclude"}]"#,
+        ),
+    ];
+    for (name, app_rules_json) in cases {
+        let mut engine = tiler_core::world_engine::WorldEngine::new("gen-app-rules").unwrap();
+        let handshake_reply: Value = serde_json::from_str(
+            &route_connection_request(&mut engine, &handshake_native_text()).unwrap(),
+        )
+        .unwrap();
+        let adapter = encode_json_string(handshake_reply["adapter"].as_str().unwrap());
+        let generation = encode_json_string(handshake_reply["gen"].as_str().unwrap());
+        let wire = [
+            "{\"type\":\"settings\",\"v\":4,\"adapter\":",
+            adapter.as_str(),
+            ",\"gen\":",
+            generation.as_str(),
+            ",\"req\":\"settings-app-rules\",\"rev\":\"1\",\"values\":{",
+            siblings,
+            ",\"appRules\":",
+            app_rules_json,
+            "}}",
+        ]
+        .concat();
+        let reply_wire = route_connection_request_bounded(&mut engine, &wire, MAX_MESSAGE)
+            .unwrap_or_else(|e| panic!("{name}: routed settings refused at transport: {e:?}"));
+        let reply: Value = serde_json::from_str(&reply_wire).unwrap();
+        assert_eq!(reply["status"], "accepted", "{name}: {reply_wire}");
+        assert_eq!(reply["rev"], "1", "{name}");
+        assert_eq!(
+            reply["diagnostics"],
+            serde_json::json!([{"key": "appRules", "kind": "wrong-type"}]),
+            "{name}: exactly the closed leaf diagnostic, with no rule text"
+        );
+        assert_eq!(
+            engine.settings().effective.get(FIELD_INNER_GAP),
+            Some(&EffectiveSetting::Int(9)),
+            "{name}: valid sibling commits despite the malformed leaf"
+        );
+    }
+}
+
+#[test]
+fn decode_settings_preserves_app_rules_duplicate_keys_only_in_leaf() {
+    let app_rules_of = |request: &SettingsRequest| {
+        request
+            .values
+            .iter()
+            .find(|(key, _)| key == "appRules")
+            .map(|(_, value)| value)
+            .unwrap()
+            .clone()
+    };
+    let wire_for = |app_rules_json: &str| {
+        [
+            "{\"type\":\"settings\",\"v\":4,\"adapter\":\"a\",\"gen\":\"g-1\",\"req\":\"r\",\"rev\":\"1\",\"values\":{\"gap\":9,\"appRules\":",
+            app_rules_json,
+            "}}",
+        ]
+        .concat()
+    };
+
+    let rule_dup = decode_settings(&wire_for(
+        r#"[{"key":{"kind":"app-id","value":"code"},"action":"float","action":"exclude"}]"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        app_rules_of(&rule_dup),
+        RawSettingValue::Array(vec![RawSettingValue::Object(vec![
+            (
+                "key".into(),
+                RawSettingValue::Object(vec![
+                    ("kind".into(), RawSettingValue::String("app-id".into())),
+                    ("value".into(), RawSettingValue::String("code".into())),
+                ]),
+            ),
+            ("action".into(), RawSettingValue::String("float".into())),
+            ("action".into(), RawSettingValue::String("exclude".into())),
+        ])]),
+        "duplicate rule-object keys reach core preserved in wire order"
+    );
+
+    let key_dup = decode_settings(&wire_for(
+        r#"[{"key":{"kind":"class","\u006bind":"executable","value":"Code"},"action":"exclude"}]"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        app_rules_of(&key_dup),
+        RawSettingValue::Array(vec![RawSettingValue::Object(vec![
+            (
+                "key".into(),
+                RawSettingValue::Object(vec![
+                    ("kind".into(), RawSettingValue::String("class".into())),
+                    ("kind".into(), RawSettingValue::String("executable".into())),
+                    ("value".into(), RawSettingValue::String("Code".into())),
+                ]),
+            ),
+            ("action".into(), RawSettingValue::String("exclude".into())),
+        ])]),
+        "decoded duplicate key-object keys reach core preserved in wire order"
+    );
+
+    // A valid leaf keeps the normal canonical (sorted) encode ordering.
+    let valid = decode_settings(&wire_for(
+        r#"[{"action":"float","key":{"value":"Code","kind":"class"}}]"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        encode_settings(&valid).unwrap(),
+        r#"{"type":"settings","v":4,"adapter":"a","gen":"g-1","req":"r","rev":"1","values":{"gap":9,"appRules":[{"action":"float","key":{"kind":"class","value":"Code"}}]}}"#
+    );
+}
+
+#[test]
+fn outside_app_rules_leaf_duplicate_keys_remain_transport_failures() {
+    let cases = [
+        (
+            "envelope duplicate",
+            r#"{"type":"settings","type":"settings","v":4,"adapter":"a","gen":"g-1","req":"r","rev":"1","values":{"gap":9}}"#,
+        ),
+        (
+            "direct values duplicate",
+            r#"{"type":"settings","v":4,"adapter":"a","gen":"g-1","req":"r","rev":"1","values":{"gap":9,"gap":10}}"#,
+        ),
+        (
+            "direct appRules duplicate",
+            r#"{"type":"settings","v":4,"adapter":"a","gen":"g-1","req":"r","rev":"1","values":{"appRules":[],"appRules":[]}}"#,
+        ),
+        (
+            "unknown setting nested duplicate",
+            r#"{"type":"settings","v":4,"adapter":"a","gen":"g-1","req":"r","rev":"1","values":{"gap":9,"unknown":{"a":1,"a":2}}}"#,
+        ),
+    ];
+    for (name, wire) in cases {
+        assert_eq!(
+            decode_settings(wire),
+            Err(CodecError("malformed")),
+            "{name}: decode_settings"
+        );
+        let mut engine = tiler_core::world_engine::WorldEngine::new("gen-outside-leaf").unwrap();
+        assert_eq!(
+            route_connection_request_bounded(&mut engine, wire, MAX_MESSAGE),
+            Err(CodecError("malformed")),
+            "{name}: routed"
+        );
+    }
+
+    let handshake_dup = handshake_native_text().replace(
+        "\"hostOwned\":true",
+        "\"hostOwned\":true,\"hostOwned\":false",
+    );
+    assert_eq!(
+        decode_handshake_request(&handshake_dup),
+        Err(CodecError("malformed")),
+        "handshake nested duplicate stays strict"
+    );
+    let mut engine = tiler_core::world_engine::WorldEngine::new("gen-outside-leaf").unwrap();
+    assert_eq!(
+        route_connection_request_bounded(&mut engine, &handshake_dup, MAX_MESSAGE),
+        Err(CodecError("malformed")),
+        "routed handshake nested duplicate stays strict"
     );
 }

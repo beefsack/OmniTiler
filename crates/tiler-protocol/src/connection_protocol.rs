@@ -1,11 +1,13 @@
 //! Handwritten v4 connection-message JSON codecs and reusable strict JSON primitives.
 
+use serde::de::DeserializeSeed;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
 use std::collections::HashSet;
 use std::fmt;
 use tiler_core::connection::*;
+use tiler_core::settings_state::APP_RULES_WIRE_KEY;
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const MAX_METADATA_TEXT: usize = 4096;
@@ -77,6 +79,236 @@ impl<'de> Visitor<'de> for UniqueVisitor {
         }
         Ok(UniqueValue(Value::Object(m)))
     }
+}
+
+/// Raw setting value parsed without duplicate-key rejection, preserving
+/// object entries (including duplicates) in wire order for `appRules`.
+struct LenientRawValue(RawSettingValue);
+impl<'de> Deserialize<'de> for LenientRawValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LenientRawVisitor)
+    }
+}
+struct LenientRawVisitor;
+impl<'de> Visitor<'de> for LenientRawVisitor {
+    type Value = LenientRawValue;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON value preserving duplicate object keys")
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(LenientRawValue(RawSettingValue::Null))
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_unit()
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(LenientRawValue(RawSettingValue::Bool(v)))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(LenientRawValue(RawSettingValue::Number(v as f64)))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(LenientRawValue(RawSettingValue::Number(v as f64)))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        if v.is_finite() {
+            Ok(LenientRawValue(RawSettingValue::Number(v)))
+        } else {
+            Err(E::custom("nonfinite"))
+        }
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(LenientRawValue(RawSettingValue::String(v.to_owned())))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(LenientRawValue(RawSettingValue::String(v)))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = access.next_element::<LenientRawValue>()? {
+            items.push(item.0);
+        }
+        Ok(LenientRawValue(RawSettingValue::Array(items)))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut fields = Vec::new();
+        while let Some(key) = access.next_key::<String>()? {
+            let value = access.next_value::<LenientRawValue>()?.0;
+            fields.push((key, value));
+        }
+        Ok(LenientRawValue(RawSettingValue::Object(fields)))
+    }
+}
+
+/// Position along the exact `values.appRules` path; only this path is
+/// lenient, every other object (including nested ones) stays strict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireContext {
+    Root,
+    Values,
+    Strict,
+}
+
+/// The strict JSON tree plus the leniently captured `values.appRules`
+/// leaf, if present. The leaf is held as a placeholder (`null`) in `value`.
+struct ParsedCapture {
+    value: Value,
+    app_rules: Option<RawSettingValue>,
+}
+
+/// Seed threading the path context and mutable capture through nesting.
+struct StrictSeed<'a> {
+    context: WireContext,
+    capture: &'a mut Option<RawSettingValue>,
+}
+impl<'de, 'a> DeserializeSeed<'de> for StrictSeed<'a> {
+    type Value = Value;
+    fn deserialize<D>(self, deserializer: D) -> Result<Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(StrictVisitor {
+            context: self.context,
+            capture: self.capture,
+        })
+    }
+}
+struct StrictVisitor<'a> {
+    context: WireContext,
+    capture: &'a mut Option<RawSettingValue>,
+}
+impl<'de, 'a> Visitor<'de> for StrictVisitor<'a> {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("strict JSON except the settings appRules leaf")
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(UniqueVisitor.visit_unit::<E>()?.0)
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_unit()
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(UniqueVisitor.visit_bool::<E>(v)?.0)
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(UniqueVisitor.visit_i64::<E>(v)?.0)
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(UniqueVisitor.visit_u64::<E>(v)?.0)
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(UniqueVisitor.visit_f64::<E>(v)?.0)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(UniqueVisitor.visit_str::<E>(v)?.0)
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(UniqueVisitor.visit_string::<E>(v)?.0)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = access.next_element_seed(StrictSeed {
+            context: WireContext::Strict,
+            capture: &mut *self.capture,
+        })? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut seen = HashSet::new();
+        let mut map = Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                return Err(de::Error::custom("duplicate key"));
+            }
+            if self.context == WireContext::Values && key == APP_RULES_WIRE_KEY {
+                *self.capture = Some(access.next_value::<LenientRawValue>()?.0);
+                map.insert(key, Value::Null);
+                continue;
+            }
+            let context = match (self.context, key.as_str()) {
+                (WireContext::Root, "values") => WireContext::Values,
+                _ => WireContext::Strict,
+            };
+            let value = access.next_value_seed(StrictSeed {
+                context,
+                capture: &mut *self.capture,
+            })?;
+            map.insert(key, value);
+        }
+        Ok(Value::Object(map))
+    }
+}
+
+/// Parse JSON like [`parse_strict_json`], preserving duplicate keys only
+/// inside the `values.appRules` leaf for later core diagnosis.
+fn parse_json_preserving_app_rules(input: &str) -> Result<ParsedCapture, CodecError> {
+    if input.len() > MAX_MESSAGE {
+        return Err(CodecError("oversized"));
+    }
+    let mut app_rules = None;
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    let value = StrictSeed {
+        context: WireContext::Root,
+        capture: &mut app_rules,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|_| CodecError("malformed"))?;
+    deserializer.end().map_err(|_| CodecError("malformed"))?;
+    Ok(ParsedCapture { value, app_rules })
+}
+
+fn raw_value_has_duplicate_object_keys(value: &RawSettingValue) -> bool {
+    match value {
+        RawSettingValue::Array(items) => items.iter().any(raw_value_has_duplicate_object_keys),
+        RawSettingValue::Object(fields) => {
+            let mut seen = HashSet::new();
+            fields.iter().any(|(key, item)| {
+                !seen.insert(key.as_str()) || raw_value_has_duplicate_object_keys(item)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The lenient leaf only justifies duplicate keys on a settings envelope;
+/// elsewhere they keep the previous transport-level refusal.
+fn reject_lenient_duplicates_outside_settings(capture: &ParsedCapture) -> Result<(), CodecError> {
+    if let Some(raw) = &capture.app_rules {
+        let message_type = capture
+            .value
+            .as_object()
+            .and_then(|object| object.get("type"))
+            .and_then(Value::as_str);
+        if message_type != Some("settings") && raw_value_has_duplicate_object_keys(raw) {
+            return Err(CodecError("malformed"));
+        }
+    }
+    Ok(())
+}
+
+/// Decode a settings request from the preserving parse, substituting the
+/// leniently captured leaf for its strict placeholder.
+fn settings_request_from_capture(capture: ParsedCapture) -> Result<SettingsRequest, CodecError> {
+    reject_lenient_duplicates_outside_settings(&capture)?;
+    let ParsedCapture { value, app_rules } = capture;
+    let mut request = decode_settings_value(&value)?;
+    if let Some(raw) = app_rules {
+        // The capture only exists when the strict tree holds the
+        // placeholder for this key, so a successful decode contains it.
+        let (_, slot) = request
+            .values
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == APP_RULES_WIRE_KEY)
+            .ok_or(CodecError("malformed"))?;
+        *slot = raw;
+    }
+    Ok(request)
 }
 
 /// Parse a JSON value while rejecting duplicate keys at every nesting depth.
@@ -372,8 +604,7 @@ fn raw(v: &Value) -> Result<RawSettingValue, CodecError> {
 }
 
 pub fn decode_settings(input: &str) -> Result<SettingsRequest, CodecError> {
-    let v = parse_strict_json(input)?;
-    decode_settings_value(&v)
+    settings_request_from_capture(parse_json_preserving_app_rules(input)?)
 }
 
 fn decode_settings_value(v: &Value) -> Result<SettingsRequest, CodecError> {
@@ -756,27 +987,32 @@ pub fn route_connection_request_bounded(
     input: &str,
     max_reply_bytes: usize,
 ) -> Result<String, CodecError> {
-    let value = parse_strict_json(input)?;
-    let message_type = value
+    let capture = parse_json_preserving_app_rules(input)?;
+    let message_type = capture
+        .value
         .as_object()
         .and_then(|object| object.get("type"))
         .and_then(Value::as_str)
         .ok_or(CodecError("malformed"))?;
-    match message_type {
-        "handshake" => {
-            let request = decode_handshake_request_value(&value)?;
-            encode_handshake_reply(&engine.handshake(&request))
+    // Classify by copy first so the capture can move into the settings
+    // decoder below without holding a borrow of its `type` string.
+    let is_settings = message_type == "settings";
+    let is_handshake = message_type == "handshake";
+    if is_settings {
+        let request = settings_request_from_capture(capture)?;
+        match engine.try_handle_settings(&request, |reply| {
+            encode_settings_reply_with_limit(reply, max_reply_bytes)
+        })? {
+            Some(reply) => Ok(reply),
+            None => encode_error(ProtocolKind::GenerationMismatch, engine.core_generation()),
         }
-        "settings" => {
-            let request = decode_settings_value(&value)?;
-            match engine.try_handle_settings(&request, |reply| {
-                encode_settings_reply_with_limit(reply, max_reply_bytes)
-            })? {
-                Some(reply) => Ok(reply),
-                None => encode_error(ProtocolKind::GenerationMismatch, engine.core_generation()),
-            }
-        }
-        _ => Err(CodecError("message-type")),
+    } else if is_handshake {
+        reject_lenient_duplicates_outside_settings(&capture)?;
+        let request = decode_handshake_request_value(&capture.value)?;
+        encode_handshake_reply(&engine.handshake(&request))
+    } else {
+        reject_lenient_duplicates_outside_settings(&capture)?;
+        Err(CodecError("message-type"))
     }
 }
 

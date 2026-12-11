@@ -101,6 +101,8 @@ pub const SECTION_UNDERLAY: &str = "appearance.underlay";
 pub const SECTION_DRAG_PREVIEW: &str = "appearance.drag-preview";
 /// Pager-highlight section.
 pub const SECTION_PAGER_HIGHLIGHT: &str = "appearance.pager-highlight";
+/// Per-app rules section (composite `appRules` leaf; see [`APP_RULES_HELP`]).
+pub const SECTION_APP_RULES: &str = "apps.rules";
 
 /// One section inside a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +163,11 @@ pub const ALL_SECTIONS: &[SectionDef] = &[
         id: SECTION_PAGER_HIGHLIGHT,
         page: SettingsPageId::Appearance,
         label: "Pager highlight",
+    },
+    SectionDef {
+        id: SECTION_APP_RULES,
+        page: SettingsPageId::AppsAndGaming,
+        label: "App rules",
     },
 ];
 
@@ -288,6 +295,13 @@ pub const FIELD_SWITCH_TARGET: &str = "output.switch-target";
 pub const FIELD_FRESH_PLACEMENT: &str = "output.fresh-placement";
 pub const FIELD_FOCUS_FOLLOWS_CURSOR: &str = "output.focus-follows-cursor";
 pub const FIELD_CURSOR_WARP: &str = "output.cursor-warp";
+
+/// Help for the composite per-app rules leaf (`Settings.values.appRules`):
+/// an ordered list of typed exact-match rules. The leaf deliberately has no
+/// scalar [`ALL_FIELDS`] entry — that table drives JSON v2 persistence and
+/// scalar exporters, while app-rule persistence and UI are deferred — so
+/// its stable catalog metadata is [`SECTION_APP_RULES`] plus this help.
+pub const APP_RULES_HELP: &str = "Exclude matching windows from tiling, or float them instead, by application ID, window class, or executable name. Exclude affects tiling membership only; it doesn't hide the active border.";
 
 // ---------------------------------------------------------------------------
 // Portable defaults and bounds (single source owned here)

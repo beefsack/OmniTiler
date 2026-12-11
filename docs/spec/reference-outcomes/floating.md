@@ -128,6 +128,11 @@ Column legs below use separately stated column Givens with the same identities a
 - Then Ours KDE: All managed workspaces of output, float-only; Win+Shift+G; origin-honoring off (tiled fresh-admits, float stays float); `D(D-dec-ww)` KDE + `D(D-sticky)` Windows scoped proof
 - Then Ours Windows: All managed workspaces of output, float-only; Win+Shift+G; origin-honoring off (tiled fresh-admits, float stays float); `D(D-dec-ww)` KDE + `D(D-sticky)` Windows scoped proof
 - OmniTiler product choice (User 2026-11-10): tiled-origin sticky-on uses retained float placement, otherwise the centered 60% work-area fallback, matching ordinary float toggle; float-origin sticky-on preserves frame. This applies to both KDE and Windows, not a reference-WM placement claim; see [sticky decision](../../decisions/window-state.md#sticky-floating).
+
+| Given | When | Then (OmniTiler) |
+| --- | --- | --- |
+| Two otherwise matching windows float, one only by a rule and the other by explicit user intent | Enable sticky for both, remove the rule, then disable sticky without restarting | Both stay sticky until explicitly unstuck. The rule-only window returns to tiling; the manual float remains floating. [S3 settings decision](../../decisions/settings.md#unified-settings-app-and-save-model), User 2026-12-11. |
+
 - Variant hook: V-STICKY-SCOPE.
 
 <a id="r-flt-03-backfill-float-out-survivor-widths-scrolling"></a>

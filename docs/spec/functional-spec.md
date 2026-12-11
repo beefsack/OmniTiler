@@ -283,6 +283,24 @@ Hooks: V-FLOAT-FOCUS, V-FLOAT-SNAP, V-FLOAT-GEO, V-FLOAT-REFLOW, V-STICKY-SCOPE.
 | REQ-FLT-14 | [R-FLT-14](reference-outcomes/floating.md#r-flt-14-drag-and-resize-a-float-by-pointer) drag/resize float by pointer | Host-native pointer move/resize keeps floats free-framed; project resize continues to refuse float subjects | current: shared NotTiled refusal; native free-frame journey pending, verification-only | current: shared project refusal; native free-frame journey pending | same target; implementation gap (adapter absent) | NORMATIVE | [decisions](../decisions/visuals.md#pointer-and-drag-behavior) User 2026-10-10, 0.1 triage D21 |
 | REQ-FLT-15 | Change per-app rules, then report a matching window | Core exact-matches each rule against its selected field: native application ID, native window class, or normalized executable basename. An absent or unavailable identity never matches; class and executable never stand in for application ID. `Exclude` wins even over explicit overrides; it affects membership only, leaving active-border presentation unchanged. `Float` selects floating over tiling only after the existing refusal and hold gates pass, and explicit user float/tile overrides win over `Float`. Changes take effect on the next report. Removing a `Float` rule restores tiling for windows floated by the rule without undoing manual floats. Explicit shortcuts on excluded windows still reach core, which refuses management. | adoption pending | adoption pending | adoption pending; replaces startup-only `excluded_bundles` | NORMATIVE | [S3 settings decision](../decisions/settings.md#unified-settings-app-and-save-model), User 2026-12-07: “Precedence is `Exclude` > `Float` > core classification, with explicit user float/tile overrides winning over `Float`”; “Live-converges on the next report”. Existing gates: [v4 classification](../porting/world-contract.md#neutral-classification-vocabulary-and-applicability), [Gaming Compatibility](../principles.md#gaming-compatibility) |
 
+- User 2026-12-11 (REQ-FLT-15): an executable rule compares exact UTF-8
+  against the text after the last `/` if present, otherwise after the last
+  `\`. There is no case folding, trimming, or extension stripping; an empty
+  basename never matches. Windows executable rules must be ASCII-lowercase,
+  or picked from an observed window, to match the [reported identity](../porting/world-contract.md#executable-identity).
+  An omitted [v4 `appRules` setting](../porting/world-contract.md#settings-values)
+  keeps the prior rules without a diagnostic; an empty list clears them.
+  Invalid lists leave prior rules in place and report a closed diagnostic
+  without rule text. Removing a rule restores ordinary classification: a
+  dialog or another independently floating window stays floating. Sticky-on
+  saves a floating prior for a rule-only float. In the same owner lifetime,
+  turning sticky off clears that saved intent and re-evaluates the current rules,
+  whether the change is commanded or observed. If the owner restarted while
+  the window was sticky, unstick keeps it floating and later rule removal does
+  not tile it until the user toggles it. Exclude does not hide the active
+  border; revisit if users want to hide the border for excluded apps.
+  Authority: [S3 settings decision](../decisions/settings.md#unified-settings-app-and-save-model).
+
 Windows physical acceptance 2026-10-12: scoped normal owner, single output,
 Notepad/Paint, physical keyboard/mouse, base `e506350` plus combined directional,
 retile-overlay and B9 Windows deliveries. Acceptance covers the reported

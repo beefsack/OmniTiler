@@ -75,6 +75,7 @@ impl WorldTransaction<'_> {
                 .chain(self.world.intent.intent_admitted.iter())
                 .chain(self.world.intent.restored_floats.iter())
                 .chain(self.world.intent.restored_sticky.keys())
+                .chain(self.world.intent.live_rule_only_sticky.iter())
                 .chain(self.world.intent.intent_desired.keys())
                 .filter(|id| {
                     self.world.engine_knows_window_any(id)
@@ -101,6 +102,12 @@ impl WorldTransaction<'_> {
                     || known.contains(id)
             });
             self.world.intent.restored_sticky.retain(|id, _| {
+                live.contains(id)
+                    || held.contains(id)
+                    || excluded.contains(id)
+                    || known.contains(id)
+            });
+            self.world.intent.live_rule_only_sticky.retain(|id| {
                 live.contains(id)
                     || held.contains(id)
                     || excluded.contains(id)

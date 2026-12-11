@@ -250,6 +250,7 @@ fn pure_classify_bypass_grants_no_unsupported_authority() {
             tile_override: false,
             explicit_float: false,
             semantic_sticky: false,
+            app_rule_action: None,
             own_process_id: Some("test-own-pid"),
         });
         assert!(!classified.sticky, "{name}: {classified:?}");
@@ -270,6 +271,7 @@ fn pure_classify_bypass_grants_no_unsupported_authority() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
     assert!(!classified.sticky, "{classified:?}");
@@ -288,6 +290,7 @@ fn pure_classify_bypass_grants_no_unsupported_authority() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
     assert!(classified.sticky, "{classified:?}");
@@ -303,6 +306,7 @@ fn pure_classify_bypass_grants_no_unsupported_authority() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
     assert!(

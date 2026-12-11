@@ -10,6 +10,7 @@
 
 pub mod active_group;
 pub(crate) mod admission;
+pub mod app_rules;
 pub mod born_maximized;
 pub mod boundary;
 pub mod bounds;
@@ -135,6 +136,8 @@ mod size_hints_tests;
 mod world_admission_close_stay_tests;
 #[cfg(test)]
 mod world_admit_v4_tests;
+#[cfg(test)]
+mod world_app_rules_tests;
 #[cfg(test)]
 mod world_automatic_focus_identity_tests;
 #[cfg(test)]

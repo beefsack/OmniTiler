@@ -1,5 +1,6 @@
 //! Revisioned, validated settings state for a connected adapter lifetime.
 
+use crate::app_rules::{AppRule, AppRuleAction, AppRuleKey, AppRules};
 use crate::connection::{
     HostCapabilities, NativeSelectorScope, RawSettingValue, SettingsDiagnostic,
     SettingsDiagnosticKind as Kind, SettingsReply, SettingsRequest, SettingsStatus,
@@ -28,6 +29,11 @@ const WIRE_FIELDS: [(&str, &str); 18] = [
     ("underlayExtension", catalog::FIELD_UNDERLAY_EXTENSION),
 ];
 
+/// Wire leaf name for the optional composite per-app rules list.
+pub const APP_RULES_WIRE_KEY: &str = "appRules";
+/// Maximum UTF-8 byte length of one app-rule key value.
+const MAX_APP_RULE_VALUE_BYTES: usize = 4096;
+
 /// Validated computational settings. Text values are only closed enum tokens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectiveSetting {
@@ -51,6 +57,8 @@ pub struct SettingsState {
     pub migration_refill: crate::output_selection::MigrationSourceRefill,
     pub switch_target: crate::cursor_targeting::SwitchTarget,
     pub fresh_placement: crate::cursor_targeting::FreshPlacement,
+    /// Compiled exact-match index from the last accepted `appRules` leaf.
+    pub app_rules: AppRules,
     revision: Option<u64>,
     last_values: Option<Vec<(String, RawSettingValue)>>,
     last_diagnostics: Vec<SettingsDiagnostic>,
@@ -76,6 +84,7 @@ impl Default for SettingsState {
             migration_refill: crate::output_selection::MigrationSourceRefill::LastRemaining,
             switch_target: crate::cursor_targeting::SwitchTarget::Cursor,
             fresh_placement: crate::cursor_targeting::FreshPlacement::CursorOutputMru,
+            app_rules: AppRules::default(),
             revision: None,
             last_values: None,
             last_diagnostics: Vec::new(),
@@ -92,6 +101,8 @@ pub(crate) struct PreparedSettingsTransition {
     requested: BTreeMap<&'static str, EffectiveSetting>,
     effective: BTreeMap<&'static str, EffectiveSetting>,
     workspace_mode: crate::workspace_scope::WorkspaceMode,
+    /// Compiled only when the candidate leaf validated; `None` retains.
+    next_app_rules: Option<AppRules>,
     revision: u64,
     started: bool,
 }
@@ -179,11 +190,19 @@ impl SettingsState {
                 }
             }
         }
-        for key in supplied
-            .keys()
-            .copied()
-            .filter(|key| !WIRE_FIELDS.iter().any(|(known, _)| known == key))
-        {
+        // Optional composite leaf: omitted silently retains last-good (or
+        // the empty default); present-but-invalid retains the whole leaf
+        // behind one closed diagnostic while good scalar siblings apply.
+        let mut next_app_rules = None;
+        if let Some(raw) = supplied.get(APP_RULES_WIRE_KEY) {
+            match parse_app_rules(raw) {
+                Ok(rules) => next_app_rules = Some(rules),
+                Err(kind) => reply.diagnostics.push(diag(APP_RULES_WIRE_KEY, kind)),
+            }
+        }
+        for key in supplied.keys().copied().filter(|key| {
+            *key != APP_RULES_WIRE_KEY && !WIRE_FIELDS.iter().any(|(known, _)| known == key)
+        }) {
             reply.diagnostics.push(diag(key, Kind::UnknownField));
         }
 
@@ -228,6 +247,7 @@ impl SettingsState {
             requested,
             effective,
             workspace_mode,
+            next_app_rules,
             revision: request.revision,
             started: true,
         };
@@ -243,6 +263,9 @@ impl SettingsState {
         self.requested = transition.requested;
         self.effective = transition.effective;
         self.workspace_mode = transition.workspace_mode;
+        if let Some(app_rules) = transition.next_app_rules {
+            self.app_rules = app_rules;
+        }
         self.refresh_policy_enums();
         self.revision = Some(transition.revision);
         self.started = transition.started;
@@ -317,30 +340,117 @@ fn convert(raw: &RawSettingValue, field: &catalog::FieldDef) -> Result<SettingVa
     }
 }
 
-fn equivalent_values(a: &[(String, RawSettingValue)], b: &[(String, RawSettingValue)]) -> bool {
-    fn eq(a: &RawSettingValue, b: &RawSettingValue) -> bool {
-        match (a, b) {
-            (RawSettingValue::Number(a), RawSettingValue::Number(b)) => a == b,
-            (RawSettingValue::Array(a), RawSettingValue::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| eq(a, b))
-            }
-            (RawSettingValue::Object(a), RawSettingValue::Object(b)) => {
-                a.len() == b.len()
-                    && a.iter().all(|(k, v)| {
-                        b.iter()
-                            .find(|(key, _)| key == k)
-                            .is_some_and(|(_, x)| eq(v, x))
-                    })
-            }
-            _ => a == b,
+fn parse_app_rules(raw: &RawSettingValue) -> Result<AppRules, Kind> {
+    let RawSettingValue::Array(entries) = raw else {
+        return Err(Kind::WrongType);
+    };
+    // Compile directly in one pass; a failed candidate is dropped whole
+    // and never reaches the staged transition.
+    let mut rules = AppRules::default();
+    for entry in entries {
+        rules.insert(parse_app_rule_entry(entry)?);
+    }
+    Ok(rules)
+}
+
+fn parse_app_rule_entry(entry: &RawSettingValue) -> Result<AppRule, Kind> {
+    let RawSettingValue::Object(fields) = entry else {
+        return Err(Kind::WrongType);
+    };
+    let (mut key_raw, mut action_raw) = (None, None);
+    for (name, value) in fields {
+        match name.as_str() {
+            "key" if key_raw.is_none() => key_raw = Some(value),
+            "action" if action_raw.is_none() => action_raw = Some(value),
+            _ => return Err(Kind::WrongType),
         }
     }
-    a.len() == b.len()
-        && a.iter().all(|(k, v)| {
-            b.iter()
-                .find(|(key, _)| key == k)
-                .is_some_and(|(_, x)| eq(v, x))
-        })
+    let (Some(key_raw), Some(action_raw)) = (key_raw, action_raw) else {
+        return Err(Kind::WrongType);
+    };
+    let RawSettingValue::Object(key_fields) = key_raw else {
+        return Err(Kind::WrongType);
+    };
+    let (mut kind_raw, mut value_raw) = (None, None);
+    for (name, value) in key_fields {
+        match name.as_str() {
+            "kind" if kind_raw.is_none() => kind_raw = Some(value),
+            "value" if value_raw.is_none() => value_raw = Some(value),
+            _ => return Err(Kind::WrongType),
+        }
+    }
+    let (Some(kind_raw), Some(value_raw)) = (kind_raw, value_raw) else {
+        return Err(Kind::WrongType);
+    };
+    // Shape first: all three leaves must be strings before token or range
+    // validation, so malformed structure is always WrongType.
+    let RawSettingValue::String(kind_token) = kind_raw else {
+        return Err(Kind::WrongType);
+    };
+    let RawSettingValue::String(value) = value_raw else {
+        return Err(Kind::WrongType);
+    };
+    let RawSettingValue::String(action_token) = action_raw else {
+        return Err(Kind::WrongType);
+    };
+    if !matches!(kind_token.as_str(), "app-id" | "class" | "executable") {
+        return Err(Kind::UnknownValue);
+    }
+    if value.is_empty() || value.len() > MAX_APP_RULE_VALUE_BYTES || value.contains('\0') {
+        return Err(Kind::OutOfRange);
+    }
+    let action = match action_token.as_str() {
+        "exclude" => AppRuleAction::Exclude,
+        "float" => AppRuleAction::Float,
+        _ => return Err(Kind::UnknownValue),
+    };
+    let key = match kind_token.as_str() {
+        "app-id" => AppRuleKey::AppId(value.to_owned()),
+        "class" => AppRuleKey::Class(value.to_owned()),
+        "executable" => AppRuleKey::Executable(value.to_owned()),
+        _ => unreachable!("validated app-rule kind token"),
+    };
+    Ok(AppRule { key, action })
+}
+
+fn equivalent_values(a: &[(String, RawSettingValue)], b: &[(String, RawSettingValue)]) -> bool {
+    equivalent_pairs(a, b)
+}
+
+fn equivalent_pairs(a: &[(String, RawSettingValue)], b: &[(String, RawSettingValue)]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    // Fast path: identical key order (also exact for duplicate names)
+    // compares values once, with no allocation and no fallback recheck.
+    if a.iter().zip(b).all(|((ka, _), (kb, _))| ka == kb) {
+        return a
+            .iter()
+            .zip(b)
+            .all(|((_, va), (_, vb))| equivalent_raw(va, vb));
+    }
+    // Reordered fields: stable-sort borrowed refs by name and compare
+    // elementwise. Equal-name sequences keep occurrence order, so each
+    // duplicate consumes its own slot without a quadratic scan.
+    let mut sorted_a: Vec<&(String, RawSettingValue)> = a.iter().collect();
+    let mut sorted_b: Vec<&(String, RawSettingValue)> = b.iter().collect();
+    sorted_a.sort_by(|x, y| x.0.cmp(&y.0));
+    sorted_b.sort_by(|x, y| x.0.cmp(&y.0));
+    sorted_a
+        .iter()
+        .zip(sorted_b)
+        .all(|((ka, va), (kb, vb))| ka == kb && equivalent_raw(va, vb))
+}
+
+fn equivalent_raw(a: &RawSettingValue, b: &RawSettingValue) -> bool {
+    match (a, b) {
+        (RawSettingValue::Number(a), RawSettingValue::Number(b)) => a == b,
+        (RawSettingValue::Array(a), RawSettingValue::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equivalent_raw(a, b))
+        }
+        (RawSettingValue::Object(a), RawSettingValue::Object(b)) => equivalent_pairs(a, b),
+        _ => a == b,
+    }
 }
 
 #[cfg(test)]
@@ -380,6 +490,28 @@ mod tests {
     }
     fn n(v: f64) -> RawSettingValue {
         RawSettingValue::Number(v)
+    }
+    fn key_obj(kind: RawSettingValue, value: RawSettingValue) -> RawSettingValue {
+        RawSettingValue::Object(vec![("kind".into(), kind), ("value".into(), value)])
+    }
+    fn entry_obj(key: RawSettingValue, action: RawSettingValue) -> RawSettingValue {
+        RawSettingValue::Object(vec![("key".into(), key), ("action".into(), action)])
+    }
+    fn app_rule(kind: &str, value: &str, action: &str) -> RawSettingValue {
+        entry_obj(
+            key_obj(s(kind), RawSettingValue::String(value.into())),
+            s(action),
+        )
+    }
+    fn dup_kind_entry(second_kind: &str) -> RawSettingValue {
+        entry_obj(
+            RawSettingValue::Object(vec![
+                ("kind".into(), s("app-id")),
+                ("kind".into(), s(second_kind)),
+                ("value".into(), s("code")),
+            ]),
+            s("exclude"),
+        )
     }
 
     #[test]
@@ -620,6 +752,403 @@ mod tests {
             state.workspace_mode,
             crate::workspace_scope::WorkspaceMode::GlobalUnique
         );
+    }
+
+    #[test]
+    fn app_rules_leaf_compiles_all_kinds_omission_retains_and_empty_clears() {
+        let mut state = SettingsState::default();
+        assert_eq!(state.app_rules.lookup(Some("code"), None, None), None);
+        let c = caps(NativeSelectorScope::PerOutput, true);
+        let reply = state.process(
+            &req(
+                1,
+                vec![(
+                    "appRules",
+                    RawSettingValue::Array(vec![
+                        app_rule("app-id", "code", "exclude"),
+                        app_rule("class", "Code", "float"),
+                        app_rule("executable", "code", "float"),
+                    ]),
+                )],
+            ),
+            &c,
+        );
+        assert!(
+            !reply.diagnostics.iter().any(|d| d.key == "appRules"),
+            "{:?}",
+            reply.diagnostics
+        );
+        assert_eq!(
+            state.app_rules.lookup(Some("code"), None, None),
+            Some(AppRuleAction::Exclude)
+        );
+        assert_eq!(
+            state.app_rules.lookup(None, Some("Code"), None),
+            Some(AppRuleAction::Float)
+        );
+        assert_eq!(
+            state.app_rules.lookup(None, None, Some("code")),
+            Some(AppRuleAction::Float)
+        );
+        assert_eq!(state.app_rules.lookup(None, Some("code"), None), None);
+
+        let omitted = state.process(&req(2, vec![]), &c);
+        assert!(
+            !omitted.diagnostics.iter().any(|d| d.key == "appRules"),
+            "omitted appRules stays silent: {:?}",
+            omitted.diagnostics
+        );
+        assert_eq!(
+            state.app_rules.lookup(Some("code"), None, None),
+            Some(AppRuleAction::Exclude)
+        );
+
+        let cleared = state.process(
+            &req(3, vec![("appRules", RawSettingValue::Array(vec![]))]),
+            &c,
+        );
+        assert!(
+            !cleared.diagnostics.iter().any(|d| d.key == "appRules"),
+            "{:?}",
+            cleared.diagnostics
+        );
+        assert_eq!(state.app_rules.lookup(Some("code"), None, None), None);
+
+        let long_value = "a".repeat(4096);
+        let boundary = state.process(
+            &req(
+                4,
+                vec![(
+                    "appRules",
+                    RawSettingValue::Array(vec![app_rule("executable", &long_value, "float")]),
+                )],
+            ),
+            &c,
+        );
+        assert!(
+            !boundary.diagnostics.iter().any(|d| d.key == "appRules"),
+            "{:?}",
+            boundary.diagnostics
+        );
+        assert_eq!(
+            state
+                .app_rules
+                .lookup(None, None, Some(long_value.as_str())),
+            Some(AppRuleAction::Float)
+        );
+    }
+
+    #[test]
+    fn app_rules_invalid_entry_retains_whole_leaf_and_good_scalars_apply() {
+        let mut state = SettingsState::default();
+        let c = caps(NativeSelectorScope::PerOutput, true);
+        state.process(
+            &req(
+                1,
+                vec![
+                    ("gap", n(12.0)),
+                    (
+                        "appRules",
+                        RawSettingValue::Array(vec![app_rule("class", "Code", "float")]),
+                    ),
+                ],
+            ),
+            &c,
+        );
+        let reply = state.process(
+            &req(
+                2,
+                vec![
+                    ("gap", n(9.0)),
+                    (
+                        "appRules",
+                        RawSettingValue::Array(vec![
+                            app_rule("executable", "code", "exclude"),
+                            app_rule("bogus-kind", "x", "float"),
+                        ]),
+                    ),
+                ],
+            ),
+            &c,
+        );
+        let app_rules_diags: Vec<_> = reply
+            .diagnostics
+            .iter()
+            .filter(|d| d.key == "appRules")
+            .collect();
+        assert_eq!(app_rules_diags.len(), 1, "{:?}", reply.diagnostics);
+        assert_eq!(app_rules_diags[0].kind, Kind::UnknownValue);
+        assert_eq!(
+            state.requested[catalog::FIELD_INNER_GAP],
+            EffectiveSetting::Int(9)
+        );
+        assert_eq!(
+            state.app_rules.lookup(None, Some("Code"), None),
+            Some(AppRuleAction::Float)
+        );
+        assert_eq!(state.app_rules.lookup(None, None, Some("code")), None);
+    }
+
+    #[test]
+    fn app_rules_rejects_malformed_leaves_with_closed_kinds_and_retains_last_good() {
+        let good_key = || key_obj(s("class"), s("Code"));
+        let cases: Vec<(&str, RawSettingValue, Kind)> = vec![
+            ("non-array string leaf", s("nope"), Kind::WrongType),
+            (
+                "non-array null leaf",
+                RawSettingValue::Null,
+                Kind::WrongType,
+            ),
+            (
+                "entry not an object",
+                RawSettingValue::Array(vec![s("x")]),
+                Kind::WrongType,
+            ),
+            (
+                "entry missing action",
+                RawSettingValue::Array(vec![RawSettingValue::Object(vec![(
+                    "key".into(),
+                    good_key(),
+                )])]),
+                Kind::WrongType,
+            ),
+            (
+                "entry unknown field",
+                RawSettingValue::Array(vec![RawSettingValue::Object(vec![
+                    ("key".into(), good_key()),
+                    ("action".into(), s("float")),
+                    ("note".into(), s("leak")),
+                ])]),
+                Kind::WrongType,
+            ),
+            (
+                "entry duplicate action field",
+                RawSettingValue::Array(vec![RawSettingValue::Object(vec![
+                    ("key".into(), good_key()),
+                    ("action".into(), s("float")),
+                    ("action".into(), s("exclude")),
+                ])]),
+                Kind::WrongType,
+            ),
+            (
+                "key not an object",
+                RawSettingValue::Array(vec![entry_obj(s("code"), s("exclude"))]),
+                Kind::WrongType,
+            ),
+            (
+                "key missing value",
+                RawSettingValue::Array(vec![entry_obj(
+                    RawSettingValue::Object(vec![("kind".into(), s("class"))]),
+                    s("float"),
+                )]),
+                Kind::WrongType,
+            ),
+            (
+                "key unknown field",
+                RawSettingValue::Array(vec![entry_obj(
+                    RawSettingValue::Object(vec![
+                        ("kind".into(), s("class")),
+                        ("value".into(), s("Code")),
+                        ("extra".into(), s("leak")),
+                    ]),
+                    s("float"),
+                )]),
+                Kind::WrongType,
+            ),
+            (
+                "key duplicate kind field",
+                RawSettingValue::Array(vec![dup_kind_entry("class")]),
+                Kind::WrongType,
+            ),
+            (
+                "kind non-string",
+                RawSettingValue::Array(vec![entry_obj(key_obj(n(1.0), s("code")), s("float"))]),
+                Kind::WrongType,
+            ),
+            (
+                "kind unknown token",
+                RawSettingValue::Array(vec![app_rule("app_id", "code", "float")]),
+                Kind::UnknownValue,
+            ),
+            (
+                "value non-string",
+                RawSettingValue::Array(vec![entry_obj(
+                    key_obj(s("class"), RawSettingValue::Bool(true)),
+                    s("float"),
+                )]),
+                Kind::WrongType,
+            ),
+            (
+                "value empty",
+                RawSettingValue::Array(vec![app_rule("class", "", "float")]),
+                Kind::OutOfRange,
+            ),
+            (
+                "value over 4096 bytes",
+                RawSettingValue::Array(vec![entry_obj(
+                    key_obj(s("class"), RawSettingValue::String("a".repeat(4097))),
+                    s("float"),
+                )]),
+                Kind::OutOfRange,
+            ),
+            (
+                "value contains NUL",
+                RawSettingValue::Array(vec![entry_obj(
+                    key_obj(s("class"), RawSettingValue::String("a\0b".into())),
+                    s("float"),
+                )]),
+                Kind::OutOfRange,
+            ),
+            (
+                "action non-string",
+                RawSettingValue::Array(vec![entry_obj(good_key(), n(1.0))]),
+                Kind::WrongType,
+            ),
+            (
+                "action unknown token",
+                RawSettingValue::Array(vec![app_rule("class", "Code", "hide")]),
+                Kind::UnknownValue,
+            ),
+        ];
+        for (name, leaf, kind) in cases {
+            let mut state = SettingsState::default();
+            let c = caps(NativeSelectorScope::PerOutput, true);
+            state.process(
+                &req(
+                    1,
+                    vec![(
+                        "appRules",
+                        RawSettingValue::Array(vec![app_rule("class", "Code", "float")]),
+                    )],
+                ),
+                &c,
+            );
+            let reply = state.process(&req(2, vec![("appRules", leaf)]), &c);
+            let app_rules_diags: Vec<_> = reply
+                .diagnostics
+                .iter()
+                .filter(|d| d.key == "appRules")
+                .collect();
+            assert_eq!(app_rules_diags.len(), 1, "{name}: {:?}", reply.diagnostics);
+            assert_eq!(app_rules_diags[0].kind, kind, "{name}");
+            assert_eq!(
+                state.app_rules.lookup(None, Some("Code"), None),
+                Some(AppRuleAction::Float),
+                "{name} must retain the whole last-good leaf"
+            );
+            assert!(
+                reply.diagnostics.iter().all(|d| {
+                    d.key == "appRules"
+                        || WIRE_FIELDS.iter().any(|(wire, _)| *wire == d.key.as_str())
+                }),
+                "{name} leaked a diagnostic key: {:?}",
+                reply.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn app_rules_revision_semantics_and_atomic_prepare_commit() {
+        let mut state = SettingsState::default();
+        let c = caps(NativeSelectorScope::PerOutput, true);
+        let request = req(
+            1,
+            vec![(
+                "appRules",
+                RawSettingValue::Array(vec![app_rule("app-id", "code", "exclude")]),
+            )],
+        );
+        let (reply, transition) = state.prepare(&request, &c);
+        assert_eq!(
+            state.app_rules.lookup(Some("code"), None, None),
+            None,
+            "prepare must not mutate before commit"
+        );
+        let transition = transition.expect("accepted candidate stages a transition");
+        state.commit_prepared(transition, &request.values, &reply.diagnostics);
+        assert_eq!(
+            state.app_rules.lookup(Some("code"), None, None),
+            Some(AppRuleAction::Exclude)
+        );
+
+        // A prepared-but-discarded transition leaves the leaf untouched.
+        let clearing = req(2, vec![("appRules", RawSettingValue::Array(vec![]))]);
+        let (_, discarded) = state.prepare(&clearing, &c);
+        drop(discarded);
+        assert_eq!(
+            state.app_rules.lookup(Some("code"), None, None),
+            Some(AppRuleAction::Exclude)
+        );
+
+        let replay = state.process(&request, &c);
+        assert_eq!(replay.status, SettingsStatus::Accepted);
+        assert_eq!(
+            state.app_rules.lookup(Some("code"), None, None),
+            Some(AppRuleAction::Exclude)
+        );
+        let reused = state.process(
+            &req(1, vec![("appRules", RawSettingValue::Array(vec![]))]),
+            &c,
+        );
+        assert_eq!(reused.status, SettingsStatus::RevisionReused);
+        assert_eq!(
+            state.app_rules.lookup(Some("code"), None, None),
+            Some(AppRuleAction::Exclude)
+        );
+        let stale = state.process(&req(0, vec![]), &c);
+        assert_eq!(stale.status, SettingsStatus::Stale);
+        assert_eq!(
+            state.app_rules.lookup(Some("code"), None, None),
+            Some(AppRuleAction::Exclude)
+        );
+    }
+
+    #[test]
+    fn app_rules_repeated_malformed_duplicate_object_is_idempotent() {
+        let mut state = SettingsState::default();
+        let c = caps(NativeSelectorScope::PerOutput, true);
+        let first = state.process(
+            &req(
+                1,
+                vec![(
+                    "appRules",
+                    RawSettingValue::Array(vec![dup_kind_entry("app-id")]),
+                )],
+            ),
+            &c,
+        );
+        assert!(
+            first
+                .diagnostics
+                .contains(&diag("appRules", Kind::WrongType)),
+            "{:?}",
+            first.diagnostics
+        );
+        // Exact redelivery of the malformed duplicate object replays.
+        let replay = state.process(
+            &req(
+                1,
+                vec![(
+                    "appRules",
+                    RawSettingValue::Array(vec![dup_kind_entry("app-id")]),
+                )],
+            ),
+            &c,
+        );
+        assert_eq!(replay.status, SettingsStatus::Accepted);
+        assert_eq!(replay.diagnostics, first.diagnostics);
+        // Changed duplicate content at the same revision is not equivalent.
+        let changed = state.process(
+            &req(
+                1,
+                vec![(
+                    "appRules",
+                    RawSettingValue::Array(vec![dup_kind_entry("class")]),
+                )],
+            ),
+            &c,
+        );
+        assert_eq!(changed.status, SettingsStatus::RevisionReused);
     }
 
     #[test]

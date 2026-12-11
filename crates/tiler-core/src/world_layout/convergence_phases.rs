@@ -145,6 +145,7 @@ pub(super) fn classify_observed_windows(
     original_override: &BTreeSet<WindowId>,
     automatic_fixed: &mut BTreeSet<WindowId>,
     fixed_tile_override: &mut BTreeSet<WindowId>,
+    fixed_pinned: &BTreeSet<WindowId>,
     fixed_admission: bool,
     fixed_predicate: FixedSizePredicate,
 ) -> (Vec<WindowId>, usize) {
@@ -185,7 +186,10 @@ pub(super) fn classify_observed_windows(
         }
         domains.remove_exception(id);
         automatic_fixed.remove(id);
-        if fixed_admission && suppressed {
+        // A retained-fixed pin retry is provenance only, never an
+        // explicit user tile preference: retile without the marker so a
+        // later rule (or rule removal) still re-evaluates the lane.
+        if fixed_admission && suppressed && !fixed_pinned.contains(id) {
             fixed_tile_override.insert(id.clone());
         }
         flags_adopted += 1;
@@ -371,6 +375,7 @@ pub(super) fn admit_observed_window_leg(
     retained_geometry: Option<&BTreeMap<WindowId, Rect>>,
     automatic_fixed: &mut BTreeSet<WindowId>,
     fixed_tile_override: &mut BTreeSet<WindowId>,
+    fixed_pinned: &BTreeSet<WindowId>,
     capacity_floats: &mut BTreeSet<WindowId>,
     admission_order: &mut BTreeMap<WindowId, u64>,
     admission_counter: &mut u64,
@@ -425,7 +430,9 @@ pub(super) fn admit_observed_window_leg(
         }
         if config.fixed_size_admission && entry.fixed_suppress {
             automatic_fixed.remove(id);
-            fixed_tile_override.insert(id.clone());
+            if !fixed_pinned.contains(id) {
+                fixed_tile_override.insert(id.clone());
+            }
         }
         capacity_floats.remove(id);
         Ok(Some(leaf_id))
@@ -440,7 +447,8 @@ pub(super) fn admit_observed_window_leg(
         capacity_floats.insert(id.clone());
         // Suppression can come from a hydrated override without current
         // fixed hints. Keep that tile intent even when capacity forces a float.
-        if entry.fixed_suppress && !fixed_tile_override.contains(id) {
+        // Pinned retries stay provenance-only and take no marker.
+        if entry.fixed_suppress && !fixed_pinned.contains(id) && !fixed_tile_override.contains(id) {
             automatic_fixed.remove(id);
             fixed_tile_override.insert(id.clone());
         }

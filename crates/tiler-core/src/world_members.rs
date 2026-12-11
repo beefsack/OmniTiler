@@ -135,6 +135,10 @@ impl WorldTransaction<'_> {
                     .displaced
                     .contains_key(&state.home.output.0)
         });
+        let members = &self.world.workspace.members;
+        self.world
+            .layout
+            .retain_fixed_pinned(|window| members.contains_key(window));
     }
 
     /// Commit one window send into the membership owner: the lifetime homes
@@ -265,6 +269,13 @@ impl WorldTransaction<'_> {
             } else {
                 None
             };
+            // Holds do not change provenance; exclusions retire the pin
+            // with membership in `prune_members_off_live`.
+            if !flight_held && !derived_member.hold && !derived_member.excluded {
+                self.world
+                    .layout
+                    .set_fixed_pinned(window, derived_member.retained_tile_pin);
+            }
             if let Some(state) = self.world.workspace.members.get_mut(window) {
                 if flight_held {
                     // Outstanding membership flights shield homing: delayed

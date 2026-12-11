@@ -28,11 +28,18 @@ pub(crate) struct NativeStickyMeta {
     pub(crate) prior_saved: Option<IntentData>,
     pub(crate) prior_restored_sticky: Option<bool>,
     pub(crate) prior_restored_floats: bool,
+    /// Pre-command live rule-only sticky origin snapshot (S3 D3), so a
+    /// proven refusal restores the exact marker: ON refusal drops the
+    /// marker its transition inserted, OFF/`ToggleFloat` refusal keeps
+    /// it (the window is still sticky).
+    pub(crate) prior_live_rule_only_sticky: bool,
     pub(crate) prior_float: bool,
     pub(crate) home: DomainKey,
     pub(crate) dest: DomainKey,
     pub(crate) requested: bool,
-    pub(crate) requested_save: IntentData,
+    /// Exact producer intent-desired payload: `Some(data)` saves the
+    /// record, `None` clears the slot (live rule-only sticky-off, S3 D3).
+    pub(crate) requested_save: Option<IntentData>,
     pub(crate) is_toggle_float_clear: bool,
     pub(crate) followup_done: bool,
 }

@@ -321,13 +321,15 @@ identical bare ID in a Desktop position remains a Desktop ID.
 
 - Send one complete raw settings snapshot at startup and on change. Core
   validates each field, applies valid siblings, and keeps last-good/default for
-  invalid fields. Missing known fields use defaults at startup, last-good later;
+  invalid fields. Missing required known fields use defaults at startup and
+  last-good later. Optional fields may be omitted without a diagnostic;
   unknown setting names receive per-field diagnostics, not startup refusal.
   Direct `values` keys (raw setting names) are UTF-8 <=4096 bytes inclusive,
   including `""`; longer direct names refuse decoding before field processing.
-  Nested JSON object keys inside setting values are opaque data subject only to
-  the overall request byte limit; accepted unknown direct names are echoed
-  verbatim in `SettingsDiagnostic.key`.
+  Nested JSON object keys inside setting values are opaque to the wire
+  key-length check. The optional `appRules` leaf has its own field validation
+  below. Accepted unknown direct names are echoed verbatim in
+  `SettingsDiagnostic.key`.
   Duplicate revision/content is idempotent; older revision returns `stale`
   without replacing state; equal revision with different content returns
   `revision-reused` without replacing state. Receipt order does not change a
@@ -384,6 +386,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | `borderGap` | finite number 0..64 logical px | 0.0 | Next presentation (`border.gap`). |
 | `borderRadius` | finite number 0..64 logical px | 6.0 | Next presentation (`border.radius`). |
 | `underlayExtension` | finite number -1..32 logical px | -1.0 | Next presentation; negative sentinel follows border width (`underlay.extension`). |
+| `appRules` (optional) | array of typed rules below | `[]` | Live; applies to existing and newly observed windows on the next report (`apps.rules`). |
 
 - Table keys preserve existing short wire names; catalog ids appear in the
   timing column (`sameAxis` and `borderRadius` are newly conveyed settings).
@@ -393,6 +396,24 @@ identical bare ID in a Desktop position remains a Desktop ID.
   colors) that adapters do not send on this wire. Style values remain
   fractional numbers, not integerized ingress echoes. Per-output gaps are
   computed from these logical values, no longer supplied on screen rows.
+- Optional `appRules` (User 2026-12-11): each entry has exactly `key` and
+  `action`; `key` has exactly `kind` (`app-id`, `class`, `executable`) and
+  `value` (nonempty UTF-8, at most 4096 bytes, no NUL), and `action` is
+  `exclude` or `float`. For example,
+  `[{"key":{"kind":"class","value":"Chrome_WidgetWin_1"},"action":"float"}]`.
+  No separate rule-count limit beyond the request byte bound. Rule order does
+  not affect evaluation; identical entries are idempotent and any matching
+  `exclude` wins over `float`. The same-revision raw-content rule is unchanged.
+  Omission keeps last-good (empty at startup) without `missing`; `[]` clears.
+  A non-array, malformed rule/key object, non-string kind/action/value, or
+  unknown or duplicate nested field receives `wrong-type`. An invalid kind or
+  action token receives `unknown-value`. An empty, overlong or NUL-containing
+  value receives `out-of-range`. Any invalid entry retains the entire last-good
+  leaf; valid sibling settings still apply. Report one diagnostic using
+  `key: "appRules"` and the closed kind; never log or echo rule text.
+  Removing a `Float` rule falls back to core classification, including an
+  independent core float. `Exclude` does not hide the active border; revisit
+  if users want to hide the border for excluded apps.
 - User 2026-11-12 removed `anchorFallback` from Settings: ordinary anchor first,
   then fixed largest-splittable fallback under [D2](../decisions/layout-and-admission.md#best-effort-admission-fallback).
   A supplied removed key receives `unknown-field`; its value is not adopted and
@@ -773,7 +794,13 @@ identical bare ID in a Desktop position remains a Desktop ID.
 - Windows uses the full executable path: replace `/` with `\`, then ASCII
   lowercase, exactly the existing executable comparison. Do not canonicalize
   dot segments, resolve relative paths, consult the filesystem or Unicode-fold.
-  Executable equality is not an own-process or Settings classification rule.
+  Executable equality alone does not identify an own-process or Settings
+  window.
+- Per-app executable rules (User 2026-12-11): if the reported executable
+  contains `/`, core takes the text after its last `/`; otherwise it takes the
+  text after its last `\`. Compare that basename with the rule value as exact
+  UTF-8 without case folding, trimming, or extension stripping. A trailing
+  separator yields an empty basename, which never matches.
 - Windows recognizes its shell-hosted generic-XAML surfaces in the adapter
   using both the native class and executable basename. When the class
   is unreadable, or the class is generic XAML and the executable cannot be
@@ -1977,6 +2004,15 @@ v2 presentation relay are unchanged.
   product behavior. All six sticky-bearing input combinations remain accepted:
   non-null `stickyPrior` restores sticky-float intent and determines sticky-off
   membership, even when the returned `float` lane is null or false.
+  The live owner has one exception (User 2026-12-11): sticky-on from a window
+  floated only by a rule saves the existing `stickyPrior:true`. While that
+  owner still knows the prior came only from a rule, sticky-off clears the
+  intent slot (`IntentDesire.data:null`) and re-evaluates the current rules
+  rather than creating an explicit override. This applies to both
+  command-driven and native-observed sticky changes. The provenance does not
+  survive restarting while sticky: after restart, unstick keeps the window
+  floating, and removing the `Float` rule later does not tile it until the user
+  toggles it.
 
 ## Raw attempts and settlement
 

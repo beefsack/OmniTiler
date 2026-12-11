@@ -105,6 +105,11 @@ impl WorldConnectionState {
     }
 
     #[must_use]
+    pub(crate) fn app_rules_setting(&self) -> &crate::app_rules::AppRules {
+        &self.settings.app_rules
+    }
+
+    #[must_use]
     pub(crate) fn focus_follows_cursor_setting(&self) -> bool {
         matches!(
             self.settings

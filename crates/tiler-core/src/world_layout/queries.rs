@@ -234,6 +234,29 @@ impl WorldLayout {
             .any(|domain| domain.fixed_tile_override.contains(window))
     }
 
+    /// Whether the lifetime carries a retained-tile fixed-hint pin (S3).
+    /// Pin provenance only: never an explicit user tile preference.
+    #[must_use]
+    pub(crate) fn is_fixed_pinned_any(&self, window: &WindowId) -> bool {
+        self.fixed_pins.contains(window)
+    }
+
+    /// Record or clear one lifetime's retained-tile fixed-hint pin (S3).
+    pub(crate) fn set_fixed_pinned(&mut self, window: &WindowId, pinned: bool) {
+        if pinned {
+            self.fixed_pins.insert(window.clone());
+        } else {
+            self.fixed_pins.remove(window);
+        }
+    }
+
+    /// Drop pins whose lifetime left the retained membership (S3).
+    /// `live` borrows the caller's membership map: retention allocates
+    /// nothing and clones no keys.
+    pub(crate) fn retain_fixed_pinned(&mut self, live: impl Fn(&WindowId) -> bool) {
+        self.fixed_pins.retain(|window| live(window));
+    }
+
     /// Whether any retained domain carries an automatic fixed float.
     #[must_use]
     pub(crate) fn is_automatic_fixed_float_any(&self, window: &WindowId) -> bool {

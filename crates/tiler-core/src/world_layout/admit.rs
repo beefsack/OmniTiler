@@ -313,10 +313,15 @@ impl WorldLayout {
                     }
 
                     // An explicit suppress origin wins a tiled slot and
-                    // drops the automatic marker transactionally.
+                    // drops the automatic marker transactionally. A
+                    // retained-fixed pin retry is provenance only and
+                    // takes no explicit marker; the caller's explicit
+                    // `suppress_fixed_float` win still records one.
                     if suppress_fixed_float || (fixed_admission && entry.fixed_suppress) {
-                        candidate.fixed_tile_override.insert(window.clone());
                         candidate.automatic_fixed.remove(window);
+                        if suppress_fixed_float || !self.fixed_pins.contains(window) {
+                            candidate.fixed_tile_override.insert(window.clone());
+                        }
                     }
                     candidate.capacity_floats.remove(window);
                     if !candidate.admission_order.contains_key(window) {
@@ -344,7 +349,9 @@ impl WorldLayout {
                     candidate.capacity_floats.insert(window.clone());
                     let fixed_now = is_fixed_size_with(entry.hints, fixed_predicate);
                     if !candidate.fixed_tile_override.contains(window) {
-                        if (suppress_fixed_float || entry.fixed_suppress) && fixed_now {
+                        let pinned = self.fixed_pins.contains(window);
+                        if (suppress_fixed_float || (entry.fixed_suppress && !pinned)) && fixed_now
+                        {
                             candidate.fixed_tile_override.insert(window.clone());
                         } else {
                             candidate.fixed_tile_override.remove(window);

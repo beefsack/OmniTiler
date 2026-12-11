@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::app_rules::AppRules;
 use crate::connection::{FactName, HostCapabilities};
 use crate::directional::{OutputId, WindowId};
 use crate::intent_data::IntentData;
@@ -25,6 +26,8 @@ use crate::world_state::{state_offroute_diagnostic_in, state_property_supported}
 /// retained world ownership needed to classify staged rows.
 pub(crate) struct StageClassificationContext<'a> {
     pub(crate) capabilities: Option<&'a HostCapabilities>,
+    pub(crate) app_rules: &'a AppRules,
+    pub(crate) explicit_unfloat: Option<&'a WindowId>,
     pub(crate) own_process_id: Option<&'a str>,
     pub(crate) fixed_predicate: FixedSizePredicate,
     pub(crate) layout: &'a WorldLayout,
@@ -45,6 +48,8 @@ impl<'a> StageClassificationContext<'a> {
     pub(crate) fn new(connection: &'a WorldConnectionState, world: &'a WorldState) -> Self {
         Self {
             capabilities: connection.capabilities(),
+            app_rules: connection.app_rules_setting(),
+            explicit_unfloat: None,
             own_process_id: connection
                 .application_identity()
                 .and_then(|identity| identity.process_id.as_deref()),
@@ -93,6 +98,20 @@ pub(crate) struct StageDerived {
     pub(crate) facts: BTreeMap<WindowId, WindowFact>,
     pub(crate) derived: BTreeMap<WindowId, ClassifiedWindow>,
     pub(crate) closes: BTreeSet<WindowId>,
+}
+
+/// One native identity field for app-rule lookup: present and not
+/// declared unavailable, never aliased from another field.
+fn identity_field<'v>(
+    unavailable: &[FactName],
+    name: FactName,
+    value: &'v Option<String>,
+) -> Option<&'v str> {
+    if unavailable.contains(&name) {
+        None
+    } else {
+        value.as_deref()
+    }
 }
 
 fn resolve_held_window_diagnostic(
@@ -247,7 +266,34 @@ pub(crate) fn classify_stage(
             .get(&fact.window)
             .is_some_and(|state| !state.floating);
         let engine_exception = ctx.layout.is_exception_window_any(&fact.window);
-        let retained_tiled = member_tiled && !engine_exception;
+        // S3 retained fixed-hint pin: a lifetime admitted tiled under
+        // fixed hints keeps the retained-tile lane across a rule-only
+        // float, so rule removal retiles it instead of reclassifying
+        // it as an automatic fixed float. The pin is provenance only
+        // (never an explicit tile override input), so a live `Float`
+        // rule still floats the window below.
+        let fixed_pinned = ctx.layout.is_fixed_pinned_any(&fact.window);
+        let retained_tiled = (member_tiled && !engine_exception) || fixed_pinned;
+        // App-rule matching (S3): each native identity field is looked
+        // up only when present and not declared unavailable; fields are
+        // never aliased into one another. The default empty index
+        // returns `None` without basename or map work.
+        let mut app_rule_action = if ctx.app_rules.is_empty() {
+            None
+        } else {
+            ctx.app_rules.lookup(
+                identity_field(unavailable, FactName::AppId, &fact.app_id),
+                identity_field(unavailable, FactName::Class, &fact.class),
+                identity_field(unavailable, FactName::Executable, &fact.executable),
+            )
+        };
+        // An explicit unfloat in progress beats a Float rule even before
+        // its retained tile override can be committed. Exclude still wins.
+        if app_rule_action == Some(crate::app_rules::AppRuleAction::Float)
+            && ctx.explicit_unfloat == Some(&fact.window)
+        {
+            app_rule_action = None;
+        }
         let automatic_fixed = ctx.layout.is_automatic_fixed_float_any(&fact.window)
             || ctx
                 .excluded_intent
@@ -288,6 +334,7 @@ pub(crate) fn classify_stage(
             tile_override,
             explicit_float,
             semantic_sticky,
+            app_rule_action,
             own_process_id: ctx.own_process_id,
         });
         // A grounded detached lifetime with no retained same-output home

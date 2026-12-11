@@ -42,7 +42,18 @@
 //! window-only absent token is known-not-own and neither excludes nor
 //! holds by itself, and a separate process of the same executable is never
 //! excluded by identity alone.
+//!
+//! Already-matched app rules (S3) ride
+//! `ClassifyInput::app_rule_action`: `Exclude` joins the refusal
+//! gates (precedence over holds, explicit overrides, and sticky) in
+//! the existing excluded carrier; `Float` applies only in the final
+//! lane after every refusal/hold gate passes, loses to explicit
+//! float/tile and sticky intent, and sets the app-rule float origin
+//! bit only when it changes an otherwise tiled eligible window to
+//! floating (natural, automatic-fixed, and user float provenance
+//! unchanged).
 
+use crate::app_rules::AppRuleAction;
 use crate::connection::FactName;
 use crate::size_hints::{FixedSizePredicate, is_fixed_size_with};
 use crate::world_report::{ActivationPolicy, WindowFact, WindowType};
@@ -87,8 +98,9 @@ impl PredicateState {
 /// Input for one pure classification: the raw fact, the connection's
 /// unavailable facts, the fixed-size predicate, the capability flags, the
 /// retained/session context (retained tile membership, automatic fixed
-/// float latch, explicit tile override, explicit float), and this
-/// connection's own process id for own-process exclusion.
+/// float latch, explicit tile override, explicit float), this
+/// connection's own process id for own-process exclusion, and the
+/// optional already-matched app-rule action.
 #[derive(Debug, Clone, Copy)]
 pub struct ClassifyInput<'a> {
     pub fact: &'a WindowFact,
@@ -105,6 +117,12 @@ pub struct ClassifyInput<'a> {
     /// Never an adapter fact projection: raw facts stay the sole public
     /// input and this carrier only proves the sticky float.
     pub semantic_sticky: bool,
+    /// Optional already-matched app-rule action (S3): `Exclude`
+    /// refuses unconditionally; `Float` floats only an otherwise
+    /// tiled eligible window after the refusal/hold gates and below
+    /// explicit user float/tile and sticky intent. Identity matching
+    /// is the caller's; unmatched windows arrive as `None`.
+    pub app_rule_action: Option<AppRuleAction>,
     pub own_process_id: Option<&'a str>,
 }
 
@@ -124,6 +142,14 @@ pub struct ClassifiedWindow {
     /// Explicit tile override (or retained tile) suppresses the fixed
     /// float.
     pub fixed_suppress: bool,
+    /// App-rule float origin (S3): set only when a matched `Float`
+    /// action changed this window from tiled to floating in the final
+    /// lane. Natural, automatic-fixed, and explicit/sticky floats
+    /// never set it.
+    pub(crate) app_rule_float: bool,
+    /// Preserve retained-tile admission across a rule-only float, without
+    /// confusing it with a durable explicit tile override.
+    pub(crate) retained_tile_pin: bool,
     /// Fullscreen overlay: only `Some(true)` sets.
     pub overlay_fullscreen: bool,
     /// Maximized overlay: only `Some(true)` sets.
@@ -242,6 +268,12 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     if owned == PredicateState::Applicable(true) {
         excluded = true;
     }
+    // App-rule `Exclude` refuses unconditionally here: explicit
+    // overrides and sticky cannot soften it, and the excluded return
+    // below still carries the computed own-process and border flags.
+    if input.app_rule_action == Some(AppRuleAction::Exclude) {
+        excluded = true;
+    }
 
     // Border-suppression signal, presentation only for non-Desktop/Dock
     // kinds: supported `shellSurface` known-true or supported-null
@@ -268,6 +300,8 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
             fit_excluded: true,
             fixed_auto: false,
             fixed_suppress: false,
+            app_rule_float: false,
+            retained_tile_pin: false,
             overlay_fullscreen,
             overlay_maximized,
             sticky,
@@ -355,7 +389,9 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     // hints authorize no write. Float/sticky intent dominates the
     // override and fullscreen is excluded; every other candidate holds.
     // The sticky guard is defensive: both consumers already make sticky
-    // dominate it.
+    // dominate it. An app-rule `Float` is deliberately absent: it
+    // never lifts a hold, so unreadable hints hold even under a
+    // matched rule.
     let native_max_override = input.maximize_supported
         && input.tile_override
         && !input.explicit_float
@@ -411,6 +447,8 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
             fit_excluded: true,
             fixed_auto: false,
             fixed_suppress: false,
+            app_rule_float: false,
+            retained_tile_pin: false,
             overlay_fullscreen,
             overlay_maximized,
             sticky,
@@ -436,26 +474,36 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     // regardless of the incoming float value, never an automatic origin
     // and never a tile win. Safety exclusion above already refused; this
     // never overrides it.
-    let (floating, fixed_auto, fixed_suppress) = if input.semantic_sticky || input.explicit_float {
-        (true, false, false)
-    } else if input.tile_override {
-        (false, false, true)
-    } else if input.automatic_fixed {
-        (true, true, false)
-    } else if input.retained_tiled {
-        // D2 pin is fixed-hint admission-only: a genuine float origin
-        // (transient/modal/dialog-sheet) still floats, never erased by
-        // the retained tile. Explicit override and automatic latch keep
-        // their priority above.
-        if float_member {
-            (true, false, false)
+    let app_float = input.app_rule_action == Some(AppRuleAction::Float);
+    let (floating, fixed_auto, fixed_suppress, app_rule_float) =
+        if input.semantic_sticky || input.explicit_float {
+            (true, false, false, false)
+        } else if input.tile_override {
+            (false, false, true, false)
+        } else if input.automatic_fixed {
+            (true, true, false, false)
+        } else if app_float && !float_member && (input.retained_tiled || !fixed_now) {
+            // App-rule provenance only where `Float` itself changes
+            // the outcome: a retained tile (whose fixed origin the
+            // retained pin suppresses) or a newcomer no other origin
+            // floats. Natural, automatic-fixed (latch above, newcomer
+            // `fixed_now` below), explicit, and sticky floats keep
+            // their provenance.
+            (true, false, false, true)
+        } else if input.retained_tiled {
+            // D2 pin is fixed-hint admission-only: a genuine float origin
+            // (transient/modal/dialog-sheet) still floats, never erased by
+            // the retained tile. Explicit override and automatic latch keep
+            // their priority above.
+            if float_member {
+                (true, false, false, false)
+            } else {
+                (false, false, fixed_now, false)
+            }
         } else {
-            (false, false, fixed_now)
-        }
-    } else {
-        let float_now = float_member || fixed_now;
-        (float_now, fixed_now && !float_member, false)
-    };
+            let float_now = float_member || fixed_now;
+            (float_now, fixed_now && !float_member, false, false)
+        };
     // `fixed_auto` marks the automatic fixed-size origin only (never an
     // explicit or transient float); `fixed_suppress` marks the
     // retained-tile/explicit-tile suppression of that origin. The latch
@@ -471,6 +519,9 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
         fit_excluded: false,
         fixed_auto,
         fixed_suppress,
+        app_rule_float,
+        retained_tile_pin: input.retained_tiled
+            && (app_rule_float || (fixed_suppress && !input.tile_override)),
         overlay_fullscreen,
         overlay_maximized,
         sticky,
@@ -545,7 +596,15 @@ mod tests {
     }
 
     fn classify(fact: &WindowFact) -> ClassifiedWindow {
-        classify_window(ClassifyInput {
+        classify_with(fact, None, |_| {})
+    }
+
+    fn classify_with(
+        fact: &WindowFact,
+        app_rule_action: Option<AppRuleAction>,
+        context: impl for<'c> Fn(&mut ClassifyInput<'c>),
+    ) -> ClassifiedWindow {
+        let mut input = ClassifyInput {
             fact,
             unavailable: &[],
             fixed_predicate: FixedSizePredicate::BothAxes,
@@ -556,13 +615,21 @@ mod tests {
             tile_override: false,
             explicit_float: false,
             semantic_sticky: false,
+            app_rule_action,
             own_process_id: Some("test-own-pid"),
-        })
+        };
+        context(&mut input);
+        classify_window(input)
     }
 
     fn assert_tiles(label: &str, c: &ClassifiedWindow) {
         assert!(
-            !c.floating && !c.fixed_auto && !c.excluded && !c.hold && !c.fit_excluded,
+            !c.floating
+                && !c.fixed_auto
+                && !c.app_rule_float
+                && !c.excluded
+                && !c.hold
+                && !c.fit_excluded,
             "{label}: {c:?}"
         );
     }
@@ -576,7 +643,7 @@ mod tests {
 
     fn assert_excluded(label: &str, c: &ClassifiedWindow) {
         assert!(
-            c.excluded && c.fit_excluded && !c.floating && !c.hold,
+            c.excluded && c.fit_excluded && !c.floating && !c.hold && !c.app_rule_float,
             "{label}: {c:?}"
         );
     }
@@ -662,5 +729,178 @@ mod tests {
             assert_floats(window_type.as_str(), &c);
             assert!(!c.fixed_auto, "{}: {c:?}", window_type.as_str());
         }
+    }
+
+    #[test]
+    fn app_rule_exclude_dominates_overrides_preserving_flags() {
+        // Explicit float, tile override, and sticky intent each lose
+        // to a matched `Exclude`, alone and combined.
+        for (label, explicit_float, tile_override, semantic_sticky) in [
+            ("explicit-float", true, false, false),
+            ("tile-override", false, true, false),
+            ("semantic-sticky", false, false, true),
+            ("all-overrides", true, true, true),
+        ] {
+            let c = classify_with(&ordinary(), Some(AppRuleAction::Exclude), |input| {
+                input.explicit_float = explicit_float;
+                input.tile_override = tile_override;
+                input.semantic_sticky = semantic_sticky;
+            });
+            assert_excluded(label, &c);
+            assert!(!c.own_excluded, "{label}: {c:?}");
+            assert!(!c.border_only, "{label}: {c:?}");
+        }
+
+        // Own-process and border signals ride through unchanged.
+        let own = classify_with(
+            &WindowFact {
+                process_id: Some("test-own-pid".to_owned()),
+                shell_surface: Some(true),
+                ..ordinary()
+            },
+            Some(AppRuleAction::Exclude),
+            |_| {},
+        );
+        assert_excluded("own shell-surface", &own);
+        assert!(own.own_excluded, "{own:?}");
+        assert!(own.border_only, "{own:?}");
+    }
+
+    #[test]
+    fn app_rule_float_never_bypasses_refusal_or_hold_gates() {
+        let float = Some(AppRuleAction::Float);
+
+        // Safety refusal and the nonordinary-layer refusal precede
+        // `Float`: neither floats nor carries the origin bit.
+        let safety = classify_with(
+            &WindowFact {
+                privileged: Some(true),
+                ..ordinary()
+            },
+            float,
+            |_| {},
+        );
+        assert_excluded("privileged", &safety);
+
+        let elevated = classify_with(
+            &WindowFact {
+                layer: Some(3),
+                ..ordinary()
+            },
+            float,
+            |_| {},
+        );
+        assert_excluded("elevated layer", &elevated);
+
+        // Holds precede `Float`: unreadable hints and an unknown
+        // transient predicate (no independent float origin) hold.
+        let unknown_hints = classify_with(
+            &WindowFact {
+                hints: None,
+                ..ordinary()
+            },
+            float,
+            |_| {},
+        );
+        assert!(
+            unknown_hints.hold && !unknown_hints.floating && !unknown_hints.app_rule_float,
+            "{unknown_hints:?}"
+        );
+
+        let unknown_transient = classify_with(
+            &WindowFact {
+                transient: None,
+                ..ordinary()
+            },
+            float,
+            |_| {},
+        );
+        assert!(
+            unknown_transient.hold
+                && !unknown_transient.floating
+                && !unknown_transient.app_rule_float,
+            "{unknown_transient:?}"
+        );
+    }
+
+    #[test]
+    fn app_rule_float_origin_only_when_float_changes_the_outcome() {
+        let float = Some(AppRuleAction::Float);
+        let fixed_hints = WindowSizeHints {
+            min_w: Some(40),
+            min_h: Some(90),
+            max_w: Some(40),
+            max_h: Some(90),
+        };
+
+        // Changed outcome: newcomer and retained-tiled ordinary
+        // windows float only because of the rule.
+        for (label, retained_tiled) in [("newcomer", false), ("retained-tiled", true)] {
+            let c = classify_with(&ordinary(), float, |input| {
+                input.retained_tiled = retained_tiled;
+            });
+            assert_floats(label, &c);
+            assert!(c.app_rule_float, "{label}: {c:?}");
+            assert!(!c.fixed_auto && !c.fixed_suppress, "{label}: {c:?}");
+        }
+
+        // Retained fixed-size tile: the retained pin suppresses the
+        // fixed origin, so `Float` still changes tile to float.
+        let retained_fixed = classify_with(
+            &WindowFact {
+                hints: Some(fixed_hints),
+                ..ordinary()
+            },
+            float,
+            |input| input.retained_tiled = true,
+        );
+        assert_floats("retained fixed", &retained_fixed);
+        assert!(retained_fixed.app_rule_float, "{retained_fixed:?}");
+        assert!(
+            !retained_fixed.fixed_auto && !retained_fixed.fixed_suppress,
+            "{retained_fixed:?}"
+        );
+
+        // Unchanged float outcomes keep their provenance, bit clear.
+        let explicit = classify_with(&ordinary(), float, |input| input.explicit_float = true);
+        assert_floats("explicit float", &explicit);
+        assert!(!explicit.app_rule_float, "{explicit:?}");
+
+        let sticky = classify_with(&ordinary(), float, |input| input.semantic_sticky = true);
+        assert_floats("semantic sticky", &sticky);
+        assert!(sticky.sticky && !sticky.app_rule_float, "{sticky:?}");
+
+        let dialog = classify_with(
+            &WindowFact {
+                window_type: Some(WindowType::Dialog),
+                ..ordinary()
+            },
+            float,
+            |_| {},
+        );
+        assert_floats("dialog", &dialog);
+        assert!(!dialog.app_rule_float, "{dialog:?}");
+
+        let newcomer_fixed = classify_with(
+            &WindowFact {
+                hints: Some(fixed_hints),
+                ..ordinary()
+            },
+            float,
+            |_| {},
+        );
+        assert_floats("newcomer fixed", &newcomer_fixed);
+        assert!(
+            newcomer_fixed.fixed_auto && !newcomer_fixed.app_rule_float,
+            "{newcomer_fixed:?}"
+        );
+
+        let latched = classify_with(&ordinary(), float, |input| input.automatic_fixed = true);
+        assert_floats("automatic-fixed latch", &latched);
+        assert!(latched.fixed_auto && !latched.app_rule_float, "{latched:?}");
+
+        // Explicit tile override still wins: `Float` changes nothing.
+        let tiled = classify_with(&ordinary(), float, |input| input.tile_override = true);
+        assert_tiles("tile override", &tiled);
     }
 }

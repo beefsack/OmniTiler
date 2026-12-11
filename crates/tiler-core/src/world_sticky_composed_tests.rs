@@ -7,7 +7,7 @@
 //! sticky production lives in `world_sticky_native_tests`.
 
 use crate::boundary::CoreCommand;
-use crate::connection::HostCapabilities;
+use crate::connection::{HostCapabilities, RawSettingValue};
 use crate::directional::{OutputId, WindowId};
 use crate::geometry::Rect;
 use crate::intent_data::{IntentData, encode_intent_data};
@@ -146,6 +146,43 @@ fn staged_save(engine: &WorldEngine, win: &str) -> IntentData {
         .expect("projected desire");
     assert_eq!(*projected.data.as_ref().expect("save bytes"), retained);
     retained
+}
+
+/// Raw v4 `appRules` float leaf for the synthetic facts' class.
+fn float_rule_leaf() -> RawSettingValue {
+    RawSettingValue::Array(vec![RawSettingValue::Object(vec![
+        (
+            "key".to_owned(),
+            RawSettingValue::Object(vec![
+                (
+                    "kind".to_owned(),
+                    RawSettingValue::String("class".to_owned()),
+                ),
+                (
+                    "value".to_owned(),
+                    RawSettingValue::String("Synthetic".to_owned()),
+                ),
+            ]),
+        ),
+        (
+            "action".to_owned(),
+            RawSettingValue::String("float".to_owned()),
+        ),
+    ])])
+}
+
+fn set_app_rules(engine: &mut WorldEngine, revision: u64, leaf: RawSettingValue) {
+    engine
+        .apply_test_settings(revision, vec![("appRules".to_owned(), leaf)])
+        .expect("appRules settings accepted");
+}
+
+fn rule_only_marker(engine: &WorldEngine, win: &str) -> bool {
+    engine
+        .world
+        .intent
+        .live_rule_only_sticky
+        .contains(&WindowId(win.to_owned()))
 }
 
 fn assert_no_state_targets(engine: &WorldEngine) {
@@ -3759,4 +3796,202 @@ fn replacement_at_cap_stays_accepted() {
         reply.intent_desired
     );
     assert!(!engine.world.intent.sticky_saved_incomplete);
+}
+
+#[test]
+fn rule_only_sticky_on_saves_true_prior_and_off_clears_slot() {
+    let mut engine = composed_engine();
+    set_app_rules(&mut engine, 1, float_rule_leaf());
+    accepted(&mut engine, &bootstrap(vec![cfact("win-a", "out-a", 0)]));
+    assert!(is_floated(&engine, "win-a"), "rule floats the window");
+    assert!(!rule_only_marker(&engine, "win-a"));
+    accepted(
+        &mut engine,
+        &cmd(
+            2,
+            1,
+            vec![cfact("win-a", "out-a", 0)],
+            set_sticky("win-a", true),
+        ),
+    );
+    // Approved D3: sticky-on from a rule-only float saves the existing
+    // `stickyPrior:true`; the live marker remembers the rule origin.
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .restored_sticky
+            .get(&WindowId("win-a".to_owned())),
+        Some(&true)
+    );
+    assert!(rule_only_marker(&engine, "win-a"));
+    assert_eq!(
+        staged_save(&engine, "win-a"),
+        IntentData::new(Some(true), Some(true))
+    );
+    let reply = accepted(
+        &mut engine,
+        &cmd(
+            3,
+            2,
+            vec![cfact("win-a", "out-a", 0)],
+            set_sticky("win-a", false),
+        ),
+    );
+    // Live sticky-off clears the intent slot (`data: None`, never a
+    // null/null record) and saves no manual float/tile provenance; the
+    // still-matching rule keeps the window floated.
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .intent_desired
+            .get(&WindowId("win-a".to_owned())),
+        Some(&None),
+        "rule-only off clears the slot"
+    );
+    assert_eq!(reply.intent_desired.len(), 1);
+    assert_eq!(reply.intent_desired[0].data, None);
+    assert!(!rule_only_marker(&engine, "win-a"));
+    assert!(
+        !engine
+            .world
+            .intent
+            .restored_floats
+            .contains(&WindowId("win-a".to_owned()))
+    );
+    assert!(
+        !engine
+            .world
+            .layout
+            .has_fixed_tile_override_any(&WindowId("win-a".to_owned()))
+    );
+    assert!(is_floated(&engine, "win-a"), "rule still floats it");
+    // Removing the rule re-evaluates to a tile: nothing manual holds it.
+    set_app_rules(&mut engine, 2, RawSettingValue::Array(vec![]));
+    accepted(
+        &mut engine,
+        &report_full(
+            4,
+            4,
+            vec![screen("out-a", 0)],
+            vec![cfact("win-a", "out-a", 0)],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert!(is_tiled(&engine, "win-a"), "rule removal tiles it");
+    assert!(!is_floated(&engine, "win-a"));
+}
+
+#[test]
+fn rule_only_sticky_toggle_float_keeps_tile_authority() {
+    let mut engine = composed_engine();
+    set_app_rules(&mut engine, 1, float_rule_leaf());
+    accepted(&mut engine, &bootstrap(vec![cfact("win-a", "out-a", 0)]));
+    accepted(
+        &mut engine,
+        &cmd(
+            2,
+            1,
+            vec![cfact("win-a", "out-a", 0)],
+            set_sticky("win-a", true),
+        ),
+    );
+    assert!(rule_only_marker(&engine, "win-a"));
+    accepted(
+        &mut engine,
+        &cmd(
+            3,
+            2,
+            vec![cfact("win-a", "out-a", 0)],
+            toggle_float("win-a"),
+        ),
+    );
+    assert!(!rule_only_marker(&engine, "win-a"));
+    assert!(is_tiled(&engine, "win-a"), "toggle-float tiles");
+    assert!(!is_floated(&engine, "win-a"));
+    assert_eq!(
+        staged_save(&engine, "win-a"),
+        IntentData::new(Some(false), None)
+    );
+    // The explicit tile wins over the still-matching rule afterwards.
+    accepted(
+        &mut engine,
+        &report_full(
+            4,
+            4,
+            vec![screen("out-a", 0)],
+            vec![cfact("win-a", "out-a", 0)],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert!(is_tiled(&engine, "win-a"), "explicit tile beats rule");
+}
+
+#[test]
+fn restarted_rule_only_sticky_prior_keeps_float_after_off() {
+    let mut engine = composed_engine();
+    set_app_rules(&mut engine, 1, float_rule_leaf());
+    let mut boot = bootstrap(vec![cfact("win-a", "out-a", 0)]);
+    boot.intent_records = vec![IntentRecord {
+        win: WindowId("win-a".to_owned()),
+        data: encode_intent_data(&IntentData::new(Some(true), Some(true))),
+    }];
+    accepted(&mut engine, &boot);
+    // Restart while sticky loses the live provenance: the imported
+    // `stickyPrior:true` carries no rule-only marker.
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .restored_sticky
+            .get(&WindowId("win-a".to_owned())),
+        Some(&true)
+    );
+    assert!(!rule_only_marker(&engine, "win-a"));
+    accepted(
+        &mut engine,
+        &cmd(
+            2,
+            1,
+            vec![cfact("win-a", "out-a", 0)],
+            set_sticky("win-a", false),
+        ),
+    );
+    assert!(is_floated(&engine, "win-a"), "unstick keeps the float");
+    assert!(
+        engine
+            .world
+            .intent
+            .restored_floats
+            .contains(&WindowId("win-a".to_owned())),
+        "restarted prior mints manual float provenance"
+    );
+    assert_eq!(
+        staged_save(&engine, "win-a"),
+        IntentData::new(Some(true), None)
+    );
+    // Later rule removal does not tile it until the user toggles.
+    set_app_rules(&mut engine, 2, RawSettingValue::Array(vec![]));
+    accepted(
+        &mut engine,
+        &report_full(
+            3,
+            3,
+            vec![screen("out-a", 0)],
+            vec![cfact("win-a", "out-a", 0)],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert!(is_floated(&engine, "win-a"), "still manually floated");
+    assert!(!is_tiled(&engine, "win-a"));
 }

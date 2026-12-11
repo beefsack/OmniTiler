@@ -120,6 +120,8 @@ impl WorldTransaction<'_> {
                 fit_excluded: true,
                 fixed_auto: false,
                 fixed_suppress: false,
+                app_rule_float: false,
+                retained_tile_pin: false,
                 overlay_fullscreen: false,
                 overlay_maximized: false,
                 sticky: false,
@@ -280,11 +282,16 @@ impl WorldTransaction<'_> {
     /// capture lanes or re-ingesting intent/visibility. Preserves echoes,
     /// revision, and batch focus state; clears derived domains and homing.
     pub(crate) fn restage_classification(&mut self) {
+        self.restage_classification_for_unfloat(None);
+    }
+
+    pub(crate) fn restage_classification_for_unfloat(&mut self, subject: Option<&WindowId>) {
         let derived = {
-            let ctx = crate::world_classification::StageClassificationContext::new(
+            let mut ctx = crate::world_classification::StageClassificationContext::new(
                 self.connection,
                 self.world,
             );
+            ctx.explicit_unfloat = subject;
             let input = crate::world_classification::StageClassificationInput {
                 windows: &self.world.staged.effective_windows,
                 closed: &self.world.staged.observation.closed,

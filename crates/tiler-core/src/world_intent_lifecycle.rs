@@ -113,9 +113,46 @@ impl WorldTransaction<'_> {
             self.world.intent.intent_conflicts.remove(&id);
             self.world.intent.restored_floats.remove(&id);
             self.world.intent.restored_sticky.remove(&id);
+            self.world.intent.live_rule_only_sticky.remove(&id);
             self.world.intent.intent_sticky_blocks.remove(&id);
             self.world.intent.intent_desired.remove(&id);
             self.world.intent.sticky_visible_rev.remove(&id);
+        }
+        // Adopted native sticky origins (S3 D3): a window the host made
+        // sticky with no semantic provenance whose only float origin is
+        // an app rule latches the live rule-only marker for this sticky
+        // episode, so a later command unstick clears the slot at the
+        // producer exactly like command-driven sticky. Semantic sticky
+        // (restored/pending provenance) owns its marker from the
+        // command transition instead and is never recaptured here: the
+        // classifier reports no rule origin while sticky dominates.
+        // The latch sticks while the raw fact stays sticky (a later
+        // rule removal does not drop it); a proven non-sticky fact ends
+        // the episode and drops it. Unknown (`None`) retains.
+        let has_rule_origin = !self.connection.app_rules_setting().is_empty()
+            || !self.world.intent.live_rule_only_sticky.is_empty();
+        if has_rule_origin && self.sticky_route() == crate::world_sticky::StickyRoute::Native {
+            let intent = &mut self.world.intent;
+            for (id, classified) in &self.world.staged.derived {
+                let raw_sticky = self.world.staged.facts.get(id).and_then(|fact| fact.sticky);
+                let marked = intent.live_rule_only_sticky.contains(id);
+                let inserting = raw_sticky == Some(true) && classified.app_rule_float && !marked;
+                let removing = raw_sticky == Some(false) && marked;
+                if !inserting && !removing {
+                    continue;
+                }
+                let semantic = intent.restored_sticky.contains_key(id)
+                    || intent.pending_intent.get(id).is_some_and(|data| {
+                        data.sticky_prior.is_some() && !intent.intent_conflicts.contains(id)
+                    });
+                if !semantic {
+                    if inserting {
+                        intent.live_rule_only_sticky.insert(id.clone());
+                    } else {
+                        intent.live_rule_only_sticky.remove(id);
+                    }
+                }
+            }
         }
         // Latch first successful admissions: late rows for already
         // admitted lifetimes are ignored forever, even through
@@ -212,6 +249,9 @@ impl WorldTransaction<'_> {
                 // joint ledger count steady.
                 self.world.intent.pending_intent.remove(&win);
                 self.world.intent.restored_sticky.insert(win.clone(), prior);
+                // Imported sticky provenance carries no live origin: a
+                // restart while sticky loses rule-only provenance (S3 D3).
+                self.world.intent.live_rule_only_sticky.remove(&win);
                 self.ensure_restored_sticky_binding(&win, prior);
                 // Composed restore initializes the stable visibility
                 // revision absent-only: first safe admission authorizes,
@@ -340,6 +380,9 @@ impl WorldTransaction<'_> {
                 // joint ledger count steady.
                 self.world.intent.pending_intent.remove(&win);
                 self.world.intent.restored_sticky.insert(win.clone(), prior);
+                // Imported sticky provenance carries no live origin: a
+                // restart while sticky loses rule-only provenance (S3 D3).
+                self.world.intent.live_rule_only_sticky.remove(&win);
                 self.ensure_restored_sticky_binding(&win, prior);
                 // Composed floating restore initializes the stable
                 // visibility revision absent-only, same as the session
