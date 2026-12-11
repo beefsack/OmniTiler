@@ -1417,9 +1417,9 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
     let logical_a = logical_for(&native_a);
     let logical_b = logical_for(&native_b);
     assert_ne!(logical_a, logical_b, "adoption binds distinct logical ids");
-    // View transfer via the v4 direct selection (`SwitchView` is refused by
-    // `valid_command_v4`) to the hidden logical view retains operation
-    // `op-2`; staging native Space reads ride the native keys.
+    // View transfer via the v4 direct selection to the hidden logical
+    // view retains operation `op-2`; staging native Space reads ride the
+    // native keys.
     let owned_second = "req-2".to_owned();
     let mut second = crate::world_builder::ReportInput::new(
         &incarnation,
@@ -1451,7 +1451,7 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
     .outcome
     {
         WorldOutcome::Accepted(_) => {}
-        other => panic!("switch-view must accept, got {other:?}"),
+        other => panic!("direct selection must accept, got {other:?}"),
     }
     use crate::runtime_types::SelectPhysical::Desktop;
     // Capability-false: `detached_fullscreen_view` is off on the bound

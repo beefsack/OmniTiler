@@ -214,9 +214,6 @@ impl WorldTransaction<'_> {
                 by_id,
                 held_scopes,
             ),
-            WorldCommand::SwitchView { output, workspace } => {
-                self.retain_view(command_seq, output, &workspace.0, held_scopes, by_id)
-            }
             WorldCommand::SelectWorkspace { output, workspace } => {
                 // Global-unique visible-elsewhere swap: selecting a target
                 // visible on another output exchanges the two views instead

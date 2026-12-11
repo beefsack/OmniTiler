@@ -293,7 +293,6 @@ fn world_command_kind(command: &WorldCommand) -> &'static str {
     match command {
         WorldCommand::Focus { .. } => "focus",
         WorldCommand::Send { .. } => "send",
-        WorldCommand::SwitchView { .. } => "switch-view",
         WorldCommand::SelectWorkspace { .. } => "select-workspace",
         WorldCommand::SelectNumbered { .. } => "select-numbered",
         WorldCommand::SelectRelative { .. } => "select-relative",

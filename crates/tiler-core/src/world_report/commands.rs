@@ -51,13 +51,8 @@ pub enum WorldCommand {
         target_workspace: WorkspaceId,
         follow: bool,
     },
-    /// View-only switch (retained until confirmed/superseded; no window).
-    SwitchView {
-        output: OutputId,
-        workspace: WorkspaceId,
-    },
     /// Planner-resolved direct selection (D2): records history and retains
-    /// a view target like [`WorldCommand::SwitchView`].
+    /// a view target.
     SelectWorkspace {
         output: OutputId,
         workspace: WorkspaceId,

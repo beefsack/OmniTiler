@@ -2337,17 +2337,8 @@ fn v4_writer_refuses_inconsistent_metadata() {
     let error = encode_report_v4(&decoded).expect_err("clock without key refuses");
     assert_eq!(error.kind, "snapshot-invalid");
     assert_eq!(error.message, "monotonic-inconsistent");
-    // The removed switch-view and unpromoted core operations refuse
-    // instead of emitting unknown wire shapes.
-    let mut decoded = decode_ok("messages/report-empty.json");
-    decoded.report.command_seq = Some(1);
-    decoded.report.command = Some(tiler_core::world_report::WorldCommand::SwitchView {
-        output: tiler_core::directional::OutputId("out-a".to_owned()),
-        workspace: tiler_core::directional::WorkspaceId("ws-a".to_owned()),
-    });
-    let error = encode_report_v4(&decoded).expect_err("switch-view refuses");
-    assert_eq!(error.kind, "snapshot-invalid");
-    assert_eq!(error.message, "command-invalid");
+    // Unpromoted core operations refuse instead of emitting unknown
+    // wire shapes.
     let mut decoded = decode_ok("messages/report-empty.json");
     decoded.report.command_seq = Some(1);
     decoded.report.command = Some(tiler_core::world_report::WorldCommand::Operation(

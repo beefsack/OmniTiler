@@ -2267,7 +2267,7 @@ mod tests {
         let r1 = parse(&service.evaluate_capture(&cap1).expect("cap1"));
         assert_eq!(r1["rev"], "1");
 
-        // Inject an inadmissible queued SwitchView directly into pending drain.
+        // Inject an inadmissible queued Operation(Move) directly into pending drain.
         service
             .backend
             .lock()
@@ -2277,10 +2277,14 @@ mod tests {
                 ":1.88",
                 "c1",
                 "1",
-                tiler_core::world_report::WorldCommand::SwitchView {
-                    output: tiler_core::directional::OutputId("DP-1".to_owned()),
-                    workspace: tiler_core::directional::WorkspaceId("ws-2".to_owned()),
-                },
+                tiler_core::world_report::WorldCommand::Operation(
+                    tiler_core::boundary::CoreCommand::Move {
+                        window: tiler_core::directional::WindowId("win-a".to_owned()),
+                        direction: tiler_core::directional::Direction::Right,
+                        cross_output_transfer: false,
+                        same_axis_move: tiler_core::directional::SameAxisMove::GroupWithNeighbor,
+                    },
+                ),
             );
 
         let cap2 = format!(

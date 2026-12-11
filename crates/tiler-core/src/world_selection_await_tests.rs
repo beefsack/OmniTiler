@@ -1,6 +1,6 @@
 //! Native-free suppression-capable explicit selection visibility/readiness
 //! plus terminal switch settlement: an actual explicit
-//! `SelectWorkspace`/`SwitchView` routed through `retain_view` that resolves
+//! `SelectWorkspace` with planned view retention that resolves
 //! a focus target publishes same-output selected-home shows plus
 //! departing-home hides under one authorization revision with an
 //! `awaitShown` focus grant, then settles one terminal `SwitchEvent` on the

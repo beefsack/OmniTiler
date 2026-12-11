@@ -3180,7 +3180,7 @@ fn two_correlated_creations_settle_sequentially() {
 fn none_current_conflicting_view_holds_flight_until_native_proof() {
     // Native-only view receipts: with an unknown current (`None`, e.g. a
     // fullscreen Space) a conflicting explicit logical echo proves
-    // nothing. The retained SwitchView flight holds (never settles on the
+    // nothing. The retained view flight holds (never settles on the
     // logical echo) and the later native current settles it with no
     // logical evidence at all.
     let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");

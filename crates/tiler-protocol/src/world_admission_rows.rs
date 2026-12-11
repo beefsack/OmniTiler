@@ -261,9 +261,6 @@ pub(crate) fn command_estimate_owned(command: &WorldCommand) -> usize {
                 + json_string_len(&target_output.0)
                 + json_string_len(&target_workspace.0)
         }
-        WorldCommand::SwitchView { output, workspace } => {
-            33 + json_string_len(&output.0) + json_string_len(&workspace.0)
-        }
         WorldCommand::SelectWorkspace { output, workspace } => {
             38 + json_string_len(&output.0) + json_string_len(&workspace.0)
         }

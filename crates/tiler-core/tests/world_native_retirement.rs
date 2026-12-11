@@ -801,7 +801,7 @@ fn unknown_current_falls_back_to_retained_view() {
 #[test]
 fn known_raw_current_vetoes_despite_command_moved_view() {
     let mut engine = engine_host_owned(WorkspaceMode::PerOutputLocal, false);
-    // Unpruned bootstrap keeps d2/d3 live so the SwitchView targets a live
+    // Unpruned bootstrap keeps d2/d3 live so the selection targets a live
     // row and the raw current veto can be observed before pruning.
     let first = setup_four_unpruned(&mut engine);
     let d2 = logical_for(&first, "out-a", "d2").expect("d2 bound");
@@ -833,7 +833,7 @@ fn known_raw_current_vetoes_despite_command_moved_view() {
         Some(true),
         "raw current vetoes despite command: {reply:?}"
     );
-    // The same-report SwitchView targets a row retiring on this readback,
+    // The same-report selection targets a row retiring on this readback,
     // so the core rejects it (`ViewTargetUnknown`) and the raw native
     // current wins: the desired view stays on d2.
     assert!(

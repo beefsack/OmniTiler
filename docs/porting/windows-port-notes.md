@@ -107,7 +107,7 @@ reference only.
   bounded request; `SetCursorPos`, raw-input pointer-activity witness,
   and `warpSpent` reporting remain adapter work, with `warp:false` today
   so a non-null request must never reach Windows.
-- No `SwitchView`/`Operation` wrappers or nested drag/pointer routes.
+- No `switch-view`/`operation` wrappers or nested drag/pointer routes.
   `RendererInput` carries the exact drawn row; core judges staleness.
 
 ## Visibility and arrival (W2)

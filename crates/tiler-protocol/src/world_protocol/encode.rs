@@ -520,8 +520,7 @@ pub(crate) fn push_send_source(out: &mut String, source: &tiler_core::world_repo
     }
 }
 
-/// Checked canonical encode of one v4 command. Only the v4-decodable
-/// shapes encode: the removed `switch-view` and unpromoted core operations
+/// Checked canonical encode of one v4 command. Unpromoted core operations
 /// refuse as `command-invalid` instead of emitting unknown wire shapes.
 pub(crate) fn encode_command_v4(command: &WorldCommand) -> Result<String> {
     let mut out = String::new();
@@ -554,7 +553,6 @@ pub(crate) fn encode_command_v4(command: &WorldCommand) -> Result<String> {
             out.push_str(if *follow { "true" } else { "false" });
             out.push('}');
         }
-        WorldCommand::SwitchView { .. } => return Err(snapshot_invalid("command-invalid")),
         WorldCommand::SelectWorkspace { output, workspace } => {
             out.push_str("{\"op\":\"select-workspace\",\"out\":");
             push_json_string(&mut out, &output.0);

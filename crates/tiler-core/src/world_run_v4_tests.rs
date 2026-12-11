@@ -2853,8 +2853,8 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
     assert!(res129.dispositions.is_empty());
 
     // 2. Whole-batch command-order-invalid / command-invalid refusals:
-    //    [7, 6], [7, 7], queued-only SwitchView alongside a valid queued command,
-    //    and invalid queued command.
+    //    [7, 6], [7, 7], queued-only empty-target Focus alongside a valid
+    //    queued command, and inline plus queued Operation(Move).
     let rev_before = eng.state_revision();
     type BadBatch = (
         Option<u64>,
@@ -2882,9 +2882,8 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
                 (201, focus_a()),
                 (
                     202,
-                    WorldCommand::SwitchView {
-                        output: OutputId("out-a".to_owned()),
-                        workspace: crate::directional::WorkspaceId("ws-2".to_owned()),
+                    WorldCommand::Focus {
+                        window: WindowSubject::Window(WindowId("".to_owned())),
                     },
                 ),
             ],
@@ -2895,9 +2894,12 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
             Some(focus_a()),
             vec![(
                 201,
-                WorldCommand::Focus {
-                    window: WindowSubject::Window(WindowId("".to_owned())),
-                },
+                WorldCommand::Operation(CoreCommand::Move {
+                    window: WindowId("win-a".to_owned()),
+                    direction: crate::directional::Direction::Right,
+                    cross_output_transfer: false,
+                    same_axis_move: crate::directional::SameAxisMove::GroupWithNeighbor,
+                }),
             )],
             "command-invalid",
         ),

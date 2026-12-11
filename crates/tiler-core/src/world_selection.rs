@@ -1,10 +1,9 @@
 //! Selection visibility/readiness prerequisite plus terminal switch
 //! settlement.
 //!
-//! Two narrow routes through
-//! [`crate::world_tiling_views::WorldEngine::retain_view`]: a non-host-owned
-//! engine with handshake `windowSuppression` support, where an actual
-//! explicit `Select*`/`SwitchView` changes the view and resolves an eligible
+//! Two narrow routes through planned view retention: a non-host-owned
+//! engine with handshake `windowSuppression` support, where an explicit
+//! `Select*` changes the view and resolves an eligible
 //! focus target (focus-bearing: selected-home shows and departing-home hides
 //! under the issuing revision plus one `awaitShown` focus grant), and a
 //! focusless selection (no required focus: empty, minimized-only, or
@@ -2608,8 +2607,7 @@ impl WorldState {
         let selects = matches!(
             command,
             Some(
-                WorldCommand::SwitchView { .. }
-                    | WorldCommand::SelectWorkspace { .. }
+                WorldCommand::SelectWorkspace { .. }
                     | WorldCommand::SelectNumbered { .. }
                     | WorldCommand::SelectRelative { .. }
                     | WorldCommand::SelectPrevious { .. }

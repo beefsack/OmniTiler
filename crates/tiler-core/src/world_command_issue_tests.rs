@@ -1009,7 +1009,7 @@ fn shared_retain_view_fans_out_across_staged_screens_not_contra() {
             tx.execute_command(
                 &test_issue(&probe),
                 12,
-                &WorldCommand::SwitchView {
+                &WorldCommand::SelectWorkspace {
                     output: OutputId("out-a".to_owned()),
                     workspace: crate::directional::WorkspaceId("ws-9".to_owned()),
                 },
@@ -1547,7 +1547,7 @@ fn fresh_focus_current_retained_native_and_primary_order() {
 }
 
 #[test]
-fn switch_view_command_moves_view_parity() {
+fn select_workspace_command_moves_view_parity() {
     // View selection through the migrated command helper on the default
     // local mode: the staged ring and screens authorize the move, with
     // no invented focus.
@@ -1560,7 +1560,7 @@ fn switch_view_command_moves_view_parity() {
     stage_v4(&mut engine, &v4report);
     seed_command_domain(&mut engine);
     let probe = contra_v4(90);
-    let command = WorldCommand::SwitchView {
+    let command = WorldCommand::SelectWorkspace {
         output: OutputId("out-a".to_owned()),
         workspace: crate::directional::WorkspaceId("ws-9".to_owned()),
     };

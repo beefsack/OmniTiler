@@ -25,12 +25,11 @@ use crate::world_report::{
     hidden_window_id_violation, valid_command,
 };
 
-/// V4 command admissibility: rejects removed `SwitchView` and unpromoted
-/// `CoreCommand` variants alongside `valid_command` ID, range, and rect bounds.
+/// V4 command admissibility: rejects unpromoted `CoreCommand` variants
+/// alongside `valid_command` ID, range, and rect bounds.
 #[must_use]
 pub fn valid_command_v4(command: &WorldCommand) -> bool {
     match command {
-        WorldCommand::SwitchView { .. } => false,
         WorldCommand::Operation(core) => {
             matches!(
                 core,

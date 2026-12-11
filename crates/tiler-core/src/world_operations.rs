@@ -1387,7 +1387,6 @@ pub(crate) fn command_window(command: &WorldCommand) -> Option<WindowId> {
         | WorldCommand::ToggleFullscreen {
             window: WindowSubject::CurrentFocus,
         }
-        | WorldCommand::SwitchView { .. }
         | WorldCommand::SelectWorkspace { .. }
         | WorldCommand::SelectNumbered { .. }
         | WorldCommand::SelectRelative { .. }

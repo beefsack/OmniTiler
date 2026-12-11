@@ -368,8 +368,7 @@ pub fn valid_command(command: &WorldCommand) -> bool {
                 && is_opaque_id(&target_output.0)
                 && is_opaque_id(&target_workspace.0)
         }
-        WorldCommand::SwitchView { output, workspace }
-        | WorldCommand::SelectWorkspace { output, workspace } => {
+        WorldCommand::SelectWorkspace { output, workspace } => {
             is_opaque_id(&output.0) && is_opaque_id(&workspace.0)
         }
         WorldCommand::SelectNumbered { output, index } => {

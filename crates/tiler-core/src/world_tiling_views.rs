@@ -377,10 +377,9 @@ impl WorldTransaction<'_> {
         }
     }
 
-    /// Retain one view target for non-selection commands (`SwitchView` and
-    /// the planned GlobalUnique swap branches). No detached plan is ever
-    /// computed here, so these rows can never carry a detached destination
-    /// and keep the exact prior behavior.
+    /// Retain one view target for the planned GlobalUnique swap branches.
+    /// No detached plan is ever computed here, so these rows can never
+    /// carry a detached destination and keep the exact prior behavior.
     pub(crate) fn retain_view(
         &mut self,
         command_seq: u64,

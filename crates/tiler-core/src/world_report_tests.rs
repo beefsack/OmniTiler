@@ -716,7 +716,7 @@ fn command_validation_keeps_closed_vocabularies() {
         target_output: out.clone(),
         workspace: crate::directional::WorkspaceId("ws-1".to_owned()),
     }));
-    assert!(valid_command(&C::SwitchView {
+    assert!(valid_command(&C::SelectWorkspace {
         output: out.clone(),
         workspace: crate::directional::WorkspaceId("ws-1".to_owned()),
     }));

@@ -5347,8 +5347,9 @@ fn selection_focus_authority_is_explicit_selection_only() {
         WorldCommand::Focus {
             window: tiler_core::directional::WindowSubject::Window(CoreWindowId("w6".to_owned())),
         },
-        WorldCommand::SwitchView {
-            output: OutputId(out.clone()),
+        WorldCommand::MigrateWorkspace {
+            source_output: OutputId(out.clone()),
+            target_output: OutputId("out-2".to_owned()),
             workspace: tiler_core::directional::WorkspaceId(ws.clone()),
         },
         WorldCommand::SetWorkspaceTiling {
