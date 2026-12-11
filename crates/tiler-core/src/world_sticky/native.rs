@@ -339,22 +339,8 @@ impl WorldTransaction<'_> {
         // sticky-on (or latched for adopted native sticky) clears the
         // intent slot instead of saving the prior, so the Applied
         // followup re-evaluates current rules with no manual
-        // provenance. An adopted window with no marker yet is judged by
-        // its current classification: no semantic sticky dominates it,
-        // so a rule-only float still reads `app_rule_float` here.
-        // `ToggleFloat` clearing keeps its explicit tile authority and
-        // never takes this lane.
-        let adopted_rule_only = !is_toggle_float_clear
-            && snap_restored.is_none()
-            && self
-                .world
-                .staged
-                .facts
-                .get(window)
-                .and_then(|fact| fact.sticky)
-                == Some(true)
-            && self.derived_for(window).app_rule_float;
-        let rule_only_off = !is_toggle_float_clear && (snap_marker || adopted_rule_only);
+        // provenance. `ToggleFloat` clearing keeps explicit tile authority.
+        let rule_only_off = !is_toggle_float_clear && snap_marker;
         let requested_save = if is_toggle_float_clear {
             Some(IntentData::new(Some(false), None))
         } else if rule_only_off {
@@ -398,12 +384,6 @@ impl WorldTransaction<'_> {
                 .intent
                 .restored_sticky
                 .insert(window.clone(), true);
-            if rule_only_off {
-                self.world
-                    .intent
-                    .live_rule_only_sticky
-                    .insert(window.clone());
-            }
         }
         self.upsert_retained_intent_desire(window, requested_save);
         let meta = NativeStickyMeta {

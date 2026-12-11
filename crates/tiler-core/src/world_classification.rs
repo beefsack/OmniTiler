@@ -97,6 +97,7 @@ pub(crate) struct StageDerived {
     pub(crate) fact_output: BTreeMap<WindowId, Option<OutputId>>,
     pub(crate) facts: BTreeMap<WindowId, WindowFact>,
     pub(crate) derived: BTreeMap<WindowId, ClassifiedWindow>,
+    pub(crate) has_rule_floats: bool,
     pub(crate) closes: BTreeSet<WindowId>,
 }
 
@@ -259,6 +260,7 @@ pub(crate) fn classify_stage(
     let mut fact_output = BTreeMap::new();
     let mut facts = BTreeMap::new();
     let mut derived = BTreeMap::new();
+    let mut has_rule_floats = false;
 
     for fact in input.windows {
         let member_tiled = ctx
@@ -357,6 +359,7 @@ pub(crate) fn classify_stage(
         }
         fact_output.insert(fact.window.clone(), fact.output.clone());
         facts.insert(fact.window.clone(), fact.clone());
+        has_rule_floats |= classified.app_rule_float && !classified.hold;
         derived.insert(fact.window.clone(), classified);
     }
 
@@ -369,6 +372,7 @@ pub(crate) fn classify_stage(
         fact_output,
         facts,
         derived,
+        has_rule_floats,
         closes,
     }
 }

@@ -1920,12 +1920,9 @@ fn sticky_shown_away_from_home_returns_sticky() {
 }
 
 #[test]
-fn later_tile_outranks_stale_home_sticky_on_return() {
-    // A sticky with a truthful native receipt stays linked at home while
-    // shown away, so focusing it away records home[spare]=win-s. A tile
-    // admitted and focused on the spare afterwards must win the later
-    // return: live owner memory shadows the older foreign sticky
-    // identity instead of letting it outrank the latest target tile.
+fn later_tile_outranks_remembered_sticky_on_return() {
+    // Explicit focus remembers a sticky float on the shown workspace.
+    // A tile focused there afterwards must win the later return.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let mut sticky_s = fact("win-s", "out-a", 200);
     sticky_s.sticky = Some(true);
@@ -1952,11 +1949,7 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
         .find(|id| **id != home.workspace.0)
         .expect("second workspace")
         .clone();
-    // Pin the sticky home: without a receipt vocabulary the link
-    // follows the shown view, so the sticky links at the spare while
-    // shown there. Focus still records through the effective domain.
-    let sticky_home = sticky_s.clone();
-    let windows = || vec![fact("win-a", "out-a", 0), sticky_home.clone()];
+    let windows = || vec![fact("win-a", "out-a", 0), sticky_s.clone()];
     // Show the spare (no tile there yet).
     let _ = accepted(
         &mut engine,
@@ -1972,8 +1965,7 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
             }),
         ),
     );
-    // Focus the sticky while the spare is shown: the home session records
-    // the effective spare domain without moving the link.
+    // Focus the sticky while the spare is shown.
     let focused = accepted(
         &mut engine,
         &report(
@@ -1997,16 +1989,8 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
         crate::world_report::FocusRequestCause::ExplicitCommand
     );
     assert_eq!(request.cmd_seq, Some(12));
-    assert_eq!(
-        home_of(&engine, &WindowId("win-s".to_owned())),
-        Some(DomainKey {
-            output: OutputId("out-a".to_owned()),
-            workspace: crate::directional::WorkspaceId(other.clone()),
-        }),
-        "sticky follows the shown spare without a receipt vocabulary"
-    );
-    // Detour home, then return: the foreign home memory answers while the
-    // spare owns nothing.
+    // Detour home, then return: the remembered sticky answers while
+    // the spare has no tile.
     let _ = accepted(
         &mut engine,
         &report(
@@ -2038,7 +2022,7 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
     assert_eq!(
         focus_targets(&back),
         vec![WindowId("win-s".to_owned())],
-        "foreign home sticky answers a tile-less spare"
+        "remembered sticky answers a tile-less spare"
     );
     // Admit a tile on the spare and focus it there.
     let tiled = || {
@@ -2068,8 +2052,7 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
         vec![WindowId("win-t".to_owned())],
         "tile focuses on the spare"
     );
-    // Detour home, then return: the latest target-session tile outranks
-    // the stale home sticky identity.
+    // Detour home, then return: the newer tile focus takes precedence.
     let _ = accepted(
         &mut engine,
         &report(
@@ -2101,7 +2084,7 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
     assert_eq!(
         focus_targets(&back),
         vec![WindowId("win-t".to_owned())],
-        "later tile outranks stale home sticky on return"
+        "later tile focus replaces the remembered sticky on return"
     );
 }
 

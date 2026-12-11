@@ -5,7 +5,7 @@ use crate::directional::WindowId;
 use crate::gesture::GestureSettled;
 use crate::world_engine::ExcludedIntent;
 use crate::world_report::{FocusDirectionalSubject, WorldCommand};
-use crate::world_staged::{RawRouting, StagedObservation};
+use crate::world_staged::{RawRouting, StagedObservation, StagedReport};
 use crate::world_transaction::WorldTransaction;
 
 impl WorldTransaction<'_> {
@@ -80,6 +80,52 @@ impl WorldTransaction<'_> {
             .ingest_rows(own_pid, closed_ids, raw_windows, intent_records);
     }
 
+    /// A native pin can inherit a rule-only origin only across an observed
+    /// non-sticky rule float -> sticky edge. A current match is not proof
+    /// of the prior membership of an adopted pin.
+    pub(crate) fn settle_adopted_sticky_origin(&mut self, next: &StagedReport) {
+        let prior = &self.world.staged;
+        if (self.world.intent.live_rule_only_sticky.is_empty() && !prior.has_rule_floats)
+            || next.observation.observation_seq <= prior.observation.observation_seq
+            || self.sticky_route() != crate::world_sticky::StickyRoute::Native
+        {
+            return;
+        }
+        let intent = &mut self.world.intent;
+        for (id, classified) in &next.derived {
+            let Some(raw_sticky) = next.facts.get(id).and_then(|fact| fact.sticky) else {
+                continue;
+            };
+            if raw_sticky == intent.live_rule_only_sticky.contains(id)
+                || intent.restored_sticky.contains_key(id)
+                || intent.pending_intent.get(id).is_some_and(|data| {
+                    data.sticky_prior.is_some() && !intent.intent_conflicts.contains(id)
+                })
+            {
+                continue;
+            }
+            if !raw_sticky {
+                intent.live_rule_only_sticky.remove(id);
+            } else if !classified.hold
+                && !classified.excluded
+                && prior.facts.get(id).and_then(|fact| fact.sticky) == Some(false)
+                && prior
+                    .derived
+                    .get(id)
+                    .is_some_and(|derived| derived.app_rule_float && !derived.hold)
+                && (self.world.layout.is_exception_window_any(id)
+                    || self
+                        .world
+                        .workspace
+                        .members
+                        .get(id)
+                        .is_some_and(|member| member.floating))
+            {
+                intent.live_rule_only_sticky.insert(id.clone());
+            }
+        }
+    }
+
     /// Latch first successful admissions, commit durable intent, and keep
     /// the exclusion ledger truthful to proven session state. Called after
     /// each sweep (and resweep). Pending drops only on real success
@@ -117,42 +163,6 @@ impl WorldTransaction<'_> {
             self.world.intent.intent_sticky_blocks.remove(&id);
             self.world.intent.intent_desired.remove(&id);
             self.world.intent.sticky_visible_rev.remove(&id);
-        }
-        // Adopted native sticky origins (S3 D3): a window the host made
-        // sticky with no semantic provenance whose only float origin is
-        // an app rule latches the live rule-only marker for this sticky
-        // episode, so a later command unstick clears the slot at the
-        // producer exactly like command-driven sticky. Semantic sticky
-        // (restored/pending provenance) owns its marker from the
-        // command transition instead and is never recaptured here: the
-        // classifier reports no rule origin while sticky dominates.
-        // The latch sticks while the raw fact stays sticky (a later
-        // rule removal does not drop it); a proven non-sticky fact ends
-        // the episode and drops it. Unknown (`None`) retains.
-        let has_rule_origin = !self.connection.app_rules_setting().is_empty()
-            || !self.world.intent.live_rule_only_sticky.is_empty();
-        if has_rule_origin && self.sticky_route() == crate::world_sticky::StickyRoute::Native {
-            let intent = &mut self.world.intent;
-            for (id, classified) in &self.world.staged.derived {
-                let raw_sticky = self.world.staged.facts.get(id).and_then(|fact| fact.sticky);
-                let marked = intent.live_rule_only_sticky.contains(id);
-                let inserting = raw_sticky == Some(true) && classified.app_rule_float && !marked;
-                let removing = raw_sticky == Some(false) && marked;
-                if !inserting && !removing {
-                    continue;
-                }
-                let semantic = intent.restored_sticky.contains_key(id)
-                    || intent.pending_intent.get(id).is_some_and(|data| {
-                        data.sticky_prior.is_some() && !intent.intent_conflicts.contains(id)
-                    });
-                if !semantic {
-                    if inserting {
-                        intent.live_rule_only_sticky.insert(id.clone());
-                    } else {
-                        intent.live_rule_only_sticky.remove(id);
-                    }
-                }
-            }
         }
         // Latch first successful admissions: late rows for already
         // admitted lifetimes are ignored forever, even through

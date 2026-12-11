@@ -4504,16 +4504,31 @@ fn native_rule_only_on_saves_true_prior_off_clears_and_lands_by_rule() {
 fn native_adopted_rule_only_off_clears_and_lands_by_rule() {
     let mut engine = native_engine();
     set_app_rules(&mut engine, 1, float_rule_leaf());
+    // Prove the rule-only float first (raw sticky=false observed): a
+    // pin first observed together with an active rule has unknown
+    // origin and cannot latch from the current rule alone.
+    accepted(&mut engine, &bootstrap(vec![fact("win-a", "out-a", 0)]));
+    assert!(
+        engine
+            .world
+            .layout
+            .is_exception_window_any(&WindowId("win-a".to_owned())),
+        "observed rule-only float before the pin"
+    );
+    assert!(
+        !rule_only_marker(&engine, "win-a"),
+        "no origin latches while the window is openly rule-floated"
+    );
     let mut adopted = fact("win-a", "out-a", 0);
     adopted.sticky = Some(true);
-    accepted(&mut engine, &bootstrap(vec![adopted.clone()]));
+    accepted(&mut engine, &observe(2, vec![adopted.clone()]));
     assert!(
         rule_only_marker(&engine, "win-a"),
-        "adopted native sticky latches the rule-only origin"
+        "native pin of the already rule-floated window latches the proven origin"
     );
     let off_reply = accepted(
         &mut engine,
-        &cmd(2, 1, vec![adopted.clone()], set_sticky("win-a", false)),
+        &cmd(3, 1, vec![adopted.clone()], set_sticky("win-a", false)),
     );
     assert_eq!(binding_value(&engine, "win-a"), Some(false));
     assert_eq!(
@@ -4537,7 +4552,7 @@ fn native_adopted_rule_only_off_clears_and_lands_by_rule() {
         "adopted provenance retained while awaiting proof"
     );
     let rev = binding_rev(&engine, "win-a");
-    let mut proof = observe(3, vec![sticky_fact("win-a", "out-a", 0, Some(false))]);
+    let mut proof = observe(4, vec![sticky_fact("win-a", "out-a", 0, Some(false))]);
     proof.state_attempts = vec![sticky_attempt(
         "win-a",
         false,
@@ -4567,7 +4582,7 @@ fn native_adopted_rule_only_off_clears_and_lands_by_rule() {
     set_app_rules(&mut engine, 2, RawSettingValue::Array(vec![]));
     accepted(
         &mut engine,
-        &observe(4, vec![sticky_fact("win-a", "out-a", 0, Some(false))]),
+        &observe(5, vec![sticky_fact("win-a", "out-a", 0, Some(false))]),
     );
     let member = engine
         .world
@@ -4829,4 +4844,254 @@ fn native_rule_only_on_refused_drops_marker_and_keeps_rule_float() {
             .restored_floats
             .contains(&WindowId("win-a".to_owned()))
     );
+}
+
+#[test]
+fn native_host_pinned_rule_added_while_pinned_keeps_ordinary_adopted_float() {
+    // Production report: the host pins the window before any app rule
+    // exists, so its float origin is the pin itself. A Float rule added
+    // while it stays pinned cannot retroactively invent a rule-only
+    // origin: unsticking after the rule is removed again saves and
+    // lands exactly like an ordinary adopted float.
+    let mut engine = native_engine();
+    let mut adopted = fact("win-a", "out-a", 0);
+    adopted.sticky = Some(true);
+    accepted(&mut engine, &bootstrap(vec![adopted.clone()]));
+    assert!(
+        !rule_only_marker(&engine, "win-a"),
+        "first observation is host-pinned with no rule: origin stays unknown"
+    );
+    set_app_rules(&mut engine, 1, float_rule_leaf());
+    accepted(&mut engine, &observe(2, vec![adopted.clone()]));
+    assert!(
+        !rule_only_marker(&engine, "win-a"),
+        "a rule added while pinned cannot invent rule-only origin"
+    );
+    set_app_rules(&mut engine, 2, RawSettingValue::Array(vec![]));
+    let off_reply = accepted(
+        &mut engine,
+        &cmd(3, 1, vec![adopted.clone()], set_sticky("win-a", false)),
+    );
+    assert_eq!(binding_value(&engine, "win-a"), Some(false));
+    assert_eq!(off_reply.intent_desired.len(), 1);
+    assert_eq!(
+        off_reply.intent_desired[0].data,
+        Some(IntentData::new(Some(true), None)),
+        "ordinary adopted float save, not a rule-only clear"
+    );
+    let meta = engine
+        .world
+        .settlement
+        .retained_states
+        .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
+        .expect("binding")
+        .sticky_meta()
+        .expect("meta")
+        .clone();
+    assert_eq!(meta.requested_save, Some(IntentData::new(Some(true), None)));
+    assert!(!meta.prior_live_rule_only_sticky);
+    assert!(!rule_only_marker(&engine, "win-a"));
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .restored_sticky
+            .get(&WindowId("win-a".to_owned())),
+        Some(&true),
+        "adopted provenance retained while awaiting proof"
+    );
+    let (value, authority, seq) = target_row(&off_reply, "win-a").expect("sticky target");
+    assert_eq!((value, seq), (false, Some(1)));
+    assert_eq!(authority, ScopeAuthority::Controlled);
+    let rev = binding_rev(&engine, "win-a");
+    let mut proof = observe(4, vec![sticky_fact("win-a", "out-a", 0, Some(false))]);
+    // Keep the float origin visible: transient float fact still classifies float.
+    proof.windows[0].transient = Some(true);
+    proof.state_attempts = vec![sticky_attempt(
+        "win-a",
+        false,
+        rev,
+        FrameSetter::Accepted,
+        Some(true),
+        Some(false),
+    )];
+    accepted(&mut engine, &proof);
+    let member = engine
+        .world
+        .workspace
+        .members
+        .get(&WindowId("win-a".to_owned()))
+        .expect("member");
+    assert!(member.floating, "ordinary adopted off lands float");
+    assert!(
+        engine
+            .world
+            .intent
+            .restored_floats
+            .contains(&WindowId("win-a".to_owned())),
+        "ordinary adopted float provenance"
+    );
+    assert!(
+        !engine
+            .world
+            .intent
+            .restored_sticky
+            .contains_key(&WindowId("win-a".to_owned()))
+    );
+    assert!(!rule_only_marker(&engine, "win-a"));
+
+    // Same-report variant: no observation intervenes between adding
+    // the rule and the unstick command, so the producer must not judge
+    // the first post-rule classification as a proven rule-only origin.
+    let mut engine = native_engine();
+    let mut adopted = fact("win-a", "out-a", 0);
+    adopted.sticky = Some(true);
+    accepted(&mut engine, &bootstrap(vec![adopted.clone()]));
+    set_app_rules(&mut engine, 1, float_rule_leaf());
+    let off_reply = accepted(
+        &mut engine,
+        &cmd(2, 1, vec![adopted.clone()], set_sticky("win-a", false)),
+    );
+    assert_eq!(off_reply.intent_desired.len(), 1);
+    assert_eq!(
+        off_reply.intent_desired[0].data,
+        Some(IntentData::new(Some(true), None)),
+        "producer shortcut must not clear an adopted float"
+    );
+    let meta = engine
+        .world
+        .settlement
+        .retained_states
+        .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
+        .expect("binding")
+        .sticky_meta()
+        .expect("meta")
+        .clone();
+    assert_eq!(meta.requested_save, Some(IntentData::new(Some(true), None)));
+    assert!(!meta.prior_live_rule_only_sticky);
+    assert!(!rule_only_marker(&engine, "win-a"));
+    let rev = binding_rev(&engine, "win-a");
+    let mut proof = observe(3, vec![sticky_fact("win-a", "out-a", 0, Some(false))]);
+    proof.windows[0].transient = Some(true);
+    proof.state_attempts = vec![sticky_attempt(
+        "win-a",
+        false,
+        rev,
+        FrameSetter::Accepted,
+        Some(true),
+        Some(false),
+    )];
+    accepted(&mut engine, &proof);
+    let member = engine
+        .world
+        .workspace
+        .members
+        .get(&WindowId("win-a".to_owned()))
+        .expect("member");
+    assert!(member.floating, "same-report variant lands ordinary float");
+    assert!(
+        engine
+            .world
+            .intent
+            .restored_floats
+            .contains(&WindowId("win-a".to_owned()))
+    );
+    assert!(!rule_only_marker(&engine, "win-a"));
+}
+
+#[test]
+fn native_rule_only_pin_rule_removed_while_pinned_keeps_exception_then_tiles_on_unstick() {
+    // Production report: a Float rule floats the window openly (raw
+    // sticky=false is observed first), the host then pins it, and only
+    // then is the rule removed. The pin keeps the window a floating
+    // exception - never a tiled leaf behind suppressed frames - while
+    // the proven rule-only origin survives, so the later unstick
+    // clears the slot and lands by the current rules.
+    let mut engine = native_engine();
+    set_app_rules(&mut engine, 1, float_rule_leaf());
+    accepted(&mut engine, &bootstrap(vec![fact("win-a", "out-a", 0)]));
+    let win = WindowId("win-a".to_owned());
+    assert!(
+        engine.world.layout.is_exception_window_any(&win),
+        "rule floats the window before any pin"
+    );
+    assert!(
+        !engine.world.is_tiled_window_any(&win),
+        "rule-floated window is no tiled leaf"
+    );
+    assert!(!rule_only_marker(&engine, "win-a"));
+    let mut adopted = fact("win-a", "out-a", 0);
+    adopted.sticky = Some(true);
+    accepted(&mut engine, &observe(2, vec![adopted.clone()]));
+    assert!(
+        rule_only_marker(&engine, "win-a"),
+        "pin of an already rule-floated window latches the proven origin"
+    );
+    assert!(engine.world.layout.is_exception_window_any(&win));
+    set_app_rules(&mut engine, 2, RawSettingValue::Array(vec![]));
+    let reply = accepted(&mut engine, &observe(3, vec![adopted.clone()]));
+    assert!(
+        engine.world.layout.is_exception_window_any(&win),
+        "rule removal while pinned keeps the exception"
+    );
+    assert!(
+        !engine.world.is_tiled_window_any(&win),
+        "no tiled leaf behind suppressed frames"
+    );
+    assert!(
+        desire(&reply, "win-a").floating,
+        "reply publishes the pinned window as a floating exception"
+    );
+    assert!(
+        rule_only_marker(&engine, "win-a"),
+        "latched origin survives rule removal while pinned"
+    );
+    let off_reply = accepted(
+        &mut engine,
+        &cmd(4, 1, vec![adopted.clone()], set_sticky("win-a", false)),
+    );
+    assert_eq!(binding_value(&engine, "win-a"), Some(false));
+    assert_eq!(
+        engine.world.intent.intent_desired.get(&win),
+        Some(&None),
+        "rule-only off clears the slot at the producer"
+    );
+    assert_eq!(off_reply.intent_desired.len(), 1);
+    assert_eq!(off_reply.intent_desired[0].data, None);
+    let (value, authority, seq) = target_row(&off_reply, "win-a").expect("sticky target");
+    assert_eq!((value, seq), (false, Some(1)));
+    assert_eq!(authority, ScopeAuthority::Controlled);
+    assert!(
+        rule_only_marker(&engine, "win-a"),
+        "marker held while awaiting proof"
+    );
+    let rev = binding_rev(&engine, "win-a");
+    let mut proof = observe(5, vec![sticky_fact("win-a", "out-a", 0, Some(false))]);
+    proof.state_attempts = vec![sticky_attempt(
+        "win-a",
+        false,
+        rev,
+        FrameSetter::Accepted,
+        Some(true),
+        Some(false),
+    )];
+    let reply = accepted(&mut engine, &proof);
+    let member = engine.world.workspace.members.get(&win).expect("member");
+    assert!(
+        !member.floating,
+        "rule removed: unstick lands by current rules (tile)"
+    );
+    assert!(
+        engine.world.is_tiled_window_any(&win),
+        "unstick with proof lands a tiled leaf"
+    );
+    assert!(!engine.world.layout.is_exception_window_any(&win));
+    assert!(!engine.world.intent.restored_sticky.contains_key(&win));
+    assert!(!rule_only_marker(&engine, "win-a"));
+    assert!(
+        !engine.world.intent.restored_floats.contains(&win),
+        "no manual float provenance"
+    );
+    assert_eq!(reply.intent_desired.len(), 1, "no extra save on followup");
+    assert_eq!(reply.intent_desired[0].data, None);
 }

@@ -270,8 +270,14 @@ impl WorldTransaction<'_> {
                 None
             };
             // Holds do not change provenance; exclusions retire the pin
-            // with membership in `prune_members_off_live`.
-            if !flight_held && !derived_member.hold && !derived_member.excluded {
+            // with membership. Rule-only sticky suspends the rule
+            // classification, not the underlying admission pin.
+            if !flight_held
+                && !derived_member.hold
+                && !derived_member.excluded
+                && !(derived_member.sticky
+                    && self.world.intent.live_rule_only_sticky.contains(window))
+            {
                 self.world
                     .layout
                     .set_fixed_pinned(window, derived_member.retained_tile_pin);

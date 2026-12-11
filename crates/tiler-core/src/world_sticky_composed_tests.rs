@@ -11,6 +11,7 @@ use crate::connection::{HostCapabilities, RawSettingValue};
 use crate::directional::{OutputId, WindowId};
 use crate::geometry::Rect;
 use crate::intent_data::{IntentData, encode_intent_data};
+use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     CommandRejectKind, CommandResult, IntentRecord, ScopeAuthority, StateProperty,
@@ -51,6 +52,17 @@ fn cfact(window: &str, output: &str, x: i32) -> WindowFact {
 fn cfloat(window: &str, output: &str, x: i32, y: i32) -> WindowFact {
     let mut row = float_fact(window, output, x, y);
     row.sticky = None;
+    row
+}
+
+fn cfact_fixed(window: &str, output: &str, x: i32) -> WindowFact {
+    let mut row = cfact(window, output, x);
+    row.hints = Some(WindowSizeHints {
+        min_w: Some(40),
+        min_h: Some(90),
+        max_w: Some(40),
+        max_h: Some(90),
+    });
     row
 }
 
@@ -124,6 +136,16 @@ fn is_floated(engine: &WorldEngine, win: &str) -> bool {
 fn is_tiled(engine: &WorldEngine, win: &str) -> bool {
     let id = WindowId(win.to_owned());
     engine.world.layout.is_tiled_window_any(&id)
+}
+
+fn is_automatic_fixed(engine: &WorldEngine, win: &str) -> bool {
+    let id = WindowId(win.to_owned());
+    engine.world.layout.is_automatic_fixed_float_any(&id)
+}
+
+fn is_fixed_pinned(engine: &WorldEngine, win: &str) -> bool {
+    let id = WindowId(win.to_owned());
+    engine.world.layout.is_fixed_pinned_any(&id)
 }
 
 fn staged_save(engine: &WorldEngine, win: &str) -> IntentData {
@@ -3994,4 +4016,209 @@ fn restarted_rule_only_sticky_prior_keeps_float_after_off() {
     );
     assert!(is_floated(&engine, "win-a"), "still manually floated");
     assert!(!is_tiled(&engine, "win-a"));
+}
+
+#[test]
+fn rule_only_sticky_off_retiles_retained_fixed_pin_without_markers() {
+    let mut engine = composed_engine();
+    accepted(&mut engine, &bootstrap(vec![cfact("win-a", "out-a", 0)]));
+    assert!(is_tiled(&engine, "win-a"));
+    assert!(
+        !is_fixed_pinned(&engine, "win-a"),
+        "non-fixed admission takes no pin"
+    );
+    assert!(!is_automatic_fixed(&engine, "win-a"));
+
+    // Fixed hints arriving after tiled admission keep the window
+    // tiled under the D2 retained pin: no automatic float and no
+    // explicit tile override.
+    accepted(
+        &mut engine,
+        &report_full(
+            2,
+            2,
+            vec![screen("out-a", 0)],
+            vec![cfact_fixed("win-a", "out-a", 0)],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert!(is_tiled(&engine, "win-a"), "later fixed hints stay tiled");
+    assert!(is_fixed_pinned(&engine, "win-a"));
+    assert!(!is_automatic_fixed(&engine, "win-a"));
+    assert!(
+        !engine
+            .world
+            .layout
+            .has_fixed_tile_override_any(&WindowId("win-a".to_owned()))
+    );
+
+    // A Float rule floats the pinned tile rule-only, pin bridged and
+    // still no automatic/explicit provenance.
+    set_app_rules(&mut engine, 1, float_rule_leaf());
+    accepted(
+        &mut engine,
+        &report_full(
+            3,
+            3,
+            vec![screen("out-a", 0)],
+            vec![cfact_fixed("win-a", "out-a", 0)],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert!(
+        is_floated(&engine, "win-a"),
+        "rule floats the pinned window"
+    );
+    assert!(!is_tiled(&engine, "win-a"));
+    assert!(!rule_only_marker(&engine, "win-a"));
+    assert!(
+        is_fixed_pinned(&engine, "win-a"),
+        "pin bridged by rule float"
+    );
+    assert!(!is_automatic_fixed(&engine, "win-a"));
+    assert!(
+        !engine
+            .world
+            .layout
+            .has_fixed_tile_override_any(&WindowId("win-a".to_owned()))
+    );
+    assert!(
+        !engine
+            .world
+            .intent
+            .restored_floats
+            .contains(&WindowId("win-a".to_owned()))
+    );
+
+    // Sticky-on captures the rule-only origin (`stickyPrior:true`).
+    accepted(
+        &mut engine,
+        &cmd(
+            4,
+            1,
+            vec![cfact_fixed("win-a", "out-a", 0)],
+            set_sticky("win-a", true),
+        ),
+    );
+    assert!(
+        rule_only_marker(&engine, "win-a"),
+        "rule-only origin captured"
+    );
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .restored_sticky
+            .get(&WindowId("win-a".to_owned())),
+        Some(&true)
+    );
+    assert_eq!(
+        staged_save(&engine, "win-a"),
+        IntentData::new(Some(true), Some(true))
+    );
+    assert!(is_floated(&engine, "win-a"));
+
+    // Removing the rule while sticky changes nothing yet: sticky
+    // holds the float and the rule-only origin survives.
+    set_app_rules(&mut engine, 2, RawSettingValue::Array(vec![]));
+    accepted(
+        &mut engine,
+        &report_full(
+            5,
+            5,
+            vec![screen("out-a", 0)],
+            vec![cfact_fixed("win-a", "out-a", 0)],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert!(
+        is_floated(&engine, "win-a"),
+        "sticky holds the float after rule removal"
+    );
+    assert!(
+        rule_only_marker(&engine, "win-a"),
+        "rule-only origin survives rule removal while sticky"
+    );
+
+    // Sticky-off with the fixed hints unchanged: the durable slot
+    // clears with no manual provenance and the window retiles
+    // through the retained pin alone.
+    let reply = accepted(
+        &mut engine,
+        &cmd(
+            6,
+            2,
+            vec![cfact_fixed("win-a", "out-a", 0)],
+            set_sticky("win-a", false),
+        ),
+    );
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .intent_desired
+            .get(&WindowId("win-a".to_owned())),
+        Some(&None),
+        "rule-only sticky-off clears the slot"
+    );
+    assert_eq!(reply.intent_desired.len(), 1);
+    assert_eq!(reply.intent_desired[0].data, None);
+    assert!(!rule_only_marker(&engine, "win-a"));
+    assert!(
+        !engine
+            .world
+            .intent
+            .restored_floats
+            .contains(&WindowId("win-a".to_owned()))
+    );
+    assert!(
+        is_tiled(&engine, "win-a"),
+        "sticky-off retiles via the retained pin, hints unchanged"
+    );
+    assert!(!is_floated(&engine, "win-a"));
+    assert!(
+        !engine
+            .world
+            .layout
+            .has_fixed_tile_override_any(&WindowId("win-a".to_owned())),
+        "no explicit tile marker"
+    );
+    assert!(
+        !is_automatic_fixed(&engine, "win-a"),
+        "no automatic-fixed marker"
+    );
+
+    // The retiled state is durable: the next report with the same
+    // fixed hints neither re-floats it nor mints either marker.
+    accepted(
+        &mut engine,
+        &report_full(
+            7,
+            7,
+            vec![screen("out-a", 0)],
+            vec![cfact_fixed("win-a", "out-a", 0)],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert!(is_tiled(&engine, "win-a"), "stays tiled on the next report");
+    assert!(!is_floated(&engine, "win-a"));
+    assert!(!is_automatic_fixed(&engine, "win-a"));
+    assert!(
+        !engine
+            .world
+            .layout
+            .has_fixed_tile_override_any(&WindowId("win-a".to_owned()))
+    );
 }

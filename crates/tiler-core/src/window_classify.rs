@@ -470,40 +470,37 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     let fixed_now = fact
         .hints
         .is_some_and(|hints| is_fixed_size_with(hints, input.fixed_predicate));
-    // Semantic sticky intent dominates the float lane: a sticky float
-    // regardless of the incoming float value, never an automatic origin
-    // and never a tile win. Safety exclusion above already refused; this
-    // never overrides it.
+    // Proven native or semantic sticky is always a float, never an
+    // automatic origin or a tile win. It does not bypass the safety gates.
     let app_float = input.app_rule_action == Some(AppRuleAction::Float);
-    let (floating, fixed_auto, fixed_suppress, app_rule_float) =
-        if input.semantic_sticky || input.explicit_float {
+    let (floating, fixed_auto, fixed_suppress, app_rule_float) = if sticky || input.explicit_float {
+        (true, false, false, false)
+    } else if input.tile_override {
+        (false, false, true, false)
+    } else if input.automatic_fixed {
+        (true, true, false, false)
+    } else if app_float && !float_member && (input.retained_tiled || !fixed_now) {
+        // App-rule provenance only where `Float` itself changes
+        // the outcome: a retained tile (whose fixed origin the
+        // retained pin suppresses) or a newcomer no other origin
+        // floats. Natural, automatic-fixed (latch above, newcomer
+        // `fixed_now` below), explicit, and sticky floats keep
+        // their provenance.
+        (true, false, false, true)
+    } else if input.retained_tiled {
+        // D2 pin is fixed-hint admission-only: a genuine float origin
+        // (transient/modal/dialog-sheet) still floats, never erased by
+        // the retained tile. Explicit override and automatic latch keep
+        // their priority above.
+        if float_member {
             (true, false, false, false)
-        } else if input.tile_override {
-            (false, false, true, false)
-        } else if input.automatic_fixed {
-            (true, true, false, false)
-        } else if app_float && !float_member && (input.retained_tiled || !fixed_now) {
-            // App-rule provenance only where `Float` itself changes
-            // the outcome: a retained tile (whose fixed origin the
-            // retained pin suppresses) or a newcomer no other origin
-            // floats. Natural, automatic-fixed (latch above, newcomer
-            // `fixed_now` below), explicit, and sticky floats keep
-            // their provenance.
-            (true, false, false, true)
-        } else if input.retained_tiled {
-            // D2 pin is fixed-hint admission-only: a genuine float origin
-            // (transient/modal/dialog-sheet) still floats, never erased by
-            // the retained tile. Explicit override and automatic latch keep
-            // their priority above.
-            if float_member {
-                (true, false, false, false)
-            } else {
-                (false, false, fixed_now, false)
-            }
         } else {
-            let float_now = float_member || fixed_now;
-            (float_now, fixed_now && !float_member, false, false)
-        };
+            (false, false, fixed_now, false)
+        }
+    } else {
+        let float_now = float_member || fixed_now;
+        (float_now, fixed_now && !float_member, false, false)
+    };
     // `fixed_auto` marks the automatic fixed-size origin only (never an
     // explicit or transient float); `fixed_suppress` marks the
     // retained-tile/explicit-tile suppression of that origin. The latch

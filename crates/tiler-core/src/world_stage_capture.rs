@@ -102,6 +102,7 @@ impl WorldTransaction<'_> {
             fact_output: derived.fact_output,
             facts: derived.facts,
             derived: derived.derived,
+            has_rule_floats: derived.has_rule_floats,
             closes: derived.closes,
             ..StagedReport::default()
         };
@@ -123,6 +124,7 @@ impl WorldTransaction<'_> {
                 (None, Some(_)) => true,
                 _ => false,
             };
+        self.settle_adopted_sticky_origin(&staged);
         self.world.staged = staged;
     }
 

@@ -144,6 +144,7 @@ pub(crate) struct StagedReport {
     /// carriers for the consume lanes. Raw facts stay the sole public
     /// input; these carriers never leave the core.
     pub(crate) derived: BTreeMap<WindowId, crate::window_classify::ClassifiedWindow>,
+    pub(crate) has_rule_floats: bool,
     /// Raw explicit closes.
     pub(crate) closes: BTreeSet<WindowId>,
     /// Effective classified window rows for this report: the
@@ -188,6 +189,7 @@ impl StagedReport {
         self.fact_output = derived.fact_output;
         self.facts = derived.facts;
         self.derived = derived.derived;
+        self.has_rule_floats = derived.has_rule_floats;
         self.closes = derived.closes;
         self.domains.clear();
         self.homing.clear();
