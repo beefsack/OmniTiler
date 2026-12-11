@@ -11,7 +11,7 @@ use crate::world_engine::{
     WorldState, core_trace_enabled, diag_id, emit_focus_trace, format_bounded_failed,
 };
 use crate::world_report::{
-    OperationEvent, OperationKind, SwitchEvent, TransferTargetV4, WorldReplyV4,
+    OperationEvent, OperationKind, SwitchEvent, TilingMode, TransferTargetV4, WorldReplyV4,
 };
 use crate::world_selection::PendingSelection;
 
@@ -128,5 +128,33 @@ impl<'a> WorldTransaction<'a> {
             world,
             scratch: TransactionScratch::default(),
         }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.connection.initial_settings_accepted && self.world.ready_latched
+    }
+
+    pub(crate) fn logical_outputs(&self) -> Vec<String> {
+        self.world.logical_outputs()
+    }
+
+    pub(crate) fn logical_ring(&self, output: &str) -> Vec<String> {
+        self.world.logical_ring(output)
+    }
+
+    pub(crate) fn logical_view(&self, output: &str) -> Option<String> {
+        self.world.logical_view(output)
+    }
+
+    pub(crate) fn logical_tiling(&self, output: &str, workspace: &str) -> TilingMode {
+        self.world.logical_tiling(output, workspace)
+    }
+
+    pub(crate) fn logical_members(&self, output: &str, workspace: &str) -> Vec<WindowId> {
+        self.world.logical_members(output, workspace)
+    }
+
+    pub(crate) fn adapter_homing(&self, window: &WindowId) -> Option<(String, String)> {
+        self.world.adapter_homing(window)
     }
 }

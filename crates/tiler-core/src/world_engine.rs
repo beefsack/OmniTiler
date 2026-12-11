@@ -40,6 +40,8 @@
 //! `encode_reply_v4` writer tests pin the arithmetic independently
 //! (roundtrips and immutable literal bytes); core builds no second writer.
 
+mod queries;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::connection::{
@@ -1002,76 +1004,43 @@ impl WorldEngine {
     /// ordered logical outputs known to the core.
     #[must_use]
     pub fn logical_outputs(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.world.workspace.mapping.keys().cloned().collect();
-        out.sort();
-        out
+        self.world.logical_outputs()
     }
 
     /// Adapter routing projection: ordered logical ring for one output.
     #[must_use]
     pub fn logical_ring(&self, output: &str) -> Vec<String> {
-        self.world
-            .workspace
-            .mapping
-            .get(output)
-            .cloned()
-            .unwrap_or_default()
+        self.world.logical_ring(output)
     }
 
     /// Adapter routing projection: retained logical view for one output.
     #[must_use]
     pub fn logical_view(&self, output: &str) -> Option<String> {
-        self.world.workspace.views.get(output).cloned()
+        self.world.logical_view(output)
     }
 
     /// Adapter routing projection: retained tiling mode (absent seeds tiled).
     #[must_use]
     pub fn logical_tiling(&self, output: &str, workspace: &str) -> TilingMode {
-        let key = DomainKey {
-            output: OutputId(output.to_owned()),
-            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
-        };
-        self.world
-            .workspace
-            .tiling
-            .get(&key)
-            .copied()
-            .unwrap_or(TilingMode::Tiled)
+        self.world.logical_tiling(output, workspace)
     }
 
     /// Adapter routing projection: members homed to one logical workspace.
     #[must_use]
     pub fn logical_members(&self, output: &str, workspace: &str) -> Vec<WindowId> {
-        let mut out: Vec<WindowId> = self
-            .world
-            .workspace
-            .members
-            .iter()
-            .filter(|(_, state)| {
-                state.home.output.0 == output && state.home.workspace.0 == workspace
-            })
-            .map(|(window, _)| window.clone())
-            .collect();
-        out.sort();
-        out
+        self.world.logical_members(output, workspace)
     }
 
     /// Adapter routing projection: retained logical homing for one lifetime.
     #[must_use]
     pub fn adapter_homing(&self, window: &WindowId) -> Option<(String, String)> {
-        self.world
-            .workspace
-            .members
-            .get(window)
-            .map(|state| (state.home.output.0.clone(), state.home.workspace.0.clone()))
+        self.world.adapter_homing(window)
     }
 
     /// Adapter routing projection: all known lifetimes (sorted).
     #[must_use]
     pub fn logical_members_all(&self) -> Vec<WindowId> {
-        let mut out: Vec<WindowId> = self.world.workspace.members.keys().cloned().collect();
-        out.sort();
-        out
+        self.world.logical_members_all()
     }
 
     /// Structural test and `structural-bench`-only report ingress: accept one
@@ -1505,66 +1474,5 @@ impl WorldState {
             })
             .count();
         batch_new.saturating_add(implicit_new)
-    }
-}
-
-impl WorldTransaction<'_> {
-    pub(crate) fn is_ready(&self) -> bool {
-        self.connection.initial_settings_accepted && self.world.ready_latched
-    }
-
-    pub(crate) fn logical_outputs(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.world.workspace.mapping.keys().cloned().collect();
-        out.sort();
-        out
-    }
-
-    pub(crate) fn logical_ring(&self, output: &str) -> Vec<String> {
-        self.world
-            .workspace
-            .mapping
-            .get(output)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn logical_view(&self, output: &str) -> Option<String> {
-        self.world.workspace.views.get(output).cloned()
-    }
-
-    pub(crate) fn logical_tiling(&self, output: &str, workspace: &str) -> TilingMode {
-        let key = DomainKey {
-            output: OutputId(output.to_owned()),
-            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
-        };
-        self.world
-            .workspace
-            .tiling
-            .get(&key)
-            .copied()
-            .unwrap_or(TilingMode::Tiled)
-    }
-
-    pub(crate) fn logical_members(&self, output: &str, workspace: &str) -> Vec<WindowId> {
-        let mut out: Vec<WindowId> = self
-            .world
-            .workspace
-            .members
-            .iter()
-            .filter(|(_, state)| {
-                state.home.output.0 == output && state.home.workspace.0 == workspace
-            })
-            .map(|(window, _)| window.clone())
-            .collect();
-        out.sort();
-        out
-    }
-
-    pub(crate) fn adapter_homing(&self, window: &WindowId) -> Option<(String, String)> {
-        self.world
-            .workspace
-            .members
-            .get(window)
-            .map(|state| (state.home.output.0.clone(), state.home.workspace.0.clone()))
     }
 }
