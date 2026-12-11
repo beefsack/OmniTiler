@@ -171,7 +171,8 @@ export interface FakeWindow {
     readonly desktopsChanged: FakeSignal["signal"];
     readonly hiddenChanged: FakeSignal["signal"];
     readonly frameGeometryChanged: FakeSignal["signal"];
-    readonly __signals: { readonly outputChanged: FakeSignal; readonly desktopsChanged: FakeSignal; readonly hiddenChanged: FakeSignal; readonly frameGeometryChanged: FakeSignal };
+    readonly fullScreenChanged?: FakeSignal["signal"];
+    readonly __signals: { readonly outputChanged: FakeSignal; readonly desktopsChanged: FakeSignal; readonly hiddenChanged: FakeSignal; readonly frameGeometryChanged: FakeSignal; readonly fullScreenChanged?: FakeSignal };
 }
 
 export interface CapturedCall {
@@ -460,6 +461,7 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
         const winDesktopsChanged = makeSignal();
         const winHiddenChanged = makeSignal();
         const winFrameChanged = makeSignal();
+        const fullScreenChanged = makeSignal();
         // Fractional-scale native readbacks (opt-in `fractionalScale`):
         // real KWin at a fractional output scale reports logical doubles
         // (v4-reference fractional shape 8.4/8.6 cited beside the carrier in
@@ -507,7 +509,8 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
             desktopsChanged: winDesktopsChanged.signal,
             hiddenChanged: winHiddenChanged.signal,
             frameGeometryChanged: winFrameChanged.signal,
-            __signals: { outputChanged, desktopsChanged: winDesktopsChanged, hiddenChanged: winHiddenChanged, frameGeometryChanged: winFrameChanged },
+            fullScreenChanged: fullScreenChanged.signal,
+            __signals: { outputChanged, desktopsChanged: winDesktopsChanged, hiddenChanged: winHiddenChanged, frameGeometryChanged: winFrameChanged, fullScreenChanged },
         };
     });
     const geometryWrites: string[] = [];

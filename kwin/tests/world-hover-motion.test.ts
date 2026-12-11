@@ -85,6 +85,63 @@ describe("world entry enabled hover motion capture", () => {
         }
     });
 
+    it("parks motion during native fullscreen and resumes from activation and fullscreen exits", async () => {
+        const h = await makeHarness("win-b", ["win-a", "win-b"], {
+            scopeClass: "OmniTilerTestWindow",
+            devSettingsJson: JSON.stringify({ focusFollowsCursor: true }),
+        });
+        try {
+            const game = winById(h, "win-b");
+            game.resourceClass = "ForeignGame";
+            game.fullScreen = true;
+            const changeFullscreen = (fullScreen: boolean): void => {
+                game.fullScreen = fullScreen;
+                for (const handler of [...game.__signals.fullScreenChanged!.handlers]) handler();
+            };
+            const assertNoMotionCapture = async (): Promise<void> => {
+                const before = h.calls.length;
+                h.fire("cursorPosChanged");
+                h.runTimers(WORLD_DEBOUNCE_MS);
+                await h.settle();
+                assert.ok(!h.calls.slice(before).some((call) => call.method === "DescribeWorld"));
+            };
+
+            await discover(h);
+            await h.settle();
+            assert.equal(h.signals["cursorPosChanged"]?.handlers.length, 0);
+            await assertNoMotionCapture();
+
+            changeFullscreen(false);
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            await h.settle();
+            assert.equal(h.signals["cursorPosChanged"]?.handlers.length, 1);
+
+            changeFullscreen(true);
+            assert.equal(h.signals["cursorPosChanged"]?.handlers.length, 0, "synchronous fullscreen entry detaches motion");
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            await h.settle();
+            await assertNoMotionCapture();
+
+            h.activeRef = winById(h, "win-a");
+            h.fire("windowActivated");
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            await h.settle();
+            installHitTest(h, centerOf(h, "win-a"));
+            const before = h.calls.length;
+            h.fire("cursorPosChanged");
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            assert.equal(h.calls.slice(before).filter((call) => call.method === "DescribeWorld").length, 1);
+
+            h.activeRef = game;
+            h.fire("windowActivated");
+            assert.equal(h.signals["cursorPosChanged"]?.handlers.length, 0, "activating an already fullscreen window detaches motion");
+            h.handle.stop();
+            assert.equal(game.__signals.fullScreenChanged!.handlers.length, 0);
+        } finally {
+            await h.stop();
+        }
+    });
+
     it("does not mint a new focus request when cursorPosChanged repeats at the same cursor position", async () => {
         const h = await makeHarness("win-b", ["win-a", "win-b"], {
             scopeClass: "OmniTilerTestWindow",

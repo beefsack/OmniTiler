@@ -2835,6 +2835,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         return false;
     };
     let cursorMotionDetach: (() => void) | null = null;
+    let hoverMotionEnabled = false;
+    let hoverForeground: object | null = null;
+    let hoverFullscreenDetach: (() => void) | null = null;
     const detachCursorMotion = (): void => {
         const detach = cursorMotionDetach;
         cursorMotionDetach = null;
@@ -2847,8 +2850,48 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             void error;
         }
     };
-    const syncCursorMotionSubscription = (enabled: boolean): void => {
-        if (stopped || !enabled) {
+    const syncCursorMotionSubscription = (): void => {
+        // Inspect only the native foreground, including a fullscreen window
+        // outside the tiler's managed scope. Motion itself never reads it.
+        let allowMotion = false;
+        let foreground: object | null = null;
+        if (!stopped && hoverMotionEnabled) {
+            try {
+                const active = readProp(surface, "activeWindow");
+                if (active === null) {
+                    allowMotion = true;
+                } else if (typeof active === "object") {
+                    foreground = active;
+                    allowMotion = readProp(active, "fullScreen") === false;
+                }
+            } catch (error) {
+                void error;
+            }
+        }
+        if (foreground !== hoverForeground) {
+            const detach = hoverFullscreenDetach;
+            hoverFullscreenDetach = null;
+            hoverForeground = foreground;
+            try {
+                detach?.();
+            } catch (error) {
+                void error;
+            }
+        }
+        if (foreground !== null && hoverFullscreenDetach === null) {
+            try {
+                const watched = foreground;
+                hoverFullscreenDetach = connectSignal(readSignal(watched, "fullScreenChanged"), () => {
+                    if (hoverForeground === watched && hoverMotionEnabled && !stopped) {
+                        syncCursorMotionSubscription();
+                        onNativeInvalidation();
+                    }
+                });
+            } catch (error) {
+                void error;
+            }
+        }
+        if (!allowMotion || (foreground !== null && hoverFullscreenDetach === null)) {
             detachCursorMotion();
             return;
         }
@@ -2861,6 +2904,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             void error;
             cursorMotionDetach = null;
         }
+    };
+    const setHoverMotionEnabled = (enabled: boolean): void => {
+        hoverMotionEnabled = enabled;
+        syncCursorMotionSubscription();
     };
 
     // Shortcut/command failure line: one bounded log, native state untouched.
@@ -4382,7 +4429,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         pendingSettings = null;
                         settingsAcceptedGen = null;
                         settingsAcceptedRev = null;
-                        syncCursorMotionSubscription(false);
+                        setHoverMotionEnabled(false);
                         try {
                             settingsTimeoutCancel?.();
                         } catch (error) {
@@ -4517,7 +4564,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         const hoverEnabled = isHoverEnabledInValues(values);
         if (!hoverEnabled) {
-            syncCursorMotionSubscription(false);
+            setHoverMotionEnabled(false);
         }
         let valuesKey = "";
         try {
@@ -4669,7 +4716,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     settingsAcceptedGen = gen;
                     settingsAcceptedRev = sentRev;
                     if (!hoverEnabled || !settingsDirty) {
-                        syncCursorMotionSubscription(hoverEnabled);
+                        setHoverMotionEnabled(hoverEnabled);
                     }
                     const diag = parsed.diagnostics
                         .map((d) => `${d.key}:${d.kind}`)
@@ -9019,6 +9066,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         if (stopped) {
             return;
         }
+        if (hoverMotionEnabled) syncCursorMotionSubscription();
         subjectGuard += 1;
         signalDepth += 1;
         try {
@@ -9544,7 +9592,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             } catch (error) {
                 void error;
             }
-            detachCursorMotion();
+            setHoverMotionEnabled(false);
             for (const detach of detaches.splice(0)) {
                 try {
                     detach();
