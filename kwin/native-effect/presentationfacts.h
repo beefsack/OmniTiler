@@ -31,9 +31,8 @@ namespace KWin
 // watcher plus initial GetNameOwner reply, applied in receive order;
 // see kwinnamesowner.h): authorization never performs a synchronous RPC
 // on this thread and fails closed while the owner is unknown or
-// unowned. Malformed
-// requests complete immediately with the current snapshot (no mutation);
-// oversized requests are refused as InvalidArgs.
+// unowned. Malformed requests complete immediately with the current snapshot
+// (no mutation); oversized requests are refused as InvalidArgs.
 class PresentationFactsSource : public QObject, protected QDBusContext
 {
     Q_OBJECT
@@ -101,7 +100,8 @@ private:
     // Asynchronously tracked org.kde.KWin owner (per-service watcher plus
     // single-flight initial query, receive-order state, fail-closed
     // while unknown; see kwinnamesowner.h). The owner-changed callback
-    // resolves a waiter armed by a superseded owner as inactive.
+    // replies to a superseded owner's waiter with QDBusError::AccessDenied
+    // and no fact payload.
     KwinNameOwnerTracker m_kwinOwner;
 };
 

@@ -665,7 +665,9 @@ struct TrayAuthInner {
     closed: bool,
     baseline_position: Option<Sequence>,
     baseline_unknown: bool,
+    baseline_is_recovery: bool,
     owner_history: VecDeque<(Sequence, Option<String>)>,
+    owner_history_evicted_through: Option<Sequence>,
     processed_through: Option<Sequence>,
     pending: HashMap<Sequence, Vec<Waker>>,
     requests: HashMap<(String, u32), RequestSlot>,
@@ -712,18 +714,18 @@ struct TrayAuth {
     inner: Mutex<TrayAuthInner>,
     connection_unique: String,
     server_guid: String,
+    recovery_lock: async_lock::Mutex<()>,
 }
 
 struct PendingWaiter<'a> {
     auth: &'a TrayAuth,
     target: Sequence,
-    registered: bool,
 }
 
 impl Future for PendingWaiter<'_> {
     type Output = bool;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
         let mut guard = self.auth.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return Poll::Ready(false);
@@ -734,13 +736,15 @@ impl Future for PendingWaiter<'_> {
         {
             return Poll::Ready(true);
         }
-        if !self.registered {
-            guard
-                .pending
-                .entry(self.target)
-                .or_default()
-                .push(cx.waker().clone());
-            self.registered = true;
+        // Append-if-distinct on every Pending poll (broker pattern): a
+        // future repolled with a changed waker (executor/task move)
+        // registers the new one, and will_wake dedup keeps repeated
+        // polls with the same waker from piling up entries. No
+        // per-waiter removal: a shared waker entry may belong to
+        // another still-pending waiter.
+        let entry = guard.pending.entry(self.target).or_default();
+        if !entry.iter().any(|waker| waker.will_wake(cx.waker())) {
+            entry.push(cx.waker().clone());
         }
         Poll::Pending
     }
@@ -753,7 +757,9 @@ impl TrayAuth {
                 closed: false,
                 baseline_position: None,
                 baseline_unknown: false,
+                baseline_is_recovery: false,
                 owner_history: VecDeque::new(),
+                owner_history_evicted_through: None,
                 processed_through: None,
                 pending: HashMap::new(),
                 requests: HashMap::new(),
@@ -761,6 +767,7 @@ impl TrayAuth {
             }),
             connection_unique,
             server_guid,
+            recovery_lock: async_lock::Mutex::new(()),
         }
     }
 
@@ -833,12 +840,7 @@ impl TrayAuth {
     }
 
     async fn wait_for_processed(&self, target: Sequence) -> bool {
-        PendingWaiter {
-            auth: self,
-            target,
-            registered: false,
-        }
-        .await
+        PendingWaiter { auth: self, target }.await
     }
 
     fn note_selected_owner_change(&self, position: Sequence, new_owner: Option<&str>) -> bool {
@@ -857,8 +859,10 @@ impl TrayAuth {
         guard
             .owner_history
             .push_back((position, new_owner.map(str::to_owned)));
-        if guard.owner_history.len() > OWNER_HISTORY_CAPACITY {
-            guard.owner_history.pop_front();
+        if guard.owner_history.len() > OWNER_HISTORY_CAPACITY
+            && let Some((evicted, _)) = guard.owner_history.pop_front()
+        {
+            guard.owner_history_evicted_through = Some(evicted);
         }
         true
     }
@@ -891,6 +895,15 @@ impl TrayAuth {
     ) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
+            return false;
+        }
+        // Bounded history: an evicted entry inside (target, proven]
+        // would hide a transition (including A->B->A) from the scan
+        // below, so the proof refuses instead of trusting the suffix.
+        if guard
+            .owner_history_evicted_through
+            .is_some_and(|evicted| evicted > target)
+        {
             return false;
         }
         guard.owner_history.back().is_some_and(|(position, owner)| {
@@ -934,13 +947,57 @@ impl TrayAuth {
         }
     }
 
-    fn store_baseline(&self, position: Sequence, owner: Option<String>) -> bool {
+    /// The single recovery baseline established by a handler fallback
+    /// (never the startup baseline): its history entry must still be
+    /// retained and the drainer must have processed through it, so the
+    /// retained ordering proves every transition up to it.
+    fn established_recovery_baseline(&self) -> Option<(Sequence, Option<String>)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return None;
+        }
+        if !guard.baseline_is_recovery {
+            return None;
+        }
+        let position = guard.baseline_position?;
+        if !guard
+            .processed_through
+            .is_some_and(|processed| processed >= position)
+        {
+            return None;
+        }
+        guard
+            .owner_history
+            .iter()
+            .find(|(known, _)| *known == position)
+            .map(|(_, owner)| (position, owner.clone()))
+    }
+
+    /// Reuse the established recovery baseline for an earlier request:
+    /// proven ordering (no transition since the request, per
+    /// `no_transition_since`) shows the baseline owner was already the
+    /// owner at the request's position. `publish_locked` revalidates
+    /// the same proof under the operation lock, so a real transition
+    /// noted after resolution still fails closed.
+    fn recovery_baseline_reuse(
+        &self,
+        target: Sequence,
+    ) -> Option<(Option<String>, Sequence, Sequence)> {
+        let (position, owner) = self.established_recovery_baseline()?;
+        self.no_transition_since(target, position, owner.as_deref())
+            .then_some((owner, target, position))
+    }
+
+    fn store_baseline(&self, position: Sequence, owner: Option<String>, recovery: bool) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed || guard.baseline_position.is_some() {
             return false;
         }
         guard.baseline_position = Some(position);
         guard.baseline_unknown = false;
+        if recovery {
+            guard.baseline_is_recovery = true;
+        }
         // Insert in receive order: a racing newer signal may already be
         // noted ahead of this reply position; appending behind it would
         // corrupt latest-owner ordering.
@@ -977,6 +1034,9 @@ impl TrayAuth {
     /// admission pattern); its reply position then becomes the baseline,
     /// once, and this same request may proceed only under proven
     /// ordering (no transition since the request and the fallback).
+    /// Overlapping publications reuse that single established recovery
+    /// baseline under the same proven ordering instead of racing to
+    /// store a second one.
     /// `None` refuses: closed (including later terminal loss — stale
     /// owners never authorize), ambiguous, revoked, or unknown. A known
     /// unowned name also refuses via the empty expected value.
@@ -992,20 +1052,42 @@ impl TrayAuth {
         if let Some((proven_latest, expected)) = self.owner_at(target) {
             return Some((expected, target, proven_latest));
         }
+        // Owner miss: single flight through the recovery lock. Every
+        // miss acquires it once (the steady valid path already
+        // returned via owner_at above), so no reuse/unknown read
+        // outside the lock can race a winner storing the baseline in
+        // an unlock interval. The first publisher inside establishes
+        // the one recovery baseline; the rest double-check (owner,
+        // then proven reuse) and reuse it — including when this
+        // publisher's own query would have failed after a racing one
+        // succeeded. The drainer never takes this lock and resolution
+        // precedes the operation lock, so the bounded query cannot
+        // deadlock against either; cancelling this future drops the
+        // guard and the next publisher retries the fallback.
+        let _recovery_flight = self.recovery_lock.lock().await;
+        if let Some((proven_latest, expected)) = self.owner_at(target) {
+            return Some((expected, target, proven_latest));
+        }
+        // Reuse the established recovery baseline only under proven
+        // ordering for this earlier request (transitions in between,
+        // including A->B->A, fail closed here and again under the
+        // operation lock in `publish_locked`).
+        if let Some(reuse) = self.recovery_baseline_reuse(target) {
+            return Some(reuse);
+        }
+        // Drain through the reply *before* recording the baseline,
+        // or the cutoff could hide the intervening owner transitions.
         if self.baseline_unknown()
+            && !self.is_closed()
             && let Some((position, owner)) = with_owner_deadline(OWNER_QUERY_TIMEOUT, async {
                 query_kwin_owner_positioned(connection).await.ok()
             })
             .await
+            && self.wait_for_processed(position).await
+            && self.store_baseline(position, owner.clone(), true)
+            && self.no_transition_since(target, position, owner.as_deref())
         {
-            // Drain through the reply *before* recording the baseline,
-            // or the cutoff could hide the intervening owner transitions.
-            if self.wait_for_processed(position).await
-                && self.store_baseline(position, owner.clone())
-                && self.no_transition_since(target, position, owner.as_deref())
-            {
-                return Some((owner, target, position));
-            }
+            return Some((owner, target, position));
         }
         None
     }
@@ -1123,7 +1205,7 @@ fn query_kwin_owner_blocking(connection: &Connection) -> zbus::Result<(Sequence,
 fn capture_kwin_baseline(connection: &Connection, auth: &TrayAuth) -> bool {
     match query_kwin_owner_blocking(connection) {
         Ok((position, owner)) => {
-            auth.store_baseline(position, owner);
+            auth.store_baseline(position, owner, false);
             false
         }
         Err(_) => {
@@ -1645,26 +1727,21 @@ pub fn run() -> zbus::Result<()> {
     let kwinrc_paths = crate::kwinrc::kwinrc_cascade_paths();
     // Watch before the first read so a change racing startup is queued by
     // the kernel watch instead of missed between reading and watching.
-    let kwinrc_watcher = crate::kwinrc::KwinrcWatcher::new(&kwinrc_path).ok();
+    let kwinrc_watcher = match crate::kwinrc::KwinrcWatcher::new(&kwinrc_path) {
+        Ok(watcher) => Some(watcher),
+        Err(_) => {
+            // Bounded redacted record: never the path or transport
+            // error. The tray keeps serving from the startup read; no
+            // kwinrc thread starts and nothing retries or polls.
+            emit_tray_diag(&kwinrc_watch_setup_failed_line());
+            None
+        }
+    };
     if let Some(conflict) = crate::kwinrc::read_window_conflicts_cascaded(&kwinrc_paths) {
         projection.set_conflict(conflict);
     }
-    let startup: zbus::Result<NameAcquire> = (|| {
-        connection.object_server().at(
-            OBJECT,
-            ServingTrayEndpoint {
-                endpoint: endpoint.clone(),
-            },
-        )?;
-        connection.object_server().at(
-            StatusNotifierItem::OBJECT,
-            projection.status_notifier_item(),
-        )?;
-        connection
-            .object_server()
-            .at(DbusMenu::OBJECT, projection.menu())?;
-        request_service_name(&connection)
-    })();
+    let startup =
+        register_tray_objects_and_request_name(&connection, &endpoint, &projection, &auth);
     let acquired = match startup {
         Ok(NameAcquire::Acquired) => true,
         Ok(NameAcquire::Taken) => false,
@@ -1692,15 +1769,33 @@ pub fn run() -> zbus::Result<()> {
     // `kwinrc` changes are event-driven: this thread blocks in `poll` on
     // the directory watch and wakes only when the file actually changes.
     let kwinrc_watch_thread = kwinrc_watcher.as_ref().map(|watcher| {
-        let watcher = watcher.clone();
+        let mut watcher = watcher.clone();
         let kwinrc_projection = projection.clone();
         let kwinrc_connection = connection.clone();
         let kwinrc_read_paths = kwinrc_paths.clone();
         thread::spawn(move || {
             let mut emission_failed = false;
-            // Woken for shutdown (`Ok(false)`) or a dead watch (`Err`):
-            // either way the loop ends instead of spinning.
-            while let Ok(true) = watcher.wait_for_change() {
+            loop {
+                let mut terminal = false;
+                match watcher.wait_for_change() {
+                    crate::kwinrc::KwinrcWaitOutcome::Changed => {}
+                    crate::kwinrc::KwinrcWaitOutcome::WatchLost => {
+                        // Target watch lost (already re-armed in the
+                        // same batch, or awaiting a replacement): one
+                        // bounded redacted record, then the rescan
+                        // below. The watcher returns this at most once
+                        // per loss episode, so no second loss line can
+                        // follow for the same loss. The path is never
+                        // carried.
+                        emit_tray_diag(&kwinrc_watch_lost_line());
+                    }
+                    crate::kwinrc::KwinrcWaitOutcome::WatchLostTerminal => {
+                        emit_tray_diag(&kwinrc_watch_lost_line());
+                        terminal = true;
+                    }
+                    crate::kwinrc::KwinrcWaitOutcome::Terminal
+                    | crate::kwinrc::KwinrcWaitOutcome::Shutdown => break,
+                }
                 if let Some(conflict) =
                     crate::kwinrc::read_window_conflicts_cascaded(&kwinrc_read_paths)
                 {
@@ -1715,6 +1810,9 @@ pub fn run() -> zbus::Result<()> {
                     emission_failed = true;
                 } else {
                     emission_failed = false;
+                }
+                if terminal {
+                    break;
                 }
             }
         })
@@ -1933,6 +2031,125 @@ fn send_kwin_reconfigure(connection: &Connection) {
     }
 }
 
+/// Overall bound for proving dispatch readiness during tray startup
+/// publication: if dispatch never registers, startup fails closed
+/// instead of publishing the service name. Twin:
+/// `crates/tiler-broker/src/planner_service/serving.rs`
+/// (`await_dispatch_live`) — keep the attempt and deadline in step.
+const DISPATCH_READY_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long one readiness Ping attempt waits for its reply before the
+/// attempt is dropped (cancelling its pending-call registration) and a
+/// fresh Ping is sent. A Ping sent before registration is skipped by
+/// the dispatch stream and its serial will never be answered, so
+/// retrying promptly matters more than waiting on any single attempt;
+/// once registered, the next Ping is answered within milliseconds.
+const DISPATCH_READY_ATTEMPT: Duration = Duration::from_millis(250);
+
+/// Prove the object-server dispatch channel is registered by pinging
+/// ourselves until a Ping is answered, bounded by
+/// [`DISPATCH_READY_DEADLINE`]. Aborts fail-closed if the tray auth
+/// barrier closes or the connection drops while waiting. Dispatch
+/// generates replies only once its channel is registered, so a reply
+/// is positive proof — rechecked against closure and the deadline at
+/// the reply, so a barrier closed during the Ping cannot pass. Every
+/// other outcome is an error and startup does not publish the name.
+fn await_dispatch_live(
+    connection: &Connection,
+    auth: &TrayAuth,
+    our_unique: &str,
+) -> zbus::Result<()> {
+    async_io::block_on(async {
+        let mut deadline = std::pin::pin!(async_io::Timer::after(DISPATCH_READY_DEADLINE));
+        loop {
+            if auth.is_closed() || connection.inner().is_closed() {
+                return Err(zbus::Error::Failure(
+                    "tray serving connection was lost".to_owned(),
+                ));
+            }
+            let mut ping = std::pin::pin!(connection.inner().call_method(
+                Some(our_unique),
+                "/",
+                Some("org.freedesktop.DBus.Peer"),
+                "Ping",
+                &(),
+            ));
+            let mut attempt = std::pin::pin!(async_io::Timer::after(DISPATCH_READY_ATTEMPT));
+            enum Outcome {
+                Replied(zbus::Result<zbus::message::Message>),
+                Retry,
+                Expired,
+            }
+            let outcome = std::future::poll_fn(|cx| {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Outcome::Expired);
+                }
+                if let Poll::Ready(reply) = ping.as_mut().poll(cx) {
+                    return Poll::Ready(Outcome::Replied(reply));
+                }
+                match attempt.as_mut().poll(cx) {
+                    Poll::Ready(_) => Poll::Ready(Outcome::Retry),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await;
+            match outcome {
+                Outcome::Replied(reply) => {
+                    // Recheck closure at the reply: a barrier closed
+                    // while the Ping was in flight must not publish.
+                    if auth.is_closed() || connection.inner().is_closed() {
+                        return Err(zbus::Error::Failure(
+                            "tray serving connection was lost".to_owned(),
+                        ));
+                    }
+                    return reply.map(|_| ());
+                }
+                Outcome::Retry => {}
+                Outcome::Expired => {
+                    return Err(zbus::Error::Failure(
+                        "object-server dispatch did not become ready before the deadline".into(),
+                    ));
+                }
+            }
+        }
+    })
+}
+
+/// Post-build startup publication: register every tray object with
+/// `at`, prove dispatch readiness with a self-addressed Ping, and
+/// only then request the well-known name. `at` registers the
+/// dispatch channel asynchronously; the Ping proof ensures the
+/// first `PublishSnapshot` after publication dispatches rather
+/// than hanging. No unique name means no proof: fail closed.
+fn register_tray_objects_and_request_name(
+    connection: &Connection,
+    endpoint: &TrayEndpoint,
+    projection: &TrayProjection,
+    auth: &TrayAuth,
+) -> zbus::Result<NameAcquire> {
+    connection.object_server().at(
+        OBJECT,
+        ServingTrayEndpoint {
+            endpoint: endpoint.clone(),
+        },
+    )?;
+    connection.object_server().at(
+        StatusNotifierItem::OBJECT,
+        projection.status_notifier_item(),
+    )?;
+    connection
+        .object_server()
+        .at(DbusMenu::OBJECT, projection.menu())?;
+    let Some(our_unique) = connection.unique_name() else {
+        return Err(zbus::Error::Failure(
+            "tray serving connection has no unique name; dispatch readiness cannot be proven"
+                .into(),
+        ));
+    };
+    await_dispatch_live(connection, auth, our_unique.as_str())?;
+    request_service_name(connection)
+}
+
 /// Maps a `DoNotQueue` name-request outcome to the single-instance decision.
 /// `Exists` never surfaces as `Ok` here: zbus 5.19 converts it to
 /// `Err(Error::NameTaken)` before returning (see `Connection::request_name`
@@ -2059,6 +2276,28 @@ fn watcher_registration_failed_line() -> String {
 fn watcher_query_failed_line() -> String {
     format!(
         "{TRAY_DIAG_PREFIX} component={TRAY_DIAG_COMPONENT} stage=watcher event=query outcome=query-failed"
+    )
+}
+
+/// Bounded kwinrc directory-watch setup-failure record. The transport
+/// error and the watched path are never carried, only the fixed failure
+/// category. Emitted once at startup when the watch cannot be created;
+/// the tray serves from its startup read and starts no watch thread.
+fn kwinrc_watch_setup_failed_line() -> String {
+    format!(
+        "{TRAY_DIAG_PREFIX} component={TRAY_DIAG_COMPONENT} stage=kwinrc-watch event=setup outcome=setup-failed"
+    )
+}
+
+/// Bounded kwinrc directory-watch loss record. Emitted once when the
+/// watch thread's wait reports the terminal loss (the directory was
+/// deleted or moved, or the kernel removed the watch); the thread then
+/// stops cleanly — no polling re-arm exists under the single
+/// parent-directory watch topology. The error and path are never
+/// carried.
+fn kwinrc_watch_lost_line() -> String {
+    format!(
+        "{TRAY_DIAG_PREFIX} component={TRAY_DIAG_COMPONENT} stage=kwinrc-watch event=watch-lost outcome=lost"
     )
 }
 
@@ -3033,11 +3272,21 @@ mod tests {
             watcher_query_failed_line(),
             "omnitiler:route-diag component=tray-endpoint stage=watcher event=query outcome=query-failed"
         );
+        assert_eq!(
+            super::kwinrc_watch_setup_failed_line(),
+            "omnitiler:route-diag component=tray-endpoint stage=kwinrc-watch event=setup outcome=setup-failed"
+        );
+        assert_eq!(
+            super::kwinrc_watch_lost_line(),
+            "omnitiler:route-diag component=tray-endpoint stage=kwinrc-watch event=watch-lost outcome=lost"
+        );
         for line in [
             watcher_registered_line(),
             watcher_lost_line(),
             watcher_registration_failed_line(),
             watcher_query_failed_line(),
+            super::kwinrc_watch_setup_failed_line(),
+            super::kwinrc_watch_lost_line(),
         ] {
             assert!(!line.contains(":watcher"));
             assert!(!line.contains('\n'));
@@ -3894,6 +4143,112 @@ mod tests {
     }
 
     #[test]
+    fn private_bus_first_publish_snapshot_immediately_after_startup_name_publication() {
+        // Regression for the post-build dispatch race: `at` registers
+        // the dispatch channel asynchronously, so publishing the tray
+        // name first would leave the first `PublishSnapshot`
+        // undispatched forever. The holder subscribes to the tray's
+        // `NameOwnerChanged` and publishes immediately when the
+        // acquisition arrives — before startup returns — so no
+        // post-publication scheduling gap can hide the race. A
+        // watchdog turns a never-dispatched call into a failure
+        // instead of a hang.
+        let bus = PrivateBus::start();
+        let holder = bus.session();
+        holder
+            .request_name_with_flags(
+                super::KWIN_SERVICE,
+                zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+            )
+            .expect("holder acquires the KWin name");
+        let holder_unique = holder
+            .unique_name()
+            .map(|name| name.to_string())
+            .expect("holder has a unique name");
+        let serving = bus.session();
+        let (auth, messages) = super::arm(&serving).expect("arm serving connection");
+        let endpoint = super::TrayEndpoint::new(None).with_serving_auth(Arc::clone(&auth));
+        let projection = endpoint.projection();
+        let watcher_owner = Arc::new(Mutex::new(WatcherState::default()));
+        let our_unique = serving
+            .unique_name()
+            .map(|name| name.to_string())
+            .expect("serving connection has a unique name");
+        let observer = super::spawn_tray_observer(
+            &serving,
+            messages,
+            endpoint.clone(),
+            Arc::clone(&auth),
+            Some(our_unique),
+            Arc::clone(&watcher_owner),
+        )
+        .expect("spawn drainer");
+        super::subscribe_owner_changes(&serving).expect("subscribe owner changes");
+        assert!(!super::capture_kwin_baseline(&serving, &auth));
+        // Apply the startup baseline exactly as `run` does, so the
+        // cached epoch is the holder before the first publish.
+        let baseline_owner = auth.latest_owner().expect("baseline captured");
+        endpoint.owner_changed(baseline_owner.as_deref());
+        assert_eq!(
+            super::lock_tray_state(&endpoint.state).owner.as_deref(),
+            Some(holder_unique.as_str())
+        );
+        // Arm the holder before startup so the publisher reacts to the
+        // acquisition signal, not to a later readiness query.
+        let messages = zbus::blocking::MessageIterator::from(&holder);
+        super::subscribe_owner_changes(&holder).expect("subscribe publisher before startup");
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let mut acquired = false;
+                for message in messages {
+                    let message =
+                        message.map_err(|error| format!("holder stream failed: {error:?}"))?;
+                    if super::is_name_owner_changed_signal(&message)
+                        && let Ok((name, _old, new)) =
+                            message.body().deserialize::<(String, String, String)>()
+                        && name == super::SERVICE
+                        && !new.is_empty()
+                        && new != super::NAME_HAS_NO_OWNER
+                    {
+                        acquired = true;
+                        break;
+                    }
+                }
+                if !acquired {
+                    return Err("holder stream ended before tray acquisition".to_owned());
+                }
+                holder
+                    .call_method(
+                        Some(super::SERVICE),
+                        super::OBJECT,
+                        Some(super::INTERFACE),
+                        super::METHOD,
+                        &(super::TRAY_SCHEMA, "alpha", 0, true, "", true, true),
+                    )
+                    .map(|_| ())
+                    .map_err(|error| format!("first PublishSnapshot failed: {error:?}"))
+            })();
+            let _ = reply_tx.send(result);
+        });
+        let acquired =
+            super::register_tray_objects_and_request_name(&serving, &endpoint, &projection, &auth)
+                .expect("startup registration and name publication succeed");
+        assert_eq!(acquired, super::NameAcquire::Acquired);
+        let first_publish = reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first PublishSnapshot must be dispatched and answered, not hung");
+        first_publish.expect("first PublishSnapshot must be accepted");
+        let view = super::lock_tray_state(&endpoint.state).view(0);
+        assert!(view.current, "first publication must activate the tray");
+        assert_eq!(
+            view.snapshot.map(|snapshot| snapshot.generation),
+            Some("alpha".to_owned())
+        );
+        observer.shutdown();
+    }
+
+    #[test]
     fn service_loss_decision_uses_ordered_acquire_state() {
         // The drainer marks acquisition only from the ordered stream and
         // decides loss purely from (name, new owner, ours, acquired):
@@ -3945,6 +4300,73 @@ mod tests {
             .build(&())
             .expect("message builds");
         assert_eq!(auth.owner_at(probe.recv_position()), None);
+    }
+
+    #[test]
+    fn pending_waiter_refreshes_changed_waker() {
+        // A waiter repolled with a changed waker (task/executor move)
+        // must register the new waker (append-if-distinct by will_wake,
+        // broker pattern): it is woken exactly once despite repeated
+        // same-waker polls, rather than never.
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountingWaker(Arc<AtomicUsize>);
+
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let auth = super::TrayAuth::new(":1.42".to_owned(), "guid".to_owned());
+        let probe = zbus::Message::method_call(super::OBJECT, super::METHOD)
+            .expect("method call builds")
+            .build(&())
+            .expect("message builds");
+        let target = probe.recv_position();
+        let first_wakes = Arc::new(AtomicUsize::new(0));
+        let second_wakes = Arc::new(AtomicUsize::new(0));
+        let first = Waker::from(Arc::new(CountingWaker(Arc::clone(&first_wakes))));
+        let second = Waker::from(Arc::new(CountingWaker(Arc::clone(&second_wakes))));
+        let mut waiter = super::PendingWaiter {
+            auth: &auth,
+            target,
+        };
+        let mut first_cx = Context::from_waker(&first);
+        assert!(matches!(
+            Pin::new(&mut waiter).poll(&mut first_cx),
+            Poll::Pending
+        ));
+        let mut second_cx = Context::from_waker(&second);
+        assert!(matches!(
+            Pin::new(&mut waiter).poll(&mut second_cx),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            Pin::new(&mut waiter).poll(&mut second_cx),
+            Poll::Pending
+        ));
+        auth.mark_processed(target);
+        assert_eq!(
+            second_wakes.load(Ordering::SeqCst),
+            1,
+            "changed waker must be woken exactly once (deduped)"
+        );
+        assert_eq!(
+            first_wakes.load(Ordering::SeqCst),
+            1,
+            "earlier distinct waker registration is retained under append-if-distinct"
+        );
+        assert!(matches!(
+            Pin::new(&mut waiter).poll(&mut second_cx),
+            Poll::Ready(true)
+        ));
     }
 
     #[test]
@@ -4098,6 +4520,229 @@ mod tests {
         let (result, _) = endpoint2.publish_authenticated_snapshot(&holder_unique, 2, snapshot());
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         assert_eq!(super::lock_tray_state(&endpoint2.state).owner, None);
+        auth.close();
+        let _ = zbus::block_on(serving.inner().clone().close());
+        let _ = drainer.join();
+    }
+
+    #[test]
+    fn overlapping_publication_reuses_established_recovery_baseline() {
+        // Regression: after a failed startup capture, concurrent
+        // publications race the one live fallback. The first publisher
+        // establishes the single recovery baseline; an overlapping
+        // earlier publisher must reuse it under proven ordering instead
+        // of being refused by the store-once boolean. A transition
+        // between the earlier request and the baseline (including
+        // A->B->A), an evicted history prefix covering that interval,
+        // or a real transition after resolution all stay fail-closed
+        // (the last through operation-lock revalidation).
+        use std::num::NonZeroU32;
+        let bus = PrivateBus::start();
+        let holder = bus.session();
+        holder
+            .request_name_with_flags(
+                super::KWIN_SERVICE,
+                zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+            )
+            .expect("holder acquires the KWin name");
+        let holder_unique = holder
+            .unique_name()
+            .map(|name| name.to_string())
+            .expect("holder has a unique name");
+        let serving = bus.session();
+        let (auth, messages) = super::arm(&serving).expect("arm serving connection");
+        super::subscribe_owner_changes(&serving).expect("subscribe owner changes");
+        auth.mark_baseline_unknown();
+        let endpoint = super::TrayEndpoint::new(None).with_serving_auth(Arc::clone(&auth));
+        // Drainer-lite: notes KWin transitions and marks every message
+        // processed, exactly the ordering the fallback barrier waits on.
+        let drain_auth = Arc::clone(&auth);
+        let drainer = thread::spawn(move || {
+            for message in messages {
+                if drain_auth.is_closed() {
+                    break;
+                }
+                let Ok(message) = message else { break };
+                let position = message.recv_position();
+                if super::is_name_owner_changed_signal(&message)
+                    && let Ok((name, _old, new)) =
+                        message.body().deserialize::<(String, String, String)>()
+                    && name == super::KWIN_SERVICE
+                {
+                    let owner = if new.is_empty() {
+                        None
+                    } else {
+                        Some(new.as_str())
+                    };
+                    drain_auth.note_selected_owner_change(position, owner);
+                }
+                drain_auth.mark_processed(position);
+            }
+        });
+        let snapshot = || super::Snapshot {
+            generation: "alpha".to_owned(),
+            revision: 0,
+            enabled: true,
+            current_scope: String::new(),
+            tiled: true,
+            default_tiled: true,
+        };
+        let make_message = |serial: u32| {
+            zbus::Message::method_call(super::OBJECT, super::METHOD)
+                .expect("method call builds")
+                .interface(super::INTERFACE)
+                .expect("interface sets")
+                .sender(holder_unique.as_str())
+                .expect("sender sets")
+                .serial(NonZeroU32::new(serial).expect("nonzero serial"))
+                .build(&(2, "alpha", 0, true, "", true, true))
+                .expect("message builds")
+        };
+        let emitter = zbus::object_server::SignalEmitter::new(serving.inner(), super::OBJECT)
+            .expect("publication emitter");
+
+        // Contended overlap: register both publications (distinct
+        // serials), poll the first resolve until it holds the
+        // single-flight lock at its live query (Pending), then poll
+        // the second — it must queue on the lock (Pending) instead of
+        // racing its own query or reading stale unknown state.
+        // Completing the first establishes the baseline; the second
+        // then rechecks under the lock and reuses the same proven
+        // baseline, and publish activates.
+        let first_message = make_message(11);
+        let first_ticket =
+            super::TrayAuth::register_request(&auth, &first_message).expect("ticket registers");
+        let overlapping_message = make_message(12);
+        let overlapping_ticket = super::TrayAuth::register_request(&auth, &overlapping_message)
+            .expect("ticket registers");
+        auth.mark_processed(first_message.recv_position());
+        let first_header = first_message.header();
+        let overlapping_header = overlapping_message.header();
+        let mut first_resolve =
+            Box::pin(auth.resolve_authorized_owner(&first_header, serving.inner()));
+        let mut overlapping_resolve =
+            Box::pin(auth.resolve_authorized_owner(&overlapping_header, serving.inner()));
+        let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(
+                first_resolve.as_mut().poll(&mut poll_cx),
+                std::task::Poll::Pending
+            ),
+            "first resolve must pend at its fallback query holding the flight lock"
+        );
+        assert!(
+            matches!(
+                overlapping_resolve.as_mut().poll(&mut poll_cx),
+                std::task::Poll::Pending
+            ),
+            "overlapping resolve must queue on the flight lock"
+        );
+        let (first_expected, _first_target, first_proven_latest) =
+            zbus::block_on(first_resolve).expect("fallback resolves the proven owner");
+        assert_eq!(first_expected.as_deref(), Some(holder_unique.as_str()));
+        let (expected, target, proven_latest) = zbus::block_on(overlapping_resolve)
+            .expect("overlapping publisher must reuse the established recovery baseline");
+        assert_eq!(expected.as_deref(), Some(holder_unique.as_str()));
+        assert_eq!(
+            proven_latest, first_proven_latest,
+            "overlapping publisher must reuse the single established baseline"
+        );
+        let (result, _) = zbus::block_on(endpoint.publish_locked(
+            &holder_unique,
+            target,
+            proven_latest,
+            2,
+            snapshot(),
+            &emitter,
+        ));
+        result.unwrap();
+        let view = super::lock_tray_state(&endpoint.state).view(u64::MAX / 2);
+        assert!(
+            view.owner && view.current,
+            "reused publication must activate"
+        );
+
+        // A real transition after resolution fails closed under the
+        // operation lock instead of trusting the reused proof.
+        holder
+            .release_name(super::KWIN_SERVICE)
+            .expect("holder releases the KWin name");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while auth.latest_owner() != Some(None) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(auth.latest_owner(), Some(None), "loss must be noted");
+        let (result, _) = zbus::block_on(endpoint.publish_locked(
+            &holder_unique,
+            target,
+            proven_latest,
+            2,
+            snapshot(),
+            &emitter,
+        ));
+        assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
+
+        // Unit-level negatives on fresh authorities, using real serving
+        // positions as opaque receive-order ordinals.
+        let query_position = |serving: &zbus::blocking::Connection| {
+            super::query_kwin_owner_blocking(serving)
+                .expect("owner query succeeds")
+                .0
+        };
+        let early = query_position(&serving);
+        let transition_b = query_position(&serving);
+        let transition_a = query_position(&serving);
+        let baseline = query_position(&serving);
+        assert!(early < transition_b);
+        assert!(transition_b < transition_a);
+        assert!(transition_a < baseline);
+
+        // No transition between request and baseline: reuse succeeds.
+        let auth_reuse = super::TrayAuth::new(":1.42".to_owned(), "guid".to_owned());
+        auth_reuse.mark_processed(baseline);
+        assert!(auth_reuse.store_baseline(baseline, Some(":1.101".to_owned()), true));
+        assert_eq!(
+            auth_reuse.recovery_baseline_reuse(early),
+            Some((Some(":1.101".to_owned()), early, baseline))
+        );
+
+        // A->B->A between request and baseline refuses reuse.
+        let auth_aba = super::TrayAuth::new(":1.42".to_owned(), "guid".to_owned());
+        auth_aba.mark_processed(baseline);
+        assert!(auth_aba.note_selected_owner_change(transition_b, Some(":1.102")));
+        assert!(auth_aba.note_selected_owner_change(transition_a, Some(":1.101")));
+        assert!(auth_aba.store_baseline(baseline, Some(":1.101".to_owned()), true));
+        assert!(!auth_aba.no_transition_since(early, baseline, Some(":1.101")));
+        assert_eq!(auth_aba.recovery_baseline_reuse(early), None);
+
+        // A single transition between request and baseline refuses reuse.
+        let auth_step = super::TrayAuth::new(":1.42".to_owned(), "guid".to_owned());
+        auth_step.mark_processed(baseline);
+        assert!(auth_step.note_selected_owner_change(transition_b, Some(":1.102")));
+        assert!(auth_step.store_baseline(baseline, Some(":1.102".to_owned()), true));
+        assert_eq!(auth_step.recovery_baseline_reuse(early), None);
+
+        // Evicted prefix: more transitions than the bounded history
+        // after the request push the interval's early entries out;
+        // reuse must refuse rather than trust the retained suffix.
+        let auth_evicted = super::TrayAuth::new(":1.42".to_owned(), "guid".to_owned());
+        let evict_target = query_position(&serving);
+        let mut last_position = evict_target;
+        for index in 0..70 {
+            last_position = query_position(&serving);
+            let owner = if index % 2 == 0 { ":1.201" } else { ":1.202" };
+            assert!(auth_evicted.note_selected_owner_change(last_position, Some(owner)));
+        }
+        let evict_baseline = query_position(&serving);
+        assert!(evict_target < last_position);
+        assert!(last_position < evict_baseline);
+        auth_evicted.mark_processed(evict_baseline);
+        assert!(auth_evicted.store_baseline(evict_baseline, Some(":1.202".to_owned()), true));
+        assert!(!auth_evicted.no_transition_since(evict_target, evict_baseline, Some(":1.202")));
+        assert_eq!(auth_evicted.recovery_baseline_reuse(evict_target), None);
+
+        drop(first_ticket);
+        drop(overlapping_ticket);
         auth.close();
         let _ = zbus::block_on(serving.inner().clone().close());
         let _ = drainer.join();
