@@ -1031,8 +1031,6 @@ fn native_off_prior_true_applied_lands_float() {
     );
     let rev = binding_rev(&engine, "win-a");
     let mut proof = observe(4, vec![sticky_fact("win-a", "out-a", 0, Some(false))]);
-    // Keep the float origin visible: transient float fact still classifies float.
-    proof.windows[0].transient = Some(true);
     proof.state_attempts = vec![sticky_attempt(
         "win-a",
         false,
@@ -4972,7 +4970,6 @@ fn native_host_pinned_rule_added_while_pinned_keeps_ordinary_adopted_float() {
     assert!(!rule_only_marker(&engine, "win-a"));
     let rev = binding_rev(&engine, "win-a");
     let mut proof = observe(3, vec![sticky_fact("win-a", "out-a", 0, Some(false))]);
-    proof.windows[0].transient = Some(true);
     proof.state_attempts = vec![sticky_attempt(
         "win-a",
         false,
