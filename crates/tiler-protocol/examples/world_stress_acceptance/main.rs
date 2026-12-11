@@ -1,13 +1,16 @@
 //! Core-only high-volume stress acceptance (development-only).
 //!
-//! Runs the shared [`tiler_protocol::world_stress_v4`] driver on one case file
+//! Runs the shared [`crate::world_stress_v4::run_stress_v4`] driver on one case file
 //! across the ordered, batched and reordered simulated-host schedules and
 //! checks the hand-authored final oracle plus explicit hide/reveal
 //! checkpoints. Usage:
 //! `world_stress_acceptance CASE [--schedule ordered|batched|reordered|all]`.
 
-use tiler_protocol::world_stress::{StressSchedule, load_stress_case};
-use tiler_protocol::world_stress_v4::run_stress_v4;
+mod world_stress;
+mod world_stress_v4;
+
+use world_stress::{StressSchedule, load_stress_case};
+use world_stress_v4::run_stress_v4;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

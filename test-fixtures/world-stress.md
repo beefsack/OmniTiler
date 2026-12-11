@@ -13,13 +13,13 @@ Run the development-only core runner (one mode, three schedules):
 - Windows/macOS: `mise exec -- cargo run --locked -p tiler-protocol --example world_stress_acceptance -- test-fixtures/world-stress-home-away.json --schedule all`
 - Linux: `devenv shell --impure -- cargo run --locked -p tiler-protocol --example world_stress_acceptance -- test-fixtures/world-stress-home-away.json --schedule all`
 
-Focused gates: `mise exec -- cargo test --locked -p tiler-protocol world_stress`
+Focused gates: `mise exec -- cargo test --locked -p tiler-protocol --example world_stress_acceptance`
 plus `mise exec -- cargo clippy --locked -p tiler-protocol --all-targets -- -D warnings`
 and `mise exec -- cargo fmt --all -- --check`.
 
 ## What the driver proves
 
-Shared strict schema (`crates/tiler-protocol/src/world_stress.rs`, unknown
+Shared strict schema (`crates/tiler-protocol/examples/world_stress_acceptance/world_stress.rs`, unknown
 fields refuse). Each case pins layout, membership/homing, retained focus,
 expected real foreground, shown workspace and pager
 workspace/current/occupied expectations at explicit checkpoints and at the

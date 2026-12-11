@@ -171,7 +171,7 @@ pub(crate) struct FinalExpect {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StressCase {
+pub(crate) struct StressCase {
     pub(crate) name: String,
     #[allow(dead_code)]
     pub(crate) description: String,
@@ -189,7 +189,7 @@ pub struct StressCase {
     pub(crate) final_expect: FinalExpect,
 }
 
-pub fn load_stress_case(path: &str) -> Result<StressCase, String> {
+pub(crate) fn load_stress_case(path: &str) -> Result<StressCase, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read case: {e}"))?;
     let case: StressCase = serde_json::from_str(&text).map_err(|e| format!("parse case: {e}"))?;
     validate_case(&case)?;
@@ -199,7 +199,7 @@ pub fn load_stress_case(path: &str) -> Result<StressCase, String> {
 impl StressCase {
     /// Case label for logs; the oracle never reads it.
     #[must_use]
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 }
@@ -631,7 +631,7 @@ fn checkpoint_view_fields(action: &RawAction) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StressSchedule {
+pub(crate) enum StressSchedule {
     Ordered,
     Batched,
     Reordered,
@@ -639,7 +639,7 @@ pub enum StressSchedule {
 
 impl StressSchedule {
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Ordered => "ordered",
             Self::Batched => "batched",
@@ -647,7 +647,7 @@ impl StressSchedule {
         }
     }
 
-    pub fn all() -> [Self; 3] {
+    pub(crate) fn all() -> [Self; 3] {
         [Self::Ordered, Self::Batched, Self::Reordered]
     }
 }
@@ -791,7 +791,9 @@ pub(crate) fn build_command(
 /// Scale authored tiles from the authored work area to a discovered one so
 /// a later native runner can reuse the same oracle on a different panel.
 /// Zero-gap halves must stay integral; anything else refuses.
-pub fn normalize_tiles_to_work(
+/// Exercised by the unit tests below; retained for native-runner reuse.
+#[allow(dead_code)]
+pub(crate) fn normalize_tiles_to_work(
     tiles: &BTreeMap<String, [i32; 4]>,
     authored_work: [i32; 4],
     discovered_work: [i32; 4],
@@ -904,9 +906,9 @@ pub(crate) fn resolve(
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 #[derive(Debug)]
-pub struct StressStats {
-    pub reports: usize,
-    pub checkpoints: usize,
+pub(crate) struct StressStats {
+    pub(crate) reports: usize,
+    pub(crate) checkpoints: usize,
 }
 
 #[cfg(test)]
