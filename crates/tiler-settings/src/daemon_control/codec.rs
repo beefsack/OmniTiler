@@ -1,1043 +1,6 @@
-//! Shared daemon control-plane contract and v1 JSON-lines codec.
-//!
-//! The eight logical operations mirror the Linux `com.omnitiler.Planner1`
-//! methods and are carried on Windows/macOS as one UTF-8 JSON object per
-//! LF-terminated line ([`MAX_CONTROL_LINE_BYTES`] payload bytes at most,
-//! excluding LF). See `docs/porting/settings-control-plane.md`. There are no
-//! native clients or D-Bus bindings here: transport adapters own peer
-//! identity, connection handling, and routing replies/errors/events.
-//!
-//! Wire parsing is one strict, internally tagged `serde` enum per frame
-//! kind, with `deny_unknown_fields`; there is no `serde_json::Value`
-//! pre-parse, no flattening, and no untagged fallback, so duplicate fields
-//! are rejected by the typed shapes themselves. A minimal envelope probe
-//! runs only after a typed parse has already failed, and only decides
-//! whether the line is `invalid-argument` (echo the carried id), an
-//! unsupported version, or a line that must close the connection.
+//! v1 JSON-lines wire shapes, envelope probe, and encode/decode entry points.
 
-use std::error::Error as StdError;
-use std::fmt;
-use std::marker::PhantomData;
-use std::num::{NonZeroU32, NonZeroU64};
-
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{self, MapAccess, Visitor},
-};
-use tiler_core::workspace_scope::{WorkspaceMode, mode_token};
-
-use crate::diagnostics::ActiveLogLevel;
-
-/// Wire protocol version carried by every frame.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 1;
-
-/// Maximum payload bytes in one LF-terminated line, excluding the LF.
-pub const MAX_CONTROL_LINE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Smallest accepted capture-pause TTL.
-pub const MIN_CAPTURE_PAUSE_TTL_MS: u32 = 1;
-
-/// Largest accepted capture-pause TTL.
-pub const MAX_CAPTURE_PAUSE_TTL_MS: u32 = 10_000;
-
-/// Deserialize the diagnostics log level for the wire. The type already
-/// serializes as `info`/`debug`; only those two tokens are valid here, so
-/// the broader `tiler_log::Level` vocabulary is not reused on the wire.
-impl<'de> Deserialize<'de> for ActiveLogLevel {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct LevelVisitor;
-
-        impl<'de> Visitor<'de> for LevelVisitor {
-            type Value = ActiveLogLevel;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("`info` or `debug`")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                match value {
-                    "info" => Ok(ActiveLogLevel::Info),
-                    "debug" => Ok(ActiveLogLevel::Debug),
-                    _ => Err(E::custom(
-                        "unknown daemon log level; expected `info` or `debug`",
-                    )),
-                }
-            }
-        }
-
-        deserializer.deserialize_str(LevelVisitor)
-    }
-}
-
-/// Strict optional: an absent field is `None`, a present null is an error,
-/// and a present value is decoded as `T`. Producers omit unavailable values.
-fn deserialize_optional_strict<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct OptionalVisitor<T>(PhantomData<T>);
-
-    impl<'de, T> Visitor<'de> for OptionalVisitor<T>
-    where
-        T: Deserialize<'de>,
-    {
-        type Value = Option<T>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an optional value; omit the field when unavailable")
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E>
-        where
-            E: de::Error,
-        {
-            Err(E::custom(
-                "null is not allowed; omit the field when unavailable",
-            ))
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E>
-        where
-            E: de::Error,
-        {
-            Err(E::custom(
-                "null is not allowed; omit the field when unavailable",
-            ))
-        }
-
-        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            T::deserialize(deserializer).map(Some)
-        }
-    }
-
-    deserializer.deserialize_option(OptionalVisitor(PhantomData))
-}
-
-/// `Option<T>` decoded through [`deserialize_optional_strict`], for use as a
-/// `MapAccess::next_value` type in manual visitors.
-struct StrictOption<T>(Option<T>);
-
-impl<'de, T> Deserialize<'de> for StrictOption<T>
-where
-    T: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserialize_optional_strict(deserializer).map(StrictOption)
-    }
-}
-
-fn deserialize_optional_workspace_mode<'de, D>(
-    deserializer: D,
-) -> Result<Option<WorkspaceMode>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let token = deserialize_optional_strict::<D, String>(deserializer)?;
-    match token.as_deref() {
-        None => Ok(None),
-        Some("per-output-local") => Ok(Some(WorkspaceMode::PerOutputLocal)),
-        Some("global-unique") => Ok(Some(WorkspaceMode::GlobalUnique)),
-        Some("shared") => Ok(Some(WorkspaceMode::Shared)),
-        Some(_) => Err(de::Error::custom("unknown workspace_mode")),
-    }
-}
-
-/// `Option<WorkspaceMode>` decoded strictly, for manual visitors.
-struct StrictWorkspaceOption(Option<WorkspaceMode>);
-
-impl<'de> Deserialize<'de> for StrictWorkspaceOption {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserialize_optional_workspace_mode(deserializer).map(StrictWorkspaceOption)
-    }
-}
-
-fn serialize_optional_workspace_mode<S>(
-    mode: &Option<WorkspaceMode>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match mode {
-        Some(mode) => serializer.serialize_str(mode_token(*mode)),
-        None => serializer.serialize_none(),
-    }
-}
-
-/// Closed error kinds that can travel in a wire error frame. Client-side
-/// transport and protocol failures (see [`DaemonControlError`]) have no token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DaemonControlErrorKind {
-    UnsupportedVersion,
-    InvalidArgument,
-    Unauthorized,
-    UnsupportedOperation,
-    Unavailable,
-    StaleLease,
-    Busy,
-    Internal,
-}
-
-impl DaemonControlErrorKind {
-    /// Exact wire token.
-    #[must_use]
-    pub const fn token(self) -> &'static str {
-        match self {
-            Self::UnsupportedVersion => "unsupported-version",
-            Self::InvalidArgument => "invalid-argument",
-            Self::Unauthorized => "unauthorized",
-            Self::UnsupportedOperation => "unsupported-operation",
-            Self::Unavailable => "unavailable",
-            Self::StaleLease => "stale-lease",
-            Self::Busy => "busy",
-            Self::Internal => "internal",
-        }
-    }
-
-    /// Decode an exact wire token; anything else is `None`.
-    #[must_use]
-    pub fn from_token(token: &str) -> Option<Self> {
-        match token {
-            "unsupported-version" => Some(Self::UnsupportedVersion),
-            "invalid-argument" => Some(Self::InvalidArgument),
-            "unauthorized" => Some(Self::Unauthorized),
-            "unsupported-operation" => Some(Self::UnsupportedOperation),
-            "unavailable" => Some(Self::Unavailable),
-            "stale-lease" => Some(Self::StaleLease),
-            "busy" => Some(Self::Busy),
-            "internal" => Some(Self::Internal),
-            _ => None,
-        }
-    }
-}
-
-/// Failure of one logical control operation.
-///
-/// The first eight variants are the closed wire kinds. `Transport` covers a
-/// local failure with no wire frame at all (unreachable daemon, EOF,
-/// oversized or unparseable input, invalid UTF-8); an unreachable daemon is
-/// this error, never a fabricated health snapshot. `ProtocolMismatch`
-/// covers a reply/error/event whose correlation id or operation does not
-/// match the pending request or active lease.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DaemonControlError {
-    UnsupportedVersion,
-    InvalidArgument,
-    Unauthorized,
-    UnsupportedOperation,
-    Unavailable,
-    StaleLease,
-    Busy,
-    Internal,
-    Transport,
-    ProtocolMismatch,
-}
-
-impl DaemonControlError {
-    /// The wire kind, when this failure carries one.
-    #[must_use]
-    pub const fn wire_kind(self) -> Option<DaemonControlErrorKind> {
-        match self {
-            Self::UnsupportedVersion => Some(DaemonControlErrorKind::UnsupportedVersion),
-            Self::InvalidArgument => Some(DaemonControlErrorKind::InvalidArgument),
-            Self::Unauthorized => Some(DaemonControlErrorKind::Unauthorized),
-            Self::UnsupportedOperation => Some(DaemonControlErrorKind::UnsupportedOperation),
-            Self::Unavailable => Some(DaemonControlErrorKind::Unavailable),
-            Self::StaleLease => Some(DaemonControlErrorKind::StaleLease),
-            Self::Busy => Some(DaemonControlErrorKind::Busy),
-            Self::Internal => Some(DaemonControlErrorKind::Internal),
-            Self::Transport | Self::ProtocolMismatch => None,
-        }
-    }
-}
-
-impl From<DaemonControlErrorKind> for DaemonControlError {
-    fn from(kind: DaemonControlErrorKind) -> Self {
-        match kind {
-            DaemonControlErrorKind::UnsupportedVersion => Self::UnsupportedVersion,
-            DaemonControlErrorKind::InvalidArgument => Self::InvalidArgument,
-            DaemonControlErrorKind::Unauthorized => Self::Unauthorized,
-            DaemonControlErrorKind::UnsupportedOperation => Self::UnsupportedOperation,
-            DaemonControlErrorKind::Unavailable => Self::Unavailable,
-            DaemonControlErrorKind::StaleLease => Self::StaleLease,
-            DaemonControlErrorKind::Busy => Self::Busy,
-            DaemonControlErrorKind::Internal => Self::Internal,
-        }
-    }
-}
-
-impl fmt::Display for DaemonControlError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transport => formatter.write_str("daemon control transport failed"),
-            Self::ProtocolMismatch => {
-                formatter.write_str("daemon control reply does not match the pending request")
-            }
-            other => formatter.write_str(
-                other
-                    .wire_kind()
-                    .expect("wire-bearing error kinds are handled above")
-                    .token(),
-            ),
-        }
-    }
-}
-
-impl StdError for DaemonControlError {}
-
-/// How `BeginCapturePause` is satisfied: the daemon captures keys directly
-/// for this client, or relays typed presses over the control connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CapturePauseMode {
-    Direct,
-    Relayed,
-}
-
-/// Validates a capture-pause TTL against the wire range `1..=10_000`.
-pub fn validate_capture_pause_ttl(ttl_ms: u32) -> Result<(), DaemonControlError> {
-    if (MIN_CAPTURE_PAUSE_TTL_MS..=MAX_CAPTURE_PAUSE_TTL_MS).contains(&ttl_ms) {
-        Ok(())
-    } else {
-        Err(DaemonControlError::InvalidArgument)
-    }
-}
-
-/// Host-specific optional health flags, tagged by `platform`. Every flag is
-/// omitted (never null) when unavailable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "platform", deny_unknown_fields)]
-pub enum HostHealth {
-    #[serde(rename = "linux-kde")]
-    LinuxKde {
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        effect_abi_compatible: Option<bool>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        per_output_virtual_desktops: Option<bool>,
-    },
-    #[serde(rename = "linux-gnome")]
-    LinuxGnome {
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        workspaces_only_on_primary: Option<bool>,
-    },
-    #[serde(rename = "windows")]
-    Windows {
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        game_bar_registered: Option<bool>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        gaming_home_app_enabled: Option<bool>,
-    },
-    #[serde(rename = "macos")]
-    Macos {
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        accessibility_trusted: Option<bool>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        displays_have_separate_spaces: Option<bool>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        mru_spaces: Option<bool>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        stage_manager: Option<bool>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        native_spaces_available: Option<bool>,
-    },
-}
-
-/// One health snapshot from a reachable daemon. There is deliberately no
-/// `running` field: reachability is proven by the call succeeding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct DaemonHealthSnapshot {
-    pub daemon_version: String,
-    pub active_log_level: ActiveLogLevel,
-    pub active_host_preimages: u32,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_strict"
-    )]
-    pub compositor_version: Option<String>,
-    /// Active startup workspace scope, mirroring the daemon-side
-    /// `tiler_core::workspace_scope::WorkspaceMode` tokens.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_workspace_mode",
-        serialize_with = "serialize_optional_workspace_mode"
-    )]
-    pub workspace_mode: Option<WorkspaceMode>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_strict"
-    )]
-    pub compositor_connected: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_strict"
-    )]
-    pub capture_armed: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_strict"
-    )]
-    pub host: Option<HostHealth>,
-}
-
-// Manual map-only deserialization: a derived struct visitor also accepts
-// positional sequences, which the object-per-line contract forbids for
-// every nested shape. Only `visit_map` is implemented, with duplicate and
-// unknown fields rejected.
-impl<'de> Deserialize<'de> for DaemonHealthSnapshot {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        enum Field {
-            DaemonVersion,
-            ActiveLogLevel,
-            ActiveHostPreimages,
-            CompositorVersion,
-            WorkspaceMode,
-            CompositorConnected,
-            CaptureArmed,
-            Host,
-        }
-
-        impl<'de> Deserialize<'de> for Field {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                struct FieldVisitor;
-
-                impl<'de> Visitor<'de> for FieldVisitor {
-                    type Value = Field;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("field identifier")
-                    }
-
-                    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        match value {
-                            "daemon_version" => Ok(Field::DaemonVersion),
-                            "active_log_level" => Ok(Field::ActiveLogLevel),
-                            "active_host_preimages" => Ok(Field::ActiveHostPreimages),
-                            "compositor_version" => Ok(Field::CompositorVersion),
-                            "workspace_mode" => Ok(Field::WorkspaceMode),
-                            "compositor_connected" => Ok(Field::CompositorConnected),
-                            "capture_armed" => Ok(Field::CaptureArmed),
-                            "host" => Ok(Field::Host),
-                            _ => Err(de::Error::unknown_field(
-                                value,
-                                &[
-                                    "daemon_version",
-                                    "active_log_level",
-                                    "active_host_preimages",
-                                    "compositor_version",
-                                    "workspace_mode",
-                                    "compositor_connected",
-                                    "capture_armed",
-                                    "host",
-                                ],
-                            )),
-                        }
-                    }
-
-                    fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        match std::str::from_utf8(value) {
-                            Ok(value) => self.visit_str(value),
-                            Err(_) => Err(de::Error::invalid_value(
-                                de::Unexpected::Bytes(value),
-                                &self,
-                            )),
-                        }
-                    }
-                }
-
-                deserializer.deserialize_identifier(FieldVisitor)
-            }
-        }
-
-        struct HealthVisitor;
-
-        impl<'de> Visitor<'de> for HealthVisitor {
-            type Value = DaemonHealthSnapshot;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("struct DaemonHealthSnapshot")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut daemon_version: Option<String> = None;
-                let mut active_log_level: Option<ActiveLogLevel> = None;
-                let mut active_host_preimages: Option<u32> = None;
-                let mut compositor_version: Option<Option<String>> = None;
-                let mut workspace_mode: Option<Option<WorkspaceMode>> = None;
-                let mut compositor_connected: Option<Option<bool>> = None;
-                let mut capture_armed: Option<Option<bool>> = None;
-                let mut host: Option<Option<HostHealth>> = None;
-
-                while let Some(field) = map.next_key::<Field>()? {
-                    match field {
-                        Field::DaemonVersion => {
-                            if daemon_version.is_some() {
-                                return Err(de::Error::duplicate_field("daemon_version"));
-                            }
-                            daemon_version = Some(map.next_value()?);
-                        }
-                        Field::ActiveLogLevel => {
-                            if active_log_level.is_some() {
-                                return Err(de::Error::duplicate_field("active_log_level"));
-                            }
-                            active_log_level = Some(map.next_value()?);
-                        }
-                        Field::ActiveHostPreimages => {
-                            if active_host_preimages.is_some() {
-                                return Err(de::Error::duplicate_field("active_host_preimages"));
-                            }
-                            active_host_preimages = Some(map.next_value()?);
-                        }
-                        Field::CompositorVersion => {
-                            if compositor_version.is_some() {
-                                return Err(de::Error::duplicate_field("compositor_version"));
-                            }
-                            compositor_version = Some(map.next_value::<StrictOption<String>>()?.0);
-                        }
-                        Field::WorkspaceMode => {
-                            if workspace_mode.is_some() {
-                                return Err(de::Error::duplicate_field("workspace_mode"));
-                            }
-                            workspace_mode = Some(map.next_value::<StrictWorkspaceOption>()?.0);
-                        }
-                        Field::CompositorConnected => {
-                            if compositor_connected.is_some() {
-                                return Err(de::Error::duplicate_field("compositor_connected"));
-                            }
-                            compositor_connected = Some(map.next_value::<StrictOption<bool>>()?.0);
-                        }
-                        Field::CaptureArmed => {
-                            if capture_armed.is_some() {
-                                return Err(de::Error::duplicate_field("capture_armed"));
-                            }
-                            capture_armed = Some(map.next_value::<StrictOption<bool>>()?.0);
-                        }
-                        Field::Host => {
-                            if host.is_some() {
-                                return Err(de::Error::duplicate_field("host"));
-                            }
-                            host = Some(map.next_value::<StrictOption<HostHealth>>()?.0);
-                        }
-                    }
-                }
-
-                Ok(DaemonHealthSnapshot {
-                    daemon_version: daemon_version
-                        .ok_or_else(|| de::Error::missing_field("daemon_version"))?,
-                    active_log_level: active_log_level
-                        .ok_or_else(|| de::Error::missing_field("active_log_level"))?,
-                    active_host_preimages: active_host_preimages
-                        .ok_or_else(|| de::Error::missing_field("active_host_preimages"))?,
-                    compositor_version: compositor_version.unwrap_or(None),
-                    workspace_mode: workspace_mode.unwrap_or(None),
-                    compositor_connected: compositor_connected.unwrap_or(None),
-                    capture_armed: capture_armed.unwrap_or(None),
-                    host: host.unwrap_or(None),
-                })
-            }
-        }
-
-        deserializer.deserialize_map(HealthVisitor)
-    }
-}
-
-/// The four typed modifier booleans carried by every relayed key press.
-/// Raw OS event flags never leave their transport adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct KeyModifiersV1 {
-    pub super_or_cmd: bool,
-    pub ctrl: bool,
-    pub alt_or_opt: bool,
-    pub shift: bool,
-}
-
-// Map-only deserialization, as for [`DaemonHealthSnapshot`]: a positional
-// JSON array must never decode as a modifier set.
-impl<'de> Deserialize<'de> for KeyModifiersV1 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        enum Field {
-            SuperOrCmd,
-            Ctrl,
-            AltOrOpt,
-            Shift,
-        }
-
-        impl<'de> Deserialize<'de> for Field {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                struct FieldVisitor;
-
-                impl<'de> Visitor<'de> for FieldVisitor {
-                    type Value = Field;
-
-                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("field identifier")
-                    }
-
-                    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        match value {
-                            "super_or_cmd" => Ok(Field::SuperOrCmd),
-                            "ctrl" => Ok(Field::Ctrl),
-                            "alt_or_opt" => Ok(Field::AltOrOpt),
-                            "shift" => Ok(Field::Shift),
-                            _ => Err(de::Error::unknown_field(
-                                value,
-                                &["super_or_cmd", "ctrl", "alt_or_opt", "shift"],
-                            )),
-                        }
-                    }
-
-                    fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        match std::str::from_utf8(value) {
-                            Ok(value) => self.visit_str(value),
-                            Err(_) => Err(de::Error::invalid_value(
-                                de::Unexpected::Bytes(value),
-                                &self,
-                            )),
-                        }
-                    }
-                }
-
-                deserializer.deserialize_identifier(FieldVisitor)
-            }
-        }
-
-        struct ModifiersVisitor;
-
-        impl<'de> Visitor<'de> for ModifiersVisitor {
-            type Value = KeyModifiersV1;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("struct KeyModifiersV1")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut super_or_cmd: Option<bool> = None;
-                let mut ctrl: Option<bool> = None;
-                let mut alt_or_opt: Option<bool> = None;
-                let mut shift: Option<bool> = None;
-
-                while let Some(field) = map.next_key::<Field>()? {
-                    match field {
-                        Field::SuperOrCmd => {
-                            if super_or_cmd.is_some() {
-                                return Err(de::Error::duplicate_field("super_or_cmd"));
-                            }
-                            super_or_cmd = Some(map.next_value()?);
-                        }
-                        Field::Ctrl => {
-                            if ctrl.is_some() {
-                                return Err(de::Error::duplicate_field("ctrl"));
-                            }
-                            ctrl = Some(map.next_value()?);
-                        }
-                        Field::AltOrOpt => {
-                            if alt_or_opt.is_some() {
-                                return Err(de::Error::duplicate_field("alt_or_opt"));
-                            }
-                            alt_or_opt = Some(map.next_value()?);
-                        }
-                        Field::Shift => {
-                            if shift.is_some() {
-                                return Err(de::Error::duplicate_field("shift"));
-                            }
-                            shift = Some(map.next_value()?);
-                        }
-                    }
-                }
-
-                Ok(KeyModifiersV1 {
-                    super_or_cmd: super_or_cmd
-                        .ok_or_else(|| de::Error::missing_field("super_or_cmd"))?,
-                    ctrl: ctrl.ok_or_else(|| de::Error::missing_field("ctrl"))?,
-                    alt_or_opt: alt_or_opt.ok_or_else(|| de::Error::missing_field("alt_or_opt"))?,
-                    shift: shift.ok_or_else(|| de::Error::missing_field("shift"))?,
-                })
-            }
-        }
-
-        deserializer.deserialize_map(ModifiersVisitor)
-    }
-}
-
-/// One relayed key press, tagged by `source`. `base_char` is one Unicode
-/// scalar, omitted for absent/dead keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "source", deny_unknown_fields)]
-pub enum RecordedKeyV1 {
-    #[serde(rename = "windows")]
-    Windows {
-        scan_code: u32,
-        vk_code: u32,
-        extended: bool,
-        modifiers: KeyModifiersV1,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        base_char: Option<char>,
-    },
-    #[serde(rename = "macos")]
-    Macos {
-        cg_keycode: u16,
-        modifiers: KeyModifiersV1,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_optional_strict"
-        )]
-        base_char: Option<char>,
-    },
-}
-
-/// A `recorded-key` event: one key press for one active relayed lease.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedKeyEventV1 {
-    pub lease_id: NonZeroU64,
-    pub key: RecordedKeyV1,
-}
-
-impl RecordedKeyEventV1 {
-    /// Whether this event belongs to `lease_id` on this connection.
-    #[must_use]
-    pub const fn is_for_lease(&self, lease_id: NonZeroU64) -> bool {
-        self.lease_id.get() == lease_id.get()
-    }
-}
-
-/// Unsolicited control events. Events carry no request id; the lease id is
-/// their correlation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControlEventV1 {
-    RecordedKey(RecordedKeyEventV1),
-}
-
-impl ControlEventV1 {
-    /// The lease this event is scoped to.
-    #[must_use]
-    pub const fn lease_id(&self) -> NonZeroU64 {
-        match self {
-            Self::RecordedKey(event) => event.lease_id,
-        }
-    }
-}
-
-/// Accepts an event only for the named active lease on this connection.
-pub fn validate_event_for_lease(
-    event: &ControlEventV1,
-    active_lease_id: NonZeroU64,
-) -> Result<(), DaemonControlError> {
-    if event.lease_id() == active_lease_id {
-        Ok(())
-    } else {
-        Err(DaemonControlError::ProtocolMismatch)
-    }
-}
-
-/// One logical control request (the eight operations of the v1 contract).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControlRequestV1 {
-    GetHealthSnapshot,
-    NotifySettingsChanged {
-        revision: u64,
-    },
-    BeginCapturePause {
-        client_pid: u32,
-        lease_id: NonZeroU64,
-        ttl_ms: u32,
-    },
-    RenewCapturePause {
-        lease_id: NonZeroU64,
-        ttl_ms: u32,
-    },
-    EndCapturePause {
-        lease_id: NonZeroU64,
-    },
-    SetLogLevel {
-        level: ActiveLogLevel,
-    },
-    GetSanitizedWorldSummary,
-    RestoreShortcutPreimage,
-}
-
-impl ControlRequestV1 {
-    /// Validates the fields the wire constrains (`ttl_ms` range; lease and
-    /// request ids are nonzero by construction).
-    pub fn validate(&self) -> Result<(), DaemonControlError> {
-        match self {
-            Self::BeginCapturePause { ttl_ms, .. } | Self::RenewCapturePause { ttl_ms, .. } => {
-                validate_capture_pause_ttl(*ttl_ms)
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
-/// The reply paired with one [`ControlRequestV1`] operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControlReplyV1 {
-    GetHealthSnapshot { health: DaemonHealthSnapshot },
-    NotifySettingsChanged,
-    BeginCapturePause { mode: CapturePauseMode },
-    RenewCapturePause,
-    EndCapturePause,
-    SetLogLevel { level: ActiveLogLevel },
-    GetSanitizedWorldSummary { summary: String },
-    RestoreShortcutPreimage,
-}
-
-/// Central pairing rule: a reply operation only ever answers its own
-/// request operation, so a mismatched reply cannot silently succeed.
-pub fn validate_reply_for_request(
-    request: &ControlRequestV1,
-    reply: &ControlReplyV1,
-) -> Result<(), DaemonControlError> {
-    let paired = matches!(
-        (request, reply),
-        (
-            ControlRequestV1::GetHealthSnapshot,
-            ControlReplyV1::GetHealthSnapshot { .. }
-        ) | (
-            ControlRequestV1::NotifySettingsChanged { .. },
-            ControlReplyV1::NotifySettingsChanged
-        ) | (
-            ControlRequestV1::BeginCapturePause { .. },
-            ControlReplyV1::BeginCapturePause { .. }
-        ) | (
-            ControlRequestV1::RenewCapturePause { .. },
-            ControlReplyV1::RenewCapturePause
-        ) | (
-            ControlRequestV1::EndCapturePause { .. },
-            ControlReplyV1::EndCapturePause
-        ) | (
-            ControlRequestV1::SetLogLevel { .. },
-            ControlReplyV1::SetLogLevel { .. }
-        ) | (
-            ControlRequestV1::GetSanitizedWorldSummary,
-            ControlReplyV1::GetSanitizedWorldSummary { .. }
-        ) | (
-            ControlRequestV1::RestoreShortcutPreimage,
-            ControlReplyV1::RestoreShortcutPreimage
-        )
-    );
-    if paired {
-        Ok(())
-    } else {
-        Err(DaemonControlError::ProtocolMismatch)
-    }
-}
-
-/// A request on the wire: correlation id plus the logical request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlRequestFrameV1 {
-    pub id: NonZeroU32,
-    pub request: ControlRequestV1,
-}
-
-/// A reply on the wire: correlation id echoed from its request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlReplyFrameV1 {
-    pub id: NonZeroU32,
-    pub reply: ControlReplyV1,
-}
-
-/// An error frame on the wire: correlation id echoed, one closed kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ControlErrorFrameV1 {
-    pub id: NonZeroU32,
-    pub kind: DaemonControlErrorKind,
-}
-
-/// Central correlation + pairing rule for one pending request.
-pub fn validate_reply_frame_for_request(
-    request: &ControlRequestFrameV1,
-    reply: &ControlReplyFrameV1,
-) -> Result<(), DaemonControlError> {
-    if request.id != reply.id {
-        return Err(DaemonControlError::ProtocolMismatch);
-    }
-    validate_reply_for_request(&request.request, &reply.reply)
-}
-
-/// Every decoded wire frame category.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControlFrameV1 {
-    Request(ControlRequestFrameV1),
-    Reply(ControlReplyFrameV1),
-    Error(ControlErrorFrameV1),
-    Event(ControlEventV1),
-}
-
-/// Shared control client over the eight logical operations.
-///
-/// Implementations are transport adapters: Linux maps onto the named
-/// `Planner1` D-Bus methods (where `notify_settings_changed` reports
-/// [`DaemonControlError::UnsupportedOperation`] and recorded keys are
-/// delivered directly, never relayed); Windows/macOS speak the JSON-lines
-/// codec in this module. Relayed recorded-key events arrive out of band
-/// from these request/reply calls and are correlated by
-/// [`validate_event_for_lease`].
-pub trait DaemonControlClient: Send + Sync {
-    fn get_health_snapshot(&self) -> Result<DaemonHealthSnapshot, DaemonControlError>;
-    fn notify_settings_changed(&self, revision: u64) -> Result<(), DaemonControlError>;
-    fn begin_capture_pause(
-        &self,
-        client_pid: u32,
-        lease_id: NonZeroU64,
-        ttl_ms: u32,
-    ) -> Result<CapturePauseMode, DaemonControlError>;
-    fn renew_capture_pause(
-        &self,
-        lease_id: NonZeroU64,
-        ttl_ms: u32,
-    ) -> Result<(), DaemonControlError>;
-    fn end_capture_pause(&self, lease_id: NonZeroU64) -> Result<(), DaemonControlError>;
-    fn set_log_level(&self, level: ActiveLogLevel) -> Result<ActiveLogLevel, DaemonControlError>;
-    /// The same v1 sanitized JSON text the Linux D-Bus method returns.
-    fn get_sanitized_world_summary(&self) -> Result<String, DaemonControlError>;
-    /// GNOME only; preserving later user edits is not an error.
-    fn restore_shortcut_preimage(&self) -> Result<(), DaemonControlError>;
-}
-
-/// Why one raw line could not be decoded. `InvalidArgument` carries the
-/// trusted nonzero request id whenever a valid, unambiguous v1 envelope
-/// was readable, so an adapter echoes it directly in its error reply with
-/// no second parse (`None` for events, which have no request id).
-/// `UnsupportedVersion` likewise carries the echoed id when readable.
-/// `Close` means the envelope itself is unreadable, ambiguous, oversized,
-/// unterminated, or not a JSON object; the connection closes with no reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlDecodeError {
-    InvalidArgument(Option<NonZeroU32>),
-    UnsupportedVersion(Option<NonZeroU32>),
-    Close,
-}
-
-impl ControlDecodeError {
-    /// The trusted echoed id, when the failure carries one.
-    #[must_use]
-    pub const fn echoed_id(self) -> Option<NonZeroU32> {
-        match self {
-            Self::InvalidArgument(id) | Self::UnsupportedVersion(id) => id,
-            Self::Close => None,
-        }
-    }
-}
-
-impl From<ControlDecodeError> for DaemonControlError {
-    fn from(error: ControlDecodeError) -> Self {
-        match error {
-            ControlDecodeError::InvalidArgument(_) => Self::InvalidArgument,
-            ControlDecodeError::UnsupportedVersion(_) => Self::UnsupportedVersion,
-            ControlDecodeError::Close => Self::Transport,
-        }
-    }
-}
-
-impl fmt::Display for ControlDecodeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidArgument(_) => formatter.write_str("invalid-argument"),
-            Self::UnsupportedVersion(_) => formatter.write_str("unsupported-version"),
-            Self::Close => formatter.write_str("close control connection without a reply"),
-        }
-    }
-}
-
-impl StdError for ControlDecodeError {}
+use super::*;
 
 // ---------------------------------------------------------------------------
 // Wire shapes: one strict internally tagged enum per frame kind. Fields are
@@ -1048,7 +11,7 @@ impl StdError for ControlDecodeError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "kebab-case", deny_unknown_fields)]
-enum RequestWireV1 {
+pub(super) enum RequestWireV1 {
     GetHealthSnapshot {
         version: u32,
         id: u64,
@@ -1096,7 +59,7 @@ enum RequestWireV1 {
 /// so a world summary is never cloned onto the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "kebab-case", deny_unknown_fields)]
-enum ReplyWireV1<H, S> {
+pub(super) enum ReplyWireV1<H, S> {
     GetHealthSnapshot {
         version: u32,
         id: u64,
@@ -1137,7 +100,7 @@ enum ReplyWireV1<H, S> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "error", deny_unknown_fields)]
-enum ErrorWireV1 {
+pub(super) enum ErrorWireV1 {
     #[serde(rename = "unsupported-version")]
     UnsupportedVersion { version: u32, id: u64 },
     #[serde(rename = "invalid-argument")]
@@ -1159,7 +122,7 @@ enum ErrorWireV1 {
 /// Generic over the key so encoding borrows it instead of cloning it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", deny_unknown_fields)]
-enum EventWireV1<K> {
+pub(super) enum EventWireV1<K> {
     #[serde(rename = "recorded-key")]
     RecordedKey { version: u32, lease_id: u64, key: K },
 }
@@ -1169,7 +132,7 @@ enum EventWireV1<K> {
 /// already failed. Duplicate `version`/`id` still fail, because the derive
 /// sees each known key twice.
 #[derive(Debug, Deserialize)]
-struct FrameEnvelopeWire {
+pub(super) struct FrameEnvelopeWire {
     version: u64,
     id: u64,
 }
@@ -1178,7 +141,7 @@ struct FrameEnvelopeWire {
 /// signal (duplicate `version`/`lease_id` fails the parse).
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
-struct EventEnvelopeWire {
+pub(super) struct EventEnvelopeWire {
     version: u64,
     lease_id: u64,
 }
@@ -1187,7 +150,7 @@ struct EventEnvelopeWire {
 /// no LF may appear inside the payload, the payload is at most
 /// [`MAX_CONTROL_LINE_BYTES`], valid UTF-8, and a JSON object — a positional
 /// array never decodes as a frame.
-fn line_text(line: &[u8]) -> Result<&str, ControlDecodeError> {
+pub(super) fn line_text(line: &[u8]) -> Result<&str, ControlDecodeError> {
     let Some(payload) = line.strip_suffix(b"\n") else {
         return Err(ControlDecodeError::Close);
     };
@@ -1207,7 +170,7 @@ fn line_text(line: &[u8]) -> Result<&str, ControlDecodeError> {
 /// `Ok` only for a v1 frame with a valid nonzero u32 id. An unsupported
 /// version with a readable id is `UnsupportedVersion`; an invalid id (or an
 /// unsupported version without a readable id) is `Close`.
-fn classify_envelope(version: u64, id: u64) -> Result<NonZeroU32, ControlDecodeError> {
+pub(super) fn classify_envelope(version: u64, id: u64) -> Result<NonZeroU32, ControlDecodeError> {
     let valid_id = u32::try_from(id).ok().and_then(NonZeroU32::new);
     if version != u64::from(CONTROL_PROTOCOL_VERSION) {
         return Err(match valid_id {
@@ -1218,7 +181,7 @@ fn classify_envelope(version: u64, id: u64) -> Result<NonZeroU32, ControlDecodeE
     valid_id.ok_or(ControlDecodeError::Close)
 }
 
-fn fallback_envelope_error(text: &str) -> ControlDecodeError {
+pub(super) fn fallback_envelope_error(text: &str) -> ControlDecodeError {
     match serde_json::from_str::<FrameEnvelopeWire>(text) {
         Ok(envelope) => match classify_envelope(envelope.version, envelope.id) {
             Ok(id) => ControlDecodeError::InvalidArgument(Some(id)),
@@ -1228,7 +191,7 @@ fn fallback_envelope_error(text: &str) -> ControlDecodeError {
     }
 }
 
-fn fallback_event_envelope_error(text: &str) -> ControlDecodeError {
+pub(super) fn fallback_event_envelope_error(text: &str) -> ControlDecodeError {
     match serde_json::from_str::<EventEnvelopeWire>(text) {
         Ok(envelope) => {
             if envelope.version != u64::from(CONTROL_PROTOCOL_VERSION) {
@@ -1241,11 +204,14 @@ fn fallback_event_envelope_error(text: &str) -> ControlDecodeError {
     }
 }
 
-fn nonzero_lease(id: NonZeroU32, lease_id: u64) -> Result<NonZeroU64, ControlDecodeError> {
+pub(super) fn nonzero_lease(
+    id: NonZeroU32,
+    lease_id: u64,
+) -> Result<NonZeroU64, ControlDecodeError> {
     NonZeroU64::new(lease_id).ok_or(ControlDecodeError::InvalidArgument(Some(id)))
 }
 
-fn checked_ttl(id: NonZeroU32, ttl_ms: u32) -> Result<u32, ControlDecodeError> {
+pub(super) fn checked_ttl(id: NonZeroU32, ttl_ms: u32) -> Result<u32, ControlDecodeError> {
     validate_capture_pause_ttl(ttl_ms)
         .map(|()| ttl_ms)
         .map_err(|_| ControlDecodeError::InvalidArgument(Some(id)))
@@ -1254,7 +220,7 @@ fn checked_ttl(id: NonZeroU32, ttl_ms: u32) -> Result<u32, ControlDecodeError> {
 /// Encodes a wire shape as one LF-terminated line. An encoded frame over
 /// the line limit (in practice only an oversized world summary or health
 /// value) is `unavailable`, never a partial frame.
-fn encode_wire_line<T>(wire: &T) -> Result<String, DaemonControlError>
+pub(super) fn encode_wire_line<T>(wire: &T) -> Result<String, DaemonControlError>
 where
     T: Serialize,
 {
@@ -1605,7 +571,7 @@ pub fn decode_event_line(line: &[u8]) -> Result<ControlEventV1, ControlDecodeErr
 
 /// Frame categories, for dispatching one line to its single typed parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
+pub(super) enum FrameKind {
     Request,
     Reply,
     Error,
@@ -1618,7 +584,7 @@ enum FrameKind {
 /// scan finds no tag, or names the wrong kind, the sequential typed attempts
 /// in [`decode_frame_line`] rescue the line; on the normal path it makes a
 /// good payload parse exactly once, in its own kind.
-fn top_level_frame_kind(text: &str) -> Option<FrameKind> {
+pub(super) fn top_level_frame_kind(text: &str) -> Option<FrameKind> {
     let bytes = text.as_bytes();
     let mut depth: i32 = 0;
     let mut in_string = false;
@@ -1724,47 +690,7 @@ pub fn decode_frame_line(line: &[u8]) -> Result<ControlFrameV1, ControlDecodeErr
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn nz32(value: u32) -> NonZeroU32 {
-        NonZeroU32::new(value).expect("test id is nonzero")
-    }
-
-    fn nz64(value: u64) -> NonZeroU64 {
-        NonZeroU64::new(value).expect("test lease is nonzero")
-    }
-
-    fn terminated(golden: &str) -> Vec<u8> {
-        format!("{golden}\n").into_bytes()
-    }
-
-    fn invalid(id: u32) -> ControlDecodeError {
-        ControlDecodeError::InvalidArgument(Some(nz32(id)))
-    }
-
-    fn modifiers() -> KeyModifiersV1 {
-        KeyModifiersV1 {
-            super_or_cmd: true,
-            ctrl: false,
-            alt_or_opt: false,
-            shift: false,
-        }
-    }
-
-    fn sample_health() -> DaemonHealthSnapshot {
-        DaemonHealthSnapshot {
-            daemon_version: "0.1.0".to_string(),
-            active_log_level: ActiveLogLevel::Info,
-            active_host_preimages: 2,
-            compositor_version: Some("6.0".to_string()),
-            workspace_mode: Some(WorkspaceMode::Shared),
-            compositor_connected: Some(true),
-            capture_armed: Some(false),
-            host: Some(HostHealth::Windows {
-                game_bar_registered: Some(true),
-                gaming_home_app_enabled: None,
-            }),
-        }
-    }
+    use crate::daemon_control::test_support::*;
 
     #[test]
     fn golden_request_each_operation() {
@@ -2021,127 +947,6 @@ mod tests {
             "absent base_char is omitted"
         );
         assert_eq!(decode_event_line(&terminated(golden)), Ok(event));
-    }
-
-    #[test]
-    fn health_omits_absent_optionals_and_host_platforms_round_trip() {
-        let minimal = DaemonHealthSnapshot {
-            daemon_version: "0.1.0".to_string(),
-            active_log_level: ActiveLogLevel::Debug,
-            active_host_preimages: 0,
-            compositor_version: None,
-            workspace_mode: None,
-            compositor_connected: None,
-            capture_armed: None,
-            host: None,
-        };
-        let text = serde_json::to_string(&minimal).expect("serialize health");
-        assert_eq!(
-            text,
-            r#"{"daemon_version":"0.1.0","active_log_level":"debug","active_host_preimages":0}"#
-        );
-        assert!(!text.contains("running"));
-        assert_eq!(
-            serde_json::from_str::<DaemonHealthSnapshot>(&text).expect("health round trip"),
-            minimal
-        );
-
-        for (host, token) in [
-            (
-                HostHealth::LinuxKde {
-                    effect_abi_compatible: Some(true),
-                    per_output_virtual_desktops: None,
-                },
-                "linux-kde",
-            ),
-            (
-                HostHealth::LinuxGnome {
-                    workspaces_only_on_primary: Some(false),
-                },
-                "linux-gnome",
-            ),
-            (
-                HostHealth::Windows {
-                    game_bar_registered: None,
-                    gaming_home_app_enabled: Some(false),
-                },
-                "windows",
-            ),
-            (
-                HostHealth::Macos {
-                    accessibility_trusted: Some(true),
-                    displays_have_separate_spaces: None,
-                    mru_spaces: Some(true),
-                    stage_manager: None,
-                    native_spaces_available: Some(false),
-                },
-                "macos",
-            ),
-        ] {
-            let mut health = minimal.clone();
-            health.host = Some(host);
-            let text = serde_json::to_string(&health).expect("serialize host health");
-            assert!(
-                text.contains(&format!(r#""platform":"{token}""#)),
-                "platform token in {text}"
-            );
-            assert_eq!(
-                serde_json::from_str::<DaemonHealthSnapshot>(&text)
-                    .expect("host health round trip"),
-                health
-            );
-        }
-
-        for (mode, token) in [
-            (WorkspaceMode::PerOutputLocal, "per-output-local"),
-            (WorkspaceMode::GlobalUnique, "global-unique"),
-            (WorkspaceMode::Shared, "shared"),
-        ] {
-            let mut health = minimal.clone();
-            health.workspace_mode = Some(mode);
-            let text = serde_json::to_string(&health).expect("serialize workspace mode");
-            assert!(text.contains(&format!(r#""workspace_mode":"{token}""#)));
-            assert_eq!(
-                serde_json::from_str::<DaemonHealthSnapshot>(&text)
-                    .expect("workspace mode round trip"),
-                health
-            );
-        }
-    }
-
-    #[test]
-    fn health_rejects_unknown_null_and_unknown_workspace_mode() {
-        assert!(
-            serde_json::from_str::<DaemonHealthSnapshot>(
-                r#"{"daemon_version":"0.1.0","active_log_level":"info","active_host_preimages":0,"running":true}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<DaemonHealthSnapshot>(
-                r#"{"daemon_version":"0.1.0","active_log_level":"info","active_host_preimages":0,"compositor_version":null}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<DaemonHealthSnapshot>(
-                r#"{"daemon_version":"0.1.0","active_log_level":"info","active_host_preimages":0,"workspace_mode":"host-owned"}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<DaemonHealthSnapshot>(
-                r#"{"daemon_version":"0.1.0","active_log_level":"trace","active_host_preimages":0}"#
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_str::<DaemonHealthSnapshot>(
-                r#"{"daemon_version":"0.1.0","active_log_level":"info","active_host_preimages":0,"host":{"platform":"windows","game_bar_registered":true,"surprise":true}}"#
-            )
-            .is_err(),
-            "unknown host fields are rejected"
-        );
     }
 
     #[test]
@@ -2548,65 +1353,6 @@ mod tests {
                     summary: summary.to_string(),
                 },
             }))
-        );
-    }
-
-    #[test]
-    fn trait_is_usable_as_dyn_client() {
-        struct Stub;
-        impl DaemonControlClient for Stub {
-            fn get_health_snapshot(&self) -> Result<DaemonHealthSnapshot, DaemonControlError> {
-                Ok(sample_health())
-            }
-            fn notify_settings_changed(&self, _revision: u64) -> Result<(), DaemonControlError> {
-                Err(DaemonControlError::UnsupportedOperation)
-            }
-            fn begin_capture_pause(
-                &self,
-                _client_pid: u32,
-                _lease_id: NonZeroU64,
-                ttl_ms: u32,
-            ) -> Result<CapturePauseMode, DaemonControlError> {
-                validate_capture_pause_ttl(ttl_ms)?;
-                Ok(CapturePauseMode::Relayed)
-            }
-            fn renew_capture_pause(
-                &self,
-                _lease_id: NonZeroU64,
-                ttl_ms: u32,
-            ) -> Result<(), DaemonControlError> {
-                validate_capture_pause_ttl(ttl_ms)
-            }
-            fn end_capture_pause(&self, _lease_id: NonZeroU64) -> Result<(), DaemonControlError> {
-                Ok(())
-            }
-            fn set_log_level(
-                &self,
-                level: ActiveLogLevel,
-            ) -> Result<ActiveLogLevel, DaemonControlError> {
-                Ok(level)
-            }
-            fn get_sanitized_world_summary(&self) -> Result<String, DaemonControlError> {
-                Ok("{}".to_string())
-            }
-            fn restore_shortcut_preimage(&self) -> Result<(), DaemonControlError> {
-                Err(DaemonControlError::UnsupportedOperation)
-            }
-        }
-        let client: Box<dyn DaemonControlClient> = Box::new(Stub);
-        assert_eq!(
-            client
-                .begin_capture_pause(1, nz64(7), 5_000)
-                .expect("stub begin"),
-            CapturePauseMode::Relayed
-        );
-        assert_eq!(
-            client.begin_capture_pause(1, nz64(7), 0),
-            Err(DaemonControlError::InvalidArgument)
-        );
-        assert_eq!(
-            client.notify_settings_changed(1),
-            Err(DaemonControlError::UnsupportedOperation)
         );
     }
 }
