@@ -1434,7 +1434,8 @@ USED BY:
   Authors: Stjepan Glavina <stjepang@gmail.com>, Contributors to futures-rs
   Repository: https://github.com/smol-rs/atomic-waker
 
-- blocking 1.7.0 (declared: Apache-2.0 OR MIT)
+- blocking 1.6.2 (declared: Apache-2.0 OR MIT)
+  Authors: Stjepan Glavina <stjepang@gmail.com>
   Repository: https://github.com/smol-rs/blocking
 
 - concurrent-queue 2.5.0 (declared: Apache-2.0 OR MIT)
