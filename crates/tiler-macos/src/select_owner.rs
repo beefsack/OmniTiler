@@ -930,6 +930,23 @@ impl SelectController {
         ready
     }
 
+    /// Whether any retained creation receipt still waits for a fresh-row
+    /// observe (main-loop conditional-recovery reason: the owner pokes
+    /// only at terminal stage, never when a receipt completes, so a
+    /// retained receipt needs the armed cadence to retry the observe).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_pending_creation_receipts(&self) -> bool {
+        let Some(thread) = self.thread.as_ref() else {
+            return false;
+        };
+        !thread
+            .handoff
+            .pending_creations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     /// Empty controller (no thread, no inflight).
     #[must_use]
     pub fn new() -> Self {

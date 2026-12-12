@@ -1310,6 +1310,17 @@ impl SendEffectHandoff {
         )
     }
 
+    /// Whether any retained trailing creation receipt still waits for a
+    /// fresh-row observe (main-loop conditional-recovery reason, same
+    /// seam as the select lane).
+    pub(crate) fn has_pending_creations(&self) -> bool {
+        !self
+            .pending_creations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty()
+    }
+
     /// Pending trailing creation receipt count (test plumbing only).
     #[cfg(test)]
     pub(crate) fn pending_creation_count(&self) -> usize {

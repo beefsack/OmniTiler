@@ -1235,3 +1235,60 @@ fn session_release_action_never_enables_under_inactive_hint() {
         SessionReleaseAction::StayHeld
     );
 }
+
+#[test]
+fn subscribed_quiet_fallback_deadline_is_next_grid_tick_after_saved_now() {
+    use std::time::{Duration, Instant};
+
+    use crate::host_recovery_grid::HostRecoveryGrid;
+
+    // Production scheduling arithmetic for the subscribed quiet lane,
+    // exercised through the helper `TapTileSource::next` calls with the
+    // `now` saved heading into the Secure-Input/enable readback.
+    // Phase-independent: every expectation is relative to a tick this
+    // helper itself produced, so no assumption about where the process
+    // origin landed is baked in.
+    let grid = HostRecoveryGrid::process(Instant::now());
+    let now = Instant::now();
+    let next = subscribed_fallback_deadline(grid, now);
+    // First tick strictly after the saved `now`, within the 1 s bound:
+    // never immediate (no busy-loop) and never extended past the bound.
+    assert!(next > now, "deadline must not re-fire immediately");
+    assert!(
+        next <= now + HOST_EVENT_FALLBACK,
+        "deadline must stay within the fallback bound"
+    );
+    // Jittered turns (events landing at any sub-second phase between
+    // ticks) all schedule the same upcoming tick; real events returning
+    // through the loop never move the stored deadline, and a turn that
+    // wakes at any phase still lands on it.
+    for jitter_ms in [0_u64, 1, 250, 999] {
+        // A turn saved `jitter_ms` after the PREVIOUS tick (events wake
+        // the loop at arbitrary sub-second phases) schedules `next`.
+        let turn_now = next - HOST_EVENT_FALLBACK + Duration::from_millis(jitter_ms);
+        assert_eq!(
+            subscribed_fallback_deadline(grid, turn_now),
+            next,
+            "jitter {jitter_ms}ms past a tick schedules the upcoming tick"
+        );
+        // And a turn saved `jitter_ms` after `next` itself schedules
+        // the tick after that — the phase never shifts the grid.
+        assert_eq!(
+            subscribed_fallback_deadline(grid, next + Duration::from_millis(jitter_ms)),
+            next + HOST_EVENT_FALLBACK,
+            "jitter {jitter_ms}ms past the tick schedules the following tick"
+        );
+    }
+    // Exact boundary: scheduling FROM a tick yields the FOLLOWING tick,
+    // exactly one interval later — never the tick itself.
+    assert_eq!(
+        subscribed_fallback_deadline(grid, next),
+        next + HOST_EVENT_FALLBACK
+    );
+    // Late turn: waking 3.2s past a tick skips the missed ticks and
+    // owes exactly one firing at the upcoming tick (no catch-up burst).
+    assert_eq!(
+        subscribed_fallback_deadline(grid, next + Duration::from_millis(3_200)),
+        next + Duration::from_secs(4)
+    );
+}

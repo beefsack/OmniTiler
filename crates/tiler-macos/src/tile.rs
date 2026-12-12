@@ -845,6 +845,7 @@ mod native {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use crate::host_recovery_grid::{HOST_EVENT_FALLBACK, HostRecoveryGrid};
     use crate::input_policy::effective_bindings;
     use crate::native_input::{OffTileFactory, TapTileFactory, interception_gate};
     use crate::native_tile_backend::{IdentityRefusalTally, ScopedAxFactory};
@@ -854,10 +855,11 @@ mod native {
     use crate::runtime_backend::InputSourceFactory;
     use crate::topology::{TopologyPoll, TopologySnapshot, build_snapshot};
 
-    /// Main controller recovery backstop for Secure Input, delayed
-    /// topology/creation receipts, border publication and indicator
-    /// toggles. Input refusal and exact-run stop have their own wakes.
-    const PERIODIC: Duration = Duration::from_secs(1);
+    // Conditional recovery (1 s grid tick) + discovery (5 s max-delay on
+    // the same grid): see `RecoveryCadence`/`DiscoverySchedule` below and
+    // the reasons on `RecoveryReasons`. Signed defaults enable both
+    // presentation consumers, so the default product keeps recovery
+    // armed; it disarms only with both off and no other reason holding.
     /// Gate-held backstop: a held iteration parks event-driven on the
     /// wake (session/foreground notifications return it immediately via
     /// the mark-before-signal generation protocol) and rechecks at most
@@ -2596,7 +2598,7 @@ mod native {
     /// testable): enabled runs re-join only on publisher dirt with the
     /// throttle satisfied. The caller peeks (never takes) here - the take
     /// happens only on a joining tick, so a throttled burst never loses
-    /// its wakeup (the 250 ms cadence stays the backstop regardless).
+    /// its wakeup (the conditional recovery cadence stays the backstop).
     fn border_fast_due(enabled: bool, dirty: bool, elapsed: Duration) -> bool {
         enabled && dirty && elapsed >= BORDER_FAST_MIN
     }
@@ -2638,58 +2640,96 @@ mod native {
         }
     }
 
-    /// Absolute periodic deadline: fires once per [`PERIODIC`] from its
-    /// scheduled instant. Event-driven bodies never reset it (only a
-    /// periodic firing advances it, by whole periods from the scheduled
-    /// deadline, so a long stall coalesces into one firing), which is
-    /// what event-first scheduling buys: bursts of topology/claim/settle
-    /// work cannot starve the periodic recovery checks behind a perpetually-reset
-    /// clock.
-    #[derive(Debug, Clone, Copy)]
-    struct PeriodicSchedule {
-        next: Instant,
+    /// Genuine reasons to arm conditional recovery (pure, testable):
+    /// - `receipts`: a creation receipt is retained awaiting a fresh-row
+    ///   observe (owners poke only at terminal stage, never on receipt
+    ///   completion).
+    /// - `effects_inflight`: an effect is unpolled; Secure Input onset
+    ///   has no poke and cancelling an inflight selection is body-side.
+    /// - `presentation_consumer`: border enabled (default on) or the
+    ///   indicator armed (default `All`); border publishes and
+    ///   indicator revision/accent/observation moves evidence no poke,
+    ///   so their 1 s bounds need this polling cadence.
+    /// - `topology_unavailable`: no good snapshot/display slot; the next
+    ///   good read recovers without a notification.
+    ///
+    /// Gate-held stashes survive unconsumed and re-enter via the event
+    /// gate; a firing consumed by a held body re-arms on the same tick
+    /// at the next loop top. Evaluation is in-memory only.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct RecoveryReasons {
+        receipts: bool,
+        effects_inflight: bool,
+        presentation_consumer: bool,
+        topology_unavailable: bool,
     }
 
-    impl PeriodicSchedule {
-        fn new(now: Instant) -> Self {
-            Self { next: now }
+    fn recovery_pending(reasons: RecoveryReasons) -> bool {
+        reasons.receipts
+            || reasons.effects_inflight
+            || reasons.presentation_consumer
+            || reasons.topology_unavailable
+    }
+
+    /// Conditional recovery on the shared process grid: armed only while
+    /// [`recovery_pending`] holds. Fresh arm and due firing both take
+    /// `grid.at_or_before(now + HOST_EVENT_FALLBACK)` (the next tick,
+    /// ≤1 s away, never extending the bound); arming while armed is a
+    /// no-op, so event bodies preserve the deadline. Quiescent loops
+    /// disarm; a late firing computes from the actual wake instant, so
+    /// missed ticks coalesce into one firing with no catch-up burst.
+    #[derive(Debug, Clone, Copy)]
+    struct RecoveryCadence {
+        grid: HostRecoveryGrid,
+        next: Option<Instant>,
+    }
+
+    impl RecoveryCadence {
+        fn new(grid: HostRecoveryGrid) -> Self {
+            Self { grid, next: None }
         }
 
         fn due(&self, now: Instant) -> bool {
-            now >= self.next
+            self.next.is_some_and(|next| now >= next)
         }
 
-        fn deadline(&self) -> Instant {
+        fn deadline(&self) -> Option<Instant> {
             self.next
         }
 
-        /// Advance past `now` by whole periods from the scheduled
-        /// deadline (missed periods coalesce into this one firing).
-        fn fire(&mut self, now: Instant) {
-            if now < self.next {
-                return;
+        fn arm(&mut self, now: Instant) {
+            if self.next.is_none() {
+                self.next = Some(self.grid.at_or_before(now + HOST_EVENT_FALLBACK));
             }
-            let missed = u32::try_from((now - self.next).as_millis() / PERIODIC.as_millis())
-                .unwrap_or(u32::MAX);
-            self.next += PERIODIC * missed.saturating_add(1);
+        }
+
+        fn disarm(&mut self) {
+            self.next = None;
+        }
+
+        fn fire(&mut self, now: Instant) {
+            if self.due(now) {
+                self.next = Some(self.grid.at_or_before(now + HOST_EVENT_FALLBACK));
+            }
         }
     }
 
-    /// Discovery deadline: launch/terminate notifications run a pass on
-    /// the event; [`DISCOVERY_BACKSTOP`] bounds a missed notification; a
-    /// refused launch grant retries promptly at
-    /// [`DISCOVERY_RETRY_INTERVAL`], bounded by [`DISCOVERY_MAX_RETRIES`]
-    /// per chain (an event or backstop pass re-arms the retry budget).
+    /// Discovery deadline on the shared grid: notifications run a pass on
+    /// the event; the backstop is the latest grid tick at or before
+    /// `now + DISCOVERY_BACKSTOP` (≤5 s, never extended); startup is
+    /// immediate. Refused-launch retries are unchanged (250 ms, bounded).
     #[derive(Debug, Clone, Copy)]
     struct DiscoverySchedule {
+        grid: HostRecoveryGrid,
         next: Instant,
         retries_left: u32,
         retry_pending: bool,
     }
 
     impl DiscoverySchedule {
-        fn new(now: Instant) -> Self {
+        fn new(grid: HostRecoveryGrid, now: Instant) -> Self {
             Self {
+                grid,
                 next: now,
                 retries_left: DISCOVERY_MAX_RETRIES,
                 retry_pending: false,
@@ -2718,7 +2758,7 @@ mod native {
                 self.retries_left = DISCOVERY_MAX_RETRIES;
             }
             self.retry_pending = false;
-            self.next = now + DISCOVERY_BACKSTOP;
+            self.next = self.grid.at_or_before(now + DISCOVERY_BACKSTOP);
         }
 
         /// Record a refused launch in the pass that just ran: schedule
@@ -2734,14 +2774,15 @@ mod native {
     }
 
     /// Main-loop body gate over explicit inputs (pure, testable): the
-    /// absolute [`PERIODIC`] deadline is the idle backstop, but a pending
+    /// conditional [`RecoveryCadence`] deadline (armed only while
+    /// [`recovery_pending`] holds) is the recovery backstop, but a pending
     /// display/Space notification, a staged effect completion, a
     /// published engine claim, a session/foreground notification turn, a
-    /// discovery wake, or a polled indicator click (each stashed before
-    /// the gate, so a take never loses it) runs the body early —
+    /// discovery wake, or a polled indicator click (each stashed
+    /// before the gate, so a take never loses it) runs the body early —
     /// topology, the send/select completion polls, and the claim drain
-    /// settle on the event instead of the next periodic tick. An early
-    /// event run never moves the periodic deadline.
+    /// settle on the event instead of the next recovery tick. An early
+    /// event run never moves the armed recovery deadline.
     ///
     /// Scheduling truth: the settle/claim/notification flags are plain
     /// takes checked every iteration, and the idle park behind this gate
@@ -2750,8 +2791,8 @@ mod native {
     /// sources keep servicing). No pump quantum stands between an event
     /// and its reconcile — a claim stored, a completion staged, or a
     /// notification delivered wakes the park directly.
-    fn body_due(periodic_due: bool, event_pending: bool) -> bool {
-        periodic_due || event_pending
+    fn body_due(recovery_due: bool, event_pending: bool) -> bool {
+        recovery_due || event_pending
     }
 
     /// Whether a terminal effect settlement requests one whole-owner
@@ -3428,10 +3469,11 @@ mod native {
         } else {
             Some(Instant::now() + Duration::from_secs(request.seconds))
         };
-        // Absolute periodic deadline + discovery deadline (see the
-        // schedule types): event bodies never reset the periodic clock.
-        let mut periodic = PeriodicSchedule::new(Instant::now());
-        let mut discovery_schedule = DiscoverySchedule::new(Instant::now());
+        // Shared process grid, created once for recovery + discovery
+        // (event bodies never reset the armed recovery deadline).
+        let grid = HostRecoveryGrid::process(Instant::now());
+        let mut recovery = RecoveryCadence::new(grid);
+        let mut discovery_schedule = DiscoverySchedule::new(grid, Instant::now());
         // Discovery stays pending while a host gate prevents admission.
         let mut discovery_pending = false;
         // Indicator clicks polled off the channel at the loop top (the
@@ -3631,9 +3673,28 @@ mod native {
                     &handle,
                 );
             }
-            let periodic_due = periodic.due(now);
+            // Conditional recovery arming at the loop top, in-memory
+            // only. Receipt mutex probes short-circuit when a cheaper
+            // reason already arms the cadence.
+            let presentation_consumer = request.border.enabled || indicator.armed();
+            let effects_inflight = select_controller.is_busy() || send_controller.is_busy();
+            let reasons = RecoveryReasons {
+                receipts: !presentation_consumer
+                    && !effects_inflight
+                    && (select_controller.has_pending_creation_receipts()
+                        || send_controller.has_pending_creation_receipts()),
+                effects_inflight,
+                presentation_consumer,
+                topology_unavailable: last_snapshot.is_none() || !handle.has_display_inputs(),
+            };
+            if recovery_pending(reasons) {
+                recovery.arm(now);
+            } else {
+                recovery.disarm();
+            }
+            let recovery_due = recovery.due(now);
             if body_due(
-                periodic_due,
+                recovery_due,
                 display_pending
                     || display_refresh.due(now)
                     || effects_pending
@@ -3643,10 +3704,8 @@ mod native {
                     || discovery_schedule.due(now)
                     || indicator_clicks_pending,
             ) {
-                if periodic_due {
-                    // Absolute clock: advance from the scheduled deadline,
-                    // never from this (possibly event-late) body.
-                    periodic.fire(now);
+                if recovery_due {
+                    recovery.fire(now);
                 }
             } else {
                 // Idle: park in the host runloop until a publisher signals
@@ -3659,11 +3718,15 @@ mod native {
                 // main-loop sources (display/Space notifications, app
                 // events, controller notifications) keep servicing while
                 // parked.
-                let mut park_deadline = periodic.deadline();
+                // Nearest live deadline wins: discovery backstop, armed
+                // recovery tick, display-refresh edge, finite-run limit.
+                let mut park_deadline = discovery_schedule.deadline();
+                if let Some(next) = recovery.deadline() {
+                    park_deadline = park_deadline.min(next);
+                }
                 if let Some(next) = display_refresh.next {
                     park_deadline = park_deadline.min(next);
                 }
-                park_deadline = park_deadline.min(discovery_schedule.deadline());
                 if let Some(limit) = deadline {
                     park_deadline = park_deadline.min(limit);
                 }
@@ -5378,46 +5441,108 @@ mod native {
         }
 
         #[test]
-        fn body_gate_runs_on_event_or_periodic_never_on_a_quantum() {
-            // No event and no periodic deadline: the body stays parked —
-            // there is no 250 ms quantum anywhere in the new schedule.
+        fn body_gate_runs_on_event_or_recovery_never_on_a_quantum() {
+            // No event and no armed recovery deadline: the body stays
+            // parked — there is no quantum anywhere in the schedule.
             assert!(!body_due(false, false));
             // Any stashed event arm (display, settle, claim, session
-            // turn, discovery wake, indicator click) runs the body early.
+            // turn, discovery wake, indicator click) runs it early.
             assert!(body_due(false, true));
-            // The absolute periodic deadline alone also runs it.
+            // The armed recovery deadline alone also runs it.
             assert!(body_due(true, false));
             assert!(body_due(true, true));
         }
 
         #[test]
-        fn periodic_schedule_is_absolute_and_event_bodies_never_reset_it() {
-            // The periodic clock advances only on a periodic firing, by
-            // whole periods from the scheduled deadline: event-driven
-            // bodies in between leave the deadline untouched, so bursts
-            // cannot starve the periodic-only checks (stop file, tap
-            // refusal, secure input, receipt lag), and a long stall
-            // coalesces into one firing instead of a catch-up burst.
-            let start = Instant::now();
-            let mut periodic = PeriodicSchedule::new(start);
-            assert!(periodic.due(start));
-            periodic.fire(start);
-            assert_eq!(periodic.deadline(), start + PERIODIC);
-            // An event body before the deadline: not due, and firing is
-            // a no-op without the periodic gate — deadline unchanged.
-            let event_at = start + Duration::from_millis(400);
-            assert!(!periodic.due(event_at));
-            periodic.fire(event_at);
-            assert_eq!(periodic.deadline(), start + PERIODIC);
-            // The periodic firing at the deadline advances one period.
-            let at = start + PERIODIC;
-            assert!(periodic.due(at));
-            periodic.fire(at);
-            assert_eq!(periodic.deadline(), start + PERIODIC * 2);
-            // A stall to +5.5 periods coalesces into the +6s deadline.
-            let late = start + PERIODIC * 5 + Duration::from_millis(500);
-            periodic.fire(late);
-            assert_eq!(periodic.deadline(), start + PERIODIC * 6);
+        fn recovery_pending_only_arms_on_genuine_reasons() {
+            // Quiescent: no reason, no arm (the idle wake is gone).
+            assert!(!recovery_pending(RecoveryReasons::default()));
+            // Each genuine pending reason alone arms the cadence.
+            for reasons in [
+                RecoveryReasons {
+                    receipts: true,
+                    ..Default::default()
+                },
+                RecoveryReasons {
+                    effects_inflight: true,
+                    ..Default::default()
+                },
+                RecoveryReasons {
+                    presentation_consumer: true,
+                    ..Default::default()
+                },
+                RecoveryReasons {
+                    topology_unavailable: true,
+                    ..Default::default()
+                },
+            ] {
+                assert!(recovery_pending(reasons));
+            }
+        }
+
+        // Expectations below are phase-independent: relative to a tick
+        // the shared grid itself produced (same pattern as the tap
+        // quiet tests), never assuming where the process origin landed.
+
+        #[test]
+        fn recovery_cadence_arms_fresh_pending_on_the_grid() {
+            // Fresh pending work arms the next shared tick (≤1 s away,
+            // never immediate); arming at an exact tick takes the
+            // following tick.
+            let grid = HostRecoveryGrid::process(Instant::now());
+            let now = Instant::now();
+            let tick = grid.at_or_before(now + HOST_EVENT_FALLBACK);
+            let mut cadence = RecoveryCadence::new(grid);
+            assert_eq!(cadence.deadline(), None);
+            assert!(!cadence.due(tick));
+            cadence.arm(now);
+            assert_eq!(cadence.deadline(), Some(tick));
+            assert!(!cadence.due(tick - Duration::from_millis(1)));
+            assert!(cadence.due(tick));
+            let mut on_tick = RecoveryCadence::new(grid);
+            on_tick.arm(tick);
+            assert_eq!(on_tick.deadline(), Some(tick + HOST_EVENT_FALLBACK));
+        }
+
+        #[test]
+        fn recovery_cadence_disarms_when_quiescent_and_rejoins_the_grid() {
+            // Quiescence drops the deadline entirely; a fresh arm
+            // rejoins the shared grid phase instead of drifting.
+            let grid = HostRecoveryGrid::process(Instant::now());
+            let now = Instant::now();
+            let tick = grid.at_or_before(now + HOST_EVENT_FALLBACK);
+            let mut cadence = RecoveryCadence::new(grid);
+            cadence.arm(now);
+            assert_eq!(cadence.deadline(), Some(tick));
+            cadence.disarm();
+            assert_eq!(cadence.deadline(), None);
+            assert!(!cadence.due(tick + HOST_EVENT_FALLBACK * 10));
+            cadence.arm(tick + Duration::from_millis(2_500));
+            assert_eq!(cadence.deadline(), Some(tick + HOST_EVENT_FALLBACK * 3));
+        }
+
+        #[test]
+        fn recovery_cadence_deadline_survives_events_and_fire_coalesces() {
+            // Event bodies and re-arms preserve the armed deadline; a
+            // due firing takes the next tick from the actual wake
+            // instant, so a stall skips missed ticks with one firing.
+            let grid = HostRecoveryGrid::process(Instant::now());
+            let now = Instant::now();
+            let tick = grid.at_or_before(now + HOST_EVENT_FALLBACK);
+            let mut cadence = RecoveryCadence::new(grid);
+            cadence.arm(now);
+            let event_at = tick - Duration::from_millis(1);
+            cadence.arm(event_at);
+            assert!(!cadence.due(event_at));
+            cadence.fire(event_at);
+            assert_eq!(cadence.deadline(), Some(tick));
+            assert!(cadence.due(tick));
+            cadence.fire(tick);
+            assert_eq!(cadence.deadline(), Some(tick + HOST_EVENT_FALLBACK));
+            let late = tick + Duration::from_millis(5_500);
+            assert!(cadence.due(late));
+            cadence.fire(late);
+            assert_eq!(cadence.deadline(), Some(tick + HOST_EVENT_FALLBACK * 6));
         }
 
         #[test]
@@ -5444,37 +5569,58 @@ mod native {
 
         #[test]
         fn discovery_schedule_retries_bounded_then_backstops() {
-            // An event/backstop pass arms the full retry budget with the
-            // next deadline at the backstop; each refusal schedules one
-            // prompt retry, at most `DISCOVERY_MAX_RETRIES` per chain,
-            // after which the pass waits out the backstop; the backstop
-            // (or next event) pass re-arms the budget.
+            // Backstop deadline is the latest grid tick at or before
+            // `from + 5s`: never past the bound, never more than one
+            // tick early (exact upper bound), at any phase. Refusal
+            // retries keep their exact 250 ms spacing and bounded
+            // budget; a backstop pass re-arms the budget.
+            fn assert_backstop(schedule: &DiscoverySchedule, from: Instant) {
+                let limit = from + DISCOVERY_BACKSTOP;
+                assert!(schedule.deadline() <= limit, "backstop extends the bound");
+                assert!(
+                    limit - schedule.deadline() < HOST_EVENT_FALLBACK,
+                    "backstop lands more than one tick early"
+                );
+                assert_eq!(
+                    schedule.grid.at_or_before(schedule.deadline()),
+                    schedule.deadline(),
+                    "backstop is a grid tick"
+                );
+            }
+            let grid = HostRecoveryGrid::process(Instant::now());
             let start = Instant::now();
-            let mut schedule = DiscoverySchedule::new(start);
+            let mut schedule = DiscoverySchedule::new(grid, start);
+            // Startup is immediate.
             assert!(schedule.due(start));
             assert!(!schedule.via_retry());
             schedule.begin_pass(start, schedule.via_retry());
-            assert_eq!(schedule.deadline(), start + DISCOVERY_BACKSTOP);
-            let mut now = start;
+            assert_backstop(&schedule, start);
+            // Advance scenario: a pass starting exactly on a tick gets
+            // the exactly-5s tick.
+            let tick = grid.at_or_before(start + HOST_EVENT_FALLBACK);
+            schedule.begin_pass(tick, schedule.via_retry());
+            assert_eq!(schedule.deadline(), tick + DISCOVERY_BACKSTOP);
+            let mut now = tick;
             for _ in 0..DISCOVERY_MAX_RETRIES {
                 schedule.note_refused(now);
                 assert!(schedule.via_retry());
                 now += DISCOVERY_RETRY_INTERVAL;
                 assert!(schedule.due(now));
                 schedule.begin_pass(now, schedule.via_retry());
-                assert_eq!(schedule.deadline(), now + DISCOVERY_BACKSTOP);
+                assert_backstop(&schedule, now);
             }
             // Budget spent: another refusal schedules no retry.
             schedule.note_refused(now);
             assert!(!schedule.via_retry());
-            assert_eq!(schedule.deadline(), now + DISCOVERY_BACKSTOP);
-            // The backstop pass re-arms the budget.
-            let later = now + DISCOVERY_BACKSTOP;
-            assert!(schedule.due(later));
-            schedule.begin_pass(later, schedule.via_retry());
-            schedule.note_refused(later);
+            assert_backstop(&schedule, now);
+            // The backstop pass (at its own deadline) re-arms the budget.
+            let at = schedule.deadline();
+            assert!(schedule.due(at));
+            schedule.begin_pass(at, schedule.via_retry());
+            assert_backstop(&schedule, at);
+            schedule.note_refused(at);
             assert!(schedule.via_retry());
-            assert_eq!(schedule.deadline(), later + DISCOVERY_RETRY_INTERVAL);
+            assert_eq!(schedule.deadline(), at + DISCOVERY_RETRY_INTERVAL);
         }
 
         #[test]

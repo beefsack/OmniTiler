@@ -61,8 +61,14 @@
 //! foreground transitions then arrive event-driven through
 //! [`TapSessionNotifier`] and take a full fresh gate. Without that
 //! subscription (diagnostic users) the same deadline retains the full
-//! session fallback. Real events never reset or shorten the health
-//! deadline, and a notification handler never postpones it.
+//! session fallback. Subscribed quiet turns schedule that deadline on
+//! the process-wide one-second grid ([`crate::host_recovery_grid`])
+//! from the `now` saved heading into the check, so quiet health wakes
+//! coalesce with other grid lanes; unsubscribed and released-lane
+//! checks keep the relative cadence, and the shared deadline crossing
+//! between lanes stays within the 1 s bound with no immediate re-fire.
+//! Real events never reset or shorten the health deadline, and a
+//! notification handler never postpones it.
 //!
 //! Scoped eligibility (see [`crate::input_eligibility`]) gates AFTER
 //! suppression (consume-first, Windows parity): the owner attests fresh
@@ -92,7 +98,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -119,30 +125,36 @@ use crate::runtime::{InputDirection, InputSemanticAction};
 use crate::runtime_backend::{InputSource, InputSourceFactory, RawKeyEvent};
 use crate::runtime_types::TileBinding;
 
+use crate::host_recovery_grid::HostRecoveryGrid;
 /// `CGEventFlags` Shift bit (matches [`cg_flag_bits`] mask space).
 pub const CG_SHIFT_BIT: u64 = 0x0002_0000;
 /// `CGEventFlags` Alternate bit (matches [`cg_flag_bits`] mask space).
 pub const CG_ALT_BIT: u64 = 0x0008_0000;
 
-/// Coalesced fallback host-state check interval (at most 1 Hz). Real input
-/// and `TapDisabled*` notifications wake the owner through the tap's own
-/// runloop source, and every sticky producer signals the runloop wake.
-///
-/// With a subscribed session source (see
-/// [`TapTileFactory::with_session_notifications`]) this deadline is
-/// periodic TAP HEALTH only: one `CGEventTapIsEnabled` readback and one
-/// Secure Input read per turn (Secure Input has no session notification,
-/// so its active duration stays fail-closed with bounded recovery).
-/// Session / lock / foreground transitions are event-driven through
-/// [`TapSessionNotifier`] instead, and every disable recovery/rearm and
-/// every released-state return still takes a full fresh gate first.
-///
-/// Without a subscribed session source (diagnostic users) this same
-/// deadline retains the full fallback over session / lock / Secure Input
-/// transitions. It is never a poll cadence: unrelated native sources do
-/// not reset it, real events and session notifications do not shorten or
-/// postpone it, and no other source's deadline folds in.
-pub const HOST_EVENT_FALLBACK: Duration = Duration::from_secs(1);
+/// Coalesced fallback interval and process-grid tick, defined ONCE in
+/// [`crate::host_recovery_grid`] so the tap fallback and the shared
+/// grid can never drift apart; re-exported here (its historical home)
+/// for existing callers. See that definition for the full contract.
+pub use crate::host_recovery_grid::HOST_EVENT_FALLBACK;
+
+/// Next subscribed-quiet fallback deadline from a saved `now`: the
+/// latest [`HostRecoveryGrid`] tick at or before
+/// `now + HOST_EVENT_FALLBACK` — the first grid tick strictly after
+/// `now` (normal domain `now >= origin`), lying in
+/// `(now, now + HOST_EVENT_FALLBACK]`. A turn landing exactly on a tick
+/// schedules the FOLLOWING tick (never an immediate re-fire, so no
+/// busy loop), a late turn skips missed ticks (no catch-up burst), and
+/// the fallback bound is never extended. Callers pass the `now` saved
+/// heading into the health check, not a re-read after the readback, so
+/// readback latency cannot drift the phase. Only the subscribed quiet
+/// lane uses this; unsubscribed diagnostic and released/held-gate
+/// return checks keep the relative `now + HOST_EVENT_FALLBACK` cadence
+/// (see the shared-deadline crossing notes on the
+/// `TapTileSource` `next_fallback` field).
+#[must_use]
+pub(crate) fn subscribed_fallback_deadline(grid: HostRecoveryGrid, now: Instant) -> Instant {
+    grid.at_or_before(now + HOST_EVENT_FALLBACK)
+}
 
 /// Event-driven session notifier for one tap factory: a thin handle over
 /// the tile controller's shared sticky notification state
@@ -983,6 +995,16 @@ impl InputSourceFactory for TapTileFactory {
             TapSource::create_scoped(&specs, true, &tx).map_err(|e| e.to_string())?
         };
         self.arm_drag_escape(&tap);
+        // First fallback deadline: a subscribed run joins the process
+        // grid at its creation tick (in `(now, now + HOST_EVENT_FALLBACK]`,
+        // coalescing with the controller once it shares the grid); an
+        // unsubscribed diagnostic run keeps the relative cadence.
+        let started = Instant::now();
+        let next_fallback = if self.session_notifier.is_some() {
+            subscribed_fallback_deadline(HostRecoveryGrid::process(started), started)
+        } else {
+            started + HOST_EVENT_FALLBACK
+        };
         Ok(Box::new(TapTileSource {
             tap,
             wake,
@@ -1012,7 +1034,7 @@ impl InputSourceFactory for TapTileFactory {
             scope: self.scope.clone(),
             admission: Arc::clone(&self.admission),
             topology: self.topology.clone(),
-            next_fallback: Instant::now() + HOST_EVENT_FALLBACK,
+            next_fallback,
             session_notifier: self.session_notifier.clone(),
             refusal_wake: self.refusal_wake.clone(),
             gate_reason: None,
@@ -1057,9 +1079,21 @@ struct TapTileSource {
     scope: TileScope,
     admission: Arc<AdmissionCache>,
     topology: Option<Arc<TopologyContextStore>>,
-    /// Next periodic tap-health turn (see [`HOST_EVENT_FALLBACK`]).
-    /// Fixed-rate: real events and session notifications neither reset
-    /// nor shorten it; only a periodic turn re-arms it.
+    /// Next periodic turn deadline, SHARED by the held quiet lane and
+    /// the released return-check lane — crossings matter. Re-arming is
+    /// fixed-rate (real events and session notifications neither reset
+    /// nor shorten it; only a periodic turn moves it): a subscribed
+    /// quiet turn re-arms on the process grid (first tick strictly
+    /// after its saved `now`, at most 1 s out), while every other turn
+    /// — unsubscribed diagnostic, non-quiet readback, and every
+    /// released-lane return check — re-arms relatively at
+    /// `now + HOST_EVENT_FALLBACK`. A release crossing inherits the
+    /// held lane's deadline (a grid tick at most 1 s out, so the first
+    /// return check is never delayed past the bound, and the released
+    /// lane's relative re-arm then guarantees progress); a return
+    /// crossing inherits the released lane's relative deadline, so the
+    /// first held turn fires there and a quiet turn then realigns to
+    /// the grid within one interval — never an immediate re-fire.
     next_fallback: Instant,
     /// Subscribed session source, when the factory opted in (`None` =
     /// full 1 s fallback, the diagnostic behavior).
@@ -1766,7 +1800,11 @@ impl InputSource for TapTileSource {
             // unsubscribed runs retain the full session fallback. Real
             // input, disable notifications, and session notifications
             // returned above without moving this deadline, so this is not
-            // a poll cadence and events cannot postpone it.
+            // a poll cadence and events cannot postpone it. Only the
+            // quiet subscribed turn re-arms on the process grid (from
+            // the saved `now` below); every other turn keeps the
+            // relative re-arm above, so immediate gate/recovery work
+            // and its cadence are unchanged.
             let now = Instant::now();
             if now >= self.next_fallback {
                 self.next_fallback = now + HOST_EVENT_FALLBACK;
@@ -1783,6 +1821,18 @@ impl InputSource for TapTileSource {
                 // before any release, recovery, or rearm.
                 let quiet_subscribed =
                     self.session_notifier.is_some() && !secure_active && direct_enabled;
+                if quiet_subscribed {
+                    // Quiet subscribed health rejoins the process grid
+                    // from the SAME saved `now` heading into the check
+                    // (the readback above cannot drift the phase): the
+                    // tick lies in (now, now + HOST_EVENT_FALLBACK],
+                    // so the next turn is neither immediate nor delayed
+                    // past the bound. Non-quiet turns keep the relative
+                    // re-arm above, including the deadline a release
+                    // crossing hands to the gated lane.
+                    self.next_fallback =
+                        subscribed_fallback_deadline(HostRecoveryGrid::process(now), now);
+                }
                 if !quiet_subscribed && let Some(reason) = live_gate() {
                     self.release_for_gate(reason);
                     continue;

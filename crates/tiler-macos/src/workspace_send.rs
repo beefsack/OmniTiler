@@ -1202,6 +1202,16 @@ impl LiveSendController {
         ready
     }
 
+    /// Whether any retained trailing creation receipt still waits for a
+    /// fresh-row observe (main-loop conditional-recovery reason, same
+    /// seam as the select lane).
+    #[must_use]
+    pub fn has_pending_creation_receipts(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| thread.handoff().has_pending_creations())
+    }
+
     /// Stop the owner thread without joining: signal stop, reap only when
     /// already finished, and hand an unfinished exact owner to the
     /// dedicated terminal reaper (which joins it off-thread and only then
