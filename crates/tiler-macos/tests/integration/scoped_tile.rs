@@ -2623,6 +2623,234 @@ fn deferred_immediate_receipt_drains_on_same_fingerprint_causal_republish() {
     shutdown_clean(&rig.fixture);
 }
 
+/// Opt-in macOS proof: an unchanged native topology reread releases a
+/// deferred immediate receipt without replacing the published context.
+/// Run in an unlocked session via a bounded live runner:
+/// `cargo test -p tiler-macos --test integration -- --ignored deferred_immediate_receipt_drains_on_real_sls`
+///
+/// The existing read-only `spaces-diagnose` CLI supplies the live ordered
+/// Space rows from its main thread; the test thread does not call SLS
+/// directly because it can stall in this harness. The chosen row must be
+/// `[current, trailing]` with the first Space current, unchanged through
+/// exit. Space types, display geometry, the pre-image without the trailing
+/// Space, and the immediate receipt are scripted. Authorization, refresh,
+/// reconcile, and binding use production code. This does not exercise a
+/// native append, Space switch, or AppKit notification delivery.
+#[test]
+#[ignore = "opt-in live SLS-rows proof: reads real topology rows read-only; run explicitly with --ignored"]
+#[cfg(target_os = "macos")]
+fn deferred_immediate_receipt_drains_on_real_sls_same_fingerprint_reread() {
+    let read_displays = || -> Vec<tiler_macos::ffi::SlsDisplay> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_tiler-macos"))
+            .arg("spaces-diagnose")
+            .output()
+            .expect("spaces-diagnose subprocess");
+        assert!(
+            output.status.success(),
+            "spaces-diagnose exited {:?}",
+            output.status.code()
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("spaces-diagnose JSON");
+        let displays = value
+            .get("displays")
+            .expect("spaces-diagnose displays field");
+        serde_json::from_value(displays.clone()).expect("spaces-diagnose displays shape")
+    };
+    let entry_displays = read_displays();
+    let chosen = entry_displays.iter().find(|row| {
+        row.uuid.as_deref().is_some_and(|uuid| !uuid.is_empty())
+            && row.spaces.len() == 2
+            && row.current == Some(row.spaces[0])
+            && row.spaces[0] != row.spaces[1]
+    });
+    let chosen = chosen.unwrap_or_else(|| {
+        let shapes: Vec<(usize, Option<usize>)> = entry_displays
+            .iter()
+            .map(|row| {
+                (
+                    row.spaces.len(),
+                    row.current
+                        .and_then(|c| row.spaces.iter().position(|sid| *sid == c)),
+                )
+            })
+            .collect();
+        panic!(
+            "live proof precondition: need one CLI row shaped exactly [current, trailing] with uuid; row shapes (spaces, current index) = {shapes:?}"
+        )
+    });
+    let [current, trailing] = [chosen.spaces[0], chosen.spaces[1]];
+    let entry_spaces = chosen.spaces.clone();
+    let identifier = chosen.uuid.clone().expect("chosen row uuid");
+    // Published-topology projection only (native state never mutated):
+    // post is the read [current, trailing] row, pre omits the trailing
+    // Desktop. Space types stay scripted (`user_space`): the CLI reports
+    // none.
+    let post_row = SlsDisplayRow {
+        identifier: Some(identifier.clone()),
+        spaces: vec![current, trailing],
+        current: Some(current),
+    };
+    let pre_row = SlsDisplayRow {
+        identifier: Some(identifier.clone()),
+        spaces: vec![current],
+        current: Some(current),
+    };
+    let display = [ns(1, &identifier, 0.0, 0.0, 1440.0, 900.0)];
+    let pre = topology::build_snapshot(&display, &[pre_row], Some(true));
+    let post = topology::build_snapshot(&display, std::slice::from_ref(&post_row), Some(true));
+    assert_ne!(pre.revision, post.revision);
+
+    let fixture = start(scoped_config());
+    fixture.handle.update_topology_with(pre, &user_space);
+    install(
+        &fixture,
+        APP_A,
+        scripted(vec![win(1)], vec![vec![current]], None),
+    );
+    fixture.handle.launch_app(APP_A).expect("launch A");
+    assert!(fixture.handle.flush(FLUSH));
+    let a0 = wait_applied(&fixture, "1001_1");
+    while fixture.applied_rx.try_recv().is_ok() {}
+    install(
+        &fixture,
+        APP_A,
+        scripted(
+            vec![win_at(1, a0.3.0, a0.3.1, a0.3.2, a0.3.3)],
+            vec![vec![current]],
+            None,
+        ),
+    );
+    let gen_a = fixture.handle.app_generation(APP_A).expect("gen A");
+    // Genuine pending authorization minted under the synthetic pre-image.
+    let requests = wait_creation_requests(&fixture, 1);
+    let request = &requests[0];
+    assert_eq!(request.target_output, "macos-display-1");
+    assert_eq!(request.order_before, vec![current]);
+    // Publish the real post-image before acquiring the witness stamp.
+    let revision2 = fixture
+        .handle
+        .update_topology_with(post.clone(), &user_space);
+    assert_eq!(
+        fixture.handle.submit_scoped_observation(scoped_obs(
+            APP_A,
+            gen_a,
+            10,
+            vec![(win_at(1, a0.3.0, a0.3.1, a0.3.2, a0.3.3), vec![current])],
+            None,
+            revision2
+        )),
+        SubmitOutcome::Accepted
+    );
+    assert!(fixture.handle.flush(FLUSH));
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT);
+    assert_eq!(wait_creation_requests(&fixture, 1).len(), 1);
+    let native = format!("space-{trailing}");
+    let bound = |handle: &RuntimeHandle| {
+        handle.last_pager_bindings().iter().any(|row| {
+            row.output == request.target_output
+                && row.workspace == request.logical_workspace
+                && row.native.as_deref() == Some(native.as_str())
+        })
+    };
+    assert!(!bound(&fixture.handle), "no binding before the receipt");
+    // Synthetic immediate receipt: the completed read is stamped now,
+    // after the post publication above began, so that publication cannot
+    // carry it and the receipt defers.
+    let witness = tiler_macos::runtime_types::CreationWitness::acquired_now();
+    fixture.handle.report_creation_attempt(
+        &request.operation_id,
+        &request.logical_workspace,
+        &request.target_output,
+        tiler_core::world_report::FrameSetter::Accepted,
+        &request.order_before,
+        &post_row.spaces,
+        None,
+        tiler_macos::input_eligibility::now_ms(),
+        witness,
+    );
+    assert!(fixture.handle.flush(FLUSH));
+    assert!(
+        !bound(&fixture.handle),
+        "a publication begun before the completed read must not carry it"
+    );
+    // Genuine native same-fingerprint reread inside the test-support
+    // entry: it stamps the causal start before the fresh SLS read runs,
+    // then calls the production refresh. The reread row is projected
+    // exactly as at entry, and both fingerprint equality and the poll
+    // outcome are asserted unchanged.
+    let mut poll = topology::TopologyPoll::new();
+    assert!(matches!(
+        poll.poll(&post),
+        topology::PollOutcome::Changed(_)
+    ));
+    let same_context = fixture
+        .handle
+        .refresh_publication_after_reread_for_test(|| {
+            let reread_displays = read_displays();
+            let reread_row = reread_displays
+                .iter()
+                .find(|row| row.uuid.as_deref() == Some(identifier.as_str()))
+                .expect("reread row for the chosen display");
+            assert_eq!(
+                reread_row.spaces, entry_spaces,
+                "live oracle drifted: reread ordered spaces differ from entry"
+            );
+            assert_eq!(
+                reread_row.current,
+                Some(current),
+                "live oracle drifted: reread current differs from entry"
+            );
+            let projected = SlsDisplayRow {
+                identifier: reread_row.uuid.clone(),
+                spaces: reread_row.spaces.clone(),
+                current: reread_row.current,
+            };
+            let reread = topology::build_snapshot(&display, &[projected], Some(true));
+            assert_eq!(
+                reread.revision, post.revision,
+                "live topology drifted during the proof; same-fingerprint reread unprovable"
+            );
+            assert_eq!(poll.poll(&reread), topology::PollOutcome::Unchanged);
+        });
+    assert!(
+        same_context,
+        "same-fingerprint reread must not rebuild the native context"
+    );
+    assert!(
+        fixture
+            .handle
+            .wait_diagnostics_for_test(WAIT, |_| bound(&fixture.handle))
+            .is_some(),
+        "real-rows same-fingerprint reread must drain the deferred receipt: {:?}",
+        fixture.handle.last_pager_bindings()
+    );
+    assert!(
+        wait_creation_requests(&fixture, 0).is_empty(),
+        "the create desire settles exactly once"
+    );
+    // Exit evidence: a final CLI read shows the identical ordered row as
+    // at entry — the proof itself never entered or exited a Desktop.
+    let exit_displays = read_displays();
+    let exit_row = exit_displays
+        .iter()
+        .find(|row| row.uuid.as_deref() == Some(identifier.as_str()))
+        .expect("exit row for the chosen display");
+    assert_eq!(
+        exit_row.spaces, entry_spaces,
+        "entry/exit evidence: ordered spaces changed during the proof"
+    );
+    assert_eq!(
+        exit_row.current,
+        Some(current),
+        "entry/exit evidence: current Desktop changed during the proof"
+    );
+    eprintln!(
+        "tiler-macos live receipt proof first_desktop_stable=true deferred_no_bind=true exact_binding=true context_rebuilt=false"
+    );
+    shutdown_clean(&fixture);
+}
+
 #[test]
 fn offcurrent_close_prunes_and_return_converges() {
     // A window closed while its Space is hidden prunes from the hidden

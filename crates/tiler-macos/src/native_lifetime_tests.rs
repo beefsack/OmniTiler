@@ -3622,6 +3622,257 @@ mod stale_anchor_fence {
         );
     }
 
+    /// Drop the away backing domain so core publishes a genuine spare
+    /// backing desire for ws-2, and return its exact correlation triple
+    /// from the applied reply (never a fabricated operation identity).
+    fn seed_outstanding_spare(fixture: &mut Fixture) -> (String, String, OutputId) {
+        fixture.ctx.domains.remove(1);
+        fixture.ctx.revision += 1;
+        let verdict = fixture.dispatch(None, 90);
+        assert!(
+            matches!(verdict, DispatchVerdict::Applied { .. }),
+            "desire-seeding observation applies: {verdict:?}"
+        );
+        let desire = fixture
+            .session
+            .sequencer()
+            .last_reply()
+            .expect("desire-seeding reply")
+            .native_creations
+            .into_iter()
+            .find(|desire| desire.logical_workspace == "ws-2")
+            .expect("the unbacked trailing spare publishes a creation desire");
+        assert_eq!(desire.target_output, fixture.output);
+        (
+            desire.operation_id,
+            desire.logical_workspace,
+            desire.target_output,
+        )
+    }
+
+    /// Stage the exact Accepted receipt for the seeded desire: the create
+    /// leg appended SID 999 after the sole surviving backing SID 317.
+    fn stage_spare_receipt(
+        fixture: &mut Fixture,
+        operation_id: &str,
+        logical_workspace: &str,
+        target_output: &OutputId,
+    ) -> u64 {
+        // Core rejects stamps outside the desire's mint/adoption window
+        // (world_native.rs), so stamp like production does.
+        let stamp = crate::input_eligibility::now_ms();
+        fixture.session.stage_native_creation(
+            operation_id,
+            logical_workspace,
+            target_output.clone(),
+            tiler_core::world_report::FrameSetter::Accepted,
+            &[317],
+            &[317, 999],
+            Some(999),
+            stamp,
+        );
+        fixture
+            .shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .creation_receipt_pending = true;
+        stamp
+    }
+
+    /// The exact staged receipt still waits in the pending lane, field for
+    /// field (production `created` stays explicit null: M5).
+    fn assert_exact_receipt_pending(
+        fixture: &Fixture,
+        operation_id: &str,
+        logical: &str,
+        stamp: u64,
+    ) {
+        let attempt = fixture
+            .session
+            .pending_creations
+            .get(operation_id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "exact receipt {operation_id} must survive the pre-adoption exit in pending_creations, pending={:?}",
+                    fixture.session.pending_creations.keys().collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(attempt.operation_id, operation_id);
+        assert_eq!(attempt.logical_workspace, logical);
+        assert_eq!(attempt.target_output, fixture.output);
+        assert_eq!(
+            attempt.setter,
+            tiler_core::world_report::FrameSetter::Accepted
+        );
+        assert_eq!(
+            attempt.order_before,
+            vec![crate::topology::workspace_key(317)]
+        );
+        assert_eq!(
+            attempt.order_after,
+            vec![
+                crate::topology::workspace_key(317),
+                crate::topology::workspace_key(999)
+            ]
+        );
+        assert!(
+            attempt.created_native.is_none(),
+            "M5: never a claimed identity"
+        );
+        assert_eq!(attempt.attempt_ms, stamp);
+        assert!(
+            fixture
+                .shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .creation_receipt_pending,
+            "the shared hint stays set while the receipt is owed"
+        );
+    }
+
+    /// Reveal the created desktop and dispatch one ordinary observation:
+    /// the exact receipt must reach core adoption there. Adoption is
+    /// observable core-side: the desire is spent (never republished) and
+    /// ws-2 binds exactly the created desktop by unique-delta inference
+    /// (the production receipt carries explicit-null created identity,
+    /// M5, and exactly one addition matches its order_after).
+    fn assert_receipt_adopted_by_core(fixture: &mut Fixture, operation_id: &str, seq: u64) {
+        fixture.ctx.domains.retain(|domain| domain.space != 319);
+        let mut created = fixture.ctx.domains[0].clone();
+        created.workspace = WorkspaceId("space-999".to_owned());
+        created.space = 999;
+        created.current = false;
+        fixture.ctx.domains.insert(1, created);
+        fixture.ctx.revision += 1;
+        let verdict = fixture.dispatch(None, seq);
+        assert!(
+            matches!(verdict, DispatchVerdict::Applied { .. }),
+            "the carrying observation applies: {verdict:?}"
+        );
+        let reply = fixture
+            .session
+            .sequencer()
+            .last_reply()
+            .expect("carrying reply");
+        assert!(
+            reply
+                .native_creations
+                .iter()
+                .all(|desire| desire.operation_id != operation_id),
+            "core spent the exact desire once the receipt was adopted: {:?}",
+            reply.native_creations
+        );
+        let row = reply
+            .workspaces
+            .iter()
+            .find(|row| row.id == "ws-2")
+            .expect("ws-2 publishes");
+        assert_eq!(
+            row.native_binding.as_deref(),
+            Some("space-999"),
+            "the adopted exact receipt binds the created desktop: {row:?}"
+        );
+        assert_eq!(row.hold, None, "a clean bind carries no hold: {row:?}");
+        assert!(
+            fixture.session.pending_creations.is_empty(),
+            "the adopted receipt is drained exactly once"
+        );
+        assert!(
+            !fixture
+                .shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .creation_receipt_pending,
+            "the shared hint clears at core adoption, not before"
+        );
+    }
+
+    /// A known stale-anchor refusal (the owner read fails, so refusal is
+    /// known before any report builds) must not drain a staged creation
+    /// receipt into a report core never sees.
+    #[test]
+    fn preadoption_receipt_survives_known_stale_refusal() {
+        let mut fixture = Fixture::build(true);
+        let (operation_id, logical, output) = seed_outstanding_spare(&mut fixture);
+        let stamp = stage_spare_receipt(&mut fixture, &operation_id, &logical, &output);
+        let server = OwnerServer::start(Arc::clone(&fixture.slot), OWNER_GENERATION, None);
+        let before_revision = fixture.session.engine_mut().state_revision();
+
+        let verdict = fixture.select_home();
+        assert_eq!(server.attempts(), 1, "the exact target was read once");
+        match verdict {
+            DispatchVerdict::Refused {
+                token,
+                select_operation,
+            } => {
+                assert_eq!(token, "refused-select-stale-detached-anchor");
+                assert!(select_operation.is_none());
+            }
+            other => panic!("expected the distinct refusal, got {other:?}"),
+        }
+        assert_eq!(
+            fixture.session.engine_mut().state_revision(),
+            before_revision,
+            "no core adoption on the refused dispatch"
+        );
+        assert_exact_receipt_pending(&fixture, &operation_id, &logical, stamp);
+
+        assert_receipt_adopted_by_core(&mut fixture, &operation_id, 91);
+    }
+
+    /// A prepare-stage refusal (the detached owner no longer matches the
+    /// home domain, so no injection is proved and the checked candidate's
+    /// plain Home view is rejected before adoption) must return the built
+    /// report's creation attempts to the pending lane instead of dropping
+    /// them with the unadopted report.
+    #[test]
+    fn preadoption_receipt_survives_prepare_refusal() {
+        let mut fixture = Fixture::build(true);
+        let (operation_id, logical, output) = seed_outstanding_spare(&mut fixture);
+        let stamp = stage_spare_receipt(&mut fixture, &operation_id, &logical, &output);
+        // Restore a current home-output domain (the seeded-away backing)
+        // so the select candidate publishes its plain Home view for the
+        // guard to reject; the detached owner now names the other display.
+        let mut away = fixture.ctx.domains[0].clone();
+        away.workspace = WorkspaceId("space-319".to_owned());
+        away.space = 319;
+        away.current = true;
+        fixture.ctx.domains.insert(1, away);
+        fixture.ctx.revision += 1;
+        fixture.ctx.detached_spaces.insert(DETACHED_SID, (2, false));
+        let server = OwnerServer::start(
+            Arc::clone(&fixture.slot),
+            OWNER_GENERATION,
+            Some(exact_read(vec![DETACHED_SID])),
+        );
+        let before_revision = fixture.session.engine_mut().state_revision();
+
+        let verdict = fixture.select_home();
+        assert_eq!(
+            server.attempts(),
+            0,
+            "owner mismatch short-circuits before any probe: the exit is the prepare guard"
+        );
+        match verdict {
+            DispatchVerdict::Refused {
+                token,
+                select_operation,
+            } => {
+                assert_eq!(token, "refused-select-stale-detached-anchor");
+                assert!(select_operation.is_none());
+            }
+            other => panic!("expected the distinct refusal, got {other:?}"),
+        }
+        assert_eq!(
+            fixture.session.engine_mut().state_revision(),
+            before_revision,
+            "no core adoption on the refused dispatch"
+        );
+        assert_exact_receipt_pending(&fixture, &operation_id, &logical, stamp);
+
+        assert_receipt_adopted_by_core(&mut fixture, &operation_id, 91);
+    }
+
     #[test]
     fn stale_detached_anchor_capability_off_takes_ordinary_path() {
         let mut fixture = Fixture::build(false);

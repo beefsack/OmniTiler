@@ -1119,6 +1119,27 @@ impl RuntimeHandle {
         publication
     }
 
+    /// Test-support only: stamp a causal start, run `reread` (the caller's
+    /// genuine same-content topology reread), then advance the already
+    /// published context through the production unchanged branch
+    /// ([`RuntimeHandle::refresh_publication_read`]). Returns whether the
+    /// published native-context `Arc` after the refresh is the exact same
+    /// allocation as before it (not rebuilt). The stamp is taken here,
+    /// before `reread` runs, because the causal stamp source is
+    /// adapter-private.
+    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    pub fn refresh_publication_after_reread_for_test(&self, reread: impl FnOnce()) -> bool {
+        let context_before = lock_shared(&self.shared).native_context.clone();
+        let read_started = crate::runtime_types::next_causal_stamp();
+        reread();
+        let _ = self.refresh_publication_read(read_started);
+        let context_after = lock_shared(&self.shared).native_context.clone();
+        match (&context_before, &context_after) {
+            (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+            _ => false,
+        }
+    }
+
     /// Publish main-thread-supplied global focus evidence (workspace
     /// frontmost PID plus bundle, plain IDs — never AX reads: the main
     /// thread performs no AX under any cadence). The controller owns the
