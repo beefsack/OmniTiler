@@ -6267,6 +6267,40 @@ mod macos {
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
+    /// Live process start time via libproc `proc_pidinfo`
+    /// (`PROC_PIDTBSDINFO`): `(pbi_start_tvsec, pbi_start_tvusec)` from
+    /// `proc_bsdinfo`. Single-PID kernel read: no AppKit, no allocation,
+    /// safe on any thread. `None` when unreadable (dead/reserved PID,
+    /// short read, or the returned struct's PID not echoing `pid`).
+    pub fn process_start_time(pid: i32) -> Option<(u64, u64)> {
+        if pid <= 1 {
+            return None;
+        }
+        let expected = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        // SAFETY: caller-owned out-buffer of exactly `expected` bytes; the
+        // call writes only within it, and the return length plus the
+        // echoed PID gate any use of the contents.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                expected,
+            )
+        };
+        if ret != expected {
+            return None;
+        }
+        // SAFETY: the full struct was written (`ret == expected` above).
+        let info = unsafe { info.assume_init() };
+        if info.pbi_pid != u32::try_from(pid).ok()? {
+            return None;
+        }
+        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    }
+
     /// Send SIGTERM once. Returns whether the signal was delivered (not
     /// whether the process exited; callers poll `process_exists`).
     pub fn terminate_process(pid: i32) -> bool {
@@ -12760,15 +12794,16 @@ pub use macos::{
     mach_absolute_time_ticks, macos_major, mc_launch_toggle, mouse_buttons_pressed,
     mouse_counts_snapshot, natural_scrolling_preference, ns_app_identity_for_pid,
     ns_display_snapshot, ns_image_for_bundle, ns_separate_spaces, own_bundle_id,
-    process_executable_path, process_executables, process_exists, pump_runloop_once,
-    resolve_hotkey_spi, run_event_tap_bounded, run_owned_probe_window, runloop_present,
-    running_apps, secure_input_known, session_state, slps_available, slps_front_available,
-    slps_front_pid, slps_post_event, slps_psn_for_pid, slps_set_front, sls_bridged_availability,
-    sls_connection_available, sls_display_rows, sls_display_spaces, sls_main_connection_id,
-    sls_move_symbols, sls_move_windows_bridged, sls_move_windows_direct, sls_order_available,
-    sls_order_below, sls_order_below_txn, sls_order_txn_available, sls_space_front_available,
-    sls_space_set_front_psn, sls_space_type, sls_spaces_for_window, sls_spaces_for_windows,
-    sls_window_at_point, space_swipe_gesture_preferences, terminate_process, warp_cursor_position,
+    process_executable_path, process_executables, process_exists, process_start_time,
+    pump_runloop_once, resolve_hotkey_spi, run_event_tap_bounded, run_owned_probe_window,
+    runloop_present, running_apps, secure_input_known, session_state, slps_available,
+    slps_front_available, slps_front_pid, slps_post_event, slps_psn_for_pid, slps_set_front,
+    sls_bridged_availability, sls_connection_available, sls_display_rows, sls_display_spaces,
+    sls_main_connection_id, sls_move_symbols, sls_move_windows_bridged, sls_move_windows_direct,
+    sls_order_available, sls_order_below, sls_order_below_txn, sls_order_txn_available,
+    sls_space_front_available, sls_space_set_front_psn, sls_space_type, sls_spaces_for_window,
+    sls_spaces_for_windows, sls_window_at_point, space_swipe_gesture_preferences,
+    terminate_process, warp_cursor_position,
 };
 
 // One-handle model facts are crate-private (sole consumer:
@@ -13740,6 +13775,10 @@ mod stub {
         false
     }
 
+    pub fn process_start_time(_pid: i32) -> Option<(u64, u64)> {
+        None
+    }
+
     pub fn terminate_process(_pid: i32) -> bool {
         false
     }
@@ -14062,10 +14101,10 @@ pub use stub::{
     mach_absolute_time_ticks, macos_major, mc_launch_toggle, mouse_buttons_pressed,
     mouse_counts_snapshot, natural_scrolling_preference, ns_app_identity_for_pid,
     ns_display_snapshot, ns_image_for_bundle, ns_separate_spaces, own_bundle_id,
-    process_executable_path, process_exists, pump_runloop_once, resolve_hotkey_spi,
-    run_event_tap_bounded, run_owned_probe_window, runloop_present, running_apps,
-    secure_input_known, session_state, slps_available, slps_front_available, slps_front_pid,
-    slps_post_event, slps_psn_for_pid, slps_set_front, sls_bridged_availability,
+    process_executable_path, process_exists, process_start_time, pump_runloop_once,
+    resolve_hotkey_spi, run_event_tap_bounded, run_owned_probe_window, runloop_present,
+    running_apps, secure_input_known, session_state, slps_available, slps_front_available,
+    slps_front_pid, slps_post_event, slps_psn_for_pid, slps_set_front, sls_bridged_availability,
     sls_connection_available, sls_display_rows, sls_display_spaces, sls_main_connection_id,
     sls_move_symbols, sls_move_windows_bridged, sls_move_windows_direct, sls_order_available,
     sls_order_below, sls_order_below_txn, sls_order_txn_available, sls_space_front_available,
@@ -15546,5 +15585,26 @@ mod tests {
         let parsed: NsAppIdentity = serde_json::from_value(value).expect("identity deserializes");
         assert_eq!(parsed, identity);
         assert_eq!(parsed.launch_ref_bits.map(f64::from_bits), Some(123.456f64));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_start_time_reads_own_pid_stably() {
+        // Kernel read on this test process: exact-size buffer fill with
+        // echoed PID (helper gates), plausible start shape, and stable
+        // across reads for one incarnation.
+        let pid = i32::try_from(std::process::id()).expect("own pid fits");
+        let first = process_start_time(pid).expect("own process start readable");
+        assert!(
+            first.0 > 0 && first.1 < 1_000_000,
+            "start time shape: {first:?}"
+        );
+        assert_eq!(
+            process_start_time(pid),
+            Some(first),
+            "start time stable across reads"
+        );
+        assert_eq!(process_start_time(1), None);
+        assert_eq!(process_start_time(0), None);
     }
 }

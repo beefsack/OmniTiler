@@ -14,7 +14,9 @@
 //! handles from the append are invalid after close, so absence is proven
 //! by a new traversal of the authenticated namespace on each sample, and
 //! a reopen (a replacement tree, possibly under a replacement PID) refuses
-//! through the same fresh reads plus the PID re-verification below.
+//! through the same fresh reads plus the process-identity re-verification
+//! below: a reused PID under a new start time refuses exactly
+//! like a different PID.
 //! Unreadable, partial, truncated, or stale evidence always refuses;
 //! error-as-empty is unrepresentable because absence variants require an
 //! authenticated PID and a readable namespace/inventory.
@@ -26,27 +28,51 @@ pub const COMPOSITE_MIN_MACOS_MAJOR: u32 = 27;
 /// Nominal sampling cadence for the live arm (milliseconds). macOS arm
 /// only: off-macOS test builds compile this module without the arm, and
 /// hosted `-D warnings` builds refuse unused items.
+///
+/// Rationale: nominal sleep between samples in the live arm (actual
+/// spacing is this sleep plus one sample's read cost). It only paces how
+/// often fresh evidence is gathered; freshness of a decision is bounded
+/// separately by `COMPOSITE_FRESHNESS_MS`.
 #[cfg(target_os = "macos")]
 pub const COMPOSITE_SAMPLE_INTERVAL_MS: u64 = 25;
 /// Freshness bound: a would-be post decision may lag the sample that
 /// proved absence by at most this many milliseconds (monotonic clock).
 /// The live arm revalidates with a fresh sample immediately before the
 /// decision, so a stale candidate can never authorize a post.
+///
+/// Rationale: limits how old the proving sample may be at the decision
+/// (decision age, not inter-sample spacing). Past this bound the
+/// candidate refuses as stale and the live arm revalidates on a fresh
+/// sample immediately before deciding.
 pub const COMPOSITE_FRESHNESS_MS: u64 = 25;
+
+/// Authenticated process identity for the fenced surface: a PID plus its
+/// kernel start time (`pbi_start_tvsec`/`pbi_start_tvusec` via libproc
+/// `proc_pidinfo`, see `ffi::process_start_time`). The same PID under a
+/// different start time is a reused PID / replacement process and
+/// refuses like any foreign identity. An unreadable start time never
+/// mints an identity — the native layer collapses it to
+/// `Unreadable`/`Incomplete` instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: i32,
+    pub start_sec: u64,
+    pub start_usec: u64,
+}
 
 /// Fresh AX namespace observation for the authenticated WindowManager
 /// surface, keyed to one display's `AXDisplayID`. `Absent` means a
-/// readable traversal under the carried PID exposed no `mc.display` at
-/// all; `Present` means a node keyed to the display exists; `Partial`
+/// readable traversal under the carried identity exposed no `mc.display`
+/// at all; `Present` means a node keyed to the display exists; `Partial`
 /// means nodes exist but none keyed to the display readable (another
 /// display's tree, or an unreadable/missing display ID) — still open,
 /// never absence; `Unreadable` collapses every identity/AX failure and
 /// can never be read as empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxNamespace {
-    Absent { pid: i32 },
-    Present { pid: i32 },
-    Partial { pid: i32 },
+    Absent { identity: ProcessIdentity },
+    Present { identity: ProcessIdentity },
+    Partial { identity: ProcessIdentity },
     Unreadable,
 }
 
@@ -64,15 +90,21 @@ impl AxNamespace {
     }
 }
 
-/// Global CG presentation observation for one authenticated PID, reduced
-/// from a complete inventory (see [`presentation_for_pid`]): `Absent`
-/// means the complete inventory held no `layer >= 0` window of the PID on
-/// any display; `Incomplete` means the inventory read failed, truncated,
-/// or skipped unknown-owner rows, so absence is unprovable.
+/// Global CG presentation observation for one authenticated identity,
+/// reduced from a complete inventory (see [`presentation_for_pid`]):
+/// `Absent` means the complete inventory held no `layer >= 0` window of
+/// the identity's PID on any display; `Incomplete` means the inventory
+/// read failed, truncated, or skipped unknown-owner rows, so absence is
+/// unprovable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CgPresentation {
-    Absent { pid: i32 },
-    Present { pid: i32, windows: usize },
+    Absent {
+        identity: ProcessIdentity,
+    },
+    Present {
+        identity: ProcessIdentity,
+        windows: usize,
+    },
     Incomplete,
 }
 
@@ -90,17 +122,19 @@ impl CgPresentation {
 }
 
 /// Reduce a complete global inventory of `(owner PID, layer)` rows to the
-/// presentation verdict for `pid`. Display bounds are deliberately not
-/// consulted: the inventory is global (all displays), so a presentation
-/// window on any display refuses. A missing layer reaches this reducer
-/// as the parser's conservative `0`, so unknown-layer windows of the
-/// queried PID count as present.
+/// presentation verdict for `identity`. Display bounds are deliberately
+/// not consulted: the inventory is global (all displays), so a
+/// presentation window on any display refuses. A missing layer reaches
+/// this reducer as the parser's conservative `0`, so unknown-layer
+/// windows of the queried PID count as present. The reducer only stamps
+/// the queried identity onto the verdict; the caller fences its joined
+/// sample with a native continuity post-check.
 #[must_use]
 pub fn presentation_for_pid(
-    pid: i32,
+    identity: ProcessIdentity,
     windows: impl IntoIterator<Item = (u32, i32)>,
 ) -> CgPresentation {
-    let Ok(pid) = u32::try_from(pid) else {
+    let Ok(pid) = u32::try_from(identity.pid) else {
         return CgPresentation::Incomplete;
     };
     let count = windows
@@ -108,13 +142,10 @@ pub fn presentation_for_pid(
         .filter(|(owner, layer)| *owner == pid && *layer >= 0)
         .count();
     if count == 0 {
-        // Rebuild the signed PID for the verdict (pid >= 0 here).
-        CgPresentation::Absent {
-            pid: pid.cast_signed(),
-        }
+        CgPresentation::Absent { identity }
     } else {
         CgPresentation::Present {
-            pid: pid.cast_signed(),
+            identity,
             windows: count,
         }
     }
@@ -122,12 +153,14 @@ pub fn presentation_for_pid(
 
 /// Provenance of the append action being fenced: the exact surface that
 /// owned the open Mission Control tree during the append and the
-/// authenticated PID resolved for that surface. Re-verified against every
-/// later observation; a replacement process refuses.
+/// authenticated process identity resolved for that surface.
+/// Re-verified against every later observation; a replacement process —
+/// including one reusing the PID under a new start time —
+/// refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendProvenance {
     pub surface: McSurface,
-    pub pid: i32,
+    pub identity: ProcessIdentity,
 }
 
 /// One append-keyed candidate: the literal pre-append topology, the
@@ -151,6 +184,8 @@ pub enum CompositeRefusal {
     AppendNotWindowManager,
     SampleOrder,
     StaleProof,
+    /// Observation identity (PID or start time) differs from the
+    /// append provenance. The evidence token stays `pid-mismatch`.
     PidMismatch,
     AxPresent,
     AxPartial,
@@ -272,34 +307,34 @@ pub fn composite_would_post(
     if sample_ms < candidate.first_sample_ms || decision_ms < sample_ms {
         return Err(CompositeRefusal::SampleOrder);
     }
-    let provenance_pid = candidate.provenance.pid;
+    let provenance_identity = candidate.provenance.identity;
     match ax {
         AxNamespace::Unreadable => return Err(CompositeRefusal::AxUnreadable),
         AxNamespace::Present { .. } => return Err(CompositeRefusal::AxPresent),
-        AxNamespace::Partial { pid } => {
-            return Err(if *pid == provenance_pid {
+        AxNamespace::Partial { identity } => {
+            return Err(if *identity == provenance_identity {
                 CompositeRefusal::AxPartial
             } else {
                 CompositeRefusal::PidMismatch
             });
         }
-        AxNamespace::Absent { pid } => {
-            if *pid != provenance_pid {
+        AxNamespace::Absent { identity } => {
+            if *identity != provenance_identity {
                 return Err(CompositeRefusal::PidMismatch);
             }
         }
     }
     match cg {
         CgPresentation::Incomplete => return Err(CompositeRefusal::CgIncomplete),
-        CgPresentation::Present { pid, .. } => {
-            return Err(if *pid == provenance_pid {
+        CgPresentation::Present { identity, .. } => {
+            return Err(if *identity == provenance_identity {
                 CompositeRefusal::CgPresent
             } else {
                 CompositeRefusal::PidMismatch
             });
         }
-        CgPresentation::Absent { pid } => {
-            if *pid != provenance_pid {
+        CgPresentation::Absent { identity } => {
+            if *identity != provenance_identity {
                 return Err(CompositeRefusal::PidMismatch);
             }
         }
@@ -326,6 +361,21 @@ mod tests {
     use crate::mc_probe::DisplaySpaces;
 
     const WM_PID: i32 = 4242;
+    const WM_START_SEC: u64 = 1_700_000_000;
+    const WM_START_USEC: u64 = 123_456;
+    const OTHER_START_SEC: u64 = WM_START_SEC + 1;
+
+    fn proc_identity(pid: i32, start_sec: u64, start_usec: u64) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            start_sec,
+            start_usec,
+        }
+    }
+
+    fn wm_identity() -> ProcessIdentity {
+        proc_identity(WM_PID, WM_START_SEC, WM_START_USEC)
+    }
 
     fn snap(rows: &[(&str, &[u64], Option<u64>)]) -> TopologySnapshot {
         TopologySnapshot {
@@ -352,7 +402,7 @@ mod tests {
         CompositeCandidate {
             provenance: AppendProvenance {
                 surface: McSurface::WindowManager,
-                pid: WM_PID,
+                identity: wm_identity(),
             },
             display: 0,
             source_sid: 10,
@@ -364,8 +414,12 @@ mod tests {
 
     fn absent() -> (AxNamespace, CgPresentation) {
         (
-            AxNamespace::Absent { pid: WM_PID },
-            CgPresentation::Absent { pid: WM_PID },
+            AxNamespace::Absent {
+                identity: wm_identity(),
+            },
+            CgPresentation::Absent {
+                identity: wm_identity(),
+            },
         )
     }
 
@@ -410,12 +464,15 @@ mod tests {
 
     #[test]
     fn wrong_pid_refuses_on_both_sources() {
-        let cg_ok = CgPresentation::Absent { pid: WM_PID };
+        let other = proc_identity(7777, WM_START_SEC, WM_START_USEC);
+        let cg_ok = CgPresentation::Absent {
+            identity: wm_identity(),
+        };
         assert_eq!(
             composite_would_post(
                 Some(27),
                 &candidate(),
-                &AxNamespace::Absent { pid: 7777 },
+                &AxNamespace::Absent { identity: other },
                 &cg_ok,
                 &appended(),
                 1_100,
@@ -423,13 +480,15 @@ mod tests {
             ),
             Err(CompositeRefusal::PidMismatch)
         );
-        let ax_ok = AxNamespace::Absent { pid: WM_PID };
+        let ax_ok = AxNamespace::Absent {
+            identity: wm_identity(),
+        };
         assert_eq!(
             composite_would_post(
                 Some(27),
                 &candidate(),
                 &ax_ok,
-                &CgPresentation::Absent { pid: 7777 },
+                &CgPresentation::Absent { identity: other },
                 &appended(),
                 1_100,
                 1_100
@@ -441,7 +500,7 @@ mod tests {
             composite_would_post(
                 Some(27),
                 &candidate(),
-                &AxNamespace::Present { pid: 7777 },
+                &AxNamespace::Present { identity: other },
                 &cg_ok,
                 &appended(),
                 1_100,
@@ -452,15 +511,99 @@ mod tests {
     }
 
     #[test]
+    fn reused_pid_new_incarnation_refuses() {
+        // Same PID, new start time: a reused PID must not pass
+        // as continuity on either absence source.
+        let reused = proc_identity(WM_PID, OTHER_START_SEC, WM_START_USEC);
+        let cg_ok = CgPresentation::Absent {
+            identity: wm_identity(),
+        };
+        assert_eq!(
+            composite_would_post(
+                Some(27),
+                &candidate(),
+                &AxNamespace::Absent { identity: reused },
+                &cg_ok,
+                &appended(),
+                1_100,
+                1_100
+            ),
+            Err(CompositeRefusal::PidMismatch)
+        );
+        let ax_ok = AxNamespace::Absent {
+            identity: wm_identity(),
+        };
+        assert_eq!(
+            composite_would_post(
+                Some(27),
+                &candidate(),
+                &ax_ok,
+                &CgPresentation::Absent { identity: reused },
+                &appended(),
+                1_100,
+                1_100
+            ),
+            Err(CompositeRefusal::PidMismatch)
+        );
+        // Partial evidence under the reused PID is still a mismatch,
+        // never the same-identity partial token.
+        assert_eq!(
+            composite_would_post(
+                Some(27),
+                &candidate(),
+                &AxNamespace::Partial { identity: reused },
+                &cg_ok,
+                &appended(),
+                1_100,
+                1_100
+            ),
+            Err(CompositeRefusal::PidMismatch)
+        );
+        // A present replacement tree under the reused PID refuses as
+        // present, matching the wrong-PID presence semantics.
+        assert_eq!(
+            composite_would_post(
+                Some(27),
+                &candidate(),
+                &AxNamespace::Present { identity: reused },
+                &cg_ok,
+                &appended(),
+                1_100,
+                1_100
+            ),
+            Err(CompositeRefusal::AxPresent)
+        );
+        assert_eq!(
+            composite_would_post(
+                Some(27),
+                &candidate(),
+                &ax_ok,
+                &CgPresentation::Present {
+                    identity: reused,
+                    windows: 1
+                },
+                &appended(),
+                1_100,
+                1_100
+            ),
+            Err(CompositeRefusal::PidMismatch)
+        );
+    }
+
+    #[test]
     fn partial_and_unreadable_absence_refuse() {
-        let cg_ok = CgPresentation::Absent { pid: WM_PID };
+        let cg_ok = CgPresentation::Absent {
+            identity: wm_identity(),
+        };
         // Partial: mc.display nodes exist but none keyed/readable for the
         // display — an error-as-empty read must never authorize.
         assert_eq!(
             composite_would_post(
                 Some(27),
                 &candidate(),
-                &AxNamespace::Partial { pid: WM_PID },
+                &AxNamespace::Partial {
+                    identity: wm_identity(),
+                },
                 &cg_ok,
                 &appended(),
                 1_100,
@@ -481,14 +624,16 @@ mod tests {
             Err(CompositeRefusal::AxUnreadable)
         );
         // Transient natural state: AX already absent, CG still presenting.
-        let ax_ok = AxNamespace::Absent { pid: WM_PID };
+        let ax_ok = AxNamespace::Absent {
+            identity: wm_identity(),
+        };
         assert_eq!(
             composite_would_post(
                 Some(27),
                 &candidate(),
                 &ax_ok,
                 &CgPresentation::Present {
-                    pid: WM_PID,
+                    identity: wm_identity(),
                     windows: 3
                 },
                 &appended(),
@@ -518,28 +663,30 @@ mod tests {
         // including one that sits on another display — presents.
         let other_display_and_target = [(900, 0), (WM_PID as u32, 14), (WM_PID as u32, -1)];
         assert_eq!(
-            presentation_for_pid(WM_PID, other_display_and_target),
+            presentation_for_pid(wm_identity(), other_display_and_target),
             CgPresentation::Present {
-                pid: WM_PID,
+                identity: wm_identity(),
                 windows: 1
             }
         );
         // Subnormal (wallpaper) layers alone are not presentation.
         assert_eq!(
-            presentation_for_pid(WM_PID, [(WM_PID as u32, -1), (12, 0)]),
-            CgPresentation::Absent { pid: WM_PID }
+            presentation_for_pid(wm_identity(), [(WM_PID as u32, -1), (12, 0)]),
+            CgPresentation::Absent {
+                identity: wm_identity()
+            }
         );
         // Default-layer (0) rows of the PID count (conservative).
         assert_eq!(
-            presentation_for_pid(WM_PID, [(WM_PID as u32, 0)]),
+            presentation_for_pid(wm_identity(), [(WM_PID as u32, 0)]),
             CgPresentation::Present {
-                pid: WM_PID,
+                identity: wm_identity(),
                 windows: 1
             }
         );
         // An out-of-range PID can never prove absence.
         assert_eq!(
-            presentation_for_pid(-1, [(1, 0)]),
+            presentation_for_pid(proc_identity(-1, WM_START_SEC, WM_START_USEC), [(1, 0)]),
             CgPresentation::Incomplete
         );
     }
@@ -576,7 +723,9 @@ mod tests {
             composite_would_post(
                 Some(27),
                 &candidate(),
-                &AxNamespace::Present { pid: WM_PID },
+                &AxNamespace::Present {
+                    identity: wm_identity(),
+                },
                 &cg,
                 &appended(),
                 1_200,

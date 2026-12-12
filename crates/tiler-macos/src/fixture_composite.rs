@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::composite_readback::{
     AppendProvenance, AxNamespace, COMPOSITE_FRESHNESS_MS, COMPOSITE_MIN_MACOS_MAJOR,
     COMPOSITE_SAMPLE_INTERVAL_MS, CgPresentation, CompositeCandidate, CompositeRefusal,
-    composite_would_post, presentation_for_pid,
+    ProcessIdentity, composite_would_post, presentation_for_pid,
 };
 use crate::fixture_leg::CompositeLeg;
 use crate::live_leg::{FixtureRecord, LegTransport, LiveLeg, LiveLegTransport};
@@ -22,14 +22,20 @@ use crate::mc_lifecycle::{await_create_effect, live};
 use crate::mc_probe::{ActionBudget, McSurface, TopologySnapshot};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(COMPOSITE_SAMPLE_INTERVAL_MS);
+/// Readback bound (2 s): same bound as the Mission Control group poll
+/// (`MC_GROUP_POLL_MS`) elsewhere. Expiry stops the sampler / refuses
+/// the close proof; it never replays a press.
 const READBACK_BOUND: Duration = Duration::from_secs(2);
+/// Closed-baseline count: 20 consecutive absent samples at the nominal
+/// tick must all read exact absence with unchanged topology before the
+/// append is armed, so one transient absent read cannot arm the fence.
 const BASELINE_SAMPLES: usize = 20;
 
 #[derive(Clone, Copy)]
 struct Route {
     major: u32,
     cgid: u32,
-    pid: i32,
+    identity: ProcessIdentity,
 }
 
 struct Sample {
@@ -41,18 +47,35 @@ struct Sample {
 }
 
 impl Route {
+    /// One fresh sample set. Runs on the sampler thread as well as the
+    /// leg thread, so every read here must be sampler-safe: SLS topology
+    /// snapshot, fresh AX traversal, and the complete CG inventory. No
+    /// `NSWorkspace` running-application table read (`running_apps`) may
+    /// enter this path; the WindowManager identity is captured once at
+    /// preflight on the leg thread and fenced per sample by the single
+    /// post-read continuity check below.
     fn sample(self) -> Sample {
         let started = Instant::now();
         let topology = live::fresh_snapshot().ok();
-        let ax = live::windowmanager_ax_namespace_for_pid(self.pid, self.cgid);
-        let cg = match crate::ffi::cg_window_list_complete() {
-            Ok(list)
-                if list.skipped == 0
-                    && live::fixture_windowmanager_pid().ok() == Some(self.pid) =>
-            {
-                presentation_for_pid(self.pid, list.windows.iter().map(|w| (w.pid, w.layer)))
-            }
-            _ => CgPresentation::Incomplete,
+        let ax = live::windowmanager_ax_namespace_traverse(self.identity, self.cgid);
+        let cg_list = crate::ffi::cg_window_list_complete();
+        // Single post-read identity fence for the joined sample: the AX
+        // traversal above stamps the captured identity without checking
+        // it, so a PID reused mid-sample would traverse the replacement
+        // process. If the captured incarnation no longer resolves now,
+        // both sources collapse to unreadable/incomplete and the joint
+        // sample refuses.
+        let (ax, cg) = if !live::windowmanager_identity_continues(self.identity) {
+            (AxNamespace::Unreadable, CgPresentation::Incomplete)
+        } else {
+            let cg = match cg_list {
+                Ok(list) if list.skipped == 0 => presentation_for_pid(
+                    self.identity,
+                    list.windows.iter().map(|w| (w.pid, w.layer)),
+                ),
+                _ => CgPresentation::Incomplete,
+            };
+            (ax, cg)
         };
         Sample {
             started,
@@ -127,10 +150,13 @@ fn append(
     if row.spaces.len() >= 9 {
         return Err("append requires one display and a free Desktop ordinal through 9".to_owned());
     }
-    if live::fixture_windowmanager_pid().ok() != Some(route.pid) {
+    if !live::windowmanager_identity_continues(route.identity) {
         return Err("WindowManager identity changed before append".to_owned());
     }
     let mut pressed_pid = None;
+    // One-leg 45 s budget: `ActionBudget` holds back a 15 s cleanup
+    // reserve, leaving a 30 s main-phase window for this append leg;
+    // expiry refuses before dispatch. Same shape as the shared fixture add.
     let outcome = live::fixture_add_space_observed(
         before,
         route.cgid,
@@ -151,7 +177,7 @@ fn append(
             "append tracked; Mission Control close unproven: {error}"
         ));
     }
-    if pressed_pid != Some(route.pid) {
+    if pressed_pid != Some(route.identity.pid) {
         return Err("append tracked; WindowManager PID changed at press".to_owned());
     }
     Ok(sid)
@@ -173,7 +199,11 @@ fn close_unrelated(
         return Err("unrelated fixture lifetime changed before close".to_owned());
     }
     let open = route.sample();
-    if open.ax != (AxNamespace::Present { pid: route.pid }) {
+    if open.ax
+        != (AxNamespace::Present {
+            identity: route.identity,
+        })
+    {
         return Err(format!(
             "no exact open WindowManager tree before unrelated close ({})",
             open.ax.token()
@@ -245,7 +275,7 @@ fn run_trial(
     let candidate = CompositeCandidate {
         provenance: AppendProvenance {
             surface: McSurface::WindowManager,
-            pid: route.pid,
+            identity: route.identity,
         },
         display: 0,
         source_sid,
@@ -346,17 +376,23 @@ pub(crate) fn run(
             "requires a joined display with Desktop 1 current".to_owned(),
         ));
     }
-    let pid = live::fixture_windowmanager_pid().map_err(|e| setup(e.to_string()))?;
+    let identity = live::fixture_windowmanager_identity().map_err(|e| setup(e.to_string()))?;
     let route = Route {
         major,
         cgid: screen.cg_id,
-        pid,
+        identity,
     };
     let baseline_start = Instant::now();
     for index in 0..BASELINE_SAMPLES {
         let sample = route.sample();
-        if sample.ax != (AxNamespace::Absent { pid })
-            || sample.cg != (CgPresentation::Absent { pid })
+        if sample.ax
+            != (AxNamespace::Absent {
+                identity: route.identity,
+            })
+            || sample.cg
+                != (CgPresentation::Absent {
+                    identity: route.identity,
+                })
             || sample.topology.as_ref() != Some(&initial)
         {
             return Err(readback_error(

@@ -747,6 +747,11 @@ pub(crate) mod live {
     }
 
     /// Resolve the current session's exact WindowManager bundle and executable.
+    /// Main-(leg-)thread authenticator only: it reads the `NSWorkspace`
+    /// running-application table, so the composite sampler thread must
+    /// never call it. Sampler continuity rides
+    /// [`windowmanager_identity_continues`] against an identity captured
+    /// once via [`fixture_windowmanager_identity`].
     pub(crate) fn fixture_windowmanager_pid() -> Result<i32, McError> {
         let owner = McSurface::WindowManager;
         exact_surface_pid(owner)?
@@ -757,46 +762,98 @@ pub(crate) mod live {
             .ok_or_else(|| McError::Ownership("WindowManager identity unavailable".to_owned()))
     }
 
-    /// PID-keyed WindowManager namespace observation: the authenticated
-    /// press PID is re-verified by exact executable path on every call
-    /// (single-PID libproc read, sampler-thread safe), then traversed
-    /// fresh. A dead or replaced PID reads `Unreadable`, never absent.
-    pub(crate) fn windowmanager_ax_namespace_for_pid(
-        pid: i32,
+    /// Authenticated WindowManager identity for the composite fence,
+    /// captured on the main (leg) thread at preflight: the PID from the
+    /// exact bundle+executable resolution in [`fixture_windowmanager_pid`]
+    /// plus the kernel start time from libproc. An unreadable start time
+    /// refuses capture instead of minting a PID-only identity that a
+    /// reused PID could satisfy.
+    pub(crate) fn fixture_windowmanager_identity()
+    -> Result<crate::composite_readback::ProcessIdentity, McError> {
+        let pid = fixture_windowmanager_pid()?;
+        if crate::ffi::process_executable_path(pid).as_deref()
+            != Some(surface_executable(McSurface::WindowManager))
+        {
+            return Err(McError::Ownership(
+                "WindowManager executable identity unavailable".to_owned(),
+            ));
+        }
+        let (start_sec, start_usec) = crate::ffi::process_start_time(pid).ok_or_else(|| {
+            McError::Ownership("WindowManager process start time unreadable".to_owned())
+        })?;
+        Ok(crate::composite_readback::ProcessIdentity {
+            pid,
+            start_sec,
+            start_usec,
+        })
+    }
+
+    /// Sampler-safe WindowManager identity continuity for one captured
+    /// identity: the PID's exact executable still reads as the
+    /// WindowManager path via single-PID libproc (`proc_pidpath`) and
+    /// its kernel start time still equals the captured start time via
+    /// libproc `proc_pidinfo`. Both are single-PID kernel reads — no
+    /// AppKit, no `NSWorkspace` running-application table — so this is
+    /// safe on the composite sampler thread. A dead PID reads
+    /// neither and a reused PID under a new start time fails equality:
+    /// both refuse continuity. This is a point-in-time fence (a reuse
+    /// after the read is the usual TOCTOU), so callers place it as the
+    /// single post-read check fencing a joined sample.
+    pub(crate) fn windowmanager_identity_continues(
+        identity: crate::composite_readback::ProcessIdentity,
+    ) -> bool {
+        crate::ffi::process_executable_path(identity.pid).as_deref()
+            == Some(surface_executable(McSurface::WindowManager))
+            && crate::ffi::process_start_time(identity.pid)
+                == Some((identity.start_sec, identity.start_usec))
+    }
+
+    /// Fresh WindowManager AX namespace traversal stamped with a captured
+    /// identity. This read performs no identity-continuity check of its
+    /// own: a PID reused after the caller's check would traverse the
+    /// replacement process yet still stamp the captured identity, so
+    /// alone it can read `Absent` for a dead/reused PID. The caller must
+    /// fence the joined sample with one post-traversal
+    /// [`windowmanager_identity_continues`] check (the composite route
+    /// does); that post-check is what makes a dead/reused PID refuse in
+    /// the joined sample.
+    pub(crate) fn windowmanager_ax_namespace_traverse(
+        identity: crate::composite_readback::ProcessIdentity,
         cgid: u32,
     ) -> crate::composite_readback::AxNamespace {
         use crate::composite_readback::AxNamespace;
-        if fixture_windowmanager_pid().ok() != Some(pid) {
-            return AxNamespace::Unreadable;
-        }
-        let app = match ax_application_element(McSurface::WindowManager, pid) {
+        let app = match ax_application_element(McSurface::WindowManager, identity.pid) {
             Ok(Some(app)) => app,
             _ => return AxNamespace::Unreadable,
         };
-        namespace_from_app(pid, cgid, app)
+        namespace_from_app(identity, cgid, app)
     }
 
     /// Key one fresh WindowManager application element's `mc.display`
     /// nodes to `cgid` (shared tail of both namespace routes).
     fn namespace_from_app(
-        pid: i32,
+        identity: crate::composite_readback::ProcessIdentity,
         cgid: u32,
         app: crate::ffi::AxElement,
     ) -> crate::composite_readback::AxNamespace {
         use crate::composite_readback::AxNamespace;
         let displays = match surface_displays_from_application(McSurface::WindowManager, app) {
             Ok(McSurfaceExposure::Present(displays)) => displays,
-            Ok(McSurfaceExposure::Absent) => return AxNamespace::Absent { pid },
+            Ok(McSurfaceExposure::Absent) => {
+                return AxNamespace::Absent { identity };
+            }
             Err(_) => return AxNamespace::Unreadable,
         };
         for display in &displays {
             match crate::ffi::ax_display_id(display) {
-                Ok(Some(id)) if id == i64::from(cgid) => return AxNamespace::Present { pid },
+                Ok(Some(id)) if id == i64::from(cgid) => {
+                    return AxNamespace::Present { identity };
+                }
                 Ok(_) => {}
-                Err(_) => return AxNamespace::Partial { pid },
+                Err(_) => return AxNamespace::Partial { identity },
             }
         }
-        AxNamespace::Partial { pid }
+        AxNamespace::Partial { identity }
     }
 
     /// Read-only MC-group presence: `mc.display` under the preferred surface
