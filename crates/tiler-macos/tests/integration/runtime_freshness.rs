@@ -946,6 +946,10 @@ fn empty_observation_removes_all_and_cancels_batches() {
     // it a still-in-flight first apply would be mistaken for post-removal
     // work below.
     let _ = wait_applied(&fixture);
+    // Startup write readback can enqueue another plan after the first frame
+    // lands; its already-dispatched write would otherwise land after the
+    // drain and be misread as actuation of the empty plan.
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT_TIMEOUT);
     drain_applied(&fixture);
     // All windows gone: the whole empty desired set supersedes pending
     // frame state (cancelling the batch), and the configured empty snapshot
