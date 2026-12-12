@@ -12,7 +12,7 @@
 //! exactly one real left-click on the expected indicator segment (the
 //! Fullscreen Space glyph, or the away Desktop's numbered segment) and
 //! waits boundedly for the product's own pointer trace
-//! (`event=Some(LeftMouseUp)`, `outcome=submitted`) naming that slot.
+//! (`event=left-mouse-up`, `outcome=submitted`) naming that slot.
 //! No synthetic pointer input is ever fired. A wrong-segment or
 //! non-submitted click refuses the leg at once; the whole product
 //! stderr is rechecked through EOF after lifecycle finish so a double
@@ -112,13 +112,13 @@ impl PointerEvent {
 /// Parse one product pointer line strictly. A non-pointer line is
 /// `Ok(None)`. Any pointer record (`tiler-macos dev indicator pointer
 /// ...`) MUST be a real submitted left click naming a slot
-/// (`event=Some(LeftMouseUp)`, `outcome=submitted`,
+/// (`event=left-mouse-up`, `outcome=submitted`,
 /// `group_slot_label=Some((group, position, "title"))`): a right/non-
 /// submit record, an off-segment click (`group_slot_label=None` /
 /// `outcome=no-slot`), or a malformed tuple is a hard refusal, never
 /// discarded. The outcome is the final field and the slot tuple is
 /// read structurally, never by whitespace splitting (the
-/// global/window fields contain spaces).
+/// window and screen fields contain spaces).
 fn parse_pointer_line(line: &str) -> Result<Option<PointerEvent>, String> {
     let Some(rest) = line.strip_prefix("tiler-macos dev indicator pointer ") else {
         return Ok(None);
@@ -128,7 +128,7 @@ fn parse_pointer_line(line: &str) -> Result<Option<PointerEvent>, String> {
             "physical pointer witness: pointer record is not a submitted left click ({why})"
         ))
     };
-    if !rest.contains("event=Some(LeftMouseUp)") {
+    if !rest.starts_with("event=left-mouse-up ") {
         return refuse("not a left-button release");
     }
     let Some(outcome) = rest.rsplit("outcome=").next() else {
@@ -641,7 +641,7 @@ mod tests {
 
     fn pointer_line(position: usize, title: &str, outcome: &str) -> String {
         format!(
-            "tiler-macos dev indicator pointer event=Some(LeftMouseUp) modifiers=0x0 global=(100.0, 900.0) button_and_image_x=Some(42.0) window=Some((7, ((0.0, 0.0), (200.0, 24.0)))) screen=Some(((0.0, 0.0), (1512.0, 982.0))) group_slot_label=Some((1, {position}, \"{title}\")) outcome={outcome}"
+            "tiler-macos dev indicator pointer event=left-mouse-up modifiers=0x0 global=(100.0,900.0) button_and_image_x=Some((42.0, 40.0)) window=Some((7, (0.0, 0.0, 200.0, 24.0))) screen=Some((0.0, 0.0, 1512.0, 982.0)) group_slot_label=Some((1, {position}, \"{title}\")) outcome={outcome}"
         )
     }
 
@@ -674,15 +674,15 @@ mod tests {
         // non-release event, an off-segment click with no slot.
         assert!(parse_pointer_line(&pointer_line(6, "5", "menu-request")).is_err());
         assert!(parse_pointer_line(
-            "tiler-macos dev indicator pointer event=Some(LeftMouseDown) modifiers=0x0 global=(1.0, 2.0) button_and_image_x=None window=None screen=None group_slot_label=None outcome=menu-request",
+            "tiler-macos dev indicator pointer event=other modifiers=0x0 global=(1.0,2.0) button_and_image_x=None window=None screen=None group_slot_label=None outcome=menu-request",
         )
         .is_err());
         assert!(parse_pointer_line(
-            "tiler-macos dev indicator pointer event=Some(RightMouseDown) modifiers=0x0 global=(1.0, 2.0) button_and_image_x=None window=None screen=None group_slot_label=None outcome=menu-request",
+            "tiler-macos dev indicator pointer event=none modifiers=0x0 global=(1.0,2.0) button_and_image_x=None window=None screen=None group_slot_label=None outcome=menu-request",
         )
         .is_err());
         assert!(parse_pointer_line(
-            "tiler-macos dev indicator pointer event=Some(LeftMouseUp) modifiers=0x0 global=(1.0, 2.0) button_and_image_x=None window=None screen=None group_slot_label=None outcome=no-slot",
+            "tiler-macos dev indicator pointer event=left-mouse-up modifiers=0x0 global=(1.0,2.0) button_and_image_x=None window=None screen=None group_slot_label=None outcome=no-slot",
         )
         .is_err());
         // Non-pointer lines are not records at all.
@@ -750,7 +750,7 @@ mod tests {
         // Stray: an off-segment left-click record anywhere in the file
         // (even before the first prompt) refuses through strict parsing.
         let stray = format!(
-            "tiler-macos dev indicator pointer event=Some(LeftMouseUp) modifiers=0x0 global=(1.0, 2.0) button_and_image_x=None window=None screen=None group_slot_label=None outcome=no-slot\n{good}"
+            "tiler-macos dev indicator pointer event=left-mouse-up modifiers=0x0 global=(1.0,2.0) button_and_image_x=None window=None screen=None group_slot_label=None outcome=no-slot\n{good}"
         );
         assert!(verify_pointer_events(&stray, &expected).is_err());
     }

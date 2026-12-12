@@ -8591,8 +8591,9 @@ mod macos {
                 // AXPress arrives with no event or a non-mouse one) opens
                 // the mirror menu; there is no pointer target to infer.
                 let kind = event.as_deref().map(objc2_app_kit::NSEvent::r#type);
+                let left_mouse_up = kind == Some(objc2_app_kit::NSEventType::LeftMouseUp);
                 let modifiers = event.as_deref().map(status_item_modifier_flags);
-                let menu_intent = kind != Some(objc2_app_kit::NSEventType::LeftMouseUp)
+                let menu_intent = !left_mouse_up
                     || modifiers.is_some_and(|flags| {
                         flags.contains(objc2_app_kit::NSEventModifierFlags::Control)
                     });
@@ -8612,9 +8613,16 @@ mod macos {
                         .and_then(|window| window.screen())
                         .map(|screen| frame_tuple(screen.frame()));
                     let slot = slot.map(|slot| (slot.group, slot.click.position, slot.title.as_str()));
+                    let event_token = if left_mouse_up {
+                        "left-mouse-up"
+                    } else if kind.is_some() {
+                        "other"
+                    } else {
+                        "none"
+                    };
                     let _ = writeln!(
                         std::io::stderr().lock(),
-                        "tiler-macos dev indicator pointer event={kind:?} modifiers={:#x} global=({:.1},{:.1}) button_and_image_x={x:?} window={window_frame:?} screen={screen:?} group_slot_label={slot:?} outcome={outcome}",
+                        "tiler-macos dev indicator pointer event={event_token} modifiers={:#x} global=({:.1},{:.1}) button_and_image_x={x:?} window={window_frame:?} screen={screen:?} group_slot_label={slot:?} outcome={outcome}",
                         modifiers.map_or(0, |flags| flags.bits()), pointer.x, pointer.y,
                     );
                 };
