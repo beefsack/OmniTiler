@@ -377,6 +377,270 @@ fn trigger_selects_notification_topology_arrival_backstop() {
 }
 
 #[test]
+fn close_recovery_waits_50_100_200_deadlines_50_150_350() {
+    // Exponential waits between attempts: exact held WID arms at +50;
+    // each still-owned CG answer spends one attempt and waits the
+    // NEXT interval (100, then 200) — ideal deadlines 50/150/350.
+    let mut sched = CloseRecoveryScheduler::default();
+    sched.sync(&[7], 1_000);
+    assert_eq!(sched.next_deadline_ms(false), Some(1_050));
+    assert_eq!(
+        sched.due_action(1_049, false, false),
+        CloseRecoveryAction::Wait
+    );
+    assert_eq!(
+        sched.due_action(1_050, false, false),
+        CloseRecoveryAction::QueryCg(vec![7])
+    );
+    assert_eq!(
+        sched.record_cg_query(1_050, &[7], true, &[7, 8]),
+        CloseRecoveryOutcome::StillOwned
+    );
+    assert_eq!(sched.next_deadline_ms(false), Some(1_150));
+    assert_eq!(
+        sched.record_cg_query(1_150, &[7], true, &[7]),
+        CloseRecoveryOutcome::StillOwned
+    );
+    assert_eq!(sched.next_deadline_ms(false), Some(1_350));
+    assert_eq!(
+        sched.record_cg_query(1_350, &[7], true, &[7]),
+        CloseRecoveryOutcome::StillOwned
+    );
+    assert_eq!(
+        sched.next_deadline_ms(false),
+        None,
+        "third still-owned answer exhausts the cap"
+    );
+}
+
+#[test]
+fn close_recovery_unreadable_spends_and_exhaustion_never_refills_on_reread() {
+    let mut sched = CloseRecoveryScheduler::default();
+    sched.sync(&[7], 0);
+    // Unreadable oracle spends the attempt exactly like still-owned:
+    // no disappearance, no snapshot decision, next attempt +50.
+    assert_eq!(
+        sched.record_cg_query(50, &[7], false, &[]),
+        CloseRecoveryOutcome::StillOwned
+    );
+    assert_eq!(sched.next_deadline_ms(false), Some(150));
+    sched.record_cg_query(150, &[7], false, &[]);
+    sched.record_cg_query(350, &[7], false, &[]);
+    assert_eq!(sched.next_deadline_ms(false), None);
+    // Unrelated re-reads re-syncing the same continuing hold must not
+    // refill the spent cap.
+    sched.sync(&[7], 10_000);
+    assert_eq!(sched.next_deadline_ms(false), None);
+    assert_eq!(
+        sched.due_action(10_000, false, false),
+        CloseRecoveryAction::Wait
+    );
+}
+
+#[test]
+fn close_recovery_disappearance_terminal_until_hold_clears() {
+    let mut sched = CloseRecoveryScheduler::default();
+    sched.sync(&[7], 1_000);
+    // First actual disappearance: snapshot-now outcome, arm terminal
+    // so the same still-published hold cannot re-arm and spin.
+    assert_eq!(
+        sched.record_cg_query(1_050, &[7], true, &[8]),
+        CloseRecoveryOutcome::Disappeared(vec![7])
+    );
+    assert_eq!(sched.next_deadline_ms(false), None);
+    sched.sync(&[7], 2_000);
+    assert_eq!(sched.next_deadline_ms(false), None);
+    // Accepted reappearance/gone clears the published hold: episode ends.
+    sched.sync(&[], 3_000);
+    sched.sync(&[7], 4_000);
+    assert_eq!(
+        sched.next_deadline_ms(false),
+        Some(4_050),
+        "a fresh hold episode arms fresh"
+    );
+    // Per-WID independence: a newly held sibling arms without refilling
+    // an exhausted wid.
+    let mut sched = CloseRecoveryScheduler::default();
+    sched.sync(&[7], 0);
+    for t in [50, 150, 350] {
+        sched.record_cg_query(t, &[7], true, &[7]);
+    }
+    sched.sync(&[7, 9], 500);
+    assert_eq!(sched.next_deadline_ms(false), Some(550));
+    assert_eq!(
+        sched.due_action(550, false, false),
+        CloseRecoveryAction::QueryCg(vec![9]),
+        "only the fresh wid is due; the exhausted wid stays spent"
+    );
+}
+
+#[test]
+fn close_recovery_pause_freezes_and_resume_fires_overdue_once() {
+    let mut sched = CloseRecoveryScheduler::default();
+    sched.sync(&[7], 1_000);
+    // Focused-fullscreen game pause: no CG poll runs, no deadline
+    // exists, attempts and schedule are frozen (not refilled).
+    assert_eq!(
+        sched.due_action(5_000, true, false),
+        CloseRecoveryAction::Wait
+    );
+    assert_eq!(sched.next_deadline_ms(true), None);
+    // Resume long past +50: exactly one overdue attempt fires, and the
+    // next attempt is spaced from the actual fire time (no spin burst).
+    assert_eq!(
+        sched.due_action(5_000, false, false),
+        CloseRecoveryAction::QueryCg(vec![7])
+    );
+    sched.record_cg_query(5_000, &[7], true, &[7]);
+    assert_eq!(sched.next_deadline_ms(false), Some(5_100));
+    assert_eq!(
+        sched.due_action(5_000, false, false),
+        CloseRecoveryAction::Wait
+    );
+}
+
+#[test]
+fn close_recovery_event_wins_over_due_cg_query_and_no_hold_never_arms() {
+    let mut sched = CloseRecoveryScheduler::default();
+    // No hold: nothing arms, however much time passes.
+    sched.sync(&[], 0);
+    assert_eq!(sched.next_deadline_ms(false), None);
+    sched.sync(&[7], 0);
+    // A delivered event/generation reread in the same turn wins: the CG
+    // attempt is not spent on an event turn.
+    assert_eq!(sched.due_action(50, false, true), CloseRecoveryAction::Wait);
+    assert_eq!(sched.next_deadline_ms(false), Some(50));
+    // Context/lifetime invalidation disarms fully.
+    sched.clear();
+    assert_eq!(sched.next_deadline_ms(false), None);
+    assert_eq!(
+        sched.due_action(10_000, false, false),
+        CloseRecoveryAction::Wait
+    );
+}
+
+#[test]
+fn close_recovery_mixed_result_spends_every_queried_wid() {
+    // Due [7, 8], oracle lists only 8: 7 disappears AND 8's attempt is
+    // spent (next wait 100 from the fire) — no immediate CG retry for
+    // the still-owned sibling.
+    let mut sched = CloseRecoveryScheduler::default();
+    sched.sync(&[7, 8], 0);
+    assert_eq!(
+        sched.due_action(50, false, false),
+        CloseRecoveryAction::QueryCg(vec![7, 8])
+    );
+    assert_eq!(
+        sched.record_cg_query(50, &[7, 8], true, &[8]),
+        CloseRecoveryOutcome::Disappeared(vec![7])
+    );
+    assert_eq!(sched.next_deadline_ms(false), Some(150));
+    assert_eq!(
+        sched.due_action(50, false, false),
+        CloseRecoveryAction::Wait,
+        "still-owned 8 was spent, not immediately re-queried"
+    );
+    assert_eq!(
+        sched.due_action(150, false, false),
+        CloseRecoveryAction::QueryCg(vec![8]),
+        "only the spent sibling reschedules; the disappeared wid is terminal"
+    );
+}
+
+#[test]
+fn cg_held_gate_missing_clears_stale_suppresses_and_resume_retains_budget() {
+    use crate::runtime_shared::PublishedCgHeld;
+    use std::sync::Arc;
+    let entry = |generation: u64, revision: u64, wids: &[u32]| PublishedCgHeld {
+        generation,
+        revision,
+        wids: Arc::from(wids),
+    };
+    // Absent entry is the authoritative no-hold state, distinct from
+    // stale: the poll clears its scheduler on Missing.
+    assert_eq!(cg_held_gate(None, 3, 7), CgHeldGate::Missing);
+    // Stale launch generation or stale context revision: suppressed.
+    let stale_gen = entry(2, 7, &[7]);
+    assert_eq!(cg_held_gate(Some(&stale_gen), 3, 7), CgHeldGate::Stale);
+    let stale_rev = entry(3, 6, &[7]);
+    assert_eq!(cg_held_gate(Some(&stale_rev), 3, 7), CgHeldGate::Stale);
+    // Current entry syncs the exact held slice.
+    let current = entry(3, 7, &[7]);
+    assert_eq!(
+        cg_held_gate(Some(&current), 3, 7),
+        CgHeldGate::Current(&[7][..])
+    );
+    // Scheduler consequence as poll/park drive it: arm and spend once
+    // under a current entry, then the entry goes stale (revision
+    // move) — ALL periodic CG due/deadline activity suspends while
+    // the attempt count is retained; on resume the overdue attempt
+    // fires exactly once and the next wait proves the budget (350,
+    // not a refilled 150/50 schedule).
+    let mut sched = CloseRecoveryScheduler::default();
+    sched.sync(&[7], 0);
+    sched.record_cg_query(50, &[7], true, &[7]);
+    assert_eq!(sched.next_deadline_ms(false), Some(150));
+    let suspended = matches!(cg_held_gate(Some(&stale_rev), 3, 7), CgHeldGate::Stale);
+    assert!(suspended);
+    assert_eq!(
+        sched.due_action(150, suspended, false),
+        CloseRecoveryAction::Wait
+    );
+    assert_eq!(sched.next_deadline_ms(suspended), None);
+    assert_eq!(
+        sched.due_action(150, false, false),
+        CloseRecoveryAction::QueryCg(vec![7]),
+        "resume fires the retained overdue attempt exactly once"
+    );
+    sched.record_cg_query(150, &[7], true, &[7]);
+    assert_eq!(
+        sched.next_deadline_ms(false),
+        Some(350),
+        "attempt count retained across the stale window, not refilled"
+    );
+    // Missing entry clears retained arms outright (authoritative
+    // no-hold: emptied / terminated / context-cleared).
+    match cg_held_gate(None, 3, 7) {
+        CgHeldGate::Missing => sched.clear(),
+        other => panic!("expected Missing, got {other:?}"),
+    }
+    assert_eq!(sched.next_deadline_ms(false), None);
+}
+
+#[test]
+fn periodic_backstop_and_poll_deadline_suspend_while_game_paused() {
+    // While paused the 1 s periodic backstop is suspended even far past
+    // its interval, and no poll deadline exists (backstop, observer
+    // retry, and recovery all park until an event or the pause edge).
+    assert!(!periodic_backstop_due(
+        true,
+        false,
+        60_000,
+        Some(0),
+        None,
+        INTERVAL
+    ));
+    assert!(periodic_backstop_due(
+        false,
+        false,
+        60_000,
+        Some(0),
+        None,
+        INTERVAL
+    ));
+    assert_eq!(poll_deadline_ms(true, Some(1_000), Some(50)), None);
+    assert_eq!(poll_deadline_ms(false, Some(1_000), Some(50)), Some(50));
+    assert_eq!(poll_deadline_ms(false, Some(1_000), None), Some(1_000));
+    // Event paths stay intact under pause: a notification still selects
+    // an immediate reread even with the periodic backstop suspended.
+    let backstop = periodic_backstop_due(true, false, 60_000, Some(0), None, INTERVAL);
+    assert_eq!(
+        select_scoped_reread_trigger(true, false, false, backstop, false),
+        Some("notification")
+    );
+}
+
+#[test]
 fn owner_consumes_real_cell_topology_and_arrival_without_ax() {
     use std::sync::Arc;
 

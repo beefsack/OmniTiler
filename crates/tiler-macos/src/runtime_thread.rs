@@ -2194,10 +2194,20 @@ fn handle_drag_gesture(
 
 /// Publish the effective core cursor state to the shared observer gate.
 /// Read-only over the session's engine; the observer never infers either
-/// value itself.
-fn publish_cursor_gate(cursor_gate: &CoreCursorGate, session: &mut WorldSession) {
+/// value itself. The focused-fullscreen game pause also lands in the
+/// native-context cell (sticky, edge-waking registered owners): while
+/// it is active owners suspend periodic scoped recovery deadlines and
+/// park without polling; the falling edge wakes them to resume overdue
+/// recovery. Steady republication wakes nobody.
+fn publish_cursor_gate(
+    cursor_gate: &CoreCursorGate,
+    cell: &crate::runtime_shared::NativeContextCell,
+    session: &mut WorldSession,
+) {
     let engine = session.engine_mut();
-    cursor_gate.publish(engine.focus_follows_cursor(), engine.cursor_game_paused());
+    let game_paused = engine.cursor_game_paused();
+    cursor_gate.publish(engine.focus_follows_cursor(), game_paused);
+    cell.publish_game_paused(game_paused);
 }
 
 /// Engine owner: the sole owner of the [`WorldSession`] (retained world
@@ -2261,7 +2271,8 @@ pub(crate) fn engine_main(
     // The observer's gate starts closed (default off): publish the effective
     // settings before readiness so an enabled run samples immediately and a
     // disabled run never touches AX.
-    publish_cursor_gate(&cursor_gate, &mut session);
+    let native_cell = lock_shared(&shared).native_cell.clone();
+    publish_cursor_gate(&cursor_gate, &native_cell, &mut session);
     let mut retained = RetainedCore::default();
     let _ = ready_tx.send(());
     loop {
@@ -2283,7 +2294,7 @@ pub(crate) fn engine_main(
         );
         // Settings and staged focus change only through engine jobs, so the
         // gate is republished once per job (lock-free atomics, no timer).
-        publish_cursor_gate(&cursor_gate, &mut session);
+        publish_cursor_gate(&cursor_gate, &native_cell, &mut session);
     }
     // An exit that was never asked for (inbox closed without stop) is
     // observable evidence, not a silent idle end: counted, logged, and
@@ -2441,6 +2452,14 @@ pub(crate) fn process_job(
                 return;
             }
             let removed = retained.apps.remove(&pid);
+            // Lifetime end disarms bounded close recovery for this PID:
+            // the published held set dies with the roster it came from.
+            // Generation-matched removal only: a stale terminate must
+            // not disarm a relaunched owner's fresh hold, and a PID
+            // with no hold stores nothing.
+            lock_shared(shared)
+                .native_cell
+                .remove_cg_held(pid, generation);
             let (closed, roster_ids): (Vec<WindowId>, Vec<WindowId>) = removed
                 .map(|app| {
                     let members: Vec<WindowId> = app

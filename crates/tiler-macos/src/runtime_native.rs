@@ -992,6 +992,41 @@ pub(crate) fn handle_scoped_observation(
     // frame, or a frame no single FULL output uniquely owns) keep this
     // PID incomplete; grounded rows and homed rows do not hold.
     crate::runtime_core::audit_roster_hold(retained, pid, &ctx, detached_enabled);
+    // Publish the exact held set for bounded close recovery, fenced by
+    // this lifetime's generation + the current context revision:
+    // computed only now, on post-acceptance retained state, so the
+    // owning backend arms solely for lifetimes this acceptance
+    // actually holds (never CG chrome, healthy hidden/parked rows, or
+    // an unreadable oracle). Covering acceptances (or a relaunch,
+    // whose roster this acceptance cleared) publish the full exact
+    // set. An authoritative non-covering acceptance (complete oracle)
+    // publishes only the intersection with the previously published
+    // set for this generation: lifetimes it removed/grounded disarm,
+    // lifetimes it still holds keep identity (budget preserved),
+    // and it arms nothing new. A CG-unreadable read publishes nothing.
+    {
+        let cell = lock_shared(shared).native_cell.clone();
+        if covering || relaunched {
+            let held =
+                crate::runtime_core::cg_held_wids(retained, pid, &snapshot, &ctx, detached_enabled);
+            cell.publish_cg_held(pid, generation, ctx.revision, &held);
+        } else if snapshot.cg_complete
+            && let Some(previous) = cell
+                .cg_held(pid)
+                .filter(|entry| entry.generation == generation)
+        {
+            let previous_wids: &[u32] = &previous.wids;
+            let held = crate::runtime_core::cg_held_wids_continuing(
+                retained,
+                pid,
+                &snapshot,
+                &ctx,
+                detached_enabled,
+                previous_wids,
+            );
+            cell.publish_cg_held(pid, generation, ctx.revision, &held);
+        }
+    }
     emit(
         shared,
         pid,

@@ -107,6 +107,11 @@ pub struct EffectHook {
     /// Freshest main-thread frontmost: PID plus bundle (`None` = unknown
     /// session, which denies). Supplied per bind, never read off-main.
     pub frontmost: Option<(u32, Option<String>)>,
+    /// Owning worker's launch generation (constant for this backend
+    /// instance's lifetime): fences engine-published CG-held handoffs
+    /// so a relaunched owner never arms a stale hold published for a
+    /// dead lifetime. Supplied per bind from the worker's own stamp.
+    pub generation: u64,
 }
 
 /// Per-app AX backend. Created, driven, and destroyed inside the owning app

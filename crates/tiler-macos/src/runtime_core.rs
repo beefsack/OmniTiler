@@ -1380,6 +1380,123 @@ pub(crate) fn rehydrate_cg_alive(
     extra
 }
 
+/// Exact accepted CG-alive held WIDs for one PID after an accepted
+/// covering read has been fully applied (covering prune, CG-alive
+/// re-homing/parking, homing, and the hold audit — callers invoke this
+/// last, on post-acceptance retained state). A wid is held exactly
+/// when every one of these holds: it is a retained roster lifetime
+/// with a live observed frame and no classifier exclusion; the
+/// accepted snapshot is covering and complete-oracle (CG-unreadable
+/// and non-covering reads arm nothing, preserving their
+/// hidden/unknown rules) and lists the wid as owned while listing it
+/// in neither live windows nor exclusions; fresh re-homing did not
+/// home it (healthy hidden members are homed, never held); and it is
+/// not a healthy parked detached lifetime (detached membership at the
+/// current revision, stamped by `rehydrate_cg_alive` for parked rows
+/// only). Roster-unknown CG-owned wids (AX-never-enumerated app
+/// chrome) are not roster lifetimes and never appear. Sorted by wid.
+/// This is the sole arming predicate for bounded close recovery: when
+/// it returns empty there is no hold to recover.
+pub(crate) fn cg_held_wids(
+    retained: &RetainedCore,
+    pid: u32,
+    snapshot: &crate::runtime_types::ScopedBackendSnapshot,
+    ctx: &NativeContext,
+    detached_enabled: bool,
+) -> Vec<u32> {
+    if !snapshot.cg_complete
+        || !snapshot_is_covering(snapshot.windows.is_empty(), snapshot.excluded > 0)
+    {
+        return Vec::new();
+    }
+    let Some(app) = retained.apps.get(&pid) else {
+        return Vec::new();
+    };
+    // Hot-path gate: a complete roster (the normal snapshot) returns
+    // before any scan or allocation. Gated on `roster_incomplete`
+    // itself, never the cause string: `audit_roster_hold` may have
+    // overwritten `cg-alive` with an unrelated unrepresentable row,
+    // and that must not lose an exact CG-held WID.
+    if !app.roster_incomplete {
+        return Vec::new();
+    }
+    app.roster
+        .keys()
+        .copied()
+        .filter(|wid| wid_is_cg_held(retained, pid, snapshot, ctx, detached_enabled, *wid))
+        .collect()
+}
+
+/// Continuing held WIDs after an authoritative NON-covering acceptance
+/// (complete oracle only; callers gate `snapshot.cg_complete`):
+/// previously published held WIDs (`previous`, sorted) that this
+/// acceptance still holds under the same per-WID predicate as
+/// [`cg_held_wids`]. WIDs this acceptance removed (pruned) or grounded
+/// (homed/parked) drop out — disarming exactly them — while WIDs still
+/// held keep their identity in the published set, so the owner's
+/// per-WID attempt budget for a continuing hold is preserved, never
+/// reset. WIDs not in `previous` never appear: a non-covering read
+/// arms nothing new. Sorted by wid (previous order preserved).
+pub(crate) fn cg_held_wids_continuing(
+    retained: &RetainedCore,
+    pid: u32,
+    snapshot: &crate::runtime_types::ScopedBackendSnapshot,
+    ctx: &NativeContext,
+    detached_enabled: bool,
+    previous: &[u32],
+) -> Vec<u32> {
+    debug_assert!(snapshot.cg_complete);
+    previous
+        .iter()
+        .copied()
+        .filter(|wid| wid_is_cg_held(retained, pid, snapshot, ctx, detached_enabled, *wid))
+        .collect()
+}
+
+/// Per-WID CG-held predicate shared by [`cg_held_wids`] and
+/// [`cg_held_wids_continuing`]: retained roster lifetime with a live
+/// observed frame and no exclusion, AX-absent (neither live nor
+/// excluded in the accepted snapshot) yet CG-owned there, not homed
+/// by fresh re-homing/member partition, and not a healthy parked
+/// detached lifetime at the current revision. Linear scans over the
+/// snapshot slices (bounded by the window inventory): no sets are
+/// built on any path.
+fn wid_is_cg_held(
+    retained: &RetainedCore,
+    pid: u32,
+    snapshot: &crate::runtime_types::ScopedBackendSnapshot,
+    ctx: &NativeContext,
+    detached_enabled: bool,
+    wid: u32,
+) -> bool {
+    let Some(app) = retained.apps.get(&pid) else {
+        return false;
+    };
+    let Some(entry) = app.roster.get(&wid) else {
+        return false;
+    };
+    if entry.excluded.is_some() || entry.observed.is_none() {
+        return false;
+    }
+    if snapshot.windows.iter().any(|w| w.wid == wid)
+        || snapshot.excluded_reasons.iter().any(|o| o.wid == wid)
+        || !snapshot.cg_owner_wids.contains(&wid)
+    {
+        return false;
+    }
+    if retained.window_domains.contains_key(&window_id(pid, wid)) {
+        return false;
+    }
+    if detached_enabled
+        && entry
+            .detached_membership
+            .is_some_and(|(revision, _sid)| revision == ctx.revision)
+    {
+        return false;
+    }
+    true
+}
+
 /// Record synthetic (metadataless) homing: every retained window of one
 /// PID belongs to the skeleton domain. Legacy observations carry no Space
 /// membership, so without this the world builder could not home, focus,
@@ -2130,6 +2247,397 @@ mod tests {
             retained
                 .engine_managed_facts_for("not-a-window", Some(&ctx))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn cg_held_wids_exact_covering_hold_then_fresh_disappearance_prunes() {
+        use crate::runtime_types::{CgAliveDetail, RetainedFullscreenRead, ScopedBackendSnapshot};
+        fn live_entry(wid: u32) -> RosterEntry {
+            RosterEntry {
+                observed: Some(observed(wid, 0, 0, 100, 100)),
+                spaces: Vec::new(),
+                detached_membership: None,
+                fullscreen_meta: false,
+                minimized_meta: false,
+                hidden_meta: false,
+                excluded: None,
+                role: None,
+                subrole: None,
+                modal: None,
+                resizable: None,
+                layer: None,
+                app_id: None,
+                activation_policy: None,
+            }
+        }
+        fn covering_snapshot(
+            cg_owner_wids: Vec<u32>,
+            cg_alive: Vec<CgAliveDetail>,
+        ) -> ScopedBackendSnapshot {
+            ScopedBackendSnapshot {
+                windows: vec![observed(8, 0, 0, 100, 100)],
+                focused_wid: None,
+                focus_cg_owned: false,
+                focus_evidence: None,
+                sys_focus: None,
+                global_focus: None,
+                meta: vec![meta(8, &[11])],
+                excluded: 0,
+                excluded_reasons: Vec::new(),
+                cg_complete: true,
+                cg_owner_wids,
+                cg_alive,
+                revision: 7,
+            }
+        }
+        let ctx = native_ctx();
+        let d1 = DomainKey {
+            output: OutputId("macos-display-1".to_owned()),
+            workspace: WorkspaceId("space-11".to_owned()),
+        };
+        let mut retained = RetainedCore::default();
+        retained.apps.insert(
+            1001,
+            RetainedApp {
+                generation: 1,
+                seq_last: 1,
+                cmd_counter: 0,
+                windows: Vec::new(),
+                focused_wid: None,
+                roster: BTreeMap::from([(7, live_entry(7))]),
+                roster_incomplete: false,
+                roster_cause: String::new(),
+            },
+        );
+        retained.window_domains.insert("1001_7".to_owned(), d1);
+        // Covering read: sibling 8 live, managed 7 AX-absent but CG-owned
+        // (plus AX-never-enumerated chrome 99). 7 is the exact held wid.
+        let snap = covering_snapshot(
+            vec![7, 8, 99],
+            vec![CgAliveDetail {
+                wid: 7,
+                spaces: vec![11],
+                layer: 0,
+                onscreen: true,
+                bounds: Some((0, 0, 100, 100)),
+                retained: RetainedFullscreenRead::NotAttempted,
+            }],
+        );
+        let closed = apply_roster_covering(&mut retained, 1001, &snap, &ctx);
+        assert!(closed.is_empty(), "cg-alive wid is retained, never closed");
+        assert_eq!(
+            retained.apps.get(&1001).expect("app").roster_cause,
+            "cg-alive"
+        );
+        let extra = rehydrate_cg_alive(&mut retained, 1001, &snap, &ctx, true);
+        let (mut members, _) = partition_scoped_members(&snap.windows, &snap.meta, &ctx);
+        for (key, windows) in extra {
+            members.entry(key).or_default().extend(windows);
+        }
+        note_scoped_members(&mut retained, 1001, &members);
+        let held = cg_held_wids(&retained, 1001, &snap, &ctx, true);
+        assert_eq!(
+            held,
+            vec![7],
+            "exact held wid only; chrome 99 and live sibling 8 never arm"
+        );
+        // One timeline, held at t=0: the production scheduler arms the
+        // exact held set from this acceptance. Fake-CG probe at +50
+        // still lists 7 (spent, next wait 100); probe at +150 no longer
+        // lists it — disappearance decision at 150 ms, far before the
+        // 1 s ordinary backstop — then the fresh snapshot below prunes.
+        {
+            use crate::native_tile_backend::{
+                CloseRecoveryAction, CloseRecoveryOutcome, CloseRecoveryScheduler,
+            };
+            let mut sched = CloseRecoveryScheduler::default();
+            sched.sync(&held, 0);
+            assert_eq!(sched.next_deadline_ms(false), Some(50));
+            assert_eq!(
+                sched.due_action(50, false, false),
+                CloseRecoveryAction::QueryCg(vec![7])
+            );
+            assert_eq!(
+                sched.record_cg_query(50, &[7], true, &[7, 8, 99]),
+                CloseRecoveryOutcome::StillOwned
+            );
+            assert_eq!(sched.next_deadline_ms(false), Some(150));
+            assert_eq!(
+                sched.due_action(150, false, false),
+                CloseRecoveryAction::QueryCg(vec![7])
+            );
+            assert_eq!(
+                sched.record_cg_query(150, &[7], true, &[8, 99]),
+                CloseRecoveryOutcome::Disappeared(vec![7]),
+                "first actual CG disappearance decides snapshot-now at 150 ms"
+            );
+            assert_eq!(sched.next_deadline_ms(false), None);
+        }
+        // First actual disappearance: a fresh covering snapshot (sibling
+        // remains) with a complete oracle not listing 7 prunes it at once.
+        let gone = covering_snapshot(vec![8], Vec::new());
+        let closed = apply_roster_covering(&mut retained, 1001, &gone, &ctx);
+        assert_eq!(closed, vec![WindowId("1001_7".to_owned())]);
+        let app = retained.apps.get(&1001).expect("app");
+        assert!(!app.roster.contains_key(&7), "disappeared wid removed");
+        assert!(
+            app.roster.contains_key(&8),
+            "sibling remains (covering reflow)"
+        );
+        assert_eq!(
+            cg_held_wids(&retained, 1001, &gone, &ctx, true),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn cg_held_wids_continuing_non_covering_disarms_removed_keeps_budget() {
+        use crate::runtime_types::ScopedBackendSnapshot;
+        fn live_entry(wid: u32) -> RosterEntry {
+            RosterEntry {
+                observed: Some(observed(wid, 0, 0, 100, 100)),
+                spaces: Vec::new(),
+                detached_membership: None,
+                fullscreen_meta: false,
+                minimized_meta: false,
+                hidden_meta: false,
+                excluded: None,
+                role: None,
+                subrole: None,
+                modal: None,
+                resizable: None,
+                layer: None,
+                app_id: None,
+                activation_policy: None,
+            }
+        }
+        fn blank_snapshot(cg_owner_wids: Vec<u32>) -> ScopedBackendSnapshot {
+            ScopedBackendSnapshot {
+                windows: Vec::new(),
+                focused_wid: None,
+                focus_cg_owned: false,
+                focus_evidence: None,
+                sys_focus: None,
+                global_focus: None,
+                meta: Vec::new(),
+                excluded: 0,
+                excluded_reasons: Vec::new(),
+                cg_complete: true,
+                cg_owner_wids,
+                cg_alive: Vec::new(),
+                revision: 7,
+            }
+        }
+        let ctx = native_ctx();
+        let blank = blank_snapshot(vec![7, 8]);
+        let mut retained = RetainedCore::default();
+        retained.apps.insert(
+            1001,
+            RetainedApp {
+                generation: 1,
+                seq_last: 1,
+                cmd_counter: 0,
+                windows: Vec::new(),
+                focused_wid: None,
+                roster: BTreeMap::from([(7, live_entry(7)), (8, live_entry(8))]),
+                roster_incomplete: true,
+                roster_cause: "blank-hidden".to_owned(),
+            },
+        );
+        // Still held after the non-covering read: identity preserved
+        // (the owner's per-WID budget survives), never newly armed.
+        assert_eq!(
+            cg_held_wids_continuing(&retained, 1001, &blank, &ctx, true, &[7, 8]),
+            vec![7, 8]
+        );
+        assert!(
+            cg_held_wids_continuing(&retained, 1001, &blank, &ctx, true, &[9]).is_empty(),
+            "non-covering intersection never arms a wid outside the previous set"
+        );
+        // Authoritative removal: prune 8 from the roster (as the
+        // non-covering current-homed prune does) — 8 disarms, 7 stays.
+        retained.apps.get_mut(&1001).expect("app").roster.remove(&8);
+        assert_eq!(
+            cg_held_wids_continuing(&retained, 1001, &blank, &ctx, true, &[7, 8]),
+            vec![7],
+            "removed lifetime disarms without touching the continuing budget"
+        );
+        // Grounding: homing 7 (fresh member) also drops it.
+        retained.window_domains.insert(
+            "1001_7".to_owned(),
+            DomainKey {
+                output: OutputId("macos-display-1".to_owned()),
+                workspace: WorkspaceId("space-11".to_owned()),
+            },
+        );
+        assert!(cg_held_wids_continuing(&retained, 1001, &blank, &ctx, true, &[7]).is_empty());
+    }
+
+    #[test]
+    fn cg_held_wids_noise_never_arms() {
+        use crate::classifier::ExcludeReason;
+        use crate::runtime_types::{
+            CgAliveDetail, ExcludedOmission, RetainedFullscreenRead, ScopedBackendSnapshot,
+        };
+        fn entry(wid: u32) -> RosterEntry {
+            RosterEntry {
+                observed: Some(observed(wid, 0, 0, 100, 100)),
+                spaces: Vec::new(),
+                detached_membership: None,
+                fullscreen_meta: false,
+                minimized_meta: false,
+                hidden_meta: false,
+                excluded: None,
+                role: None,
+                subrole: None,
+                modal: None,
+                resizable: None,
+                layer: None,
+                app_id: None,
+                activation_policy: None,
+            }
+        }
+        fn retained_with_roster(roster: BTreeMap<u32, RosterEntry>) -> RetainedCore {
+            let mut retained = RetainedCore::default();
+            retained.apps.insert(
+                1001,
+                RetainedApp {
+                    generation: 1,
+                    seq_last: 1,
+                    cmd_counter: 0,
+                    windows: Vec::new(),
+                    focused_wid: None,
+                    roster,
+                    roster_incomplete: true,
+                    roster_cause: "cg-alive".to_owned(),
+                },
+            );
+            retained
+        }
+        fn snap(
+            windows: Vec<ObservedWindow>,
+            excluded_reasons: Vec<ExcludedOmission>,
+            cg_complete: bool,
+            cg_owner_wids: Vec<u32>,
+            cg_alive: Vec<CgAliveDetail>,
+        ) -> ScopedBackendSnapshot {
+            let meta_rows: Vec<_> = windows.iter().map(|w| meta(w.wid, &[11])).collect();
+            ScopedBackendSnapshot {
+                windows,
+                focused_wid: None,
+                focus_cg_owned: false,
+                focus_evidence: None,
+                sys_focus: None,
+                global_focus: None,
+                meta: meta_rows,
+                excluded: excluded_reasons.len(),
+                excluded_reasons,
+                cg_complete,
+                cg_owner_wids,
+                cg_alive,
+                revision: 7,
+            }
+        }
+        let ctx = native_ctx();
+        // CG-unreadable initial state: unknown oracle arms nothing.
+        let retained = retained_with_roster(BTreeMap::from([(7, entry(7))]));
+        let unreadable = snap(
+            vec![observed(8, 0, 0, 100, 100)],
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(cg_held_wids(&retained, 1001, &unreadable, &ctx, true).is_empty());
+        // Non-covering empty read: hidden/unknown rules preserved, no arm.
+        let blank = snap(Vec::new(), Vec::new(), true, vec![7], Vec::new());
+        assert!(cg_held_wids(&retained, 1001, &blank, &ctx, true).is_empty());
+        // Minimized-excluded lifetime rides its record, never arms.
+        let mut min_entry = entry(7);
+        min_entry.excluded = Some(ExcludeReason::Minimized);
+        let retained_min = retained_with_roster(BTreeMap::from([(7, min_entry)]));
+        let minimized = snap(
+            vec![observed(8, 0, 0, 100, 100)],
+            vec![ExcludedOmission {
+                wid: 7,
+                reason: ExcludeReason::Minimized,
+            }],
+            true,
+            vec![7, 8],
+            Vec::new(),
+        );
+        assert!(cg_held_wids(&retained_min, 1001, &minimized, &ctx, true).is_empty());
+
+        // Healthy hidden rehome and healthy parked lifetimes never arm.
+        let detail = |wid: u32, sid: u64| CgAliveDetail {
+            wid,
+            spaces: vec![sid],
+            layer: 0,
+            onscreen: true,
+            bounds: Some((0, 0, 100, 100)),
+            retained: RetainedFullscreenRead::NotAttempted,
+        };
+        // Hidden: singleton homing a non-current domain re-homes in rehydrate.
+        let mut hidden_ctx = native_ctx();
+        hidden_ctx.domains[1].current = false;
+        let mut hidden_retained = retained_with_roster(BTreeMap::from([(7, entry(7))]));
+        let hidden_snap = snap(
+            vec![observed(8, 0, 0, 100, 100)],
+            Vec::new(),
+            true,
+            vec![7, 8],
+            vec![detail(7, 21)],
+        );
+        let _ = apply_roster_covering(&mut hidden_retained, 1001, &hidden_snap, &hidden_ctx);
+        let extra = rehydrate_cg_alive(&mut hidden_retained, 1001, &hidden_snap, &hidden_ctx, true);
+        assert!(!extra.is_empty(), "hidden wid really re-homed");
+        let (mut members, _) =
+            partition_scoped_members(&hidden_snap.windows, &hidden_snap.meta, &hidden_ctx);
+        for (key, windows) in extra {
+            members.entry(key).or_default().extend(windows);
+        }
+        note_scoped_members(&mut hidden_retained, 1001, &members);
+        assert!(
+            cg_held_wids(&hidden_retained, 1001, &hidden_snap, &hidden_ctx, true).is_empty(),
+            "healthy hidden lifetime does not arm"
+        );
+        // Parked: exact detached singleton already witnessed parks the wid.
+        let mut parked_ctx = native_ctx();
+        parked_ctx.detached_spaces.insert(55, (1, false));
+        let mut parked_obs = observed(7, 0, 0, 100, 100);
+        parked_obs.fullscreen = true;
+        let mut parked_entry = entry(7);
+        parked_entry.observed = Some(parked_obs);
+        parked_entry.detached_membership = Some((7, 55));
+        let mut parked_retained = retained_with_roster(BTreeMap::from([(7, parked_entry)]));
+        let parked_snap = snap(
+            vec![observed(8, 0, 0, 100, 100)],
+            Vec::new(),
+            true,
+            vec![7, 8],
+            vec![detail(7, 55)],
+        );
+        let _ = apply_roster_covering(&mut parked_retained, 1001, &parked_snap, &parked_ctx);
+        let _ = rehydrate_cg_alive(&mut parked_retained, 1001, &parked_snap, &parked_ctx, true);
+        assert_eq!(
+            parked_retained
+                .apps
+                .get(&1001)
+                .expect("app")
+                .roster
+                .get(&7)
+                .expect("parked")
+                .detached_membership,
+            Some((7, 55)),
+            "parked path really taken"
+        );
+        let (members, _) =
+            partition_scoped_members(&parked_snap.windows, &parked_snap.meta, &parked_ctx);
+        note_scoped_members(&mut parked_retained, 1001, &members);
+        assert!(
+            cg_held_wids(&parked_retained, 1001, &parked_snap, &parked_ctx, true).is_empty(),
+            "healthy parked lifetime does not arm"
         );
     }
 }

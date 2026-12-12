@@ -1224,8 +1224,11 @@ pub fn build_scoped_snapshot(
 /// revision-changing publication landed since the owner's last consumed
 /// generation), `arrival` (a verified native arrival requested a reread at
 /// an unchanged revision), `backstop` (silence past one interval forced the
-/// reread for a lost/unsupported notification), or `initial` (first
-/// snapshot through the poll path with no observer yet). `now_ms` is the
+/// reread for a lost/unsupported notification), `initial` (first
+/// snapshot through the poll path with no observer yet), or
+/// `cg-close-recovery` (a due bounded CG recheck proved an exact held
+/// WID gone, so this ordinary complete snapshot reconciles it).
+/// `now_ms` is the
 /// process-common clock (comparable across owner threads); the owner-local
 /// backstop clock never reaches this line. Pure.
 #[must_use]
@@ -1378,6 +1381,274 @@ pub fn scoped_backstop_due(
     match last_failure_ms {
         Some(failed_at) => now_ms.saturating_sub(failed_at) >= interval_ms,
         None => true,
+    }
+}
+
+/// Exponential close-recovery waits (milliseconds BETWEEN attempts):
+/// a held lifetime is rechecked against the CG oracle after 50 ms,
+/// then 100 ms more, then 200 ms more — ideal deadlines at arm+50,
+/// arm+150, arm+350 — three attempts total, never a cadence. Each
+/// wait runs from the actual fire time of the previous attempt (see
+/// [`CloseRecoveryScheduler::record_cg_query`]), so a
+/// paused-then-resumed overdue attempt never bursts the remaining
+/// attempts back-to-back.
+pub const CLOSE_RECOVERY_WAITS_MS: [u64; 3] = [50, 100, 200];
+
+/// What one bounded close-recovery check decided this pump (pure).
+/// `Wait` folds every non-query outcome (event turn won, game pause
+/// active, nothing due): the caller falls through to the ordinary
+/// event path (or quiet) and spends nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseRecoveryAction {
+    /// No CG query this pump.
+    Wait,
+    /// Due: perform the existing complete CG owned-ID query for these
+    /// exact held WIDs (and nothing else).
+    QueryCg(Vec<u32>),
+}
+
+/// Outcome of one complete CG query over due held WIDs (pure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseRecoveryOutcome {
+    /// Every due WID still owned, or the oracle unreadable: each due
+    /// attempt is spent; no AX read and no snapshot decision follows.
+    StillOwned,
+    /// At least one due WID is definitively absent from a complete
+    /// oracle: the caller performs ONE normal complete scoped snapshot
+    /// (CG alone never closes anything).
+    Disappeared(Vec<u32>),
+}
+
+/// Bounded close-recovery scheduler for exact accepted CG-alive held
+/// WIDs (owner-thread state; pure over explicit millisecond inputs so
+/// tests drive a fake clock). Per-WID episodes: a WID arms at the
+/// first sync that publishes it held (+50 ms) and keeps its own spent
+/// count across re-syncs of the same continuing hold — unrelated
+/// events and unchanged re-reads re-sync the same set and never refill
+/// it. A WID leaving the held set (accepted reappearance or definitive
+/// disappearance) ends its episode. Exhaustion — including a WID
+/// whose disappearance already triggered its one follow-up snapshot —
+/// leaves the arm terminal (`next_due: None`) until it leaves the
+/// held set, so a failed follow-up snapshot cannot re-arm it into a
+/// spin, while the ordinary backstop/event paths remain the only
+/// recovery. Suspension freezes (never spends or refills) via the
+/// `suspended` inputs — game pause, or a stale-fenced held entry (a
+/// present entry whose generation/revision no longer matches the
+/// owner's): while suspended nothing is due and no periodic CG
+/// deadline exists, but arms and spent counts are RETAINED; on
+/// resume an overdue WID is due exactly once and the next wait runs
+/// from the actual fire time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloseRecoveryScheduler {
+    arms: std::collections::BTreeMap<u32, CloseRecoveryArm>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CloseRecoveryArm {
+    attempts_spent: u8,
+    next_due_ms: Option<u64>,
+}
+
+impl CloseRecoveryScheduler {
+    /// Sync arms to the currently published exact held set at `now_ms`:
+    /// newly held WIDs arm at +50 ms; continuing WIDs keep attempts and
+    /// deadlines untouched; WIDs no longer held (and their tombstones)
+    /// drop, ending their episodes.
+    pub fn sync(&mut self, held_wids: &[u32], now_ms: u64) {
+        // Precondition: `held_wids` sorted/unique (the published
+        // entry's slice). Membership is `binary_search` over that
+        // borrowed slice — no set is rebuilt on any sync.
+        self.arms
+            .retain(|wid, _| held_wids.binary_search(wid).is_ok());
+        for wid in held_wids {
+            if !self.arms.contains_key(wid) {
+                self.arms.insert(
+                    *wid,
+                    CloseRecoveryArm {
+                        attempts_spent: 0,
+                        next_due_ms: Some(now_ms.saturating_add(CLOSE_RECOVERY_WAITS_MS[0])),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Full disarm (invalidated context/lifetime): every episode
+    /// ends, so a later republication arms fresh.
+    pub fn clear(&mut self) {
+        self.arms.clear();
+    }
+
+    /// Earliest recovery deadline (ms on the caller's clock), or
+    /// `None` when nothing is armed/due-pending or while suspended
+    /// (game pause or stale held fence; arms retained either way).
+    #[must_use]
+    pub fn next_deadline_ms(&self, suspended: bool) -> Option<u64> {
+        if suspended {
+            return None;
+        }
+        self.arms.values().filter_map(|arm| arm.next_due_ms).min()
+    }
+
+    /// Decide this pump: event turns win outright (no CG attempt is
+    /// spent), suspension (game pause or stale held fence) suppresses
+    /// every periodic CG query, otherwise due WIDs query the oracle.
+    #[must_use]
+    pub fn due_action(
+        &self,
+        now_ms: u64,
+        suspended: bool,
+        event_triggered: bool,
+    ) -> CloseRecoveryAction {
+        if event_triggered || suspended {
+            return CloseRecoveryAction::Wait;
+        }
+        let due: Vec<u32> = self
+            .arms
+            .iter()
+            .filter(|(_, arm)| arm.next_due_ms.is_some_and(|due| now_ms >= due))
+            .map(|(wid, _)| *wid)
+            .collect();
+        if due.is_empty() {
+            CloseRecoveryAction::Wait
+        } else {
+            CloseRecoveryAction::QueryCg(due)
+        }
+    }
+
+    /// Spend one CG query over `due` WIDs at `now_ms`. A complete
+    /// oracle (`cg_complete`) missing a due WID makes exactly that
+    /// WID disappeared (terminal arm here); still-owned and
+    /// unreadable answers spend each remaining due attempt
+    /// identically and reschedule by the next exponential wait from
+    /// the actual fire time, or exhaust at the cap — a mixed result
+    /// spends every queried WID. Arms for WIDs not in `due` never spend.
+    pub fn record_cg_query(
+        &mut self,
+        now_ms: u64,
+        due: &[u32],
+        cg_complete: bool,
+        cg_owned_wids: &[u32],
+    ) -> CloseRecoveryOutcome {
+        let disappeared: Vec<u32> = if cg_complete {
+            due.iter()
+                .copied()
+                .filter(|wid| !cg_owned_wids.contains(wid))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Every queried WID spends its attempt on THIS answer, mixed
+        // results included: disappeared WIDs go terminal (their one
+        // follow-up snapshot is the caller's), every other due WID
+        // reschedules by its next exponential wait from `now_ms` (or
+        // exhausts). No queried WID can retry immediately.
+        for wid in due {
+            let Some(arm) = self.arms.get_mut(wid) else {
+                continue;
+            };
+            if disappeared.contains(wid) {
+                arm.attempts_spent = CLOSE_RECOVERY_WAITS_MS.len() as u8;
+                arm.next_due_ms = None;
+                continue;
+            }
+            arm.attempts_spent = arm.attempts_spent.saturating_add(1);
+            let spent = usize::from(arm.attempts_spent);
+            arm.next_due_ms = if spent >= CLOSE_RECOVERY_WAITS_MS.len() {
+                None
+            } else {
+                Some(now_ms.saturating_add(CLOSE_RECOVERY_WAITS_MS[spent]))
+            };
+        }
+        if disappeared.is_empty() {
+            CloseRecoveryOutcome::StillOwned
+        } else {
+            CloseRecoveryOutcome::Disappeared(disappeared)
+        }
+    }
+}
+
+/// Fence state of one owner's published CG-held entry (pure): the
+/// three cases the poll and park paths must not conflate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CgHeldGate<'a> {
+    /// No entry stored: the authoritative no-hold state (never
+    /// published, emptied, terminated, or context-cleared). The
+    /// owner CLEARS its scheduler — nothing may stay armed.
+    Missing,
+    /// Entry present but its launch generation or context revision
+    /// no longer matches the owner's: arms and spent counts are
+    /// retained, but EVERY periodic CG due/deadline is suppressed
+    /// until a fresh acceptance republishes a current entry (an
+    /// ordinary AX/event reread still runs and produces it).
+    Stale,
+    /// Entry matches both fences: sync the scheduler to exactly
+    /// these held WIDs (borrowed slice of the published Arc).
+    Current(&'a [u32]),
+}
+
+/// Fence one published CG-held entry for this owner (pure). See
+/// [`CgHeldGate`] for the three-way contract; in particular a stale
+/// entry never leaves old arms active (the caller suspends), and a
+/// missing entry after a same-revision clear/republication cannot
+/// re-arm a pre-clear hold (the cell drops entries on clear).
+#[must_use]
+pub(crate) fn cg_held_gate<'a>(
+    published: Option<&'a crate::runtime_shared::PublishedCgHeld>,
+    owner_generation: u64,
+    ctx_revision: u64,
+) -> CgHeldGate<'a> {
+    let Some(entry) = published else {
+        return CgHeldGate::Missing;
+    };
+    if entry.generation != owner_generation || entry.revision != ctx_revision {
+        return CgHeldGate::Stale;
+    }
+    CgHeldGate::Current(&entry.wids)
+}
+
+/// Periodic (silence) backstop due, suspended while the focused-
+/// fullscreen game pause is active: the 1 s periodic scoped AX read
+/// never runs under pause. Notification-driven due is computed by the
+/// caller (`scoped_backstop_due` with `notified`) and stays intact —
+/// only the periodic leg suspends here. Pure.
+#[must_use]
+pub fn periodic_backstop_due(
+    paused: bool,
+    stop: bool,
+    now_ms: u64,
+    last_read_ms: Option<u64>,
+    last_failure_ms: Option<u64>,
+    interval_ms: u64,
+) -> bool {
+    !paused
+        && scoped_backstop_due(
+            stop,
+            false,
+            now_ms,
+            last_read_ms,
+            last_failure_ms,
+            interval_ms,
+        )
+}
+
+/// Merge the absolute poll deadlines (millisecond legs) into the one
+/// deadline the owner parks until: game pause suspends every periodic
+/// leg (backstop, observer retry, close recovery) at once; otherwise
+/// the earliest leg wins. Pure.
+#[must_use]
+pub fn poll_deadline_ms(
+    paused: bool,
+    backstop_due_ms: Option<u64>,
+    recovery_due_ms: Option<u64>,
+) -> Option<u64> {
+    if paused {
+        return None;
+    }
+    match (backstop_due_ms, recovery_due_ms) {
+        (Some(backstop), Some(recovery)) => Some(backstop.min(recovery)),
+        (Some(backstop), None) => Some(backstop),
+        (None, recovery) => recovery,
     }
 }
 
@@ -1676,6 +1947,12 @@ pub struct ScopedAxBackend {
     /// (revision moved) or `arrival` (same revision, verified arrival).
     #[cfg(target_os = "macos")]
     last_poll_revision: Option<u64>,
+    /// Bounded close-recovery arms for exact engine-accepted held
+    /// WIDs of this PID (owner thread only; macOS native path). Synced
+    /// from the cell's published held set on every poll; deadlines are
+    /// absolute instants derived from the backstop clock origin below.
+    #[cfg(target_os = "macos")]
+    close_recovery: CloseRecoveryScheduler,
     /// Exact-subject anchors for arrival capture continuity (macOS only,
     /// owner-thread only): the EXACT retained handles from the same genuine
     /// successful snapshot enumeration, gated with `CFEqual` before any
@@ -1714,6 +1991,8 @@ impl ScopedAxBackend {
             reread_seen_generation: None,
             #[cfg(target_os = "macos")]
             last_poll_revision: None,
+            #[cfg(target_os = "macos")]
+            close_recovery: CloseRecoveryScheduler::default(),
             #[cfg(target_os = "macos")]
             ax_anchors: AxSubjectAnchors::new(),
         }
@@ -2240,6 +2519,9 @@ mod native {
             let Some(ctx) = ctx else {
                 // A cleared cell refuses (existing fence); the loss is
                 // still consumed once so it never re-requests on retry.
+                // Invalidated context also disarms bounded close
+                // recovery fully (no stale arm survives a clear).
+                self.close_recovery.clear();
                 self.reread_seen_generation = Some(seen);
                 return Some(Err(format!(
                     "pid {}: native context cleared; refusing poll",
@@ -2256,6 +2538,14 @@ mod native {
             // (thread-affine). Creation failure reports honestly (fail
             // closed) rather than claiming an empty stream.
             if self.observer.is_none() {
+                // Suspended observer retry: while the game pause is
+                // active a pending same-interval retry never re-attempts
+                // registration (the pause falling edge wakes this owner
+                // to resume it); first-ever creation is not a retry and
+                // still runs.
+                if self.observer_retry_at.is_some() && hook.cell.game_paused() {
+                    return None;
+                }
                 match crate::ffi::Phase1Observer::create(
                     self.pid as i32,
                     messaging_secs(),
@@ -2342,9 +2632,13 @@ mod native {
             // the same cadence of backoff after a failed reread. Unchanged
             // rereads never republish: the worker drops equal snapshots, so
             // this cannot storm. Stop withholds everything.
-            let backstop_due = super::scoped_backstop_due(
+            // Game pause suspends only the periodic leg: the 1 s scoped
+            // AX backstop never runs while paused; notification and
+            // generation/topology event truths below stay intact.
+            let game_paused = hook.cell.game_paused();
+            let periodic_due = super::periodic_backstop_due(
+                game_paused,
                 stop.load(Ordering::SeqCst),
-                notified,
                 now_ms,
                 self.backstop_last_read_ms,
                 self.backstop_last_failure_ms,
@@ -2357,13 +2651,69 @@ mod native {
             let revision_changed = self
                 .last_poll_revision
                 .is_none_or(|last| last != ctx.revision);
-            let trigger = super::select_scoped_reread_trigger(
+            let event_trigger = super::select_scoped_reread_trigger(
                 notified,
                 generation_changed,
                 revision_changed,
-                backstop_due,
+                periodic_due,
                 never_read,
-            )?;
+            );
+            // Bounded close recovery gated on the exact held entry
+            // the engine published for this PID (fenced to THIS launch
+            // generation + current context revision):
+            // - Current: sync arms to the held set (continuing holds
+            //   keep spent attempts; no refill).
+            // - Missing (authoritative no-hold: never published,
+            //   emptied, terminated, or context-cleared): CLEAR the
+            //   scheduler — a same-revision clear/republication can
+            //   never resurrect a pre-clear arm.
+            // - Stale (entry fenced to an older generation/revision):
+            //   arms and budgets are retained but ALL periodic CG
+            //   due/deadline activity is suspended until a fresh
+            //   acceptance republishes a current entry.
+            // Event/generation truths win outright: an event turn
+            // never spends a CG attempt. Only a due, event-free,
+            // unsuspended turn performs the existing complete CG
+            // owned-ID query — still-owned or unreadable spends the
+            // attempt and stops here (no AX read, no snapshot, no
+            // close claimed); first actual disappearance falls through
+            // to the ONE normal complete snapshot below.
+            let held = hook.cell.cg_held(self.pid);
+            let held_stale =
+                match super::cg_held_gate(held.as_deref(), hook.generation, ctx.revision) {
+                    super::CgHeldGate::Missing => {
+                        self.close_recovery.clear();
+                        false
+                    }
+                    super::CgHeldGate::Current(wids) => {
+                        self.close_recovery.sync(wids, now_ms);
+                        false
+                    }
+                    super::CgHeldGate::Stale => true,
+                };
+            let recovery_suspended = game_paused || held_stale;
+            let trigger = match self.close_recovery.due_action(
+                now_ms,
+                recovery_suspended,
+                event_trigger.is_some(),
+            ) {
+                super::CloseRecoveryAction::Wait => event_trigger,
+                super::CloseRecoveryAction::QueryCg(due) => {
+                    if stop.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let cg_result = crate::ffi::cg_window_list_basic();
+                    let (cg_complete, cg_owned) =
+                        crate::native_facts::cg_owner_inventory(self.pid, &cg_result);
+                    match self
+                        .close_recovery
+                        .record_cg_query(now_ms, &due, cg_complete, &cg_owned)
+                    {
+                        super::CloseRecoveryOutcome::StillOwned => return None,
+                        super::CloseRecoveryOutcome::Disappeared(_) => Some("cg-close-recovery"),
+                    }
+                }
+            }?;
             // Scoped reread boundary: name the trigger so a baseline can
             // tell a notification-driven reread from the silence backstop,
             // a topology publication, or a verified arrival.
@@ -2408,26 +2758,56 @@ mod native {
         /// Absolute instant of the next poll this backend needs without any
         /// external event. Observer-registration failure parks until its
         /// honest recovery instant; a registered observer parks until the
-        /// genuine silent-source backstop deadline (last completed read or
-        /// failure plus one interval). No context or no completed attempt
-        /// means nothing to backstop: the next poll is event-driven only.
+        /// earliest of the genuine silent-source backstop deadline (last
+        /// completed read or failure plus one interval) and any armed
+        /// bounded close-recovery deadline (+50/+100/+200 ms CG rechecks
+        /// for exact held WIDs). While the focused-fullscreen game pause
+        /// is active no periodic deadline exists at all (backstop,
+        /// observer retry, and recovery all suspend until an event or
+        /// the pause edge wakes the owner). No context or no completed
+        /// attempt means nothing to backstop: the next poll is
+        /// event-driven only.
         pub(super) fn next_poll_deadline_native(&self) -> Option<std::time::Instant> {
             if self.observer.is_none() {
-                return self.observer_retry_at;
+                // Suspended observer retry under game pause: no periodic
+                // deadline exists until the pause falling edge wakes
+                // this owner (events still wake it immediately).
+                let paused = self
+                    .hook
+                    .as_ref()
+                    .is_some_and(|hook| hook.cell.game_paused());
+                return if paused { None } else { self.observer_retry_at };
             }
             let hook = self.hook.as_ref()?;
-            hook.cell.load()?;
+            let paused = hook.cell.game_paused();
+            let ctx = hook.cell.load()?;
             let origin = self.backstop_origin?;
-            let last_ms = match (self.backstop_last_read_ms, self.backstop_last_failure_ms) {
-                (None, None) => return None,
-                (Some(read), None) => read,
-                (None, Some(failed)) | (Some(_), Some(failed)) => failed,
+            let interval_ms = super::SCOPED_BACKSTOP_INTERVAL
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            let backstop_ms = match (self.backstop_last_read_ms, self.backstop_last_failure_ms) {
+                (None, None) => None,
+                (Some(read), None) => Some(read.saturating_add(interval_ms)),
+                (None, Some(failed)) | (Some(_), Some(failed)) => {
+                    Some(failed.saturating_add(interval_ms))
+                }
             };
-            Some(
-                origin
-                    + std::time::Duration::from_millis(last_ms)
-                    + super::SCOPED_BACKSTOP_INTERVAL,
-            )
+            // Periodic CG recovery deadline exists only behind a
+            // CURRENT held entry: stale-fenced arms retain their
+            // budget but park deadline-free (the ordinary backstop/
+            // event wake produces the fresh acceptance), and a
+            // missing entry means no hold (the next poll clears any
+            // retained arms before anything could fire).
+            let held = hook.cell.cg_held(self.pid);
+            let held_current = matches!(
+                super::cg_held_gate(held.as_deref(), hook.generation, ctx.revision),
+                super::CgHeldGate::Current(_)
+            );
+            let recovery_ms = self
+                .close_recovery
+                .next_deadline_ms(paused || !held_current);
+            super::poll_deadline_ms(paused, backstop_ms, recovery_ms)
+                .map(|due_ms| origin + std::time::Duration::from_millis(due_ms))
         }
 
         /// Record one completed poll reread for the backstop clock: success

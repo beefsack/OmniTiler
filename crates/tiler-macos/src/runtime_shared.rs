@@ -169,6 +169,36 @@ impl Drop for WorkerWakeRegistration {
 struct CellState {
     ctx: Option<Arc<NativeContext>>,
     generation: u64,
+    /// Exact engine-accepted CG-alive held WIDs per PID, fenced by
+    /// context revision + owner launch generation: roster lifetimes an
+    /// accepted read retained solely on fresh complete CG ownership.
+    /// The owning per-app backend reads exactly its own PID entry to
+    /// arm bounded close recovery; no other PID's hold ever arms it.
+    /// Only NONEMPTY holds are stored: an absent entry is the single
+    /// authoritative no-hold state (never published, authoritatively
+    /// emptied, terminated, or context-cleared — all remove the entry),
+    /// so owners clear their scheduler on absence and empty reports
+    /// against an absent entry store nothing and wake nobody.
+    cg_held: std::collections::BTreeMap<u32, Arc<PublishedCgHeld>>,
+    /// Latest core focused-fullscreen game pause (see
+    /// `publish_game_paused`): while true, owners suspend periodic
+    /// recovery deadlines. Plain sticky data; owners re-read it on
+    /// every pump/park decision, never infer it.
+    game_paused: bool,
+}
+
+/// One authoritative CG-held publication for a PID: exact accepted
+/// held WIDs (sorted/unique, always NONEMPTY — absence of an entry is
+/// the authoritative empty/no-hold state) fenced by the context
+/// revision and owner launch generation that produced them. Owners
+/// arm only entries matching BOTH fences, so a post-invalidation or
+/// relaunched owner can never adopt a stale hold handed off for a
+/// dead context/lifetime. Plain data only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PublishedCgHeld {
+    pub revision: u64,
+    pub generation: u64,
+    pub wids: Arc<[u32]>,
 }
 
 impl NativeContextCell {
@@ -216,7 +246,15 @@ impl NativeContextCell {
                 (None, Some(_)) | (Some(_), None) => true,
                 (Some(current), Some(next)) => current.revision != next.revision,
             };
+            let clears = ctx.is_none();
             state.ctx = ctx;
+            if clears {
+                // Invalidation drops every held publication with the
+                // context: a same-revision republication must never
+                // resurrect a pre-clear hold (its fences would match
+                // again), so the next acceptance republishes fresh.
+                state.cg_held.clear();
+            }
             if changed {
                 state.generation = state.generation.wrapping_add(1);
             }
@@ -270,6 +308,123 @@ impl NativeContextCell {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .generation
+    }
+
+    /// Publish the exact accepted CG-held WIDs for one PID (engine
+    /// acceptance only; `wids` sorted/unique by precondition),
+    /// fenced by owner launch `generation` + context `revision`.
+    /// Only nonempty holds are stored: an empty `wids` removes any
+    /// existing entry (waking owners once so they disarm) and is a
+    /// pure no-op when no entry exists — no entry is created, nothing
+    /// allocates, nobody wakes (the steady state of every ordinary
+    /// healthy PID). Nonempty republication compares borrowed input
+    /// to the live entry BEFORE allocating: identical gen/rev/wids
+    /// allocates nothing and wakes nobody. Any real change commits
+    /// the sticky entry first, then wakes parked owners, so an owner
+    /// arms its bounded recovery deadline without waiting for an
+    /// unrelated native event. Never bumps the reread generation: a
+    /// hold publication is not a reread request and must not
+    /// manufacture an AX read.
+    pub(crate) fn publish_cg_held(&self, pid: u32, generation: u64, revision: u64, wids: &[u32]) {
+        // Precondition (engine helper guarantee): `wids` sorted/unique.
+        debug_assert!(wids.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let changed = if wids.is_empty() {
+            state.cg_held.remove(&pid).is_some()
+        } else if matches!(
+            state.cg_held.get(&pid),
+            Some(current)
+                if current.generation == generation
+                    && current.revision == revision
+                    && &*current.wids == wids
+        ) {
+            false
+        } else {
+            state.cg_held.insert(
+                pid,
+                Arc::new(PublishedCgHeld {
+                    revision,
+                    generation,
+                    wids: Arc::from(wids),
+                }),
+            );
+            true
+        };
+        drop(state);
+        if changed {
+            // Sticky fenced entry committed above; wake parked owners
+            // second so they arm/disarm without an unrelated event.
+            self.wake_workers();
+        }
+    }
+
+    /// Terminate one lifetime's hold: removes the entry ONLY when it
+    /// belongs to the terminating launch `generation` (a stale
+    /// terminate from a dead lifetime must not disarm a relaunched
+    /// owner's fresh hold, and PID reuse keeps the new entry). Wakes
+    /// owners only when an entry actually died; no entry, or another
+    /// generation's entry, is a silent no-op.
+    pub(crate) fn remove_cg_held(&self, pid: u32, generation: u64) {
+        let removed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            matches!(state.cg_held.get(&pid), Some(current) if current.generation == generation)
+                && state.cg_held.remove(&pid).is_some()
+        };
+        if removed {
+            self.wake_workers();
+        }
+    }
+
+    /// Authoritative held publication currently stored for `pid`, or
+    /// `None` for the authoritative no-hold state (never published,
+    /// emptied, terminated, or context-cleared; no allocation either
+    /// way beyond the Arc clone on the present path). Owners fence a
+    /// present entry against their context revision + launch
+    /// generation before arming (see `PublishedCgHeld`); absence
+    /// clears their scheduler.
+    #[must_use]
+    pub(crate) fn cg_held(&self, pid: u32) -> Option<Arc<PublishedCgHeld>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.cg_held.get(&pid).cloned()
+    }
+
+    /// Publish the latest core focused-fullscreen game pause. Sticky
+    /// commit first, then wake parked owners ONLY on the signal edge
+    /// (rising suspends their periodic deadlines; falling resumes
+    /// overdue recovery), so no owner polls or spins while paused and
+    /// steady-state republication never wakes. Never bumps the reread
+    /// generation: the pause is not a reread request.
+    pub(crate) fn publish_game_paused(&self, paused: bool) {
+        let changed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let changed = state.game_paused != paused;
+            state.game_paused = paused;
+            changed
+        };
+        if changed {
+            self.wake_workers();
+        }
+    }
+
+    /// Latest published game pause (default false before any publish).
+    #[must_use]
+    pub(crate) fn game_paused(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .game_paused
     }
 }
 
@@ -981,6 +1136,80 @@ mod tests {
         // revision (None-to-Some): the owners reread the restored truth.
         cell.store(Some(ctx(8)));
         assert_eq!(cell.generation(), 4);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cg_held_empty_never_stores_or_signals_and_terminate_is_generation_matched() {
+        // Wake-generation seam: every `wake_workers` signals the
+        // registered `MainWakeSignal` (monotonic generation), so an
+        // unchanged generation proves no owner was signalled.
+        let wake = crate::ffi::RunloopWake::install().expect("headless runloop wake");
+        let signal = wake.signal_handle();
+        let cell = NativeContextCell::default();
+        let _registration = cell.attach_worker(signal.clone());
+        assert!(cell.cg_held(42).is_none());
+        // Steady state: an authoritative empty report against no
+        // entry stores nothing, allocates no entry, and signals
+        // nobody — however often repeated (every healthy PID).
+        let base = signal.generation();
+        cell.publish_cg_held(42, 3, 7, &[]);
+        cell.publish_cg_held(42, 3, 7, &[]);
+        assert_eq!(signal.generation(), base, "empty publish must not signal");
+        assert!(cell.cg_held(42).is_none(), "empty publish stores no entry");
+        // A real hold stores one entry and signals once.
+        cell.publish_cg_held(42, 3, 7, &[7]);
+        assert_eq!(signal.generation(), base + 1);
+        let first = cell.cg_held(42).expect("published");
+        assert_eq!(first.generation, 3);
+        assert_eq!(first.revision, 7);
+        assert_eq!(&*first.wids, &[7][..]);
+        // Identical republish (same gen/rev/wids): no allocation —
+        // the very same Arc comes back — and no signal.
+        cell.publish_cg_held(42, 3, 7, &[7]);
+        let again = cell.cg_held(42).expect("still published");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &again),
+            "unchanged republish must not allocate"
+        );
+        assert_eq!(signal.generation(), base + 1);
+        // Authoritative empty REMOVES the entry (no empty entry is
+        // retained) and signals once so owners disarm; a repeat
+        // empty is again a silent no-op.
+        cell.publish_cg_held(42, 3, 7, &[]);
+        assert!(cell.cg_held(42).is_none());
+        assert_eq!(signal.generation(), base + 2);
+        cell.publish_cg_held(42, 3, 7, &[]);
+        assert_eq!(signal.generation(), base + 2);
+        // Terminate removal is generation-matched: a stale lifetime's
+        // terminate leaves a relaunched hold intact and silent; the
+        // owning generation's terminate removes it and signals once.
+        cell.publish_cg_held(42, 4, 8, &[9]);
+        assert_eq!(signal.generation(), base + 3);
+        cell.remove_cg_held(42, 3);
+        assert!(
+            cell.cg_held(42).is_some(),
+            "stale terminate must not disarm"
+        );
+        assert_eq!(signal.generation(), base + 3);
+        cell.remove_cg_held(42, 4);
+        assert!(cell.cg_held(42).is_none());
+        assert_eq!(signal.generation(), base + 4);
+        cell.remove_cg_held(42, 4);
+        assert_eq!(signal.generation(), base + 4);
+        // Same-revision clear/republication cannot resurrect a
+        // pre-clear hold: clearing the context drops every entry, so
+        // republishing the same revision finds no hold to re-arm.
+        cell.publish_cg_held(42, 3, 7, &[7]);
+        cell.store(Some(ctx(7)));
+        assert!(cell.cg_held(42).is_some());
+        cell.store(None);
+        assert!(cell.cg_held(42).is_none(), "clear drops held entries");
+        cell.store(Some(ctx(7)));
+        assert!(
+            cell.cg_held(42).is_none(),
+            "same-revision republication must not resurrect the pre-clear hold"
+        );
     }
 
     #[cfg(target_os = "macos")]

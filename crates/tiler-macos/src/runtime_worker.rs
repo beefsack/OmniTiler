@@ -1410,6 +1410,7 @@ pub(crate) fn app_worker_main(
             stop: stop.clone(),
             frames: frames.clone(),
             frontmost,
+            generation,
         };
         backend.bind_effect_hook(&hook);
     };
