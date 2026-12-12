@@ -1096,6 +1096,7 @@ impl RuntimeHandle {
     /// controller's conditional recovery arms on this so engine-only
     /// receipts (local owners already reported theirs) keep the cadence
     /// that publishes the covering topology and queues the reconcile.
+    #[cfg(any(target_os = "macos", test))]
     #[must_use]
     pub(crate) fn has_creation_receipt_pending(&self) -> bool {
         lock_shared(&self.shared).creation_receipt_pending
