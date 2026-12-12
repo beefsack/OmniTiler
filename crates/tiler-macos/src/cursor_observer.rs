@@ -24,7 +24,7 @@
 //! tests drive it with fake position/hit/post closures (no live AX, no
 //! threads).
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use std::sync::Arc;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
