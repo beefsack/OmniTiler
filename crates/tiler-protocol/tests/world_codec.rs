@@ -1520,7 +1520,7 @@ fn member_refused_before_call_round_trips_null_pre_and_stays_member_only() {
     assert!(decode_member_attempt(&with_setter).is_err());
 
     // Valid-context controls: identical rows decode with `called`, and the
-    // member-only refusal arm is rejected on view/state/frame lanes.
+    // member-only refusal arm is rejected on view/state/frame/visibility lanes.
     let refused = serde_json::json!({"kind":"refused-before-call"});
     let called = serde_json::json!({"kind":"called","setter":"accepted"});
 
@@ -1562,6 +1562,38 @@ fn member_refused_before_call_round_trips_null_pre_and_stays_member_only() {
     assert!(
         decode_request(&frame_report.to_string()).is_err(),
         "refused-before-call on frame"
+    );
+
+    // Visibility lane: the member-only refusal arm never lands in
+    // `visibility_attempts`; the identifiable bad row is held narrowly
+    // (the visibility decoder's rejection there), unlike a valid `called`
+    // row, which decodes into the lane.
+    let mut visibility_report: serde_json::Value =
+        serde_json::from_str(&one_window_request()).unwrap();
+    let visibility_row = |disposition: serde_json::Value| {
+        serde_json::json!([{
+            "kind":"visibility","win":"win-a","target":true,"revision":"1",
+            "path":"staged","disposition":disposition,"reason":"",
+            "pre":null,"post":null
+        }])
+    };
+    visibility_report["propertyAttempts"] =
+        visibility_row(serde_json::json!({"kind":"called","setter":"accepted"}));
+    let vis_decoded =
+        decode_request(&visibility_report.to_string()).expect("called visibility control");
+    assert_eq!(vis_decoded.visibility_attempts.len(), 1);
+    visibility_report["propertyAttempts"] =
+        visibility_row(serde_json::json!({"kind":"refused-before-call"}));
+    let vis_refused =
+        decode_request(&visibility_report.to_string()).expect("refused visibility row held");
+    assert!(
+        vis_refused.visibility_attempts.is_empty(),
+        "refused-before-call on visibility"
+    );
+    assert_eq!(vis_refused.held_attempts.len(), 1);
+    assert_eq!(
+        vis_refused.held_attempts[0].lane,
+        tiler_core::world_report::AttemptLaneV4::Visibility
     );
 }
 

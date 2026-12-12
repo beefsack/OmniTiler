@@ -34,11 +34,11 @@ pub const MAX_TARGET_LANES_PER_WINDOW: usize = 626;
 pub const MAX_WARP_REQUEST_WIRE_BYTES: usize = 669;
 
 /// Widest wire bytes for one pager detached slot including its separator:
-/// `{"surface":{"kind":"detached","out":"<128>","surface":"<128>"},"current":true}`
-/// with both ids at their 128-byte opaque bounds (68 fixed bytes) plus the
+/// `{"surface":{"kind":"detached","out":"<128>","surface":"<128>"},"current":false}`
+/// with both ids at their 128-byte opaque bounds (69 fixed bytes) plus the
 /// leading comma. The per-screen `,"detached":[` prefix (13 bytes) rides
 /// the term in [`reply_upper_bound_v4`].
-pub const MAX_PAGER_DETACHED_SLOT_BYTES: usize = 325;
+pub const MAX_PAGER_DETACHED_SLOT_BYTES: usize = 326;
 
 /// Pager detached lane reserve, sized from the report's own accepted
 /// facts. Core projects at most one slot per distinct current accepted

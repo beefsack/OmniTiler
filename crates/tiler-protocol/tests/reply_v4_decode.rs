@@ -1187,6 +1187,41 @@ fn reply_upper_bound_covers_maximal_warp_request() {
 }
 
 #[test]
+fn pager_detached_slot_bound_covers_maximal_false_slot() {
+    use tiler_core::ids::DetachedSurfaceId;
+    use tiler_core::world_presentation::PagerDetachedSlot;
+    use tiler_core::world_report::DetachedRef;
+    use tiler_protocol::world_admission_sizing::MAX_PAGER_DETACHED_SLOT_BYTES;
+
+    let text = fixture_text("messages/reply-observe.json");
+    let mut constructed = decode_reply_v4(&text).expect("observe decodes");
+    // Widest admissible slots: 128-byte opaque out/surface ids and the
+    // wider `false` boolean spelling, on their own screen.
+    let out = "o".repeat(128);
+    let slot = |surface: String| PagerDetachedSlot {
+        surface: DetachedRef {
+            output: tiler_core::directional::OutputId(out.clone()),
+            surface: DetachedSurfaceId::parse(&surface).expect("128-byte surface id"),
+        },
+        current: false,
+    };
+    let screen = &mut constructed.reply.presentation.pager[0];
+    screen.output = out.clone();
+    screen.detached = vec![slot("s".repeat(128))];
+    let one = encode_reply_v4(&constructed).expect("one maximal detached slot encodes");
+    constructed.reply.presentation.pager[0]
+        .detached
+        .push(slot("t".repeat(128)));
+    let two = encode_reply_v4(&constructed).expect("two maximal detached slots encode");
+    assert_eq!(
+        MAX_PAGER_DETACHED_SLOT_BYTES,
+        two.len() - one.len(),
+        "per-slot bound equals the encoded delta of a second maximal slot, \
+         separator comma included"
+    );
+}
+
+#[test]
 fn v4_reply_warp_request_rejects_malformed() {
     let text = fixture_text("messages/reply-observe.json");
     let base: serde_json::Value = serde_json::from_str(&text).expect("observe json");
