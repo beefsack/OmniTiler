@@ -318,7 +318,7 @@ these controller runs did not launch the product's creation path. If the
 product misses the same notification, it retains the append proof but leaves
 the current Desktop unchanged; it does not replay the switch.
 
-Two follow-up signed cycles on macOS 27.2.1 identified WindowManager as the
+Two follow-up signed cycles on macOS 27 identified WindowManager as the
 owner of the actual open `mc.display` tree before each append. Each cycle
 armed observers on authenticated Dock and WindowManager application
 elements before opening Mission Control and serviced them through the
