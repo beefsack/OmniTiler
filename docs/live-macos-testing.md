@@ -301,6 +301,38 @@ experiment.
   owned socket/run dir, stop only leg-started PIDs by exact PID, verify
   owned resources and remaining residue).
 
+### macOS 27 bridged send and post-append exit evidence
+
+A single-display signed-fixture run with a disabled destination Desktop-N
+holder verified one bridged send-follow. Product dispatch settled `Applied`;
+independent reads found the subject's exact singleton destination membership,
+the same SID current, and the same subject as the native `AXFocusedWindow`.
+The holder stayed disabled without a settings write.
+
+Two controller-owned trailing append runs verified the exact new SID and
+Mission Control closure, but the production Dock `AXExposeExit` watcher did
+not observe the notification within its 2 s bound. The second run serviced
+the observer continuously on a separate thread during the append. Both
+stopped before a swipe post. AX/CG closure is not proof of Dock exit, and
+these controller runs did not launch the product's creation path. If the
+product misses the same notification, it retains the append proof but leaves
+the current Desktop unchanged; it does not replay the switch. The next
+discriminator is to observe the exact exit notification on both Dock
+and WindowManager in the same controller-owned cycle and record the actual
+open surface owner. A closed-state inspection can identify a running
+fallback surface, not the owner of the dismissed surface.
+
+A separate controller-owned append verified that the production gesture
+preparation refused with Space swipe disabled, posted nothing, and left
+the source current and the appended row unchanged. It isolated preparation
+after independently verifying Mission Control closure; the post-append Dock
+watch had already held dispatch. This does not prove product creation,
+adoption, or passage through the shared exit fence. Verify creation and
+adoption in a user-run non-fixture leg; do not open the fixture creation gate.
+
+The controller removed the exact owned Spaces and returned to Desktop 1
+after each run. The disabled swipe preference values were restored exactly.
+
 ### Detached fullscreen regression
 
 Use `fixture-leg --chord detached-fullscreen` with two extended displays
