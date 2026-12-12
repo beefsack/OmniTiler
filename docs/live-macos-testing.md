@@ -316,11 +316,28 @@ the observer continuously on a separate thread during the append. Both
 stopped before a swipe post. AX/CG closure is not proof of Dock exit, and
 these controller runs did not launch the product's creation path. If the
 product misses the same notification, it retains the append proof but leaves
-the current Desktop unchanged; it does not replay the switch. The next
-discriminator is to observe the exact exit notification on both Dock
-and WindowManager in the same controller-owned cycle and record the actual
-open surface owner. A closed-state inspection can identify a running
-fallback surface, not the owner of the dismissed surface.
+the current Desktop unchanged; it does not replay the switch.
+
+Two follow-up signed cycles on macOS 27.2.1 identified WindowManager as the
+owner of the actual open `mc.display` tree before each append. Each cycle
+armed observers on authenticated Dock and WindowManager application
+elements before opening Mission Control and serviced them through the
+append and for two seconds afterward. Dock accepted `AXExposeExit` but
+delivered none. WindowManager rejected it as `kAXErrorNotificationUnsupported`.
+Neither observer delivered any of its other registered candidates,
+including Dock's Exposé entry notifications and WindowManager's application
+element destruction and focus-element notifications. This does not rule out
+notifications on child AX elements. The open AX group and WindowManager
+presentation windows were visible before the press and absent after the
+close. Each append was an exact one-SID extension with the source still
+current; neither leg posted a swipe.
+
+Changing only the watch's application owner would not fix this route.
+Keep the exact-event fence and fail closed unless an alternative is proven
+and approved. A later probe can test a close signal tied to the exact open
+tree. Using verified AX and CG disappearance instead would be a different
+fence: it would need approval and live proof against transient loss,
+unreadable state, changed owner, and an unrelated open/close cycle.
 
 A separate controller-owned append verified that the production gesture
 preparation refused with Space swipe disabled, posted nothing, and left
