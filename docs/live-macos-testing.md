@@ -332,12 +332,34 @@ presentation windows were visible before the press and absent after the
 close. Each append was an exact one-SID extension with the source still
 current; neither leg posted a swipe.
 
-Changing only the watch's application owner would not fix this route.
-Keep the exact-event fence and fail closed unless an alternative is proven
-and approved. A later probe can test a close signal tied to the exact open
-tree. Using verified AX and CG disappearance instead would be a different
-fence: it would need approval and live proof against transient loss,
-unreadable state, changed owner, and an unrelated open/close cycle.
+Two further signed cycles armed observers on the exact open `mc.display`
+for the joined display, its `mc.spaces`, its add and list controls, and the
+last pre-append Space button. The group had no enclosing `AXWindow` value
+and WindowManager exposed zero `AXWindows`, so its CG presentation windows
+had no AX window targets to subscribe to. Each cycle accepted four of 40
+registrations: `AXSelectedChildrenChanged` on the display, group, and
+list; `AXUIElementDestroyed` on the list only. All 36 others were
+unsupported, including destruction on `mc.display`. None of the accepted
+registrations delivered a callback through closure and a further two
+seconds of run-loop servicing. Invalid-element responses at removal
+confirmed the handles were no longer valid, not that an event was delivered.
+
+The exact open tree was still present after the append press, and the
+immediate SLS row still lacked the new SID. After the close request, the
+first AX-absent reads were at 62 and 69 ms, while WindowManager CG
+presentation windows remained. The first independently empty CG reads
+were at 405 and 392 ms, respectively. These are sampled observations,
+not notification times. WindowManager identity stayed stable and the
+final row proved one new SID at the tail, with the source still current.
+No swipe was posted. AX disappearance alone would have authorized a
+switch while the presentation was still visible.
+
+Neither changing the watch's application owner nor replacing it with one
+of these element notifications establishes exact exit. An append-keyed
+AX-and-CG disappearance check is a different fence, not equivalent to
+`AXExposeExit`. Before adopting it, obtain approval and test that transient
+or unreadable state, owner or tree replacement, an unrelated close, and
+an unexpected post-append row all refuse without posting.
 
 A separate controller-owned append verified that the production gesture
 preparation refused with Space swipe disabled, posted nothing, and left
