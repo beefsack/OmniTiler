@@ -1000,9 +1000,10 @@ impl RuntimeHandle {
     /// after a creation receipt's completed after-image read is causally
     /// able to prove it; a publication merely delivered later is not.
     ///
-    /// When the engine holds deferred creation receipts, one scope-limited
-    /// reconcile is enqueued after the publication so the covering report
-    /// runs even without a further observation.
+    /// When the engine holds pending or deferred creation receipts (or one
+    /// is still queued), one scope-limited reconcile is enqueued after the
+    /// publication so the covering report runs even without a further
+    /// observation.
     pub(crate) fn update_topology_read(
         &self,
         snapshot: TopologySnapshot,
@@ -1079,13 +1080,25 @@ impl RuntimeHandle {
         emit(&self.shared, 0, 0, revision, "topology", "updated", 0);
         if reconcile {
             // Scope-limited receipt reconcile: the engine itself decides
-            // whether this publication can prove a deferred receipt before
-            // opening any report, so no speculative wake runs.
+            // whether this publication can carry a pending or deferred
+            // receipt before opening any report, so no speculative wake runs.
             let _ = self
                 .inbox
                 .send_control(crate::runtime_thread::EngineJob::CreationReceiptReconcile);
         }
         (revision, publication)
+    }
+
+    /// Whether a creation receipt is still owed to the core, per the
+    /// shared hint alone: enqueue arms it under Shared on admission and
+    /// the engine settles it from pending, deferred, and queued truth
+    /// under the same lock, so no inbox scan is needed here. The tile
+    /// controller's conditional recovery arms on this so engine-only
+    /// receipts (local owners already reported theirs) keep the cadence
+    /// that publishes the covering topology and queues the reconcile.
+    #[must_use]
+    pub(crate) fn has_creation_receipt_pending(&self) -> bool {
+        lock_shared(&self.shared).creation_receipt_pending
     }
 
     /// Current native-context publication identity, if any.
@@ -1098,11 +1111,11 @@ impl RuntimeHandle {
     /// Advance the causal publication of the *already published* native
     /// context for one same-content snapshot read that began at
     /// `read_started`. Change-only republication skips identical topology,
-    /// but a deferred creation receipt can still wait for a publication
-    /// begun after its completed after-image read; the content already
-    /// reflects the append, so this refreshes only the causal identity
-    /// (never rebuilds or re-derives the context, never bumps the
-    /// invalidation clock). Returns the fresh publication when a deferred
+    /// but a pending or deferred creation receipt can still wait for a
+    /// publication begun after its completed after-image read; the content
+    /// already reflects the append, so this refreshes only the causal
+    /// identity (never rebuilds or re-derives the context, never bumps the
+    /// invalidation clock). Returns the fresh publication when an owed
     /// receipt made it necessary, and queues the same scope-limited
     /// reconcile after releasing the publication lock.
     #[cfg(target_os = "macos")]

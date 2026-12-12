@@ -2628,7 +2628,9 @@ mod native {
     /// Genuine reasons to arm conditional recovery (pure, testable):
     /// - `receipts`: a creation receipt is retained awaiting a fresh-row
     ///   observe (owners poke only at terminal stage, never on receipt
-    ///   completion).
+    ///   completion), or the engine still owes one (shared hint, or a
+    ///   native creation job queued engine-side with no local pending
+    ///   twin).
     /// - `effects_inflight`: an effect is unpolled; Secure Input onset
     ///   has no poke and cancelling an inflight selection is body-side.
     /// - `presentation_consumer`: border enabled (default on) or the
@@ -3667,7 +3669,8 @@ mod native {
                 receipts: !presentation_consumer
                     && !effects_inflight
                     && (select_controller.has_pending_creation_receipts()
-                        || send_controller.has_pending_creation_receipts()),
+                        || send_controller.has_pending_creation_receipts()
+                        || handle.has_creation_receipt_pending()),
                 effects_inflight,
                 presentation_consumer,
                 topology_unavailable: last_snapshot.is_none() || !handle.has_display_inputs(),
@@ -5626,10 +5629,9 @@ mod native {
             // a terminal body schedules it, a terminal-free body clears it,
             // so pending creation receipts observe at worst on the next
             // early body (never indefinitely) with no duplicate timer - the
-            // existing 1 s owner backstop
-            // (`SCOPED_BACKSTOP_INTERVAL`) plus the 250 ms cadence already
-            // bound silence, and this one-shot only shortens the post-terminal
-            // topology re-read to the next woken body.
+            // existing scoped owner backstop plus the 250 ms cadence
+            // already bound silence, and this one-shot only shortens the
+            // post-terminal topology re-read to the next woken body.
             assert!(terminal_settlement_requests_reread(true));
             assert!(!terminal_settlement_requests_reread(false));
             assert!(post_terminal_early_body_due(true));

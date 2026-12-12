@@ -1237,6 +1237,33 @@ fn session_release_action_never_enables_under_inactive_hint() {
 }
 
 #[test]
+fn released_subscribed_tap_keeps_periodic_unless_notification_backed() {
+    use crate::controller_notifications::SessionHint::{Active, Inactive};
+
+    // (subscribed, hint, gate_reason, gate_recheck, periodic)
+    let cases = [
+        (true, Some(Inactive), Some("session-locked"), false, false),
+        (true, Some(Inactive), Some("session-unknown"), false, false),
+        (true, None, Some("session-locked"), false, true),
+        (true, Some(Active), Some("session-locked"), false, true),
+        (true, None, Some("session-unknown"), false, true),
+        (true, None, Some("secure-input-active"), false, true),
+        (true, None, Some("lock-screen"), false, false),
+        (true, Some(Active), Some("lock-screen"), false, false),
+        (false, Some(Inactive), Some("session-locked"), false, true),
+        (true, Some(Inactive), Some("session-locked"), true, true),
+        (true, None, None, false, true),
+    ];
+    for (subscribed, hint, reason, recheck, want) in cases {
+        assert_eq!(
+            released_periodic_recheck(subscribed, hint, reason, recheck),
+            want,
+            "{subscribed} {hint:?} {reason:?} recheck={recheck}"
+        );
+    }
+}
+
+#[test]
 fn subscribed_quiet_fallback_deadline_is_next_grid_tick_after_saved_now() {
     use std::time::{Duration, Instant};
 

@@ -21,16 +21,20 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use crate::ffi::{MainWakeSignal, SessionLock};
+use crate::ffi::MainWakeSignal;
+#[cfg(any(target_os = "macos", test))]
+use crate::ffi::SessionLock;
 
 /// Distributed screen-lock notification name (window-server session
 /// event on `NSDistributedNotificationCenter`): posts when the screen
 /// locks. Pinned literal (no maintained binding names it); the macOS
 /// observer registers exactly this name.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SCREEN_LOCKED_NOTIFICATION: &str = "com.apple.screenIsLocked";
 
 /// Distributed screen-unlock notification name (companion of
 /// [`SCREEN_LOCKED_NOTIFICATION`]): posts when the screen unlocks.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SCREEN_UNLOCKED_NOTIFICATION: &str = "com.apple.screenIsUnlocked";
 
 /// One controller host-notification kind. Session/screen kinds demand a
@@ -38,6 +42,7 @@ pub(crate) const SCREEN_UNLOCKED_NOTIFICATION: &str = "com.apple.screenIsUnlocke
 /// fresh frontmost re-read (the loginwindow gate), and launch/terminate
 /// kinds demand a fresh running-apps discovery pass. The kinds carry no
 /// payload: observers record the bit only.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControllerNotificationKind {
     /// `NSWorkspaceSessionDidBecomeActiveNotification`.
@@ -56,6 +61,7 @@ pub(crate) enum ControllerNotificationKind {
     AppTerminated,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl ControllerNotificationKind {
     const fn bit(self) -> u32 {
         match self {
@@ -75,6 +81,7 @@ impl ControllerNotificationKind {
 /// loses a discovery wake (and vice versa).
 const HOST_GATE_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
 /// Discovery mask: app launch/terminate kinds.
+#[cfg(any(target_os = "macos", test))]
 const DISCOVERY_MASK: u32 = (1 << 5) | (1 << 6);
 /// Independent positive hold causes: session-resign (bit 0) and
 /// screen-lock (bit 1) hold admission independently — became-active
@@ -106,6 +113,7 @@ pub(crate) enum SessionHint {
 /// stale unlocked read never admits effects), while any other hint
 /// defers to the fresh read exactly (a stale unlock hint never
 /// overrides a fresh `Locked`/`Unknown`).
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) const fn session_admission(
     fresh: SessionLock,
@@ -136,6 +144,7 @@ struct ControllerNotificationInner {
     /// [`DIRECTION_SEEN`]); combined held state derived by
     /// [`ControllerNotificationState::session_hint`].
     holds: AtomicU8,
+    #[cfg(any(target_os = "macos", test))]
     wake: MainWakeSignal,
 }
 
@@ -144,6 +153,12 @@ impl ControllerNotificationState {
     /// install shape: the wake stays the transport, this state is the
     /// sticky truth).
     pub(crate) fn with_wake(wake: MainWakeSignal) -> Self {
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            drop(wake);
+            Self::default()
+        }
+        #[cfg(any(target_os = "macos", test))]
         Self {
             inner: Arc::new(ControllerNotificationInner {
                 wake,
@@ -158,6 +173,7 @@ impl ControllerNotificationState {
     /// (atomics plus one poke; never blocks on OS reads, never reads
     /// authoritative state). Generic foreground/discovery kinds never
     /// move the holds.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn mark(&self, kind: ControllerNotificationKind) {
         match kind {
             ControllerNotificationKind::SessionResignedActive => {
@@ -198,6 +214,7 @@ impl ControllerNotificationState {
 
     /// Take and clear only the discovery bits (app launch/terminate):
     /// true when a discovery pass is owed.
+    #[cfg(any(target_os = "macos", test))]
     #[must_use]
     pub(crate) fn take_discovery(&self) -> bool {
         self.inner

@@ -351,10 +351,11 @@ pub(crate) enum EngineJob {
         witness: crate::runtime_types::CreationWitness,
     },
     /// Scope-limited post-publication receipt reconcile: dispatch one report
-    /// only when the current captured publication can promote a deferred
-    /// creation receipt. Queued by the main-thread publisher after a native
-    /// publication while the engine holds deferred receipts; never a
-    /// speculative wake and never a substitute for a real observation.
+    /// only when a pending creation receipt owes the next build or the
+    /// current captured publication can promote a deferred one. Queued by
+    /// the main-thread publisher after a native publication while the
+    /// engine holds creation receipts; never a speculative wake and never
+    /// a substitute for a real observation.
     CreationReceiptReconcile,
     /// Owner arrival-capture readiness notification (evidence only, never a
     /// verdict): one owning per-app worker's ordered bracket reads for the
@@ -623,6 +624,20 @@ impl Inbox {
     pub(crate) fn data_capacity_available(&self) -> bool {
         let state = self.state.lock().expect("inbox mutex");
         !state.closed && state.data_len < state.data_capacity
+    }
+
+    /// Whether a native creation receipt is still queued behind the job
+    /// the engine is processing. Called only from engine settles of the
+    /// shared creation-receipt hint, which hold Shared across this scan
+    /// (Shared -> Inbox; inbox code never locks Shared) so a receipt
+    /// admitted concurrently cannot slip between scan and settle. Reads
+    /// only; the queue is untouched.
+    pub(crate) fn has_queued_native_creation(&self) -> bool {
+        let state = self.state.lock().expect("inbox mutex");
+        state
+            .queue
+            .iter()
+            .any(|job| matches!(job, EngineJob::NativeCreation { .. }))
     }
 
     /// Wake every capacity-starved owner after a data dequeue. Called with
@@ -3134,7 +3149,15 @@ pub(crate) fn process_job(
                 created_sid,
                 attempt_ms,
             );
-            lock_shared(shared).creation_receipt_pending = session.has_deferred_creations();
+            {
+                // Shared -> Inbox: the queue is scanned while the hint
+                // lock is held, so a producer cannot admit+arm a receipt
+                // between the scan and this settle.
+                let mut guard = lock_shared(shared);
+                guard.creation_receipt_pending = session.has_pending_creations()
+                    || session.has_deferred_creations()
+                    || inbox.has_queued_native_creation();
+            }
             emit(
                 shared,
                 0,
@@ -3566,12 +3589,19 @@ pub(crate) fn process_job(
         }
         EngineJob::CreationReceiptReconcile => {
             // Scope-limited: a publication landed while the engine holds
-            // deferred receipts. Open a report only when this captured
-            // publication can promote at least one; otherwise there is no
+            // creation receipts. Open a report when a pending row owes the
+            // next build unconditionally, or when this captured publication
+            // can promote a deferred receipt; otherwise there is no
             // covering truth to carry and a report would be speculative.
             let dispatch = dispatch_context(shared, session);
-            if !session.has_eligible_deferred_creations(&dispatch) {
-                lock_shared(shared).creation_receipt_pending = session.has_deferred_creations();
+            if !session.has_pending_creations()
+                && !session.has_eligible_deferred_creations(&dispatch)
+            {
+                // Shared -> Inbox, as in the NativeCreation settle above.
+                let mut guard = lock_shared(shared);
+                guard.creation_receipt_pending = session.has_pending_creations()
+                    || session.has_deferred_creations()
+                    || inbox.has_queued_native_creation();
                 return;
             }
             dispatch_report(
@@ -3602,11 +3632,12 @@ pub(crate) fn process_job(
 }
 
 /// Capture a creation receipt's dispatch context while atomically arming the
-/// deferred-receipt hint in the same `Shared` lock. Pre-arming closes the
+/// creation-receipt hint in the same `Shared` lock. Pre-arming closes the
 /// race where a publisher installs a qualifying publication between an
 /// unarmed capture and the post-queue hint write: that publisher now sees
 /// the hint and queues the scope-limited reconcile. The post-queue hint
-/// write still settles the flag to the session's actual deferred truth.
+/// write still settles the flag to the session's actual pending-or-deferred
+/// truth (queued receipts behind this job keep it set).
 fn dispatch_context_arming_receipt(
     shared: &Arc<Mutex<Shared>>,
     session: &WorldSession,

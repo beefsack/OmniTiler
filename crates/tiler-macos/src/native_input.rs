@@ -103,9 +103,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ProbeModifier;
-use crate::controller_notifications::{
-    ControllerNotificationKind, ControllerNotificationState, SessionHint,
-};
+#[cfg(any(target_os = "macos", test))]
+use crate::controller_notifications::ControllerNotificationKind;
+use crate::controller_notifications::{ControllerNotificationState, SessionHint};
 use crate::dev_selection::TileScope;
 use crate::ffi::{MainWakeSignal, RunloopWake, TapChordSpec, TapHit, TapPump, TapSource};
 use crate::input::cg_flag_bits;
@@ -196,6 +196,7 @@ impl TapSessionNotifier {
     /// combined hint. Seed once after subscribing (before the runtime
     /// starts) with the then-current hint so the owner's first turn
     /// sees the direction in force.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn publish(&self, hint: Option<SessionHint>) {
         self.state.mark(match hint {
             Some(SessionHint::Active) => ControllerNotificationKind::ScreenUnlocked,
@@ -255,6 +256,24 @@ pub(crate) const fn session_release_action(
         None if released => SessionReleaseAction::ReturnToHeld,
         None => SessionReleaseAction::StayHeld,
     }
+}
+
+/// Whether a released tap keeps its 1 s periodic return check (no OS
+/// touch). Parks only when a notification guarantees the return: a
+/// current inactive hint (its Active counterpart wakes the owner;
+/// the top-of-loop turn applies it over any older release cause), or
+/// the lock-screen gate (guaranteed activation turns). Direct Locked,
+/// Unknown, and Secure Input with no inactive notice stay periodic.
+#[must_use]
+pub(crate) fn released_periodic_recheck(
+    subscribed: bool,
+    hint: Option<SessionHint>,
+    gate_reason: Option<&'static str>,
+    gate_recheck: bool,
+) -> bool {
+    !subscribed
+        || gate_recheck
+        || (hint != Some(SessionHint::Inactive) && gate_reason != Some("lock-screen"))
 }
 
 /// The scoped-tile chord catalogue: 8 focus chords, 8 move
@@ -470,11 +489,12 @@ fn attest_live(
     scope: &TileScope,
     store: Option<&Arc<TopologyContextStore>>,
 ) -> crate::input_eligibility::AttestSnapshot {
-    use crate::input_eligibility::AttestSnapshot;
-    let session_unlocked = matches!(
-        crate::ffi::session_state().lock,
-        crate::ffi::SessionLock::Unlocked
-    );
+    use crate::input_eligibility::{AttestSnapshot, SnapshotSession};
+    let session = match crate::ffi::session_state().lock {
+        crate::ffi::SessionLock::Unlocked => SnapshotSession::Unlocked,
+        crate::ffi::SessionLock::Locked => SnapshotSession::Locked,
+        crate::ffi::SessionLock::Unknown => SnapshotSession::Unknown,
+    };
     let secure_active = crate::ffi::secure_input_known();
     let frontmost = crate::ffi::frontmost_app();
     let frontmost_pid = frontmost.as_ref().map(|(pid, _)| *pid as u32);
@@ -487,7 +507,7 @@ fn attest_live(
     let scope_allowed = scope.allows_effect(frontmost_bundle);
     let topology_known = store.is_some_and(|store| store.known());
     AttestSnapshot {
-        session_unlocked,
+        session,
         secure_active,
         lock_screen,
         frontmost_pid,
@@ -1102,9 +1122,9 @@ struct TapTileSource {
     /// terminal refusal (cloned from the factory; `None` = no poke).
     refusal_wake: Option<MainWakeSignal>,
     /// Reason of the current global release (the releasing gate's static
-    /// token) while `was_ineligible` holds; decides, with
-    /// `gate_recheck`, whether a subscribed release keeps a periodic
-    /// deadline (the released branch in `next`).
+    /// token) while `was_ineligible` holds; with `gate_recheck` and the
+    /// current hint it decides the periodic deadline (see
+    /// [`released_periodic_recheck`]; the token alone proves no provenance).
     gate_reason: Option<&'static str>,
     /// True while the last taken notification's positive held hint and
     /// the full fresh gate disagreed (lagging dictionary): a bounded
@@ -1328,8 +1348,8 @@ impl TapTileSource {
     /// Enter a global-release interval: release interception, start the
     /// `gated_ms` accrual once, and remember to install a fresh guard when
     /// the ordinary unlocked state returns. `reason` is the releasing
-    /// gate's static token (it later decides whether a subscribed
-    /// release keeps a periodic deadline).
+    /// gate's static token (with the current hint and `gate_recheck` it
+    /// later decides the periodic deadline).
     fn release_for_gate(&mut self, reason: &'static str) {
         self.tap.set_enabled(false);
         self.gate_since.get_or_insert_with(Instant::now);
@@ -1354,12 +1374,23 @@ impl TapTileSource {
 
     /// Finish the release interval and install the fresh guard for the
     /// return to held — the single return dispatch shared by the
-    /// notification turn and the released periodic turn. A recreation
-    /// refusal is already recorded truthfully by
+    /// notification turn and the released periodic turn. The current
+    /// hint is re-read immediately before reinstalling: an inactive
+    /// notice that raced the caller's fresh gate check stays released
+    /// (returns true; the next notification turn applies it). A
+    /// recreation refusal is already recorded truthfully by
     /// `recreate_on_return_to_held`; this only publishes the final
-    /// counters, logs the static line, and reports failure so the
-    /// caller ends the source fail-closed.
+    /// counters, logs the static line, and reports failure (false) so
+    /// the caller ends the source fail-closed.
     fn return_to_held(&mut self) -> bool {
+        if self
+            .session_notifier
+            .as_ref()
+            .is_some_and(|notifier| notifier.session_hint() == Some(SessionHint::Inactive))
+        {
+            self.release_for_gate("session-locked");
+            return true;
+        }
         self.finish_gate_interval();
         if let Err(_reason) = self.recreate_on_return_to_held() {
             self.publish_report();
@@ -1651,25 +1682,22 @@ impl InputSource for TapTileSource {
             // Global release interval (lock screen, Secure Input, unknown
             // session): interception stays released and nothing forwards
             // until the ordinary unlocked state returns and a fresh guard
-            // installs. One branch for both subscription shapes: the
-            // periodic return check (full fresh gate, shared
-            // `return_to_held` dispatch) runs when no notification is
-            // guaranteed to announce the return — always when
-            // unsubscribed (the diagnostic full fallback), and when
-            // subscribed only for Secure Input / unknown-session
-            // releases (Secure Input has no session notification; an
-            // unknown verdict may clear silently) or a hint/gate
-            // disagreement still settling. A stable subscribed lock
-            // parks with no deadline, exactly as quiet unlocked adds
-            // none; its unlock notification returns through the seam
-            // above.
+            // installs. Whether the 1 s periodic return check (full
+            // fresh gate, shared `return_to_held` dispatch) runs is
+            // decided by [`released_periodic_recheck`] from the current
+            // hint, the release token, and any hint/gate disagreement;
+            // `return_to_held` rechecks the hint before reinstalling.
             if self.was_ineligible {
-                let periodic = self.session_notifier.is_none()
-                    || self.gate_recheck
-                    || matches!(
-                        self.gate_reason,
-                        Some("secure-input-active" | "session-unknown")
-                    );
+                let hint = self
+                    .session_notifier
+                    .as_ref()
+                    .and_then(|notifier| notifier.session_hint());
+                let periodic = released_periodic_recheck(
+                    self.session_notifier.is_some(),
+                    hint,
+                    self.gate_reason,
+                    self.gate_recheck,
+                );
                 let now = Instant::now();
                 if periodic && now >= self.next_fallback {
                     self.next_fallback = now + HOST_EVENT_FALLBACK;

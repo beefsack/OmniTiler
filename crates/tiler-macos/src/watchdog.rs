@@ -65,6 +65,7 @@ impl WatchShared {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn is_cancelled(&self) -> bool {
         *self
             .cancelled
@@ -144,14 +145,14 @@ impl Watchdog {
     /// a replacement directory at the same path never counts. Without a
     /// stop watch this is the sticky read alone.
     pub fn stop_requested(&self) -> bool {
-        if self.shared.stop_observed.load(Ordering::SeqCst) {
-            return true;
-        }
+        let observed = self.stop_observed();
         #[cfg(target_os = "macos")]
-        if let Some((dir, name)) = &self.marker_pin {
-            return crate::ffi::dir_marker_present(dir, name);
-        }
-        false
+        let observed = observed
+            || self
+                .marker_pin
+                .as_ref()
+                .is_some_and(|(dir, name)| crate::ffi::dir_marker_present(dir, name));
+        observed
     }
 
     fn start(
@@ -232,20 +233,14 @@ impl Watchdog {
                 portable_loop(absolute, thread_shared, on_expiry);
             })
             .map_err(|e| format!("watchdog spawn: {e}"))?;
-        let mut watchdog = Self {
+        Ok(Self {
             shared,
             thread: Some(thread),
             #[cfg(target_os = "macos")]
-            dir_cancel: None,
+            dir_cancel,
             #[cfg(target_os = "macos")]
-            marker_pin: None,
-        };
-        #[cfg(target_os = "macos")]
-        {
-            watchdog.dir_cancel = dir_cancel;
-            watchdog.marker_pin = marker_pin;
-        }
-        Ok(watchdog)
+            marker_pin,
+        })
     }
 
     pub fn disarm(&mut self) {
@@ -268,6 +263,7 @@ impl Watchdog {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn next_deadline(absolute: Option<Instant>, stop: Option<Instant>) -> Option<Instant> {
     match (absolute, stop) {
         (Some(a), Some(s)) => Some(a.min(s)),

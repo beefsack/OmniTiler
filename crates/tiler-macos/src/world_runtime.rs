@@ -1238,6 +1238,16 @@ impl WorldSession {
         !self.deferred_creations.is_empty()
     }
 
+    /// Whether any directly staged creation receipt waits in the pending
+    /// lane for the next report build. Direct rows (refused/threw or
+    /// unchanged legs, synthetic staging, an eligible promotion, or a
+    /// pre-adoption restoration) drain unconditionally at build, so a
+    /// stranded pending row owes a report just like an eligible deferred
+    /// one.
+    pub(crate) fn has_pending_creations(&self) -> bool {
+        !self.pending_creations.is_empty()
+    }
+
     /// Whether this dispatch could promote at least one deferred receipt;
     /// the scope-limited reconcile uses this to never open a speculative
     /// report that cannot carry one.

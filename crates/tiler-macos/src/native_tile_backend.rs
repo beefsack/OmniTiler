@@ -1346,7 +1346,25 @@ pub fn select_scoped_reread_trigger(
 /// refuse whole (`build_scoped_snapshot`) and preserve retained state, so
 /// the backstop never publishes a partial replacement. Failure backoff uses
 /// the same cadence (a failed reread never retries faster than this).
-pub const SCOPED_BACKSTOP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+pub const SCOPED_BACKSTOP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Registration failure keeps its own retry interval.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const OBSERVER_REGISTRATION_RETRY_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(1);
+
+/// First registration is immediate; retries respect backoff and game pause.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn observer_registration_attempt_due(
+    retry_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    paused: bool,
+) -> bool {
+    match retry_at {
+        None => true,
+        Some(retry_at) => !paused && now >= retry_at,
+    }
+}
 
 /// Pure backstop decision over millisecond timestamps (fake-clock seam for
 /// the missed-notification regression: callers pass a monotonic clock, tests
@@ -1570,6 +1588,7 @@ impl CloseRecoveryScheduler {
 
 /// Fence state of one owner's published CG-held entry (pure): the
 /// three cases the poll and park paths must not conflate.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CgHeldGate<'a> {
     /// No entry stored: the authoritative no-hold state (never
@@ -1592,6 +1611,7 @@ pub(crate) enum CgHeldGate<'a> {
 /// entry never leaves old arms active (the caller suspends), and a
 /// missing entry after a same-revision clear/republication cannot
 /// re-arm a pre-clear hold (the cell drops entries on clear).
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub(crate) fn cg_held_gate<'a>(
     published: Option<&'a crate::runtime_shared::PublishedCgHeld>,
@@ -1608,7 +1628,7 @@ pub(crate) fn cg_held_gate<'a>(
 }
 
 /// Periodic (silence) backstop due, suspended while the focused-
-/// fullscreen game pause is active: the 1 s periodic scoped AX read
+/// fullscreen game pause is active: the periodic scoped AX read
 /// never runs under pause. Notification-driven due is computed by the
 /// caller (`scoped_backstop_due` with `notified`) and stays intact —
 /// only the periodic leg suspends here. Pure.
@@ -2538,12 +2558,11 @@ mod native {
             // (thread-affine). Creation failure reports honestly (fail
             // closed) rather than claiming an empty stream.
             if self.observer.is_none() {
-                // Suspended observer retry: while the game pause is
-                // active a pending same-interval retry never re-attempts
-                // registration (the pause falling edge wakes this owner
-                // to resume it); first-ever creation is not a retry and
-                // still runs.
-                if self.observer_retry_at.is_some() && hook.cell.game_paused() {
+                if !super::observer_registration_attempt_due(
+                    self.observer_retry_at,
+                    std::time::Instant::now(),
+                    hook.cell.game_paused(),
+                ) {
                     return None;
                 }
                 match crate::ffi::Phase1Observer::create(
@@ -2602,15 +2621,12 @@ mod native {
                         return Some(result);
                     }
                     Err(reason) => {
-                        // Creation failure reports honestly (fail closed)
-                        // rather than claiming an empty stream, and still
-                        // consumes the bump - no stacking. The retry is a
-                        // real absolute recovery deadline (parked until),
-                        // never a pump cadence, and a new generation bump
-                        // may reread sooner.
+                        // Fail closed and consume the bump; unrelated
+                        // wakes must not advance this retry deadline.
                         self.reread_seen_generation = Some(seen);
-                        self.observer_retry_at =
-                            Some(std::time::Instant::now() + super::SCOPED_BACKSTOP_INTERVAL);
+                        self.observer_retry_at = Some(
+                            std::time::Instant::now() + super::OBSERVER_REGISTRATION_RETRY_INTERVAL,
+                        );
                         return Some(Err(reason));
                     }
                 }
@@ -2632,8 +2648,8 @@ mod native {
             // the same cadence of backoff after a failed reread. Unchanged
             // rereads never republish: the worker drops equal snapshots, so
             // this cannot storm. Stop withholds everything.
-            // Game pause suspends only the periodic leg: the 1 s scoped
-            // AX backstop never runs while paused; notification and
+            // Game pause suspends only the periodic leg: the periodic
+            // scoped AX backstop never runs while paused; notification and
             // generation/topology event truths below stay intact.
             let game_paused = hook.cell.game_paused();
             let periodic_due = super::periodic_backstop_due(

@@ -2346,7 +2346,7 @@ mod tests {
         // exact held set from this acceptance. Fake-CG probe at +50
         // still lists 7 (spent, next wait 100); probe at +150 no longer
         // lists it — disappearance decision at 150 ms, far before the
-        // 1 s ordinary backstop — then the fresh snapshot below prunes.
+        // ordinary AX backstop — then the fresh snapshot below prunes.
         {
             use crate::native_tile_backend::{
                 CloseRecoveryAction, CloseRecoveryOutcome, CloseRecoveryScheduler,

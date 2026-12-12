@@ -419,6 +419,7 @@ impl NativeContextCell {
     }
 
     /// Latest published game pause (default false before any publish).
+    #[cfg(target_os = "macos")]
     #[must_use]
     pub(crate) fn game_paused(&self) -> bool {
         self.state
@@ -655,12 +656,16 @@ pub(crate) struct Shared {
     /// captures the exact pair. `None` before the first publication and on
     /// clear; never derived from the topology fingerprint.
     pub(crate) native_publication: Option<crate::runtime_types::NativePublication>,
-    /// True while the engine holds creation receipts deferred behind an
-    /// older publication. Main-thread publishers consult it to enqueue one
-    /// scope-limited receipt reconcile after a new publication, so a receipt
-    /// staged before the covering readback still gets the report that can
-    /// carry it. The engine clears it whenever no deferred receipt remains;
-    /// a stale true only costs one no-op reconcile.
+    /// True while the engine holds creation receipts not yet adopted by
+    /// the core: staged pending, deferred behind an older publication, or
+    /// still queued in the engine inbox (enqueue arms it under this lock
+    /// on admission, so the main thread cannot disarm recovery before the
+    /// engine stages the row). Main-thread publishers consult it to enqueue
+    /// one scope-limited receipt reconcile after a new publication, so a
+    /// receipt staged before the covering readback still gets the report
+    /// that can carry it. The engine clears it whenever no pending,
+    /// deferred, or queued receipt remains; a stale true only costs one
+    /// no-op reconcile.
     pub(crate) creation_receipt_pending: bool,
     /// Live cell handle cloned into per-app backends at bind time. The
     /// single shared source for every setter-leg fence read; written

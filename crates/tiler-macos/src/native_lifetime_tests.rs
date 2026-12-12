@@ -3045,6 +3045,7 @@ mod stale_anchor_fence {
         session: WorldSession,
         retained: RetainedCore,
         shared: Arc<Mutex<crate::runtime::Shared>>,
+        inbox: Arc<Inbox>,
         slot: Arc<MembershipProbeSlot>,
         ctx: NativeContext,
         output: OutputId,
@@ -3131,6 +3132,7 @@ mod stale_anchor_fence {
                 session,
                 retained,
                 shared,
+                inbox: Arc::new(Inbox::new(16)),
                 slot,
                 ctx,
                 output,
@@ -3241,7 +3243,6 @@ mod stale_anchor_fence {
         }
 
         fn dispatch(&mut self, command: Option<WorldCommand>, seq: u64) -> DispatchVerdict {
-            let inbox = Arc::new(Inbox::new(16));
             let focus_queue = Arc::new(Mutex::new(Vec::new()));
             let command_is_select = command.is_some();
             let native = Arc::new(self.ctx.clone());
@@ -3258,7 +3259,7 @@ mod stale_anchor_fence {
                 &mut self.session,
                 &mut self.retained,
                 &self.shared,
-                &inbox,
+                &self.inbox,
                 &focus_queue,
                 16,
                 DispatchContext::native(native),
@@ -3285,6 +3286,49 @@ mod stale_anchor_fence {
                 }),
                 4,
             )
+        }
+
+        /// Drive the real engine reconcile job (not a direct dispatch):
+        /// publishes the current ctx on the shared cell exactly like
+        /// `dispatch`, then processes `CreationReceiptReconcile` through
+        /// `process_job` so the production job handler decides whether a
+        /// pending or eligible-deferred receipt opens a report.
+        fn reconcile(&mut self) {
+            let focus_queue = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut shared = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                shared.native_context = Some(Arc::new(self.ctx.clone()));
+                shared.topology_revision = self.ctx.revision;
+            }
+            self.session.sequencer().invalidate();
+            crate::runtime_thread::process_job(
+                crate::runtime_thread::EngineJob::CreationReceiptReconcile,
+                &mut self.session,
+                &mut self.retained,
+                &self.shared,
+                &self.inbox,
+                &focus_queue,
+                16,
+            );
+        }
+
+        /// Process the next real queued job through `process_job`.
+        fn process_next_queued(&mut self) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let job = self.inbox.recv(&stop).expect("queued job present");
+            let focus_queue = Arc::new(Mutex::new(Vec::new()));
+            crate::runtime_thread::process_job(
+                job,
+                &mut self.session,
+                &mut self.retained,
+                &self.shared,
+                &self.inbox,
+                &focus_queue,
+                16,
+            );
         }
 
         fn home_key(&self) -> DomainKey {
@@ -3879,6 +3923,209 @@ mod stale_anchor_fence {
         assert_exact_receipt_pending(&fixture, &operation_id, &logical, stamp);
 
         assert_receipt_adopted_by_core(&mut fixture, &operation_id, 91);
+    }
+
+    /// Regression for the pending-lane liveness gap: a receipt restored by
+    /// a prepare refusal must be carried by the real reconcile job alone
+    /// (no unrelated observation dispatch), and the refusal must re-arm
+    /// the shared hint even when pre-refusal staging had settled it false
+    /// (the production direct-pending path settles the hint to
+    /// deferred-only truth). Before the fix the reconcile early-returned
+    /// on pending-only receipts and cleared the hint, stranding the row.
+    #[test]
+    fn prepare_refusal_restored_receipt_is_carried_by_reconcile_job() {
+        let mut fixture = Fixture::build(true);
+        let (operation_id, logical, output) = seed_outstanding_spare(&mut fixture);
+        let stamp = stage_spare_receipt(&mut fixture, &operation_id, &logical, &output);
+        // Simulate production direct-pending staging, which settles the
+        // hint false when nothing is deferred.
+        fixture
+            .shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .creation_receipt_pending = false;
+        // Same prepare-refusal shape as
+        // `preadoption_receipt_survives_prepare_refusal`.
+        let mut away = fixture.ctx.domains[0].clone();
+        away.workspace = WorkspaceId("space-319".to_owned());
+        away.space = 319;
+        away.current = true;
+        fixture.ctx.domains.insert(1, away);
+        fixture.ctx.revision += 1;
+        fixture.ctx.detached_spaces.insert(DETACHED_SID, (2, false));
+        let server = OwnerServer::start(
+            Arc::clone(&fixture.slot),
+            OWNER_GENERATION,
+            Some(exact_read(vec![DETACHED_SID])),
+        );
+        let before_revision = fixture.session.engine_mut().state_revision();
+
+        let verdict = fixture.select_home();
+        assert_eq!(
+            server.attempts(),
+            0,
+            "owner mismatch short-circuits before any probe: the exit is the prepare guard"
+        );
+        match verdict {
+            DispatchVerdict::Refused {
+                token,
+                select_operation,
+            } => {
+                assert_eq!(token, "refused-select-stale-detached-anchor");
+                assert!(select_operation.is_none());
+            }
+            other => panic!("expected the distinct refusal, got {other:?}"),
+        }
+        assert_eq!(
+            fixture.session.engine_mut().state_revision(),
+            before_revision,
+            "no core adoption on the refused dispatch"
+        );
+        // Exact receipt pending, and the shared hint re-armed by the Err
+        // restoration despite being false before the refused dispatch.
+        assert_exact_receipt_pending(&fixture, &operation_id, &logical, stamp);
+
+        // Reveal the created desktop and drive only the reconcile job:
+        // it must open the carrying report from the pending lane.
+        fixture.ctx.domains.retain(|domain| domain.space != 319);
+        let mut created = fixture.ctx.domains[0].clone();
+        created.workspace = WorkspaceId("space-999".to_owned());
+        created.space = 999;
+        created.current = false;
+        fixture.ctx.domains.insert(1, created);
+        fixture.ctx.revision += 1;
+        fixture.reconcile();
+
+        let reply = fixture
+            .session
+            .sequencer()
+            .last_reply()
+            .expect("reconcile reply");
+        assert!(
+            reply
+                .native_creations
+                .iter()
+                .all(|desire| desire.operation_id != operation_id),
+            "core spent the exact desire once the receipt was adopted: {:?}",
+            reply.native_creations
+        );
+        let row = reply
+            .workspaces
+            .iter()
+            .find(|row| row.id == "ws-2")
+            .expect("ws-2 publishes");
+        assert_eq!(
+            row.native_binding.as_deref(),
+            Some("space-999"),
+            "the adopted exact receipt binds the created desktop: {row:?}"
+        );
+        assert_eq!(row.hold, None, "a clean bind carries no hold: {row:?}");
+        assert!(
+            fixture.session.pending_creations.is_empty(),
+            "the adopted receipt is drained exactly once"
+        );
+        assert!(
+            !fixture
+                .shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .creation_receipt_pending,
+            "the shared hint clears at core adoption, not before"
+        );
+    }
+
+    /// Guard for the in-flight clearing race: while one receipt is adopted
+    /// by a dispatch, a second receipt queued behind it must keep the
+    /// shared hint set (adoption scans the queue under Shared, and the
+    /// producer arms under Shared on admission) until the queued job is
+    /// processed and stages its own receipt.
+    #[test]
+    fn adopted_receipt_keeps_hint_while_second_creation_is_queued() {
+        let mut fixture = Fixture::build(true);
+        let (operation_id, logical, output) = seed_outstanding_spare(&mut fixture);
+        let stamp = stage_spare_receipt(&mut fixture, &operation_id, &logical, &output);
+        let queued_op = format!("{operation_id}-queued");
+        // Production admission protocol: send and arm under one Shared hold.
+        {
+            let mut guard = fixture
+                .shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let job = crate::runtime_thread::EngineJob::NativeCreation {
+                operation_id: queued_op.clone(),
+                logical: logical.clone(),
+                output: output.clone(),
+                setter: tiler_core::world_report::FrameSetter::Accepted,
+                order_before: vec![317],
+                order_after: vec![317, 999],
+                created_sid: Some(999),
+                attempt_ms: stamp,
+                witness: crate::runtime_types::CreationWitness::acquired_now(),
+            };
+            assert!(
+                fixture.inbox.try_send_data(job),
+                "second creation queues behind the adoption"
+            );
+            guard.creation_receipt_pending = true;
+        }
+
+        fixture.ctx.domains.retain(|domain| domain.space != 319);
+        let mut created = fixture.ctx.domains[0].clone();
+        created.workspace = WorkspaceId("space-999".to_owned());
+        created.space = 999;
+        created.current = false;
+        fixture.ctx.domains.insert(1, created);
+        fixture.ctx.revision += 1;
+        let verdict = fixture.dispatch(None, 91);
+        assert!(
+            matches!(verdict, DispatchVerdict::Applied { .. }),
+            "the carrying observation applies: {verdict:?}"
+        );
+        let reply = fixture
+            .session
+            .sequencer()
+            .last_reply()
+            .expect("carrying reply");
+        assert!(
+            reply
+                .native_creations
+                .iter()
+                .all(|desire| desire.operation_id != operation_id),
+            "first desire spent at adoption: {:?}",
+            reply.native_creations
+        );
+        assert!(
+            fixture.session.pending_creations.is_empty(),
+            "first receipt drained; second not staged yet"
+        );
+        assert!(
+            !fixture.session.has_deferred_creations(),
+            "the queued job is the only remaining receipt"
+        );
+        assert!(
+            fixture
+                .shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .creation_receipt_pending,
+            "adoption must not clear the hint while a creation is queued"
+        );
+
+        // Real handoff: processing the queued job stages its receipt
+        // (deferred: no causal publication), and the hint stays set.
+        fixture.process_next_queued();
+        assert!(
+            fixture.session.has_deferred_creations(),
+            "queued receipt staged deferred"
+        );
+        assert!(
+            fixture
+                .shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .creation_receipt_pending,
+            "the staged deferred receipt keeps the hint set"
+        );
     }
 
     #[test]

@@ -165,12 +165,26 @@ pub fn is_fresh_at(updated_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
     now_ms >= updated_ms && now_ms.saturating_sub(updated_ms) <= ttl_ms
 }
 
+/// Session leg of one [`AttestSnapshot`]: the three-way lock verdict,
+/// kept split (never collapsed to a single unlocked boolean) so a proven
+/// `Locked` session and an `Unknown` (unreadable) session can carry
+/// distinct release tokens downstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotSession {
+    /// Readable session, login done, on console, screen unlocked.
+    Unlocked,
+    /// Screen locked, login not done, or off console.
+    Locked,
+    /// Unreadable session dictionary or malformed marker.
+    Unknown,
+}
+
 /// Pure admission snapshot: cheap live session/foreground outcomes plus one
 /// typed topology-store read. The input owner gathers these outside the tap
 /// callback; tests supply the same facts without OS reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttestSnapshot {
-    pub session_unlocked: bool,
+    pub session: SnapshotSession,
     pub secure_active: Option<bool>,
     pub lock_screen: bool,
     /// NSWorkspace frontmost PID (None when unreadable).
@@ -196,7 +210,7 @@ pub struct AttestSnapshot {
 /// out-of-scope, and unknown topology. Known fullscreen, empty current
 /// Spaces, and an absent/lagging AX focus do not deny an armed chord.
 pub fn attest_verdict(s: &AttestSnapshot) -> Result<(), AdmissionRefusal> {
-    if !s.session_unlocked {
+    if s.session != SnapshotSession::Unlocked {
         return Err(AdmissionRefusal::SessionNotUnlocked);
     }
     if s.secure_active == Some(true) {
@@ -282,15 +296,19 @@ pub fn receipt_admission(
 /// Pure current-session release gate over one receipt snapshot: `Some`
 /// while interception must be released, `None` in the ordinary unlocked
 /// state. Mirrors [`attest_verdict`]'s trust legs (never the scope,
-/// agreement, or topology legs): a locked/unknown session, known-active
-/// Secure Input, the lock screen, or an unreadable/invalid frontmost.
-/// Callers check this BEFORE forwarding a cached grant so a previously
-/// valid grant can never authorize a hit after a global-release
-/// transition. No OS read here.
+/// agreement, or topology legs): a locked session (`session-locked`) or
+/// an unknown session (`session-unknown`) — kept as distinct tokens, the
+/// former a proven lock and the latter an unreadable session that may
+/// clear silently — known-active Secure Input, the lock screen, or an
+/// unreadable/invalid frontmost. Callers check this BEFORE forwarding a
+/// cached grant so a previously valid grant can never authorize a hit
+/// after a global-release transition. No OS read here.
 #[must_use]
 pub fn receipt_gate(s: &AttestSnapshot) -> Option<&'static str> {
-    if !s.session_unlocked {
-        return Some("session-not-unlocked");
+    match s.session {
+        SnapshotSession::Locked => return Some("session-locked"),
+        SnapshotSession::Unknown => return Some("session-unknown"),
+        SnapshotSession::Unlocked => {}
     }
     if s.secure_active == Some(true) {
         return Some("secure-input-active");
@@ -533,7 +551,7 @@ mod tests {
 
     fn snapshot() -> AttestSnapshot {
         AttestSnapshot {
-            session_unlocked: true,
+            session: SnapshotSession::Unlocked,
             secure_active: Some(false),
             lock_screen: false,
             frontmost_pid: Some(4242),
@@ -590,7 +608,8 @@ mod tests {
         // unreadable or disagreeing foreground identity, and out-of-scope
         // frontmost all deny with their own fixed reason.
         for (name, reason) in [
-            ("session", AdmissionRefusal::SessionNotUnlocked),
+            ("session-locked", AdmissionRefusal::SessionNotUnlocked),
+            ("session-unknown", AdmissionRefusal::SessionNotUnlocked),
             ("secure", AdmissionRefusal::SecureInputActive),
             ("lock", AdmissionRefusal::LockScreen),
             ("frontmost-none", AdmissionRefusal::FrontmostUnknown),
@@ -602,7 +621,8 @@ mod tests {
         ] {
             let mut s = snapshot();
             match name {
-                "session" => s.session_unlocked = false,
+                "session-locked" => s.session = SnapshotSession::Locked,
+                "session-unknown" => s.session = SnapshotSession::Unknown,
                 "secure" => s.secure_active = Some(true),
                 "lock" => s.lock_screen = true,
                 "frontmost-none" => s.frontmost_pid = None,
@@ -783,7 +803,8 @@ mod tests {
         s.secure_active = None;
         assert_eq!(receipt_gate(&s), None, "unknown Secure Input proceeds");
         for (name, reason) in [
-            ("session", "session-not-unlocked"),
+            ("session-locked", "session-locked"),
+            ("session-unknown", "session-unknown"),
             ("secure", "secure-input-active"),
             ("lock", "lock-screen"),
             ("frontmost-none", "session-unknown"),
@@ -792,7 +813,8 @@ mod tests {
         ] {
             let mut s = snapshot();
             match name {
-                "session" => s.session_unlocked = false,
+                "session-locked" => s.session = SnapshotSession::Locked,
+                "session-unknown" => s.session = SnapshotSession::Unknown,
                 "secure" => s.secure_active = Some(true),
                 "lock" => s.lock_screen = true,
                 "frontmost-none" => s.frontmost_pid = None,

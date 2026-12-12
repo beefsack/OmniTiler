@@ -116,6 +116,91 @@ fn backstop_failure_backs_off_at_the_same_cadence() {
 }
 
 #[test]
+fn registered_backstop_bounds_are_2s_for_silence_and_failure() {
+    // D1: the registered-observer backstop cadence is 2 s (silence and
+    // failure backoff alike), distinct from the unchanged 1 s
+    // observer-registration retry.
+    let interval_ms = SCOPED_BACKSTOP_INTERVAL
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    assert_eq!(interval_ms, 2_000);
+    assert_eq!(
+        OBSERVER_REGISTRATION_RETRY_INTERVAL,
+        std::time::Duration::from_secs(1)
+    );
+    // Registered silence: due only once the full 2 s elapses.
+    assert!(!scoped_backstop_due(
+        false,
+        false,
+        1_999,
+        Some(0),
+        None,
+        interval_ms
+    ));
+    assert!(scoped_backstop_due(
+        false,
+        false,
+        2_000,
+        Some(0),
+        None,
+        interval_ms
+    ));
+    // Registered failure at t=1000 backs off for the same 2 s.
+    assert!(!scoped_backstop_due(
+        false,
+        false,
+        2_999,
+        Some(0),
+        Some(1_000),
+        interval_ms
+    ));
+    assert!(scoped_backstop_due(
+        false,
+        false,
+        3_000,
+        Some(0),
+        Some(1_000),
+        interval_ms
+    ));
+    // Notification precedence is unchanged: immediate even inside 2 s.
+    assert!(scoped_backstop_due(
+        false,
+        true,
+        10,
+        Some(0),
+        Some(1_000),
+        interval_ms
+    ));
+}
+
+#[test]
+fn observer_registration_retry_waits_for_its_deadline_unless_first_creation() {
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    // First creation is immediate (not a retry), even while paused.
+    assert!(observer_registration_attempt_due(None, now, false));
+    assert!(observer_registration_attempt_due(None, now, true));
+    // Early unrelated wakes before the retry deadline never attempt.
+    assert!(!observer_registration_attempt_due(
+        Some(now + Duration::from_millis(1)),
+        now,
+        false
+    ));
+    // At the deadline the retry is due...
+    assert!(observer_registration_attempt_due(Some(now), now, false));
+    // ...and stays due after it, unless the game pause withholds it.
+    let past = now - Duration::from_millis(1);
+    assert!(observer_registration_attempt_due(Some(past), now, false));
+    assert!(!observer_registration_attempt_due(Some(past), now, true));
+    assert!(!observer_registration_attempt_due(
+        Some(now + Duration::from_secs(1)),
+        now,
+        true
+    ));
+}
+
+#[test]
 fn window_subscription_set_carries_the_minimize_pair() {
     // The tile-path consumer of the window-level set: minimize and
     // deminimize must ride alongside move/resize/destroyed, or the
@@ -609,7 +694,7 @@ fn cg_held_gate_missing_clears_stale_suppresses_and_resume_retains_budget() {
 
 #[test]
 fn periodic_backstop_and_poll_deadline_suspend_while_game_paused() {
-    // While paused the 1 s periodic backstop is suspended even far past
+    // While paused the periodic backstop is suspended even far past
     // its interval, and no poll deadline exists (backstop, observer
     // retry, and recovery all park until an event or the pause edge).
     assert!(!periodic_backstop_due(

@@ -1137,9 +1137,10 @@ pub(crate) fn dispatch_gesture_report(
     // The shared hint settles at core adoption (this transact return),
     // never at build/sequencer/emission. A generic rejection keeps the
     // legacy drain-once behavior: attempts drop with the report and the
-    // hint is left for the engine's no-deferred reconcile to release.
+    // hint is left for the engine's no-pending-or-deferred reconcile to
+    // release.
     if !matches!(outcome, WorldOutcome::Rejected { .. }) {
-        creation_receipts_adopted(session, shared, &report);
+        creation_receipts_adopted(session, shared, inbox, &report);
     }
     if let Some(span) = crate::stage_timing::with_current(|held| *held) {
         crate::stage_timing::record(
@@ -1776,17 +1777,29 @@ fn stale_anchor_receipt_still_current(
 
 /// Settle the shared creation-receipt hint at core adoption: the built
 /// report's attempts reached core state, so the hint clears exactly when
-/// no deferred receipt still owes a post-publication reconcile. Called
-/// only once the report has been adopted (or replayed as an
-/// already-adopted duplicate) — never at build, sequencer acceptance, or
-/// emission, so an adopted receipt is never restored or duplicated.
+/// no pending or deferred receipt still owes a reconcile and no receipt
+/// is still queued in the inbox behind this dispatch. The queue scan runs
+/// while Shared is held (Shared -> Inbox), so a producer admitting a
+/// receipt concurrently is seen by the scan or arms the hint only after
+/// this clear. Called only once the report has been adopted (or replayed
+/// as an already-adopted duplicate) — never at build, sequencer
+/// acceptance, or emission, so an adopted receipt is never restored or
+/// duplicated.
 fn creation_receipts_adopted(
     session: &WorldSession,
     shared: &Arc<Mutex<Shared>>,
+    inbox: &Arc<Inbox>,
     report: &WorldReportV4,
 ) {
-    if !report.creation_attempts.is_empty() && !session.has_deferred_creations() {
-        lock_shared(shared).creation_receipt_pending = false;
+    if report.creation_attempts.is_empty()
+        || session.has_pending_creations()
+        || session.has_deferred_creations()
+    {
+        return;
+    }
+    let mut guard = lock_shared(shared);
+    if !inbox.has_queued_native_creation() {
+        guard.creation_receipt_pending = false;
     }
 }
 
@@ -2036,14 +2049,21 @@ fn dispatch_ticket_inner(
                 // Prepare refused before core adoption (core discarded
                 // the staged candidate): move the built report's exact
                 // creation attempts back to the pending lane — stamps
-                // preserved, hint untouched — instead of dropping them
-                // with the unadopted report. This branch returns, so the
-                // rows move outright; a newer same-op attempt wins.
+                // preserved — instead of dropping them with the
+                // unadopted report, and explicitly re-arm the shared hint
+                // so the next publication's reconcile (or the controller's
+                // recovery cadence) carries them even when the pre-refusal
+                // staging had settled the hint false. This branch returns,
+                // so the rows move outright; a newer same-op attempt wins.
+                let restored = !report.creation_attempts.is_empty();
                 for attempt in report.creation_attempts {
                     session
                         .pending_creations
                         .entry(attempt.operation_id.clone())
                         .or_insert(attempt);
+                }
+                if restored {
+                    lock_shared(shared).creation_receipt_pending = true;
                 }
                 return refuse_stale_detached_anchor(session, shared);
             }
@@ -2052,10 +2072,10 @@ fn dispatch_ticket_inner(
     // The shared hint settles at core adoption (the transact returns
     // above), never at build/sequencer/emission. A generic rejection
     // keeps the legacy drain-once behavior: attempts drop with the
-    // report and the hint is left for the engine's no-deferred
-    // reconcile to release.
+    // report and the hint is left for the engine's
+    // no-pending-or-deferred reconcile to release.
     if !matches!(outcome, WorldOutcome::Rejected { .. }) {
-        creation_receipts_adopted(session, shared, &report);
+        creation_receipts_adopted(session, shared, inbox, &report);
     }
     if let Some(span) = crate::stage_timing::with_current(|held| *held) {
         crate::stage_timing::record(

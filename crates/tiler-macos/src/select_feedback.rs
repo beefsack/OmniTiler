@@ -175,7 +175,21 @@ impl RuntimeHandle {
         };
         // Bump before enqueue (see `invalidate_clock` in runtime).
         invalidate_clock(&self.shared);
-        if !self.inbox.try_send_data(job) {
+        // Arm the hint under the same Shared lock that admits the job, and
+        // only on a successful send: Shared -> Inbox ordering (the inbox
+        // never locks Shared) makes the queued job and the armed hint one
+        // atomic step for every Shared-only reader, and the engine's
+        // settle — which holds Shared before scanning the queue — cannot
+        // clear the hint between the send and the arm.
+        let sent = {
+            let mut guard = lock_shared(&self.shared);
+            let sent = self.inbox.try_send_data(job);
+            if sent {
+                guard.creation_receipt_pending = true;
+            }
+            sent
+        };
+        if !sent {
             lock_shared(&self.shared).diagnostics.data_dropped_full += 1;
         }
     }
@@ -650,5 +664,30 @@ mod tests {
         assert_eq!(second.operation_id.as_deref(), Some("op-2"));
         handle.release_select_after_drain();
         assert!(handle.claim_select_for_drain().is_none());
+    }
+
+    #[test]
+    fn creation_attempt_arms_hint_on_enqueue() {
+        // The hint is armed on admission, so the controller keeps
+        // conditional recovery for this engine-only creation (no local
+        // owner pending twin) while the job sits queued, presentations
+        // off included.
+        let handle = test_handle();
+        assert!(!handle.has_creation_receipt_pending());
+        handle.report_creation_attempt(
+            "op-1",
+            "ws-2",
+            "macos-display-1",
+            FrameSetter::Accepted,
+            &[317],
+            &[317, 999],
+            Some(999),
+            1,
+            CreationWitness::acquired_now(),
+        );
+        assert!(
+            handle.has_creation_receipt_pending(),
+            "admission of the queued creation arms the shared hint"
+        );
     }
 }
