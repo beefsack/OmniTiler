@@ -53,6 +53,7 @@ fn fresh_ok() -> SendFreshEvidence {
     SendFreshEvidence {
         managed_current: Some(true),
         fullscreen: Some(false),
+        borderless_protected: false,
         minimized: Some(false),
         live_generation: Some(1),
         live_revision: Some(9),
@@ -4036,6 +4037,7 @@ mod send_join_tests {
         backend.evidence_base = crate::workspace_send_effect::SendFreshEvidence {
             managed_current: Some(true),
             fullscreen: Some(false),
+            borderless_protected: false,
             minimized: Some(false),
             live_generation: Some(1),
             live_revision: Some(9),

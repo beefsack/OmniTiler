@@ -387,6 +387,10 @@ pub struct SendFreshEvidence {
     /// Subject currently reads native fullscreen (a fullscreen app owns
     /// its Space — never dragged).
     pub fullscreen: Option<bool>,
+    /// Retained derived borderless protection (presentation only; the
+    /// raw leg above stays the native authority). The drag authorize
+    /// path folds `true` into `fullscreen`; bridged proof ignores it.
+    pub borderless_protected: bool,
     /// Subject currently reads AX minimized (a minimized window has no
     /// input-reaching titlebar — never dragged).
     pub minimized: Option<bool>,
@@ -1364,6 +1368,7 @@ mod tests {
         SendFreshEvidence {
             managed_current: Some(true),
             fullscreen: Some(false),
+            borderless_protected: false,
             minimized: Some(false),
             live_generation: Some(1),
             live_revision: Some(9),

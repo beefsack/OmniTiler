@@ -647,8 +647,9 @@ pub(crate) fn forget_app_members(retained: &mut RetainedCore, pid: u32) {
 /// Current engine-managed facts for one runtime window identity
 /// (`"<pid>_<wid>"`): the admission-pinned app-lifetime generation, the
 /// homing source domain plus whether it is currently actuated, the retained
-/// fullscreen flag, the classifier-exclusion minimized lifetime, and the
-/// retained topology revision the homing was derived under. Published from
+/// fullscreen flags (raw, plus derived borderless presentation), the
+/// classifier-exclusion minimized lifetime, and the retained topology
+/// revision the homing was derived under. Published from
 /// engine-owned [`RetainedCore`] on the engine thread only — the single
 /// managed-window authority for both admission pins and per-edge fresh
 /// proof. Native OS reads (SLS membership, AX state, focus oracles, hit
@@ -662,6 +663,9 @@ pub struct EngineManagedFacts {
     pub source: DomainKey,
     pub source_current: bool,
     pub fullscreen: bool,
+    /// Retained derived borderless protection: presentation inference
+    /// (`fullscreen_meta`) with the raw leg excluded. Drag-authorize only.
+    pub borderless_protected: bool,
     pub minimized: bool,
     pub revision: u64,
 }
@@ -686,8 +690,9 @@ pub enum EngineFactsRead {
 impl RetainedCore {
     /// Publish the current managed facts for one subject window, joined
     /// against one native context: generation, homing source, current
-    /// actuation, retained fullscreen, classifier-excluded minimized
-    /// lifetime, and the retained revision. The caller supplies the context
+    /// actuation, retained raw fullscreen, retained derived borderless
+    /// protection, classifier-excluded minimized lifetime, and the
+    /// retained revision. The caller supplies the context
     /// the engine currently holds (same-thread read); a missing context
     /// withholds actuation (never guessed current).
     pub fn engine_managed_facts_for(
@@ -699,6 +704,13 @@ impl RetainedCore {
         let app = self.apps.get(&pid)?;
         let source = self.window_domains.get(window)?.clone();
         let fullscreen = app.windows.iter().any(|w| w.wid == wid && w.fullscreen);
+        // Retained presentation (`fullscreen_meta`) minus the raw leg;
+        // no new inference here.
+        let borderless_protected = !fullscreen
+            && app
+                .roster
+                .get(&wid)
+                .is_some_and(|entry| entry.fullscreen_meta);
         let minimized = self.minimized.contains_key(window);
         let source_current = ctx.is_some_and(|c| c.is_current(&source));
         Some(EngineManagedFacts {
@@ -706,6 +718,7 @@ impl RetainedCore {
             source,
             source_current,
             fullscreen,
+            borderless_protected,
             minimized,
             revision: self.native_revision,
         })
@@ -1989,7 +2002,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_facts_publish_generation_source_and_fullscreen() {
+    fn managed_facts_publish_generation_source_fullscreen_and_derived_borderless() {
         // The narrow managed publication: generation, homing source,
         // current actuation, retained fullscreen, classifier-excluded
         // minimized lifetime, and the retained revision — never cached
@@ -2006,15 +2019,36 @@ mod tests {
         let plain = observed(1, 0, 0, 10, 10);
         let mut full = observed(2, 0, 0, 10, 10);
         full.fullscreen = true;
+        let derived = observed(3, 0, 0, 10, 10);
         retained.apps.insert(
             1001,
             RetainedApp {
                 generation: 7,
                 seq_last: 1,
                 cmd_counter: 0,
-                windows: vec![plain, full],
+                windows: vec![plain, full, derived],
                 focused_wid: None,
-                roster: std::collections::BTreeMap::new(),
+                // Window 3's presentation fact is fullscreen (derived
+                // borderless) while its raw observed leg stays false.
+                roster: BTreeMap::from([(
+                    3,
+                    RosterEntry {
+                        observed: Some(derived),
+                        spaces: vec![11],
+                        detached_membership: None,
+                        fullscreen_meta: true,
+                        minimized_meta: false,
+                        hidden_meta: false,
+                        excluded: None,
+                        role: None,
+                        subrole: None,
+                        modal: None,
+                        resizable: None,
+                        layer: None,
+                        app_id: None,
+                        activation_policy: None,
+                    },
+                )]),
                 roster_incomplete: false,
                 roster_cause: String::new(),
             },
@@ -2022,7 +2056,11 @@ mod tests {
         let mut members: BTreeMap<DomainKey, Vec<ObservedWindow>> = BTreeMap::new();
         members.insert(
             d1.clone(),
-            vec![observed(1, 0, 0, 10, 10), observed(2, 0, 0, 10, 10)],
+            vec![
+                observed(1, 0, 0, 10, 10),
+                observed(2, 0, 0, 10, 10),
+                derived,
+            ],
         );
         note_scoped_members(&mut retained, 1001, &members);
         // Classifier-excluded minimized lifetime for window 1 only.
@@ -2054,13 +2092,24 @@ mod tests {
         assert_eq!(facts.source, d1);
         assert!(facts.source_current, "homed current domain actuates");
         assert!(!facts.fullscreen);
+        assert!(!facts.borderless_protected);
         assert!(facts.minimized, "classifier exclusion publishes");
         assert_eq!(facts.revision, 9);
         let full_facts = retained
             .engine_managed_facts_for("1001_2", Some(&ctx))
             .expect("homed window publishes");
         assert!(full_facts.fullscreen);
+        assert!(
+            !full_facts.borderless_protected,
+            "raw fullscreen is not derived protection"
+        );
         assert!(!full_facts.minimized);
+        let derived_facts = retained
+            .engine_managed_facts_for("1001_3", Some(&ctx))
+            .expect("homed window publishes");
+        assert!(!derived_facts.fullscreen, "raw leg stays false");
+        assert!(derived_facts.borderless_protected);
+        assert!(!derived_facts.minimized);
         // A missing context withholds actuation without losing identity.
         let no_ctx = retained
             .engine_managed_facts_for("1001_1", None)

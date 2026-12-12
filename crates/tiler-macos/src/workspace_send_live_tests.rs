@@ -161,6 +161,7 @@ fn engine_ok() -> EngineManagedFacts {
         source: source_domain(),
         source_current: true,
         fullscreen: false,
+        borderless_protected: false,
         minimized: false,
         revision: REVISION,
     }
@@ -1559,6 +1560,7 @@ fn live_evidence_shape_covers_every_proof_leg() {
     let evidence = SendFreshEvidence {
         managed_current: Some(true),
         fullscreen: Some(false),
+        borderless_protected: false,
         minimized: Some(false),
         live_generation: Some(GENERATION),
         live_revision: Some(REVISION),
@@ -2000,6 +2002,69 @@ fn live_bridged_fast_posts_no_hid_and_requests_one_reread() {
         readers.arrival_notes, 1,
         "verified arrival rereads even at same revision"
     );
+}
+
+#[test]
+fn derived_borderless_drag_refuses_before_press() {
+    // Retained derived borderless protection (raw AX fullscreen false on
+    // both the engine and hot-AX legs) must refuse the title-bar drag
+    // before any press: the drag proof is per-edge and release-only
+    // paths stay balanced with zero posts.
+    let target = pinned_target();
+    let lane = handoff();
+    let mut readers = FakeReaders::new();
+    assert_eq!(
+        readers.ax_base.fullscreen,
+        Some(false),
+        "hot AX leg reads raw false"
+    );
+    let mut engine = engine_ok();
+    engine.borderless_protected = true;
+    assert!(!engine.fullscreen, "engine raw leg stays false");
+    readers.engine_base = Some(engine);
+    let log = readers.log();
+    let mut backend = LiveManagedSendBackend::new(readers);
+    let crate::workspace_send_managed::SendEffect { outcome, leg, .. } =
+        execute_managed_send(&target, &mut backend, &lane);
+    assert_eq!(outcome, SendEffectOutcome::RefusedProven);
+    assert!(leg.is_none(), "refused drag carries no leg readback");
+    assert_eq!(backend.counts().mouse_down, 0, "no grab press posted");
+    assert_eq!(backend.counts().key_down, 0, "no chord press posted");
+    assert!(backend.counts().balanced(), "releases stay balanced");
+    let log = log.lock().expect("post log");
+    assert!(
+        log.mouse_posts.is_empty(),
+        "drag refuses before any mouse post"
+    );
+    assert!(log.key_posts.is_empty(), "drag refuses before any key post");
+}
+
+#[test]
+fn derived_borderless_bridged_control_applies() {
+    // Bridge control: the same raw-false / derived-true subject keeps its
+    // current bridged proof — exactly one native move, one destination
+    // select, and no HID posts. Derived protection is drag-only.
+    let target = pinned_target();
+    let lane = handoff();
+    let mut readers = FakeReaders::new();
+    readers.bridged_enabled = true;
+    let mut engine = engine_ok();
+    engine.borderless_protected = true;
+    readers.engine_base = Some(engine);
+    let log = readers.log();
+    let mut backend = LiveManagedSendBackend::new(readers);
+    let crate::workspace_send_managed::SendEffect { outcome, leg, .. } =
+        execute_managed_send(&target, &mut backend, &lane);
+    assert_eq!(outcome, SendEffectOutcome::Applied);
+    let leg = leg.expect("bridged control carries readback");
+    assert_eq!(leg.membership, vec![TARGET_SID]);
+    assert_eq!(leg.current, TARGET_SID);
+    let readers = backend.test_readers();
+    assert_eq!(readers.bridged_calls, vec![(TARGET_SID, WID)]);
+    assert_eq!(readers.select_calls, vec![TARGET_SID]);
+    let log = log.lock().expect("post log");
+    assert!(log.mouse_posts.is_empty(), "bridged route posts no mouse");
+    assert!(log.key_posts.is_empty(), "bridged route posts no key");
 }
 
 #[test]

@@ -416,7 +416,12 @@ impl<'a, 'h, B: ManagedSendBackend> ProvingWithChords<'a, 'h, B> {
     }
 
     fn authorize(&mut self, edge: &'static str) -> Result<ManagedPostPermit, String> {
-        let fresh = self.inner.fresh_evidence(self.target);
+        let mut fresh = self.inner.fresh_evidence(self.target);
+        // Drag only: fold retained derived protection into the raw
+        // fullscreen leg (same refusal token); bridged proof is unmodified.
+        if fresh.borderless_protected {
+            fresh.fullscreen = Some(true);
+        }
         let root = self.inner.blind_root();
         let permit = match authorize_managed_edge(self.target, &fresh, self.chord) {
             Ok(permit) => permit,

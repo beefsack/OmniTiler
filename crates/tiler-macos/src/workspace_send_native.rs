@@ -839,6 +839,7 @@ fn blind_evidence(
         SendFreshEvidence {
             managed_current: None,
             fullscreen: None,
+            borderless_protected: false,
             minimized: None,
             live_generation: None,
             live_revision: None,
@@ -995,6 +996,7 @@ fn assemble_evidence<R: SendNativeReaders>(
     let evidence = SendFreshEvidence {
         managed_current,
         fullscreen,
+        borderless_protected: engine.borderless_protected,
         minimized,
         live_generation: Some(engine.generation),
         live_revision,

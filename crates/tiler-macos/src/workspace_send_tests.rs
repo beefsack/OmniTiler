@@ -3120,6 +3120,7 @@ fn send_numbered_3_to_spare_executes_through_desire_backed_lane() {
             SendFreshEvidence {
                 managed_current: Some(true),
                 fullscreen: Some(false),
+                borderless_protected: false,
                 minimized: Some(false),
                 live_generation: Some(target.app_generation()),
                 live_revision: Some(if self.stale_revision {
