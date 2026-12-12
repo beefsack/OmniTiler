@@ -396,8 +396,8 @@ animation completion.
 
 | Leg | Observed result |
 | --- | --- |
-| Closed baseline | **220/220** samples showed AX and global CG absence: 20 before each of 11 trials, over 631–655 ms per trial. |
-| Normal append and exit | **8/8** fresh checks would post, with no observed false refusals. First qualifying samples: **371, 387, 396, 399, 400, 402, 403, 408 ms** (median **399.5 ms**). Final sample-to-decision ages were **6–8 ms**. |
+| Closed baseline | **220/220** samples showed AX and global CG absence: 20 before each of 11 trials, over 631-655 ms per trial. |
+| Normal append and exit | **8/8** fresh checks would post, with no observed false refusals. First qualifying samples: **371, 387, 396, 399, 400, 402, 403, 408 ms** (median **399.5 ms**). Final sample-to-decision ages were **6-8 ms**. |
 | Transient AX disappearance | **83/83** AX-absent, CG-present samples refused as `cg-present`, among 142 append samples across the trials. |
 | Immediate Mission Control reopen | After a valid closed check, the controller reopened Mission Control; the open was verified **169 ms** after that check. The new sample refused as `ax-present` (age **7 ms**). |
 | Unrelated window close while Mission Control was open | The owned fixture window on a disposable Desktop disappeared from CG. Mission Control remained open and the **7 ms** sample refused as `ax-present`. |

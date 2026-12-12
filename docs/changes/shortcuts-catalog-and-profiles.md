@@ -1003,3 +1003,7 @@ implementation of the shared shortcuts catalog:
   (isolated inside `crates/tiler-macos/src/ffi/`, zero callback overhead). Live
   mid-session reload on `kTISNotifySelectedKeyboardInputSourceChanged` stays
   post-0.1 per `D8.4`.
+  - Native ABI smoke: the signed, fixture-scoped product logged
+    `keyboard-layout source=current-layout` after the `UCKeyTranslate` length
+    fix, without changing input sources. The fixture proved clean teardown
+    and a return to Desktop 1.

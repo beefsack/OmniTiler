@@ -21,7 +21,7 @@
 - Assumes / revisit if: The frozen controller and its evidence remain available; the freeze is not a claim of broader native acceptance.
 - The detached fullscreen regression uses one arm, [`detached-fullscreen`](../live-macos-testing.md#detached-fullscreen-regression), for both display roles. Each role proves exact restoration before proceeding; trailing Desktop reuse is exercised once per output.
 - Harness extraction (User 2026-12-02, D3.4; seams ratified User 2026-12-07, H1): move the 49 fixture/probe/live-leg harness modules (~52,305 LOC) out of production `crates/tiler-macos/src/` into a dedicated workspace harness crate (`crates/tiler-macos-harness/` with `[package.metadata.omnitiler] role = "fixture"` and its own CLI binary, removing `tiler-macos-probe-target` from `tiler-macos` and `OmniTiler.app`), splitting shared production types (`mc_types.rs`, keeping `ownership.rs` and production swipe post in `tiler-macos`) first, and delete obsolete one-off diagnostic probes with no live trigger.
-- Status: active, 2026-11-27; clarified 2026-11-30; harness extraction approved 2026-12-02 (D3.4), seams refined 2026-12-07 (H1).
+- Status: active, 2026-11-27; clarified 2026-11-30; harness extraction approved 2026-12-02 (D3.4), seams refined 2026-12-07 (H1). User 2026-12-13: `fixture_detached/born.rs` (D3.1) and `fixture_composite.rs` with `composite_readback.rs` (D2) receive one-off size exceptions to reassess at D3.4; future arms remain subject to the cap.
 - Evidence: User 2026-11-27 and 2026-11-30; [guarded controller and its results](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/macos-guarded-two-launch-fixture.md#outcome).
 
 ### macOS fixture receipt archival

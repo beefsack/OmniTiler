@@ -2200,7 +2200,8 @@ v2 presentation relay are unchanged.
   closed. The receipt alone never restores home. On proved refusal, core
   retires only follow selections issued by that operation, including
   focusless bindings, without revoking newer selections. View recovery uses
-  independently observed native current, not the window's membership Space.
+  independently observed native current, not the window's native workspace
+  membership.
 - Core retains at most eight published predecessors per window transfer.
   It prunes proven non-writes and deduplicates equivalent destinations.
   A correlated host-owned predecessor with `refused-before-call`, null

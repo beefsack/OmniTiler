@@ -99,6 +99,8 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-11: User decision: ratify [S3 per-app rules](decisions/settings.md#unified-settings-app-and-save-model) ([REQ-FLT-15](spec/functional-spec.md#floating)): exact slash-first executable basenames, the optional v4 [`appRules` settings leaf](porting/world-contract.md#settings-values) with sanitized diagnostics, and the live-only rule-only sticky exception.
 
 - 2026-12-12: User decision: use the [2 s registered scoped AX recovery cadence](decisions/macos.md#fixture-and-scoped-input-defaults) on macOS (D1).
+- 2026-12-13: Record the ratified [member-only `refused-before-call` disposition](decisions/contract.md#state-centric-contract): fresh home evidence, no retry or view change, and correlated follow retirement after proof.
+- 2026-12-13: User decision: grant [one-off live fixture size exceptions](decisions/development.md#macos-live-fixture-harness-cost) for the D3.1 born-fullscreen and D2 composite readback arms; reassess at D3.4 without changing the cap for future arms.
 
 ## Tentative decisions
 
