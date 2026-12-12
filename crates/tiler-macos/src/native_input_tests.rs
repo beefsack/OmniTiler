@@ -1322,17 +1322,15 @@ fn subscribed_quiet_fallback_deadline_is_next_grid_tick_after_saved_now() {
 
 // Keyboard-layout integration: remapped physical positions drive the
 // same canonical catalogue edges downstream. The fixture moves H, M,
-// and Y off their US positions and leaves the digit row Shift-only.
+// and Y off their US positions and carries a digit-row glyph that
+// must not move positional digits.
 
 fn remapped_test_layout() -> crate::input_policy::KeyboardLayout {
     use crate::input_policy::KeyboardLayout;
-    let letter = |table: &mut [(Option<u8>, Option<u8>); 128], code: u32, glyph: u8| {
-        table[code as usize] = (
-            Some(glyph.to_ascii_lowercase()),
-            Some(glyph.to_ascii_uppercase()),
-        );
+    let letter = |table: &mut [Option<u8>; 128], code: u32, glyph: u8| {
+        table[code as usize] = Some(glyph.to_ascii_lowercase());
     };
-    let mut table = [(None, None); 128];
+    let mut table = [None; 128];
     letter(&mut table, 0x01, b'H');
     letter(&mut table, KEY_J, b'J');
     letter(&mut table, KEY_K, b'K');
@@ -1341,8 +1339,8 @@ fn remapped_test_layout() -> crate::input_policy::KeyboardLayout {
     letter(&mut table, KEY_O, b'O');
     letter(&mut table, 0x29, b'M');
     letter(&mut table, 0x06, b'Y');
-    // AZERTY-shaped digit row: digits exist only on the Shift plane.
-    table[0x12] = (None, Some(b'1'));
+    // Digit-row glyph present in the table; digit codes stay positional.
+    table[0x12] = Some(b'1');
     KeyboardLayout::new(Some(table))
 }
 
@@ -1382,7 +1380,7 @@ fn keyboard_layout_remapped_physical_specs_drive_canonical_edges() {
     assert_eq!(spec_for(KEY_M).want_code, 0x29);
     assert_eq!(spec_for(KEY_Y).want_code, 0x06);
     assert_eq!(spec_for(KEY_H).want_code, 0x01);
-    // Positional digits never move, even with no base-plane digit glyph.
+    // Positional digits never move, even with a base-plane digit glyph.
     let product = crate::tile::product_catalogue();
     let product_specs = tap_specs_with_layout(ProbeModifier::Ctrl, &product, &layout);
     let digit1 = crate::desktop_shortcuts::desktop_digit_keycode(1).expect("digit 1");

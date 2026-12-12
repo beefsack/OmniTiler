@@ -1024,9 +1024,10 @@ impl MainWakeSignal {
 // `kTISPropertyUnicodeKeyLayoutData` (NULL for non-layout sources).
 // The TextInputSources API is documented main-thread-only for UI
 // apps, so the macOS getter takes a `MainThreadMarker`.
-// `UCKeyTranslate` modifier state is `((modifiers) >> 8) & 0xFF`
-// (shiftKeyBit 9), so Shift plane = modifier 2; Display action plus
-// the no-dead-keys option keep calls side-effect free.
+// `UCKeyTranslate` modifier state is `((modifiers) >> 8) & 0xFF`;
+// only the base plane (modifier state 0) is translated — mnemonic
+// resolution consults base glyphs only. Display action plus the
+// no-dead-keys option keep calls side-effect free.
 // `kTISNotifySelectedKeyboardInputSourceChanged` is a CF distributed
 // notification, delivered on the main run loop in a common mode
 // (Foundation distributed-center header): main-thread install, and
@@ -1047,7 +1048,8 @@ const KEYBOARD_LAYOUT_PROPERTY_KEY: &str = "TISPropertyUnicodeKeyLayoutData";
 
 /// Which TIS copy route produced a [`KeyboardLayoutSnapshot`]: the
 /// currently selected keyboard layout, or the ASCII-capable fallback
-/// used only when the current route offered no 'uchr' data. Diagnostic
+/// used only when the current route offered no 'uchr' data or its
+/// table carried no ASCII letter (a non-Latin layout). Diagnostic
 /// kind only — never a source identifier or localized name.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1058,13 +1060,13 @@ pub(crate) enum KeyboardLayoutSourceKind {
     AsciiCapableFallback,
 }
 
-/// Per-virtual-keycode mnemonic glyphs for one layout: index is the
-/// macOS virtual keycode (0..=127); each pair is (base plane, Shift
-/// plane), `Some` only for a single ASCII letter/digit glyph (see
+/// Per-virtual-keycode mnemonic glyph for one layout: index is the
+/// macOS virtual keycode (0..=127); each entry is the base-plane
+/// glyph, `Some` only for a single ASCII letter/digit glyph (see
 /// [`keyboard_layout_glyph`]). Physical keycodes never change with the
 /// layout; only these glyphs do.
 #[cfg(target_os = "macos")]
-type KeyboardLayoutTable = [(Option<u8>, Option<u8>); 128];
+type KeyboardLayoutTable = [Option<u8>; 128];
 
 /// One layout read plus its route: the table for mnemonic matching,
 /// and the source kind for diagnostics. Carries no source ID, name, or
@@ -1088,6 +1090,20 @@ fn keyboard_layout_glyph(unichars: &[u16]) -> Option<u8> {
     };
     let byte = u8::try_from(*only).ok()?;
     byte.is_ascii_alphanumeric().then_some(byte)
+}
+
+/// Route gate for one translated table: usable only when at least
+/// one entry is an ASCII letter. Non-Latin 'uchr' layouts (Cyrillic,
+/// Greek, Hebrew, Arabic) translate to no ASCII letters — digits may
+/// still appear — so the current-layout route is rejected and the
+/// ASCII-capable route is tried instead of resolving mnemonics
+/// against US ANSI positions. Pure; unit-tested.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+fn keyboard_layout_table_has_ascii_letter(table: &[Option<u8>]) -> bool {
+    table
+        .iter()
+        .any(|glyph| matches!(glyph, Some(letter) if letter.is_ascii_alphabetic()))
 }
 
 /// Sticky coalesced keyboard-layout-change state shared between the
@@ -12470,16 +12486,17 @@ mod macos {
     }
 
     /// Current keyboard-layout mnemonic table for virtual keycodes
-    /// 0..=127 (base and Shift planes), via
+    /// 0..=127 (base plane only), via
     /// `TISCopyCurrentKeyboardLayoutInputSource` with fallback to
     /// `TISCopyCurrentASCIICapableKeyboardLayoutInputSource` when the
-    /// current source offers no 'uchr' data. Each plane translates the
-    /// keycode with `UCKeyTranslate` (Display action, no dead keys, a
-    /// fresh zero dead-key state per call) and keeps only a single
-    /// ASCII letter/digit glyph. Main thread only (unforgeable
-    /// marker; the SDK requires TextInputSources calls there).
-    /// `None` when the Carbon table is missing or neither source
-    /// yields usable 'uchr' data.
+    /// current source offers no 'uchr' data or its table carries no
+    /// ASCII letter (a non-Latin layout). Each keycode translates
+    /// with `UCKeyTranslate` at modifier state 0 (Display action, no
+    /// dead keys, a fresh zero dead-key state per call) and keeps
+    /// only a single ASCII letter/digit glyph. Main thread only
+    /// (unforgeable marker; the SDK requires TextInputSources calls
+    /// there). `None` when the Carbon table is missing or neither
+    /// source yields an 'uchr' table carrying an ASCII letter.
     pub(crate) fn current_keyboard_layout_snapshot(
         _mtm: objc2::MainThreadMarker,
     ) -> Option<super::KeyboardLayoutSnapshot> {
@@ -12536,7 +12553,7 @@ mod macos {
                 Some(get_type) => u32::from(unsafe { get_type() }),
                 None => 40,
             };
-            let translate_plane = |code: u16, modifiers: u32| -> Option<u8> {
+            let translate_base = |code: u16| -> Option<u8> {
                 let mut dead_keys: u32 = 0;
                 let mut buf = [0u16; 4];
                 let mut len: usize = 0;
@@ -12550,7 +12567,7 @@ mod macos {
                         uchr,
                         code,
                         3,
-                        modifiers,
+                        0,
                         keyboard_type,
                         1,
                         std::ptr::addr_of_mut!(dead_keys),
@@ -12564,9 +12581,14 @@ mod macos {
                 }
                 super::keyboard_layout_glyph(&buf[..len.min(buf.len())])
             };
-            let mut table: super::KeyboardLayoutTable = [(None, None); 128];
+            let mut table: super::KeyboardLayoutTable = [None; 128];
             for code in 0..128u16 {
-                table[code as usize] = (translate_plane(code, 0), translate_plane(code, 2));
+                table[code as usize] = translate_base(code);
+            }
+            // Non-Latin routes (zero ASCII letters) fall through to
+            // the ASCII-capable route instead of returning here.
+            if !super::keyboard_layout_table_has_ascii_letter(&table) {
+                continue;
             }
             return Some(super::KeyboardLayoutSnapshot {
                 source: source_kind,
@@ -12579,8 +12601,8 @@ mod macos {
     /// Test-support bridge for the `harness=false` keyboard-layout
     /// main-thread test (`tests/keyboard_layout_main.rs`): builds the
     /// unforgeable marker internally (fails closed off the main thread)
-    /// and returns the count of ASCII-alphabetic base-plane glyphs in
-    /// the native snapshot, so the external test binary needs no
+    /// and returns the count of ASCII-alphabetic glyphs in the
+    /// native snapshot, so the external test binary needs no
     /// `objc2` dependency and no crate-private types.
     #[cfg(feature = "test-support")]
     pub fn keyboard_layout_letter_count_for_test() -> Option<usize> {
@@ -12590,7 +12612,7 @@ mod macos {
             snapshot
                 .table
                 .iter()
-                .filter(|(base, _)| matches!(base, Some(c) if c.is_ascii_alphabetic()))
+                .filter(|glyph| matches!(glyph, Some(c) if c.is_ascii_alphabetic()))
                 .count(),
         )
     }
@@ -14953,8 +14975,8 @@ mod tests {
 
     #[test]
     fn keyboard_layout_glyph_accepts_only_single_ascii_alphanumeric() {
-        // Exactly one ASCII letter/digit qualifies, in either plane's
-        // casing; Shift-plane punctuation and everything else do not.
+        // Exactly one ASCII letter/digit qualifies, in either casing;
+        // punctuation and everything else do not.
         assert_eq!(keyboard_layout_glyph(&[u16::from(b'a')]), Some(b'a'));
         assert_eq!(keyboard_layout_glyph(&[u16::from(b'A')]), Some(b'A'));
         assert_eq!(keyboard_layout_glyph(&[u16::from(b'7')]), Some(b'7'));
@@ -14972,6 +14994,20 @@ mod tests {
         assert_eq!(keyboard_layout_glyph(&[0x0065, 0x0301]), None);
         assert_eq!(keyboard_layout_glyph(&[0xd83d, 0xde00]), None);
         assert_eq!(keyboard_layout_glyph(&[0x00e9]), None);
+    }
+
+    #[test]
+    fn keyboard_layout_table_without_ascii_letter_is_rejected() {
+        // Non-Latin 'uchr' outcome: no ASCII letters (digits may
+        // remain), so the current-layout route is rejected for the
+        // ASCII-capable fallback instead of resolving against US ANSI.
+        assert!(!keyboard_layout_table_has_ascii_letter(&[None; 128]));
+        let mut digit_only = [None; 128];
+        digit_only[0x12] = Some(b'1');
+        assert!(!keyboard_layout_table_has_ascii_letter(&digit_only));
+        let mut latin = [None; 128];
+        latin[0x04] = Some(b'h');
+        assert!(keyboard_layout_table_has_ascii_letter(&latin));
     }
 
     #[test]

@@ -100,8 +100,8 @@ fn is_positional_physical_code(key_code: u32) -> bool {
 }
 
 /// Resolution of the eight active mnemonics against an active layout's
-/// base glyphs (native table indexed by mac virtual keycode; each pair is
-/// the ASCII-alphanumeric base/Shift glyph). Actual glyphs are assigned
+/// base glyphs (native table indexed by mac virtual keycode; each entry
+/// is the ASCII-alphanumeric base glyph). Actual glyphs are assigned
 /// for every letter first — lowest usable position on duplicates, never a
 /// positional digit/arrow code — then a missing letter falls back to its
 /// US ANSI position only if no actual assignment occupies it; otherwise
@@ -118,12 +118,12 @@ impl KeyboardLayout {
     /// Resolve from native translations; only base glyphs are consulted,
     /// so resolution is independent of any chord's Shift/Alt arm.
     #[must_use]
-    pub(crate) fn new(translations: Option<[(Option<u8>, Option<u8>); 128]>) -> Self {
+    pub(crate) fn new(translations: Option<[Option<u8>; 128]>) -> Self {
         let mut mnemonic_codes: [Option<u32>; 8] = [None; 8];
         if let Some(table) = translations {
             for (index, &(key, _legacy)) in ACTIVE_MNEMONICS.iter().enumerate() {
                 let letter = key.as_str().as_bytes()[0];
-                for (physical, &(base, _shifted)) in table.iter().enumerate() {
+                for (physical, &base) in table.iter().enumerate() {
                     let Some(base) = base else { continue };
                     let key_code = physical as u32;
                     if base.eq_ignore_ascii_case(&letter) && !is_positional_physical_code(key_code)
@@ -733,22 +733,18 @@ mod tests {
     }
 
     // KeyboardLayout: partial plain fixtures (relevant positions only;
-    // `Some` bytes are ASCII alphanumeric, per the native pair contract).
+    // `Some` bytes are ASCII alphanumeric, per the native table contract).
 
-    type LayoutEntry = (u32, Option<u8>, Option<u8>);
+    type LayoutEntry = (u32, Option<u8>);
 
     fn letter_entry(code: u32, letter: u8) -> LayoutEntry {
-        (
-            code,
-            Some(letter.to_ascii_lowercase()),
-            Some(letter.to_ascii_uppercase()),
-        )
+        (code, Some(letter.to_ascii_lowercase()))
     }
 
-    fn layout_table(entries: &[LayoutEntry]) -> [(Option<u8>, Option<u8>); 128] {
-        let mut table = [(None, None); 128];
-        for &(code, base, shifted) in entries {
-            table[code as usize] = (base, shifted);
+    fn layout_table(entries: &[LayoutEntry]) -> [Option<u8>; 128] {
+        let mut table = [None; 128];
+        for &(code, glyph) in entries {
+            table[code as usize] = glyph;
         }
         table
     }
@@ -776,7 +772,7 @@ mod tests {
             .collect()
     }
 
-    fn us_layout() -> [(Option<u8>, Option<u8>); 128] {
+    fn us_layout() -> [Option<u8>; 128] {
         layout_table(&[
             letter_entry(KEY_H, b'H'),
             letter_entry(KEY_J, b'J'),
@@ -789,9 +785,10 @@ mod tests {
         ])
     }
 
-    fn azerty_layout() -> [(Option<u8>, Option<u8>); 128] {
+    fn azerty_layout() -> [Option<u8>; 128] {
         // French AZERTY keeps T/Y on their US positions; M moves to `;`.
-        // The digit row carries digits only on the Shift arm.
+        // Digit-row glyphs stay in the table to prove positional codes
+        // never move.
         let mut entries = vec![
             letter_entry(KEY_H, b'H'),
             letter_entry(KEY_J, b'J'),
@@ -816,12 +813,12 @@ mod tests {
                 (0x1D, b'0'),
             ]
             .iter()
-            .map(|&(code, digit)| (code, None, Some(digit))),
+            .map(|&(code, digit)| (code, Some(digit))),
         );
         layout_table(&entries)
     }
 
-    fn qwertz_layout() -> [(Option<u8>, Option<u8>); 128] {
+    fn qwertz_layout() -> [Option<u8>; 128] {
         layout_table(&[
             letter_entry(KEY_H, b'H'),
             letter_entry(KEY_J, b'J'),
@@ -834,7 +831,7 @@ mod tests {
         ])
     }
 
-    fn dvorak_layout() -> [(Option<u8>, Option<u8>); 128] {
+    fn dvorak_layout() -> [Option<u8>; 128] {
         layout_table(&[
             letter_entry(0x26, b'H'),
             letter_entry(0x08, b'J'),
@@ -851,7 +848,7 @@ mod tests {
     fn absent_data_keeps_plain_ansi() {
         for layout in [
             KeyboardLayout::new(None),
-            KeyboardLayout::new(Some([(None, None); 128])),
+            KeyboardLayout::new(Some([None; 128])),
         ] {
             assert_translations(&layout, &ansi_cases());
             assert_positions_never_move(&layout);
@@ -867,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn azerty_moves_m_and_keeps_shifted_digits_positional() {
+    fn azerty_moves_m_and_keeps_digits_positional() {
         let layout = KeyboardLayout::new(Some(azerty_layout()));
         assert_translations(
             &layout,
@@ -940,12 +937,6 @@ mod tests {
             letter_entry(KEY_LEFT, b'J'),
         ])));
         assert_translations(&layout, &[(KEY_Y, Some(0x11)), (KEY_J, Some(KEY_J))]);
-    }
-
-    #[test]
-    fn shifted_glyph_alone_does_not_resolve() {
-        let layout = KeyboardLayout::new(Some(layout_table(&[(0x26, None, Some(b'H'))])));
-        assert_translations(&layout, &[(KEY_H, Some(KEY_H)), (KEY_J, Some(KEY_J))]);
     }
 
     #[test]
