@@ -299,6 +299,9 @@ pub fn report_estimate_v4_with_residual(
             tiler_core::world_report::MemberDisposition::AlreadyAtTarget => {
                 "{\"kind\":\"already-at-target\"}".len()
             }
+            tiler_core::world_report::MemberDisposition::RefusedBeforeCall => {
+                "{\"kind\":\"refused-before-call\"}".len()
+            }
         };
         bytes += "{\"kind\":\"member\",\"op\":,\"win\":,\"out\":,\"ws\":,\"disposition\":,\"pre\":,\"post\":,\"attemptMs\":\"\"}".len()
             + json_string_len(&attempt.operation_id)

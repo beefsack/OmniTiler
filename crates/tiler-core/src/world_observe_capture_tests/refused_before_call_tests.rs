@@ -1,0 +1,922 @@
+//! Refused-before-call (`MemberDisposition::RefusedBeforeCall`) settlement:
+//! exact-correlation, predecessor/policy eligibility, follow-binding
+//! retirement (focusless, newer-selection, shared, held-recovery), and
+//! external-third-view controls over the parent module's host rig.
+
+use super::*;
+
+fn refused_before_call_native_ref(output: &str, native: &str) -> WorkspaceRef {
+    WorkspaceRef::Native {
+        output: OutputId(output.to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse(native).expect("native id"),
+    }
+}
+
+fn refused_before_call_attempt(
+    operation_id: &str,
+    window: &str,
+    target_output: &str,
+    target_workspace: &str,
+    pre: Option<WorkspaceRef>,
+    post: Option<WorkspaceRef>,
+) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: operation_id.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId(target_output.to_owned()),
+        target_workspace: target_workspace.to_owned(),
+        disposition: crate::world_report::MemberDisposition::RefusedBeforeCall,
+        pre,
+        post,
+        attempt_ms: 0,
+    }
+}
+
+fn refused_before_call_exact_attempt(target: &str) -> MemberAttempt {
+    refused_before_call_attempt(
+        "op-2",
+        "win-a",
+        "out-a",
+        target,
+        None,
+        Some(refused_before_call_native_ref("out-a", "na1")),
+    )
+}
+
+/// Boot one host-owned output, then issue a follow send of `win-a` to the
+/// workspace bound to `target_native` (operation `op-2`). Returns the
+/// engine, the source home, and the logical target workspace id.
+fn refused_before_call_rig_with(
+    order: &[&str],
+    target_native: &str,
+) -> (WorldEngine, DomainKey, String) {
+    let mut engine = engine_settle_host();
+    let screens = || vec![host_screen("out-a", 0, "a")];
+    let natives = || vec![host_native("out-a", order, order[0])];
+    let windows = || {
+        vec![
+            host_fact("win-a", "out-a", 0, order[0]),
+            host_fact("peer-a", "out-a", 100, order[0]),
+        ]
+    };
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(1, screens(), natives(), windows(), "win-a", None),
+    );
+    let home = host_home(&engine, "win-a");
+    let target = boot
+        .workspaces
+        .iter()
+        .find(|row| row.native_binding.as_deref() == Some(target_native))
+        .expect("bound target")
+        .id
+        .clone();
+    let sent = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            screens(),
+            natives(),
+            windows(),
+            "win-a",
+            Some((
+                2,
+                WorldCommand::Send {
+                    window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+                    target_output: OutputId("out-a".to_owned()),
+                    target_workspace: WorkspaceId(target.clone()),
+                    follow: true,
+                },
+            )),
+        ),
+    );
+    assert!(
+        sent.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "follow send retained: {:?}",
+        sent.transfers
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| binding.parent_op == "op-2"),
+        "the send issued a follow binding: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    (engine, home, target)
+}
+
+fn refused_before_call_rig() -> (WorldEngine, DomainKey, String) {
+    refused_before_call_rig_with(&["na1", "na2"], "na2")
+}
+
+fn refused_before_call_raced(seq: u64, attempt: MemberAttempt) -> WorldReportV4 {
+    let mut raced = host_report(
+        seq,
+        vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+        vec![
+            host_native("out-a", &["na1", "na2"], "na1"),
+            host_native("out-b", &["nb1", "nb2"], "nb1"),
+        ],
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ],
+        "win-a",
+        None,
+    );
+    raced.member_attempts = vec![attempt];
+    raced
+}
+
+fn refused_before_call_binding_rev(engine: &WorldEngine, parent_op: &str) -> u64 {
+    engine
+        .world
+        .settlement
+        .retained_selection
+        .values()
+        .find(|binding| binding.parent_op == parent_op)
+        .unwrap_or_else(|| panic!("binding {parent_op} retained"))
+        .rev
+}
+
+#[test]
+fn host_send_refused_before_call_settles_only_with_exact_complete_source() {
+    for name in [
+        "exact",
+        "incomplete",
+        "incomplete-screen",
+        "wrong-space-post",
+        "missing-post",
+        "non-null-pre",
+        "wrong-op",
+        "wrong-window",
+        "wrong-target-output",
+        "wrong-target-workspace",
+        "wrong-post-output",
+        "logical-post",
+        "minimized-fact",
+    ] {
+        let (mut engine, home, target) = refused_before_call_rig();
+        let binding_rev = refused_before_call_binding_rev(&engine, "op-2");
+        let mut raced = refused_before_call_raced(3, refused_before_call_exact_attempt(&target));
+        match name {
+            "incomplete" => raced.inventory_complete = false,
+            "incomplete-screen" => raced.screens[0].complete = false,
+            "minimized-fact" => raced.windows[0].minimized = Some(true),
+            _ => {}
+        }
+        {
+            let attempt = &mut raced.member_attempts[0];
+            match name {
+                "wrong-space-post" => {
+                    attempt.post = Some(refused_before_call_native_ref("out-a", "na2"))
+                }
+                "missing-post" => attempt.post = None,
+                "non-null-pre" => {
+                    attempt.pre = Some(refused_before_call_native_ref("out-a", "na1"))
+                }
+                "wrong-op" => attempt.operation_id = "op-99".to_owned(),
+                "wrong-window" => attempt.window = WindowId("peer-a".to_owned()),
+                "wrong-target-output" => attempt.target_output = OutputId("out-b".to_owned()),
+                "wrong-target-workspace" => attempt.target_workspace = home.workspace.0.clone(),
+                "wrong-post-output" => {
+                    attempt.post = Some(refused_before_call_native_ref("out-b", "nb1"))
+                }
+                "logical-post" => {
+                    attempt.post = Some(WorkspaceRef::Logical {
+                        output: OutputId("out-a".to_owned()),
+                        workspace: WorkspaceId(home.workspace.0.clone()),
+                    })
+                }
+                _ => {}
+            }
+        }
+        let reply = host_accepted(&mut engine, &raced);
+        let pending = reply.transfers.iter().any(|t| t.operation_id == "op-2");
+        assert_eq!(pending, name != "exact", "{name}: {:?}", reply.transfers);
+        if name == "exact" {
+            assert_eq!(host_home(&engine, "win-a"), home, "rolled back to source");
+            assert_eq!(
+                reply
+                    .outputs
+                    .iter()
+                    .find(|row| row.output == OutputId("out-a".to_owned()))
+                    .expect("source output")
+                    .logical_view
+                    .as_ref(),
+                Some(&home.workspace.0),
+            );
+            // The follow's explicit focus retires with its refused parent.
+            // A separate automatic-admission request may re-emit for the
+            // rolled-back source home exactly as the called-refusal control
+            // does; it is not this send's follow grant.
+            assert!(
+                reply
+                    .focus_request
+                    .as_ref()
+                    .is_none_or(|focus| focus.cause != FocusRequestCause::ExplicitCommand
+                        && focus.cmd_seq != Some(2)),
+                "refusal retires the follow focus: {:?}",
+                reply.focus_request,
+            );
+            assert!(
+                reply.switch_settled.is_empty(),
+                "refusal is not selection arrival"
+            );
+            assert!(
+                engine
+                    .world
+                    .settlement
+                    .retained_selection
+                    .values()
+                    .all(|binding| binding.parent_op != "op-2"),
+                "the refused follow binding retired"
+            );
+            assert!(
+                engine
+                    .world
+                    .settlement
+                    .selection_scopes
+                    .values()
+                    .all(|scope| scope.rev != binding_rev),
+                "the refused follow scope retired"
+            );
+            assert!(
+                engine
+                    .world
+                    .settlement
+                    .selection_targets
+                    .values()
+                    .all(|entry| entry.rev != binding_rev),
+                "the refused follow targets retired"
+            );
+            let mut retry_report = raced.clone();
+            retry_report.observation_seq = 4;
+            retry_report.request_seq = 4;
+            retry_report.request_id = "req-4".to_owned();
+            retry_report.member_attempts.clear();
+            retry_report.command_seq = Some(3);
+            retry_report.command = Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(target.clone()),
+                follow: true,
+            });
+            let retry = host_accepted(&mut engine, &retry_report);
+            assert!(
+                retry.transfers.iter().any(|t| t.operation_id == "op-3"),
+                "a fresh send re-issues after settlement: {:?}",
+                retry.transfers
+            );
+        }
+    }
+}
+
+#[test]
+fn host_send_refused_before_call_unrelated_newer_selection_survives() {
+    let (mut engine, home, target) = refused_before_call_rig();
+    // Introduce the unrelated second output, then issue a newer explicit
+    // selection there to its non-current workspace. That selection mints
+    // its own parent binding and revision, independent of the send's
+    // follow binding on out-a.
+    host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("peer-a", "out-a", 100, "na1"),
+            ],
+            "win-a",
+            None,
+        ),
+    );
+    let newer_workspace = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-b")
+        .and_then(|ring| ring.get(1))
+        .expect("out-b second logical workspace")
+        .clone();
+    host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("peer-a", "out-a", 100, "na1"),
+            ],
+            "win-a",
+            Some((
+                4,
+                WorldCommand::SelectWorkspace {
+                    output: OutputId("out-b".to_owned()),
+                    workspace: WorkspaceId(newer_workspace),
+                },
+            )),
+        ),
+    );
+    let newer_parents: Vec<&str> = engine
+        .world
+        .settlement
+        .retained_selection
+        .values()
+        .map(|binding| binding.parent_op.as_str())
+        .collect();
+    assert!(
+        newer_parents.contains(&"op-4"),
+        "newer selection issued its own binding: {newer_parents:?} in {:?}",
+        engine.world.settlement.retained_selection
+    );
+    let newer_rev = refused_before_call_binding_rev(&engine, "op-4");
+    let reply = host_accepted(
+        &mut engine,
+        &refused_before_call_raced(5, refused_before_call_exact_attempt(&target)),
+    );
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the refused send settled: {:?}",
+        reply.transfers
+    );
+    assert_eq!(host_home(&engine, "win-a"), home);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| binding.parent_op == "op-4"),
+        "the unrelated newer selection binding survives: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .selection_scopes
+            .values()
+            .any(|scope| scope.rev == newer_rev),
+        "the newer selection scope survives"
+    );
+}
+
+#[test]
+fn host_send_refused_before_call_external_third_view_survives() {
+    let (mut engine, home, target) = refused_before_call_rig_with(&["na1", "na2", "na3"], "na2");
+    let mut raced = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2", "na3"], "na3")],
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ],
+        "win-a",
+        None,
+    );
+    raced.member_attempts = vec![refused_before_call_exact_attempt(&target)];
+    let reply = host_accepted(&mut engine, &raced);
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the refused send settled: {:?}",
+        reply.transfers
+    );
+    assert_eq!(
+        host_home(&engine, "win-a"),
+        home,
+        "membership rolls back to the observed source home"
+    );
+    let third = reply
+        .workspaces
+        .iter()
+        .find(|row| row.native_binding.as_deref() == Some("na3"))
+        .expect("third workspace row")
+        .id
+        .clone();
+    assert_ne!(third, home.workspace.0);
+    assert_ne!(third, target);
+    assert_eq!(
+        reply
+            .outputs
+            .iter()
+            .find(|row| row.output == OutputId("out-a".to_owned()))
+            .expect("source output")
+            .logical_view
+            .as_ref(),
+        Some(&third),
+        "the view adopts the observed third native current, not the membership home or target"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-2"),
+        "the refused follow binding retired"
+    );
+}
+
+#[test]
+fn host_send_refused_before_call_focusless_follow_retires() {
+    let (mut engine, home, target) = refused_before_call_rig();
+    // A focusless (or already-retired-effect) follow binding carries no
+    // effect; parent-scoped cleanup must still retire it and its rev scope.
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .values_mut()
+        .find(|binding| binding.parent_op == "op-2")
+        .expect("follow binding");
+    binding.effect = None;
+    let binding_rev = binding.rev;
+    let reply = host_accepted(
+        &mut engine,
+        &refused_before_call_raced(3, refused_before_call_exact_attempt(&target)),
+    );
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the refused send settled: {:?}",
+        reply.transfers
+    );
+    assert_eq!(host_home(&engine, "win-a"), home);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-2"),
+        "the focusless follow binding retired"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .selection_scopes
+            .values()
+            .all(|scope| scope.rev != binding_rev),
+        "the focusless follow scope retired"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .selection_targets
+            .values()
+            .all(|entry| entry.rev != binding_rev),
+        "the focusless follow targets retired"
+    );
+}
+
+#[test]
+fn host_send_refused_before_call_policy_and_predecessor_constraints() {
+    for name in [
+        "policy",
+        "predecessor",
+        "predecessor-overflow",
+        "proven-predecessor-prunes",
+        "refused-predecessor-prunes",
+        "malformed-refused-predecessor",
+    ] {
+        let (mut engine, home, target) = refused_before_call_rig();
+        {
+            let retained = engine
+                .world
+                .settlement
+                .retained
+                .iter_mut()
+                .find(|row| row.target.operation_id == "op-2")
+                .expect("retained send");
+            match name {
+                "policy" => retained.policy = true,
+                "predecessor-overflow" => retained.predecessor_overflowed = true,
+                "predecessor"
+                | "proven-predecessor-prunes"
+                | "refused-predecessor-prunes"
+                | "malformed-refused-predecessor" => {
+                    let pred_attempt = match name {
+                        "proven-predecessor-prunes" => {
+                            Some(crate::world_attempts::PropertyAttempt::from_member_attempt(
+                                &MemberAttempt {
+                                    operation_id: "op-1".to_owned(),
+                                    window: WindowId("win-a".to_owned()),
+                                    target_output: OutputId("out-a".to_owned()),
+                                    target_workspace: target.clone(),
+                                    disposition:
+                                        crate::world_report::MemberDisposition::AlreadyAtTarget,
+                                    pre: Some(refused_before_call_native_ref("out-a", "na2")),
+                                    post: Some(refused_before_call_native_ref("out-a", "na2")),
+                                    attempt_ms: 0,
+                                },
+                            ))
+                        }
+                        "refused-predecessor-prunes" | "malformed-refused-predecessor" => {
+                            Some(crate::world_attempts::PropertyAttempt::from_member_attempt(
+                                &MemberAttempt {
+                                    operation_id: "op-1".to_owned(),
+                                    window: WindowId("win-a".to_owned()),
+                                    target_output: OutputId("out-a".to_owned()),
+                                    target_workspace: target.clone(),
+                                    disposition:
+                                        crate::world_report::MemberDisposition::RefusedBeforeCall,
+                                    pre: (name == "malformed-refused-predecessor")
+                                        .then(|| refused_before_call_native_ref("out-a", "na1")),
+                                    post: Some(refused_before_call_native_ref("out-a", "na1")),
+                                    attempt_ms: 0,
+                                },
+                            ))
+                        }
+                        _ => None,
+                    };
+                    retained.member_predecessors.push((
+                        TransferTarget {
+                            operation_id: "op-1".to_owned(),
+                            kind: TransferKind::Window(WindowId("win-a".to_owned())),
+                            target_output: OutputId("out-a".to_owned()),
+                            target_workspace: target.clone(),
+                            follow: false,
+                            held: false,
+                        },
+                        pred_attempt,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let reply = host_accepted(
+            &mut engine,
+            &refused_before_call_raced(3, refused_before_call_exact_attempt(&target)),
+        );
+        let pending = reply.transfers.iter().any(|t| t.operation_id == "op-2");
+        let settled = matches!(
+            name,
+            "proven-predecessor-prunes" | "refused-predecessor-prunes"
+        );
+        assert_eq!(pending, !settled, "{name}: {:?}", reply.transfers);
+        if settled {
+            assert_eq!(host_home(&engine, "win-a"), home, "{name}");
+            assert!(
+                engine
+                    .world
+                    .settlement
+                    .retained_selection
+                    .values()
+                    .all(|binding| binding.parent_op != "op-2"),
+                "{name}: the settled refusal retires its follow binding"
+            );
+        } else {
+            assert_eq!(
+                host_home(&engine, "win-a").workspace.0,
+                target,
+                "{name}: an ineligible refusal never rolls the optimistic home back"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_send_refused_before_call_held_recovery_source_retires_follow() {
+    let (mut engine, home, target) = refused_before_call_rig();
+    // Latch the transfer held (as an ambiguous earlier attempt would), then
+    // cross a recovery edge (incomplete -> complete inventory) carrying the
+    // correlated no-call refusal at the readable source. The early held
+    // adoption path must not skip the follow cleanup.
+    {
+        let retained = engine
+            .world
+            .settlement
+            .retained
+            .iter_mut()
+            .find(|row| row.target.operation_id == "op-2")
+            .expect("retained send");
+        retained.target.held = true;
+    }
+    let mut gap = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2"], "na1")],
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ],
+        "win-a",
+        None,
+    );
+    gap.inventory_complete = false;
+    host_accepted(&mut engine, &gap);
+    let reply = host_accepted(
+        &mut engine,
+        &refused_before_call_raced(4, refused_before_call_exact_attempt(&target)),
+    );
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the refused send settled on the recovery edge: {:?}",
+        reply.transfers
+    );
+    assert_eq!(host_home(&engine, "win-a"), home);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-2"),
+        "the recovery-adopted refusal still retires its follow binding: {:?}",
+        engine.world.settlement.retained_selection
+    );
+}
+
+#[test]
+fn host_send_refused_before_call_shared_follow_retires_all_outputs() {
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            fullscreen: true,
+            maximize: true,
+            native_sticky: true,
+            above: true,
+            ..Default::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("shared".to_owned()),
+        )],
+    )
+    .expect("generation");
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "nb1"),
+            ],
+            "win-a",
+            None,
+        ),
+    );
+    let home = host_home(&engine, "win-a");
+    let target = boot
+        .workspaces
+        .iter()
+        .find(|row| row.native_binding.as_deref() == Some("na2"))
+        .expect("bound target")
+        .id
+        .clone();
+    let sent = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "nb1"),
+            ],
+            "win-a",
+            Some((
+                2,
+                WorldCommand::Send {
+                    window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+                    target_output: OutputId("out-a".to_owned()),
+                    target_workspace: WorkspaceId(target.clone()),
+                    follow: true,
+                },
+            )),
+        ),
+    );
+    assert!(
+        sent.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "shared follow send retained: {:?}",
+        sent.transfers
+    );
+    let (binding_rev, affected) = {
+        let binding = engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .find(|binding| binding.parent_op == "op-2")
+            .expect("shared follow binding");
+        (binding.rev, binding.affected.clone())
+    };
+    assert!(
+        !affected.is_empty(),
+        "shared follow binding names affected outputs"
+    );
+    let mut raced = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+        vec![
+            host_native("out-a", &["na1", "na2"], "na1"),
+            host_native("out-b", &["nb1", "nb2"], "nb1"),
+        ],
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("win-b", "out-b", 800, "nb1"),
+        ],
+        "win-a",
+        None,
+    );
+    raced.member_attempts = vec![refused_before_call_exact_attempt(&target)];
+    let reply = host_accepted(&mut engine, &raced);
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the shared refused send settled: {:?}",
+        reply.transfers
+    );
+    assert_eq!(host_home(&engine, "win-a"), home);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-2"),
+        "the shared refused follow binding retired"
+    );
+    for output in &affected {
+        assert!(
+            engine
+                .world
+                .settlement
+                .selection_scopes
+                .get(output)
+                .is_none_or(|scope| scope.rev != binding_rev),
+            "the {output:?} scope retired with the shared follow binding"
+        );
+    }
+    assert!(
+        engine
+            .world
+            .settlement
+            .selection_targets
+            .values()
+            .all(|entry| entry.rev != binding_rev),
+        "shared follow targets retired"
+    );
+}
+
+#[test]
+fn host_send_refused_before_call_superseding_send_settles_after_refused_predecessor() {
+    // A (`op-2` -> na2) is refused before call on an incomplete capture
+    // (held, attempt retained). Superseding B (`op-3` -> na3) is then
+    // refused before call on a complete source observation. A's
+    // well-formed no-call attempt is a mechanical no-write fact, so A
+    // prunes on supersession instead of fencing B held forever.
+    let mut engine = engine_settle_host();
+    let screens = || vec![host_screen("out-a", 0, "a")];
+    let natives = || vec![host_native("out-a", &["na1", "na2", "na3"], "na1")];
+    let windows = || {
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ]
+    };
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(1, screens(), natives(), windows(), "win-a", None),
+    );
+    let home = host_home(&engine, "win-a");
+    let target_of = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native))
+            .expect("bound target")
+            .id
+            .clone()
+    };
+    let send = |workspace: &str| WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: WorkspaceId(workspace.to_owned()),
+        follow: false,
+    };
+    let sent_a = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            screens(),
+            natives(),
+            windows(),
+            "win-a",
+            Some((2, send(&target_of("na2")))),
+        ),
+    );
+    assert!(
+        sent_a.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "send A retained: {:?}",
+        sent_a.transfers
+    );
+    // A's no-call refusal lands on an incomplete capture: held, with the
+    // exact attempt retained as pending evidence for supersession.
+    let mut refused_a = host_report(3, screens(), natives(), windows(), "win-a", None);
+    refused_a.inventory_complete = false;
+    refused_a.member_attempts = vec![refused_before_call_attempt(
+        "op-2",
+        "win-a",
+        "out-a",
+        &target_of("na2"),
+        None,
+        Some(refused_before_call_native_ref("out-a", "na1")),
+    )];
+    let reply_a = host_accepted(&mut engine, &refused_a);
+    assert!(
+        reply_a.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "send A holds on the incomplete capture: {:?}",
+        reply_a.transfers
+    );
+    {
+        let retained_a = engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .find(|row| row.target.operation_id == "op-2")
+            .expect("retained send A");
+        assert!(
+            retained_a.pending_member.is_some(),
+            "send A's no-call attempt is retained evidence"
+        );
+    }
+    // Superseding send B: A retires into predecessors only if it might
+    // have executed; a proven no-call predecessor prunes instead.
+    let sent_b = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            screens(),
+            natives(),
+            windows(),
+            "win-a",
+            Some((3, send(&target_of("na3")))),
+        ),
+    );
+    assert!(
+        sent_b.transfers.iter().any(|t| t.operation_id == "op-3"),
+        "send B retained: {:?}",
+        sent_b.transfers
+    );
+    assert!(
+        !sent_b.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "send A superseded: {:?}",
+        sent_b.transfers
+    );
+    {
+        let retained_b = engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .find(|row| row.target.operation_id == "op-3")
+            .expect("retained send B");
+        assert!(
+            retained_b.member_predecessors.is_empty() && !retained_b.predecessor_overflowed,
+            "proven no-call predecessor A pruned on supersession: {:?}",
+            retained_b.member_predecessors
+        );
+    }
+    // B's own no-call refusal on the complete source observation settles.
+    let mut refused_b = host_report(5, screens(), natives(), windows(), "win-a", None);
+    refused_b.member_attempts = vec![refused_before_call_attempt(
+        "op-3",
+        "win-a",
+        "out-a",
+        &target_of("na3"),
+        None,
+        Some(refused_before_call_native_ref("out-a", "na1")),
+    )];
+    let reply_b = host_accepted(&mut engine, &refused_b);
+    assert!(
+        !reply_b.transfers.iter().any(|t| t.operation_id == "op-3"),
+        "superseding send B settles on its no-call refusal: {:?}",
+        reply_b.transfers
+    );
+    assert_eq!(host_home(&engine, "win-a"), home);
+}

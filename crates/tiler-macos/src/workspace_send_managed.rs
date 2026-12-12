@@ -696,7 +696,9 @@ pub(crate) struct SendEffect {
     /// display gate refused before any post). Carries the typed pinned-source
     /// proof when readable, or `Unknown` for the same zero-call refusal with
     /// unreadable proof. The owner carries this through completion and drain;
-    /// the tile suppresses the legacy member and follow-view receipts for it.
+    /// the tile suppresses the legacy called member and follow-view receipts
+    /// for it, staging one dedicated no-call member receipt for `Observed`
+    /// and nothing for `Unknown`.
     pub display_refusal: Option<PreCallDisplayRefusal>,
 }
 

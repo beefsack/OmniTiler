@@ -536,6 +536,7 @@ fn member_disposition_str(
     match disposition {
         tiler_core::world_report::MemberDisposition::Called(setter) => setter.as_str(),
         tiler_core::world_report::MemberDisposition::AlreadyAtTarget => "already-at-target",
+        tiler_core::world_report::MemberDisposition::RefusedBeforeCall => "refused-before-call",
     }
 }
 

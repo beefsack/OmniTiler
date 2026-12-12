@@ -256,6 +256,48 @@ impl RuntimeHandle {
         }
     }
 
+    /// Stage one settled send at the tile boundary — the single helper
+    /// both the live poll and the shutdown drain call. A called settle
+    /// stages its legacy called member row plus any follow-view row
+    /// verbatim via [`RuntimeHandle::report_send_outcome`]. A pre-call
+    /// display refusal suppresses both legacy receipts: `Observed`
+    /// enqueues exactly one dedicated no-call member job carrying the
+    /// proved native home verbatim (borrowed from the settle, one owned
+    /// job, never a setter), and `Unknown` enqueues no feedback at all.
+    /// Callers queue this before any owner-reread trigger so the fresh
+    /// report that reread causes pairs with the already-queued row.
+    pub fn report_send_settle(&self, settle: &crate::workspace_send::SendSettle) {
+        match &settle.display_refusal {
+            None => self.report_send_outcome(
+                settle.target.operation_id(),
+                Some(settle.target.source().output.0.as_str()),
+                settle.setter,
+                settle.pre_member,
+                settle.post_member,
+                settle.pre_view,
+                settle.post_view,
+                settle
+                    .baseline
+                    .map(crate::runtime_types::SelectPhysical::Desktop),
+                settle.follow_view_operation.as_deref(),
+            ),
+            Some(crate::workspace_send_effect::PreCallDisplayRefusal::Unknown) => {}
+            Some(crate::workspace_send_effect::PreCallDisplayRefusal::Observed(observation)) => {
+                let job = EngineJob::MemberRefusedBeforeCall {
+                    operation_id: settle.target.operation_id().to_owned(),
+                    window: settle.target.window().to_owned(),
+                    post_output: observation.output.clone(),
+                    post_sid: observation.space,
+                };
+                // Bump before enqueue (see `invalidate_clock` in runtime).
+                invalidate_clock(&self.shared);
+                if !self.inbox.try_send_data(job) {
+                    lock_shared(&self.shared).diagnostics.data_dropped_full += 1;
+                }
+            }
+        }
+    }
+
     /// Flush one select/send lane report under its dispatch trace: the
     /// owner's accumulation (trace identity, `pid` 0) plus the owner-thread
     /// execution record (`timing-lane-exec` with the lane class as

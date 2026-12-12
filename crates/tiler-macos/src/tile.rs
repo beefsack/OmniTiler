@@ -4222,17 +4222,6 @@ mod native {
                 if let Some(report) = send_controller.take_native_report() {
                     handle.flush_lane_native(settle.target.operation_id(), report);
                 }
-                // Every staged send terminal - verified arrival,
-                // accepted-with-drift, unproven deadline, `Threw`, or proven
-                // refusal - requests one whole-owner reread even at an
-                // unchanged snapshot revision (the pre-poll snapshot in this
-                // body predates the settlement; the owners' next pass must
-                // re-observe rather than trust the backstop alone). The
-                // terminal itself stands as staged; this only bumps the
-                // existing generation, never retries native work.
-                if terminal_settlement_requests_reread(true) {
-                    handle.request_owner_reread();
-                }
                 let outcome = crate::workspace_send::send_drain_outcome_for(settle.outcome);
                 // Owner-verified trailing append: the created SID adopts
                 // into lifecycle ownership here (token or not: the Space
@@ -4262,33 +4251,29 @@ mod native {
                         );
                     }
                 }
+                // Stage the terminal receipt after trailing creation
+                // staging (as before) and before the reread below, so
+                // the fresh observations the bump triggers pair with the
+                // already-queued row instead of racing its enqueue.
+                handle.report_send_settle(&settle);
+                // Every staged send terminal - verified arrival,
+                // accepted-with-drift, unproven deadline, `Threw`, or proven
+                // refusal - requests one whole-owner reread even at an
+                // unchanged snapshot revision (the pre-poll snapshot in this
+                // body predates the settlement; the owners' next pass must
+                // re-observe rather than trust the backstop alone). The
+                // terminal itself stands as staged; this only bumps the
+                // existing generation, never retries native work. The bump
+                // runs only after the terminal's receipt above queued, so
+                // the fresh observations it triggers pair with that row.
+                if terminal_settlement_requests_reread(true) {
+                    handle.request_owner_reread();
+                }
                 eprintln!(
                     "tiler-macos send settled target={} outcome={:?} complete=true",
                     settle.target.target_sid(),
                     outcome,
                 );
-                // The setter is the owner's raw write-boundary truth, staged
-                // verbatim — never re-derived here from the arrival outcome.
-                // A distinguishable pre-call display refusal means the gate
-                // refused before any native post: there is no member call and
-                // no follow View call, so suppress both legacy receipts at
-                // this staging boundary. The typed refusal already rides the
-                // settle; normal completion/reread above still stands.
-                if settle.display_refusal.is_none() {
-                    handle.report_send_outcome(
-                        settle.target.operation_id(),
-                        Some(settle.target.source().output.0.as_str()),
-                        settle.setter,
-                        settle.pre_member,
-                        settle.post_member,
-                        settle.pre_view,
-                        settle.post_view,
-                        settle
-                            .baseline
-                            .map(crate::runtime_types::SelectPhysical::Desktop),
-                        settle.follow_view_operation.as_deref(),
-                    );
-                }
             }
             // Proof-less trailing completions (preparation refused or was
             // cancelled before binding): feedback-only settlement under the
@@ -5081,26 +5066,9 @@ mod native {
                         settle.target.target_sid(),
                         outcome,
                     );
-                    // A distinguishable pre-call display refusal means the
-                    // gate refused before any native post: no member call and
-                    // no follow View call fired, so suppress both legacy
-                    // receipts at this staging boundary too. The typed refusal
-                    // rides the settle; local trailing adoption above stands.
-                    if settle.display_refusal.is_none() {
-                        handle.report_send_outcome(
-                            settle.target.operation_id(),
-                            Some(settle.target.source().output.0.as_str()),
-                            settle.setter,
-                            settle.pre_member,
-                            settle.post_member,
-                            settle.pre_view,
-                            settle.post_view,
-                            settle
-                                .baseline
-                                .map(crate::runtime_types::SelectPhysical::Desktop),
-                            settle.follow_view_operation.as_deref(),
-                        );
-                    }
+                    // Same staging boundary as live; no reread trigger
+                    // races this enqueue at shutdown.
+                    handle.report_send_settle(&settle);
                 }
                 crate::workspace_send::ShutdownOutcome::TrailingRefusal(refusal) => {
                     // Preparation never bound a target: feedback-only
@@ -5945,6 +5913,82 @@ mod native {
             };
             crate::workspace_send_effect::ManagedSendTarget::bind(4242, 7, 1, source, 3, 9, op)
                 .expect("fixture target binds")
+        }
+
+        #[test]
+        fn report_send_settle_stages_dedicated_row_only_for_proved_refusal() {
+            // The shared staging boundary, observed at the real inbox:
+            // `Observed` enqueues exactly one dedicated no-call job under
+            // the settle's operation and pinned window with the proved
+            // home (never called/view, despite a follow identity riding
+            // the settle); a called settle enqueues its legacy member
+            // job; `Unknown` enqueues nothing at all.
+            use crate::workspace_send_effect::{
+                OwnerRefusalObservation, PreCallDisplayRefusal, SendEffectOutcome,
+            };
+            let handle = test_handle();
+            let stop = AtomicBool::new(false);
+            let target = send_target("op-9");
+            let refusal = PreCallDisplayRefusal::from_observation(
+                Some(OwnerRefusalObservation {
+                    window: "4242_7".to_owned(),
+                    app_generation: 1,
+                    space: 20,
+                    output: tiler_core::directional::OutputId("macos-display-1".to_owned()),
+                }),
+                &target,
+            );
+            assert!(
+                matches!(refusal, PreCallDisplayRefusal::Observed(_)),
+                "fixture observation proves against the pinned target"
+            );
+            let mut settle = crate::workspace_send::SendSettle {
+                target,
+                display: "display-a".to_owned(),
+                from: 20,
+                follow: true,
+                outcome: SendEffectOutcome::RefusedProven,
+                setter: tiler_core::world_report::FrameSetter::Refused,
+                display_refusal: Some(refusal),
+                follow_view_operation: Some("op-9-follow".to_owned()),
+                trailing: None,
+                pre_member: None,
+                post_member: None,
+                pre_view: None,
+                post_view: None,
+                baseline: None,
+            };
+            handle.report_send_settle(&settle);
+            let job = handle
+                .inbox
+                .recv(&stop)
+                .expect("proved refusal enqueues one job");
+            assert!(
+                matches!(&job, crate::runtime_thread::EngineJob::MemberRefusedBeforeCall { operation_id, window, post_output, post_sid }
+                    if operation_id.as_str() == "op-9"
+                        && window.as_str() == "4242_7"
+                        && post_output.0.as_str() == "macos-display-1"
+                        && *post_sid == 20),
+                "dedicated no-call job only, never called/view"
+            );
+            settle.display_refusal = None;
+            settle.follow_view_operation = None;
+            handle.report_send_settle(&settle);
+            let job = handle
+                .inbox
+                .recv(&stop)
+                .expect("called settle enqueues its member job");
+            assert!(
+                matches!(job, crate::runtime_thread::EngineJob::MemberAttempt { .. }),
+                "legacy called row for a called settle"
+            );
+            settle.display_refusal = Some(PreCallDisplayRefusal::Unknown);
+            handle.report_send_settle(&settle);
+            assert_eq!(
+                handle.inbox.close_and_drain(),
+                (0, 0),
+                "unknown refusal enqueues no feedback at all"
+            );
         }
 
         #[test]

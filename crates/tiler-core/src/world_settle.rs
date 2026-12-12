@@ -207,8 +207,12 @@ impl WorldTransaction<'_> {
     /// Whether one superseded predecessor attempt proves the predecessor did
     /// not write, so it carries zero own-write disambiguation value and is
     /// pruned eagerly:
-    /// an explicit no-call, or an explicit refusal whose readable preimage is
-    /// unchanged and not the target. Unknown/moved preimages never prune.
+    /// an explicit no-call (`AlreadyAtTarget`, or a well-formed
+    /// `RefusedBeforeCall`: null pre with a single native post on the
+    /// host-owned route — the mechanical no-write fact needs no staged
+    /// home proof), or an explicit refusal whose readable preimage is
+    /// unchanged and not the target. Unknown/moved preimages and malformed
+    /// no-call shapes never prune.
     pub(crate) fn predecessor_proven_non_executing(
         &self,
         pred_target: &TransferTarget,
@@ -220,6 +224,11 @@ impl WorldTransaction<'_> {
         };
         if attempt.disposition == MemberAttemptDisposition::AlreadyAtTarget {
             return true;
+        }
+        if attempt.disposition == MemberAttemptDisposition::RefusedBeforeCall {
+            return host_owned
+                && attempt.pre.is_none()
+                && matches!(attempt.post, Some(WorkspaceRef::Native { .. }));
         }
         let Some(source_output) = attempt.pre.as_ref().map(|pre| match pre {
             WorkspaceRef::Logical { output, .. } | WorkspaceRef::Native { output, .. } => output,
@@ -474,7 +483,8 @@ impl WorldTransaction<'_> {
             }
             MemberAttemptDisposition::Called(
                 AttemptDisposition::Refused | AttemptDisposition::Threw,
-            ) => false,
+            )
+            | MemberAttemptDisposition::RefusedBeforeCall => false,
         }
     }
 
@@ -1195,6 +1205,41 @@ impl WorldTransaction<'_> {
         }
     }
 
+    /// Retire the follow selection binding issued by one refused member
+    /// transfer. Matching is exact on the issuing parent operation and its
+    /// command sequence; a focusless binding (`effect == None`) or one whose
+    /// effect already retired matches on the parent alone. Every scope and
+    /// per-window target stamped with a retired binding's revision retires
+    /// with it. Newer selections carry their own parent/revision and are
+    /// never revoked, and a mismatched parent leaves all bindings untouched.
+    fn retire_refused_follow(&mut self, parent_op: &str, command_seq: Option<u64>) {
+        let mut revs: BTreeSet<u64> = BTreeSet::new();
+        self.world
+            .settlement
+            .retained_selection
+            .retain(|_, binding| {
+                let matched = binding.parent_op == parent_op
+                    && binding.effect.as_ref().is_none_or(|effect| {
+                        command_seq.is_none_or(|seq| effect.command_seq == Some(seq))
+                    });
+                if matched {
+                    revs.insert(binding.rev);
+                }
+                !matched
+            });
+        if revs.is_empty() {
+            return;
+        }
+        self.world
+            .settlement
+            .selection_scopes
+            .retain(|_, scope| !revs.contains(&scope.rev));
+        self.world
+            .settlement
+            .selection_targets
+            .retain(|_, target| !revs.contains(&target.rev));
+    }
+
     /// Settle outstanding window and migration transfers plus explicit
     /// float placements against the staged homing, raw echoes, and raw
     /// correlated attempt facts. Runs after [`WorldEngine::build_staged`]
@@ -1295,6 +1340,7 @@ impl WorldTransaction<'_> {
                         MemberAttemptDisposition::AlreadyAtTarget => {
                             self.member_post_proves_target(attempt, host_owned)
                         }
+                        MemberAttemptDisposition::RefusedBeforeCall => false,
                     })
                 }
                 _ => false,
@@ -1310,6 +1356,29 @@ impl WorldTransaction<'_> {
             }
             let outstanding_predecessors =
                 !retained.member_predecessors.is_empty() || retained.predecessor_overflowed;
+            // A no-call refusal names one observed home, not a fabricated
+            // pre/post write pair. Eligibility is decided only after proven
+            // non-executing predecessors are pruned and any consumed-latest
+            // clear above: an outstanding predecessor (including overflowed
+            // history) keeps the own-write fence, so the refusal cannot
+            // settle over it. The post is pinned to one native ref on the
+            // exact call source output translating to the call workspace.
+            let no_call_home = if matches!(retained.target.kind, TransferKind::Window(_)) {
+                raw_member.filter(|attempt| {
+                    host_owned
+                        && !retained.policy
+                        && !outstanding_predecessors
+                        && attempt.disposition == MemberAttemptDisposition::RefusedBeforeCall
+                        && attempt.pre.is_none()
+                        && (call_output != retained.target.target_output
+                            || call_workspace != retained.target.target_workspace)
+                        && self
+                            .effective_member_post_on(attempt, &call_output, true)
+                            .is_some_and(|(_, workspace)| workspace == call_workspace)
+                })
+            } else {
+                None
+            };
             // Without latest consumption, and with any outstanding
             // predecessor, a bare independent target fact must not retire
             // the latest transfer. `raw_arrival_proves` above is left
@@ -1343,11 +1412,17 @@ impl WorldTransaction<'_> {
                     // evidence, or reconcile to the observed home on a
                     // recovery edge. Neither path reauthorizes the write.
                     // A possibly executed predecessor (including evicted
-                    // history) cannot prove the move was external.
+                    // history) cannot prove the move was external. A
+                    // correlated no-call refusal at the readable source is
+                    // excluded here so the ordinary refusal branch below
+                    // checks every fence (including exact staged fact
+                    // agreement) and retires its follow grant exactly once;
+                    // an external third home keeps this adoption path.
                     if retained.target.held
                         && !closed
                         && !retained.predecessor_overflowed
                         && let Some(observed) = homing.as_ref().filter(|key| *key != &target_key)
+                        && !(no_call_home.is_some() && observed == &source_key)
                         && (observed != &source_key || !raw_arrival_proves)
                         && (self.world.staged.recovery_epoch_advanced
                             || (observed != &source_key
@@ -1368,7 +1443,7 @@ impl WorldTransaction<'_> {
                     // is neither proof nor proven refusal) holds the
                     // target without re-actuation; no raw at all holds
                     // plainly so a later report can still dispatch.
-                    let ambiguous = raw_member.is_some() && !raw_refused;
+                    let ambiguous = raw_member.is_some() && !raw_refused && no_call_home.is_none();
                     if homing.as_ref() == Some(&target_key) {
                         // Target observation wins over stale refusal: arrival
                         // proves before any raw refusal reconciles.
@@ -1436,7 +1511,7 @@ impl WorldTransaction<'_> {
                         // Otherwise confirmed: the flight drops.
                     } else if closed {
                         // Explicit close settles; the sweep forgets the slot.
-                    } else if raw_refused {
+                    } else if raw_refused || no_call_home.is_some() {
                         // Proven refusal reconciles only against current
                         // readable complete source-unchanged proof: raw alone
                         // across missing facts never restores/deletes state.
@@ -1456,6 +1531,15 @@ impl WorldTransaction<'_> {
                                 fact.rect.is_some()
                                     && fact.minimized != Some(true)
                                     && !self.world.staged.closes.contains(window)
+                                    && no_call_home.is_none_or(|attempt| {
+                                        matches!(
+                                            &attempt.post,
+                                            Some(WorkspaceRef::Native { output, workspace })
+                                                if fact.output.as_ref() == Some(output)
+                                                    && fact.native_workspace.as_deref()
+                                                        == Some(workspace.as_str())
+                                        )
+                                    })
                             });
                             let pre_key = raw_member.and_then(|attempt| {
                                 self.effective_member_pre(
@@ -1468,7 +1552,11 @@ impl WorldTransaction<'_> {
                                     workspace: crate::directional::WorkspaceId(ws.clone()),
                                 })
                             });
-                            if fact_ok && pre_key.is_some_and(|key| Some(&key) == homing.as_ref()) {
+                            if fact_ok
+                                && ((pre_key.is_some() && pre_key.as_ref() == homing.as_ref())
+                                    || (no_call_home.is_some()
+                                        && homing.as_ref() == Some(&source_key)))
+                            {
                                 // Settle to observed: the refused preimage
                                 // survived unchanged on readable evidence.
                                 // Deferred until after the sweep: the
@@ -1483,6 +1571,19 @@ impl WorldTransaction<'_> {
                                     },
                                     window.clone(),
                                 ));
+                                // A settled no-call refusal also retires the
+                                // follow grant issued by the same operation:
+                                // the window never arrived, so its frozen
+                                // destination focus and scopes must not
+                                // survive into a later completion. Only this
+                                // exact parent revision retires; a newer
+                                // selection keeps its own grant.
+                                if no_call_home.is_some() && retained.target.follow {
+                                    self.retire_refused_follow(
+                                        &retained.target.operation_id,
+                                        retained.command_seq,
+                                    );
+                                }
                             } else {
                                 // Missing/gapped echo, unreadable/minimized
                                 // fact, or moved preimage: hold with the raw

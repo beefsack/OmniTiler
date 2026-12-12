@@ -71,7 +71,6 @@ fixtures, Callgrind report-cost gate, and `unsafe_guardrail` all green.
 
 - **One Core & v4 contract cleanup**:
   - `[host: macos]` `D3.1`: User-run physical indicator clicks for the unhomed detached fullscreen slot: prove Redundant (zero native dispatch), Away and Return to the exact native surface and member, zero member setters through shutdown, and clean retirement and restoration. Signed fixture entry, publication and cleanup passed; the AX mirror-menu probe stopped before a press ([live evidence and remaining check](live-macos-testing.md#unhomed-detached-fullscreen-pager-d31)).
-  - `[host: any, windows, macos]` Member `refused-before-call` disposition: merge reviewed member-only refusal for hotplug-invalidated sends (covering exhaustive `MemberDisposition` match on Windows, `retire_refused_follow` focusless binding, `ambiguous` exclusion, and macOS `PreCallDisplayRefusal` wiring).
   - `[host: windows]` `C1` remainder: migrate `tiler-windows` off core `BatchSettlement` (its only adapter consumer), then delete `BatchSettlement` and retarget the `tiler-core` tests/examples that still construct it. The rest of `C1` landed (`4db8b768..082e29b8`).
 - **Portable settings, `tiler-core::shortcuts` & shared observability (`D6.3`, `D8.4`, `GN2`, `S1`, `S4`)**:
   - `[host: any]` Define `apps.rules`, `update_check` and platform-section JSON v2 persistence shapes when Wave 2 consumers adopt v2.

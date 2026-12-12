@@ -645,10 +645,12 @@ impl OwnerRefusalObservation {
 
 /// Distinguishable pre-call display-gate refusal carried from the effect
 /// boundary through completion and drain: the gate refused before any
-/// native post, so there is no member call and no follow View call to
-/// stage. `Observed` carries the exact pinned-source proof; `Unknown` is
-/// the same zero-call refusal with unreadable/ambiguous proof. Neither is
-/// a native call receipt nor a destination claim.
+/// native post, so there is no called member row and no follow View row
+/// to stage. `Observed` carries the exact pinned-source proof and stages
+/// exactly one dedicated no-call member row naming that proved home;
+/// `Unknown` is the same zero-call refusal with unreadable/ambiguous
+/// proof and stages nothing. Neither is a native call receipt nor a
+/// destination claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreCallDisplayRefusal {
     Observed(OwnerRefusalObservation),
@@ -694,9 +696,10 @@ pub struct SendCompletion {
     pub outcome: SendEffectOutcome,
     /// Distinguishable pre-call display-gate refusal (`Some` only when the
     /// effect refused at the display gate before any post). The tile
-    /// suppresses the legacy member and follow-view receipts for this
-    /// zero-call case; `Observed` carries the typed pinned-source proof,
-    /// `Unknown` carries the same refusal with unreadable proof.
+    /// suppresses the legacy called member and follow-view receipts for
+    /// this zero-call case; `Observed` instead stages one dedicated
+    /// no-call member receipt carrying its typed pinned-source home,
+    /// while `Unknown` stages no feedback at all.
     pub display_refusal: Option<PreCallDisplayRefusal>,
     pub trailing: Option<TrailingCompletionProof>,
     /// Genuine pre-write window homing read around the dispatch (`Some`

@@ -221,6 +221,10 @@ fn decode_member_disposition(value: &serde_json::Value) -> Result<MemberDisposit
             check_keys(map, &["kind"])?;
             Ok(MemberDisposition::AlreadyAtTarget)
         }
+        "refused-before-call" => {
+            check_keys(map, &["kind"])?;
+            Ok(MemberDisposition::RefusedBeforeCall)
+        }
         _ => Err(unknown_value()),
     }
 }
@@ -811,6 +815,7 @@ fn encode_member_attempt_v4(row: &MemberAttempt) -> Result<String> {
     match row.disposition {
         MemberDisposition::Called(setter) => push_called_disposition(&mut out, setter),
         MemberDisposition::AlreadyAtTarget => out.push_str("{\"kind\":\"already-at-target\"}"),
+        MemberDisposition::RefusedBeforeCall => out.push_str("{\"kind\":\"refused-before-call\"}"),
     }
     out.push_str(",\"pre\":");
     push_opt_workspace_ref(&mut out, &row.pre);

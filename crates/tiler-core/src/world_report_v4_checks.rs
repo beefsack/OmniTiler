@@ -1834,6 +1834,10 @@ pub fn report_digest_v4(report: &WorldReportV4) -> u64 {
                 feed(&mut hash, "already-at-target");
                 sep(&mut hash);
             }
+            crate::world_report::MemberDisposition::RefusedBeforeCall => {
+                feed(&mut hash, "refused-before-call");
+                sep(&mut hash);
+            }
         }
         feed(
             &mut hash,

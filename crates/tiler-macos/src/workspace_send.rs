@@ -750,10 +750,11 @@ pub struct SendSettle {
     pub setter: tiler_core::world_report::FrameSetter,
     /// Distinguishable pre-call display-gate refusal carried from the
     /// owner completion (`Some` only when the display gate refused before
-    /// any post). The tile's staging boundary suppresses the legacy member
-    /// and follow-view receipts for this zero-call case; `Observed`
-    /// carries the typed pinned-source proof, `Unknown` the same refusal
-    /// with unreadable proof.
+    /// any post). The tile's staging boundary suppresses the legacy
+    /// called member and follow-view receipts for this zero-call case;
+    /// `Observed` instead stages one dedicated no-call member receipt
+    /// carrying its typed pinned-source home, while `Unknown` (the same
+    /// refusal with unreadable proof) stages no feedback at all.
     pub display_refusal: Option<crate::workspace_send_effect::PreCallDisplayRefusal>,
     /// Reply-published follow view flight identity for `follow=true`
     /// sends (read from the reply's own transfers at dispatch). The drain

@@ -322,6 +322,22 @@ pub(crate) enum EngineJob {
         /// the drain proved arrival there).
         post_sid: Option<u64>,
     },
+    /// Dedicated no-call membership evidence from one proved pre-call
+    /// display refusal: zero native calls ran, so this never carries a
+    /// setter disposition. `window` plus `operation_id` correlate
+    /// exactly against the retained window transfer the engine resolves
+    /// them by; `post_output`/`post_sid` are the effect owner's freshly
+    /// observed native home (the pinned source), staged verbatim as the
+    /// row's `post` with `pre` absent. Only the proved (`Observed`)
+    /// refusal sends this job - an `Unknown` refusal stages nothing.
+    /// Data lane (drops counted when full, never blocks); staged into
+    /// the next world report like every member row.
+    MemberRefusedBeforeCall {
+        operation_id: String,
+        window: String,
+        post_output: tiler_core::directional::OutputId,
+        post_sid: u64,
+    },
     /// Raw mechanical native-creation evidence from one select-drain
     /// creation leg (never a verdict): the create leg's setter disposition
     /// plus the genuine native orders around it and, only on a verified
@@ -431,6 +447,7 @@ impl EngineJob {
                 | Self::CursorSample { .. }
                 | Self::ViewAttempt { .. }
                 | Self::MemberAttempt { .. }
+                | Self::MemberRefusedBeforeCall { .. }
                 | Self::NativeCreation { .. }
                 | Self::ArrivalCaptureReady { .. }
                 | Self::AxResult { .. }
@@ -3100,6 +3117,32 @@ pub(crate) fn process_job(
             emit(shared, 0, 0, 0, "feedback", "staged", 1);
             // Drain settlement is the send per-action TOTAL (trace origin to
             // staging, including the drag fallback's fixed holds unsplit).
+            if crate::stage_timing::enabled()
+                && let Some(op_seq) = crate::stage_timing::parse_op_seq(&operation_id)
+                && let Some((trace, t0_us, _)) = crate::stage_timing::trace_for_op(op_seq)
+            {
+                crate::stage_timing::record(
+                    shared,
+                    trace,
+                    crate::stage_timing::stage::OP_SETTLE,
+                    "member-staged",
+                    crate::stage_timing::now_us().saturating_sub(t0_us),
+                );
+            }
+        }
+        EngineJob::MemberRefusedBeforeCall {
+            operation_id,
+            window,
+            post_output,
+            post_sid,
+        } => {
+            session.stage_member_refused_before_call(
+                &operation_id,
+                &window,
+                &post_output,
+                post_sid,
+            );
+            emit(shared, 0, 0, 0, "feedback", "staged", 1);
             if crate::stage_timing::enabled()
                 && let Some(op_seq) = crate::stage_timing::parse_op_seq(&operation_id)
                 && let Some((trace, t0_us, _)) = crate::stage_timing::trace_for_op(op_seq)
@@ -10822,6 +10865,258 @@ mod trailing_join_tests {
             report.view_attempts.is_empty() && report.member_attempts.is_empty(),
             "unknown operations stage no raw evidence"
         );
+    }
+
+    /// Production-shaped pre-call refusal round trip: a retained
+    /// numbered send's settle carries a constructed
+    /// `PreCallDisplayRefusal` through the production staging helper
+    /// (`report_send_settle`) into the real engine job lane. The proved
+    /// case stages exactly one dedicated no-call member row (exact
+    /// operation/window/target correlation, `pre` absent, proved source
+    /// home as `post`, no view row), the core settles the window
+    /// transfer, and final homing/membership are back at the source.
+    /// The `Unknown` control (same helper, unreadable proof) enqueues
+    /// nothing, stages no row, and the transfer simply holds at the
+    /// optimistic target homing - never settled blind.
+    #[test]
+    fn refused_before_call_attempt_settles_at_source_and_unknown_holds() {
+        use tiler_core::world_report::MemberDisposition;
+        for stage_proved in [true, false] {
+            let ctx = ctx();
+            let (mut session, mut retained, shared, inbox, focus_queue) =
+                harness(Arc::clone(&ctx), retained_send_subject());
+            bootstrap_observation(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                &ctx,
+            );
+            assert_fixture_admitted(&session, &retained);
+            let subject = WindowId("4242_7".to_owned());
+            let home = session
+                .engine_mut()
+                .adapter_homing(&subject)
+                .expect("subject homed at its source before the send");
+            handle_send_action_with(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+                ClaimedSelect::tap(InputSemanticAction::WorkspaceSend {
+                    index: 2,
+                    follow: true,
+                }),
+                true,
+            );
+            let claim = lock_shared(&shared)
+                .select_pending
+                .front()
+                .cloned()
+                .expect("send claim stored");
+            let op = claim.operation_id.clone().expect("operation rides");
+            let transfer = session
+                .engine_mut()
+                .retained_transfers()
+                .into_iter()
+                .find(|target| target.operation_id == op)
+                .expect("send transfer retained");
+            assert!(
+                matches!(&transfer.kind, tiler_core::world_report::TransferKind::Window(w) if w.0 == "4242_7"),
+                "retained window transfer for the send subject: {transfer:?}"
+            );
+            // Originate from a constructed `PreCallDisplayRefusal`
+            // fenced by the production adapter-boundary constructor
+            // against the pinned target, staged through the same
+            // `report_send_settle` helper both tile sites call.
+            struct StubAx;
+            impl crate::runtime_backend::AxBackendFactory for StubAx {
+                fn create(
+                    &self,
+                    _pid: u32,
+                ) -> Result<Box<dyn crate::runtime_backend::AxBackend>, String> {
+                    Err("test stub creates nothing".to_owned())
+                }
+            }
+            let handle = crate::runtime::RuntimeHandle {
+                shared: Arc::clone(&shared),
+                inbox: Arc::clone(&inbox),
+                focus_queue: Arc::clone(&focus_queue),
+                ax_factory: Arc::new(StubAx),
+                cursor_gate: Arc::new(CoreCursorGate::default()),
+            };
+            let source = DomainKey {
+                output: output(),
+                workspace: WorkspaceId(workspace_key(1)),
+            };
+            let target = crate::workspace_send_effect::ManagedSendTarget::bind(
+                4242, 7, 7, source, 277, 9, &op,
+            )
+            .expect("fixture target binds");
+            let refusal = crate::workspace_send_effect::PreCallDisplayRefusal::from_observation(
+                stage_proved.then_some(crate::workspace_send_effect::OwnerRefusalObservation {
+                    window: "4242_7".to_owned(),
+                    app_generation: 7,
+                    space: 1,
+                    output: output(),
+                }),
+                &target,
+            );
+            assert_eq!(
+                matches!(
+                    refusal,
+                    crate::workspace_send_effect::PreCallDisplayRefusal::Observed(_)
+                ),
+                stage_proved,
+                "constructor fences the observation against the pinned target"
+            );
+            let settle = crate::workspace_send::SendSettle {
+                target,
+                display: "display-a".to_owned(),
+                from: 1,
+                follow: true,
+                outcome: crate::workspace_send_effect::SendEffectOutcome::RefusedProven,
+                setter: FrameSetter::Refused,
+                display_refusal: Some(refusal),
+                follow_view_operation: Some(format!("{op}-follow")),
+                trailing: None,
+                pre_member: None,
+                post_member: None,
+                pre_view: None,
+                post_view: None,
+                baseline: None,
+            };
+            handle.report_send_settle(&settle);
+            let stop = AtomicBool::new(false);
+            if stage_proved {
+                let job = inbox
+                    .recv(&stop)
+                    .expect("proved refusal enqueues exactly one job");
+                assert!(
+                    matches!(&job, EngineJob::MemberRefusedBeforeCall { operation_id, window, post_output, post_sid }
+                        if operation_id == &op && window.as_str() == "4242_7" && *post_output == output() && *post_sid == 1),
+                    "dedicated job from the production helper, never called/view"
+                );
+                process_job(
+                    job,
+                    &mut session,
+                    &mut retained,
+                    &shared,
+                    &inbox,
+                    &focus_queue,
+                    8,
+                );
+            } else {
+                assert_eq!(
+                    inbox.close_and_drain(),
+                    (0, 0),
+                    "unknown refusal enqueues no feedback at all"
+                );
+            }
+            let report = build_dispatch_report(
+                &mut session,
+                &retained,
+                &crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
+                &[],
+                3,
+                3,
+                None,
+                None,
+                None,
+                "req-3",
+            )
+            .expect("nonempty context reports");
+            if stage_proved {
+                assert_eq!(
+                    report.member_attempts.len(),
+                    1,
+                    "exactly one dedicated row rides the paired report"
+                );
+                let attempt = &report.member_attempts[0];
+                assert_eq!(attempt.operation_id, op);
+                assert_eq!(attempt.window.0, "4242_7");
+                assert_eq!(attempt.target_output, transfer.target_output);
+                assert_eq!(attempt.target_workspace, transfer.target_workspace);
+                assert_eq!(
+                    attempt.disposition,
+                    MemberDisposition::RefusedBeforeCall,
+                    "dedicated no-call disposition, never a called row"
+                );
+                assert!(attempt.pre.is_none(), "no-call row carries no preimage");
+                assert!(
+                    matches!(&attempt.post, Some(tiler_core::world_report::WorkspaceRef::Native { output: post_output, workspace })
+                        if *post_output == output() && workspace.as_str() == workspace_key(1)),
+                    "proved source home rides post: {:?}",
+                    attempt.post
+                );
+                assert!(
+                    report.view_attempts.is_empty(),
+                    "zero-call refusal stages no view row"
+                );
+            } else {
+                assert!(
+                    report.member_attempts.is_empty() && report.view_attempts.is_empty(),
+                    "unknown refusal stages no feedback row"
+                );
+            }
+            let reply = match tiler_protocol::world_admission::handle_report_checked(
+                session.engine_mut(),
+                &report,
+                &[],
+            )
+            .outcome
+            {
+                WorldOutcome::Accepted(reply) => reply,
+                other => panic!("refusal report must accept, got {other:?}"),
+            };
+            let window_retained = session
+                .engine_mut()
+                .retained_transfers()
+                .iter()
+                .any(|target| target.operation_id == op);
+            assert_eq!(
+                window_retained, !stage_proved,
+                "proved refusal settles at the source; unknown holds"
+            );
+            // Final membership/home, not just transfer disappearance:
+            // the proved refusal restores the pre-send source homing
+            // (engine membership and the reply's logical view agree);
+            // the unknown control leaves the send's optimistic target
+            // homing untouched.
+            let homing = session.engine_mut().adapter_homing(&subject);
+            if stage_proved {
+                assert_eq!(
+                    homing.as_ref(),
+                    Some(&home),
+                    "homing restored to the source home"
+                );
+                assert!(
+                    session
+                        .engine_mut()
+                        .logical_members(&home.0, &home.1)
+                        .contains(&subject),
+                    "subject is a member of its source workspace"
+                );
+                assert_eq!(
+                    reply
+                        .outputs
+                        .iter()
+                        .find(|row| row.output == output())
+                        .and_then(|row| row.logical_view.as_ref()),
+                    Some(&home.1),
+                    "reply view stays on the source workspace"
+                );
+            } else {
+                assert_eq!(
+                    homing,
+                    Some((output().0, transfer.target_workspace.clone())),
+                    "unknown refusal leaves target homing untouched"
+                );
+            }
+        }
     }
 
     /// No-report dispatches drain nothing: staged raw attempts of every

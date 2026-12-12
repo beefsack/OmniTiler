@@ -1170,11 +1170,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const traceDiagEmitMember = (
             snap: string, sourceToken: string, rev: string, attempt: {
                 op: unknown; win: unknown; out: unknown; ws: unknown;
-                disposition: { kind: "called"; setter: unknown } | { kind: "already-at-target" };
+                disposition: { kind: "called"; setter: unknown } | { kind: "already-at-target" | "refused-before-call" };
                 pre: unknown; post: unknown; attemptMs: unknown;
             },
         ): void => {
-            const setter = attempt.disposition.kind === "called" ? attempt.disposition.setter : "already-at-target";
+            const setter = attempt.disposition.kind === "called" ? attempt.disposition.setter : attempt.disposition.kind;
             log(`omnitiler:world:trace ev=member-attempt snap=${snap} src=${traceDiagId(sourceToken)} rev=${traceDiagStamp(rev)} ` +
                 `op=${traceDiagId(attempt.op)} win=${traceDiagId(attempt.win)} ` +
                 `out=${traceDiagId(attempt.out)} ws=${traceDiagId(attempt.ws)} ` +

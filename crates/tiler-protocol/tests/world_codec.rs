@@ -1486,6 +1486,86 @@ fn member_already_at_target_keeps_strict_shape_and_member_only_disposition() {
 }
 
 #[test]
+fn member_refused_before_call_round_trips_null_pre_and_stays_member_only() {
+    use tiler_core::world_report::MemberDisposition;
+    use tiler_protocol::world_protocol::{
+        decode_member_attempt, decode_report_v4, decode_state_attempt, decode_view_attempt,
+        encode_report_v4,
+    };
+
+    let mut report: serde_json::Value = serde_json::from_str(&one_window_request()).unwrap();
+    report["propertyAttempts"] = serde_json::json!([{
+        "kind":"member", "op":"transfer-a", "win":"win-a", "out":"out", "ws":"target",
+        "disposition":{"kind":"refused-before-call"}, "pre":null,
+        "post":{"kind":"native","out":"out","ws":"source"}, "attemptMs":"23"
+    }]);
+    let decoded = decode_report_v4(&report.to_string()).expect("member refusal");
+    let attempt = &decoded.report.member_attempts[0];
+    assert_eq!(attempt.disposition, MemberDisposition::RefusedBeforeCall);
+    assert!(attempt.pre.is_none());
+    assert!(attempt.post.is_some());
+    let encoded = encode_report_v4(&decoded).expect("encode refusal");
+    let encoded_value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(
+        encoded_value["propertyAttempts"],
+        report["propertyAttempts"]
+    );
+    assert!(report_estimate_v4(&decoded.report) >= encoded.len());
+
+    // Strict arm shape at the row boundary: exactly `kind`, no setter.
+    let row = &report["propertyAttempts"][0];
+    assert!(decode_member_attempt(row).is_ok());
+    let mut with_setter = row.clone();
+    with_setter["disposition"]["setter"] = serde_json::json!("refused");
+    assert!(decode_member_attempt(&with_setter).is_err());
+
+    // Valid-context controls: identical rows decode with `called`, and the
+    // member-only refusal arm is rejected on view/state/frame lanes.
+    let refused = serde_json::json!({"kind":"refused-before-call"});
+    let called = serde_json::json!({"kind":"called","setter":"accepted"});
+
+    let mut view = serde_json::json!({
+        "kind":"view","op":"view-a","out":"out","ws":"target","disposition":called,
+        "pre":null,"post":null,"base":null,"attemptMs":"23","postMember":null
+    });
+    assert!(decode_view_attempt(&view).is_ok(), "called view control");
+    view["disposition"] = refused.clone();
+    assert!(
+        decode_view_attempt(&view).is_err(),
+        "refused-before-call on view"
+    );
+
+    let mut state = serde_json::json!({
+        "kind":"state","win":"win-a","property":"fullscreen","target":false,"rev":"1",
+        "disposition":called,"pre":false,"post":false,"attemptMs":"23"
+    });
+    assert!(decode_state_attempt(&state).is_ok(), "called state control");
+    state["disposition"] = refused.clone();
+    assert!(
+        decode_state_attempt(&state).is_err(),
+        "refused-before-call on state"
+    );
+
+    let frame = |disposition: serde_json::Value| {
+        serde_json::json!([{
+            "kind":"frame","win":"win-a","target":[0,0,800,560],
+            "disposition":disposition,
+            "readback":null,"dpiBefore":null,"dpiAfter":null,
+            "attemptId":"1","attemptMs":"23","purpose":{"kind":"layout"}
+        }])
+    };
+    let mut frame_report: serde_json::Value = serde_json::from_str(&one_window_request()).unwrap();
+    frame_report["propertyAttempts"] = frame(called);
+    let frame_decoded = decode_request(&frame_report.to_string()).expect("called frame control");
+    assert_eq!(frame_decoded.frames.len(), 1);
+    frame_report["propertyAttempts"] = frame(refused);
+    assert!(
+        decode_request(&frame_report.to_string()).is_err(),
+        "refused-before-call on frame"
+    );
+}
+
+#[test]
 fn retired_clear_attempts_refuse_and_directional_clear_uses_maximized_false_state_target() {
     let mut value: serde_json::Value = serde_json::from_str(&one_window_request()).expect("valid");
     value["propertyAttempts"] = serde_json::json!([{

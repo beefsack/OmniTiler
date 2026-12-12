@@ -41,14 +41,16 @@ impl From<FrameSetter> for AttemptDisposition {
 
 /// Mechanical membership call disposition as a closed extension of the shared
 /// [`AttemptDisposition`] call facts: every actual native call is one
-/// `Called(shared fact)`, and the membership-only `AlreadyAtTarget` no-call
-/// consumption fact is a separate structural arm that no other property arm's
+/// `Called(shared fact)`, and the membership-only no-call facts
+/// (`AlreadyAtTarget` consumption and `RefusedBeforeCall` pre-dispatch
+/// refusal) are separate structural arms that no other property arm's
 /// normalization can produce. No universal invalid no-call exists on state,
 /// clear or view arms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MemberAttemptDisposition {
     Called(AttemptDisposition),
     AlreadyAtTarget,
+    RefusedBeforeCall,
 }
 
 impl From<MemberDisposition> for MemberAttemptDisposition {
@@ -56,6 +58,7 @@ impl From<MemberDisposition> for MemberAttemptDisposition {
         match value {
             MemberDisposition::Called(setter) => Self::Called(setter.into()),
             MemberDisposition::AlreadyAtTarget => Self::AlreadyAtTarget,
+            MemberDisposition::RefusedBeforeCall => Self::RefusedBeforeCall,
         }
     }
 }

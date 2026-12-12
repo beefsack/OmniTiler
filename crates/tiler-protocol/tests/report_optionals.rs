@@ -600,6 +600,9 @@ fn render_member_attempt(attempt: &MemberAttempt) -> String {
         tiler_core::world_report::MemberDisposition::AlreadyAtTarget => {
             "{\"kind\":\"already-at-target\"}".to_owned()
         }
+        tiler_core::world_report::MemberDisposition::RefusedBeforeCall => {
+            "{\"kind\":\"refused-before-call\"}".to_owned()
+        }
     };
     format!(
         "{{\"kind\":\"member\",\"op\":{},\"win\":{},\"out\":{},\"ws\":{},\"disposition\":{},\

@@ -16,8 +16,14 @@ import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { WorldAdapterState } from "../src/world-state";
 import { applyWorldReply } from "../src/world-apply";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
-import type { WorldReply, WorldReplyScope, WorldRosterPlan } from "../src/world-report";
+import {
+    encodeV4FrameAttempt, encodeV4MemberAttempt, encodeV4StateAttempt, encodeV4ViewAttempt,
+    isCoreWorldReply, parseWorldReply,
+} from "../src/world-report";
+import type {
+    WorldFrameAttempt, WorldMemberAttempt, WorldReply, WorldReplyScope, WorldRosterPlan,
+    WorldStateAttempt, WorldViewAttempt,
+} from "../src/world-report";
 import type { WorldObservation } from "../src/world-observe";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
@@ -898,6 +904,49 @@ describe("world attempt retention", () => {
         assert.equal(state.framesForReport().length, 2);
         assert.equal(state.memberAttemptsForReport().length, 1);
         assert.equal(state.viewAttemptsForReport().length, 1);
+    });
+    it("encodes refused-before-call only on the member lane with a null pre", () => {
+        const refused = { kind: "refused-before-call" } as const;
+        const called = { kind: "called", setter: "accepted" } as const;
+        const member: WorldMemberAttempt = {
+            op: "op-1", win: "win-a", out: "out-1", ws: "w1",
+            disposition: refused,
+            pre: null,
+            post: { kind: "native", out: "out-1", ws: "d1" },
+            attemptMs: "7",
+        };
+        assert.equal(
+            encodeV4MemberAttempt(member),
+            `{"kind":"member","op":"op-1","win":"win-a","out":"out-1","ws":"w1",` +
+            `"disposition":{"kind":"refused-before-call"},"pre":null,` +
+            `"post":{"kind":"native","out":"out-1","ws":"d1"},"attemptMs":"7"}`,
+        );
+        // No called setter may ride the no-call arm.
+        assert.equal(encodeV4MemberAttempt({
+            ...member,
+            disposition: { kind: "refused-before-call", setter: "refused" } as never,
+        }), null);
+        // Valid-context controls encode with `called`; the member-only
+        // refusal arm is rejected on view/state/frame lanes.
+        const view: WorldViewAttempt = {
+            op: "op-1", out: "out-1", ws: "w1", disposition: called,
+            pre: null, post: null, base: null, attemptMs: "7",
+        };
+        assert.notEqual(encodeV4ViewAttempt(view), null);
+        assert.equal(encodeV4ViewAttempt({ ...view, disposition: refused as never }), null);
+        const state: WorldStateAttempt = {
+            win: "win-a", property: "fullscreen", target: false, rev: "1",
+            disposition: called, pre: false, post: false, attemptMs: "7",
+        };
+        assert.notEqual(encodeV4StateAttempt(state), null);
+        assert.equal(encodeV4StateAttempt({ ...state, disposition: refused as never }), null);
+        const frame: WorldFrameAttempt = {
+            win: "win-a", target: [0, 0, 100, 100], disposition: called,
+            readback: null, dpiBefore: null, dpiAfter: null,
+            attemptId: "1", attemptMs: "7", purpose: { kind: "layout" },
+        };
+        assert.notEqual(encodeV4FrameAttempt(frame), null);
+        assert.equal(encodeV4FrameAttempt({ ...frame, disposition: refused as never }), null);
     });
 });
 

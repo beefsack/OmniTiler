@@ -1110,6 +1110,62 @@ impl WorldSession {
             .insert((operation_id.to_owned(), window.0.clone()), attempt);
     }
 
+    /// Stage one dedicated no-call membership-attempt row for a proved
+    /// pre-call display refusal: exact operation + subject-window
+    /// correlation against the retained transfer (whose logical target
+    /// rides the row verbatim), `RefusedBeforeCall` with `pre` absent
+    /// and `post` the proved native home on its own output. Same
+    /// latest-wins pending retention as [`WorldSession::stage_member_attempt`].
+    pub(crate) fn stage_member_refused_before_call(
+        &mut self,
+        operation_id: &str,
+        window: &str,
+        post_output: &OutputId,
+        post_sid: u64,
+    ) {
+        if post_sid == 0 {
+            return;
+        }
+        let Some(transfer) = self
+            .engine
+            .retained_transfers()
+            .into_iter()
+            .find(|target| target.operation_id == operation_id)
+        else {
+            return;
+        };
+        let tiler_core::world_report::TransferTarget {
+            kind,
+            target_output,
+            target_workspace,
+            ..
+        } = transfer;
+        let tiler_core::world_report::TransferKind::Window(subject) = kind else {
+            return;
+        };
+        if subject.0 != window {
+            return;
+        }
+        let attempt = MemberAttempt {
+            operation_id: operation_id.to_owned(),
+            window: subject.clone(),
+            target_output,
+            target_workspace,
+            disposition: tiler_core::world_report::MemberDisposition::RefusedBeforeCall,
+            pre: None,
+            post: Some(tiler_core::world_report::WorkspaceRef::Native {
+                output: post_output.clone(),
+                workspace: tiler_core::ids::NativeWorkspaceId::parse(
+                    &crate::topology::workspace_key(post_sid),
+                )
+                .expect("valid native workspace"),
+            }),
+            attempt_ms: 0,
+        };
+        self.pending_members
+            .insert((operation_id.to_owned(), subject.0), attempt);
+    }
+
     /// Stage one raw native creation attempt for the next dispatched
     /// report. Exact correlation on operation id plus logical plus output
     /// (the core consumes only the first exact-correlated attempt per op;

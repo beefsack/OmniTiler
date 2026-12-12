@@ -2044,13 +2044,13 @@ v2 presentation relay are unchanged.
 
 - Active v4 uses exact tagged `disposition` and frame `purpose` objects
   with no legacy aliases. Frame, state and view accept only `called`;
-  membership also accepts `already-at-target`; visibility and focus also
-  accept `not-called` with lane-specific reasons. Nested members not
-  specified for the selected arm are invalid. An invalid row never supplies
-  typed evidence; existing identity-bound row holds and hard refusals still
-  apply. Attempt disposition, old rows and matching property readback are not
-  foreground attribution. Attribution does not prove property settlement or
-  focus arrival.
+  membership also accepts `already-at-target` and `refused-before-call`;
+  visibility and focus also accept `not-called` with lane-specific reasons.
+  Nested members not specified for the selected arm are invalid. An invalid
+  row never supplies typed evidence; existing identity-bound row holds and
+  hard refusals still apply. Attempt disposition, old rows and matching
+  property readback are not foreground attribution. Attribution does not
+  prove property settlement or focus arrival.
 
 | Former active row | Active v4 representation | Meaning retained |
 | --- | --- | --- |
@@ -2085,8 +2085,8 @@ v2 presentation relay are unchanged.
 | | `attemptId` | Counter | no | Producer-assigned frame attempt identity, independent of clock. |
 | | `attemptMs` | Counter | yes | Original monotonic call stamp, or null when unavailable. |
 | | `purpose` | layout or float-placement purpose | no | Layout has only `kind`; float-placement also requires opaque nonempty `op` and nullable Rect `pre`. |
-| `MemberAttempt` | `kind,op,win,out,ws,disposition` | `"member"`, Id, WindowId, OutputId, WorkspaceId, called or already-at-target disposition | no | Operation, subject, target and call or no-call disposition. |
-| | `pre,post` | WorkspaceRef | yes | Single logical-or-native reference set, live before/after. |
+| `MemberAttempt` | `kind,op,win,out,ws,disposition` | `"member"`, Id, WindowId, OutputId, WorkspaceId, called, already-at-target or refused-before-call disposition | no | Operation, subject, target and call or no-call disposition. |
+| | `pre,post` | WorkspaceRef | yes | Live before/after for called and already-at-target; null `pre` and one fresh native home read in `post` for refused-before-call. |
 | | `attemptMs` | Counter | no | Original monotonic call or no-call consumption stamp. |
 | `ViewAttempt` | `kind,op,out,ws,disposition` | `"view"`, Id, OutputId, WorkspaceId, called disposition | no | Output-scoped native selector evidence for existing parent/phase. |
 | | `pre,post,base` | ViewRef | required nullable | Typed physical view before/after and observation baseline. Only refs for `out` contribute proof; detached refs for a different output hold the row. |
@@ -2181,9 +2181,31 @@ v2 presentation relay are unchanged.
   lane, retries or adapter policy; retained settlement outcomes are unchanged.
   KDE emits the row on its already-at-target transfer branch; macOS and Windows
   adopt the same row later.
+- The member-only `disposition:{kind:"refused-before-call"}` has no `setter`.
+  It reports that a pre-dispatch fence refused the operation without any native
+  membership call. Report the exact live operation, window lifetime and intended
+  target output and workspace, null `pre`, and one fresh native `post` for the
+  pinned window's observed home, including its output. Withhold the receipt
+  when that home is unknown. Do not use this arm if the move may have been
+  issued or if a stay operation's forward leg ran. Preserve the original
+  evidence on redelivery; this receipt neither requests a retry nor reports
+  a view change.
+- Core uses this receipt to settle an ordinary host-owned window transfer,
+  not a slot-plan step or a policy transfer. Outstanding member predecessors,
+  including overflowed history, prevent this settlement. The native post
+  must translate to the retained non-target source and agree
+  with staged homing and the readable window's exact native output and
+  workspace. Source and target outputs and inventory must be complete,
+  with no gesture barrier; the window must not be observed minimized or
+  closed. The receipt alone never restores home. On proved refusal, core
+  retires only follow selections issued by that operation, including
+  focusless bindings, without revoking newer selections. View recovery uses
+  independently observed native current, not the window's membership Space.
 - Core retains at most eight published predecessors per window transfer.
-  It prunes proven non-writes and deduplicates equivalent destinations. If
-  history overflows, bare target equality still cannot settle a move with
+  It prunes proven non-writes and deduplicates equivalent destinations.
+  A correlated host-owned predecessor with `refused-before-call`, null
+  `pre`, and a native `post` proves no write even without staged home proof.
+  If history overflows, bare target equality still cannot settle a move with
   an unconsumed predecessor (including an A-to-B-to-A cycle). Proof that
   consumes the latest move and establishes call source or arrival clears
   both predecessor history and the overflow fence.

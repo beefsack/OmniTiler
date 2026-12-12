@@ -14860,3 +14860,6 @@ fn publish_v4_projects_explicit_refill_parent_for_unrelated_opaque_ids() {
         .expect("window transfer");
     assert_eq!(win_xfer.parent, None);
 }
+
+#[cfg(test)]
+mod refused_before_call_tests;

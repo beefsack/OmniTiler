@@ -436,12 +436,15 @@ impl FrameSetter {
 
 /// Mechanical outcome of one native membership write attempt. Pure actuator
 /// disposition, never a policy conclusion: `Called(setter)` records an actual
-/// native setter call, and `AlreadyAtTarget` is a consumed operation whose
-/// matching readback already proves the target with no native call.
+/// native setter call, `AlreadyAtTarget` is a consumed operation whose
+/// matching readback already proves the target with no native call, and
+/// `RefusedBeforeCall` records a terminal pre-dispatch fence with no native
+/// call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemberDisposition {
     Called(FrameSetter),
     AlreadyAtTarget,
+    RefusedBeforeCall,
 }
 
 impl From<FrameSetter> for MemberDisposition {
@@ -543,16 +546,22 @@ pub struct FrameAttempt {
 ///   arrival by itself, `Refused` is an explicit native refusal, `Threw`
 ///   is a throwing/ambiguous call, `AlreadyAtTarget` is a consumed
 ///   operation whose matching readback already proves the target with
-///   no native call).
+///   no native call, `RefusedBeforeCall` is a pre-dispatch fence refusal
+///   with zero native calls).
 /// - `pre`/`post` are namespaced references observed immediately before and
 ///   after the write (`None` = unreadable). Member refs are logical on the
 ///   native-free route and native on the host-owned route. The embedded
-///   output is authoritative for affinity and native translation. Only an
-///   explicit refusal with an unchanged readable preimage proves refusal.
-/// - `attempt_ms` is the adapter monotonic clock at the write. For
-///   `AlreadyAtTarget` it is the call/no-call consumption stamp, in the
-///   same arbitrary-epoch milliseconds as the report `monotonic_ms`,
-///   matching [`FrameAttempt::attempt_ms`] idempotency.
+///   output is authoritative for affinity and native translation. Only a
+///   `Called(Refused)` explicit refusal with an unchanged readable
+///   preimage proves refusal on that lane. For `RefusedBeforeCall`,
+///   `pre` is absent and `post` is the single freshly observed native
+///   home after the refusal, not a write readback; core still requires a
+///   matching staged observation to retire the transfer.
+/// - `attempt_ms` is the adapter monotonic clock at the write. For the
+///   no-call dispositions (`AlreadyAtTarget` and `RefusedBeforeCall`) it
+///   is the call/no-call consumption stamp, in the same arbitrary-epoch
+///   milliseconds as the report `monotonic_ms`, matching
+///   [`FrameAttempt::attempt_ms`] idempotency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberAttempt {
     pub operation_id: String,

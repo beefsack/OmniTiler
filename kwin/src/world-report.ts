@@ -336,10 +336,11 @@ export interface CalledDisposition {
     kind: "called";
     setter: FrameSetter;
 }
-// Only membership admits consumed-without-call target confirmation.
+// Membership distinguishes no-call target confirmation from pre-call refusal.
 export type MemberDisposition =
     | CalledDisposition
-    | { kind: "already-at-target" };
+    | { kind: "already-at-target" }
+    | { kind: "refused-before-call" };
 export type FramePurpose =
     | { kind: "layout" }
     | { kind: "float-placement"; op: string; pre: [number, number, number, number] | null };
@@ -3900,6 +3901,9 @@ function encodeV4MemberDisposition(d: unknown): string | null {
     }
     if (o["kind"] === "already-at-target" && hasExactKeys(o, ["kind"])) {
         return `{"kind":"already-at-target"}`;
+    }
+    if (o["kind"] === "refused-before-call" && hasExactKeys(o, ["kind"])) {
+        return `{"kind":"refused-before-call"}`;
     }
     return null;
 }
