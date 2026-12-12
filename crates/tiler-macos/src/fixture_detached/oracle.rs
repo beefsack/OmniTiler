@@ -48,9 +48,9 @@ pub(super) fn parse_ordinals(raw: &str) -> Result<Vec<u32>, String> {
         let ordinal: u32 = token
             .parse()
             .map_err(|_| format!("ordinal token '{token}' is not decimal"))?;
-        if ordinal == 0 {
-            return Err("ordinal 0 is not a rendered row".to_owned());
-        }
+        // Ordinal 0 is parseable: the slotless born-fullscreen segment
+        // renders with ordinal 0 in the visible/selectable lists. Exact
+        // kind/current proof checks downstream still gate acceptance.
         if ordinals.contains(&ordinal) {
             return Err(format!("ordinal {ordinal} is duplicated"));
         }
@@ -82,7 +82,10 @@ pub(super) fn parse_group(item: &str) -> Result<OutputGroup, String> {
     let current: u32 = current
         .parse()
         .map_err(|_| format!("group current '{current}' is not decimal"))?;
-    if (kind == "unknown") != (current == 0) {
+    // Ordinal 0 is current only for `unknown` or for the slotless born
+    // segment, which renders `desktop:0` (`detached_current` false); a
+    // homed `detached` current always carries its home ordinal.
+    if (kind == "unknown" && current != 0) || (kind == "detached" && current == 0) {
         return Err(format!(
             "group kind {kind} does not match current ordinal {current}"
         ));
@@ -184,6 +187,35 @@ impl IndicatorBaseline {
         home: u32,
         away: u32,
     ) -> Result<Self, String> {
+        Self::read_typed(record, output, displays, home, away, "desktop", home)
+    }
+
+    /// Born-fullscreen baseline: the member was already native fullscreen
+    /// before the product started and is held slotless (ordinal 0,
+    /// `detached_current` false), so the truthful render witness is
+    /// `desktop:0`, never `detached:<home>`. Same exactness as
+    /// [`Self::read`] otherwise; the born arm completes this witness with
+    /// native topology/member proof and the actual operator click
+    /// dispositions.
+    pub(super) fn read_born(
+        record: &IndicatorRecord,
+        output: &str,
+        displays: usize,
+        home: u32,
+        away: u32,
+    ) -> Result<Self, String> {
+        Self::read_typed(record, output, displays, home, away, "desktop", 0)
+    }
+
+    fn read_typed(
+        record: &IndicatorRecord,
+        output: &str,
+        displays: usize,
+        home: u32,
+        away: u32,
+        kind: &'static str,
+        current: u32,
+    ) -> Result<Self, String> {
         let IndicatorRecord::Render { groups } = record else {
             let IndicatorRecord::Hidden { reason } = record else {
                 unreachable!()
@@ -203,9 +235,9 @@ impl IndicatorBaseline {
         let [pinned] = matching.as_slice() else {
             return Err(format!("pinned output {output} is not exactly one group"));
         };
-        if pinned.kind != "desktop" || pinned.current != home {
+        if pinned.kind != kind || pinned.current != current {
             return Err(format!(
-                "pinned output is {}:{} not desktop:{home}",
+                "pinned output is {}:{} not {kind}:{current}",
                 pinned.kind, pinned.current
             ));
         }
@@ -336,6 +368,28 @@ pub(super) fn await_baseline(
             Some(record) => {
                 IndicatorBaseline::read(&record, output, displays, home, away).map(Probe::Ready)
             }
+        },
+    )
+}
+
+/// Bounded born-fullscreen baseline: wait only until the newest completed
+/// record is a visible render, then take that newest render exactly as
+/// read. A completed render that contradicts the born detached topology
+/// fails at once, mirroring [`await_baseline`].
+pub(super) fn await_born_baseline(
+    stderr: &Path,
+    output: &str,
+    displays: usize,
+    home: u32,
+    away: u32,
+) -> Result<IndicatorBaseline, String> {
+    wait(
+        "born detached indicator baseline",
+        CONTEXT_WAIT_MS,
+        || match latest_record_since(stderr, 0)? {
+            None | Some(IndicatorRecord::Hidden { .. }) => Ok(Probe::Pending),
+            Some(record) => IndicatorBaseline::read_born(&record, output, displays, home, away)
+                .map(Probe::Ready),
         },
     )
 }
@@ -637,6 +691,65 @@ pub(super) fn live_member_proved(
     home_ordinal: u32,
     member_present: bool,
 ) -> Result<bool, String> {
+    live_member_typed(
+        span,
+        pid,
+        wid,
+        surface,
+        output,
+        LiveWitness::Homed { home, home_ordinal },
+        (home_ordinal, home_ordinal),
+        member_present,
+    )
+}
+
+/// Born live-member context: the same close/report/roster join as
+/// [`live_member_proved`], but the member was never windowed under this
+/// product, so there is no retained logical home: the apply record must
+/// be the exact slotless born shape (no current Desktop, no homed
+/// detached proof) and the render witness after the report is the exact
+/// ordinal-0 `desktop:0` group with both owned Desktops selectable. The
+/// caller brackets this with native topology/member readback and proves
+/// the click dispositions in the measured legs.
+#[allow(clippy::too_many_arguments)] // Exact fixture identity and independent witnesses.
+pub(super) fn born_member_proved(
+    span: &str,
+    pid: u32,
+    wid: u32,
+    surface: u64,
+    output: &str,
+    home_ordinal: u32,
+    away_ordinal: u32,
+    member_present: bool,
+) -> Result<bool, String> {
+    live_member_typed(
+        span,
+        pid,
+        wid,
+        surface,
+        output,
+        LiveWitness::Born,
+        (home_ordinal, away_ordinal),
+        member_present,
+    )
+}
+
+enum LiveWitness<'a> {
+    Homed { home: &'a str, home_ordinal: u32 },
+    Born,
+}
+
+#[allow(clippy::too_many_arguments)] // Exact fixture identity and independent witnesses.
+fn live_member_typed(
+    span: &str,
+    pid: u32,
+    wid: u32,
+    surface: u64,
+    output: &str,
+    witness: LiveWitness<'_>,
+    ordinals: (u32, u32),
+    member_present: bool,
+) -> Result<bool, String> {
     if !member_present {
         return Ok(false);
     }
@@ -723,7 +836,11 @@ pub(super) fn live_member_proved(
     if !roster_proved {
         return Ok(false);
     }
-    if !detached_apply_seen(span, obs, output, surface, home) {
+    let apply_proved = match &witness {
+        LiveWitness::Homed { home, .. } => detached_apply_seen(span, obs, output, surface, home),
+        LiveWitness::Born => born_apply_seen(span, obs, output, surface),
+    };
+    if !apply_proved {
         return Ok(false);
     }
     // The newest completed render is the detached Home phase: the pinned
@@ -739,10 +856,22 @@ pub(super) fn live_member_proved(
     let [pinned] = matching.as_slice() else {
         return Ok(false);
     };
-    Ok(pinned.kind == "detached"
-        && pinned.current == home_ordinal
-        && pinned.visible.contains(&home_ordinal)
-        && pinned.selectable.contains(&home_ordinal))
+    Ok(match &witness {
+        LiveWitness::Homed { home_ordinal, .. } => {
+            pinned.kind == "detached"
+                && pinned.current == *home_ordinal
+                && pinned.visible.contains(home_ordinal)
+                && pinned.selectable.contains(home_ordinal)
+        }
+        LiveWitness::Born => {
+            pinned.kind == "desktop"
+                && pinned.current == 0
+                && pinned.visible.contains(&ordinals.0)
+                && pinned.visible.contains(&ordinals.1)
+                && pinned.selectable.contains(&ordinals.0)
+                && pinned.selectable.contains(&ordinals.1)
+        }
+    })
 }
 
 /// A later observation of the same member proves it is still on the same
@@ -861,6 +990,25 @@ pub(super) fn detached_apply_seen(
             && field_value(line, "detached") == Some(surface.as_str())
             && field_value(line, "proof_sid") == Some(sid.as_str())
             && field_value(line, "proof_home") == Some(home)
+    })
+}
+
+/// Born apply shape: the same observation's apply record for the pinned
+/// output names no current Desktop (`desktop=-`) and no homed detached
+/// proof (`proof=-`), with the detached field either the exact surface
+/// form or the slotless `-/-`. A homed apply (a current Desktop or a
+/// `proof_home`) never satisfies the born shape.
+pub(super) fn born_apply_seen(span: &str, obs: &str, output: &str, sid: u64) -> bool {
+    let surface = format!("{output}/fullscreen-{sid}");
+    complete_lines(span).any(|line| {
+        line.starts_with("tiler-macos dev detached-apply ")
+            && field_value(line, "obs") == Some(obs)
+            && field_value(line, "out") == Some(output)
+            && field_value(line, "current_known") == Some("true")
+            && field_value(line, "desktop") == Some("-")
+            && (field_value(line, "detached") == Some("-/-")
+                || field_value(line, "detached") == Some(surface.as_str()))
+            && field_value(line, "proof") == Some("-")
     })
 }
 

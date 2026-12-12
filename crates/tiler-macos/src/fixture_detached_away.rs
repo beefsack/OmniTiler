@@ -22,6 +22,8 @@
 //! sequencing. Nothing here writes a fullscreen member's window state
 //! outside the product's owned routes.
 
+#[path = "fixture_detached/born.rs"]
+pub(crate) mod born;
 #[path = "fixture_detached/directional_stay.rs"]
 mod directional_stay;
 #[path = "fixture_detached/entry.rs"]
@@ -134,6 +136,125 @@ impl Prepared {
     pub(crate) fn select_chord(&self) -> String {
         format!("select-{}", self.home_ordinal)
     }
+}
+
+/// One staging failure: the sibling stage name plus its error text.
+type StageFailure = (&'static str, String);
+
+/// The placed window pair from `stage_window_pair`: `w0` homed, `w1`
+/// away, and `w1`'s retained AX element.
+struct StagedPair {
+    w0: (String, u32),
+    w1: (String, u32),
+    w1_retained: ffi::AxElement,
+}
+
+/// The proved pre-entry row from `staged_entry_row`.
+struct StagedRow {
+    pre_entry: crate::mc_probe::TopologySnapshot,
+    entry_row: Vec<u64>,
+    home_ordinal: u32,
+    away_ordinal: u32,
+}
+
+/// Place the owned window pair shared by every detached lifetime (homed
+/// roles and the born-fullscreen arm alike): switch to home, spawn `w0`
+/// through the nonce-gated setter, switch to away, spawn `w1`, focus and
+/// retain `w1`, return to home, and prove `w0` foreground. The caller
+/// binds the driver and owns any trailing staging afterward. Errors carry
+/// the sibling stage names so each caller maps them through its own
+/// failure prefix unchanged.
+#[allow(clippy::too_many_arguments)]
+fn stage_window_pair(
+    leg: &mut LiveLeg<LiveLegTransport>,
+    pid: u32,
+    socket: &str,
+    nonce: &str,
+    driver: &FixtureDriver<'_, LiveTransport>,
+    pinned: &JoinedDisplay,
+    other: &JoinedDisplay,
+    pin: &DisplayPin,
+    home: u64,
+    away: u64,
+    other_current: u64,
+) -> Result<StagedPair, StageFailure> {
+    goto_fresh(WaitMode::Forward, pin, home, None).map_err(|e| ("home-goto", e))?;
+    let position = placement_on(pinned, other)
+        .ok_or_else(|| ("w0", "no safe placement on the pinned display".to_owned()))?;
+    let w0 = spawn_join_placed(
+        leg,
+        pid,
+        socket,
+        nonce,
+        "w0",
+        home,
+        position,
+        driver,
+        || placement_fence(pinned, home, other, other_current, &[]),
+    )
+    .map_err(|e| ("w0", e))?;
+    goto_fresh(WaitMode::Forward, pin, away, Some((w0.1, home))).map_err(|e| ("away-goto", e))?;
+    let w1 = spawn_join_placed(
+        leg,
+        pid,
+        socket,
+        nonce,
+        "w1",
+        away,
+        position,
+        driver,
+        || placement_fence(pinned, away, other, other_current, &[(w0.1, home)]),
+    )
+    .map_err(|e| ("w1", e))?;
+    driver
+        .focus(&w1.0, w1.1)
+        .map_err(|(_, error)| ("w1-focus", error))?;
+    crate::fixture_leg::settle_hold(FOCUS_SETTLE_MS).map_err(|(_, error)| ("w1-focus", error))?;
+    let w1_retained = retain_element(pid, w1.1).map_err(|e| ("w1-retain", e))?;
+    goto_fresh(WaitMode::Forward, pin, home, Some((w1.1, away))).map_err(|e| ("home-return", e))?;
+    await_focus(pid, w0.1, true).map_err(|e| ("home-focus", e))?;
+    Ok(StagedPair {
+        w0,
+        w1,
+        w1_retained,
+    })
+}
+
+/// Prove the exact pre-entry row: the pinned display's spaces are the
+/// starting row plus the owned appends `[home, away, ...]` in order, and
+/// return the snapshot with the home/away ordinals. Shared by the homed
+/// roles and the born-fullscreen arm (whose entry row is the
+/// pre-fullscreen ordinary row).
+fn staged_entry_row(
+    pin: &DisplayPin,
+    start_spaces: &[u64],
+    appended: &[u64],
+) -> Result<StagedRow, StageFailure> {
+    let pre_entry = snapshot().map_err(|e| ("pre-entry", e))?;
+    let entry_row = pre_entry
+        .displays
+        .get(pin.row)
+        .ok_or(("pre-entry", "pinned display absent".to_owned()))?
+        .spaces
+        .clone();
+    let mut expected = start_spaces.to_vec();
+    expected.extend_from_slice(appended);
+    if entry_row != expected {
+        return Err((
+            "pre-entry",
+            format!(
+                "owned Desktops are not the exact ordered append {entry_row:?} != {expected:?}"
+            ),
+        ));
+    }
+    let home_ordinal = ordinal(&entry_row, appended[0]).map_err(|e| ("pre-entry", e))?;
+    let away_ordinal = ordinal(&entry_row, appended[1]).map_err(|e| ("pre-entry", e))?;
+    Ok(StagedRow {
+        pre_entry,
+        entry_row,
+        home_ordinal,
+        away_ordinal,
+    })
 }
 
 /// Stage the exact controller lifetime for `role`: join two displays, prove
@@ -289,7 +410,6 @@ pub(crate) fn prepare(
             other_baseline,
         });
     }
-    goto_fresh(WaitMode::Forward, &pin, home, None).map_err(|e| fail("home-goto", e))?;
     // The placement fence's untouched-display current is the starting current
     // for the main role, and the staged source for the non-main role.
     let other_current = match &staged {
@@ -308,48 +428,31 @@ pub(crate) fn prepare(
         .map_err(|(_, error)| fail("driver", error))?;
     let driver = FixtureDriver::bind(&LiveTransport, announcement, nonce, signer, admission)
         .map_err(|e| fail("driver", e.1))?;
-    let position = placement_on(pinned, other)
-        .ok_or_else(|| fail("w0", "no safe placement on the pinned display".to_owned()))?;
-    let w0 = spawn_join_placed(
+    let StagedPair {
+        w0,
+        w1,
+        w1_retained,
+    } = stage_window_pair(
         leg,
         pid,
         socket,
         nonce,
-        "w0",
+        &driver,
+        pinned,
+        other,
+        &pin,
         home,
-        position,
-        &driver,
-        || placement_fence(pinned, home, other, other_current, &[]),
-    )
-    .map_err(|e| fail("w0", e))?;
-    goto_fresh(WaitMode::Forward, &pin, away, Some((w0.1, home)))
-        .map_err(|e| fail("away-goto", e))?;
-    let w1 = spawn_join_placed(
-        leg,
-        pid,
-        socket,
-        nonce,
-        "w1",
         away,
-        position,
-        &driver,
-        || placement_fence(pinned, away, other, other_current, &[(w0.1, home)]),
+        other_current,
     )
-    .map_err(|e| fail("w1", e))?;
-    driver
-        .focus(&w1.0, w1.1)
-        .map_err(|(_, error)| fail("w1-focus", error))?;
-    crate::fixture_leg::settle_hold(FOCUS_SETTLE_MS)
-        .map_err(|(_, error)| fail("w1-focus", error))?;
-    let w1_retained = retain_element(pid, w1.1).map_err(|e| fail("w1-retain", e))?;
-    goto_fresh(WaitMode::Forward, &pin, home, Some((w1.1, away)))
-        .map_err(|e| fail("home-return", e))?;
-    await_focus(pid, w0.1, true).map_err(|e| fail("home-focus", e))?;
+    .map_err(|(stage, error)| fail(stage, error))?;
     let mut trailing_windows = None;
     if let Some(staged) = &staged {
         // Pinned-display reuse window first, then the main display's reuse
         // window; both prove the joined currents before the nonce-gated
         // frame write.
+        let position = placement_on(pinned, other)
+            .ok_or_else(|| fail("w3", "no safe placement on the pinned display".to_owned()))?;
         let w3 = spawn_join_placed(
             leg,
             pid,
@@ -401,28 +504,17 @@ pub(crate) fn prepare(
         await_focus(pid, w0.1, false).map_err(|e| fail("w0-focus", e))?;
         trailing_windows = Some((w2, w3));
     }
-    let pre_entry = snap("pre-entry")?;
-    let entry_row = pre_entry
-        .displays
-        .get(pin.row)
-        .ok_or_else(|| fail("pre-entry", "pinned display absent".to_owned()))?
-        .spaces
-        .clone();
-    let mut expected = start_row.spaces.clone();
-    expected.extend([home, away]);
-    if let Some(staged) = &staged {
-        expected.push(staged.pin_target);
-    }
-    if entry_row != expected {
-        return Err(fail(
-            "pre-entry",
-            format!(
-                "owned Desktops are not the exact ordered append {entry_row:?} != {expected:?}"
-            ),
-        ));
-    }
-    let home_ordinal = ordinal(&entry_row, home).map_err(|e| fail("pre-entry", e))?;
-    let away_ordinal = ordinal(&entry_row, away).map_err(|e| fail("pre-entry", e))?;
+    let appended: Vec<u64> = match &staged {
+        Some(staged) => vec![home, away, staged.pin_target],
+        None => vec![home, away],
+    };
+    let StagedRow {
+        pre_entry,
+        entry_row,
+        home_ordinal,
+        away_ordinal,
+    } = staged_entry_row(&pin, &start_row.spaces, &appended)
+        .map_err(|(stage, error)| fail(stage, error))?;
     let retained = retain_element(pid, w0.1).map_err(|e| fail("retain", e))?;
     if read_member(&retained)
         .map_err(|e| fail("retain", e))?
@@ -561,6 +653,7 @@ pub(crate) fn run(
             phases: &mut phases,
             modifier,
             sid: proof.surface,
+            detached_witness: ("detached", setup.home_ordinal),
             entry_bounds: proof.entry_bounds,
             indicator: &proof.indicator,
             output: &proof.output,

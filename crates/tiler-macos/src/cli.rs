@@ -724,6 +724,11 @@ pub fn help_text() -> String {
               \x20 \x20 cases and trailing Desktop reuse on both displays;\n\
               \x20 \x20 use --chord detached-focus-stay alone under Authentic\n\
               \x20 \x20 for main-display Up/Down retention without a vertical neighbor;\n\
+              \x20 \x20 use --chord detached-born-fullscreen alone under Authentic\n\
+              \x20 \x20 on one display for a member that is native fullscreen\n\
+              \x20 \x20 before the product starts, selected by your own prompted\n\
+              \x20 \x20 left-clicks on its indicator segments (no pointer input\n\
+              \x20 \x20 is synthesized; needs --seconds 120);\n\
               \x20 \x20 use socket-burst alone for two-display fixture churn with no tap,\n\
               \x20 \x20 frame-burst alone for guarded directional move chords, or\n\
               \x20 \x20 focus-burst alone for guarded directional focus with one\n\
@@ -2378,6 +2383,7 @@ pub fn parse_args(argv: &[String]) -> Result<CliRequest, String> {
                     chord.as_str(),
                     crate::fixture_leg::DETACHED_FULLSCREEN_CHORD
                         | crate::fixture_leg::DETACHED_FOCUS_STAY_CHORD
+                        | crate::fixture_leg::DETACHED_BORN_FULLSCREEN_CHORD
                 ) && crate::fixture_leg::burst_mode(chord).is_none()
                     && crate::live_leg::required_scope(chord).is_none()
                 {

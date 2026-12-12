@@ -120,10 +120,10 @@ pub(crate) fn prepare(
 
 impl Placement {
     fn check(&self) -> Result<(), String> {
-        joined_fence(&self.displays[0], self.spaces[0].sid)?;
+        joined_fence(&self.displays[0], self.spaces[0].sid, 2)?;
         match self.non_main_current {
-            Some(current) => joined_fence(&self.displays[1], current),
-            None => joined_fence(&self.displays[1], self.spaces[1].sid),
+            Some(current) => joined_fence(&self.displays[1], current, 2),
+            None => joined_fence(&self.displays[1], self.spaces[1].sid, 2),
         }
     }
 

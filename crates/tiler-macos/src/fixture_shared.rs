@@ -663,6 +663,66 @@ pub(crate) fn join_two_displays(
     Ok(JoinedDisplays { main, non_main })
 }
 
+/// Join exactly one display — the CG main — to its SLS row for the
+/// born-fullscreen arm: one NSScreen, one SLS row, a non-zero CG id equal
+/// to main, a public UUID, finite converted bounds with Desktops, and an
+/// exact UUID-to-row join. Never positional.
+pub(crate) fn join_one_display(
+    rows: &[ffi::SlsDisplayRow],
+    screens: &[ffi::NsDisplay],
+    main_cg_id: u32,
+) -> Result<JoinedDisplay, String> {
+    if rows.len() != 1 {
+        return Err(format!(
+            "born-detached needs exactly one SLS Space row (read {})",
+            rows.len()
+        ));
+    }
+    if screens.len() != 1 {
+        return Err(format!(
+            "born-detached needs exactly one NSScreen (read {})",
+            screens.len()
+        ));
+    }
+    if main_cg_id == 0 {
+        return Err("the CG main display id is unreadable".to_owned());
+    }
+    let geometry = crate::topology::join_displays(screens);
+    let [display] = geometry.as_slice() else {
+        return Err("single-display geometry unreadable".to_owned());
+    };
+    if display.cg_id == 0 || display.cg_id != main_cg_id {
+        return Err("the sole display is not the CG main display".to_owned());
+    }
+    let uuid = display
+        .uuid
+        .clone()
+        .ok_or("a native display UUID is unreadable")?;
+    let bounds = display
+        .cg_bounds
+        .ok_or("the sole display has no converted CG bounds")?;
+    if !(bounds.w.is_finite()
+        && bounds.h.is_finite()
+        && bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.w > 0.0
+        && bounds.h > 0.0)
+    {
+        return Err("the sole display has degenerate CG bounds".to_owned());
+    }
+    let row = crate::topology::unique_row_for_display(rows, &uuid)?;
+    if rows[row].spaces.is_empty() {
+        return Err("the joined SLS row has no Desktops".to_owned());
+    }
+    Ok(JoinedDisplay {
+        row,
+        cg_id: display.cg_id,
+        uuid,
+        bounds,
+        scale: display.scale,
+    })
+}
+
 /// Scale-safe placement from the historical targeted Dock swipe fixture: winit
 /// converts runtime positions with the window's current scale, so the
 /// integer origin must fit inside the display under BOTH joined scales with
@@ -703,18 +763,29 @@ pub(crate) fn placement_on(target: &JoinedDisplay, other: &JoinedDisplay) -> Opt
 /// Prove a display is still the exact joined display with the requested
 /// current Desktop and its joined row still holds it. Geometry (CG bounds
 /// and scale) is re-read at every fence so a re-arrangement refuses.
-pub(crate) fn joined_fence(display: &JoinedDisplay, current: u64) -> Result<(), String> {
+pub(crate) fn joined_fence(
+    display: &JoinedDisplay,
+    current: u64,
+    expected_displays: usize,
+) -> Result<(), String> {
     let fresh = crate::ffi::ns_display_snapshot()?;
     let geometry = crate::topology::join_displays(&fresh);
-    let [a, b] = geometry.as_slice() else {
-        return Err("display count changed during the two-display fixture".to_owned());
+    // Count is explicit by identity: the caller names the expected
+    // display count (1 for the single-display arm, 2 otherwise) and any
+    // drift refuses — the display is then found uniquely by CG id.
+    if geometry.len() != expected_displays {
+        return Err(format!(
+            "display count changed during the fixture (read {}, want {expected_displays})",
+            geometry.len()
+        ));
+    }
+    let mut matches = geometry.iter().filter(|g| g.cg_id == display.cg_id);
+    let joined = match (matches.next(), matches.next()) {
+        (Some(joined), None) => joined,
+        _ => {
+            return Err(format!("display {} is not uniquely present", display.cg_id));
+        }
     };
-    let joined = a
-        .cg_id
-        .eq(&display.cg_id)
-        .then_some(a)
-        .or_else(|| b.cg_id.eq(&display.cg_id).then_some(b))
-        .ok_or_else(|| format!("display {} disappeared", display.cg_id))?;
     if joined.uuid.as_deref() != Some(display.uuid.as_str())
         || joined.cg_bounds != Some(display.bounds)
         || joined.scale != display.scale
@@ -745,8 +816,22 @@ pub(crate) fn placement_fence(
     other_current: u64,
     members: &[(u32, u64)],
 ) -> Result<(), String> {
-    joined_fence(target, target_current)?;
-    joined_fence(other, other_current)?;
+    // One physical display joined as both sides (born arm): fence it once
+    // against the target current; the "other" expectation is the target's
+    // own current, never a distinct starting Desktop.
+    if other.cg_id == target.cg_id {
+        if other.uuid != target.uuid
+            || other.row != target.row
+            || other.bounds != target.bounds
+            || other.scale != target.scale
+        {
+            return Err("single-display fence identity mismatch".to_owned());
+        }
+        joined_fence(target, target_current, 1)?;
+    } else {
+        joined_fence(target, target_current, 2)?;
+        joined_fence(other, other_current, 2)?;
+    }
     for (wid, sid) in members {
         if crate::ffi::sls_spaces_for_window(*wid)
             .map_err(|e| e.to_string())?

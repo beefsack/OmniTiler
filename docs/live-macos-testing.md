@@ -398,6 +398,57 @@ neither a receipt nor a residue.
 The wrapper's exit status alone does not establish acceptance. Do not reuse
 the former detached chord names or combine this one with other chords.
 
+### Unhomed detached fullscreen pager (D3.1)
+
+A signed single-display fixture leg, based on `7807395`, put an owned
+member in a new native fullscreen Space before launching the fixture-scoped
+product. The product and fixture used their persistent, leaf-pinned
+development signing identity and LaunchServices bundle identities
+(`io.github.omnitiler.macos.probe` and `io.github.omnitiler.live-fixture`).
+Native reads proved the fullscreen Space was current, its type was
+Fullscreen, and the same fixture member was the exact AX-focused window
+with singleton membership. The first complete pager render showed one
+selectable, current detached slot alongside five numbered Desktops.
+
+The AX mirror-menu trial stopped before opening the menu: the exact
+product AX application's `AXExtrasMenuBar` returned `kAXErrorNoValue`.
+The product recorded zero indicator clicks and zero input dispatches.
+Neither that refusal nor the prior system-hosted pointer-hit refusal
+proves Redundant, Away, or Return. It does not establish that the
+mirror-menu row is absent or that product selection is broken.
+
+The complete startup-through-shutdown audit (9,420 bytes) found zero
+setter records for the member. Shutdown was clean with zero failed
+workers. The controller retired the fullscreen Space, removed both owned
+Desktops, reaped the product, fixture and awake companion, and restored
+Desktop 1 and the exact starting Space order. The failed measurement
+receipt was retained until the restoration evidence and stopping cause
+were preserved.
+
+For the remaining user-run check, start on Desktop 1 with one active
+display and room for two owned Desktops. Build both bundles with the same
+persistent development identity. Verify the product's AX trust with
+`mise exec -- just preflight-app` and pass the entire designated
+requirement from `mise exec -- just fixture-verify`:
+
+```sh
+mise exec -- just launch -- --timeout 300 --stream -- fixture-leg --chord detached-born-fullscreen --preset authentic --seconds 120 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
+```
+
+The controller stages native fullscreen before starting the fixture-only
+product with the indicator set to All. At each streamed prompt, physically
+left-click once: the current fullscreen glyph, the prompted owned Desktop
+number, then the same fullscreen glyph. Reveal the menu bar with the
+pointer if needed. Do not use a chord, right-click, or open the mirror
+menu. Each prompt allows 15 seconds for one click.
+
+Require a successful report for all three legs: Redundant with zero native
+dispatch, exact native Desktop arrival, and Return to the same fullscreen
+Space and exact member. Require the whole-run three-click witness, zero
+member setter calls through clean shutdown, fullscreen Space retirement,
+and clean teardown with Desktop 1 current and no retained receipt. This
+physical procedure has not yet been run.
+
 ### Fullscreen directional stay regression
 
 Use `fixture-leg --chord detached-focus-stay` by itself under Authentic.

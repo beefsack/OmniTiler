@@ -923,7 +923,11 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
     ]))
     .unwrap();
     // Detached arms are not fixture-post vocabulary entries.
-    for chord in ["detached-fullscreen", "detached-focus-stay"] {
+    for chord in [
+        "detached-fullscreen",
+        "detached-focus-stay",
+        "detached-born-fullscreen",
+    ] {
         let detached = parse_args(&argv(&[
             "fixture-leg",
             "--chord",

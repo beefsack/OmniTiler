@@ -37,12 +37,26 @@ pub(super) struct MeasureRun<'a, 'd> {
     pub(super) phases: &'a mut Phases,
     pub(super) modifier: ProbeModifier,
     pub(super) sid: u64,
+    /// The pinned output's render witness while the surface is current:
+    /// homed arms paint `detached:<home_ordinal>`; the slotless born arm
+    /// paints the exact ordinal-0 `desktop:0`.
+    pub(super) detached_witness: (&'static str, u32),
     pub(super) entry_bounds: ffi::CgBounds,
     pub(super) indicator: &'a IndicatorBaseline,
     pub(super) output: &'a str,
 }
 
-pub(super) fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Value, String> {
+/// One measured leg with its selection press supplied by the caller: the
+/// homed arm posts a fixture chord through the driver; the born arm
+/// waits for the operator's prompted physical click. Every fence, segment
+/// oracle, indicator phase, and AX/CG readback after the press is this
+/// one code path. The press may return evidence recorded verbatim under
+/// `press`.
+pub(super) fn measure_leg_with(
+    run: &mut MeasureRun<'_, '_>,
+    leg: &Leg,
+    press: &mut dyn FnMut(&Leg) -> Result<Option<Value>, String>,
+) -> Result<Value, String> {
     let expect = Expect::new(run.setup, run.pid, run.sid, leg.source, leg.target);
     run.phases.mark(&format!("{}-start", leg.kind.name()))?;
     check_topology(run.setup, &snapshot()?, leg.source, Some(run.sid))?;
@@ -87,16 +101,14 @@ pub(super) fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Val
     }
     if leg.kind != LegKind::Return && cg_bounds(run.setup.w0.1)? != run.entry_bounds {
         return Err(format!(
-            "{}: fullscreen bounds changed before the post",
+            "{}: fullscreen bounds changed before the press",
             leg.kind.name()
         ));
     }
     *run.offset = complete_len(&read_stderr(run.stderr)?);
     let leg_start = *run.offset;
     check_interrupted()?;
-    run.driver
-        .post(leg.caller, leg.wid, &leg.chord, run.modifier)
-        .map_err(|(_, error)| format!("{} post refused: {error}", leg.kind.name()))?;
+    let press_evidence = press(leg)?;
     let (dispatches, segment) =
         await_segment(run.stderr, run.offset, Segment::Detached(leg.kind, &expect))?;
     check_topology(run.setup, &snapshot()?, leg.target, Some(run.sid))?;
@@ -116,9 +128,12 @@ pub(super) fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Val
             // record still wins because only the newest is consulted.
             let record = latest_record_since(run.stderr, run.audit_start)?
                 .ok_or_else(|| "redundant leg has no completed indicator record".to_owned())?;
-            let groups =
-                run.indicator
-                    .phase(&record, run.output, "detached", run.setup.home_ordinal)?;
+            let groups = run.indicator.phase(
+                &record,
+                run.output,
+                run.detached_witness.0,
+                run.detached_witness.1,
+            )?;
             Some(groups_json(&groups))
         }
         LegKind::Away => Some(groups_json(&await_phase(
@@ -136,14 +151,14 @@ pub(super) fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Val
             leg_start,
             run.indicator,
             run.output,
-            "detached",
-            run.setup.home_ordinal,
+            run.detached_witness.0,
+            run.detached_witness.1,
         )?)),
     };
     check_topology(run.setup, &snapshot()?, leg.target, Some(run.sid))?;
     if cg_bounds(run.setup.w0.1)? != run.entry_bounds {
         return Err(format!(
-            "{}: fullscreen bounds changed after the post",
+            "{}: fullscreen bounds changed after the press",
             leg.kind.name()
         ));
     }
@@ -204,9 +219,11 @@ pub(super) fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Val
         return Err(format!("{}: bounds moved after AX reads", leg.kind.name()));
     }
     run.phases.mark(&format!("{}-end", leg.kind.name()))?;
-    Ok(
-        json!({"leg": leg.kind.name(), "chord": leg.chord, "dispatch": dispatches, "segment_bytes": segment.len(), "ax": ax, "indicator": indicator}),
-    )
+    let mut evidence = json!({"leg": leg.kind.name(), "chord": leg.chord, "dispatch": dispatches, "segment_bytes": segment.len(), "ax": ax, "indicator": indicator});
+    if let Some(press) = press_evidence {
+        evidence["press"] = press;
+    }
+    Ok(evidence)
 }
 
 /// The exact three selection legs every display role proves, in order:
@@ -214,9 +231,30 @@ pub(super) fn measure_leg(run: &mut MeasureRun<'_, '_>, leg: &Leg) -> Result<Val
 /// sibling. The only role-independent ordering decision in the arm.
 pub(super) fn measure_legs(run: &mut MeasureRun<'_, '_>, report: &mut Value) -> Result<(), String> {
     let setup = run.setup;
-    let sid = run.sid;
+    let driver = run.driver;
+    let modifier = run.modifier;
     let home_chord = format!("select-{}", setup.home_ordinal);
     let away_chord = format!("select-{}", setup.away_ordinal);
+    measure_legs_with(run, report, home_chord, away_chord, &mut |leg| {
+        driver
+            .post(leg.caller, leg.wid, &leg.chord, modifier)
+            .map_err(|(_, error)| format!("{} post refused: {error}", leg.kind.name()))?;
+        Ok(None)
+    })
+}
+
+/// The exact three selection legs with caller-supplied chord labels and
+/// press (see [`measure_leg_with`]); each completed leg is persisted into
+/// the report before the next leg's press.
+pub(super) fn measure_legs_with(
+    run: &mut MeasureRun<'_, '_>,
+    report: &mut Value,
+    home_chord: String,
+    away_chord: String,
+    press: &mut dyn FnMut(&Leg) -> Result<Option<Value>, String>,
+) -> Result<(), String> {
+    let setup = run.setup;
+    let sid = run.sid;
     let mut measured = Vec::with_capacity(3);
     for leg in [
         Leg {
@@ -244,7 +282,7 @@ pub(super) fn measure_legs(run: &mut MeasureRun<'_, '_>, report: &mut Value) -> 
             target: sid,
         },
     ] {
-        let value = measure_leg(run, &leg)?;
+        let value = measure_leg_with(run, &leg, press)?;
         // Persist the completed leg before the next leg's product effect so
         // a later failure keeps every earlier proof in the report.
         let evidence = value["indicator"].clone();

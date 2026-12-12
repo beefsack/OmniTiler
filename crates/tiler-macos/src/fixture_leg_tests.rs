@@ -574,6 +574,35 @@ fn detached_fullscreen_refuses_mixed_chords_and_incompatible_options() {
 }
 
 #[test]
+fn born_fullscreen_refuses_mixed_chords_and_incompatible_options() {
+    let chord = DETACHED_BORN_FULLSCREEN_CHORD;
+    // Compatible (the test_opts default) refuses before any effect.
+    let incompatible = run_fixture_leg(test_opts(vec![chord])).unwrap_err();
+    assert_eq!(incompatible.0, 2);
+    assert!(
+        incompatible.1.contains("--preset authentic"),
+        "{incompatible:?}"
+    );
+    // The born chord must run alone even under Authentic.
+    let mut mixed = test_opts(vec![chord, "focus-h"]);
+    mixed.preset = InputPreset::Authentic;
+    let only = run_fixture_leg(mixed).unwrap_err();
+    assert_eq!(only.0, 2);
+    assert!(only.1.contains("only --chord"), "{only:?}");
+    // Hover/corrupt/focus-follows-cursor refuse under Authentic too.
+    for arm in ["hover", "corrupt", "ffc"] {
+        let mut opts = test_opts(vec![chord]);
+        opts.preset = InputPreset::Authentic;
+        match arm {
+            "hover" => opts.hover_probe = true,
+            "corrupt" => opts.corrupt_intent_store = true,
+            _ => opts.focus_follows_cursor = true,
+        }
+        assert_eq!(run_fixture_leg(opts).unwrap_err().0, 2, "{arm}");
+    }
+}
+
+#[test]
 fn detached_fullscreen_runs_both_roles_in_order_and_stops_on_first_failure() {
     use DetachedDisplayRole::{Main, NonMain};
     use serde_json::{Value, json};

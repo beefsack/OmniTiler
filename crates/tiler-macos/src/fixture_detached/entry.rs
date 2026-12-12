@@ -111,6 +111,80 @@ pub(super) fn await_context(
     })
 }
 
+/// Born entry context: the member was fullscreen before this product
+/// started, so there is no retained windowed home to ground the legacy
+/// context. The born proof is the live-member join in its slotless shape
+/// ([`born_member_proved`]: newest complete foreground report, close-path
+/// join, complete roster, exact born apply shape, ordinal-0 render
+/// witness) taken in the same poll as the fixture's own native
+/// topology/member readback. The caller separately proves each click and
+/// its disposition.
+pub(super) fn await_born_context(
+    path: &Path,
+    pid: u32,
+    setup: &Prepared,
+    surface: u64,
+) -> Result<(), String> {
+    let output = crate::topology::output_key(setup.pin.cg_id);
+    wait("born entry context", CONTEXT_WAIT_MS, || {
+        let raw = read_stderr(path)?;
+        let present = match live_member_present(setup, pid, surface) {
+            Ok(present) => present,
+            Err(error) => return Ok(Probe::Transient(error)),
+        };
+        if !present {
+            return Ok(Probe::Pending);
+        }
+        Ok(
+            if born_member_proved(
+                &raw,
+                pid,
+                setup.w0.1,
+                surface,
+                &output,
+                setup.home_ordinal,
+                setup.away_ordinal,
+                true,
+            )? {
+                Probe::Ready(())
+            } else {
+                Probe::Pending
+            },
+        )
+    })
+}
+
+/// The retained-member entry readback shared by the homed entry and the
+/// born entry: wait for the exact fullscreen member, take its AX row and
+/// CG bounds bracketed by native topology, bracket focus, and write the
+/// entry report fields. Returns the proved entry bounds.
+pub(super) fn entry_readback(
+    setup: &Prepared,
+    pid: u32,
+    surface: u64,
+    report: &mut Value,
+) -> Result<ffi::CgBounds, String> {
+    let member = wait("retained fullscreen", ENTRY_WAIT_MS, || {
+        match read_member(&setup.retained) {
+            Ok(member) => Ok(if member.fullscreen && member.valid() {
+                Probe::Ready(member)
+            } else {
+                Probe::Pending
+            }),
+            Err(error) => Ok(Probe::Transient(error)),
+        }
+    })?;
+    let (entry_ax, proxy) = entry_member(&member, &read_rows(pid, &[])?, setup.w0.1)?;
+    let entry_bounds = cg_bounds(setup.w0.1)?;
+    check_topology(setup, &snapshot()?, surface, Some(surface))?;
+    if cg_bounds(setup.w0.1)? != entry_bounds {
+        return Err("entry: fullscreen bounds moved after AX reads".to_owned());
+    }
+    report["entry_focus"] = bracket_focus(setup, pid, setup.w0.1, surface, Some(surface), false)?;
+    report["entry"] = json!({"surface": surface, "ax": entry_ax, "proxy_ignored": proxy, "cg_bounds": entry_bounds});
+    Ok(entry_bounds)
+}
+
 pub(super) fn await_entry(
     leg: &mut LiveLeg<LiveLegTransport>,
     pid: u32,
@@ -162,6 +236,63 @@ pub(super) fn await_entry(
         row_order(&row.spaces, &setup.entry_row, Some(*sid))?;
         leg.note_fixture_fullscreen(*sid);
         Ok(Probe::Ready(*sid))
+    })
+}
+
+/// Born entry proof: readiness, the ordinal-0 baseline, shared member
+/// readback, and born live-member context. The surface needs no request
+/// or staging here — it was native before the product
+/// started — and no windowed-home foreground gate exists to wait for.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn measure_born(
+    pid: u32,
+    setup: &Prepared,
+    stderr: &Path,
+    preset: InputPreset,
+    modifier: ProbeModifier,
+    phases: &mut Phases,
+    report: &mut Value,
+    surface: u64,
+) -> Result<EntryProof, String> {
+    report["readiness"] = await_ready(
+        stderr,
+        preset.as_str(),
+        modifier.as_str(),
+        setup.home_ordinal,
+        setup.away_ordinal,
+    )?;
+    report["readiness_verified"] = json!(true);
+    phases.mark("product-ready")?;
+    check_topology(setup, &snapshot()?, surface, Some(surface))?;
+    let output = crate::topology::output_key(setup.pin.cg_id);
+    let indicator =
+        await_born_baseline(stderr, &output, 1, setup.home_ordinal, setup.away_ordinal)?;
+    check_topology(setup, &snapshot()?, surface, Some(surface))?;
+    report["indicator"] = json!({"output": output, "baseline": groups_json(&indicator.groups)});
+    let entry_bounds = entry_readback(setup, pid, surface, report)?;
+    phases.mark("born-entry")?;
+    await_born_context(stderr, pid, setup, surface)?;
+    report["entry_context"] = json!({
+        "branch": "born-live-member",
+        "witness": "desktop:0",
+        "sid_binding": "same-poll native live_member_present",
+    });
+    phases.mark("product-context")?;
+    check_topology(setup, &snapshot()?, surface, Some(surface))?;
+    let entry_groups = indicator.phase(
+        &latest_record_since(stderr, 0)?
+            .ok_or_else(|| "born entry has no completed indicator record".to_owned())?,
+        &output,
+        "desktop",
+        0,
+    )?;
+    check_topology(setup, &snapshot()?, surface, Some(surface))?;
+    report["indicator"]["entry"] = groups_json(&entry_groups);
+    Ok(EntryProof {
+        surface,
+        entry_bounds,
+        indicator,
+        output,
     })
 }
 
@@ -259,24 +390,7 @@ pub(super) fn measure(
     .map_err(|error| format!("detached registration publish refused ({error})"))?;
     phases.mark("registration")?;
     check_topology(setup, &snapshot()?, surface, Some(surface))?;
-    let member = wait("retained fullscreen", ENTRY_WAIT_MS, || {
-        match read_member(&setup.retained) {
-            Ok(member) => Ok(if member.fullscreen && member.valid() {
-                Probe::Ready(member)
-            } else {
-                Probe::Pending
-            }),
-            Err(error) => Ok(Probe::Transient(error)),
-        }
-    })?;
-    let (entry_ax, proxy) = entry_member(&member, &read_rows(pid, &[])?, setup.w0.1)?;
-    let entry_bounds = cg_bounds(setup.w0.1)?;
-    check_topology(setup, &snapshot()?, surface, Some(surface))?;
-    if cg_bounds(setup.w0.1)? != entry_bounds {
-        return Err("entry: fullscreen bounds moved after AX reads".to_owned());
-    }
-    report["entry_focus"] = bracket_focus(setup, pid, setup.w0.1, surface, Some(surface), false)?;
-    report["entry"] = json!({"surface": surface, "ax": entry_ax, "proxy_ignored": proxy, "cg_bounds": entry_bounds});
+    let entry_bounds = entry_readback(setup, pid, surface, report)?;
     // Wait for exact product evidence for this member and surface,
     // either retained absence or a complete live foreground observation.
     let entry_context = await_context(stderr, audit_start, pid, setup, surface)?;

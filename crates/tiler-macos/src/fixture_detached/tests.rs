@@ -1095,6 +1095,50 @@ fn rendered_of(rows: &[crate::workspace_indicator::IndicatorRow]) -> Vec<crate::
 }
 
 #[test]
+fn born_baseline_is_exact_ordinal_zero_witness() {
+    // Slotless born row: the render witness is desktop:0 with the
+    // ordinal-0 segment in both lists, never detached:<home>.
+    let born_groups = "macos-display-1:desktop:0:0,1,2,3,4:0,1,2,3,4";
+    let baseline = IndicatorBaseline::read_born(
+        &parsed(&indicator_line(&two_output_groups(born_groups))),
+        "macos-display-1",
+        2,
+        2,
+        4,
+    )
+    .unwrap();
+    // The homed witness refuses as a born baseline.
+    assert!(
+        IndicatorBaseline::read_born(
+            &parsed(&indicator_line(&two_output_groups(
+                "macos-display-1:detached:2:0,1,2,3,4:0,1,2,3,4",
+            ))),
+            "macos-display-1",
+            2,
+            2,
+            4,
+        )
+        .is_err()
+    );
+    let record = parsed(&indicator_line(&two_output_groups(born_groups)));
+    baseline
+        .phase(&record, "macos-display-1", "desktop", 0)
+        .unwrap();
+    assert!(
+        baseline
+            .phase(&record, "macos-display-1", "detached", 2)
+            .is_err()
+    );
+    // detached:0 stays unparseable.
+    assert!(
+        indicator_record(&indicator_line(&two_output_groups(
+            "macos-display-1:detached:0:0,1,2,3,4:0,1,2,3,4",
+        )))
+        .is_err()
+    );
+}
+
+#[test]
 fn indicator_oracle_replays_baseline_entry_away_and_return() {
     let baseline = IndicatorBaseline::read(
         &parsed(&indicator_line(&two_output_groups(
