@@ -16,8 +16,9 @@
 //!   sequence, point, and owner), and no new sample is taken until the
 //!   engine acks that sequence. While sampling the live thread parks 250 ms
 //!   between ticks and never blocks beyond the bounded AX call; while
-//!   focus-follows is off or a focused fullscreen game is paused it reads
-//!   only the two gate atomics and idles without touching any host state.
+//!   focus-follows is off or a focused fullscreen game is paused it parks
+//!   indefinitely on the gate condvar without touching any host state, and
+//!   the serving edge (or stop) wakes it promptly.
 //!
 //! The decision state machine is separated from the live thread so unit
 //! tests drive it with fake position/hit/post closures (no live AX, no
@@ -25,7 +26,9 @@
 
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(any(target_os = "macos", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
 #[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
@@ -33,13 +36,6 @@ use std::time::Duration;
 /// the first tick, on movement, on the hit refresh, or as a pending retry.
 #[cfg(any(target_os = "macos", test))]
 const TICK: Duration = Duration::from_millis(250);
-
-/// Idle park while `focusFollowsCursor` is off. With sampling disabled the
-/// loop has no host work to do, so it idles well below the tick cadence
-/// instead of waking 4x/s; the engine's republished setting is picked up on
-/// the next idle wake.
-#[cfg(any(target_os = "macos", test))]
-const IDLE_PARK: Duration = Duration::from_secs(1);
 
 /// Hit-refresh interval while the pointer rests: the hit is re-read at
 /// least this often so a window moving (or appearing) under a still
@@ -55,29 +51,99 @@ const CURSOR_LIMIT: f64 = 32768.0;
 /// Adapter-shared core cursor state: the effective core
 /// `focusFollowsCursor` setting plus the focused-fullscreen game pause,
 /// published by the engine thread whenever it finishes a job (and once
-/// after the initial settings exchange) and read lock-free by the observer.
-/// Two atomics; never a timer, never an extra thread.
+/// after the initial settings exchange) and read by the observer. One
+/// mutex + one condvar; never a timer, never an extra thread. [`publish`]
+/// notifies only when serving (`focusFollowsCursor && !game_paused`)
+/// flips, so steady republication wakes nobody: a non-serving observer
+/// stays parked indefinitely until the resume edge or stop, and a serving
+/// observer keeps its plain tick unless that same edge (either way) or
+/// stop ends the tick early. Every wait rechecks its predicate under the
+/// mutex, so a publish or stop that lands before the wait (or before the
+/// observer thread starts) is seen by the predicate check and never lost.
 #[derive(Debug, Default)]
 pub(crate) struct CoreCursorGate {
-    focus_follows_cursor: AtomicBool,
-    game_paused: AtomicBool,
+    inner: Mutex<GateInner>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct GateInner {
+    focus_follows_cursor: bool,
+    game_paused: bool,
+}
+
+impl GateInner {
+    /// True only when the observer may sample as far as the core gate is
+    /// concerned (host suspension is a separate, tick-paced check).
+    fn serving(&self) -> bool {
+        self.focus_follows_cursor && !self.game_paused
+    }
+}
+
+fn lock_gate<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 impl CoreCursorGate {
-    /// Publish the latest core values (engine thread only).
+    /// Publish the latest core values (engine thread only). Notifies a
+    /// parked observer only on a serving edge.
     pub(crate) fn publish(&self, focus_follows_cursor: bool, game_paused: bool) {
-        self.focus_follows_cursor
-            .store(focus_follows_cursor, Ordering::Relaxed);
-        self.game_paused.store(game_paused, Ordering::Relaxed);
+        let mut inner = lock_gate(&self.inner);
+        let was_serving = inner.serving();
+        inner.focus_follows_cursor = focus_follows_cursor;
+        inner.game_paused = game_paused;
+        if inner.serving() != was_serving {
+            self.changed.notify_all();
+        }
     }
 
     /// Read `(focus_follows_cursor, game_paused)` (observer thread).
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn read(&self) -> (bool, bool) {
-        (
-            self.focus_follows_cursor.load(Ordering::Relaxed),
-            self.game_paused.load(Ordering::Relaxed),
-        )
+        let inner = lock_gate(&self.inner);
+        (inner.focus_follows_cursor, inner.game_paused)
+    }
+
+    /// Wake any current waiter (observer stop). Taking the mutex before
+    /// notifying closes the race with a waiter still deciding to park:
+    /// either the waiter is already waiting (the mutex is free and the
+    /// notify reaches it) or it has not checked its stop predicate yet
+    /// (it then sees stop set and never waits).
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn wake(&self) {
+        let _inner = lock_gate(&self.inner);
+        self.changed.notify_all();
+    }
+
+    /// Park indefinitely while not serving, until a publish flips serving
+    /// or `stop` is set (the caller wakes this waiter via [`wake`] after
+    /// setting stop). Returns at once when already serving or stopped, so
+    /// a transition that landed before this call is never missed.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn park_until_serving(&self, stop: &AtomicBool) {
+        let mut inner = lock_gate(&self.inner);
+        while !inner.serving() && !stop.load(Ordering::SeqCst) {
+            inner = self
+                .changed
+                .wait(inner)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
+    /// Park for one tick while serving, returning early when serving
+    /// flips (either way) or `stop` is set. Returns at once when already
+    /// non-serving or stopped, so a transition that landed before this
+    /// call is picked up by the caller's next cycle instead of sleeping
+    /// through a stale tick.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn park_for_tick(&self, stop: &AtomicBool, tick: Duration) {
+        let inner = lock_gate(&self.inner);
+        if inner.serving() && !stop.load(Ordering::SeqCst) {
+            let _ = self
+                .changed
+                .wait_timeout(inner, tick)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
     }
 }
 
@@ -242,23 +308,24 @@ pub(crate) fn carried_point((x, y): (f64, f64)) -> Option<(i32, i32)> {
     Some((x.round() as i32, y.round() as i32))
 }
 
-/// Live observer controller: the stop flag plus the running thread. Stop
-/// (or drop) signals, unparks, and joins, so teardown never waits a full
-/// tick and no sample races engine shutdown.
+/// Live observer controller: the stop flag, the shared gate, and the
+/// running thread. Stop (or drop) signals stop, wakes the gate condvar,
+/// and joins, so teardown never waits a full tick (or forever on the
+/// indefinite park) and no sample races engine shutdown.
 #[cfg(target_os = "macos")]
 pub(crate) struct ObserverHandle {
     stop: Arc<AtomicBool>,
+    gate: Arc<CoreCursorGate>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
 impl ObserverHandle {
-    /// Stop and join the observer. Idempotent; bounded by the current tick.
+    /// Stop and join the observer. Idempotent; bounded by any in-flight
+    /// AX hit test in the current cycle (the parks themselves wake at once).
     pub(crate) fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.as_ref() {
-            join.thread().unpark();
-        }
+        self.gate.wake();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -282,28 +349,29 @@ impl Drop for ObserverHandle {
 pub(crate) fn spawn(handle: crate::runtime::RuntimeHandle) -> std::io::Result<ObserverHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
+    let gate = Arc::clone(&handle.cursor_gate);
     let join = std::thread::Builder::new()
         .name("phase1-cursor".to_owned())
         .spawn(move || observe(handle, thread_stop))?;
     Ok(ObserverHandle {
         stop,
+        gate,
         join: Some(join),
     })
 }
 
-/// One live-loop cycle: read the two gate atomics, then either idle, stop
-/// at the host gate, or run one bounded observer tick. Returns the park
-/// duration for the next wake.
+/// One live-loop cycle: take the gate values, then either park
+/// indefinitely, stop at the host gate, or run one bounded observer tick.
+/// Returns the park for the next wake: `None` parks indefinitely until the
+/// serving edge or stop, `Some(TICK)` parks one tick.
 ///
 /// The order is the contract: a disabled setting or a paused game returns
-/// before ANY closure runs, so no host state is touched (no session/Secure
-/// Input read, no pointer read, no ack mutex, no AX hit test, no post).
-/// Focus-follows off idles at [`IDLE_PARK`] because nothing can change until
-/// the engine republishes the setting; a paused game keeps the short tick so
-/// resume stays responsive. When only the host gate suspends (locked/unknown
+/// `None` before ANY closure runs, so no host state is touched (no
+/// session/Secure Input read, no pointer read, no ack mutex, no AX hit
+/// test, no post). When only the host gate suspends (locked/unknown
 /// session or Secure Input) the session probes run but position/ack/hit/post
 /// do not, so a pending sample is retained and retries verbatim on the first
-/// allowed cycle.
+/// allowed cycle, still on the plain tick.
 #[cfg(any(target_os = "macos", test))]
 #[allow(clippy::too_many_arguments)]
 fn cycle<S, E, P, Hit, A, Post>(
@@ -317,7 +385,7 @@ fn cycle<S, E, P, Hit, A, Post>(
     hit: Hit,
     acked_seq: A,
     post: Post,
-) -> Duration
+) -> Option<Duration>
 where
     S: FnOnce() -> bool,
     E: FnOnce() -> bool,
@@ -326,11 +394,8 @@ where
     A: FnOnce() -> u64,
     Post: FnOnce(CursorObservation),
 {
-    if !focus_follows_cursor {
-        return IDLE_PARK;
-    }
-    if game_paused {
-        return TICK;
+    if !focus_follows_cursor || game_paused {
+        return None;
     }
     let gate = SamplingGate {
         focus_follows_cursor,
@@ -343,12 +408,15 @@ where
     if gate.allowed() {
         observer.tick(now_ms, gate, position(), hit, acked_seq(), post);
     }
-    TICK
+    Some(TICK)
 }
 
-/// Live loop: one cycle per wake, then park for the duration it returns.
-/// Every AX read is bounded; the only other work is the non-blocking inbox
-/// submit, and a disabled or suspended cycle does neither.
+/// Live loop: one cycle per wake, then park as the cycle decided
+/// (indefinitely while not serving, one tick while serving). Every AX
+/// read is bounded; the only other work is the non-blocking inbox submit,
+/// and a disabled or suspended cycle does neither. The gate waits recheck
+/// serving/stop under the gate mutex, so a publish or stop that lands
+/// between the gate read above and the park is never lost.
 #[cfg(target_os = "macos")]
 fn observe(handle: crate::runtime::RuntimeHandle, stop: Arc<AtomicBool>) {
     let mut observer = CursorObserver::default();
@@ -370,7 +438,10 @@ fn observe(handle: crate::runtime::RuntimeHandle, stop: Arc<AtomicBool>) {
                 let _ = handle.submit_cursor_sample(sample.seq, sample.point, sample.owner);
             },
         );
-        std::thread::park_timeout(park);
+        match park {
+            None => handle.cursor_gate.park_until_serving(&stop),
+            Some(tick) => handle.cursor_gate.park_for_tick(&stop, tick),
+        }
     }
 }
 
@@ -617,6 +688,112 @@ mod tests {
         assert_eq!(gate.read(), (false, false));
     }
 
+    /// Generous bound for a wake that must be prompt: a correctly woken
+    /// waiter finishes in microseconds, so this only ever fires on a lost
+    /// wake (reported as a failure, never a hung suite).
+    const WAKE_WITHIN: Duration = Duration::from_secs(2);
+
+    /// Spawn a gate waiter that signals `entered` just before running
+    /// `body` and `done` after it returns. The publish/stop raced against
+    /// the wait is correct in both interleavings (already parked, or not
+    /// yet parked: the predicate recheck under the gate mutex sees it), so
+    /// the assertions below are deterministic regardless of scheduling.
+    fn gated_waiter<F>(body: F) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Receiver<()>)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            body();
+            let _ = done_tx.send(());
+        });
+        (entered_rx, done_rx)
+    }
+
+    fn assert_wakes(done_rx: &std::sync::mpsc::Receiver<()>, what: &str) {
+        done_rx
+            .recv_timeout(WAKE_WITHIN)
+            .unwrap_or_else(|_| panic!("{what} did not wake the parked waiter"));
+    }
+
+    #[test]
+    fn gate_transition_before_wait_is_not_lost() {
+        // Already serving before the waiter starts: returns at once.
+        let gate = Arc::new(CoreCursorGate::default());
+        gate.publish(true, false);
+        let waiter_gate = Arc::clone(&gate);
+        let (entered_rx, done_rx) = gated_waiter(move || {
+            let stop = AtomicBool::new(false);
+            waiter_gate.park_until_serving(&stop);
+        });
+        entered_rx.recv_timeout(WAKE_WITHIN).expect("waiter entered");
+        assert_wakes(&done_rx, "serving-before-wait");
+
+        // Stop set (and wake sent, as `ObserverHandle::stop` does) before
+        // the waiter starts.
+        let gate = Arc::new(CoreCursorGate::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        stop.store(true, Ordering::SeqCst);
+        gate.wake();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_stop = Arc::clone(&stop);
+        let (_entered_rx, done_rx) = gated_waiter(move || {
+            waiter_gate.park_until_serving(&waiter_stop);
+        });
+        assert_wakes(&done_rx, "stop-before-wait");
+
+    }
+
+    #[test]
+    fn gate_resume_unpause_and_stop_wake_a_parked_waiter() {
+        // Enabling and unpausing each flip serving.
+        for (initial, resumed) in [
+            ((false, false), (true, false)),
+            ((true, true), (true, false)),
+        ] {
+            let gate = Arc::new(CoreCursorGate::default());
+            gate.publish(initial.0, initial.1);
+            let waiter_gate = Arc::clone(&gate);
+            let (entered_rx, done_rx) = gated_waiter(move || {
+                let stop = AtomicBool::new(false);
+                waiter_gate.park_until_serving(&stop);
+            });
+            entered_rx.recv_timeout(WAKE_WITHIN).expect("waiter entered");
+            gate.publish(resumed.0, resumed.1);
+            assert_wakes(&done_rx, "resume edge");
+        }
+
+        // Stop: flag set, then the gate wake `ObserverHandle::stop` sends.
+        let gate = Arc::new(CoreCursorGate::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_stop = Arc::clone(&stop);
+        let (entered_rx, done_rx) = gated_waiter(move || {
+            waiter_gate.park_until_serving(&waiter_stop);
+        });
+        entered_rx.recv_timeout(WAKE_WITHIN).expect("waiter entered");
+        stop.store(true, Ordering::SeqCst);
+        gate.wake();
+        assert_wakes(&done_rx, "stop wake");
+    }
+
+    #[test]
+    fn gate_disable_edge_ends_the_tick_early() {
+        // Disable edge ends a serving tick park at once, not after it.
+        let gate = Arc::new(CoreCursorGate::default());
+        gate.publish(true, false);
+        let waiter_gate = Arc::clone(&gate);
+        let (entered_rx, done_rx) = gated_waiter(move || {
+            let stop = AtomicBool::new(false);
+            waiter_gate.park_for_tick(&stop, Duration::from_secs(60));
+        });
+        entered_rx.recv_timeout(WAKE_WITHIN).expect("waiter entered");
+        gate.publish(false, false);
+        assert_wakes(&done_rx, "disable edge during tick park");
+    }
+
     /// Every closure the live loop can reach, counted independently, so a
     /// test can prove a short-circuited cycle touched no host state at all.
     struct Probes {
@@ -660,7 +837,7 @@ mod tests {
             now_ms: u64,
             focus_follows_cursor: bool,
             game_paused: bool,
-        ) -> Duration {
+        ) -> Option<Duration> {
             cycle(
                 observer,
                 now_ms,
@@ -726,22 +903,21 @@ mod tests {
     }
 
     #[test]
-    fn disabled_focus_follows_idles_without_probing_any_host_state() {
+    fn disabled_focus_follows_parks_indefinitely_without_probing_any_host_state() {
         let probes = Probes::new();
         let mut observer = CursorObserver::default();
-        assert_eq!(probes.run(&mut observer, 1_000, false, false), IDLE_PARK);
+        assert_eq!(probes.run(&mut observer, 1_000, false, false), None);
         assert_eq!(probes.counts(), [0; 6], "no probe while disabled");
-        // The pause cannot lift a disabled setting; it is still an idle park.
-        assert_eq!(probes.run(&mut observer, 2_000, false, true), IDLE_PARK);
+        // The pause cannot lift a disabled setting; it is still parked.
+        assert_eq!(probes.run(&mut observer, 2_000, false, true), None);
         assert_eq!(probes.counts(), [0; 6]);
-        assert!(IDLE_PARK > TICK, "disabled wakes less often than the tick");
     }
 
     #[test]
-    fn paused_game_keeps_the_short_tick_and_probes_nothing() {
+    fn paused_game_parks_indefinitely_and_probes_nothing() {
         let probes = Probes::new();
         let mut observer = CursorObserver::default();
-        assert_eq!(probes.run(&mut observer, 1_000, true, true), TICK);
+        assert_eq!(probes.run(&mut observer, 1_000, true, true), None);
         assert_eq!(
             probes.counts(),
             [0; 6],
@@ -756,7 +932,7 @@ mod tests {
             probes.accept.set(false);
             let mut observer = CursorObserver::default();
             // Refused post: seq 1 stays pending with its original hit.
-            assert_eq!(probes.run(&mut observer, 1_000, true, false), TICK);
+            assert_eq!(probes.run(&mut observer, 1_000, true, false), Some(TICK));
             assert!(probes.posts().is_empty(), "refused post leaves it pending");
 
             probes.reset();
@@ -765,7 +941,7 @@ mod tests {
             probes.accept.set(true);
             probes.position_value.set(Some((300.0, 400.0)));
             probes.owner.set(Some((8, 10)));
-            assert_eq!(probes.run(&mut observer, 1_250, true, false), TICK);
+            assert_eq!(probes.run(&mut observer, 1_250, true, false), Some(TICK));
             assert_eq!(
                 probes.counts(),
                 [1, 1, 0, 0, 0, 0],
@@ -776,7 +952,7 @@ mod tests {
             probes.reset();
             probes.session_unlocked.set(true);
             probes.secure_input.set(false);
-            assert_eq!(probes.run(&mut observer, 1_500, true, false), TICK);
+            assert_eq!(probes.run(&mut observer, 1_500, true, false), Some(TICK));
             assert_eq!(
                 probes.posts(),
                 vec![CursorObservation {

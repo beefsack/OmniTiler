@@ -2293,7 +2293,8 @@ pub(crate) fn engine_main(
             focus_capacity,
         );
         // Settings and staged focus change only through engine jobs, so the
-        // gate is republished once per job (lock-free atomics, no timer).
+        // gate is republished once per job (mutex/condvar gate, no timer:
+        // steady republication wakes nobody, a serving edge wakes at once).
         publish_cursor_gate(&cursor_gate, &native_cell, &mut session);
     }
     // An exit that was never asked for (inbox closed without stop) is
