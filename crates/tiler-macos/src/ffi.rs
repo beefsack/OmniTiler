@@ -1016,6 +1016,130 @@ impl MainWakeSignal {
     }
 }
 
+// -- Keyboard-layout translation + change notification (portable state) --
+//
+// SDK ground (CLT `TextInputSources.h` / `UnicodeUtilities.h`): TIS
+// copy functions return +1 sources; `TISGetInputSourceProperty` is
+// Get-rule (borrowed) and yields 'uchr' `CFData` for
+// `kTISPropertyUnicodeKeyLayoutData` (NULL for non-layout sources).
+// The TextInputSources API is documented main-thread-only for UI
+// apps, so the macOS getter takes a `MainThreadMarker`.
+// `UCKeyTranslate` modifier state is `((modifiers) >> 8) & 0xFF`
+// (shiftKeyBit 9), so Shift plane = modifier 2; Display action plus
+// the no-dead-keys option keep calls side-effect free.
+// `kTISNotifySelectedKeyboardInputSourceChanged` is a CF distributed
+// notification, delivered on the main run loop in a common mode
+// (Foundation distributed-center header): main-thread install, and
+// the callback only marks the sticky state below.
+
+/// Distributed notification name for a selected-source change:
+/// pinned literal equal to the SDK extern
+/// `kTISNotifySelectedKeyboardInputSourceChanged` value.
+#[cfg(target_os = "macos")]
+const KEYBOARD_LAYOUT_NOTIFY_NAME: &str =
+    "com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged";
+
+/// `TISGetInputSourceProperty` key for the 'uchr' layout bytes:
+/// pinned literal equal to the SDK extern
+/// `kTISPropertyUnicodeKeyLayoutData` value.
+#[cfg(target_os = "macos")]
+const KEYBOARD_LAYOUT_PROPERTY_KEY: &str = "TISPropertyUnicodeKeyLayoutData";
+
+/// Which TIS copy route produced a [`KeyboardLayoutSnapshot`]: the
+/// currently selected keyboard layout, or the ASCII-capable fallback
+/// used only when the current route offered no 'uchr' data. Diagnostic
+/// kind only — never a source identifier or localized name.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyboardLayoutSourceKind {
+    /// `TISCopyCurrentKeyboardLayoutInputSource`.
+    CurrentLayout,
+    /// `TISCopyCurrentASCIICapableKeyboardLayoutInputSource`.
+    AsciiCapableFallback,
+}
+
+/// Per-virtual-keycode mnemonic glyphs for one layout: index is the
+/// macOS virtual keycode (0..=127); each pair is (base plane, Shift
+/// plane), `Some` only for a single ASCII letter/digit glyph (see
+/// [`keyboard_layout_glyph`]). Physical keycodes never change with the
+/// layout; only these glyphs do.
+#[cfg(target_os = "macos")]
+type KeyboardLayoutTable = [(Option<u8>, Option<u8>); 128];
+
+/// One layout read plus its route: the table for mnemonic matching,
+/// and the source kind for diagnostics. Carries no source ID, name, or
+/// localized title.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyboardLayoutSnapshot {
+    pub source: KeyboardLayoutSourceKind,
+    pub table: KeyboardLayoutTable,
+}
+
+/// Pure glyph filter over one `UCKeyTranslate` output: `Some(byte)`
+/// only for exactly one UTF-16 code unit that is an ASCII letter or
+/// digit. Multi-character output (sequences, compositions), dead-key
+/// residue, punctuation/space, and non-ASCII glyphs are all `None` —
+/// only letters/digits can be mnemonics. Unit-tested; no OS touch.
+#[cfg(any(target_os = "macos", test))]
+fn keyboard_layout_glyph(unichars: &[u16]) -> Option<u8> {
+    let [only] = unichars else {
+        return None;
+    };
+    let byte = u8::try_from(*only).ok()?;
+    byte.is_ascii_alphanumeric().then_some(byte)
+}
+
+/// Sticky coalesced keyboard-layout-change state shared between the
+/// main-thread distributed observer (macOS guard in this module) and
+/// the main-loop consumer: the callback sets the dirty bit FIRST and
+/// signals the wake SECOND (the [`MainWakeSignal`] protocol); the
+/// consumer snapshots the wake generation first, takes the dirty bit
+/// second, reads a fresh snapshot only on a take, and parks only when
+/// nothing is pending. Bursts coalesce into one take.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KeyboardLayoutChangeState {
+    inner: Arc<KeyboardLayoutChangeInner>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+struct KeyboardLayoutChangeInner {
+    dirty: AtomicBool,
+    wake: MainWakeSignal,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl KeyboardLayoutChangeState {
+    /// State whose marks also poke `wake` (production shape: build it
+    /// with the consuming main loop's wake clone).
+    pub(crate) fn with_wake(wake: MainWakeSignal) -> Self {
+        Self {
+            inner: Arc::new(KeyboardLayoutChangeInner {
+                dirty: AtomicBool::new(false),
+                wake,
+            }),
+        }
+    }
+
+    /// Record one layout-change notification: dirty bit first, wake
+    /// signal second. Minimal by construction (one atomic store plus
+    /// the wake poke; never reads TIS, never blocks on OS reads, never
+    /// logs). Safe to call from the distributed-observer callback.
+    pub(crate) fn mark_changed(&self) {
+        self.inner.dirty.store(true, Ordering::SeqCst);
+        self.inner.wake.signal();
+    }
+
+    /// Take and clear the sticky dirty bit: true when a fresh layout
+    /// re-read is owed (coalesced; exactly one true per burst).
+    #[must_use]
+    pub(crate) fn take_changed(&self) -> bool {
+        self.inner.dirty.swap(false, Ordering::SeqCst)
+    }
+}
+
 /// `F_SETNOSIGPIPE` from xnu `sys/fcntl.h` (value 73; absent from the
 /// pinned libc, same local constant as the runloop wake pipe): writes
 /// with no reader fail closed as `EPIPE` instead of raising `SIGPIPE`.
@@ -12233,6 +12357,310 @@ mod macos {
     > {
         install_controller_notifications(main_wake)
     }
+
+    // -- Keyboard-layout translation (dynamic Carbon TIS/UCKeyTranslate) --
+    //
+    // No maintained binding names this surface, so the entry points
+    // resolve from the Carbon umbrella image exactly like
+    // `CopySymbolicHotKeys` above: all-or-nothing at first use, a
+    // missing symbol fails the whole getter closed.
+
+    type TisCopyCurrentFn = unsafe extern "C" fn() -> RawRef;
+    type TisGetPropertyFn = unsafe extern "C" fn(RawRef, RawConstRef) -> RawConstRef;
+    type UcKeyTranslateFn = unsafe extern "C" fn(
+        *const u8,
+        u16,
+        u16,
+        u32,
+        u32,
+        u32,
+        *mut u32,
+        u32,
+        *mut u32,
+        *mut u16,
+    ) -> i32;
+    type LmGetKbdTypeFn = unsafe extern "C" fn() -> u8;
+
+    struct KeyboardLayoutTableFns {
+        current: TisCopyCurrentFn,
+        ascii_capable: TisCopyCurrentFn,
+        get_property: TisGetPropertyFn,
+        translate: UcKeyTranslateFn,
+        keyboard_type: Option<LmGetKbdTypeFn>,
+    }
+
+    static KEYBOARD_LAYOUT_FNS: OnceLock<Option<KeyboardLayoutTableFns>> = OnceLock::new();
+
+    fn tis_carbon_symbol(
+        handle: *mut std::ffi::c_void,
+        name: &'static str,
+    ) -> *mut std::ffi::c_void {
+        let cname = CString::new(name).expect("static symbol name");
+        // SAFETY: `handle` is a live dlopen handle; `cname` is a live
+        // NUL-terminated name for the call. Null means missing (caller
+        // fails closed).
+        unsafe { libc::dlsym(handle, cname.as_ptr()) }
+    }
+
+    fn keyboard_layout_fns() -> Option<&'static KeyboardLayoutTableFns> {
+        KEYBOARD_LAYOUT_FNS
+            .get_or_init(|| {
+                // SAFETY: same Carbon umbrella resolution as the
+                // symbolic-hotkey table; null handle fails closed.
+                unsafe {
+                    let handle = libc::dlopen(CARBON_PATH.as_ptr().cast(), 0x1);
+                    if handle.is_null() {
+                        return None;
+                    }
+                    let current =
+                        tis_carbon_symbol(handle, "TISCopyCurrentKeyboardLayoutInputSource");
+                    let ascii_capable = tis_carbon_symbol(
+                        handle,
+                        "TISCopyCurrentASCIICapableKeyboardLayoutInputSource",
+                    );
+                    let get_property = tis_carbon_symbol(handle, "TISGetInputSourceProperty");
+                    let translate = tis_carbon_symbol(handle, "UCKeyTranslate");
+                    if current.is_null()
+                        || ascii_capable.is_null()
+                        || get_property.is_null()
+                        || translate.is_null()
+                    {
+                        return None;
+                    }
+                    let keyboard_type = tis_carbon_symbol(handle, "LMGetKbdType");
+                    Some(KeyboardLayoutTableFns {
+                        // SAFETY: each symbol null-checked above and
+                        // transmuted to its exact SDK signature.
+                        current: std::mem::transmute::<*mut libc::c_void, TisCopyCurrentFn>(
+                            current,
+                        ),
+                        ascii_capable: std::mem::transmute::<*mut libc::c_void, TisCopyCurrentFn>(
+                            ascii_capable,
+                        ),
+                        get_property: std::mem::transmute::<*mut libc::c_void, TisGetPropertyFn>(
+                            get_property,
+                        ),
+                        translate: std::mem::transmute::<*mut libc::c_void, UcKeyTranslateFn>(
+                            translate,
+                        ),
+                        keyboard_type: if keyboard_type.is_null() {
+                            None
+                        } else {
+                            Some(std::mem::transmute::<*mut libc::c_void, LmGetKbdTypeFn>(
+                                keyboard_type,
+                            ))
+                        },
+                    })
+                }
+            })
+            .as_ref()
+    }
+
+    /// Current keyboard-layout mnemonic table for virtual keycodes
+    /// 0..=127 (base and Shift planes), via
+    /// `TISCopyCurrentKeyboardLayoutInputSource` with fallback to
+    /// `TISCopyCurrentASCIICapableKeyboardLayoutInputSource` when the
+    /// current source offers no 'uchr' data. Each plane translates the
+    /// keycode with `UCKeyTranslate` (Display action, no dead keys, a
+    /// fresh zero dead-key state per call) and keeps only a single
+    /// ASCII letter/digit glyph. Main thread only (unforgeable
+    /// marker; the SDK requires TextInputSources calls there).
+    /// `None` when the Carbon table is missing or neither source
+    /// yields usable 'uchr' data.
+    pub(crate) fn current_keyboard_layout_snapshot(
+        _mtm: objc2::MainThreadMarker,
+    ) -> Option<super::KeyboardLayoutSnapshot> {
+        use objc2_core_foundation::CFData;
+        let fns = keyboard_layout_fns()?;
+        let key = CFString::from_str(super::KEYBOARD_LAYOUT_PROPERTY_KEY);
+        let key_ptr = CFRetained::as_ptr(&key).as_ptr().cast::<std::ffi::c_void>();
+        for (source_kind, copy) in [
+            (super::KeyboardLayoutSourceKind::CurrentLayout, fns.current),
+            (
+                super::KeyboardLayoutSourceKind::AsciiCapableFallback,
+                fns.ascii_capable,
+            ),
+        ] {
+            // SAFETY: resolved non-null symbol with the exact SDK
+            // signature, no arguments. Copy rule: a non-null result is
+            // +1 and is owned by the wrapper below.
+            let raw = unsafe { copy() };
+            let Some(raw_nn) = NonNull::new(raw) else {
+                continue;
+            };
+            // SAFETY: +1 retained source from the copy function above.
+            let source: CFRetained<CFType> =
+                unsafe { CFRetained::from_raw(raw_nn.cast::<CFType>()) };
+            let source_ptr = CFRetained::as_ptr(&source)
+                .as_ptr()
+                .cast::<std::ffi::c_void>();
+            // SAFETY: live source and key for the call. Get rule: the
+            // result is borrowed (+0); it is retained into a typed
+            // wrapper below before any use and never released through
+            // this raw pointer.
+            let value_raw = unsafe { (fns.get_property)(source_ptr.cast(), key_ptr.cast()) };
+            let Some(value_nn) = NonNull::new(value_raw.cast_mut()) else {
+                continue;
+            };
+            // SAFETY: live borrowed object kept alive by `source`;
+            // retain takes our own +1 so the wrapper drops safely.
+            let value: CFRetained<CFType> =
+                unsafe { CFRetained::retain(value_nn.cast::<CFType>()) };
+            let Ok(data) = value.downcast::<CFData>() else {
+                continue;
+            };
+            if data.length() <= 0 {
+                continue;
+            }
+            let uchr = data.byte_ptr();
+            if uchr.is_null() {
+                continue;
+            }
+            let keyboard_type = match fns.keyboard_type {
+                // SAFETY: resolved non-null symbol, no arguments; the
+                // u8 return widens losslessly (40 ANSI fallback when
+                // the symbol is absent).
+                Some(get_type) => u32::from(unsafe { get_type() }),
+                None => 40,
+            };
+            let translate_plane = |code: u16, modifiers: u32| -> Option<u8> {
+                let mut dead_keys: u32 = 0;
+                let mut buf = [0u16; 4];
+                let mut len: u32 = 0;
+                // SAFETY: `uchr` points into the retained `data` bytes
+                // above; code < 128; dead/len/buf are live stack
+                // locals; max length matches the buffer; action 3 is
+                // kUCKeyActionDisplay and option 1 is
+                // kUCKeyTranslateNoDeadKeysMask (SDK constants).
+                let status = unsafe {
+                    (fns.translate)(
+                        uchr,
+                        code,
+                        3,
+                        modifiers,
+                        keyboard_type,
+                        1,
+                        std::ptr::addr_of_mut!(dead_keys),
+                        4,
+                        std::ptr::addr_of_mut!(len),
+                        buf.as_mut_ptr(),
+                    )
+                };
+                if status != 0 {
+                    return None;
+                }
+                super::keyboard_layout_glyph(&buf[..(len as usize).min(buf.len())])
+            };
+            let mut table: super::KeyboardLayoutTable = [(None, None); 128];
+            for code in 0..128u16 {
+                table[code as usize] = (translate_plane(code, 0), translate_plane(code, 2));
+            }
+            return Some(super::KeyboardLayoutSnapshot {
+                source: source_kind,
+                table,
+            });
+        }
+        None
+    }
+
+    // -- Keyboard-layout-change distributed observer (main thread) --
+    //
+    // Same minimal shape as the controller guard above: the callback
+    // only marks the sticky [`super::KeyboardLayoutChangeState`]. The
+    // consumer re-reads the layout at take time on the main thread.
+
+    #[repr(C)]
+    struct KeyboardLayoutChangeIvars {
+        state: super::KeyboardLayoutChangeState,
+    }
+
+    // SAFETY: opaque observer state passed through the `init` shape
+    // (same pattern as `ControllerNotificationIvars`); never
+    // dereferenced as an ObjC object.
+    unsafe impl objc2::Encode for KeyboardLayoutChangeIvars {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Object;
+    }
+
+    objc2::define_class! {
+        // SAFETY: `NSObject` imposes no subclassing requirements and
+        // this class implements no `Drop`; the callback marks atomics
+        // only (no TIS, no log, no panics).
+        #[unsafe(super(objc2_foundation::NSObject))]
+        #[ivars = Box<KeyboardLayoutChangeIvars>]
+        struct KeyboardLayoutChangeObserver;
+
+        // SAFETY: the signature matches its selector invocation below
+        // (`name:` with one `NSNotification` argument).
+        impl KeyboardLayoutChangeObserver {
+            #[unsafe(method(keyboardInputSourceDidChange:))]
+            fn keyboard_input_source_did_change(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars().state.mark_changed();
+            }
+        }
+    }
+
+    /// Main-thread-owned keyboard-layout-change observer guard.
+    /// `!Send + !Sync` via `PhantomData<Rc<()>` (no `unsafe impl`):
+    /// install, keep, and drop on the main thread. `Drop` unregisters
+    /// from the distributed center best-effort (removal is
+    /// thread-safe; explicit main-thread drop is the honest path, and
+    /// delivery is main-thread so no callback can race it). The
+    /// shareable sticky state outlives the guard by clone.
+    pub(crate) struct KeyboardLayoutChangeGuard {
+        observer: objc2::rc::Retained<KeyboardLayoutChangeObserver>,
+        _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl Drop for KeyboardLayoutChangeGuard {
+        fn drop(&mut self) {
+            // SAFETY: live observer in maintained wrappers; removal is
+            // teardown-only and thread-safe; status ignored.
+            unsafe {
+                use objc2_foundation::NSDistributedNotificationCenter;
+                NSDistributedNotificationCenter::defaultCenter().removeObserver(&self.observer);
+            }
+        }
+    }
+
+    /// Install the layout-change observer on the calling (main)
+    /// thread under the pinned distributed name. Keep the guard on
+    /// the main thread for the process lifetime; dropping it
+    /// unregisters. Any other thread fails closed.
+    pub(crate) fn install_keyboard_layout_change_guard(
+        state: &super::KeyboardLayoutChangeState,
+    ) -> Result<KeyboardLayoutChangeGuard, String> {
+        if objc2::MainThreadMarker::new().is_none() {
+            return Err("keyboard layout change guard requires the main thread".to_owned());
+        }
+        use objc2_foundation::NSString;
+        let ivars = KeyboardLayoutChangeIvars {
+            state: state.clone(),
+        };
+        let allocated: objc2::rc::Allocated<KeyboardLayoutChangeObserver> =
+            KeyboardLayoutChangeObserver::alloc();
+        let observer: objc2::rc::Retained<KeyboardLayoutChangeObserver> =
+            unsafe { objc2::msg_send![super(allocated.set_ivars(Box::new(ivars))), init] };
+        let name = NSString::from_str(super::KEYBOARD_LAYOUT_NOTIFY_NAME);
+        // SAFETY: observer/center/name live in maintained wrappers;
+        // the selector matches the `define_class!` method above; the
+        // observer is retained by the guard (the center holds a weak
+        // reference).
+        unsafe {
+            use objc2::sel;
+            objc2_foundation::NSDistributedNotificationCenter::defaultCenter()
+                .addObserver_selector_name_object_suspensionBehavior(
+                    &observer,
+                    sel!(keyboardInputSourceDidChange:),
+                    Some(&name),
+                    None,
+                    objc2_foundation::NSNotificationSuspensionBehavior::DeliverImmediately,
+                );
+        }
+        Ok(KeyboardLayoutChangeGuard {
+            observer,
+            _not_send: std::marker::PhantomData,
+        })
+    }
 }
 
 #[cfg(all(target_os = "macos", test))]
@@ -12240,6 +12668,11 @@ pub(crate) use macos::TapChordTable;
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::install_controller_notification_guard;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{
+    KeyboardLayoutChangeGuard, current_keyboard_layout_snapshot,
+    install_keyboard_layout_change_guard,
+};
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::ax_exact_focused_window_title;
@@ -12651,7 +13084,6 @@ mod stub {
     {
         Err("macOS-only".to_owned())
     }
-
     /// Stub main-thread wake (macOS-only runloop; never constructed here):
     /// mirrors the macOS [`super::MainPark`] contract over the portable
     /// [`super::MainWakeSignal`] so scheduling logic compiles and its
@@ -14483,6 +14915,64 @@ mod tests {
             "registered observer delivers the local launch post"
         );
         assert!(!state.take_host_gate());
+    }
+
+    #[test]
+    fn keyboard_layout_glyph_accepts_only_single_ascii_alphanumeric() {
+        // Exactly one ASCII letter/digit qualifies, in either plane's
+        // casing; Shift-plane punctuation and everything else do not.
+        assert_eq!(keyboard_layout_glyph(&[u16::from(b'a')]), Some(b'a'));
+        assert_eq!(keyboard_layout_glyph(&[u16::from(b'A')]), Some(b'A'));
+        assert_eq!(keyboard_layout_glyph(&[u16::from(b'7')]), Some(b'7'));
+        assert_eq!(keyboard_layout_glyph(&[u16::from(b'!')]), None);
+        assert_eq!(keyboard_layout_glyph(&[u16::from(b' ')]), None);
+        assert_eq!(keyboard_layout_glyph(&[u16::from(b';')]), None);
+        assert_eq!(keyboard_layout_glyph(&[u16::from(b'/')]), None);
+        // Empty output, multi-character output (incl. a combining
+        // sequence), surrogate pairs, and non-ASCII glyphs never qualify.
+        assert_eq!(keyboard_layout_glyph(&[]), None);
+        assert_eq!(
+            keyboard_layout_glyph(&[u16::from(b'a'), u16::from(b'b')]),
+            None
+        );
+        assert_eq!(keyboard_layout_glyph(&[0x0065, 0x0301]), None);
+        assert_eq!(keyboard_layout_glyph(&[0xd83d, 0xde00]), None);
+        assert_eq!(keyboard_layout_glyph(&[0x00e9]), None);
+    }
+
+    #[test]
+    fn keyboard_layout_change_state_coalesces_and_pokes_wake() {
+        // Sticky protocol: marks coalesce into one take, every mark
+        // pokes the shared wake exactly once, clones share both.
+        let wake = MainWakeSignal::detached();
+        let state = KeyboardLayoutChangeState::with_wake(wake.clone());
+        assert!(!state.take_changed());
+        state.mark_changed();
+        state.mark_changed();
+        state.mark_changed();
+        assert!(state.take_changed());
+        assert!(!state.take_changed());
+        assert_eq!(wake.generation(), 3);
+        let shared = state.clone();
+        shared.mark_changed();
+        assert!(state.take_changed());
+        assert_eq!(wake.generation(), 4);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keyboard_layout_change_guard_requires_main_thread() {
+        // Install fails closed off the main thread (test threads are
+        // never main); nothing is posted (the name broadcasts
+        // system-wide).
+        if objc2::MainThreadMarker::new().is_none() {
+            let state = KeyboardLayoutChangeState::with_wake(MainWakeSignal::detached());
+            assert!(
+                install_keyboard_layout_change_guard(&state).is_err(),
+                "install requires the main thread"
+            );
+            assert!(!state.take_changed());
+        }
     }
 
     #[test]

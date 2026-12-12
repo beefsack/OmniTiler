@@ -92,6 +92,18 @@
 //! denied until attested (hits refuse until then); the `input-session`
 //! fixture uses an explicit unrestricted test gate for its known post
 //! targets (strict per-edge oracle still enforced).
+//!
+//! Keyboard layout (product tap only): the tile main thread resolves
+//! the active layout and publishes it here; this owner compiles each
+//! spec's `want_code` to the resolved physical code while `key_code`
+//! stays the stable catalogue identity the tap forwards, so admission
+//! and the runtime semantic matcher consume one canonical edge under
+//! any layout. A changed layout swaps the complete immutable spec
+//! table and installs a fresh guard in one owner turn (never under a
+//! prohibiting gate or fixture hold; an equivalent layout recreates
+//! nothing), only once the channel ahead of it has drained, over the
+//! retained channel, reporting moved canonical codes back for the
+//! input owner to reset only the toggle holds they stranded.
 
 use std::sync::{
     Arc, Mutex,
@@ -111,6 +123,8 @@ use crate::ffi::{MainWakeSignal, RunloopWake, TapChordSpec, TapHit, TapPump, Tap
 use crate::input::cg_flag_bits;
 use crate::input_eligibility::{AdmissionCache, AdmissionRefusal, TopologyContextStore};
 use crate::input_match::TapKeyKind;
+#[cfg(any(target_os = "macos", test))]
+use crate::input_policy::KeyboardLayout;
 use crate::input_policy::{
     DisableAction, DisableKind, disable_action, unnotified_disable_action,
     unverified_reenable_action,
@@ -371,32 +385,95 @@ pub fn tile_catalogue() -> Vec<TileBinding> {
     out
 }
 
+/// One tap spec for one binding: exact `(want, mask)` flags (Shift, Alt,
+/// and auxiliary arms folded in) plus the callback match code and the
+/// forwarded catalogue identity.
+fn tap_spec_for_binding(
+    modifier: ProbeModifier,
+    binding: &TileBinding,
+    want_code: i64,
+) -> TapChordSpec {
+    let (mut want_flags, flags_mask) = cg_flag_bits(modifier);
+    if binding.shift {
+        want_flags |= CG_SHIFT_BIT;
+    }
+    if binding.alt {
+        want_flags |= CG_ALT_BIT;
+    }
+    if binding.aux {
+        want_flags |= crate::input_policy::aux_flag_for(modifier);
+    }
+    TapChordSpec {
+        want_flags,
+        flags_mask,
+        want_code,
+        key_code: binding.key_code,
+    }
+}
+
 /// Tap specs for one catalogue: exact `(want, mask)` per chord with the
 /// Shift, Alt, and auxiliary workspace arms folded into `want` under the
 /// same mask. Every spec is admitted through the same owner-side gate.
+/// The match code is the catalogue (legacy ANSI) code itself, so this is
+/// the plain-ANSI compilation the input-session diagnostics and physical
+/// fixtures post against.
 #[must_use]
 pub fn tap_specs_for(modifier: ProbeModifier, bindings: &[TileBinding]) -> Vec<TapChordSpec> {
     bindings
         .iter()
+        .map(|binding| tap_spec_for_binding(modifier, binding, i64::from(binding.key_code)))
+        .collect()
+}
+
+/// Layout-aware tap specs: `want_code` is the resolved PHYSICAL code for
+/// the active layout (the callback matches hardware events against it),
+/// while `key_code` stays the stable catalogue identity the tap forwards
+/// on a hit. Positional keys (digits, arrows) resolve to their own
+/// physical code; a mnemonic the layout leaves unresolved compiles to
+/// the `-1` sentinel no hardware event can match. Admission and the
+/// runtime semantic matcher consume only the forwarded stable edge, so
+/// they never reinterpret a hit through a different layout.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+pub(crate) fn tap_specs_with_layout(
+    modifier: ProbeModifier,
+    bindings: &[TileBinding],
+    layout: &KeyboardLayout,
+) -> Vec<TapChordSpec> {
+    bindings
+        .iter()
         .map(|binding| {
-            let (mut want_flags, flags_mask) = cg_flag_bits(modifier);
-            if binding.shift {
-                want_flags |= CG_SHIFT_BIT;
-            }
-            if binding.alt {
-                want_flags |= CG_ALT_BIT;
-            }
-            if binding.aux {
-                want_flags |= crate::input_policy::aux_flag_for(modifier);
-            }
-            TapChordSpec {
-                want_flags,
-                flags_mask,
-                want_code: i64::from(binding.key_code),
-                key_code: binding.key_code,
-            }
+            let want_code = layout.translate(binding.key_code).map_or(-1, i64::from);
+            tap_spec_for_binding(modifier, binding, want_code)
         })
         .collect()
+}
+
+/// Recompile existing specs for a new layout by remapping each spec's
+/// `want_code` from its stable `key_code` (order, identities, and flags
+/// untouched — no bindings needed), plus the moved-code bitset: bit
+/// `key_code` set when that catalogue code's physical match code
+/// changed. The input owner resets only toggle holds recorded on moved
+/// codes (their releases strand on the old physical code); unmoved
+/// holds keep their real key-up. Pure.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+pub(crate) fn remap_specs_for_layout(
+    specs: &[TapChordSpec],
+    layout: &KeyboardLayout,
+) -> Option<(Vec<TapChordSpec>, u128)> {
+    let mut remapped = None;
+    let mut moved = 0;
+    for (index, spec) in specs.iter().enumerate() {
+        let want_code = layout.translate(spec.key_code).map_or(-1, i64::from);
+        if want_code != spec.want_code {
+            remapped.get_or_insert_with(|| specs.to_vec())[index].want_code = want_code;
+            if spec.key_code < 128 {
+                moved |= 1u128 << spec.key_code;
+            }
+        }
+    }
+    remapped.map(|specs| (specs, moved))
 }
 
 /// Pure interception gate: `Some(reason)` while interception must be
@@ -602,6 +679,13 @@ impl ConsumedRefusalTally {
 pub struct TapTileFactory {
     modifier: ProbeModifier,
     bindings: Vec<TileBinding>,
+    /// Latest complete resolved keyboard layout published by the tile
+    /// main thread (product tap only; diagnostics never publish, so
+    /// their specs stay plain ANSI). Latest wins; the input owner takes
+    /// it on its next turn. Plain data behind a mutex, filled on the
+    /// main thread and taken on the owner thread — no OS read crosses.
+    #[cfg(any(target_os = "macos", test))]
+    keyboard_layout: Arc<Mutex<Option<KeyboardLayout>>>,
     refusal: Arc<Mutex<Option<String>>>,
     gated_ms: Arc<AtomicU64>,
     /// Fixture-only one-shot callback stall (milliseconds, 0 = off, max
@@ -719,6 +803,8 @@ impl TapTileFactory {
         Ok(Self {
             modifier,
             bindings,
+            #[cfg(any(target_os = "macos", test))]
+            keyboard_layout: Arc::new(Mutex::new(None)),
             refusal: Arc::new(Mutex::new(None)),
             gated_ms: Arc::new(AtomicU64::new(0)),
             consumed_refusals: Arc::new(ConsumedRefusalTally::new()),
@@ -789,6 +875,31 @@ impl TapTileFactory {
     pub fn with_refusal_wake(mut self, wake: MainWakeSignal) -> Self {
         self.refusal_wake = Some(wake);
         self
+    }
+
+    /// Publish the latest complete resolved keyboard layout for the tap
+    /// owner (tile main thread only, after a main-thread TIS read):
+    /// store FIRST, signal the factory wake SECOND, so the owner takes
+    /// the layout on its next turn and swaps specs in one turn. A layout
+    /// equal to the owner's current one recreates nothing there.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn publish_keyboard_layout(&self, layout: KeyboardLayout) {
+        *self
+            .keyboard_layout
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(layout);
+        self.wake.signal();
+    }
+
+    /// Latest published keyboard layout, if any (peeked by the
+    /// owner-side initial compile in `create`; the owner clears the
+    /// owed slot on its first equivalent-layout turn).
+    #[cfg(any(target_os = "macos", test))]
+    fn latest_keyboard_layout(&self) -> Option<KeyboardLayout> {
+        *self
+            .keyboard_layout
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Arm the tile drag-preview Escape watch: while `active` reads true,
@@ -1003,6 +1114,16 @@ impl InputSourceFactory for TapTileFactory {
         // `stop` check before the first park.
         let wake = RunloopWake::install_with_signal(self.wake.clone())
             .map_err(|cause| format!("input wake refused: {cause}"))?;
+        // Initial layout: the tile main publishes before the runtime
+        // starts, so the first guard already matches the active layout;
+        // an unpublished factory (every diagnostic) compiles plain ANSI.
+        #[cfg(any(target_os = "macos", test))]
+        let layout = self
+            .latest_keyboard_layout()
+            .unwrap_or_else(|| KeyboardLayout::new(None));
+        #[cfg(any(target_os = "macos", test))]
+        let specs = tap_specs_with_layout(self.modifier, &self.bindings, &layout);
+        #[cfg(not(any(target_os = "macos", test)))]
         let specs = tap_specs_for(self.modifier, &self.bindings);
         let (tx, rx) = mpsc::sync_channel::<TapHit>(64);
         let tap = if self.stall_once_ms > 0 {
@@ -1029,7 +1150,12 @@ impl InputSourceFactory for TapTileFactory {
             tap,
             wake,
             rx,
+            tx,
             specs,
+            #[cfg(any(target_os = "macos", test))]
+            layout_slot: Arc::clone(&self.keyboard_layout),
+            #[cfg(any(target_os = "macos", test))]
+            pending_moved_toggles: 0,
             refusal: Arc::clone(&self.refusal),
             gated_ms: Arc::clone(&self.gated_ms),
             report: Arc::clone(&self.report),
@@ -1078,9 +1204,30 @@ struct TapTileSource {
     /// fresh tap guards.
     wake: RunloopWake,
     rx: mpsc::Receiver<TapHit>,
-    /// Same-chord specs for an EXPLICIT fresh re-arm (same chords and tap
-    /// placement, new guard). Cloned at creation; never mutated.
+    /// Retained sender for the one lifetime channel: every fresh guard
+    /// (recovery, gate return, re-arm, layout swap) is created over a
+    /// clone of it. Normal fresh installs drain/count queued hits as
+    /// retired (see `swap_fresh_guard`); the layout swap runs only on
+    /// an empty channel, so its queued-ordering proof needs no buffer.
+    /// The callback runs synchronously on this owner thread only while
+    /// the owner runloop is pumped (its park), and guard creation/drop
+    /// never pump (they only add/remove the runloop source), so no hit
+    /// can arrive mid-swap or queue from the fresh guard before the
+    /// retirement drain.
+    tx: mpsc::SyncSender<TapHit>,
+    /// Current specs: the callback table for the installed guard.
+    /// Replaced wholesale in one owner turn only after a fresh guard
+    /// over the candidate specs is installed; equality against a
+    /// candidate decides recreation (equivalent layouts never recreate).
     specs: Vec<TapChordSpec>,
+    /// Shared latest-layout slot from the factory (product tap only).
+    #[cfg(any(target_os = "macos", test))]
+    layout_slot: Arc<Mutex<Option<KeyboardLayout>>>,
+    /// Moved-canonical-code bitset accumulated by layout swaps, taken
+    /// by the input owner after `next` (see
+    /// [`InputSource::take_toggle_hold_invalidation`]).
+    #[cfg(any(target_os = "macos", test))]
+    pending_moved_toggles: u128,
     refusal: Arc<Mutex<Option<String>>>,
     gated_ms: Arc<AtomicU64>,
     report: Arc<Mutex<crate::ffi::TapSourceReport>>,
@@ -1160,9 +1307,12 @@ struct TapTileSource {
 }
 
 /// True when a consumed hit matches an armed exact chord (pure, no OS
-/// touch). Key code plus exact masked flags identify the chord, mirroring
-/// the callback's match loop (spec `want_code` equals the spec key code by
-/// construction). Unowned events are forwarded, never dropped, so the input
+/// touch). The hit carries the spec's stable catalogue `key_code` (the
+/// callback matched the hardware event against the physical `want_code`
+/// and forwarded the identity), so admission compares that canonical
+/// forwarded edge — never a layout-specific physical code — and a hit
+/// queued before a layout swap admits identically under the new specs.
+/// Unowned events are forwarded, never dropped, so the input
 /// owner re-matches exactly and ignores them; an unowned key can never be
 /// swallowed here.
 #[must_use]
@@ -1473,25 +1623,150 @@ impl TapTileSource {
     /// Swap in a freshly installed guard on this same owner thread: fold the
     /// retired guard's final snapshot into the cumulative counters FIRST
     /// (terminal evidence survives the recreation with kinds intact), then
-    /// replace the guard and channel and republish. Shared by every
-    /// fresh-guard install (gate return, timeout recovery, explicit re-arm)
-    /// so no path resets the counters.
-    fn swap_fresh_guard(&mut self, new_tap: TapSource, rx: mpsc::Receiver<TapHit>) {
-        // Bounded overlap: the fresh guard installs before the old guard
-        // drops; no synthetic posts flow during the window (callers gate
-        // posts on the replacement readback), so no chord is observed twice and
-        // no hit is claimed from the transition itself.
+    /// replace the guard and republish. Shared by every fresh-guard install
+    /// (gate return, timeout recovery, explicit re-arm, layout swap) so no
+    /// path resets the counters. The channel itself is retained (every
+    /// guard is created over a clone of the retained sender), but a
+    /// normal fresh install still RETIRES queued hits: after the old
+    /// guard drops, whatever the retained receiver holds is drained and
+    /// counted unhandled, exactly as the former per-install channel
+    /// retirement did. Two facts make this safe on the shared channel:
+    /// the callback cannot run during the swap (it runs synchronously
+    /// on this thread only while the owner runloop is pumped at its
+    /// park; guard creation/drop only add/remove the runloop source),
+    /// so the fresh guard cannot queue anything before this drain; and
+    /// the layout-swap caller runs only on an already-empty channel,
+    /// so for layout swaps this drain is a no-op by construction.
+    fn swap_fresh_guard(&mut self, new_tap: TapSource) {
         self.carried = accumulate_tap_report(self.carried, self.tap.report());
         let old = std::mem::replace(&mut self.tap, new_tap);
-        let old_rx = std::mem::replace(&mut self.rx, rx);
         drop(old);
-        // Queued hits were already counted as matched by the retired guard;
-        // they can no longer reach owner triage, so they join the exact
-        // unhandled total instead of vanishing with the old receiver.
-        self.count_unhandled_hits(&old_rx);
+        // Retire queued hits from the retired guard (already counted
+        // matched by its callback): drain the retained receiver into
+        // the exact unhandled total instead of triaging them under the
+        // fresh guard. Empty on the layout path (see above).
+        self.count_unhandled_hits(&self.rx);
         self.holding_direct = false;
         self.publish_report();
         self.publish_direct_enabled();
+    }
+
+    /// Take the latest published layout ONCE and compile the candidate
+    /// specs from that exact taken value (remapped from the current
+    /// specs' stable codes). `Some` only when the candidate differs —
+    /// a full equivalent layout takes the slot and installs nothing.
+    /// Nothing is committed here: callers create the fresh guard over
+    /// the candidate first, then assign specs + moved bitset in the
+    /// same owner turn, so no mixed table is ever admitted against.
+    #[cfg(any(target_os = "macos", test))]
+    fn take_layout_candidate(&mut self) -> Option<(Vec<TapChordSpec>, u128)> {
+        let latest = self
+            .layout_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()?;
+        remap_specs_for_layout(&self.specs, &latest)
+    }
+
+    /// Whether any layout is currently owed (slot non-empty). This only
+    /// decides whether the held turn runs its gate check; the specs
+    /// installed always come from the single take in
+    /// [`Self::take_layout_candidate`], never from this peek.
+    #[cfg(any(target_os = "macos", test))]
+    fn layout_pending(&self) -> bool {
+        self.layout_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_some()
+    }
+
+    /// Install the fresh guard for one keyboard-layout change (owner
+    /// thread only), over the retained channel: older queued hits were
+    /// drained before this turn (the caller runs only on an empty
+    /// channel), and no hit can arrive during creation/drop (no nested
+    /// pump — see [`Self::swap_fresh_guard`]). Callers run the gates
+    /// first — this never installs under a lock/Secure Input/unknown
+    /// gate or a fixture hold.
+    #[cfg(any(target_os = "macos", test))]
+    fn install_layout_swap(&mut self) -> Result<(), String> {
+        let Some((candidate, moved)) = self.take_layout_candidate() else {
+            return Ok(());
+        };
+        let new_tap = TapSource::create_scoped(&candidate, true, &self.tx)
+            .map_err(|cause| format!("keyboard-layout swap re-arm refused: {cause}"))?;
+        self.arm_drag_escape(&new_tap);
+        self.swap_fresh_guard(new_tap);
+        self.specs = candidate;
+        self.pending_moved_toggles |= moved;
+        Ok(())
+    }
+
+    /// Whether a layout swap must defer (owner thread only): a positive
+    /// inactive session hint, or the live global-release gate. The owed
+    /// layout stays in the slot; the gate return's fresh install
+    /// refreshes from it before re-arming.
+    #[cfg(any(target_os = "macos", test))]
+    fn layout_swap_blocked(&self) -> Option<&'static str> {
+        if self
+            .session_notifier
+            .as_ref()
+            .is_some_and(|notifier| notifier.session_hint() == Some(SessionHint::Inactive))
+        {
+            return Some("session-locked");
+        }
+        live_gate()
+    }
+
+    /// Process one dequeued hit (owner thread only): consume-first
+    /// owner refusal on the one admission cache. `Some(event)` returns
+    /// to the input owner; `None` continues the loop (a refused down
+    /// drops without effects, a receipt-gated down releases the gate).
+    /// Owned chord downs take ONE live snapshot: the current
+    /// global-release gate runs before any cached grant, and that same
+    /// snapshot then feeds admission. Key-ups and unowned keys read no
+    /// OS state. The hit's key code is the canonical stable identity,
+    /// so this runs identically under any layout's specs.
+    fn process_tap_hit(&mut self, hit: TapHit) -> Option<RawKeyEvent> {
+        let owned_down = hit.down && consumed_hit_owned(&self.specs, hit.key_code, hit.flags);
+        // The unrestricted fixture gate never consults a cached
+        // grant, so it keeps its per-edge oracle without extra
+        // OS reads; product scoped admission always snapshots.
+        let snapshot = (owned_down && !self.admission.is_unrestricted())
+            .then(|| attest_live(&self.scope, self.topology.as_ref()));
+        if let Some(snapshot) = &snapshot
+            && let Some(reason) = crate::input_eligibility::receipt_gate(snapshot)
+        {
+            // A grant from before the global-release
+            // transition never authorizes this hit: release
+            // interception, count the consumed edge as
+            // ignored, and recreate on the gated return
+            // (notification or bounded recheck).
+            self.release_for_gate(reason);
+            self.gated_edges.fetch_add(1, Ordering::SeqCst);
+            return None;
+        }
+        match drain_received_hit(&self.specs, &hit, || match snapshot.as_ref() {
+            Some(snapshot) => {
+                crate::input_eligibility::receipt_admission_from_snapshot(&self.admission, snapshot)
+            }
+            // Only the unrestricted fixture gate reaches
+            // admission without a snapshot (`admit` runs
+            // exactly for an owned down); it publishes no
+            // grant to authorize and never reads OS state.
+            None => self.admission.verdict(),
+        }) {
+            Ok(event) => {
+                // Report per delivered edge so the fixture
+                // observes counters mid-run; terminal evidence
+                // lands on drop.
+                self.publish_report();
+                Some(event)
+            }
+            Err(reason) => {
+                self.note_consumed_refusal(reason);
+                None
+            }
+        }
     }
 
     /// EXPLICIT fresh re-arm when requested (owner thread only): drops the old
@@ -1505,8 +1780,7 @@ impl TapTileSource {
         if !self.rearm_requested.swap(false, Ordering::SeqCst) {
             return Ok(false);
         }
-        let (tx, rx) = mpsc::sync_channel::<TapHit>(64);
-        let new_tap = match TapSource::create_scoped(&self.specs, true, &tx) {
+        let new_tap = match TapSource::create_scoped(&self.specs, true, &self.tx) {
             Ok(tap) => tap,
             Err(reason) => {
                 let cause = format!("explicit re-arm refused: {reason}");
@@ -1515,7 +1789,7 @@ impl TapTileSource {
             }
         };
         self.arm_drag_escape(&new_tap);
-        self.swap_fresh_guard(new_tap, rx);
+        self.swap_fresh_guard(new_tap);
         self.direct_hold.store(false, Ordering::SeqCst);
         self.rearm_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(true)
@@ -1528,10 +1802,27 @@ impl TapTileSource {
     /// gate-return and disable recovery; callers add their own refusal
     /// context.
     fn install_fresh_scoped(&mut self) -> Result<(), crate::ffi::TapSetupError> {
-        let (tx, rx) = mpsc::sync_channel::<TapHit>(64);
-        let new_tap = TapSource::create_scoped(&self.specs, true, &tx)?;
+        // Every caller has already verified the gates that prohibit a
+        // new guard (gate return, disable recovery), so take the latest
+        // owed layout ONCE here: a layout that crossed the gated
+        // interval folds into this install and the fresh guard is born
+        // with the latest complete specs (committed below, same turn).
+        #[cfg(any(target_os = "macos", test))]
+        let layout_candidate = self.take_layout_candidate();
+        #[cfg(any(target_os = "macos", test))]
+        let specs = layout_candidate
+            .as_ref()
+            .map_or_else(|| &self.specs, |(candidate, _moved)| candidate);
+        #[cfg(not(any(target_os = "macos", test)))]
+        let specs = &self.specs;
+        let new_tap = TapSource::create_scoped(specs, true, &self.tx)?;
         self.arm_drag_escape(&new_tap);
-        self.swap_fresh_guard(new_tap, rx);
+        self.swap_fresh_guard(new_tap);
+        #[cfg(any(target_os = "macos", test))]
+        if let Some((candidate, moved)) = layout_candidate {
+            self.specs = candidate;
+            self.pending_moved_toggles |= moved;
+        }
         Ok(())
     }
 
@@ -1897,65 +2188,40 @@ impl InputSource for TapTileSource {
                 continue;
             }
             match self.rx.try_recv() {
-                Ok(hit) => {
-                    // Consume-first owner refusal: a consumed hit drains on
-                    // the one admission cache; ups and unowned downs forward
-                    // unchanged, while an owned down with a refusal drops
-                    // here without effects (see `drain_received_hit`).
-                    // Owned chord downs take ONE live snapshot: the current
-                    // global-release gate runs before any cached grant, and
-                    // that same snapshot then feeds admission (a fresh grant
-                    // is reused; an absent/stale one attests and re-binds
-                    // without repeating the session/Secure Input/frontmost
-                    // reads). Key-ups and unowned keys read no OS state.
-                    let owned_down =
-                        hit.down && consumed_hit_owned(&self.specs, hit.key_code, hit.flags);
-                    // The unrestricted fixture gate never consults a cached
-                    // grant, so it keeps its per-edge oracle without extra
-                    // OS reads; product scoped admission always snapshots.
-                    let snapshot = (owned_down && !self.admission.is_unrestricted())
-                        .then(|| attest_live(&self.scope, self.topology.as_ref()));
-                    if let Some(snapshot) = &snapshot
-                        && let Some(reason) = crate::input_eligibility::receipt_gate(snapshot)
-                    {
-                        // A grant from before the global-release
-                        // transition never authorizes this hit: release
-                        // interception, count the consumed edge as
-                        // ignored, and recreate on the gated return
-                        // (notification or bounded recheck).
-                        self.release_for_gate(reason);
-                        self.gated_edges.fetch_add(1, Ordering::SeqCst);
-                        continue;
-                    }
-                    match drain_received_hit(&self.specs, &hit, || {
-                        match snapshot.as_ref() {
-                            Some(snapshot) => {
-                                crate::input_eligibility::receipt_admission_from_snapshot(
-                                    &self.admission,
-                                    snapshot,
-                                )
-                            }
-                            // Only the unrestricted fixture gate reaches
-                            // admission without a snapshot (`admit` runs
-                            // exactly for an owned down); it publishes no
-                            // grant to authorize and never reads OS state.
-                            None => self.admission.verdict(),
-                        }
-                    }) {
-                        Ok(event) => {
-                            // Report per delivered edge so the fixture
-                            // observes counters mid-run; terminal evidence
-                            // lands on drop.
-                            self.publish_report();
-                            return Some(event);
-                        }
-                        Err(reason) => {
-                            self.note_consumed_refusal(reason);
+                Ok(hit) => match self.process_tap_hit(hit) {
+                    Some(event) => return Some(event),
+                    None => continue,
+                },
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Keyboard-layout turn (product tap; reached only
+                    // held and only on an empty channel — older queued
+                    // hits above were drained first, under the specs
+                    // that matched them, and no hit can arrive during
+                    // the swap: the callback runs only while this
+                    // runloop is pumped at its park, and guard
+                    // creation/drop never pump). `layout_pending` only
+                    // triggers the gate check; `install_layout_swap`
+                    // takes the latest layout ONCE and compiles/installs
+                    // from that exact taken value. A prohibiting gate
+                    // defers to the gated return, whose fresh install
+                    // takes the latest owed layout the same way.
+                    #[cfg(any(target_os = "macos", test))]
+                    if self.layout_pending() {
+                        if let Some(reason) = self.layout_swap_blocked() {
+                            self.release_for_gate(reason);
                             continue;
                         }
+                        if let Err(reason) = self.install_layout_swap() {
+                            self.note_refusal(reason);
+                            self.publish_report();
+                            eprintln!(
+                                "tiler-macos tile-tap: keyboard-layout swap refused; ending truthfully"
+                            );
+                            return None;
+                        }
+                        continue;
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     // No sender can ever deliver again (owner teardown):
                     // exit rather than park on a dead channel.
@@ -1976,6 +2242,11 @@ impl InputSource for TapTileSource {
     /// cannot return that park).
     fn stop_wake(&self) -> Option<MainWakeSignal> {
         Some(self.wake.signal_handle())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn take_toggle_hold_invalidation(&mut self) -> u128 {
+        std::mem::take(&mut self.pending_moved_toggles)
     }
 }
 

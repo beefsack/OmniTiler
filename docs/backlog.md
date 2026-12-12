@@ -74,13 +74,12 @@ fixtures, Callgrind report-cost gate, and `unsafe_guardrail` all green.
   - `[host: any, windows, macos]` Member `refused-before-call` disposition: merge reviewed member-only refusal for hotplug-invalidated sends (covering exhaustive `MemberDisposition` match on Windows, `retire_refused_follow` focusless binding, `ambiguous` exclusion, and macOS `PreCallDisplayRefusal` wiring).
   - `[host: windows]` `C1` remainder: migrate `tiler-windows` off core `BatchSettlement` (its only adapter consumer), then delete `BatchSettlement` and retarget the `tiler-core` tests/examples that still construct it. The rest of `C1` landed (`4db8b768..082e29b8`).
 - **Portable settings, `tiler-core::shortcuts` & shared observability (`D6.3`, `D8.4`, `GN2`, `S1`, `S4`)**:
-  - `[host: macos]` `DA.4`/`S4` macOS `TIS`/`UCKeyTranslate` letter table: today `crates/tiler-macos/src/input_policy.rs` assumes US ANSI positions. Add the lookup to `crates/tiler-macos/src/ffi.rs` (refreshed on `kTISNotifySelectedKeyboardInputSourceChanged`), translate mnemonic keys via `tiler_core::shortcuts::{ResolvedKeymap, KeyCode::class}` before building `TapChordSpec`s in `src/native_input.rs`, and use the same resolved keys for the toggle key-up checks in `src/runtime_input.rs`. Pure mapping unit-tests on Linux; the FFI build needs a macOS host with Xcode SDK and an Apple Rust target.
   - `[host: any]` Define `apps.rules`, `update_check` and platform-section JSON v2 persistence shapes when Wave 2 consumers adopt v2.
 
 ## Wave 2: Unified Settings App & KDE/Windows/macOS Modernization
 
 Tracks 2A-2D run in parallel with Wave 3 (M1-M3 after M0); note Wave 1 (`D1.1`,
-`D3.1`, `DA.4`, `DiagnosticSink`, `S1`) stays ahead of 2A/2C/2D hot files,
+`D3.1`, `DiagnosticSink`, `S1`) stays ahead of 2A/2C/2D hot files,
 KDE KCM deletion waits on 2B `D6.4`, and Windows/macOS UI cutover waits on JSON
 v2 + `DaemonControlClient` in 2C/2D. Exit gate: unified `omnitiler-settings`
 runs on KDE, Windows, and macOS with full Keybindings UX and Tier-1 profiles;

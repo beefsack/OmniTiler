@@ -969,6 +969,26 @@ mod native {
         wake.park_until(seen, deadline);
     }
 
+    /// Read the active keyboard layout on this (main) thread and publish
+    /// the complete resolved table to the tap factory, whose owner takes
+    /// it in one turn. Called only for the initial read and on a taken
+    /// layout-change mark — never polled. Without layout data, publish the
+    /// ANSI fallback rather than keeping a mapping from a different input
+    /// source. The log carries only the static source-kind token.
+    fn refresh_keyboard_layout(mtm: objc2::MainThreadMarker, factory: &TapTileFactory) {
+        use crate::ffi::KeyboardLayoutSourceKind;
+        let snapshot = crate::ffi::current_keyboard_layout_snapshot(mtm);
+        let source = match snapshot.as_ref().map(|snapshot| snapshot.source) {
+            Some(KeyboardLayoutSourceKind::CurrentLayout) => "current-layout",
+            Some(KeyboardLayoutSourceKind::AsciiCapableFallback) => "ascii-capable-fallback",
+            None => "us-ansi-fallback",
+        };
+        eprintln!("tiler-macos tile: keyboard-layout source={source}");
+        factory.publish_keyboard_layout(crate::input_policy::KeyboardLayout::new(
+            snapshot.map(|snapshot| snapshot.table),
+        ));
+    }
+
     /// Adopt one terminal selection completion into lifecycle ownership on
     /// Adopt one trailing append proof into lifecycle ownership
     /// (success or failure - the Space persists from the verified append).
@@ -2991,6 +3011,28 @@ mod native {
         let (_controller_guard, controller_state) =
             crate::ffi::install_controller_notification_guard(&wake_signal)
                 .map_err(|reason| (1, format!("controller guard refused: {reason}")))?;
+        // Keyboard-layout translation (product tap only): install the
+        // distributed observer on the SAME main wake BEFORE the initial
+        // TIS read below, so a change landing between subscribe and read
+        // is retained in the sticky mark and re-read on the loop. The
+        // callback only marks + pokes this wake; reads stay on this
+        // thread, only on the initial read and taken marks.
+        let keyboard_layout_state = if matches!(request.input, TileInput::Tap) {
+            Some(crate::ffi::KeyboardLayoutChangeState::with_wake(
+                wake_signal.clone(),
+            ))
+        } else {
+            None
+        };
+        let _keyboard_layout_guard: Option<crate::ffi::KeyboardLayoutChangeGuard> =
+            match &keyboard_layout_state {
+                Some(state) => Some(
+                    crate::ffi::install_keyboard_layout_change_guard(state).map_err(|reason| {
+                        (1, format!("keyboard-layout guard refused: {reason}"))
+                    })?,
+                ),
+                None => None,
+            };
         // Lock pre-check: the sticky hint tightens the actual session
         // verdict (never act without a readable unlocked desktop), then
         // the loginwindow heuristic.
@@ -3178,6 +3220,15 @@ mod native {
             InputGuard::Tap(factory) => factory.session_notifier(),
             InputGuard::Off(_) => None,
         };
+        // Initial keyboard-layout read (main thread, after the observer
+        // install above; pre-read marks are consumed here because this
+        // read already observes the latest layout). Published before
+        // the runtime starts, so the tap's first guard compiles against
+        // the active layout.
+        if let (Some(state), InputGuard::Tap(factory)) = (&keyboard_layout_state, &input) {
+            let _ = state.take_changed();
+            refresh_keyboard_layout(mtm, factory);
+        }
         // Development-only fixture gate (adapter boundary, default
         // disabled): validated before the runtime starts, never by a later
         // mutable control.
@@ -3615,6 +3666,15 @@ mod native {
             let host_turn = controller_state.take_host_gate();
             if host_turn && let Some(tap_session) = &tap_session {
                 tap_session.publish(controller_state.session_hint());
+            }
+            // Keyboard-layout change: the observer marked sticky state
+            // before signalling this wake (generation already snapshotted
+            // above); take the mark and re-read only on a take, then the
+            // tap owner swaps specs in one turn off the same wake lane.
+            if let (Some(state), InputGuard::Tap(factory)) = (&keyboard_layout_state, &input)
+                && state.take_changed()
+            {
+                objc2::rc::autoreleasepool(|_| refresh_keyboard_layout(mtm, factory));
             }
             if controller_state.take_discovery() {
                 discovery_pending = true;

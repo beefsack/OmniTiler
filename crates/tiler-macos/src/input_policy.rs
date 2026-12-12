@@ -41,10 +41,13 @@
 //!
 //! Input admission (session, foreground scope/identity and typed topology)
 //! and the no-raw-key rule (counters and static tokens only, never key
-//! codes/flags/titles) live in [`crate::native_input`]; this module only
-//! selects which catalogue chords arm.
+//! codes/flags/titles) live in [`crate::native_input`]; this module selects
+//! which catalogue chords arm and resolves their legacy ANSI codes against
+//! the active keyboard layout.
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", test))]
+use tiler_core::shortcuts::{KeyClass, KeyCode};
 
 use crate::config::ProbeModifier;
 use crate::runtime_types::TileBinding;
@@ -76,6 +79,121 @@ const BASIC_KEYCODES: [u32; 12] = [
 
 /// Arrow keycodes: the Mission Control Ctrl+arrow conflict surface.
 const ARROW_KEYCODES: [u32; 4] = [KEY_LEFT, KEY_RIGHT, KEY_DOWN, KEY_UP];
+/// Active mnemonics, each paired once with its legacy ANSI code.
+#[cfg(any(target_os = "macos", test))]
+const ACTIVE_MNEMONICS: [(KeyCode, u32); 8] = [
+    (KeyCode::KeyH, KEY_H),
+    (KeyCode::KeyJ, KEY_J),
+    (KeyCode::KeyK, KEY_K),
+    (KeyCode::KeyL, KEY_L),
+    (KeyCode::KeyG, KEY_G),
+    (KeyCode::KeyO, KEY_O),
+    (KeyCode::KeyM, KEY_M),
+    (KeyCode::KeyY, KEY_Y),
+];
+
+/// Positional physical codes (workspace digits, arrows) never move.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+fn is_positional_physical_code(key_code: u32) -> bool {
+    ARROW_KEYCODES.contains(&key_code) || crate::desktop_shortcuts::is_digit_keycode(key_code)
+}
+
+/// Resolution of the eight active mnemonics against an active layout's
+/// base glyphs (native table indexed by mac virtual keycode; each pair is
+/// the ASCII-alphanumeric base/Shift glyph). Actual glyphs are assigned
+/// for every letter first — lowest usable position on duplicates, never a
+/// positional digit/arrow code — then a missing letter falls back to its
+/// US ANSI position only if no actual assignment occupies it; otherwise
+/// it is unresolved. Absent data therefore leaves plain ANSI valid.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyboardLayout {
+    /// Per [`ACTIVE_MNEMONICS`] entry; `None` when unresolved.
+    mnemonic_codes: [Option<u32>; 8],
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl KeyboardLayout {
+    /// Resolve from native translations; only base glyphs are consulted,
+    /// so resolution is independent of any chord's Shift/Alt arm.
+    #[must_use]
+    pub(crate) fn new(translations: Option<[(Option<u8>, Option<u8>); 128]>) -> Self {
+        let mut mnemonic_codes: [Option<u32>; 8] = [None; 8];
+        if let Some(table) = translations {
+            for (index, &(key, _legacy)) in ACTIVE_MNEMONICS.iter().enumerate() {
+                let letter = key.as_str().as_bytes()[0];
+                for (physical, &(base, _shifted)) in table.iter().enumerate() {
+                    let Some(base) = base else { continue };
+                    let key_code = physical as u32;
+                    if base.eq_ignore_ascii_case(&letter) && !is_positional_physical_code(key_code)
+                    {
+                        mnemonic_codes[index] = Some(key_code);
+                        break;
+                    }
+                }
+            }
+        }
+        for (index, &(_key, legacy)) in ACTIVE_MNEMONICS.iter().enumerate() {
+            if mnemonic_codes[index].is_none()
+                && !is_positional_physical_code(legacy)
+                && !mnemonic_codes.contains(&Some(legacy))
+            {
+                mnemonic_codes[index] = Some(legacy);
+            }
+        }
+        Self { mnemonic_codes }
+    }
+
+    /// Map a catalogue legacy ANSI code through the typed resolver when
+    /// it is an active mnemonic; digits, arrows, and unrecognized legacy
+    /// codes are preserved unchanged.
+    #[must_use]
+    pub(crate) fn translate(&self, legacy_ansi_code: u32) -> Option<u32> {
+        match ACTIVE_MNEMONICS
+            .iter()
+            .find_map(|&(key, legacy)| (legacy == legacy_ansi_code).then_some(key))
+        {
+            Some(key) => self.translate_key(key),
+            None => Some(legacy_ansi_code),
+        }
+    }
+
+    /// Typed resolution by [`KeyCode::class`]: positional keys keep their
+    /// physical code, active mnemonics use the resolved table, all other
+    /// keys resolve to `None`.
+    #[must_use]
+    pub(crate) fn translate_key(&self, key: KeyCode) -> Option<u32> {
+        match key.class() {
+            KeyClass::Positional => Self::positional_code(key),
+            KeyClass::Mnemonic => ACTIVE_MNEMONICS
+                .iter()
+                .position(|&(candidate, _legacy)| candidate == key)
+                .and_then(|index| self.mnemonic_codes[index]),
+            KeyClass::Punctuation => None,
+        }
+    }
+
+    fn positional_code(key: KeyCode) -> Option<u32> {
+        match key {
+            KeyCode::Digit1 => crate::desktop_shortcuts::desktop_digit_keycode(1),
+            KeyCode::Digit2 => crate::desktop_shortcuts::desktop_digit_keycode(2),
+            KeyCode::Digit3 => crate::desktop_shortcuts::desktop_digit_keycode(3),
+            KeyCode::Digit4 => crate::desktop_shortcuts::desktop_digit_keycode(4),
+            KeyCode::Digit5 => crate::desktop_shortcuts::desktop_digit_keycode(5),
+            KeyCode::Digit6 => crate::desktop_shortcuts::desktop_digit_keycode(6),
+            KeyCode::Digit7 => crate::desktop_shortcuts::desktop_digit_keycode(7),
+            KeyCode::Digit8 => crate::desktop_shortcuts::desktop_digit_keycode(8),
+            KeyCode::Digit9 => crate::desktop_shortcuts::desktop_digit_keycode(9),
+            KeyCode::Digit0 => crate::desktop_shortcuts::desktop_digit_keycode(10),
+            KeyCode::ArrowLeft => Some(KEY_LEFT),
+            KeyCode::ArrowRight => Some(KEY_RIGHT),
+            KeyCode::ArrowDown => Some(KEY_DOWN),
+            KeyCode::ArrowUp => Some(KEY_UP),
+            _ => None,
+        }
+    }
+}
 
 /// Which interception preset the product tile arms. Defaults to Authentic
 /// (the selected product behavior: own conflicting window-management
@@ -612,5 +730,235 @@ mod tests {
         assert!(is_basic_keycode(KEY_Y));
         assert!(!is_basic_keycode(0x00));
         assert!(!is_basic_keycode(0x12));
+    }
+
+    // KeyboardLayout: partial plain fixtures (relevant positions only;
+    // `Some` bytes are ASCII alphanumeric, per the native pair contract).
+
+    type LayoutEntry = (u32, Option<u8>, Option<u8>);
+
+    fn letter_entry(code: u32, letter: u8) -> LayoutEntry {
+        (
+            code,
+            Some(letter.to_ascii_lowercase()),
+            Some(letter.to_ascii_uppercase()),
+        )
+    }
+
+    fn layout_table(entries: &[LayoutEntry]) -> [(Option<u8>, Option<u8>); 128] {
+        let mut table = [(None, None); 128];
+        for &(code, base, shifted) in entries {
+            table[code as usize] = (base, shifted);
+        }
+        table
+    }
+
+    fn assert_translations(layout: &KeyboardLayout, cases: &[(u32, Option<u32>)]) {
+        for &(legacy, expected) in cases {
+            assert_eq!(layout.translate(legacy), expected, "legacy {legacy:#x}");
+        }
+    }
+
+    fn assert_positions_never_move(layout: &KeyboardLayout) {
+        for desktop in 1..=10 {
+            let code = crate::desktop_shortcuts::desktop_digit_keycode(desktop).expect("digit");
+            assert_eq!(layout.translate(code), Some(code), "digit {code:#x}");
+        }
+        for code in ARROW_KEYCODES {
+            assert_eq!(layout.translate(code), Some(code), "arrow {code:#x}");
+        }
+    }
+
+    fn ansi_cases() -> Vec<(u32, Option<u32>)> {
+        ACTIVE_MNEMONICS
+            .iter()
+            .map(|&(_key, legacy)| (legacy, Some(legacy)))
+            .collect()
+    }
+
+    fn us_layout() -> [(Option<u8>, Option<u8>); 128] {
+        layout_table(&[
+            letter_entry(KEY_H, b'H'),
+            letter_entry(KEY_J, b'J'),
+            letter_entry(KEY_K, b'K'),
+            letter_entry(KEY_L, b'L'),
+            letter_entry(KEY_G, b'G'),
+            letter_entry(KEY_O, b'O'),
+            letter_entry(KEY_M, b'M'),
+            letter_entry(KEY_Y, b'Y'),
+        ])
+    }
+
+    fn azerty_layout() -> [(Option<u8>, Option<u8>); 128] {
+        // French AZERTY keeps T/Y on their US positions; M moves to `;`.
+        // The digit row carries digits only on the Shift arm.
+        let mut entries = vec![
+            letter_entry(KEY_H, b'H'),
+            letter_entry(KEY_J, b'J'),
+            letter_entry(KEY_K, b'K'),
+            letter_entry(KEY_L, b'L'),
+            letter_entry(KEY_G, b'G'),
+            letter_entry(KEY_O, b'O'),
+            letter_entry(0x29, b'M'),
+            letter_entry(KEY_Y, b'Y'),
+        ];
+        entries.extend(
+            [
+                (0x12, b'1'),
+                (0x13, b'2'),
+                (0x14, b'3'),
+                (0x15, b'4'),
+                (0x17, b'5'),
+                (0x16, b'6'),
+                (0x1A, b'7'),
+                (0x1C, b'8'),
+                (0x19, b'9'),
+                (0x1D, b'0'),
+            ]
+            .iter()
+            .map(|&(code, digit)| (code, None, Some(digit))),
+        );
+        layout_table(&entries)
+    }
+
+    fn qwertz_layout() -> [(Option<u8>, Option<u8>); 128] {
+        layout_table(&[
+            letter_entry(KEY_H, b'H'),
+            letter_entry(KEY_J, b'J'),
+            letter_entry(KEY_K, b'K'),
+            letter_entry(KEY_L, b'L'),
+            letter_entry(KEY_G, b'G'),
+            letter_entry(KEY_O, b'O'),
+            letter_entry(KEY_M, b'M'),
+            letter_entry(0x06, b'Y'),
+        ])
+    }
+
+    fn dvorak_layout() -> [(Option<u8>, Option<u8>); 128] {
+        layout_table(&[
+            letter_entry(0x26, b'H'),
+            letter_entry(0x08, b'J'),
+            letter_entry(0x09, b'K'),
+            letter_entry(0x23, b'L'),
+            letter_entry(0x20, b'G'),
+            letter_entry(0x01, b'O'),
+            letter_entry(KEY_M, b'M'),
+            letter_entry(0x11, b'Y'),
+        ])
+    }
+
+    #[test]
+    fn absent_data_keeps_plain_ansi() {
+        for layout in [
+            KeyboardLayout::new(None),
+            KeyboardLayout::new(Some([(None, None); 128])),
+        ] {
+            assert_translations(&layout, &ansi_cases());
+            assert_positions_never_move(&layout);
+            assert_eq!(layout.translate(0x33), Some(0x33));
+        }
+    }
+
+    #[test]
+    fn us_positions_are_identity() {
+        let layout = KeyboardLayout::new(Some(us_layout()));
+        assert_translations(&layout, &ansi_cases());
+        assert_positions_never_move(&layout);
+    }
+
+    #[test]
+    fn azerty_moves_m_and_keeps_shifted_digits_positional() {
+        let layout = KeyboardLayout::new(Some(azerty_layout()));
+        assert_translations(
+            &layout,
+            &[
+                (KEY_M, Some(0x29)),
+                (KEY_Y, Some(KEY_Y)),
+                (KEY_H, Some(KEY_H)),
+            ],
+        );
+        assert_positions_never_move(&layout);
+    }
+
+    #[test]
+    fn qwertz_moves_y_to_z_position() {
+        let layout = KeyboardLayout::new(Some(qwertz_layout()));
+        assert_translations(
+            &layout,
+            &[
+                (KEY_Y, Some(0x06)),
+                (KEY_M, Some(KEY_M)),
+                (KEY_H, Some(KEY_H)),
+            ],
+        );
+        assert_positions_never_move(&layout);
+    }
+
+    #[test]
+    fn dvorak_relocates_by_base_glyph() {
+        let layout = KeyboardLayout::new(Some(dvorak_layout()));
+        assert_translations(
+            &layout,
+            &[
+                (KEY_H, Some(0x26)),
+                (KEY_J, Some(0x08)),
+                (KEY_K, Some(0x09)),
+                (KEY_L, Some(0x23)),
+                (KEY_G, Some(0x20)),
+                (KEY_O, Some(0x01)),
+                (KEY_M, Some(KEY_M)),
+                (KEY_Y, Some(0x11)),
+            ],
+        );
+    }
+
+    #[test]
+    fn missing_letter_fallback_never_steals_actual_glyph() {
+        let layout = KeyboardLayout::new(Some(layout_table(&[letter_entry(0x26, b'H')])));
+        assert_translations(
+            &layout,
+            &[(KEY_H, Some(0x26)), (KEY_J, None), (KEY_K, Some(KEY_K))],
+        );
+        let layout = KeyboardLayout::new(Some(layout_table(&[letter_entry(KEY_H, b'K')])));
+        assert_translations(&layout, &[(KEY_K, Some(KEY_H)), (KEY_H, None)]);
+    }
+
+    #[test]
+    fn duplicate_glyph_prefers_lowest_real_position() {
+        let layout = KeyboardLayout::new(Some(layout_table(&[
+            letter_entry(0x26, b'H'),
+            letter_entry(0x20, b'H'),
+        ])));
+        assert_translations(&layout, &[(KEY_H, Some(0x20))]);
+    }
+
+    #[test]
+    fn glyph_on_positional_code_is_not_a_candidate() {
+        let layout = KeyboardLayout::new(Some(layout_table(&[
+            letter_entry(0x12, b'Y'),
+            letter_entry(0x11, b'Y'),
+            letter_entry(KEY_LEFT, b'J'),
+        ])));
+        assert_translations(&layout, &[(KEY_Y, Some(0x11)), (KEY_J, Some(KEY_J))]);
+    }
+
+    #[test]
+    fn shifted_glyph_alone_does_not_resolve() {
+        let layout = KeyboardLayout::new(Some(layout_table(&[(0x26, None, Some(b'H'))])));
+        assert_translations(&layout, &[(KEY_H, Some(KEY_H)), (KEY_J, Some(KEY_J))]);
+    }
+
+    #[test]
+    fn typed_keys_resolve_directly() {
+        let dvorak = KeyboardLayout::new(Some(dvorak_layout()));
+        assert_eq!(dvorak.translate_key(KeyCode::KeyH), Some(0x26));
+        assert_eq!(dvorak.translate_key(KeyCode::KeyY), Some(0x11));
+        let azerty = KeyboardLayout::new(Some(azerty_layout()));
+        assert_eq!(
+            azerty.translate_key(KeyCode::Digit1),
+            crate::desktop_shortcuts::desktop_digit_keycode(1)
+        );
+        assert_eq!(azerty.translate_key(KeyCode::ArrowLeft), Some(KEY_LEFT));
+        assert_eq!(azerty.translate_key(KeyCode::Minus), None);
     }
 }

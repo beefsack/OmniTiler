@@ -73,6 +73,10 @@ pub use crate::runtime_observe::BackendSnapshot;
 /// [`crate::input_match::decide_tap_event`]): extra modifiers must fail the
 /// match, which a single [`ProbeModifier`] cannot represent. Matching (exact
 /// chord, key down only) happens in the input owner, never in the source.
+/// For tap-sourced events `key_code` is the canonical catalogue identity
+/// the tap forwarded (its callback already matched the hardware event
+/// against the layout-resolved physical code), so downstream matching
+/// must never reinterpret it through a keyboard layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawKeyEvent {
     pub kind: TapKeyKind,
@@ -257,6 +261,18 @@ pub trait InputSource {
     /// default `None`; a signal is only ever an extra wake, never the truth.
     fn stop_wake(&self) -> Option<crate::ffi::MainWakeSignal> {
         None
+    }
+
+    /// Take the canonical key codes whose physical binding moved since
+    /// this source last reported (bit `code` set per moved catalogue
+    /// key code), accumulated by a keyboard-layout swap inside `next`.
+    /// The input owner applies it after every `next` return, before
+    /// processing the returned event, to reset only the toggle holds
+    /// those codes set; unchanged holds keep their real key-up release.
+    /// Silent state, never an event: no diagnostic rides it. Default
+    /// empty (sources without layout translation move nothing).
+    fn take_toggle_hold_invalidation(&mut self) -> u128 {
+        0
     }
 }
 

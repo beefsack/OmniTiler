@@ -57,6 +57,94 @@ pub(crate) fn chord_table(
         .collect()
 }
 
+/// Toggle-hold state for the input owner: one toggle per discrete press
+/// (held auto-repeat downs consume without dispatch). Each hold records
+/// the canonical catalogue code of the actual matched down that set
+/// it — the stable identity every tap-sourced edge carries under any
+/// keyboard layout — so a remapped key-up releases exactly the hold
+/// its down set. A layout swap that strands a release (the old
+/// physical code no longer forwards as that toggle) reports the moved
+/// canonical codes through [`ToggleHolds::invalidate_moved`], resetting
+/// only the holds those codes set, without replaying any action and
+/// without a fabricated key-up; unmoved holds keep their real release.
+#[derive(Debug, Default)]
+pub(crate) struct ToggleHolds {
+    orientation: Option<u32>,
+    maximize: Option<u32>,
+    workspace_tiling: Option<u32>,
+}
+
+impl ToggleHolds {
+    /// Fresh state: no toggle held.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Consume one matched KeyDown carrying canonical `key_code`:
+    /// `true` when it should dispatch. A toggle records the code and
+    /// repeats while held return `false`; every other action always
+    /// dispatches.
+    pub(crate) fn consume_down(&mut self, action: &InputSemanticAction, key_code: u32) -> bool {
+        let held = match action {
+            InputSemanticAction::ToggleOrientation => &mut self.orientation,
+            InputSemanticAction::ToggleMaximize => &mut self.maximize,
+            InputSemanticAction::ToggleWorkspaceTiling => &mut self.workspace_tiling,
+            _ => return true,
+        };
+        if held.is_some() {
+            return false;
+        }
+        *held = Some(key_code);
+        true
+    }
+
+    /// Release the hold whose recorded canonical code a forwarded key-up
+    /// carries. Unknown codes release nothing.
+    pub(crate) fn release_key_up(&mut self, key_code: u32) {
+        for held in [
+            &mut self.orientation,
+            &mut self.maximize,
+            &mut self.workspace_tiling,
+        ] {
+            if *held == Some(key_code) {
+                *held = None;
+            }
+        }
+    }
+
+    /// Reset only the holds whose recorded canonical code moved in a
+    /// layout swap (`moved` bit per code, from the source). Holds on
+    /// unmoved codes are preserved with their real release still owed.
+    pub(crate) fn invalidate_moved(&mut self, moved: u128) {
+        for held in [
+            &mut self.orientation,
+            &mut self.maximize,
+            &mut self.workspace_tiling,
+        ] {
+            if let Some(code) = *held
+                && code < 128
+                && moved & (1u128 << code) != 0
+            {
+                *held = None;
+            }
+        }
+    }
+
+    /// Current hold for one toggle action (tests; non-toggle actions
+    /// never hold).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_held(&self, action: &InputSemanticAction) -> bool {
+        match action {
+            InputSemanticAction::ToggleOrientation => self.orientation.is_some(),
+            InputSemanticAction::ToggleMaximize => self.maximize.is_some(),
+            InputSemanticAction::ToggleWorkspaceTiling => self.workspace_tiling.is_some(),
+            _ => false,
+        }
+    }
+}
+
 /// Pure production chord mapping for one KeyDown over the precomputed table:
 /// the first exact match wins (the config validator forbids duplicate
 /// chords); inexact modifiers (including extras) and unrelated keys return
@@ -117,23 +205,19 @@ pub(crate) fn input_main_bound(
         }
     };
     // Exact chord table built once for this input-owner thread; each hit
-    // reuses it (no per-hit tuning work).
+    // reuses it (no per-hit tuning work). Its match codes are the stable
+    // catalogue identities the tap forwards, so semantic matching never
+    // reinterprets an edge through the active keyboard layout.
     let table = chord_table(modifier, bindings);
-    // Orientation/maximize toggle hold: one toggle per discrete press (Windows
-    // R-LAY-01 parity — held auto-repeat downs consume without dispatch,
-    // release/repress toggles again). The same rule covers the neutral
-    // current-workspace tiling toggle (a held Y must never flip the mode
-    // repeatedly). Each hold tracks its physical key code:
-    // any key-up on that code releases it, so a chord broken by an early
-    // modifier release can never wedge the next press. Focus, move, float,
-    // and resize chords repeat while held (existing behavior; resize advances
-    // its press-index schedule per down). Product tile arms tap/off sources,
-    // which deliver both edges; a downs-only source would hold after the
-    // first orientation, maximize, or tiling toggle press (documented, never
-    // a product path — the tile offers tap/off only).
-    let mut orientation_held = false;
-    let mut maximize_held = false;
-    let mut workspace_tiling_held = false;
+    // Orientation/maximize/workspace-tiling toggle holds: one toggle per
+    // discrete press (Windows R-LAY-01 parity — held auto-repeat downs
+    // consume without dispatch, release/repress toggles again). Focus,
+    // move, float, and resize chords repeat while held (existing
+    // behavior; resize advances its press-index schedule per down).
+    // Product tile arms tap/off sources, which deliver both edges; a
+    // downs-only source would hold after the first toggle press
+    // (documented, never a product path — the tile offers tap/off only).
+    let mut holds = ToggleHolds::new();
     let mut dispatched = 0;
     let mut dispatch_closed = 0;
     // The source is destroyed here on thread exit.
@@ -152,17 +236,14 @@ pub(crate) fn input_main_bound(
             emit(&shared, 0, 0, 0, "input", "eos-unexpected", 0);
             break;
         };
-        // Key-ups never forward.
+        // Layout invalidation first: a swap inside this `next` strands
+        // releases on moved physical codes; reset only those holds
+        // before the returned edge is interpreted.
+        holds.invalidate_moved(source.take_toggle_hold_invalidation());
+        // Key-ups never forward (they only release toggle holds, keyed
+        // on the canonical catalogue code the edge carries).
         if event.kind != TapKeyKind::KeyDown {
-            if event.key_code == crate::input_policy::KEY_O {
-                orientation_held = false;
-            }
-            if event.key_code == crate::input_policy::KEY_M {
-                maximize_held = false;
-            }
-            if event.key_code == crate::input_policy::KEY_Y {
-                workspace_tiling_held = false;
-            }
+            holds.release_key_up(event.key_code);
             {
                 let mut guard = lock_shared(&shared);
                 guard.diagnostics.input_ignored += 1;
@@ -192,22 +273,13 @@ pub(crate) fn input_main_bound(
             }
             continue;
         };
-        let edge_held = match action {
-            InputSemanticAction::ToggleOrientation => Some(&mut orientation_held),
-            InputSemanticAction::ToggleMaximize => Some(&mut maximize_held),
-            InputSemanticAction::ToggleWorkspaceTiling => Some(&mut workspace_tiling_held),
-            _ => None,
-        };
-        if let Some(held) = edge_held {
-            if *held {
-                {
-                    let mut guard = lock_shared(&shared);
-                    guard.diagnostics.input_ignored += 1;
-                    guard.notify_test_waiters();
-                }
-                continue;
+        if !holds.consume_down(&action, event.key_code) {
+            {
+                let mut guard = lock_shared(&shared);
+                guard.diagnostics.input_ignored += 1;
+                guard.notify_test_waiters();
             }
-            *held = true;
+            continue;
         }
         // Bump before enqueue (see `invalidate_clock` in runtime): the
         // engine may dequeue the instant the job lands. User intent rides

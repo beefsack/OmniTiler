@@ -1319,3 +1319,218 @@ fn subscribed_quiet_fallback_deadline_is_next_grid_tick_after_saved_now() {
         next + Duration::from_secs(4)
     );
 }
+
+// Keyboard-layout integration: remapped physical positions drive the
+// same canonical catalogue edges downstream. The fixture moves H, M,
+// and Y off their US positions and leaves the digit row Shift-only.
+
+fn remapped_test_layout() -> crate::input_policy::KeyboardLayout {
+    use crate::input_policy::KeyboardLayout;
+    let letter = |table: &mut [(Option<u8>, Option<u8>); 128], code: u32, glyph: u8| {
+        table[code as usize] = (
+            Some(glyph.to_ascii_lowercase()),
+            Some(glyph.to_ascii_uppercase()),
+        );
+    };
+    let mut table = [(None, None); 128];
+    letter(&mut table, 0x01, b'H');
+    letter(&mut table, KEY_J, b'J');
+    letter(&mut table, KEY_K, b'K');
+    letter(&mut table, KEY_L, b'L');
+    letter(&mut table, KEY_G, b'G');
+    letter(&mut table, KEY_O, b'O');
+    letter(&mut table, 0x29, b'M');
+    letter(&mut table, 0x06, b'Y');
+    // AZERTY-shaped digit row: digits exist only on the Shift plane.
+    table[0x12] = (None, Some(b'1'));
+    KeyboardLayout::new(Some(table))
+}
+
+#[test]
+fn keyboard_layout_remapped_physical_specs_drive_canonical_edges() {
+    use crate::ffi::TapHit;
+    use crate::runtime_backend::RawKeyEvent;
+    use crate::runtime_input::{ToggleHolds, action_for_key_down, chord_table};
+
+    let bindings = tile_catalogue();
+    let layout = remapped_test_layout();
+    let specs = tap_specs_with_layout(ProbeModifier::Ctrl, &bindings, &layout);
+    let ansi_specs = tap_specs_for(ProbeModifier::Ctrl, &bindings);
+    // No data compiles exactly the plain-ANSI table the diagnostics use.
+    assert_eq!(
+        ansi_specs,
+        tap_specs_with_layout(
+            ProbeModifier::Ctrl,
+            &bindings,
+            &crate::input_policy::KeyboardLayout::new(None)
+        )
+    );
+    // Complete-table swap: same order, stable identities, and flags;
+    // only the physical match codes move.
+    assert_eq!(specs.len(), ansi_specs.len());
+    for (new, old) in specs.iter().zip(ansi_specs.iter()) {
+        assert_eq!(new.key_code, old.key_code);
+        assert_eq!(new.want_flags, old.want_flags);
+        assert_eq!(new.flags_mask, old.flags_mask);
+    }
+    let spec_for = |key_code: u32| {
+        specs
+            .iter()
+            .find(|spec| spec.key_code == key_code)
+            .expect("catalogue spec")
+    };
+    assert_eq!(spec_for(KEY_M).want_code, 0x29);
+    assert_eq!(spec_for(KEY_Y).want_code, 0x06);
+    assert_eq!(spec_for(KEY_H).want_code, 0x01);
+    // Positional digits never move, even with no base-plane digit glyph.
+    let product = crate::tile::product_catalogue();
+    let product_specs = tap_specs_with_layout(ProbeModifier::Ctrl, &product, &layout);
+    let digit1 = crate::desktop_shortcuts::desktop_digit_keycode(1).expect("digit 1");
+    assert!(
+        product_specs
+            .iter()
+            .filter(|spec| spec.key_code == digit1)
+            .all(|spec| spec.want_code == i64::from(digit1)),
+        "digit specs stay positional"
+    );
+
+    // Real callback seam (macOS): the remapped physical position
+    // forwards the stable identity; the US position for that identity
+    // forwards nothing under the new layout.
+    #[cfg(target_os = "macos")]
+    {
+        use crate::ffi::TapChordTable;
+        let (ctrl_flags, _) = cg_flag_bits(ProbeModifier::Ctrl);
+        let callback = TapChordTable::prepare(&specs).expect("non-empty chord table");
+        assert_eq!(
+            callback.step(TapKeyKind::KeyDown, ctrl_flags, 0x29, true),
+            Some((KEY_M, true))
+        );
+        assert_eq!(
+            callback.step(TapKeyKind::KeyUp, ctrl_flags, 0x29, true),
+            Some((KEY_M, true))
+        );
+        assert_eq!(
+            callback.step(TapKeyKind::KeyDown, ctrl_flags, i64::from(KEY_M), true),
+            None
+        );
+    }
+
+    // Down/repeat/up through the real drain and runtime semantic seams.
+    let (ctrl_flags, _) = cg_flag_bits(ProbeModifier::Ctrl);
+    let table = chord_table(ProbeModifier::Ctrl, &bindings);
+    let mut holds = ToggleHolds::new();
+    let hit = |key_code: u32, down: bool| TapHit {
+        key_code,
+        down,
+        flags: ctrl_flags,
+        tap_us: 0,
+    };
+    // A hit forwarded under the pre-change (ANSI) specs is admitted and
+    // resolved identically under the new specs: admission and semantic
+    // matching consume the forwarded stable edge, never a mixed table.
+    let pre_change = drain_received_hit(&ansi_specs, &hit(KEY_M, true), || Ok(()))
+        .expect("pre-change hit drains");
+    assert_eq!(pre_change.key_code, KEY_M);
+    assert!(consumed_hit_owned(&specs, KEY_M, ctrl_flags));
+    let down = drain_received_hit(&specs, &hit(KEY_M, true), || Ok(())).expect("owned down admits");
+    assert_eq!(
+        down,
+        RawKeyEvent {
+            kind: TapKeyKind::KeyDown,
+            flags: ctrl_flags,
+            key_code: KEY_M,
+            tap_us: 0,
+        }
+    );
+    let action = action_for_key_down(&table, down.flags, down.key_code).expect("maximize chord");
+    assert_eq!(action, InputSemanticAction::ToggleMaximize);
+    assert!(
+        holds.consume_down(&action, down.key_code),
+        "first press dispatches"
+    );
+    // Held auto-repeat of the same canonical down consumes, no dispatch.
+    let repeat = drain_received_hit(&specs, &hit(KEY_M, true), || Ok(())).expect("repeat drains");
+    let repeat_action =
+        action_for_key_down(&table, repeat.flags, repeat.key_code).expect("repeat chord");
+    assert!(
+        !holds.consume_down(&repeat_action, repeat.key_code),
+        "repeat is held"
+    );
+    // The canonical up releases the hold (admission is never consulted).
+    let up = drain_received_hit(&specs, &hit(KEY_M, false), || {
+        panic!("key-up cannot reach admission")
+    })
+    .expect("up forwards");
+    assert_eq!(up.kind, TapKeyKind::KeyUp);
+    holds.release_key_up(up.key_code);
+    assert!(!holds.is_held(&InputSemanticAction::ToggleMaximize));
+    assert!(
+        holds.consume_down(&InputSemanticAction::ToggleMaximize, KEY_M),
+        "repress dispatches again"
+    );
+    // A remapped letter resolves to its catalogue action and repeats.
+    let h_down =
+        drain_received_hit(&specs, &hit(KEY_H, true), || Ok(())).expect("letter down admits");
+    let h_action = action_for_key_down(&table, h_down.flags, h_down.key_code).expect("focus chord");
+    assert_eq!(
+        h_action,
+        InputSemanticAction::FocusStep {
+            direction: InputDirection::Left
+        }
+    );
+    assert!(holds.consume_down(&h_action, h_down.key_code));
+    assert!(
+        holds.consume_down(&h_action, h_down.key_code),
+        "non-toggle chords repeat"
+    );
+    // The remapped workspace toggle resolves by stable identity too.
+    let y_down =
+        drain_received_hit(&specs, &hit(KEY_Y, true), || Ok(())).expect("toggle down admits");
+    assert_eq!(
+        action_for_key_down(&table, y_down.flags, y_down.key_code),
+        Some(InputSemanticAction::ToggleWorkspaceTiling)
+    );
+}
+
+#[test]
+fn keyboard_layout_remap_invalidates_only_moved_toggle_holds() {
+    use crate::runtime_input::ToggleHolds;
+
+    let bindings = tile_catalogue();
+    let ansi_specs = tap_specs_for(ProbeModifier::Ctrl, &bindings);
+    let layout = remapped_test_layout();
+    // Remapping the existing specs reproduces the from-bindings compile
+    // exactly, and reports every catalogue code whose physical match
+    // code moved: H, M, and Y here (O and the rest did not move).
+    let (candidate, moved) =
+        remap_specs_for_layout(&ansi_specs, &layout).expect("M, H, and Y move");
+    assert_eq!(
+        candidate,
+        tap_specs_with_layout(ProbeModifier::Ctrl, &bindings, &layout)
+    );
+    assert_eq!(
+        moved,
+        (1u128 << KEY_H) | (1u128 << KEY_M) | (1u128 << KEY_Y)
+    );
+    assert!(remap_specs_for_layout(&candidate, &layout).is_none());
+    let mut holds = ToggleHolds::new();
+    for (action, key_code) in [
+        (InputSemanticAction::ToggleOrientation, KEY_O),
+        (InputSemanticAction::ToggleMaximize, KEY_M),
+        (InputSemanticAction::ToggleWorkspaceTiling, KEY_Y),
+    ] {
+        assert!(holds.consume_down(&action, key_code));
+    }
+    // One invalidation pass resets only the moved holds; the unmoved
+    // orientation hold is preserved for its real key-up.
+    holds.invalidate_moved(moved);
+    assert!(!holds.is_held(&InputSemanticAction::ToggleMaximize));
+    assert!(!holds.is_held(&InputSemanticAction::ToggleWorkspaceTiling));
+    assert!(
+        holds.is_held(&InputSemanticAction::ToggleOrientation),
+        "an unmoved toggle keeps its real release"
+    );
+    holds.release_key_up(KEY_O);
+    assert!(!holds.is_held(&InputSemanticAction::ToggleOrientation));
+}
