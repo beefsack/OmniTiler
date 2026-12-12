@@ -1364,10 +1364,11 @@ pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     // A target-row-only read cannot confirm a posted swipe that did not
     // prove the complete all-display postimage. The core holds it pending.
     unproven_swipe_27: bool,
-    // Claim bound an exact core-authorized unhomed fullscreen grant: the
-    // existing pinned Mission Control owner performs the one native select
-    // for it on any display count, with the exact typed source fence.
-    unhomed_fullscreen: bool,
+    // Claim is a detached fullscreen slot select with a reply-bound
+    // detached destination: the existing pinned Mission Control owner
+    // performs the one native select for it on any display count, with
+    // the exact typed source and frozen-member fences.
+    detached_fullscreen: bool,
 }
 
 /// Production owner backend over live seams.
@@ -1404,7 +1405,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             pinned_keyboard_select: false,
             bound_desktop_select: false,
             unproven_swipe_27: false,
-            unhomed_fullscreen: false,
+            detached_fullscreen: false,
         }
     }
 
@@ -1436,7 +1437,10 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
         self.bound_desktop_select = crate::workspace_input::is_bound_trailing_reuse(claim)
             || (self.legs.published_separate == Some(true)
                 && bound_indicator_desktop_select(claim));
-        self.unhomed_fullscreen = claim.select_unhomed_fullscreen.is_some();
+        self.detached_fullscreen = matches!(
+            claim.action,
+            crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
+        ) && claim.select_detached_surface.is_some();
     }
 
     /// Attach the bounded read-only membership proof bridge. Production
@@ -1970,8 +1974,8 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
             )
     }
 
-    fn unhomed_fullscreen_select(&mut self) -> bool {
-        self.unhomed_fullscreen
+    fn detached_fullscreen_select(&mut self) -> bool {
+        self.detached_fullscreen
             && self.legs.pinned_cgid != 0
             && crate::select_owner::pinned_keyboard_route_allowed(
                 self.legs.published_displays.len(),

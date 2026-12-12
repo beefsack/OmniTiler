@@ -1193,7 +1193,9 @@ mod tests {
             InputSemanticAction::IndicatorSelectFullscreenSlot {
                 output: "macos-display-1".to_owned(),
                 surface: "secret-surface".to_owned(),
-                stamp: None,
+                rendered_generation: "secret-gen".to_owned(),
+                rendered_revision: 3,
+                rendered_observation_seq: 2,
             },
             InputSemanticAction::WorkspaceSend {
                 index: 9,

@@ -853,8 +853,9 @@ impl WorldTransaction<'_> {
                     self.finish_command_success_tail_v4(
                         dispatched.as_ref(),
                         command_seq,
-                        result,
+                        result.clone(),
                         Some(effect),
+                        CommandDisposition::Executed(result),
                         &held_scopes,
                         &mut effects,
                         &mut dispositions,
@@ -870,8 +871,27 @@ impl WorldTransaction<'_> {
                     self.finish_command_success_tail_v4(
                         dispatched.as_ref(),
                         command_seq,
+                        result.clone(),
+                        None,
+                        CommandDisposition::Executed(result),
+                        &held_scopes,
+                        &mut effects,
+                        &mut dispositions,
+                    );
+                    last_bookkeeping = Some(dispatched);
+                }
+                CommandApplied::RedundantDetached(destination) => {
+                    self.resweep_retiled(&mut held_scopes, &was_floating);
+                    self.build_staged_domains();
+                    self.settle_intent_admissions();
+                    self.sync_toggle_float_command(dispatched.as_ref());
+                    let result = self.world.command_result.take();
+                    self.finish_command_success_tail_v4(
+                        dispatched.as_ref(),
+                        command_seq,
                         result,
                         None,
+                        CommandDisposition::RedundantDetached(destination),
                         &held_scopes,
                         &mut effects,
                         &mut dispositions,
@@ -994,6 +1014,7 @@ impl WorldTransaction<'_> {
         command_seq: u64,
         result: Option<CommandResult>,
         effect: Option<crate::world_report::OneShotEffect>,
+        disposition: CommandDisposition,
         held_scopes: &BTreeSet<DomainKey>,
         effects: &mut Vec<crate::world_report::OneShotEffect>,
         dispositions: &mut Vec<BatchDisposition>,
@@ -1036,7 +1057,7 @@ impl WorldTransaction<'_> {
         }
         dispositions.push(BatchDisposition {
             seq: command_seq,
-            disposition: CommandDisposition::Executed(result),
+            disposition,
         });
     }
 
@@ -1110,17 +1131,22 @@ impl WorldTransaction<'_> {
         self.latch_floating_admissions();
         // Accepted home classifier: finalized membership plus this
         // accepted observation. A member on the exact surface (including a
-        // homed peer) suppresses its slot; the reply was already assembled
-        // and never reads this read-only evidence.
+        // homed peer) suppresses its slot. Only the proven publication
+        // stamp, the exact per-surface lifetime witnesses, and the
+        // per-output physical sources are retained past publication;
+        // the slots patch the pager image below and are otherwise not
+        // retained.
         let detached_fullscreen_view = self
             .connection
             .capabilities()
             .is_some_and(|capabilities| capabilities.detached_fullscreen_view);
-        self.world.unhomed_fullscreen = crate::world_unhomed_fullscreen::capture(
+        let captured_detached = crate::world_unhomed_fullscreen::capture(
             self.world,
             held_scopes,
             detached_fullscreen_view,
-            &reply,
+            &reply.core_generation,
+            issuing_revision,
+            reply.based_on_observation_seq,
         );
         // Finalized membership and floating admissions can drop windows or
         // outputs that were still in pre-reconcile `self.world.workspace.members` during
@@ -1145,6 +1171,20 @@ impl WorldTransaction<'_> {
         // reply carries the retained pager image.
         self.retain_pager_presentation_v4();
         reply.presentation = self.presentation_for_publish_v4();
+        let mut detached_by_output: BTreeMap<
+            crate::directional::OutputId,
+            Vec<crate::world_presentation::PagerDetachedSlot>,
+        > = captured_detached.slots.into_iter().collect();
+        for screen in &mut reply.presentation.pager {
+            if let Some(slots) =
+                detached_by_output.remove(&crate::directional::OutputId(screen.output.clone()))
+            {
+                screen.detached = slots;
+            }
+        }
+        self.world.detached_stamp = captured_detached.stamp;
+        self.world.detached_witnesses = captured_detached.witnesses;
+        self.world.detached_sources = captured_detached.sources;
         self.world.state_revision = issuing_revision;
         reply.state_revision = issuing_revision;
         reply.presentation.rev = issuing_revision;

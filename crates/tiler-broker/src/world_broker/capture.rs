@@ -375,6 +375,9 @@ impl WorldBroker {
                                             | tiler_core::world_report::CommandDisposition::Refused(
                                                 _
                                             )
+                                            | tiler_core::world_report::CommandDisposition::RedundantDetached(
+                                                _
+                                            )
                                             | tiler_core::world_report::CommandDisposition::AlreadyConsumed
                                     )
                             })
@@ -810,6 +813,7 @@ fn inline_results_for<'a>(
             CommandDisposition::Executed(result) => BrokerInlineResult::Ready {
                 result: result.as_ref(),
             },
+            CommandDisposition::RedundantDetached(_) => BrokerInlineResult::Ready { result: None },
             CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun => {
                 BrokerInlineResult::NotRun
             }

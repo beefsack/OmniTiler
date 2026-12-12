@@ -742,6 +742,9 @@ fn disposition_to_semantic(d: &CommandDisposition) -> SemanticOutcome {
         CommandDisposition::Refused(kind) => {
             SemanticOutcome::Refused(reject_kind_str(*kind).to_owned())
         }
+        CommandDisposition::RedundantDetached(_) => {
+            SemanticOutcome::Executed(typed_payload_to_semantic(&None))
+        }
         other => panic!("unexpected command disposition: {other:?}"),
     }
 }

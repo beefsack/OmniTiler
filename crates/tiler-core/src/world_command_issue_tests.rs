@@ -270,6 +270,9 @@ fn focus_command_effect_parity_with_unknown_refusal() {
             panic!("eligible focus must effect, got {kind} {message}")
         }
         CommandApplied::NoEffect => panic!("eligible focus must effect"),
+        CommandApplied::RedundantDetached(_) => {
+            panic!("eligible focus must effect, got redundant detached")
+        }
     }
     // Negative with the eligible control above: unknown lifetimes
     // refuse with the focus vocabulary.
@@ -330,6 +333,7 @@ fn sticky_transition_uses_issue_owner_with_ownerless_connection() {
         )
     }) {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => panic!(
             "eligible sticky ON must succeed with ownerless connection, got {kind} {message}"
         ),
@@ -409,6 +413,7 @@ fn sticky_toggle_float_clear_restages_staged_facts_only() {
     // content input.
     match engine.tx(|tx| tx.execute_sticky_toggle_float(7, &win, &BTreeSet::new())) {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => panic!(
             "staged toggle-float clear must succeed with no report input, got {kind} {message}"
         ),
@@ -503,6 +508,7 @@ fn sticky_composed_transition_restages_staged_facts_only() {
     // content input.
     match engine.tx(|tx| tx.execute_sticky_command(7, &win, Some(true), &BTreeSet::new())) {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => {
             panic!("staged composed ON must succeed with no report input, got {kind} {message}")
         }
@@ -577,6 +583,9 @@ fn local_toggle_orientation_uses_issue_owner_with_ownerless_connection() {
             );
         }
         CommandApplied::Effect(_) => panic!("orientation emits no focus effect"),
+        CommandApplied::RedundantDetached(_) => {
+            panic!("orientation emits no focus effect, got redundant detached")
+        }
     }
 }
 
@@ -605,6 +614,7 @@ fn toggle_maximize_focus_gate_reads_staged_not_contra() {
         )
     }) {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => {
             panic!("eligible maximize must toggle, refused {kind} {message}")
         }
@@ -660,6 +670,7 @@ fn toggle_maximize_focus_gate_reads_staged_not_contra() {
         CommandApplied::Rejected { kind, .. } => assert_eq!(kind, KIND_FOCUS),
         CommandApplied::NoEffect => panic!("staged unknown focus must refuse"),
         CommandApplied::Effect(_) => panic!("refusal mints no effect"),
+        CommandApplied::RedundantDetached(_) => panic!("refusal mints no effect"),
     }
     // Negative with staged eligibility intact: a held home scope
     // refuses; the contra report carries no held information.
@@ -686,6 +697,7 @@ fn toggle_maximize_focus_gate_reads_staged_not_contra() {
         CommandApplied::Rejected { kind, .. } => assert_eq!(kind, KIND_SCOPE_HELD),
         CommandApplied::NoEffect => panic!("held home scope must refuse"),
         CommandApplied::Effect(_) => panic!("refusal mints no effect"),
+        CommandApplied::RedundantDetached(_) => panic!("refusal mints no effect"),
     }
 }
 
@@ -731,6 +743,7 @@ fn composed_maximize_staged_inventory_and_barrier_gates() {
         )
     }) {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => {
             panic!("eligible composed maximize must toggle, refused {kind} {message}")
         }
@@ -775,6 +788,7 @@ fn composed_maximize_staged_inventory_and_barrier_gates() {
         CommandApplied::Rejected { kind, .. } => assert_eq!(kind, KIND_OPERATION),
         CommandApplied::NoEffect => panic!("partial staged inventory must refuse"),
         CommandApplied::Effect(_) => panic!("refusal mints no effect"),
+        CommandApplied::RedundantDetached(_) => panic!("refusal mints no effect"),
     }
     assert!(
         !partial_engine
@@ -808,6 +822,7 @@ fn composed_maximize_staged_inventory_and_barrier_gates() {
         CommandApplied::Rejected { kind, .. } => assert_eq!(kind, KIND_OPERATION),
         CommandApplied::NoEffect => panic!("staged barrier must refuse"),
         CommandApplied::Effect(_) => panic!("refusal mints no effect"),
+        CommandApplied::RedundantDetached(_) => panic!("refusal mints no effect"),
     }
     assert!(
         !barrier_engine
@@ -861,6 +876,7 @@ fn move_float_destination_reads_staged_screens_not_contra() {
         )
     }) {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => {
             panic!("eligible float move must apply, refused {kind} {message}")
         }
@@ -921,6 +937,7 @@ fn move_float_destination_reads_staged_screens_not_contra() {
         )
     }) {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => {
             panic!("missing staged screen must no-effect, refused {kind} {message}")
         }
@@ -1019,6 +1036,7 @@ fn shared_retain_view_fans_out_across_staged_screens_not_contra() {
             )
         }) {
             CommandApplied::NoEffect => {}
+            CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
             CommandApplied::Rejected { kind, message } => {
                 panic!("eligible view switch must move, refused {kind} {message}")
             }
@@ -1102,6 +1120,7 @@ fn global_unique_select_swap_gated_by_staged_inventory_not_contra() {
     });
     match applied {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => {
             panic!("eligible swap must move, refused {kind} {message}")
         }
@@ -1167,6 +1186,7 @@ fn global_unique_select_swap_gated_by_staged_inventory_not_contra() {
         CommandApplied::Rejected { kind, .. } => assert_eq!(kind, KIND_MIGRATION),
         CommandApplied::NoEffect => panic!("incomplete staged inventory must refuse"),
         CommandApplied::Effect(_) => panic!("refusal mints no effect"),
+        CommandApplied::RedundantDetached(_) => panic!("refusal mints no effect"),
     }
     assert_eq!(
         held_engine.world.workspace.views.get("out-a"),
@@ -1257,6 +1277,7 @@ fn migrate_mode_and_inventory_gates_read_staged_not_contra() {
         )
     }) {
         CommandApplied::NoEffect => {}
+        CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
         CommandApplied::Rejected { kind, message } => {
             panic!("eligible migration must carry, refused {kind} {message}")
         }
@@ -1326,6 +1347,7 @@ fn migrate_mode_and_inventory_gates_read_staged_not_contra() {
         }
         CommandApplied::NoEffect => panic!("shared migration must refuse"),
         CommandApplied::Effect(_) => panic!("refusal mints no effect"),
+        CommandApplied::RedundantDetached(_) => panic!("refusal mints no effect"),
     }
     // Negative with the eligible setup above: incomplete staged
     // inventory refuses while the contra report claims completeness.
@@ -1351,6 +1373,7 @@ fn migrate_mode_and_inventory_gates_read_staged_not_contra() {
         }
         CommandApplied::NoEffect => panic!("partial staged inventory must refuse"),
         CommandApplied::Effect(_) => panic!("refusal mints no effect"),
+        CommandApplied::RedundantDetached(_) => panic!("refusal mints no effect"),
     }
     assert_eq!(
         partial_engine.world.workspace.views.get("out-b"),
@@ -1429,6 +1452,7 @@ fn send_source_freeze_prefers_retained_home_over_current_action() {
         CommandApplied::Rejected { kind, .. } => assert_eq!(kind, KIND_SEND_WINDOW),
         CommandApplied::NoEffect => panic!("unfrozen implicit source must refuse"),
         CommandApplied::Effect(_) => panic!("refusal mints no effect"),
+        CommandApplied::RedundantDetached(_) => panic!("refusal mints no effect"),
     }
 }
 
@@ -1720,6 +1744,9 @@ fn hidden_focus_target_refuses_complete_and_incomplete() {
             CommandApplied::Effect(_) => {
                 panic!("{hidden_kind} focus must never effect (complete={inventory_complete})")
             }
+            CommandApplied::RedundantDetached(_) => {
+                panic!("{hidden_kind} focus must refuse, got redundant detached")
+            }
         }
         // Visible control: no blanket focus ban while hidden is staged.
         match engine.tx(|tx| {
@@ -1742,6 +1769,9 @@ fn hidden_focus_target_refuses_complete_and_incomplete() {
             CommandApplied::NoEffect => panic!(
                 "visible focus must effect with {hidden_kind} staged (complete={inventory_complete})"
             ),
+            CommandApplied::RedundantDetached(_) => {
+                panic!("visible focus must effect, got redundant detached")
+            }
         }
         // Observations preserved: the hidden row stays staged verbatim
         // with no controlled geometry and no hidden focus recorded.
@@ -1813,6 +1843,7 @@ fn hidden_directional_source_refuses_stale_complete_and_incomplete() {
             )
         }) {
             CommandApplied::NoEffect => {}
+            CommandApplied::RedundantDetached(_) => panic!("unexpected redundant detached"),
             CommandApplied::Rejected { kind, message } => panic!(
                 "{hidden_kind} directional source must stale-no-effect, refused {kind} {message}"
             ),

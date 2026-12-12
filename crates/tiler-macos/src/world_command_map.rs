@@ -103,6 +103,23 @@ pub(crate) fn select_command_with_capability(
                 workspace: WorkspaceId(workspace.clone()),
             })
         }
+        InputSemanticAction::IndicatorSelectFullscreenSlot {
+            output,
+            surface,
+            rendered_generation,
+            rendered_revision,
+            rendered_observation_seq,
+        } => tiler_core::ids::DetachedSurfaceId::parse(surface).map(|surface| {
+            WorldCommand::SelectDetached {
+                surface: tiler_core::world_report::DetachedRef {
+                    output: OutputId(output.clone()),
+                    surface,
+                },
+                rendered_generation: rendered_generation.clone(),
+                rendered_revision: *rendered_revision,
+                rendered_observation_seq: *rendered_observation_seq,
+            }
+        }),
         InputSemanticAction::WorkspaceSelect { index } if (1..=9).contains(index) => {
             Some(WorldCommand::SelectNumbered {
                 output: output.clone(),
@@ -1525,6 +1542,7 @@ mod trailing_command_tests {
             &ctx,
             &mut claim,
             &transfer.operation_id,
+            None,
         );
         assert_eq!(
             claim.select_target_output.as_deref(),

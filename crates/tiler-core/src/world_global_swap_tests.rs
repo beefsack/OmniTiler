@@ -1041,6 +1041,9 @@ fn global_unique_swap_failed_stay_keeps_world_unchanged() {
         CommandApplied::Effect(_) | CommandApplied::NoEffect => {
             panic!("refused swap must reject");
         }
+        CommandApplied::RedundantDetached(_) => {
+            panic!("refused swap must reject, not redundant-detach");
+        }
     }
     // The refusal leaves mapping/views/history, layout domains, members, and
     // retained flights exactly as before: no partial commit.

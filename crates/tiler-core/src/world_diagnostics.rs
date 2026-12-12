@@ -215,6 +215,7 @@ fn diag_command_op(command: &WorldCommand) -> &'static str {
         WorldCommand::Focus { .. } => "focus",
         WorldCommand::Send { .. } => "send",
         WorldCommand::SelectWorkspace { .. } => "select-workspace",
+        WorldCommand::SelectDetached { .. } => "select-detached",
         WorldCommand::SelectNumbered { .. } => "select-numbered",
         WorldCommand::SelectRelative { .. } => "select-relative",
         WorldCommand::SelectPrevious { .. } => "select-previous",

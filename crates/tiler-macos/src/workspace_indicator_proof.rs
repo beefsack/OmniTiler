@@ -1085,8 +1085,9 @@ mod live {
                 bindings: snapshot_bindings,
                 desires: snapshot_desires,
                 core_generation: snapshot_generation,
+                revision: snapshot_revision,
+                observation_seq: snapshot_observation_seq,
                 detached: snapshot_detached,
-                unhomed: snapshot_unhomed,
                 capture: snapshot_capture,
             } = self
                 .runtime
@@ -1104,7 +1105,11 @@ mod live {
                 &snapshot_bindings,
                 &snapshot_desires,
                 &snapshot_detached,
-                snapshot_unhomed.as_ref(),
+                &crate::workspace_indicator::FullscreenRenderStamp {
+                    generation: snapshot_generation.clone(),
+                    revision: snapshot_revision,
+                    observation_seq: snapshot_observation_seq,
+                },
                 &snapshot_generation,
                 &crate::pager_highlight::PagerHighlightStyle::default(),
                 ffi::border_system_accent(),

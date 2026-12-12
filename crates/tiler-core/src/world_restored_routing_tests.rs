@@ -2501,6 +2501,9 @@ fn exec_send_to_output_with_effect(
             ),
             None,
         )),
+        crate::world_commands::CommandApplied::RedundantDetached(_) => {
+            Err(CommandRejectKind::OperationRefused)
+        }
     }
 }
 

@@ -60,17 +60,18 @@ conformance target.
   `crates/tiler-protocol/tests/connection_settings_v4_record.rs` asserts exact byte
   equality in normal mode and re-records under
   `UPDATE_SETTINGS_V4_FIXTURES=1`.
-- Reply witnesses (94 WorldReply: 73 valid-wire, 21 reject-wire) are
+- Reply witnesses (97 WorldReply: 74 valid-wire, 23 reject-wire) are
   typed schema witnesses (not engine-produced behavioral evidence) recorded
   from explicit typed Rust values through the genuine strict reply encoder
   (`encode_reply_v4`, never decoded from old fixture replies or string-patched):
-  - The 73 valid-wire witnesses plus the 3 handshake-contextual rejects
+  - The 74 valid-wire witnesses plus the 4 handshake-contextual rejects
     (`invalid-above-unsupported`, `invalid-warp-unsupported`,
-    `invalid-sticky-native-free-target`) start as explicit typed
+    `invalid-sticky-native-free-target`,
+    `invalid-pager-detached-unsupported`) start as explicit typed
     `DecodedReplyV4` values in
     `crates/tiler-protocol/tests/active_reply_v4_record/valid_cases.rs`
     and round-trip strictly through `decode_reply_v4`.
-  - The 18 context-free rejects are deliberate mutations of freshly encoded
+  - The 19 context-free rejects are deliberate mutations of freshly encoded
     typed witnesses at the manifest `invalid.pointer` in
     `crates/tiler-protocol/tests/active_reply_v4_record/invalid_cases.rs`,
     preserving the manifest exact kind/message and single-pointer
@@ -132,7 +133,7 @@ conformance target.
   Normal mode verifies the committed messages against the same producers.
 - Retained intent-desire amendment: the required `intentWrites` lane is now
   `intentDesired` (typed `IntentDesire`, unique by `win`, opaque canonical
-  string or null, no alias). The 94 active reply witnesses are recorded by
+  string or null, no alias). The 97 active reply witnesses are recorded by
   the typed schema recorder (`active_reply_v4_record.rs`), while the ten
   embedded scenario adapter replies are recorded by the genuine engine
   visibility producer (`visibility_engine_record.rs`). Scenario jq assertions

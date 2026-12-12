@@ -3023,7 +3023,8 @@ mod stale_anchor_fence {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
-            last_unhomed_fullscreen: None,
+            last_reply_revision: 0,
+            last_reply_observation_seq: 0,
             last_occupancy_capture: None,
             indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
@@ -3311,6 +3312,7 @@ mod stale_anchor_fence {
         match verdict {
             DispatchVerdict::Applied {
                 select_operation: Some(operation),
+                ..
             } => operation.clone(),
             other => panic!("expected an applied select, got {other:?}"),
         }
@@ -3423,9 +3425,15 @@ mod stale_anchor_fence {
             .expect("command sequence");
         let marker = fixture
             .session
-            .engine_mut()
-            .redundant_detached_selection(command_seq)
-            .cloned()
+            .last_dispositions
+            .iter()
+            .find_map(|row| match (&row.disposition, row.seq) {
+                (
+                    tiler_core::world_report::CommandDisposition::RedundantDetached(destination),
+                    row_seq,
+                ) if row_seq == command_seq => Some(destination.clone()),
+                _ => None,
+            })
             .expect("exact-current detached selection publishes a core marker");
         assert_eq!(
             marker.surface,

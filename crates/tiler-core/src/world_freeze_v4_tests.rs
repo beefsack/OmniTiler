@@ -394,6 +394,9 @@ fn frozen_migration_new_view_cannot_authorize_after_v4_converge() {
         CommandApplied::Effect(_) | CommandApplied::NoEffect => {
             panic!("frozen None must refuse despite the converged view")
         }
+        CommandApplied::RedundantDetached(_) => {
+            panic!("frozen None must refuse, got redundant detached")
+        }
     }
 }
 
@@ -451,6 +454,9 @@ fn frozen_migration_unplugged_source_refuses_at_staged_topology_gate() {
         }
         CommandApplied::Effect(_) | CommandApplied::NoEffect => {
             panic!("unplugged frozen source must refuse, never retarget")
+        }
+        CommandApplied::RedundantDetached(_) => {
+            panic!("unplugged frozen source must refuse, got redundant detached")
         }
     }
 }
@@ -540,6 +546,9 @@ fn frozen_send_refuses_staged_rehome_through_execute_command() {
         ),
         CommandApplied::Effect(_) | CommandApplied::NoEffect => {
             panic!("frozen source must refuse the staged rehome")
+        }
+        CommandApplied::RedundantDetached(_) => {
+            panic!("frozen source must refuse, got redundant detached")
         }
     }
 }

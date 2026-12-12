@@ -822,15 +822,14 @@ pub(crate) struct Shared {
     /// exact output/SID as detached. Published atomically next to
     /// `last_presentation` under the same lock.
     pub(crate) last_detached_currents: Vec<crate::workspace_indicator::DetachedIndicatorCurrent>,
-    /// Core-owned accepted snapshot of detached fullscreen surfaces with
-    /// no retained logical Home, grouped by output with the exact accepted
-    /// physical current. `None` means the accepted observation was not
-    /// proven complete (unknown, never known-empty). Published atomically
-    /// next to `last_presentation` so the indicator render and click
-    /// verification share one reply's evidence; the engine still performs
-    /// the exact typed authorization at click.
-    pub(crate) last_unhomed_fullscreen:
-        Option<tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
+    /// State revision and observation sequence of the last applied reply,
+    /// published atomically next to `last_presentation` /
+    /// `last_core_generation` so a rendered detached fullscreen slot can
+    /// carry the exact reply stamp its pager row came from. Plain
+    /// metadata only: freshness is re-established core-side when the
+    /// click's ordinary command executes.
+    pub(crate) last_reply_revision: u64,
+    pub(crate) last_reply_observation_seq: u64,
     /// Retained occupancy stamped from the same CONSUMED accepted report as
     /// `last_presentation` (never the current shared native context sampled
     /// again). The report carries the provenance stamp (`capture_seq`,

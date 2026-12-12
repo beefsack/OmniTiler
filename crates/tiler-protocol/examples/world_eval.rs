@@ -110,6 +110,7 @@ fn encode_report_with_settlements(reply: String, dispositions: Vec<BatchDisposit
             let result = match d.disposition {
                 CommandDisposition::Executed(r) => r,
                 CommandDisposition::Refused(kind) => Some(CommandResult::Rejected { kind }),
+                CommandDisposition::RedundantDetached(_) => None,
                 CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun => return None,
             };
             Some(serde_json::json!({

@@ -543,6 +543,9 @@ fn view_return_fallback_records_effect_target_not_remembered() {
     let target = match applied {
         CommandApplied::Effect(effect) => effect.target,
         CommandApplied::NoEffect => panic!("fallback return must stage a focus effect"),
+        CommandApplied::RedundantDetached(_) => {
+            panic!("fallback return must stage a focus effect, got redundant detached")
+        }
         CommandApplied::Rejected { kind, message } => {
             panic!("fallback return must not refuse: {kind} {message}")
         }
@@ -1344,6 +1347,9 @@ fn local_move_direct_records_mover_without_sweep() {
     let target = match applied {
         CommandApplied::Effect(effect) => effect.target,
         CommandApplied::NoEffect => panic!("local move must stage a focus effect"),
+        CommandApplied::RedundantDetached(_) => {
+            panic!("local move must stage a focus effect, got redundant detached")
+        }
         CommandApplied::Rejected { kind, message } => {
             panic!("local move must not refuse: {kind} {message}")
         }
@@ -1415,6 +1421,9 @@ fn swap_neighbor_move_direct_records_mover_without_sweep() {
     let target = match applied {
         CommandApplied::Effect(effect) => effect.target,
         CommandApplied::NoEffect => panic!("swap must stage a focus effect"),
+        CommandApplied::RedundantDetached(_) => {
+            panic!("swap must stage a focus effect, got redundant detached")
+        }
         CommandApplied::Rejected { kind, message } => {
             panic!("swap must not refuse: {kind} {message}")
         }

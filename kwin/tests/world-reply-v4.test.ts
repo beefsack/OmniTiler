@@ -157,6 +157,25 @@ describe("world-reply-v4", () => {
         assert.equal(parseWorldReply(boundText(viewFirst)), null);
     });
 
+    it("pager detached lane refuses: KDE declares detachedFullscreenView false", () => {
+        // The unsupported lane never parses silently on this adapter: any
+        // screen-level `detached` key (nonempty, empty, or null) refuses
+        // the whole reply through the exact screen-keys gate.
+        const withDetached = (value: unknown) => {
+            const bad = clone("reply-observe.json");
+            const presentation = bad["presentation"] as Record<string, unknown>;
+            const pager = presentation["pager"] as Array<Record<string, unknown>>;
+            pager[0]!["detached"] = value;
+            return bad;
+        };
+        const slot = { surface: { kind: "detached", out: "out-a", surface: "native-a" }, current: true };
+        for (const value of [[slot], [], null, "detached"]) {
+            assert.equal(parseWorldReply(boundText(withDetached(value))), null, `detached ${JSON.stringify(value)} refuses`);
+        }
+        // The untouched witness (no detached key) still parses.
+        assert.ok(isCoreWorldReply(parseWorldReply(boundText(clone("reply-observe.json")))));
+    });
+
     it("dragPreview and core reply lanes decode truthfully", () => {
         const drag = parseWorldReply(boundText(doc("reply-result-drag-left.json")));
         assert.ok(isCoreWorldReply(drag));

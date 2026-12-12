@@ -2187,6 +2187,9 @@ fn window_state_preserves_exact_issuing_settlement_rejections() {
                                 tiler_core::world_report::CommandDisposition::Refused(kind) => {
                                     Some(tiler_core::world_report::CommandResult::Rejected { kind })
                                 }
+                                tiler_core::world_report::CommandDisposition::RedundantDetached(
+                                    _,
+                                ) => None,
                                 tiler_core::world_report::CommandDisposition::AlreadyConsumed
                                 | tiler_core::world_report::CommandDisposition::NotRun => None,
                             };

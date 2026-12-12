@@ -722,7 +722,16 @@ fn write_pager_v4<S: ReplySink>(pager: &[PagerScreen], sink: &mut S) -> Result<(
                         })
                     })
                 })
-            })
+            })?;
+            if !screen.detached.is_empty() {
+                scr.field_array("detached", &screen.detached, |slot, s| {
+                    s.write_object(|row| {
+                        row.field("surface", |s| write_detached_ref(s, &slot.surface))?;
+                        row.field_bool("current", slot.current)
+                    })
+                })?;
+            }
+            Ok(())
         })?;
     }
     sink.push_char(']');

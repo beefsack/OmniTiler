@@ -1025,6 +1025,9 @@ fn resize_refusal_diagnostic_reports_actual_internal_cause_with_context() {
         CommandApplied::Rejected { kind, .. } => kind,
         CommandApplied::NoEffect => panic!("singleton resize refuses, got NoEffect"),
         CommandApplied::Effect(_) => panic!("singleton resize refuses, got Effect"),
+        CommandApplied::RedundantDetached(_) => {
+            panic!("singleton resize refuses, got redundant detached")
+        }
     };
     let probe = report(
         2,
@@ -1356,6 +1359,9 @@ fn v4verbatim_kind(engine: &mut WorldEngine, seq: u64, command: &WorldCommand) -
         CommandApplied::Rejected { kind, .. } => kind,
         CommandApplied::NoEffect => panic!("expected refusal, got NoEffect"),
         CommandApplied::Effect(_) => panic!("expected refusal, got Effect"),
+        CommandApplied::RedundantDetached(_) => {
+            panic!("expected refusal, got redundant detached")
+        }
     }
 }
 

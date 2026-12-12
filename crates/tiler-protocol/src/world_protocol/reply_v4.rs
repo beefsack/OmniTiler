@@ -13,20 +13,21 @@ use tiler_core::intent_data::MAX_INTENT_DATA_BYTES;
 use tiler_core::policy::PriorGroupEdge;
 use tiler_core::session::{DomainKey, DragHoverPrior};
 use tiler_core::world_presentation::{
-    GroupHideReason, PagerScreen, PagerWindow, PagerWorkspace, PresentationUnderlay,
+    GroupHideReason, PagerDetachedSlot, PagerScreen, PagerWindow, PagerWorkspace,
+    PresentationUnderlay,
 };
 use tiler_core::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, AuthorityScope, CommandRejectKind,
     DetachedDestination, DragPreviewV4, FloatOrigin, FocusRequest, FocusRequestCause, HoldReason,
     IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS,
-    MAX_INTENT_DESIRED, MAX_REPLY_DIAGNOSTICS, MAX_REPLY_NATIVE_CREATIONS, MAX_REPLY_OPERATIONS,
-    MAX_REPLY_OUTPUTS, MAX_REPLY_SCOPES, MAX_REPLY_SWITCH_EVENTS, MAX_REPLY_TRANSFERS,
-    MAX_REPLY_WINDOWS, MAX_REPLY_WORKSPACES, MAX_STATE_TARGETS_PER_WINDOW, NativeCreationDesire,
-    OperationEvent, OperationKind, OperationOutcome, OutputDesire, RowDiagnostic,
-    RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScopeStatus, StateProperty, StateTarget,
-    SwitchEvent, SwitchFocus, SwitchOutcome, TilingMode, TransferKind, TransferTargetV4,
-    VisibilityTarget, WarpRequest, WindowDesire, WorkspaceDesire, WorldPresentationV4,
-    WorldReplyV4,
+    MAX_INTENT_DESIRED, MAX_NATIVE_PER_OUTPUT, MAX_REPLY_DIAGNOSTICS, MAX_REPLY_NATIVE_CREATIONS,
+    MAX_REPLY_OPERATIONS, MAX_REPLY_OUTPUTS, MAX_REPLY_SCOPES, MAX_REPLY_SWITCH_EVENTS,
+    MAX_REPLY_TRANSFERS, MAX_REPLY_WINDOWS, MAX_REPLY_WORKSPACES, MAX_STATE_TARGETS_PER_WINDOW,
+    NativeCreationDesire, OperationEvent, OperationKind, OperationOutcome, OutputDesire,
+    RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScopeStatus,
+    StateProperty, StateTarget, SwitchEvent, SwitchFocus, SwitchOutcome, TilingMode, TransferKind,
+    TransferTargetV4, VisibilityTarget, WarpRequest, WindowDesire, WorkspaceDesire,
+    WorldPresentationV4, WorldReplyV4,
 };
 use tiler_core::world_roster::SharedRosterPlan;
 
@@ -1011,9 +1012,19 @@ pub(crate) fn decode_pager_workspace(value: &serde_json::Value) -> Result<PagerW
     })
 }
 
+pub(crate) fn decode_pager_detached_slot(value: &serde_json::Value) -> Result<PagerDetachedSlot> {
+    let map = as_object(value)?;
+    check_keys(map, &["surface", "current"])?;
+    Ok(PagerDetachedSlot {
+        surface: decode_detached_ref(map.get("surface").ok_or_else(malformed)?)?,
+        current: req_bool(map, "current")?,
+    })
+}
+
 pub(crate) fn decode_pager_screen(value: &serde_json::Value) -> Result<PagerScreen> {
     let map = as_object(value)?;
-    check_keys(map, &["out", "workspaces"])?;
+    check_keys_with_optional(map, &["out", "workspaces"], &["detached"])?;
+    let output = req_id(map, "out")?;
     let workspaces_value = map.get("workspaces").ok_or_else(malformed)?;
     let workspace_items = workspaces_value.as_array().ok_or_else(malformed)?;
     if workspace_items.len() > MAX_REPLY_WORKSPACES {
@@ -1023,9 +1034,45 @@ pub(crate) fn decode_pager_screen(value: &serde_json::Value) -> Result<PagerScre
     for item in workspace_items {
         workspaces.push(decode_pager_workspace(item)?);
     }
+    // Detached slots ride only when non-empty: the key is omitted for the
+    // common empty screen, and a present empty/null/wrong-output/duplicate
+    // or multi-current lane refuses instead of normalizing away.
+    let detached = match map.get("detached") {
+        None => Vec::new(),
+        Some(value) => {
+            let items = value.as_array().ok_or_else(malformed)?;
+            if items.is_empty() {
+                return Err(reply_snapshot("pager-detached-empty"));
+            }
+            if items.len() > MAX_NATIVE_PER_OUTPUT {
+                return Err(reply_snapshot("section-over-cap"));
+            }
+            let mut detached = Vec::with_capacity(items.len());
+            let mut seen = std::collections::BTreeSet::new();
+            let mut current_seen = false;
+            for item in items {
+                let slot = decode_pager_detached_slot(item)?;
+                if slot.surface.output.0 != output {
+                    return Err(reply_snapshot("pager-detached-wrong-output"));
+                }
+                if !seen.insert(slot.surface.clone()) {
+                    return Err(reply_snapshot("pager-detached-duplicate"));
+                }
+                if slot.current {
+                    if current_seen {
+                        return Err(reply_snapshot("pager-detached-multiple-current"));
+                    }
+                    current_seen = true;
+                }
+                detached.push(slot);
+            }
+            detached
+        }
+    };
     Ok(PagerScreen {
-        output: req_id(map, "out")?,
+        output,
         workspaces,
+        detached,
     })
 }
 
@@ -1365,11 +1412,17 @@ pub fn decode_reply_v4_for_host(
         return Err(reply_snapshot("sticky-capability-false"));
     }
     if !host.detached_fullscreen_view
-        && decoded
+        && (decoded
             .reply
             .transfers
             .iter()
             .any(|row| row.detached_destination.is_some())
+            || decoded
+                .reply
+                .presentation
+                .pager
+                .iter()
+                .any(|screen| !screen.detached.is_empty()))
     {
         return Err(reply_snapshot("detached-capability-false"));
     }

@@ -347,7 +347,8 @@ impl Runtime {
                 last_pager_bindings: Vec::new(),
                 last_workspace_desires: Vec::new(),
                 last_detached_currents: Vec::new(),
-                last_unhomed_fullscreen: None,
+                last_reply_revision: 0,
+                last_reply_observation_seq: 0,
                 last_occupancy_capture: None,
                 indicator_capture_seq: 0,
                 last_native_creations: Vec::new(),
@@ -418,7 +419,8 @@ impl Runtime {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
-            last_unhomed_fullscreen: None,
+            last_reply_revision: 0,
+            last_reply_observation_seq: 0,
             last_occupancy_capture: None,
             indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
@@ -768,17 +770,22 @@ pub struct IndicatorCaptureProvenance {
 }
 
 /// One coherent set of indicator inputs copied from the last applied reply
-/// under a single lock: presentation, pager bindings, desires, core
-/// generation, detached currents, unhomed fullscreen snapshot, and accepted
-/// capture provenance. See [`RuntimeHandle::last_indicator_render_snapshot`].
+/// under a single lock: presentation (whose pager screens carry the
+/// detached fullscreen slots), pager bindings, desires, core generation,
+/// the reply's state revision and observation sequence, detached
+/// currents, and accepted capture provenance. See
+/// [`RuntimeHandle::last_indicator_render_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndicatorRenderSnapshot {
     pub presentation: tiler_core::world_report::WorldPresentationV4,
     pub bindings: Vec<crate::pager::PagerWorkspaceBinding>,
     pub desires: Vec<tiler_core::world_report::WorkspaceDesire>,
     pub core_generation: String,
+    /// State revision of the same applied reply.
+    pub revision: u64,
+    /// Observation sequence the same applied reply was based on.
+    pub observation_seq: u64,
     pub detached: Vec<crate::workspace_indicator::DetachedIndicatorCurrent>,
-    pub unhomed: Option<tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
     pub capture: Option<IndicatorCaptureProvenance>,
 }
 
@@ -789,8 +796,9 @@ impl Default for IndicatorRenderSnapshot {
             bindings: Vec::new(),
             desires: Vec::new(),
             core_generation: String::new(),
+            revision: 0,
+            observation_seq: 0,
             detached: Vec::new(),
-            unhomed: None,
             capture: None,
         }
     }
@@ -2241,8 +2249,9 @@ impl RuntimeHandle {
             bindings: guard.last_pager_bindings.clone(),
             desires: guard.last_workspace_desires.clone(),
             core_generation: guard.last_core_generation.clone(),
+            revision: guard.last_reply_revision,
+            observation_seq: guard.last_reply_observation_seq,
             detached: guard.last_detached_currents.clone(),
-            unhomed: guard.last_unhomed_fullscreen.clone(),
             capture: guard
                 .last_occupancy_capture
                 .as_ref()

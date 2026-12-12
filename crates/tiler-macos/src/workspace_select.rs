@@ -229,13 +229,15 @@ pub trait SelectionBackend {
     fn multi_display_keyboard_select(&mut self) -> bool {
         false
     }
-    /// Whether this backend can hand one exact core-authorized unhomed
-    /// fullscreen destination to the serialized native pinned select owner
-    /// on one or more separate displays. The grant itself is never proof:
-    /// the drain revalidates the exact action/destination, output, typed
-    /// source, topology revision, and fresh fullscreen Type before any
+    /// Whether this backend can hand one exact reply-bound detached
+    /// fullscreen destination (an unhomed slot transfer's frozen
+    /// surface/member) to the serialized native pinned select owner on
+    /// one or more separate displays. The claim's bound facts are never
+    /// proof by themselves: the drain revalidates the exact
+    /// action/destination, output, typed source, topology revision,
+    /// fresh fullscreen Type, and frozen-member ownership before any
     /// native touch. Every other backend keeps the default and refuses.
-    fn unhomed_fullscreen_select(&mut self) -> bool {
+    fn detached_fullscreen_select(&mut self) -> bool {
         false
     }
     /// Whether the fresh row still proves the exact detached destination
@@ -989,8 +991,11 @@ pub(crate) fn drain_claimed_select_with(
         }
         Ok(n)
             if n > 1
-                && claim.select_unhomed_fullscreen.is_some()
-                && backend.unhomed_fullscreen_select() => {}
+                && matches!(
+                    claim.action,
+                    InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
+                )
+                && backend.detached_fullscreen_select() => {}
         Ok(n) => {
             return Err(refused_bare(format!(
                 "product select refuses: {n} native displays are not admitted by an exact output-pinned route; no actuation"
@@ -1001,180 +1006,6 @@ pub(crate) fn drain_claimed_select_with(
                 "product select refuses: display count unreadable ({e})"
             )));
         }
-    }
-    // Core-authorized unhomed fullscreen slot click: the entire route is
-    // exact-surface mechanical actuation, never a world select. The grant
-    // was minted by the engine against its accepted snapshot at click; the
-    // drain independently revalidates the same exact identity against the
-    // fresh row (exact action/destination, pinned output, nonzero target,
-    // rendered SID, nonzero current topology revision, typed source equal
-    // to the live current, and live fullscreen Type) before the existing
-    // serialized native pinned select owner performs the one native switch.
-    if let Some(grant) = claim.select_unhomed_fullscreen.clone() {
-        if !backend.unhomed_fullscreen_select() {
-            return Err(refused_bare(
-                "fullscreen slot select refuses: backend has no exact native pinned route; no actuation"
-                    .to_owned(),
-            ));
-        }
-        let crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot {
-            output,
-            surface,
-            ..
-        } = &claim.action
-        else {
-            return Err(refused_bare(
-                "fullscreen slot select refuses: claim action is not an exact fullscreen slot; no actuation"
-                    .to_owned(),
-            ));
-        };
-        if grant.destination.output.0 != *output
-            || grant.destination.surface.as_str() != surface
-            || claim.select_target_output.as_deref() != Some(output.as_str())
-        {
-            return Err(refused_bare(
-                "fullscreen slot select refuses: claim identity does not exactly name the authorized destination; no actuation"
-                    .to_owned(),
-            ));
-        }
-        let Some(target_sid) =
-            crate::runtime_types::detached_sid(&grant.destination).filter(|sid| *sid != 0)
-        else {
-            return Err(refused_bare(
-                "fullscreen slot select refuses: authorized destination names no usable native fullscreen SID; no actuation"
-                    .to_owned(),
-            ));
-        };
-        if claim.expected_sid != Some(target_sid) {
-            return Err(refused_bare(
-                "fullscreen slot select refuses: rendered SID does not equal the authorized destination SID; no actuation"
-                    .to_owned(),
-            ));
-        }
-        let Some(want_revision) = claim.topology_revision.filter(|revision| *revision != 0) else {
-            return Err(refused_bare(
-                "fullscreen slot select refuses: topology revision unproven (zero or absent); no actuation"
-                    .to_owned(),
-            ));
-        };
-        let Some(live) = backend.revision().filter(|revision| *revision != 0) else {
-            return Err(refused_bare(
-                "fullscreen slot select refuses: live topology revision unproven; no actuation"
-                    .to_owned(),
-            ));
-        };
-        if live != want_revision {
-            return Err(refused_bare(format!(
-                "stale fullscreen slot select discarded: topology revision moved between render and drain ({want_revision} != {live}); no select dispatched"
-            )));
-        }
-        if let Err(reason) = backend.check_output(output) {
-            return Err(refused_bare(reason));
-        }
-        let source = match &grant.source {
-            tiler_core::world_report::ViewRef::Native { workspace, .. } => {
-                crate::workspace_select::parse_native_binding(workspace.as_str())
-                    .map(crate::runtime_types::SelectPhysical::Desktop)
-            }
-            tiler_core::world_report::ViewRef::Detached(reference) => {
-                crate::runtime_types::detached_sid(reference)
-                    .map(crate::runtime_types::SelectPhysical::Detached)
-            }
-        };
-        let Some(source) = source else {
-            return Err(refused_bare(
-                "fullscreen slot select refuses: authorized source physical is unprovable; no actuation"
-                    .to_owned(),
-            ));
-        };
-        let before = match backend.snapshot() {
-            Ok(row) => row,
-            Err(e) => {
-                return Err(refused_bare(format!(
-                    "fullscreen slot select refuses: fresh row unreadable ({e}); no actuation"
-                )));
-            }
-        };
-        if let Err(e) = before.validate_physical() {
-            return Err(refused_bare(format!(
-                "fullscreen slot select refuses: fresh row unprovable ({e}); no actuation"
-            )));
-        }
-        let live_pre = before.physical();
-        if live_pre != source {
-            return Err(SelectFailure {
-                reason: format!(
-                    "fullscreen slot select refuses: source moved between authorization and drain (authorized {} != live {}); no select dispatched",
-                    source.sid(),
-                    live_pre.sid()
-                ),
-                setter: FrameSetter::Refused,
-                pre: Some(live_pre),
-                post: backend
-                    .snapshot()
-                    .ok()
-                    .filter(|row| row.validate_physical().is_ok())
-                    .map(|row| row.physical()),
-                baseline,
-                creation: None,
-                attempt_ms,
-            });
-        }
-        let target = crate::runtime_types::SelectPhysical::Detached(target_sid);
-        if !backend.detached_target_proven(&before, target) || live_pre == target {
-            return Err(SelectFailure {
-                reason: format!(
-                    "stale fullscreen slot select discarded: surface {target_sid} is not a live non-current fullscreen target; no select dispatched"
-                ),
-                setter: FrameSetter::Refused,
-                pre: Some(live_pre),
-                post: backend
-                    .snapshot()
-                    .ok()
-                    .filter(|row| row.validate_physical().is_ok())
-                    .map(|row| row.physical()),
-                baseline,
-                creation: None,
-                attempt_ms,
-            });
-        }
-        if let Err(e) = backend.select_detached_view(&before, target) {
-            let post = backend
-                .snapshot()
-                .ok()
-                .filter(|row| row.validate_physical().is_ok())
-                .map(|row| row.physical());
-            return Err(SelectFailure {
-                reason: e.reason,
-                setter: e.setter,
-                pre: Some(live_pre),
-                post,
-                baseline,
-                creation: None,
-                attempt_ms,
-            });
-        }
-        let post = match backend.snapshot() {
-            Ok(row) if row.validate_physical().is_ok() && row.display == before.display => {
-                Some(row.physical())
-            }
-            _ => None,
-        };
-        return Ok(SelectSuccess {
-            effect: SelectionEffect {
-                from: source.sid(),
-                target: target_sid,
-                created: None,
-                changed: true,
-                baseline,
-            },
-            setter: FrameSetter::Accepted,
-            pre: Some(live_pre),
-            post,
-            post_member: None,
-            creation: None,
-            attempt_ms,
-        });
     }
     // Reply plan presence: the engine binds the retained view target,
     // live binding or creation desire, and baseline at dispatch. A claim
@@ -1191,6 +1022,7 @@ pub(crate) fn drain_claimed_select_with(
             | InputSemanticAction::WorkspaceRelative { .. }
             | InputSemanticAction::WorkspacePrevious
             | InputSemanticAction::IndicatorSelectWorkspace { .. }
+            | InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
     );
     // Existing-target View shape: a standalone selection with a core-bound
     // logical workspace and live native binding, and no creation desire.
@@ -1209,52 +1041,297 @@ pub(crate) fn drain_claimed_select_with(
             "select refuses: no retained view target; no actuation".to_owned(),
         ));
     };
-    let Some(target_workspace) = claim.select_target_workspace.clone() else {
-        // Core-published exact-current redundant marker only: a selection
-        // already exact-current on a detached surface mints no View flight,
-        // so the engine binds output plus frozen surface/member without a
-        // logical home. The adapter verifies the exact live output and live
-        // typed current plus the same member lifetime on that surface;
-        // any read gap, output mismatch, moved current, or membership
-        // change falls back to the generic safe refusal. A plan that is
-        // merely unbound never reaches this arm (no output bound).
-        if claim.select_detached_enabled
-            && explicit_select
-            && claim.select_creation_operation.is_none()
-            && let (Some(surface), Some(member)) = (
-                claim
-                    .select_detached_surface
-                    .filter(|surface| *surface != 0),
-                claim.select_detached_member.as_ref(),
-            )
-            && claim.select_baseline == Some(SelectPhysical::Detached(surface))
-            && backend.check_output(&target_output).is_ok()
-            && let Ok(row) = backend.snapshot()
-            && row.validate_physical().is_ok()
-            && row.physical() == SelectPhysical::Detached(surface)
-            && matches!(
-                backend.detached_membership(&member.window.0, member.generation, surface),
-                Ok(true)
-            )
-            && backend.snapshot().is_ok_and(|after| after == row)
+    // A fullscreen slot claim binds no logical workspace: it falls
+    // through with an empty sentinel to the generalized detached arm
+    // below, which consumes and returns before ever reading it. An
+    // exact-current slot claim (typed detached baseline equal to the
+    // bound surface) stays in the `None` arm so the redundant marker
+    // consumes it with its exact re-reads and zero-correlated guard.
+    let target_workspace = match claim.select_target_workspace.clone() {
+        Some(workspace) => workspace,
+        None if matches!(
+            claim.action,
+            InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
+        ) && !matches!(
+            claim.select_baseline,
+            Some(SelectPhysical::Detached(sid))
+                if claim.select_detached_surface == Some(sid)
+        ) =>
         {
+            String::new()
+        }
+        None => {
+            // Core-published exact-current redundant marker only: a selection
+            // already exact-current on a detached surface mints no View flight,
+            // so the engine binds output plus frozen surface/member without a
+            // logical home. The adapter verifies the exact live output and live
+            // typed current plus the same member lifetime on that surface;
+            // any read gap, output mismatch, moved current, or membership
+            // change falls back to the generic safe refusal. A plan that is
+            // merely unbound never reaches this arm (no output bound).
+            if claim.select_detached_enabled
+                && explicit_select
+                && claim.select_creation_operation.is_none()
+                && let (Some(surface), Some(member)) = (
+                    claim
+                        .select_detached_surface
+                        .filter(|surface| *surface != 0),
+                    claim.select_detached_member.as_ref(),
+                )
+                && claim.select_baseline == Some(SelectPhysical::Detached(surface))
+                && backend.check_output(&target_output).is_ok()
+                && let Ok(row) = backend.snapshot()
+                && row.validate_physical().is_ok()
+                && row.physical() == SelectPhysical::Detached(surface)
+                && matches!(
+                    backend.detached_membership(&member.window.0, member.generation, surface),
+                    Ok(true)
+                )
+                && backend.snapshot().is_ok_and(|after| after == row)
+            {
+                return Err(SelectFailure {
+                    reason: format!(
+                        "redundant-select surface={surface} member={}",
+                        member.window.0
+                    ),
+                    setter: FrameSetter::Refused,
+                    pre: Some(SelectPhysical::Detached(surface)),
+                    post: Some(SelectPhysical::Detached(surface)),
+                    baseline: claim.select_baseline,
+                    creation: None,
+                    attempt_ms,
+                });
+            }
+            return Err(refused_bare(
+                "select refuses: no retained view target; no actuation".to_owned(),
+            ));
+        }
+    };
+    // Detached fullscreen slot transfer: the ordinary detached consumer,
+    // generalized to the unhomed slot's frozen destination. The claim
+    // binds exact output, typed source baseline, surface, and frozen
+    // member from the command's reply; the drain revalidates every leg
+    // against fresh reads (pinned output, rendered SID, live topology
+    // revision, live source equality, live fullscreen Type, and frozen
+    // member ownership on the frozen surface) before the one focusless
+    // native switch, with the accepted post bracketed by the same
+    // membership read. A creation desire never rides this route, and an
+    // already-current surface never reaches here: core mints no transfer
+    // for it, so the redundant marker above consumed that claim.
+    if let InputSemanticAction::IndicatorSelectFullscreenSlot {
+        output, surface, ..
+    } = &claim.action
+    {
+        if !backend.detached_fullscreen_select() {
+            return Err(refused_bare(
+                "detached fullscreen slot select refuses: backend has no exact native pinned route; no actuation"
+                    .to_owned(),
+            ));
+        }
+        if claim.select_creation_operation.is_some() || !claim.select_detached_enabled {
+            return Err(refused_bare(
+                "detached fullscreen slot select refuses: detached destination is not authorized on this route; no actuation"
+                    .to_owned(),
+            ));
+        }
+        let (Some(target_sid), Some(member)) = (
+            claim.select_detached_surface.filter(|sid| *sid != 0),
+            claim.select_detached_member.clone(),
+        ) else {
+            return Err(refused_bare(
+                "detached fullscreen slot select refuses: claim carries no reply-bound detached destination; no actuation"
+                    .to_owned(),
+            ));
+        };
+        if claim.select_target_output.as_deref() != Some(output.as_str()) {
+            return Err(refused_bare(format!(
+                "detached fullscreen slot select refuses: claim identity does not exactly name the reply-bound destination on {output}; no actuation"
+            )));
+        }
+        let parsed_sid =
+            tiler_core::ids::DetachedSurfaceId::parse(surface).and_then(|surface_id| {
+                crate::runtime_types::detached_sid(&tiler_core::world_report::DetachedRef {
+                    output: tiler_core::directional::OutputId(output.clone()),
+                    surface: surface_id,
+                })
+            });
+        if parsed_sid != Some(target_sid) {
+            return Err(refused_bare(
+                "detached fullscreen slot select refuses: claim action does not exactly name the reply-bound destination; no actuation"
+                    .to_owned(),
+            ));
+        }
+        if claim.expected_sid != Some(target_sid) {
+            return Err(refused_bare(
+                "detached fullscreen slot select refuses: rendered SID does not equal the reply-bound destination SID; no actuation"
+                    .to_owned(),
+            ));
+        }
+        let Some(want_revision) = claim.topology_revision.filter(|revision| *revision != 0) else {
+            return Err(refused_bare(
+                "detached fullscreen slot select refuses: topology revision unproven (zero or absent); no actuation"
+                    .to_owned(),
+            ));
+        };
+        let Some(live_revision) = backend.revision().filter(|revision| *revision != 0) else {
+            return Err(refused_bare(
+                "detached fullscreen slot select refuses: live topology revision unproven; no actuation"
+                    .to_owned(),
+            ));
+        };
+        if live_revision != want_revision {
+            return Err(refused_bare(format!(
+                "stale detached fullscreen slot select discarded: topology revision moved between render and drain ({want_revision} != {live_revision}); no select dispatched"
+            )));
+        }
+        if let Err(reason) = backend.check_output(output) {
+            return Err(refused_bare(reason));
+        }
+        let Some(source) = claim.select_baseline else {
+            return Err(refused_bare(
+                "detached fullscreen slot select refuses: no bound typed baseline; no actuation"
+                    .to_owned(),
+            ));
+        };
+        let before = match backend.snapshot() {
+            Ok(row) => row,
+            Err(e) => {
+                return Err(refused_bare(format!(
+                    "detached fullscreen slot select refuses: fresh row unreadable ({e}); no actuation"
+                )));
+            }
+        };
+        if let Err(e) = before.validate_physical() {
+            return Err(refused_bare(format!(
+                "detached fullscreen slot select refuses: fresh row unprovable ({e}); no actuation"
+            )));
+        }
+        let live_pre = before.physical();
+        let confirm_post = |backend: &mut dyn SelectionBackend| {
+            backend
+                .snapshot()
+                .ok()
+                .filter(|row| row.validate_physical().is_ok())
+                .map(|row| row.physical())
+        };
+        if live_pre != source {
             return Err(SelectFailure {
                 reason: format!(
-                    "redundant-select surface={surface} member={}",
-                    member.window.0
+                    "detached fullscreen slot select refuses: source moved between reply and drain (bound {} != live {}); no select dispatched",
+                    source.sid(),
+                    live_pre.sid()
                 ),
                 setter: FrameSetter::Refused,
-                pre: Some(SelectPhysical::Detached(surface)),
-                post: Some(SelectPhysical::Detached(surface)),
-                baseline: claim.select_baseline,
+                pre: Some(live_pre),
+                post: confirm_post(&mut *backend),
+                baseline,
                 creation: None,
                 attempt_ms,
             });
         }
-        return Err(refused_bare(
-            "select refuses: no retained view target; no actuation".to_owned(),
-        ));
-    };
+        let target = SelectPhysical::Detached(target_sid);
+        if !backend.detached_target_proven(&before, target) || live_pre == target {
+            return Err(SelectFailure {
+                reason: format!(
+                    "stale detached fullscreen slot select discarded: surface {target_sid} is not a live non-current fullscreen target; no select dispatched"
+                ),
+                setter: FrameSetter::Refused,
+                pre: Some(live_pre),
+                post: confirm_post(&mut *backend),
+                baseline,
+                creation: None,
+                attempt_ms,
+            });
+        }
+        match backend.detached_membership(&member.window.0, member.generation, target_sid) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(SelectFailure {
+                    reason: format!(
+                        "detached fullscreen slot select refused: member {} is not on frozen surface {target_sid}; no select dispatched",
+                        member.window.0
+                    ),
+                    setter: FrameSetter::Refused,
+                    pre: Some(live_pre),
+                    post: confirm_post(&mut *backend),
+                    baseline,
+                    creation: None,
+                    attempt_ms,
+                });
+            }
+            Err(e) => {
+                return Err(SelectFailure {
+                    reason: format!(
+                        "detached fullscreen slot select refused: membership of {} on surface {target_sid} unreadable ({e}); no select dispatched",
+                        member.window.0
+                    ),
+                    setter: FrameSetter::Refused,
+                    pre: Some(live_pre),
+                    post: confirm_post(&mut *backend),
+                    baseline,
+                    creation: None,
+                    attempt_ms,
+                });
+            }
+        }
+        if let Err(e) = backend.select_detached_view(&before, target) {
+            return Err(SelectFailure {
+                reason: e.reason,
+                setter: e.setter,
+                pre: Some(live_pre),
+                post: confirm_post(&mut *backend),
+                baseline,
+                creation: None,
+                attempt_ms,
+            });
+        }
+        let after = match backend.snapshot() {
+            Ok(row) if row.validate_physical().is_ok() && row.display == before.display => {
+                Some(row)
+            }
+            _ => None,
+        };
+        let post = after.as_ref().map(SelectionSnapshot::physical);
+        // `postMember` is a membership observation, never focus evidence:
+        // sent only for an accepted exact detached post and a membership
+        // read bracketed by two exact physical samples of the same frozen
+        // surface. `None` withholds proof.
+        let post_member = match (&after, post) {
+            (Some(row), Some(SelectPhysical::Detached(observed)))
+                if observed == target_sid && row.spaces == before.spaces =>
+            {
+                match backend.detached_membership(&member.window.0, member.generation, target_sid) {
+                    Ok(true) => match backend.snapshot() {
+                        Ok(again)
+                            if again.validate_physical().is_ok()
+                                && again.display == before.display
+                                && again.physical() == SelectPhysical::Detached(target_sid) =>
+                        {
+                            Some(member.window.clone())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        return Ok(SelectSuccess {
+            effect: SelectionEffect {
+                from: source.sid(),
+                target: target_sid,
+                created: None,
+                changed: true,
+                baseline,
+            },
+            setter: FrameSetter::Accepted,
+            pre: Some(live_pre),
+            post,
+            post_member,
+            creation: None,
+            attempt_ms,
+        });
+    }
     // Existing-Space only: a creation desire never rides the pinned keyboard
     // route, even when the same malformed claim also carries a binding.
     // Space creation stays single-display on its own creation leg; a bound
@@ -2573,7 +2650,7 @@ pub(crate) fn run_batch_step(
     let mut claim = crate::runtime_types::ClaimedSelect::tap(action);
     claim.operation_id = operation.clone();
     if let Some(op) = operation.as_deref() {
-        crate::runtime_thread::bind_select_plan(session, ctx, &mut claim, op);
+        crate::runtime_thread::bind_select_plan(session, ctx, &mut claim, op, ticket.command_seq);
     }
     // The drain actuates exactly the bound plan and returns its typed
     // setter plus genuine reads; stage both rows before returning so the

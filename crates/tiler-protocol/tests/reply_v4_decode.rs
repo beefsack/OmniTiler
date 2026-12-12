@@ -1,9 +1,9 @@
 //! Staged v4 whole-reply decoder (5a): manifest-driven coverage for
 //! [`decode_reply_v4`](tiler_protocol::world_protocol::decode_reply_v4)
-//! over the `test-fixtures/world-wire/v4-active` WorldReply fixtures: 73
-//! valid-wire accepts stable under re-parse, 18 context-free reject-wire
+//! over the `test-fixtures/world-wire/v4-active` WorldReply fixtures: 74
+//! valid-wire accepts stable under re-parse, 19 context-free reject-wire
 //! refusals with exact kind/message from the untouched original (then an
-//! in-memory single-pointer repair as a positive counterfactual), 3
+//! in-memory single-pointer repair as a positive counterfactual), 4
 //! handshake-context rows accepted context-free but refused by
 //! `decode_reply_v4_for_host` under their manifest-declared handshake
 //! capabilities (with both-polarity checks per capability), and structural
@@ -106,7 +106,7 @@ fn handshake_capabilities(file: &str) -> serde_json::Value {
 #[test]
 fn v4_reply_census_matches_contract() {
     let fixtures = world_fixtures();
-    assert_eq!(fixtures.len(), 94, "WorldReply fixture count");
+    assert_eq!(fixtures.len(), 97, "WorldReply fixture count");
     let valid: Vec<_> = fixtures
         .iter()
         .filter(|fixture| fixture.expectation == "valid-wire")
@@ -115,8 +115,8 @@ fn v4_reply_census_matches_contract() {
         .iter()
         .filter(|fixture| fixture.expectation == "reject-wire")
         .collect();
-    assert_eq!(valid.len(), 73, "valid-wire count");
-    assert_eq!(reject.len(), 21, "reject-wire count");
+    assert_eq!(valid.len(), 74, "valid-wire count");
+    assert_eq!(reject.len(), 23, "reject-wire count");
     assert!(
         valid.iter().all(|fixture| fixture.canonical),
         "every valid-wire reply is canonical"
@@ -129,8 +129,8 @@ fn v4_reply_census_matches_contract() {
         .iter()
         .filter(|fixture| !fixture.context.is_null())
         .count();
-    assert_eq!(context_free, 18, "context-free reject count");
-    assert_eq!(contextual, 3, "handshake-context reject count");
+    assert_eq!(context_free, 19, "context-free reject count");
+    assert_eq!(contextual, 4, "handshake-context reject count");
     for fixture in &reject {
         if fixture.context.is_null() {
             continue;
@@ -157,7 +157,7 @@ fn v4_reply_valid_wire_accepts() {
         assert_eq!(first, second, "decode stable under re-parse {}", fixture.id);
         count += 1;
     }
-    assert_eq!(count, 73, "every valid-wire reply decodes");
+    assert_eq!(count, 74, "every valid-wire reply decodes");
 }
 
 #[test]
@@ -331,6 +331,12 @@ fn expected_reject(id: &str) -> (&'static str, &'static str, &'static str, &'sta
             "messages/reply-bootstrap.json",
             "/focusRequest",
         ),
+        "invalid-pager-detached-empty" => (
+            "snapshot-invalid",
+            "pager-detached-empty",
+            "messages/reply-pager-detached.json",
+            "/presentation/pager/0/detached",
+        ),
         other => panic!("reject table misses {other}"),
     }
 }
@@ -420,7 +426,7 @@ fn v4_reply_reject_wire_refuses_then_repairs() {
         decode_reply_v4(&repaired).expect("repaired decodes");
         count += 1;
     }
-    assert_eq!(count, 18, "every context-free reject refuses then repairs");
+    assert_eq!(count, 19, "every context-free reject refuses then repairs");
 }
 
 #[test]
@@ -533,6 +539,129 @@ fn v4_reply_capability_context_gates() {
         .expect_err("wrapper keeps structural refusal");
     assert_eq!(error.kind, "unknown-value");
     assert_eq!(error.message, "request contains an unknown value");
+}
+
+#[test]
+fn v4_reply_pager_detached_lane_strictness() {
+    // In-memory mutations of the unchanged observe witness (capability-false
+    // bytes stay byte-identical): the detached lane exists only as a
+    // nonempty bounded array of exact slots on their own screen's output.
+    let observe = fixture_text("messages/reply-observe.json");
+    let plain = decode_reply_v4(&observe).expect("observe decodes");
+    assert!(
+        plain.reply.presentation.pager[0].detached.is_empty(),
+        "omitted key decodes empty"
+    );
+    let slot = |out: &str, surface: &str, current: bool| {
+        serde_json::json!({
+            "surface": {"kind": "detached", "out": out, "surface": surface},
+            "current": current,
+        })
+    };
+    let with_detached = |detached: serde_json::Value| {
+        let mut value: serde_json::Value = serde_json::from_str(&observe).expect("parses");
+        value.pointer_mut("/presentation/pager/0").expect("screen")["detached"] = detached;
+        serde_json::to_string(&value).expect("serializes")
+    };
+    // A valid nonempty lane decodes context-free, refuses without the
+    // capability, and accepts with it.
+    let valid = with_detached(serde_json::json!([slot("out-a", "native-a", true)]));
+    let decoded = decode_reply_v4(&valid).expect("nonempty detached decodes");
+    assert_eq!(decoded.reply.presentation.pager[0].detached.len(), 1);
+    assert!(decoded.reply.presentation.pager[0].detached[0].current);
+    let error = decode_reply_v4_for_host(&valid, &emulated_host())
+        .expect_err("detached-false host refuses pager detached lane");
+    assert_eq!(error.kind, "snapshot-invalid");
+    assert_eq!(error.message, "detached-capability-false");
+    let detached_host = HostCapabilities {
+        detached_fullscreen_view: true,
+        ..native_host()
+    };
+    decode_reply_v4_for_host(&valid, &detached_host).expect("detached host accepts lane");
+    // Encode through the genuine writer omits or carries the key exactly.
+    let encoded = encode_reply_v4(&decoded).expect("detached reply encodes");
+    assert!(
+        encoded.contains("\"detached\":[{\"surface\":{\"kind\":\"detached\""),
+        "writer carries the lane: {encoded}"
+    );
+    // The exact admission counter runs the identical writer traversal, so
+    // the lane is counted byte-exactly (no estimator gap on the exact gate).
+    assert_eq!(
+        count_reply_v4(&decoded.reply).expect("detached reply counts"),
+        encoded.len(),
+        "exact counter includes the detached lane"
+    );
+    let plain_encoded = encode_reply_v4(&plain).expect("plain reply encodes");
+    assert!(
+        !plain_encoded.contains("\"detached\":"),
+        "empty lane omits the key: {plain_encoded}"
+    );
+    // Malformed lanes refuse context-free with exact tokens.
+    for (label, value, kind, message) in [
+        (
+            "empty",
+            serde_json::json!([]),
+            "snapshot-invalid",
+            "pager-detached-empty",
+        ),
+        (
+            "wrong-output",
+            serde_json::json!([slot("out-b", "native-a", true)]),
+            "snapshot-invalid",
+            "pager-detached-wrong-output",
+        ),
+        (
+            "duplicate",
+            serde_json::json!([
+                slot("out-a", "native-a", false),
+                slot("out-a", "native-a", true),
+            ]),
+            "snapshot-invalid",
+            "pager-detached-duplicate",
+        ),
+        (
+            "multiple-current",
+            serde_json::json!([
+                slot("out-a", "native-a", true),
+                slot("out-a", "native-b", true),
+            ]),
+            "snapshot-invalid",
+            "pager-detached-multiple-current",
+        ),
+    ] {
+        let error = decode_reply_v4(&with_detached(value)).expect_err(label);
+        assert_eq!((error.kind, error.message), (kind, message), "{label}");
+    }
+    // Null refuses as malformed; never an old-slot or empty fallback.
+    let error = decode_reply_v4(&with_detached(serde_json::Value::Null))
+        .expect_err("null detached refuses");
+    assert_eq!(error.kind, "malformed");
+    // Unknown keys refuse at slot and screen level.
+    let mut bad_slot = slot("out-a", "native-a", true);
+    bad_slot.as_object_mut().expect("slot object").insert(
+        "ws".to_owned(),
+        serde_json::Value::String("ws-a".to_owned()),
+    );
+    let error = decode_reply_v4(&with_detached(serde_json::json!([bad_slot])))
+        .expect_err("slot extra key refuses");
+    assert_eq!(error.kind, "unknown-field");
+    let mut value: serde_json::Value = serde_json::from_str(&observe).expect("parses");
+    let screen = value.pointer_mut("/presentation/pager/0").expect("screen");
+    screen["detached"] = serde_json::json!([slot("out-a", "native-a", true)]);
+    screen["bogus"] = serde_json::Value::Bool(true);
+    let error = decode_reply_v4(&serde_json::to_string(&value).expect("serializes"))
+        .expect_err("screen extra key refuses");
+    assert_eq!(error.kind, "unknown-field");
+    // Over-cap refuses with the section token.
+    let many: Vec<serde_json::Value> = (0..=257)
+        .map(|index| slot("out-a", &format!("native-{index}"), false))
+        .collect();
+    let error = decode_reply_v4(&with_detached(serde_json::Value::Array(many)))
+        .expect_err("over-cap detached refuses");
+    assert_eq!(
+        (error.kind, error.message),
+        ("snapshot-invalid", "section-over-cap")
+    );
 }
 
 #[test]
@@ -974,7 +1103,7 @@ fn v4_reply_writer_round_trips_all_valid_wire() {
         assert_eq!(back, decoded, "re-decode equals {}", fixture.id);
         count += 1;
     }
-    assert_eq!(count, 73, "every valid-wire reply round-trips");
+    assert_eq!(count, 74, "every valid-wire reply round-trips");
 }
 
 fn warp_request(
@@ -2248,6 +2377,7 @@ fn v4_bound_and_projection_match_stage5_fixtures_and_serde_oracle_byte_for_byte(
                 trailing: true,
                 windows: Vec::new(),
             }],
+            detached: Vec::new(),
         });
     rich.reply.presentation.suspended_output =
         Some(tiler_core::directional::OutputId("out-a".to_owned()));

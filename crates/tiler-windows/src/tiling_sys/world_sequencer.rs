@@ -1348,8 +1348,9 @@ impl WorldSequencer {
 
     /// Translate sequence-keyed dispositions into the settlement rows the
     /// adapter retains. `Refused` settles as `CommandResult::Rejected` (the
-    /// failed command), `Executed(None)` settles ready with no result, and
-    /// `AlreadyConsumed`/`NotRun` never executed so they retain no row.
+    /// failed command), `Executed(None)` and `RedundantDetached` settle
+    /// ready with no result, and `AlreadyConsumed`/`NotRun` never executed
+    /// so they retain no row.
     fn settlements(dispositions: &[BatchDisposition]) -> Vec<BatchSettlement> {
         dispositions
             .iter()
@@ -1359,6 +1360,7 @@ impl WorldSequencer {
                     CommandDisposition::Refused(kind) => {
                         Some(CommandResult::Rejected { kind: *kind })
                     }
+                    CommandDisposition::RedundantDetached(_) => None,
                     CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun => None,
                 };
                 if matches!(

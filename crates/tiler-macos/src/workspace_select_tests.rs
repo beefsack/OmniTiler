@@ -17,7 +17,7 @@ struct Fake {
     effect: bool,
     drift: bool,
     detached_target_proven: bool,
-    unhomed_fullscreen: bool,
+    detached_fullscreen: bool,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -40,7 +40,7 @@ impl Default for Fake {
             effect: true,
             drift: false,
             detached_target_proven: false,
-            unhomed_fullscreen: false,
+            detached_fullscreen: false,
         }
     }
 }
@@ -60,8 +60,8 @@ impl SelectionBackend for Fake {
     fn multi_display_keyboard_select(&mut self) -> bool {
         self.multi_keyboard_select
     }
-    fn unhomed_fullscreen_select(&mut self) -> bool {
-        self.unhomed_fullscreen
+    fn detached_fullscreen_select(&mut self) -> bool {
+        self.detached_fullscreen
     }
     fn detached_target_proven(
         &mut self,
@@ -2286,38 +2286,29 @@ fn armed_detached_away_and_return_have_exact_typed_receipts() {
 
 fn fullscreen_claim(sid: u64, revision: u64) -> ClaimedSelect {
     use tiler_core::directional::OutputId;
-    use tiler_core::ids::NativeWorkspaceId;
-    use tiler_core::world_report::ViewRef;
-    use tiler_core::world_unhomed_fullscreen::UnhomedFullscreenGrant;
     let output = "macos-display-1";
     let out = OutputId(output.to_owned());
     let mut claim = ClaimedSelect::indicator(
         Action::IndicatorSelectFullscreenSlot {
             output: output.to_owned(),
             surface: format!("fullscreen-{sid}"),
-            stamp: Some(
-                tiler_core::world_unhomed_fullscreen::UnhomedFullscreenStamp {
-                    core_generation: "gen-fs".to_owned(),
-                    revision: 4,
-                    observation_seq: 2,
-                },
-            ),
+            rendered_generation: "gen-fs".to_owned(),
+            rendered_revision: 4,
+            rendered_observation_seq: 2,
         },
         sid,
         7,
         revision,
     );
+    claim.operation_id = Some("op-2".to_owned());
     claim.select_target_output = Some(output.to_owned());
     claim.select_baseline = Some(SelectPhysical::Desktop(21));
-    claim.select_unhomed_fullscreen = Some(UnhomedFullscreenGrant {
-        core_generation: "gen-fs".to_owned(),
-        revision: 4,
-        observation_seq: 2,
-        source: ViewRef::Native {
-            output: out.clone(),
-            workspace: NativeWorkspaceId::parse("space-21").expect("numeric desktop SID"),
-        },
-        destination: crate::runtime_types::detached_ref(out, sid),
+    claim.select_detached_enabled = true;
+    claim.select_detached_surface =
+        crate::runtime_types::detached_sid(&crate::runtime_types::detached_ref(out, sid));
+    claim.select_detached_member = Some(crate::runtime_types::DetachedSelectMember {
+        window: tiler_core::directional::WindowId("4242_7".to_owned()),
+        generation: 1,
     });
     claim
 }
@@ -2332,13 +2323,13 @@ fn fullscreen_fake() -> Fake {
         },
         revision: Some(9),
         detached_target_proven: true,
-        unhomed_fullscreen: true,
+        detached_fullscreen: true,
         ..Fake::default()
     }
 }
 
 #[test]
-fn grant_claim_selects_the_exact_detached_target_without_a_logical_update() {
+fn detached_slot_claim_selects_the_exact_detached_target_without_a_logical_update() {
     let mut fake = fullscreen_fake();
     let mut state = SelectionState::default();
     let success = drain_claimed_select_with(
@@ -2348,7 +2339,7 @@ fn grant_claim_selects_the_exact_detached_target_without_a_logical_update() {
         &open_gates(),
         true,
     )
-    .expect("the exact core grant actuates one pinned select");
+    .expect("the reply-bound detached destination actuates one pinned select");
     assert_eq!(success.setter, FrameSetter::Accepted);
     assert_eq!(success.effect.from, 21);
     assert_eq!(success.effect.target, 900);
@@ -2357,7 +2348,11 @@ fn grant_claim_selects_the_exact_detached_target_without_a_logical_update() {
     assert_eq!(success.effect.baseline, Some(SelectPhysical::Desktop(21)));
     assert_eq!(success.pre, Some(SelectPhysical::Desktop(21)));
     assert_eq!(success.post, Some(SelectPhysical::Detached(900)));
-    assert!(success.post_member.is_none());
+    assert_eq!(
+        success.post_member,
+        Some(tiler_core::directional::WindowId("4242_7".to_owned())),
+        "the accepted post is bracketed by the frozen-member ownership read"
+    );
     assert!(success.creation.is_none());
     // Exactly one native select ran: no creation and no fullscreen setter
     // or logical-view step exists on this route.
@@ -2367,7 +2362,7 @@ fn grant_claim_selects_the_exact_detached_target_without_a_logical_update() {
 }
 
 #[test]
-fn fullscreen_grant_refuses_an_unproven_live_revision_without_posting() {
+fn detached_slot_refuses_an_unproven_live_revision_without_posting() {
     for revision in [None, Some(0)] {
         let mut fake = fullscreen_fake();
         fake.revision = revision;
@@ -2385,11 +2380,11 @@ fn fullscreen_grant_refuses_an_unproven_live_revision_without_posting() {
 }
 
 #[test]
-fn grant_claim_refuses_every_stale_or_unproven_identity_before_a_post() {
+fn detached_slot_refuses_every_stale_or_unproven_identity_before_a_post() {
     let mut state = SelectionState::default();
     // The backend must advertise the exact pinned fullscreen route.
     let mut unadvertised = fullscreen_fake();
-    unadvertised.unhomed_fullscreen = false;
+    unadvertised.detached_fullscreen = false;
     assert!(
         drain_claimed_select_with(
             &mut state,
@@ -2434,7 +2429,7 @@ fn grant_claim_refuses_every_stale_or_unproven_identity_before_a_post() {
         }
         assert!(fake.selects.is_empty());
     }
-    // The rendered SID must equal the authorized destination SID.
+    // The rendered SID must equal the reply-bound destination SID.
     let mut wrong_sid = fullscreen_claim(900, 9);
     wrong_sid.expected_sid = Some(901);
     let mut fake = fullscreen_fake();
@@ -2442,12 +2437,13 @@ fn grant_claim_refuses_every_stale_or_unproven_identity_before_a_post() {
         drain_claimed_select_with(&mut state, &mut fake, wrong_sid, &open_gates(), true).is_err()
     );
     assert!(fake.selects.is_empty());
-    // The claim action must name the authorized destination exactly.
+    // The claim action must name the reply-bound destination exactly.
     let mut wrong_destination = fullscreen_claim(900, 9);
-    if let Some(grant) = wrong_destination.select_unhomed_fullscreen.as_mut() {
-        grant.destination.surface =
-            tiler_core::ids::DetachedSurfaceId::parse("fullscreen-901").expect("numeric surface");
-    }
+    wrong_destination.select_detached_surface =
+        crate::runtime_types::detached_sid(&crate::runtime_types::detached_ref(
+            tiler_core::directional::OutputId("macos-display-1".to_owned()),
+            901,
+        ));
     let mut fake = fullscreen_fake();
     assert!(
         drain_claimed_select_with(
@@ -2474,6 +2470,20 @@ fn grant_claim_refuses_every_stale_or_unproven_identity_before_a_post() {
         .is_err()
     );
     assert!(moved.selects.is_empty());
+    // The frozen member must still belong to the frozen surface.
+    let mut not_member = fullscreen_fake();
+    not_member.membership = Ok(false);
+    assert!(
+        drain_claimed_select_with(
+            &mut state,
+            &mut not_member,
+            fullscreen_claim(900, 9),
+            &open_gates(),
+            true,
+        )
+        .is_err()
+    );
+    assert!(not_member.selects.is_empty());
     // A target that is already the live detached current is redundant and
     // never posted again.
     let mut current = fullscreen_fake();
@@ -2484,9 +2494,7 @@ fn grant_claim_refuses_every_stale_or_unproven_identity_before_a_post() {
         detached: Some(900),
     };
     let mut claim = fullscreen_claim(900, 9);
-    if let Some(grant) = claim.select_unhomed_fullscreen.as_mut() {
-        grant.source = tiler_core::world_report::ViewRef::Detached(grant.destination.clone());
-    }
+    claim.select_baseline = Some(SelectPhysical::Detached(900));
     assert!(
         drain_claimed_select_with(&mut state, &mut current, claim, &open_gates(), true).is_err()
     );

@@ -2608,6 +2608,7 @@ impl WorldState {
             command,
             Some(
                 WorldCommand::SelectWorkspace { .. }
+                    | WorldCommand::SelectDetached { .. }
                     | WorldCommand::SelectNumbered { .. }
                     | WorldCommand::SelectRelative { .. }
                     | WorldCommand::SelectPrevious { .. }

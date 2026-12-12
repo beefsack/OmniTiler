@@ -64,6 +64,9 @@ impl WorldBroker {
                             d.disposition,
                             tiler_core::world_report::CommandDisposition::Executed(_)
                                 | tiler_core::world_report::CommandDisposition::Refused(_)
+                                | tiler_core::world_report::CommandDisposition::RedundantDetached(
+                                    _,
+                                )
                                 | tiler_core::world_report::CommandDisposition::AlreadyConsumed
                         )
                 })
@@ -121,6 +124,15 @@ impl WorldBroker {
                         );
                     }
                 },
+                tiler_core::world_report::CommandDisposition::RedundantDetached(_) => {
+                    self.settle_drained_infallible(
+                        queued,
+                        Settlement::Ready {
+                            global_seq: queued.global_seq,
+                            result: encode_result_value(&None),
+                        },
+                    );
+                }
                 tiler_core::world_report::CommandDisposition::Refused(kind) => {
                     let kind_str = kind.as_str();
                     self.settle_drained_infallible(

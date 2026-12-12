@@ -1220,6 +1220,9 @@ fn genuine_send_projects_explicit_seq() {
         crate::world_commands::CommandApplied::Rejected { kind, message } => {
             panic!("genuine send rejected {kind} {message}")
         }
+        crate::world_commands::CommandApplied::RedundantDetached(_) => {
+            panic!("genuine send must not redundant-detach")
+        }
     }
     let retained = engine
         .world
@@ -1327,6 +1330,9 @@ fn genuine_migrate_workspace_projects_parent_seq() {
         | crate::world_commands::CommandApplied::NoEffect => {}
         crate::world_commands::CommandApplied::Rejected { kind, message } => {
             panic!("genuine migrate rejected {kind} {message}")
+        }
+        crate::world_commands::CommandApplied::RedundantDetached(_) => {
+            panic!("genuine migrate must not redundant-detach")
         }
     }
     let retained = engine

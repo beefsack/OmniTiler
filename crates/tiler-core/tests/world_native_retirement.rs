@@ -214,7 +214,8 @@ fn eval_report(
                 })
             }
             tiler_core::world_report::CommandDisposition::AlreadyConsumed
-            | tiler_core::world_report::CommandDisposition::NotRun => None,
+            | tiler_core::world_report::CommandDisposition::NotRun
+            | tiler_core::world_report::CommandDisposition::RedundantDetached(_) => None,
         })
         .collect();
     (run.outcome, settlements)

@@ -16,12 +16,12 @@ use crate::world_report::{
     AfterShown, AuthorityScope, BorderPresentationV4, CommandRejectKind, DragPreviewV4,
     FocusRequest, FocusRequestCause, FrameWitness, IntentDesire, MAX_FOCUS_DEPARTING,
     MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS, MAX_INTENT_DESIRED,
-    MAX_REPLY_DIAGNOSTICS, MAX_REPLY_NATIVE_CREATIONS, MAX_REPLY_OPERATIONS, MAX_REPLY_OUTPUTS,
-    MAX_REPLY_SCOPES, MAX_REPLY_SWITCH_EVENTS, MAX_REPLY_TRANSFERS, MAX_REPLY_WINDOWS,
-    MAX_REPLY_WORKSPACES, MAX_STATE_TARGETS_PER_WINDOW, NativeCreationDesire, OperationEvent,
-    OutputDesire, RowDiagnostic, ScopeStatus, StateProperty, SwitchEvent, TransferKind,
-    TransferTargetV4, WORLD_CONTRACT_VERSION, WindowDesire, WorkspaceDesire, WorldPresentationV4,
-    WorldReplyV4,
+    MAX_NATIVE_PER_OUTPUT, MAX_REPLY_DIAGNOSTICS, MAX_REPLY_NATIVE_CREATIONS, MAX_REPLY_OPERATIONS,
+    MAX_REPLY_OUTPUTS, MAX_REPLY_SCOPES, MAX_REPLY_SWITCH_EVENTS, MAX_REPLY_TRANSFERS,
+    MAX_REPLY_WINDOWS, MAX_REPLY_WORKSPACES, MAX_STATE_TARGETS_PER_WINDOW, NativeCreationDesire,
+    OperationEvent, OutputDesire, RowDiagnostic, ScopeStatus, StateProperty, SwitchEvent,
+    TransferKind, TransferTargetV4, WORLD_CONTRACT_VERSION, WindowDesire, WorkspaceDesire,
+    WorldPresentationV4, WorldReplyV4,
 };
 
 const KIND_UNKNOWN_VALUE: &str = "unknown-value";
@@ -464,7 +464,7 @@ fn validate_underlay(underlay: &PresentationUnderlay) -> Result<()> {
     Ok(())
 }
 
-fn validate_pager(pager: &[PagerScreen]) -> Result<()> {
+fn validate_pager(pager: &[PagerScreen], host: Option<&HostCapabilities>) -> Result<()> {
     check_cap(pager.len(), MAX_REPLY_OUTPUTS)?;
     for screen in pager {
         check_id(&screen.output)?;
@@ -475,6 +475,31 @@ fn validate_pager(pager: &[PagerScreen]) -> Result<()> {
             for window in &workspace.windows {
                 check_id(&window.window.0)?;
                 check_rect(&window.frame)?;
+            }
+        }
+        check_cap(screen.detached.len(), MAX_NATIVE_PER_OUTPUT)?;
+        if !screen.detached.is_empty() && host.is_some_and(|host| !host.detached_fullscreen_view) {
+            return Err(ReplyValidationError::snapshot("detached-capability-false"));
+        }
+        let mut seen_surfaces = BTreeSet::new();
+        let mut current_count = 0usize;
+        for slot in &screen.detached {
+            check_id(&slot.surface.output.0)?;
+            check_id(slot.surface.surface.as_str())?;
+            if slot.surface.output.0 != screen.output
+                || !seen_surfaces.insert(slot.surface.surface.as_str())
+            {
+                return Err(ReplyValidationError::snapshot(
+                    "detached-destination-invalid",
+                ));
+            }
+            if slot.current {
+                current_count += 1;
+                if current_count > 1 {
+                    return Err(ReplyValidationError::snapshot(
+                        "detached-destination-invalid",
+                    ));
+                }
             }
         }
     }
@@ -495,9 +520,12 @@ fn validate_presentation_rows(
     validate_underlay(&presentation.underlay)
 }
 
-fn validate_presentation(presentation: &WorldPresentationV4) -> Result<()> {
+fn validate_presentation(
+    presentation: &WorldPresentationV4,
+    host: Option<&HostCapabilities>,
+) -> Result<()> {
     validate_presentation_rows(presentation, true)?;
-    validate_pager(&presentation.pager)
+    validate_pager(&presentation.pager, host)
 }
 
 /// Validate one typed v4 reply against all semantic rules and optional host
@@ -615,7 +643,7 @@ pub fn validate_reply_v4(reply: &WorldReplyV4, host: Option<&HostCapabilities>) 
     for diag in &reply.diagnostics {
         validate_row_diagnostic(diag)?;
     }
-    validate_presentation(&reply.presentation)?;
+    validate_presentation(&reply.presentation, host)?;
     if let Some(request) = reply.focus_request.as_ref()
         && let Some(shown) = request.after_shown.as_ref()
     {

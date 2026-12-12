@@ -1743,6 +1743,7 @@ pub(crate) fn bind_select_plan(
     ctx: &Arc<crate::runtime_types::NativeContext>,
     claim: &mut crate::runtime_types::ClaimedSelect,
     operation_id: &str,
+    command_seq: Option<u64>,
 ) {
     let transfer = session
         .engine_mut()
@@ -1765,16 +1766,28 @@ pub(crate) fn bind_select_plan(
         if !claim.select_detached_enabled {
             return;
         }
-        let Some(seq) = operation_id
-            .strip_prefix("op-")
-            .and_then(|seq| seq.parse::<u64>().ok())
-        else {
+        // Positional lookup by this dispatch's explicit ticket/command
+        // sequence only — never by parsing the operation-identity
+        // spelling, which is opaque to the adapter.
+        let Some(seq) = command_seq else {
             return;
         };
-        let marker = session
-            .engine_mut()
-            .redundant_detached_selection(seq)
-            .cloned();
+        // Ordinary positional disposition for this sequence, retained from
+        // the dispatch that just applied: the exact redundant-detached
+        // destination, when core minted one.
+        let marker =
+            session
+                .last_dispositions
+                .iter()
+                .find_map(|row| match (&row.disposition, row.seq) {
+                    (
+                        tiler_core::world_report::CommandDisposition::RedundantDetached(
+                            destination,
+                        ),
+                        row_seq,
+                    ) if row_seq == seq => Some(destination.clone()),
+                    _ => None,
+                });
         let Some(destination) = marker else {
             return;
         };
@@ -1826,11 +1839,26 @@ pub(crate) fn bind_select_plan(
             .map(|destination| (row, destination))
     }) {
         Some((row, destination)) => {
+            // A homed member needs its bound existing Desktop home. A
+            // missing native binding is tolerated only for the exact
+            // slot click that minted this transfer: the action must name
+            // this transfer's exact output/surface. Absence of a reply
+            // window row is never itself evidence of an unhomed member.
+            let slot_match = matches!(
+                &claim.action,
+                crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot {
+                    output,
+                    surface,
+                    ..
+                } if *output == target_output
+                    && *surface == destination.surface.surface.as_str()
+                    && destination.surface.output.0 == target_output
+            );
             if !claim.select_detached_enabled
                 || row.follow
                 || row.parent.is_some()
                 || destination.surface.output.0 != target_output
-                || native_binding.is_none()
+                || (native_binding.is_none() && !slot_match)
             {
                 return;
             }
@@ -3683,65 +3711,25 @@ fn handle_select_action_with(
         refuse_select_claim(shared, "refused-select-no-topology");
         return;
     };
-    // Unhomed fullscreen slot click: the core must authorize the EXACT
-    // typed destination against the EXACT accepted snapshot the clicked
-    // render was built from (never the adapter's newest stamp read here: an
-    // observation that arrives after the render, even one that still lists
-    // the same surface, must refuse this click). The grant is stored on the
-    // claim and handed to the existing serialized native pinned select
-    // owner by the drain; no world command, logical select/focus, or
-    // fullscreen window write runs here.
-    let fullscreen_request = match &claim.action {
-        crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot {
-            output,
-            surface,
-            stamp,
-        } => Some((output.clone(), surface.clone(), stamp.clone())),
-        _ => None,
-    };
-    if let Some((output, surface, stamp)) = fullscreen_request {
-        // A render with no accepted stamp cannot prove freshness; it never
-        // falls back to the current snapshot.
-        let Some(stamp) = stamp else {
-            refuse_select_claim(shared, "refused-unhomed-fullscreen-stamp-missing");
-            return;
-        };
-        let Some(surface_id) = tiler_core::ids::DetachedSurfaceId::parse(&surface) else {
-            refuse_select_claim(shared, "refused-unhomed-fullscreen-surface-invalid");
-            return;
-        };
-        let destination = tiler_core::world_report::DetachedRef {
-            output: tiler_core::directional::OutputId(output),
-            surface: surface_id,
-        };
-        let Some(grant) = session.engine_mut().authorize_unhomed_fullscreen_select(
-            &stamp.core_generation,
-            stamp.revision,
-            stamp.observation_seq,
-            &destination,
-        ) else {
-            refuse_select_claim(shared, "refused-unhomed-fullscreen-unauthorized");
-            return;
-        };
-        let source = match &grant.source {
-            tiler_core::world_report::ViewRef::Native { workspace, .. } => {
-                crate::workspace_select::parse_native_binding(workspace.as_str())
-                    .map(crate::runtime_types::SelectPhysical::Desktop)
-            }
-            tiler_core::world_report::ViewRef::Detached(reference) => {
-                crate::runtime_types::detached_sid(reference)
-                    .map(crate::runtime_types::SelectPhysical::Detached)
-            }
-        };
-        let Some(source) = source else {
-            refuse_select_claim(shared, "refused-unhomed-fullscreen-source-unproven");
-            return;
-        };
-        let mut claim = claim;
-        claim.select_target_output = Some(grant.destination.output.0.clone());
-        claim.select_baseline = Some(source);
-        claim.select_unhomed_fullscreen = Some(grant);
-        store_select_claim(shared, claim, None);
+    // Unhomed fullscreen slot click: an ordinary select like every other
+    // indicator click. The action names the exact rendered surface plus
+    // the rendered reply's generation/revision/observation; the command
+    // lane below submits `SelectDetached`, the core revalidates against
+    // the fresh observation in this dispatch's report (minting the
+    // detached transfer, or the redundant disposition when the surface
+    // is already current), and `bind_select_plan` carries the frozen
+    // destination/member onto the claim for the existing focusless
+    // detached drain. Only a malformed surface identity refuses here,
+    // before any dispatch: it can never name a core surface.
+    if let crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot {
+        surface,
+        rendered_generation,
+        ..
+    } = &claim.action
+        && (tiler_core::ids::DetachedSurfaceId::parse(surface).is_none()
+            || rendered_generation.is_empty())
+    {
+        refuse_select_claim(shared, "refused-detached-fullscreen-surface-invalid");
         return;
     }
     // Ordinary taps resolve their output core-side (`None`); indicator
@@ -3755,9 +3743,10 @@ fn handle_select_action_with(
     // staleness fence - never as the actuation target.
     let tap = claim.expected_sid.is_none();
     let command_output: Option<tiler_core::directional::OutputId> = match &claim.action {
-        crate::runtime_types::InputSemanticAction::IndicatorSelectWorkspace { output, .. } => {
-            Some(tiler_core::directional::OutputId(output.clone()))
-        }
+        crate::runtime_types::InputSemanticAction::IndicatorSelectWorkspace { output, .. }
+        | crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot {
+            output, ..
+        } => Some(tiler_core::directional::OutputId(output.clone())),
         _ if tap => None,
         _ => {
             let Some(output) = select_output(retained, &ctx) else {
@@ -3817,7 +3806,10 @@ fn handle_select_action_with(
         0,
         0,
     ) {
-        DispatchVerdict::Applied { select_operation } => {
+        DispatchVerdict::Applied {
+            select_operation,
+            command_seq,
+        } => {
             // Only the currently applied reply binds a plan: its operation
             // identity plus its retained view target, live native binding
             // (or explicit creation desire), and observation-time baseline
@@ -3827,7 +3819,7 @@ fn handle_select_action_with(
             // never a verdict).
             let mut claim = claim;
             if let Some(op) = select_operation.as_deref() {
-                bind_select_plan(session, &ctx, &mut claim, op);
+                bind_select_plan(session, &ctx, &mut claim, op, command_seq);
             }
             store_select_claim(shared, claim, select_operation.as_deref());
         }
@@ -4155,7 +4147,9 @@ fn handle_send_action_with(
         0,
         0,
     ) {
-        DispatchVerdict::Applied { select_operation } => {
+        DispatchVerdict::Applied {
+            select_operation, ..
+        } => {
             // The applied reply's operation identity plus its retained
             // transfer plan ride the stored claim so the drain actuates
             // exactly the core-resolved target through a live SID lookup
@@ -4971,7 +4965,8 @@ mod trailing_join_tests {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
-            last_unhomed_fullscreen: None,
+            last_reply_revision: 0,
+            last_reply_observation_seq: 0,
             last_occupancy_capture: None,
             indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
@@ -7604,14 +7599,19 @@ mod trailing_join_tests {
         // Production claim store for the bound operation so the drain below
         // settles the core-issued parent transfer.
         {
-            let op = lock_shared(&shared)
+            let pending = lock_shared(&shared)
                 .selection_focus_pending
                 .clone()
-                .expect("latest binds the deferred intent")
-                .operation_id
-                .clone();
+                .expect("latest binds the deferred intent");
+            let op = pending.operation_id.clone();
             let mut claim = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
-            bind_select_plan(&mut session, &ctx, &mut claim, &op);
+            bind_select_plan(
+                &mut session,
+                &ctx,
+                &mut claim,
+                &op,
+                Some(pending.command_seq),
+            );
             store_select_claim(&shared, claim, Some(&op));
         }
         let away_op = lock_shared(&shared)
@@ -11562,10 +11562,10 @@ mod trailing_join_tests {
         seq: u64,
         windows: Vec<tiler_core::world_report::WindowFact>,
         native: Vec<tiler_core::world_report::NativeObservation>,
-    ) {
+    ) -> tiler_core::world_report::WorldReplyV4 {
         let report = fullscreen_observation(session, seq, windows, native);
         match crate::world_dispatch::typed_transact(session, &report) {
-            tiler_core::world_engine::WorldOutcome::Accepted(_) => {}
+            tiler_core::world_engine::WorldOutcome::Accepted(reply) => reply,
             other => panic!("fullscreen observation {seq} must be accepted, got {other:?}"),
         }
     }
@@ -11662,14 +11662,76 @@ mod trailing_join_tests {
     }
 
     fn fullscreen_action(
-        snapshot: &tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot,
+        reply: &tiler_core::world_report::WorldReplyV4,
         surface: &str,
     ) -> InputSemanticAction {
+        let slot = reply
+            .presentation
+            .pager
+            .iter()
+            .flat_map(|screen| screen.detached.iter().map(move |slot| (screen, slot)))
+            .find(|(_, slot)| slot.surface.surface.as_str() == surface)
+            .expect("reply publishes the detached slot");
         InputSemanticAction::IndicatorSelectFullscreenSlot {
-            output: snapshot.outputs[0].output.0.clone(),
+            output: slot.0.output.clone(),
             surface: surface.to_owned(),
-            stamp: Some(snapshot.stamp()),
+            rendered_generation: reply.core_generation.clone(),
+            rendered_revision: reply.state_revision,
+            rendered_observation_seq: reply.based_on_observation_seq,
         }
+    }
+
+    fn render_slot_surface(
+        reply: &tiler_core::world_report::WorldReplyV4,
+    ) -> tiler_core::world_report::DetachedRef {
+        reply
+            .presentation
+            .pager
+            .iter()
+            .flat_map(|screen| screen.detached.iter())
+            .find(|slot| slot.surface.surface.as_str() == "fullscreen-900")
+            .expect("reply publishes the detached slot")
+            .surface
+            .clone()
+    }
+
+    fn last_fullscreen_reply(session: &WorldSession) -> tiler_core::world_report::WorldReplyV4 {
+        session
+            .sequencer()
+            .last_reply()
+            .expect("accepted observation leaves a reply")
+    }
+
+    /// A stale-stamp slot click submits the ordinary command; core mints
+    /// no transfer, so at most an unbound claim stages and the drain
+    /// refuses it without actuation. The load-bearing assertion is that
+    /// no detached destination/member ever binds.
+    fn assert_fullscreen_click_unbound_without_detached_binding(
+        session: &mut WorldSession,
+        retained: &mut RetainedCore,
+        shared: &Arc<Mutex<Shared>>,
+        inbox: &Arc<Inbox>,
+        focus_queue: &Arc<Mutex<Vec<FocusRequest>>>,
+        action: InputSemanticAction,
+    ) {
+        handle_select_action_with(
+            session,
+            retained,
+            shared,
+            inbox,
+            focus_queue,
+            8,
+            ClaimedSelect::indicator(action, 900, 1, 10),
+            true,
+        );
+        let mut guard = lock_shared(shared);
+        if let Some(claim) = guard.select_pending.pop_front() {
+            assert!(
+                claim.select_detached_surface.is_none() && claim.select_detached_member.is_none(),
+                "a stale click never binds a detached destination: {claim:?}"
+            );
+        }
+        assert!(!guard.select_busy);
     }
 
     fn assert_fullscreen_click_refused_without_claim(
@@ -11712,71 +11774,30 @@ mod trailing_join_tests {
     fn unhomed_fullscreen_click_uses_the_render_stamp_not_the_latest_snapshot() {
         let (mut session, mut retained, shared, inbox, focus_queue) =
             harness(ctx(), RetainedCore::default());
-        accept_fullscreen_observation(
-            &mut session,
-            1,
-            vec![fullscreen_fact("win-fs", Some("fullscreen-900"))],
-            vec![fullscreen_native_row()],
-        );
-        let render = session
-            .engine_mut()
-            .unhomed_fullscreen_snapshot()
-            .expect("eligible accepted snapshot");
-        assert_eq!(render.outputs.len(), 1, "{render:?}");
-        assert!(!render.outputs[0].slots[0].current);
-        let render_stamp = render.stamp();
-
-        // A newer accepted observation keeps the same eligible slot (same
-        // output/surface/SID); only the accepted stamp moves.
-        accept_fullscreen_observation(
-            &mut session,
-            2,
-            vec![fullscreen_fact("win-fs", Some("fullscreen-900"))],
-            vec![fullscreen_native_row()],
-        );
-        let latest = session
-            .engine_mut()
-            .unhomed_fullscreen_snapshot()
-            .expect("still-eligible accepted snapshot");
-        assert_eq!(
-            latest.outputs[0].slots[0].surface,
-            render.outputs[0].slots[0].surface
-        );
-        assert_ne!(
-            latest.stamp(),
-            render_stamp,
-            "a newer accepted observation advances the render stamp"
-        );
-
-        // The click rendered at N must carry N's stamp. Authorizing it after
-        // N+1 (even though the slot is still eligible) must refuse: the
-        // adapter may never substitute the newest stamp.
-        assert_fullscreen_click_refused_without_claim(
+        mount_current_unhomed_fullscreen(
             &mut session,
             &mut retained,
             &shared,
             &inbox,
             &focus_queue,
-            fullscreen_action(&render, "fullscreen-900"),
+            false,
         );
-        // A producer with no stamp at all never reaches the current snapshot.
-        assert_fullscreen_click_refused_without_claim(
-            &mut session,
-            &mut retained,
-            &shared,
-            &inbox,
-            &focus_queue,
-            InputSemanticAction::IndicatorSelectFullscreenSlot {
-                output: render.outputs[0].output.0.clone(),
-                surface: "fullscreen-900".to_owned(),
-                stamp: None,
-            },
-        );
+        let render = last_fullscreen_reply(&session);
+        let render_slot = render
+            .presentation
+            .pager
+            .iter()
+            .flat_map(|screen| screen.detached.iter())
+            .find(|slot| slot.surface.surface.as_str() == "fullscreen-900")
+            .expect("accepted reply publishes the detached slot");
+        assert!(!render_slot.current, "the slot renders off-current");
 
-        // Positive control: the current render's exact stamp yields the
-        // exact grant and stages the native pinned claim.
-        let current = fullscreen_action(&latest, "fullscreen-900");
+        // Positive control: the current render's exact stamp submits the
+        // ordinary detached command and stages the native pinned claim
+        // with the reply-bound frozen destination.
+        let current = fullscreen_action(&render, "fullscreen-900");
         let refused_before = lock_shared(&shared).diagnostics.input_select_refused;
+        let enqueued_before = lock_shared(&shared).diagnostics.input_select_enqueued;
         handle_select_action_with(
             &mut session,
             &mut retained,
@@ -11784,28 +11805,87 @@ mod trailing_join_tests {
             &inbox,
             &focus_queue,
             8,
-            ClaimedSelect::indicator(current, 900, 1, 9),
+            ClaimedSelect::indicator(current, 900, 1, 10),
             true,
         );
-        let guard = lock_shared(&shared);
+        let mut guard = lock_shared(&shared);
         assert_eq!(
             guard.diagnostics.input_select_refused, refused_before,
             "the current render stamp authorizes without refusal"
         );
-        assert_eq!(guard.diagnostics.input_select_enqueued, 1);
+        assert_eq!(guard.diagnostics.input_select_enqueued, enqueued_before + 1);
         let claim = guard.select_pending.front().cloned().expect("claim stored");
-        let grant = claim
-            .select_unhomed_fullscreen
-            .expect("exact core grant rides the claim");
-        assert_eq!(grant.core_generation, latest.core_generation);
-        assert_eq!(grant.revision, latest.revision);
-        assert_eq!(grant.observation_seq, latest.observation_seq);
-        assert_eq!(grant.destination, latest.outputs[0].slots[0].surface);
-        assert_eq!(grant.source, latest.outputs[0].current);
+        let member = claim
+            .select_detached_member
+            .clone()
+            .expect("the frozen member rides the claim");
+        assert_eq!(member.window.0, "5000_9");
+        assert_eq!(
+            claim.select_detached_surface,
+            crate::runtime_types::detached_sid(&render_slot_surface(&render)),
+            "the claim binds the reply's exact detached surface"
+        );
+        assert!(claim.select_detached_enabled);
+        assert!(claim.operation_id.is_some());
         let output_id = output();
         assert_eq!(
             claim.select_target_output.as_deref(),
             Some(output_id.0.as_str())
+        );
+        assert_eq!(
+            claim.select_baseline,
+            Some(crate::runtime_types::SelectPhysical::Desktop(1)),
+            "the claim binds the reply's typed source baseline"
+        );
+        guard.select_pending.pop_front();
+        drop(guard);
+
+        // A newer accepted observation over the same mounted topology
+        // keeps the same eligible slot (same output/surface/SID); only
+        // the accepted reply stamp moves.
+        let mounted_ctx = lock_shared(&shared)
+            .native_context
+            .clone()
+            .expect("mounted native context");
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &mounted_ctx,
+        );
+        let latest = last_fullscreen_reply(&session);
+        assert_ne!(
+            (latest.state_revision, latest.based_on_observation_seq),
+            (render.state_revision, render.based_on_observation_seq),
+            "a newer accepted observation advances the render stamp"
+        );
+        // The click rendered at N submits its rendered stamp through the
+        // ordinary command; after N+1 the core's prepare refuses the stale
+        // stamp, so no detached destination binds.
+        assert_fullscreen_click_unbound_without_detached_binding(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            fullscreen_action(&render, "fullscreen-900"),
+        );
+        // A click with no rendered generation never dispatches.
+        assert_fullscreen_click_unbound_without_detached_binding(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            InputSemanticAction::IndicatorSelectFullscreenSlot {
+                output: latest.presentation.pager[0].output.clone(),
+                surface: "fullscreen-900".to_owned(),
+                rendered_generation: String::new(),
+                rendered_revision: latest.state_revision,
+                rendered_observation_seq: latest.based_on_observation_seq,
+            },
         );
     }
 
@@ -11815,30 +11895,26 @@ mod trailing_join_tests {
         // carries the render stamp, but no slot/current evidence remains.
         let (mut session, mut retained, shared, inbox, focus_queue) =
             harness(ctx(), RetainedCore::default());
-        accept_fullscreen_observation(
+        let render = accept_fullscreen_observation(
             &mut session,
             1,
             vec![fullscreen_fact("win-fs", Some("fullscreen-900"))],
             vec![fullscreen_native_row()],
         );
-        let render = session
-            .engine_mut()
-            .unhomed_fullscreen_snapshot()
-            .expect("eligible accepted snapshot");
-        accept_fullscreen_observation(
+        let exited = accept_fullscreen_observation(
             &mut session,
             2,
             vec![fullscreen_fact("win-fs", None)],
             vec![fullscreen_native_row()],
         );
         assert!(
-            session
-                .engine_mut()
-                .unhomed_fullscreen_snapshot()
-                .expect("complete accepted snapshot")
-                .outputs
-                .is_empty(),
-            "native exit removes the slot"
+            exited
+                .presentation
+                .pager
+                .iter()
+                .flat_map(|screen| screen.detached.iter())
+                .all(|slot| slot.surface.surface.as_str() != "fullscreen-900"),
+            "native exit removes the slot from the reply"
         );
         assert_fullscreen_click_refused_without_claim(
             &mut session,
@@ -11854,29 +11930,26 @@ mod trailing_join_tests {
         // the newest stamp.
         let (mut session, mut retained, shared, inbox, focus_queue) =
             harness(ctx(), RetainedCore::default());
-        accept_fullscreen_observation(
+        let render = accept_fullscreen_observation(
             &mut session,
             1,
             vec![fullscreen_fact("win-fs", Some("fullscreen-900"))],
             vec![fullscreen_native_row()],
         );
-        let render = session
-            .engine_mut()
-            .unhomed_fullscreen_snapshot()
-            .expect("eligible accepted snapshot");
-        accept_fullscreen_observation(
+        let reused = accept_fullscreen_observation(
             &mut session,
             2,
             vec![fullscreen_fact("win-fs", Some("fullscreen-901"))],
             vec![fullscreen_native_row()],
         );
-        let reused = session
-            .engine_mut()
-            .unhomed_fullscreen_snapshot()
-            .expect("reused accepted snapshot");
-        assert_eq!(
-            reused.outputs[0].slots[0].surface.surface.as_str(),
-            "fullscreen-901"
+        assert!(
+            reused
+                .presentation
+                .pager
+                .iter()
+                .flat_map(|screen| screen.detached.iter())
+                .any(|slot| slot.surface.surface.as_str() == "fullscreen-901"),
+            "the reused lifetime publishes its new surface"
         );
         assert_fullscreen_click_refused_without_claim(
             &mut session,
@@ -11886,14 +11959,87 @@ mod trailing_join_tests {
             &focus_queue,
             fullscreen_action(&render, "fullscreen-900"),
         );
-        // Even the newest stamp cannot revive the retired surface identity.
+        // Even the newest stamp cannot revive the retired surface identity:
+        // the ordinary command names a surface the fresh reply no longer
+        // publishes, so no transfer binds.
         assert_fullscreen_click_refused_without_claim(
             &mut session,
             &mut retained,
             &shared,
             &inbox,
             &focus_queue,
-            fullscreen_action(&reused, "fullscreen-900"),
+            InputSemanticAction::IndicatorSelectFullscreenSlot {
+                output: reused.presentation.pager[0].output.clone(),
+                surface: "fullscreen-900".to_owned(),
+                rendered_generation: reused.core_generation.clone(),
+                rendered_revision: reused.state_revision,
+                rendered_observation_seq: reused.based_on_observation_seq,
+            },
+        );
+    }
+
+    #[test]
+    fn current_fullscreen_slot_click_routes_through_the_ordinary_detached_command() {
+        // Direct routing coverage: clicking the already-current slot
+        // submits the same ordinary SelectDetached command as any slot.
+        // Core settles it redundant (no transfer), and the claim binds
+        // the exact output/surface/member plus the redundant disposition
+        // for the drain's zero-correlated-transfer guard.
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(ctx(), RetainedCore::default());
+        mount_current_unhomed_fullscreen(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            true,
+        );
+        let reply = last_fullscreen_reply(&session);
+        let action = fullscreen_action(&reply, "fullscreen-900");
+        let refused_before = lock_shared(&shared).diagnostics.input_select_refused;
+        handle_select_action_with(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            ClaimedSelect::indicator(action, 900, 1, 10),
+            true,
+        );
+        let guard = lock_shared(&shared);
+        assert_eq!(
+            guard.diagnostics.input_select_refused, refused_before,
+            "the current slot authorizes without refusal"
+        );
+        assert_eq!(guard.diagnostics.input_select_enqueued, 1);
+        let claim = guard.select_pending.front().cloned().expect("claim stored");
+        assert_eq!(
+            claim.select_detached_surface,
+            crate::runtime_types::detached_sid(&render_slot_surface(&reply))
+        );
+        assert!(
+            claim.select_detached_member.is_some(),
+            "the frozen member rides the claim"
+        );
+        assert_eq!(
+            claim.select_baseline,
+            Some(crate::runtime_types::SelectPhysical::Detached(900)),
+            "the claim binds the typed detached source baseline"
+        );
+        assert!(
+            claim.select_target_workspace.is_none(),
+            "a redundant select mints no view target"
+        );
+        drop(guard);
+        assert!(
+            session.last_dispositions.iter().any(|entry| matches!(
+                entry.disposition,
+                tiler_core::world_report::CommandDisposition::RedundantDetached(_)
+            )),
+            "core marks the exact-current select redundant: {:?}",
+            session.last_dispositions
         );
     }
 
@@ -11904,18 +12050,20 @@ mod trailing_join_tests {
         shared: &Arc<Mutex<Shared>>,
         inbox: &Arc<Inbox>,
         focus_queue: &Arc<Mutex<Vec<FocusRequest>>>,
+        detached_current: bool,
     ) {
         // First observe the ordinary Desktop 1 topology so the core adopts
         // the logical ring and current view through the production path.
         let desktop = ctx();
         bootstrap_observation(session, retained, shared, inbox, focus_queue, &desktop);
-        // Then replace the physical current with an unhomed fullscreen
-        // surface while keeping every user Desktop known (all non-current).
+        // Then install the unhomed fullscreen surface: physically current
+        // (`detached_current`) or off-current beside Desktop 1, keeping
+        // every user Desktop known either way.
         let fullscreen = Arc::new(NativeContext {
             revision: 10,
-            domains: vec![domain(1, false), domain(277, false)],
+            domains: vec![domain(1, !detached_current), domain(277, false)],
             skipped: Vec::new(),
-            detached_spaces: BTreeMap::from([(900u64, (1u32, true))]),
+            detached_spaces: BTreeMap::from([(900u64, (1u32, detached_current))]),
         });
         let mut window = observed(9);
         window.fullscreen = true;
@@ -11953,21 +12101,19 @@ mod trailing_join_tests {
     /// physical current, and the core's logical view is still Desktop 1
     /// (`ws-1`, bound natively to `space-1`).
     fn assert_current_unhomed_desktop1(session: &mut WorldSession) {
-        let snapshot = session
-            .engine_mut()
-            .unhomed_fullscreen_snapshot()
-            .expect("the complete accepted observation proves the snapshot");
-        assert_eq!(snapshot.outputs.len(), 1, "{snapshot:?}");
-        assert_eq!(snapshot.outputs[0].output, output());
-        assert_eq!(snapshot.outputs[0].slots.len(), 1, "{snapshot:?}");
+        let reply = last_fullscreen_reply(session);
+        let slot = reply
+            .presentation
+            .pager
+            .iter()
+            .flat_map(|screen| screen.detached.iter())
+            .find(|slot| slot.surface.surface.as_str() == "fullscreen-900")
+            .expect("the accepted reply publishes the detached slot");
         assert!(
-            snapshot.outputs[0].slots[0].current,
+            slot.current,
             "the fullscreen surface is the physically current Space"
         );
-        assert_eq!(
-            snapshot.outputs[0].slots[0].surface.surface.as_str(),
-            "fullscreen-900"
-        );
+        assert_eq!(slot.surface.output, output());
         assert_eq!(
             session.engine_mut().logical_view("macos-display-1"),
             Some("ws-1".to_owned()),
@@ -12052,6 +12198,7 @@ mod trailing_join_tests {
             &shared,
             &inbox,
             &focus_queue,
+            true,
         );
         assert_current_unhomed_desktop1(&mut session);
 
@@ -15575,7 +15722,8 @@ mod drag_gesture_handoff_tests {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
-            last_unhomed_fullscreen: None,
+            last_reply_revision: 0,
+            last_reply_observation_seq: 0,
             last_occupancy_capture: None,
             indicator_capture_seq: 0,
             last_native_creations: Vec::new(),

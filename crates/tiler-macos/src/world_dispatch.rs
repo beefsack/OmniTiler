@@ -809,13 +809,10 @@ pub(crate) fn typed_transact(session: &mut WorldSession, report: &WorldReportV4)
         &[],
         Some(&mut diagnostics),
     );
-    // Test-only typed capture: the dispatcher keeps the same outcome, while
-    // regressions can assert the core's typed command disposition rather
-    // than a coarse reply token or the reply's absence of an effect.
-    #[cfg(test)]
-    {
-        session.last_dispositions = transition.dispositions.clone();
-    }
+    // The positional dispositions ride the session: the select binder
+    // consumes the ordinary redundant-detached disposition by sequence,
+    // and regressions assert the same typed rows.
+    session.last_dispositions = transition.dispositions.clone();
     transition.outcome
 }
 
@@ -840,7 +837,14 @@ pub(crate) enum DispatchVerdict {
     /// mintable select operation identity when the dispatched command was
     /// a planner-owned select (the caller binds the pending claim under
     /// it); `None` otherwise.
-    Applied { select_operation: Option<String> },
+    Applied {
+        select_operation: Option<String>,
+        /// This dispatch ticket's explicit command sequence, threaded to
+        /// plan binding so redundant-disposition lookup never parses the
+        /// operation-identity spelling. `None` when the ticket minted no
+        /// command sequence (observation-only/retry paths).
+        command_seq: Option<u64>,
+    },
     /// Duplicate of the latest reply: no state change, no re-emission.
     Duplicate,
     /// Core or sequencer refusal: counted, no state change — except the
@@ -1229,6 +1233,7 @@ pub(crate) fn dispatch_gesture_report(
                 (
                     DispatchVerdict::Applied {
                         select_operation: None,
+                        command_seq: ticket.command_seq,
                     },
                     preview,
                     settled,
@@ -1330,6 +1335,7 @@ pub(crate) fn dispatch_gesture_report(
                 (
                     DispatchVerdict::Applied {
                         select_operation: None,
+                        command_seq: ticket.command_seq,
                     },
                     preview,
                     settled,
@@ -1425,7 +1431,9 @@ pub(crate) fn dispatch_ticket(
     );
     if let Some(span) = span {
         let (outcome, bind) = match &verdict {
-            DispatchVerdict::Applied { select_operation } => (
+            DispatchVerdict::Applied {
+                select_operation, ..
+            } => (
                 crate::stage_timing::outcome::APPLIED,
                 select_operation.as_deref(),
             ),
@@ -1996,17 +2004,34 @@ fn dispatch_ticket_inner(
                 ) {
                     return Err(());
                 }
+                // Ordinary positional disposition for this sequence: the
+                // exact redundant-detached destination, when core minted
+                // one, stands in for the retired Rust-only marker.
+                let marker = candidate.dispositions.iter().find_map(|row| {
+                    match (&row.disposition, row.seq) {
+                        (
+                            tiler_core::world_report::CommandDisposition::RedundantDetached(
+                                destination,
+                            ),
+                            seq,
+                        ) if seq == guard_seq => Some(destination),
+                        _ => None,
+                    }
+                });
                 stale_detached_candidate_guard(
                     candidate.reply.reply(),
                     guard_seq,
                     &stale_fence.homes,
                     stale_fence.injection.as_ref(),
-                    candidate.redundant_detached_selection(guard_seq),
+                    marker,
                 )
             },
         );
         match checked {
-            Ok(transition) => transition.outcome,
+            Ok(transition) => {
+                session.last_dispositions = transition.dispositions.clone();
+                transition.outcome
+            }
             Err(()) => {
                 // Prepare refused before core adoption (core discarded
                 // the staged candidate): move the built report's exact
@@ -2170,7 +2195,10 @@ fn dispatch_ticket_inner(
                         // publication may be skipped entirely.
                         crate::stage_timing::note_publish(span.id);
                     }
-                    DispatchVerdict::Applied { select_operation }
+                    DispatchVerdict::Applied {
+                        select_operation,
+                        command_seq: ticket.command_seq,
+                    }
                 }
                 ReplyVerdict::Refused { reason } => {
                     // Newer input landed mid-flight (or a fence tripped):
@@ -2322,7 +2350,10 @@ fn dispatch_ticket_inner(
                         seq,
                         ticket.request_seq,
                     );
-                    DispatchVerdict::Applied { select_operation }
+                    DispatchVerdict::Applied {
+                        select_operation,
+                        command_seq: ticket.command_seq,
+                    }
                 }
                 ReplyVerdict::Refused { reason } => {
                     count_token(shared, &format!("{op}-refused-{reason}"));
@@ -2463,7 +2494,10 @@ fn retry_observation_only(
     ) {
         // The refused command already executed core-side: a recovered
         // apply still settles under its original operation identity.
-        DispatchVerdict::Applied { .. } => DispatchVerdict::Applied { select_operation },
+        DispatchVerdict::Applied { .. } => DispatchVerdict::Applied {
+            select_operation,
+            command_seq: None,
+        },
         DispatchVerdict::Refused { token, .. } => DispatchVerdict::Refused {
             token,
             select_operation,
@@ -3532,12 +3566,11 @@ fn consume_world_reply(
     // ever see one reply's proof.
     let detached_currents =
         crate::workspace_indicator::detached_indicator_currents(native, facts, &reply.windows);
-    // Core-owned unhomed fullscreen slots from the same accepted reply:
-    // read straight off the engine's retained accepted classification (the
-    // exact revision/incarnation the authorization call will later name),
-    // never reconstructed from the adapter's facts. Published atomically
-    // with the presentation below.
-    let unhomed_fullscreen = session.engine_mut().unhomed_fullscreen_snapshot();
+    // Unhomed detached fullscreen slots ride this same reply's pager
+    // presentation (`presentation.pager[].detached`), published atomically
+    // below; the reply's exact generation/revision/observation stamp rides
+    // the plain metadata beside it so a rendered slot click names the
+    // reply it was rendered from.
     // Consumed-accepted occupancy capture: the retained membership this
     // exact accepted reply leaves behind, joined to the raw native rows it
     // observed for the current flags and to the topology it was built
@@ -3600,12 +3633,25 @@ fn consume_world_reply(
         let desires_changed = guard.last_workspace_desires != reply.workspaces;
         let pager_changed = guard.last_presentation.pager != reply.presentation.pager;
         let detached_changed = guard.last_detached_currents != detached_currents;
-        let unhomed_changed = guard.last_unhomed_fullscreen != unhomed_fullscreen;
+        // A detached slot's click binding carries this reply's exact
+        // stamp (state revision + observation seq). Identical slot
+        // contents leave `pager_changed` false, so without advancing on
+        // the stamp itself a stamp-only reply would strand stamped
+        // clicks stale until unrelated UI changes. Hosts publishing no
+        // detached slots keep the steady duplicate behavior.
+        let detached_stamp_changed = reply
+            .presentation
+            .pager
+            .iter()
+            .any(|screen| !screen.detached.is_empty())
+            && (guard.last_reply_revision != reply.state_revision
+                || guard.last_reply_observation_seq != reply.based_on_observation_seq);
         guard.last_presentation = reply.presentation.clone();
         guard.last_pager_bindings = pager_bindings;
         guard.last_workspace_desires = reply.workspaces.clone();
         guard.last_detached_currents = detached_currents;
-        guard.last_unhomed_fullscreen = unhomed_fullscreen;
+        guard.last_reply_revision = reply.state_revision;
+        guard.last_reply_observation_seq = reply.based_on_observation_seq;
         guard.last_core_generation = reply.core_generation.clone();
         guard.last_geometry_key = Some(geometry_key);
         let capture_seq = guard.indicator_capture_seq.wrapping_add(1);
@@ -3634,8 +3680,8 @@ fn consume_world_reply(
         if desires_changed
             || pager_changed
             || detached_changed
-            || unhomed_changed
             || capture_changed
+            || detached_stamp_changed
         {
             guard.indicator_revision = guard.indicator_revision.wrapping_add(1);
         }
@@ -5942,7 +5988,13 @@ fn settle_select_transfers(
             && matches!(target.kind, tiler_core::world_report::TransferKind::View)
             && let Some(ctx) = &ctx
         {
-            crate::runtime_thread::bind_select_plan(session, ctx, claim, &target.operation_id);
+            crate::runtime_thread::bind_select_plan(
+                session,
+                ctx,
+                claim,
+                &target.operation_id,
+                target.command_seq,
+            );
         }
         true
     });
@@ -7668,7 +7720,8 @@ mod tests {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
-            last_unhomed_fullscreen: None,
+            last_reply_revision: 0,
+            last_reply_observation_seq: 0,
             last_occupancy_capture: None,
             indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
@@ -11560,6 +11613,80 @@ mod tests {
         // A toggle reply flips the retained planner mode: advances again.
         dispatch(&mut session, &mut retained, &reply(TilingMode::Floating));
         assert_eq!(lock_shared(&shared).indicator_revision, 2);
+    }
+
+    #[test]
+    fn indicator_revision_advances_on_detached_slot_stamp_only_replies() {
+        let shared = focus_shared();
+        let mut session = focus_session();
+        let mut retained = RetainedCore::default();
+        let focus_queue = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = |session: &mut WorldSession,
+                        retained: &mut RetainedCore,
+                        reply: &tiler_core::world_report::WorldReplyV4| {
+            consume_world_reply(
+                session,
+                retained,
+                &shared,
+                &focus_queue,
+                16,
+                reply,
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                "select",
+                "accepted",
+                0,
+                0,
+                0,
+                0,
+            );
+        };
+        let reply = |slots: bool, revision: u64, seq: u64| {
+            let mut reply = empty_reply();
+            reply.state_revision = revision;
+            reply.based_on_observation_seq = seq;
+            if slots {
+                let out = output();
+                reply.presentation.pager = vec![tiler_core::world_presentation::PagerScreen {
+                    output: out.0.clone(),
+                    workspaces: Vec::new(),
+                    detached: vec![tiler_core::world_presentation::PagerDetachedSlot {
+                        surface: crate::runtime_types::detached_ref(out, 900),
+                        current: false,
+                    }],
+                }];
+            }
+            reply
+        };
+        // First applied reply: capture publishes, advances once.
+        dispatch(&mut session, &mut retained, &reply(false, 0, 0));
+        assert_eq!(lock_shared(&shared).indicator_revision, 1);
+        // Stamp-only churn on a host with no detached slots: steady, no
+        // redraw churn.
+        dispatch(&mut session, &mut retained, &reply(false, 5, 9));
+        assert_eq!(
+            lock_shared(&shared).indicator_revision,
+            1,
+            "stamp-only replies without slots never rebump"
+        );
+        // Slots appear: pager contents change, advances.
+        dispatch(&mut session, &mut retained, &reply(true, 6, 10));
+        assert_eq!(lock_shared(&shared).indicator_revision, 2);
+        // Identical slot contents with only the render stamp moved: the
+        // stamped click binding changed, so the revision must advance or
+        // exact stamped clicks stay permanently stale.
+        dispatch(&mut session, &mut retained, &reply(true, 7, 11));
+        assert_eq!(
+            lock_shared(&shared).indicator_revision,
+            3,
+            "a stamp-only reply with detached slots advances"
+        );
+        // Same stamp again: steady duplicate.
+        dispatch(&mut session, &mut retained, &reply(true, 7, 11));
+        assert_eq!(lock_shared(&shared).indicator_revision, 3);
     }
 
     fn stable_held_row(

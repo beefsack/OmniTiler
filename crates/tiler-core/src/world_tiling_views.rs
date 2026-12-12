@@ -12,10 +12,10 @@ use crate::seed::EngineWindow;
 use crate::session::DomainKey;
 use crate::world_commands::CommandApplied;
 use crate::world_engine::{
-    KIND_TILING_TARGET, KIND_VIEW_OUTPUT, KIND_VIEW_TARGET, MSG_TILING_TARGET, MSG_VIEW_OUTPUT,
-    MSG_VIEW_TARGET, RetainedTransfer,
+    KIND_STALE_RENDER, KIND_TILING_TARGET, KIND_VIEW_OUTPUT, KIND_VIEW_TARGET, MSG_STALE_RENDER,
+    MSG_TILING_TARGET, MSG_VIEW_OUTPUT, MSG_VIEW_TARGET, RetainedTransfer,
 };
-use crate::world_report::{OneShotEffect, TilingMode, TransferKind, TransferTarget};
+use crate::world_report::{DetachedRef, OneShotEffect, TilingMode, TransferKind, TransferTarget};
 
 #[derive(PartialEq, Eq)]
 enum ViewIntent {
@@ -441,6 +441,131 @@ impl WorldTransaction<'_> {
         )
     }
 
+    /// Normal detached selection for an unhomed fullscreen surface (no
+    /// logical Home): the rendered stamp must equal the last accepted
+    /// render exactly, then the fresh observation is reclassified. An
+    /// already-current surface is the exact redundant no-op (no flight,
+    /// no focus); any other proven surface retains the ordinary detached
+    /// View transfer with the current logical view as its correlation
+    /// anchor only. Focusless by construction: no focus effect is minted
+    /// and no Home is invented for any peer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_detached(
+        &mut self,
+        command_seq: u64,
+        surface: &DetachedRef,
+        rendered_generation: &str,
+        rendered_revision: u64,
+        rendered_observation_seq: u64,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> CommandApplied {
+        if !self.connection.detached_fullscreen_view()
+            || !self.connection.host_owned_workspace_domains()
+        {
+            return CommandApplied::Rejected {
+                kind: KIND_VIEW_TARGET,
+                message: MSG_VIEW_TARGET,
+            };
+        }
+        let stamp_ok = self.world.detached_stamp.as_ref().is_some_and(|stamp| {
+            stamp.core_generation == rendered_generation
+                && stamp.revision == rendered_revision
+                && stamp.observation_seq == rendered_observation_seq
+        });
+        if !stamp_ok {
+            return CommandApplied::Rejected {
+                kind: KIND_STALE_RENDER,
+                message: MSG_STALE_RENDER,
+            };
+        }
+        // Exact published eligibility: the clicked surface must have
+        // been projected under this stamp with this lifetime witness.
+        // An absent witness covers never-projected, newly appeared, and
+        // already-retired surfaces; a mismatched witness below covers
+        // closed/replaced lifetimes and surface-id reuse.
+        let Some(published_member) = self.world.detached_witnesses.get(surface).cloned() else {
+            return CommandApplied::Rejected {
+                kind: KIND_STALE_RENDER,
+                message: MSG_STALE_RENDER,
+            };
+        };
+        let Some(fresh) = crate::world_unhomed_fullscreen::fresh_unhomed_detached(
+            &self.world.staged,
+            &self.world.workspace,
+            &self.world.hold_reasons,
+            held_scopes,
+            surface,
+        ) else {
+            return CommandApplied::Rejected {
+                kind: KIND_VIEW_TARGET,
+                message: MSG_VIEW_TARGET,
+            };
+        };
+        // Same lifetime and same physical source as the publication:
+        // a replaced witness or a native switch during fresh capture
+        // is a different render than the one clicked.
+        if fresh.destination.member != published_member
+            || self.world.detached_sources.get(&surface.output) != Some(&fresh.preimage)
+        {
+            return CommandApplied::Rejected {
+                kind: KIND_STALE_RENDER,
+                message: MSG_STALE_RENDER,
+            };
+        }
+        let output = surface.output.clone();
+        if fresh.current {
+            self.note_command(command_seq);
+            if let Some(parent) = self.retire_view_on(&output) {
+                self.retire_exact_superseded_selection(&[(output.clone(), parent)]);
+            }
+            return CommandApplied::RedundantDetached(fresh.destination);
+        }
+        let Some(anchor) = self.effective_view(&output) else {
+            return CommandApplied::Rejected {
+                kind: KIND_VIEW_OUTPUT,
+                message: MSG_VIEW_OUTPUT,
+            };
+        };
+        self.note_command(command_seq);
+        self.retain_view_inner_with_destination(
+            &output,
+            &anchor,
+            format!("op-{command_seq}"),
+            Some(command_seq),
+            Some(fresh.destination.clone()),
+        );
+        self.replace_detached_cursor_guards(std::slice::from_ref(&output), true);
+        self.prune_selection_for_outputs(std::slice::from_ref(&output));
+        let home = DomainKey {
+            output: output.clone(),
+            workspace: crate::directional::WorkspaceId(anchor),
+        };
+        let mut view_plan: BTreeMap<OutputId, crate::world_selection::PendingViewTarget> =
+            BTreeMap::new();
+        view_plan.insert(
+            output.clone(),
+            crate::world_selection::PendingViewTarget {
+                home: home.clone(),
+                detached_destination: Some(fresh.destination),
+                preimage: Some(fresh.preimage),
+            },
+        );
+        self.scratch.pending_selection = Some(crate::world_selection::PendingSelection {
+            command_seq: Some(command_seq),
+            parent_op: format!("op-{command_seq}"),
+            focus: None,
+            focus_home: home.clone(),
+            selected: vec![home],
+            departing: Vec::new(),
+            affected_outputs: vec![output],
+            rev: self.world.state_revision + 1,
+            obs: self.world.staged.observation.observation_seq,
+            follow_mover: false,
+            view_plan,
+        });
+        CommandApplied::NoEffect
+    }
+
     /// Whether one output's frozen plan is a proved redundant Desktop
     /// obligation: a fresh native current, or (explicit selection only) an
     /// exact unhomed detached source proven against its existing binding.
@@ -776,10 +901,7 @@ impl WorldTransaction<'_> {
             if plan.is_exact(output)
                 && let Some(destination) = plan.detached_for(output)
             {
-                self.world
-                    .staged
-                    .redundant_detached
-                    .push((command_seq, destination.clone()));
+                return CommandApplied::RedundantDetached(destination.clone());
             }
             return CommandApplied::NoEffect;
         }

@@ -90,7 +90,7 @@ pub(crate) mod world_state;
 pub(crate) mod world_sticky;
 pub(crate) mod world_tiling_views;
 pub(crate) mod world_transaction;
-pub mod world_unhomed_fullscreen;
+pub(crate) mod world_unhomed_fullscreen;
 pub(crate) mod world_workspace_state;
 
 #[cfg(test)]

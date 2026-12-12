@@ -1617,7 +1617,7 @@ mod native {
             bindings: &[crate::pager::PagerWorkspaceBinding],
             desires: &[tiler_core::world_report::WorkspaceDesire],
             detached: &[crate::workspace_indicator::DetachedIndicatorCurrent],
-            fullscreen: Option<&tiler_core::world_unhomed_fullscreen::UnhomedFullscreenSnapshot>,
+            detached_stamp: &crate::workspace_indicator::FullscreenRenderStamp,
             core_generation: &str,
             highlight: &crate::pager_highlight::PagerHighlightStyle,
             accent: Option<crate::active_border::SystemAccent>,
@@ -1779,7 +1779,7 @@ mod native {
                                 row,
                                 detached,
                                 &rows[0].spaces,
-                                fullscreen,
+                                detached_stamp,
                                 &space_type,
                             )
                             .unwrap_or_else(|reason| {
@@ -1829,7 +1829,7 @@ mod native {
                     &occupancy_of,
                     &representative_of,
                     detached,
-                    fullscreen,
+                    detached_stamp,
                     &space_type,
                 )
                 .unwrap_or_else(|reason| {
@@ -2241,27 +2241,11 @@ mod native {
                         },
                     }
                 };
-                // A current unhomed fullscreen slot is a benign no-op
-                // exactly like a current Desktop row: the engine issues no
-                // grant for the surface already current, so consume the
-                // verified click without an engine round-trip (the
-                // verifier above still fenced position, SID, generation,
-                // revision, and the live fullscreen identity).
-                if rendered.fullscreen.is_some() && rendered.current {
-                    match action {
-                        Ok(_) => eprintln!(
-                            "tiler-macos dev indicator click action=unhomed-fullscreen-select position={} current=true noop=true",
-                            position,
-                        ),
-                        Err(reason) => eprintln!(
-                            "tiler-macos dev indicator click kind={} position={} discarded reason={}",
-                            kind,
-                            position,
-                            crate::workspace_indicator::bound_click_discard_reason(&reason),
-                        ),
-                    }
-                    continue;
-                }
+                // A current fullscreen slot submits through the same
+                // ordinary detached command as any other slot: the core
+                // settles it as redundant with no native work, and the
+                // drain re-reads the exact surface/member before
+                // reporting that outcome. No click is consumed locally.
                 match action {
                     Ok(action) => {
                         let id = crate::workspace_input::workspace_action_id(&action)
@@ -2355,8 +2339,9 @@ mod native {
         /// exactly once as a native fullscreen Space on the clicked
         /// output, and the render generation plus topology revision must
         /// still hold. The returned action names the exact core output and
-        /// detached surface; the engine performs the typed authorization
-        /// at click and the native drain revalidates it before dispatch.
+        /// detached surface plus the rendered reply stamp; it submits as
+        /// the ordinary detached command and the native drain revalidates
+        /// the reply-bound destination before dispatch.
         fn resolve_fullscreen_target(
             &self,
             rendered: &crate::workspace_indicator::IndicatorRow,
@@ -4054,10 +4039,17 @@ mod native {
                                 bindings: snapshot_bindings,
                                 desires: snapshot_desires,
                                 core_generation: snapshot_generation,
+                                revision: snapshot_revision,
+                                observation_seq: snapshot_observation_seq,
                                 detached: snapshot_detached,
-                                unhomed: snapshot_unhomed,
                                 capture: snapshot_capture,
                             } = handle.last_indicator_render_snapshot();
+                            let detached_stamp =
+                                crate::workspace_indicator::FullscreenRenderStamp {
+                                    generation: snapshot_generation.clone(),
+                                    revision: snapshot_revision,
+                                    observation_seq: snapshot_observation_seq,
+                                };
                             let submit_clock = crate::stage_timing::PhaseClock::start();
                             let pushed = indicator.tick(
                                 &live.rows,
@@ -4070,7 +4062,7 @@ mod native {
                                 &snapshot_bindings,
                                 &snapshot_desires,
                                 &snapshot_detached,
-                                snapshot_unhomed.as_ref(),
+                                &detached_stamp,
                                 &snapshot_generation,
                                 &request.pager_highlight,
                                 accent,
@@ -4540,12 +4532,12 @@ mod native {
                     ) && published
                         .as_ref()
                         .is_some_and(|published| published.displays.len() > 1);
-                    let unhomed_fullscreen_route = matches!(
+                    let detached_fullscreen_route = matches!(
                         &claim.action,
                         crate::runtime_types::InputSemanticAction::IndicatorSelectFullscreenSlot { .. }
                     );
                     let fullscreen_labels =
-                        unhomed_fullscreen_route.then_some((id, "mc-pinned-fullscreen"));
+                        detached_fullscreen_route.then_some((id, "mc-pinned-fullscreen"));
                     // Pinned keyboard selection takes the per-output route on
                     // any published count only when the reply already bound a
                     // target output: numbered/relative/previous and
@@ -4602,9 +4594,9 @@ mod native {
                             }
                         }
                         (Some(live_snapshot), Some(published), Some(wake))
-                            if unhomed_fullscreen_route =>
+                            if detached_fullscreen_route =>
                         {
-                            match crate::select_owner::unhomed_fullscreen_submit_display(
+                            match crate::select_owner::detached_fullscreen_submit_display(
                                 &claim,
                                 &published,
                                 &live_snapshot.rows,
@@ -4699,7 +4691,7 @@ mod native {
                     match submit {
                         Ok(()) => {
                             select_inflight_action =
-                                unhomed_fullscreen_route.then_some("unhomed-fullscreen-select");
+                                detached_fullscreen_route.then_some("detached-fullscreen-select");
                             let route = if grouped_route {
                                 "mc-pinned"
                             } else if let Some((_, route)) = fullscreen_labels {
@@ -5712,7 +5704,8 @@ mod native {
                 last_pager_bindings: Vec::new(),
                 last_workspace_desires: Vec::new(),
                 last_detached_currents: Vec::new(),
-                last_unhomed_fullscreen: None,
+                last_reply_revision: 0,
+                last_reply_observation_seq: 0,
                 last_occupancy_capture: None,
                 indicator_capture_seq: 0,
                 last_native_creations: Vec::new(),

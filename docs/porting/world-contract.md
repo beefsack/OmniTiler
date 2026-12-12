@@ -18,7 +18,7 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
 | KDE / Linux broker | V4 envelope `v,adapter,gen,source,sourceSeq,nativeInvalid,report`; outer envelope alone carries `v`, `report` holds unversioned capture facts, and `tiler-broker` constructs the v4 standalone report with correlation, clock and sequences | Apply only eligible bound capture; renderer projection confers no setter authority | Exact remembered source bytes replay before drain; requester-only Take, Wait is wakeup; retry unremembered rejection with a fresh source | Implemented offline + scoped fixture legs; shared native roster, capability-gated selector, no KDE warp; physical risk-based battery pending ([backlog](../backlog.md)) |
 | GNOME / Linux broker (Wave 3) | GNOME 48+ Wayland extension via shared `tiler-broker` (`--host gnome`) with optional `inlineCommands` on `DescribeWorld`; declares `FactName::ProcessId` in `unavailableFacts` | Native Mutter workspaces (`AllOutputs` + `NativeSelectorScope::PrimaryOnly`, `nativeDynamicRoster` pending M0 amendment per [GN4](../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), live-anchored `St.Widget` overlays, `nonOverlayPager: true` | Same broker replay/wakeup contract plus same-owner lock-screen `suspend-for-lock` / `resume` (pending M0 contract amendment before M1; see [GN5](../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging)) | Planned Wave 3 ([GNOME decisions](../decisions/gnome.md)) |
 | Typed shared route | Same facts and bound connection using typed values; caller-owned ordered commands; no wire stamps manufactured for JSON | Prepared typed publication and explicit incorporation; same outbound semantics, independent latest-only apply fence | Typed report-only replay with no new command execution; returned per-sequence outcomes, caller owns issuer delivery | Shared implementation proved offline |
-| macOS | Typed in-process route (`tiler-macos`) with bound handshake, revisioned settings, AX/CG observations, and `detachedFullscreenView: true` (`sharedNativeRoster: false`, `maximize: false`) | SIP-on Native Spaces (targeted Dock swipe `os_major >= 27` + MC AX fallback), composed maximize, active border; passive drag and group underlay in Wave 2D | Preserve per-issuer outcomes and in-flight evidence; unhomed detached slots move into `WorldReplyV4.presentation.pager` in Wave 1 (D3.1) | Adapter landed on `main` (offline + signed fixture legs); Wave 0/2D fixes and physical risk-based battery pending ([macOS notes](macos-port-notes.md)) |
+| macOS | Typed in-process route (`tiler-macos`) with bound handshake, revisioned settings, AX/CG observations, and `detachedFullscreenView: true` (`sharedNativeRoster: false`, `maximize: false`) | SIP-on Native Spaces (targeted Dock swipe `os_major >= 27` + MC AX fallback), composed maximize, active border; passive drag and group underlay in Wave 2D | Preserve per-issuer outcomes and in-flight evidence. The v4 pager carries unhomed detached slots for explicit selection. | Adapter landed on `main` (offline + signed fixture legs); signed acceptance of unhomed detached indicator selection, Wave 0/2D fixes, and physical risk-based battery pending ([macOS notes](macos-port-notes.md)) |
 | Windows | Typed in-process route (`tiler-windows`) with bound handshake, revisioned settings and source-first reports; retained warp declared (`warp: true`, `sharedNativeRoster: false`) | Tiler-owned `SW_HIDE` workspaces + crash ledger, dedicated input/render threads, `SWP_ASYNCWINDOWPOS` moves (Wave 2C), exact-once `SetCursorPos` warp lane | Preserve per-issuer outcomes and in-flight evidence | Adapter landed on `main` (offline + unit/live legs); Wave 0/2C fixes and physical risk-based battery pending ([Windows notes](windows-port-notes.md)) |
 
 <a id="approved-not-yet-implemented-v4"></a>
@@ -1206,6 +1206,7 @@ the outer v4 capture envelope:
 | `focus` | `win`: WindowId or current-focus object | no | Explicit-id or execution-time focus; ignored direction removed (R6). |
 | `send` | `win`: WindowId or current-focus object; `out`: OutputId; `ws`: WorkspaceId; `follow`: bool | no | Explicit destination on the window's own output; a different-output `ws` is refused (`operation-refused`). Cross-output moves use `send-directional`. |
 | `select-workspace` | `out`: OutputId; `ws`: WorkspaceId | no | Explicit logical selection, unchanged. |
+| `select-detached` | `surface`: DetachedRef; `renderedGeneration`: `gen`; `renderedRevision,renderedObservationSeq`: Counter | no | Explicit selection of an unhomed detached pager slot. Requires `detachedFullscreenView`. Core checks the exact rendered publication, physical source and member lifetime against fresh evidence; it does not select a logical workspace. |
 | `select-numbered` | `out`: OutputId; `index`: integer 1..9 | out nullable | Core resolves implicit output. |
 | `select-relative` | `out`: OutputId; `delta`: integer -1 or 1 | out nullable | Relative ring selection. |
 | `select-previous`, `select-trailing` | `out`: OutputId | out nullable | Existing planner selection. |
@@ -1487,9 +1488,14 @@ the outer v4 capture envelope:
 - Retained View identity is `(op,out)`; repeating its operation on distinct
   outputs is not a duplicate. Other transfer kinds keep operation identity.
   Detached destinations may be minted by ordinary `SelectWorkspace`,
-  `SelectNumbered`, `SelectRelative`, `SelectPrevious` and `SelectTrailing`.
-  No GlobalUnique swap-plan view (even an empty swap plan) is eligible.
-  Adapters validate the grant shape, not infer command provenance.
+  `SelectNumbered`, `SelectRelative`, `SelectPrevious` and `SelectTrailing`
+  for retained homes, or by `SelectDetached` for an unhomed pager slot.
+  For the unhomed selection, the transfer's logical `ws` is only a
+  correlation anchor; it does not grant a Home or change the Desktop view.
+  An already-current exact detached selection emits a redundant batch
+  disposition identifying the frozen destination, not a transfer or focus
+  request. No GlobalUnique swap-plan view (even an empty swap plan) is
+  eligible. Adapters validate the grant shape, not infer command provenance.
 
 - V4 `WorkspaceDesire` row uniqueness is keyed by `(out,id)` in both
   reply codecs. Shared mode may repeat one logical id on different outputs;
@@ -2533,8 +2539,7 @@ v2 presentation relay are unchanged.
   workspace ring with `windows: []`, `containsFocused: false`, and `current: false`
   on all rows when `detachedCurrent` is active. A detached current suppresses the
   Desktop ring's miniatures even when focus is on another output. Windows with
-  a `detachedSurface` never supply pager miniatures. `WorldPresentation` and
-  `PagerScreen` keys and types are unchanged.
+  a `detachedSurface` never supply pager miniatures.
   [R5](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-132-158),
   [fullscreen suspension](../decisions/world-rendering.md#focused-fullscreen-presentation-suspension).
 
@@ -2546,6 +2551,9 @@ v2 presentation relay are unchanged.
 | | `rev` | Counter | no | One common rendered presentation revision. |
 | | `suspendedOutput` | OutputId | omit | Existing inactive omission. |
 | | `border,underlay,pager` | BorderPresentation, PresentationUnderlay, PagerScreen[] | no | Existing named typed fields. |
+| `PagerScreen` | `out,workspaces` | OutputId, PagerWorkspace[] | no | Logical Desktop ring. |
+| | `detached` | PagerDetachedSlot[] | omit when no slots | Non-empty array on capable connections only. KDE and Windows declare `detachedFullscreenView:false` and never receive this lane. |
+| `PagerDetachedSlot` | `surface,current` | DetachedRef, bool | no | Proven unhomed physical surface and whether it is exactly current. No workspace, member, or miniature is projected. |
 | `BorderPresentation` | `visible` | bool | no | Core eligibility verdict. |
 | | `reason` | BorderHideReason | empty if visible | Existing tokens, host-hidden replaces cloaked. |
 | | `subject` | WindowId | yes | Anchored lifetime, not absolute inner/outer rectangles. |
@@ -2652,9 +2660,14 @@ v2 presentation relay are unchanged.
 - `PresentationUnderlay::Found` carries `(base_revision, home, group,
   focused_leaf, focused_window, members, union_rect, outer_rect)` (keeping
   `ActiveGroupMember.leaf`); `PresentationUnderlay::Hidden` carries
-  `(base_revision, reason)`. `PagerScreen(output, workspaces)`,
+  `(base_revision, reason)`.
   `PagerWorkspace(id, ordinal, label, current, occupied, contains_focused,
   trailing, windows)`, and `PagerWindow(window, frame)` retain their shapes.
+  A pager screen may also carry at most 256 detached slots. `surface.out`
+  must match `out`, surfaces may not repeat, and at most one slot is current.
+  An explicitly empty or null lane, extra slot keys, and missing slot keys
+  are invalid. The adapter may interleave the slots using its exact native
+  order; it cannot create a slot from native order alone.
 
 ## Unchanged vocabulary and carry-forward
 

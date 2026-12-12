@@ -89,6 +89,7 @@ pub(crate) const KIND_REPLY_SIZE: &str = "reply-oversize";
 pub(crate) const KIND_REVISION_EXHAUSTED: &str = "revision-exhausted";
 pub(crate) const KIND_CREATION_EXHAUSTED: &str = "creation-exhausted";
 pub(crate) const KIND_SELECT_UNKNOWN: &str = "selection-unknown";
+pub(crate) const KIND_STALE_RENDER: &str = "stale-render-target";
 pub(crate) const KIND_MIGRATION: &str = "migration-refused";
 pub(crate) const KIND_OPERATION: &str = "operation-refused";
 pub(crate) const KIND_TILING_TARGET: &str = "tiling-target-unknown";
@@ -115,6 +116,7 @@ pub(crate) const MSG_REVISION_EXHAUSTED: &str =
 pub(crate) const MSG_CREATION_EXHAUSTED: &str =
     "logical creation counter exhausted; rebootstrap under a new core generation";
 pub(crate) const MSG_SELECT_UNKNOWN: &str = "selection target is not a known workspace";
+pub(crate) const MSG_STALE_RENDER: &str = "rendered detached target is stale";
 pub(crate) const MSG_MIGRATION: &str = "workspace migration refused by scope policy";
 pub(crate) const MSG_MIGRATION_TOPOLOGY: &str = "workspace migration has no adjacent target";
 pub(crate) const MSG_MIGRATION_TOPOLOGY_UNREADABLE: &str =
@@ -252,24 +254,6 @@ pub struct PreparedCandidate<'a> {
     pub dispositions: &'a [crate::world_report::BatchDisposition],
     /// Pending native roster plan, if the candidate authorizes this route.
     pub shared_roster_plan: Option<&'a crate::world_roster::SharedRosterPlan>,
-    /// In-process exact detached no-op markers staged by this candidate,
-    /// keyed by command sequence: never a wire field or a write.
-    pub(crate) redundant_detached: &'a [(u64, crate::world_report::DetachedDestination)],
-}
-
-impl<'a> PreparedCandidate<'a> {
-    /// Exact detached destination this candidate needed no View flight or
-    /// effect for, keyed by command sequence. Read-only pre-adoption view
-    /// for the adapter's stale-anchor fence; never authorizes a write.
-    #[must_use]
-    pub fn redundant_detached_selection(
-        &self,
-        command_seq: u64,
-    ) -> Option<&crate::world_report::DetachedDestination> {
-        self.redundant_detached
-            .iter()
-            .find_map(|(seq, destination)| (*seq == command_seq).then_some(destination))
-    }
 }
 
 /// Single-transition return contract: deliverable publication outcome,
@@ -396,11 +380,24 @@ pub(crate) struct WorldState {
     /// Cleared at the start of every staged run so a previous command's
     /// result never leaks into an unrelated reply.
     pub(crate) command_result: Option<CommandResult>,
-    /// Retained accepted home classification for detached fullscreen
-    /// surfaces with no logical Home. Rust-only (never wire): read by the
-    /// in-process snapshot/authorize queries and stamped at every v4
-    /// publication from the accepted observation.
-    pub(crate) unhomed_fullscreen: crate::world_unhomed_fullscreen::UnhomedHomeState,
+    /// Proven publication identity of the last accepted render that
+    /// carried detached pager slots: the exact stamp a
+    /// `SelectDetached` click must present. `None` when the last accepted
+    /// observation was not proven complete. Stamped at every v4
+    /// publication from the accepted observation; nothing else about the
+    /// detached surfaces is retained.
+    pub(crate) detached_stamp: Option<crate::world_unhomed_fullscreen::DetachedRenderStamp>,
+    /// Exact published lifetime witness per projected detached surface
+    /// from the last accepted render: a `SelectDetached` click must
+    /// re-prove this same lifetime, so closed/replaced witnesses,
+    /// reused surface ids, and newly appeared surfaces refuse stale.
+    pub(crate) detached_witnesses:
+        BTreeMap<crate::world_report::DetachedRef, crate::directional::WindowId>,
+    /// Typed physical source per proven output from the last accepted
+    /// render. A click's fresh preimage must equal it, fencing a native
+    /// switch during fresh command capture.
+    pub(crate) detached_sources:
+        BTreeMap<crate::directional::OutputId, crate::world_report::ViewRef>,
     /// Staged logical observation for the report currently being staged:
     /// screens, one domain per known logical workspace, view echoes, raw
     /// facts, homing, and the carried gesture barrier. Built once per
@@ -915,58 +912,6 @@ impl WorldEngine {
             .collect()
     }
 
-    /// Exact detached destination that needed no View flight or effect for
-    /// this command in the latest accepted report. The local owner must
-    /// re-read it before reporting redundant; it never authorizes a write.
-    #[must_use]
-    pub fn redundant_detached_selection(
-        &self,
-        command_seq: u64,
-    ) -> Option<&crate::world_report::DetachedDestination> {
-        self.world
-            .staged
-            .redundant_detached
-            .iter()
-            .find_map(|(seq, destination)| (*seq == command_seq).then_some(destination))
-    }
-
-    /// Read-only accepted snapshot of detached fullscreen surfaces with no
-    /// logical Home, grouped by output with the exact accepted physical
-    /// current. `None` means the accepted observation was not proven
-    /// complete (unknown, never known-empty). Rust-only: no wire row, no
-    /// engine side effect.
-    #[must_use]
-    pub fn unhomed_fullscreen_snapshot(
-        &self,
-    ) -> Option<crate::world_unhomed_fullscreen::UnhomedFullscreenSnapshot> {
-        self.world.unhomed_fullscreen.snapshot()
-    }
-
-    /// Authorize one exact unhomed detached select against the retained
-    /// accepted snapshot. Requires the exact custody generation, revision,
-    /// and observation sequence, and an unhomed slot whose accepted current
-    /// is not already the target. Returns the exact typed source and detached
-    /// destination for the downstream route; stale, unknown, incomplete,
-    /// homed, and redundant requests yield `None`. No engine side effect.
-    #[must_use]
-    pub fn authorize_unhomed_fullscreen_select(
-        &self,
-        core_generation: &str,
-        revision: u64,
-        observation_seq: u64,
-        destination: &crate::world_report::DetachedRef,
-    ) -> Option<crate::world_unhomed_fullscreen::UnhomedFullscreenGrant> {
-        if core_generation != self.connection.core_generation_str.as_str() {
-            return None;
-        }
-        self.world.unhomed_fullscreen.authorize(
-            core_generation,
-            revision,
-            observation_seq,
-            destination,
-        )
-    }
-
     /// Exact post-send source focus for one retained stay transfer: the
     /// committed source-domain focus after a `follow=false` send, read from
     /// committed session state (never recomputed, never simulated). Matches
@@ -1435,7 +1380,9 @@ impl WorldState {
             hold_reasons: BTreeMap::new(),
             placement_bootstrapped: false,
             command_result: None,
-            unhomed_fullscreen: crate::world_unhomed_fullscreen::UnhomedHomeState::default(),
+            detached_stamp: None,
+            detached_witnesses: BTreeMap::new(),
+            detached_sources: BTreeMap::new(),
             staged: StagedReport::default(),
         }
     }

@@ -584,6 +584,22 @@ pub(crate) fn encode_command_v4(command: &WorldCommand) -> Result<String> {
             push_opt_output(&mut out, output);
             out.push('}');
         }
+        WorldCommand::SelectDetached {
+            surface,
+            rendered_generation,
+            rendered_revision,
+            rendered_observation_seq,
+        } => {
+            out.push_str("{\"op\":\"select-detached\",\"surface\":");
+            push_detached_ref(&mut out, surface);
+            out.push_str(",\"renderedGeneration\":");
+            push_json_string(&mut out, rendered_generation);
+            out.push_str(",\"renderedRevision\":");
+            push_json_string(&mut out, &rendered_revision.to_string());
+            out.push_str(",\"renderedObservationSeq\":");
+            push_json_string(&mut out, &rendered_observation_seq.to_string());
+            out.push('}');
+        }
         WorldCommand::SendRelative {
             window: WindowSubject::Window(window),
             source,

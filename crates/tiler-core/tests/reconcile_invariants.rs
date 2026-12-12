@@ -257,7 +257,8 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
                     })
                 }
                 tiler_core::world_report::CommandDisposition::AlreadyConsumed
-                | tiler_core::world_report::CommandDisposition::NotRun => None,
+                | tiler_core::world_report::CommandDisposition::NotRun
+                | tiler_core::world_report::CommandDisposition::RedundantDetached(_) => None,
             })
             .collect::<Vec<_>>();
         (run.outcome, settlements)

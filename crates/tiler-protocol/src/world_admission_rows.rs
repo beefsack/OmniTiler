@@ -274,6 +274,18 @@ pub(crate) fn command_estimate_owned(command: &WorldCommand) -> usize {
         WorldCommand::SelectPrevious { output } | WorldCommand::SelectTrailing { output } => {
             31 + output.as_ref().map_or(4, |out| json_string_len(&out.0))
         }
+        WorldCommand::SelectDetached {
+            surface,
+            rendered_generation,
+            rendered_revision,
+            rendered_observation_seq,
+        } => {
+            "{\"op\":\"select-detached\",\"surface\":,\"renderedGeneration\":,\"renderedRevision\":,\"renderedObservationSeq\":}".len()
+                + detached_ref_len(surface)
+                + json_string_len(rendered_generation)
+                + 2 + u64_len(*rendered_revision)
+                + 2 + u64_len(*rendered_observation_seq)
+        }
         WorldCommand::SendRelative {
             window,
             source,

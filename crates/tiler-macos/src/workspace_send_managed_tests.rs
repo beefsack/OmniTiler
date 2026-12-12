@@ -3069,7 +3069,6 @@ fn trailing_claim() -> crate::runtime_types::ClaimedSelect {
         select_detached_member: None,
         select_detached_enabled: false,
         send_follow_view_operation: None,
-        select_unhomed_fullscreen: None,
     }
 }
 
@@ -3951,7 +3950,8 @@ mod send_join_tests {
             last_pager_bindings: Vec::new(),
             last_workspace_desires: Vec::new(),
             last_detached_currents: Vec::new(),
-            last_unhomed_fullscreen: None,
+            last_reply_revision: 0,
+            last_reply_observation_seq: 0,
             last_occupancy_capture: None,
             indicator_capture_seq: 0,
             last_native_creations: Vec::new(),
@@ -4106,6 +4106,7 @@ mod send_join_tests {
         ) {
             DispatchVerdict::Applied {
                 select_operation: Some(op),
+                ..
             } => op,
             other => panic!("send dispatch must apply with an operation, got {other:?}"),
         };
@@ -4676,6 +4677,7 @@ mod send_join_tests {
         ) {
             DispatchVerdict::Applied {
                 select_operation: None,
+                ..
             }
             | DispatchVerdict::Duplicate => {}
             other => panic!("quiet redispatch must apply without another send, got {other:?}"),
@@ -4824,7 +4826,6 @@ mod send_join_tests {
             select_detached_member: None,
             select_detached_enabled: false,
             send_follow_view_operation: None,
-            select_unhomed_fullscreen: None,
         };
         assert!(
             ManagedSendTarget::from_claim(&claim).is_err(),
@@ -4874,7 +4875,6 @@ mod send_join_tests {
             select_detached_member: None,
             select_detached_enabled: false,
             send_follow_view_operation: Some("op-native-7-follow".to_owned()),
-            select_unhomed_fullscreen: None,
         };
         assert!(
             ManagedSendTarget::from_claim(&claim).is_err(),

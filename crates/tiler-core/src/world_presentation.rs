@@ -32,6 +32,7 @@ use crate::directional::{NodeId, WindowId};
 use crate::geometry::Rect;
 use crate::session::DomainKey;
 use crate::visual::{BorderHideReason, BorderPresentation};
+use crate::world_report::DetachedRef;
 
 /// Closed hide-reason vocabulary for the group highlight. Tokens match the
 /// retired world-command consumer so log lines are unchanged, plus the
@@ -151,12 +152,26 @@ pub struct PagerWorkspace {
     pub windows: Vec<PagerWindow>,
 }
 
+/// One detached fullscreen surface on a pager screen with no logical
+/// Home. `current` is the exact accepted detached-current match on the
+/// same native observation. The wire omits the slot list unless
+/// non-empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagerDetachedSlot {
+    pub surface: DetachedRef,
+    pub current: bool,
+}
+
 /// One pager screen: the output wire id plus its workspaces in ring order
 /// (trailing empty included, like the tray menu pager).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagerScreen {
     pub output: String,
     pub workspaces: Vec<PagerWorkspace>,
+    /// Unhomed detached fullscreen surfaces for this output. Empty unless
+    /// the accepted observation proves them. The wire omits the key
+    /// unless non-empty.
+    pub detached: Vec<PagerDetachedSlot>,
 }
 
 /// Content label for a 1-based pager workspace ordinal. The tray menu pager

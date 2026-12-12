@@ -173,16 +173,20 @@ pub(crate) fn multi_indicator_submit_display(
     crate::topology::display_index_for_output(&published.displays, rows, output)
 }
 
-/// Resolve the exact published display one unhomed fullscreen slot claim
-/// targets. The core grant on the claim must name exactly the clicked
-/// output/surface, its destination SID must equal the rendered SID, the
-/// destination must still appear exactly once in that output's fresh
-/// native Space row, and separate-Spaces mode must be proven on (pinned
-/// Mission Control acts on one output's independent Space row). Returns
-/// the fresh row index plus the pinned `(CG display id, managed UUID)`
-/// pair; any mismatch or ambiguity refuses before a job is submitted.
+/// Resolve the exact published display one detached fullscreen slot claim
+/// targets. The claim's reply-bound detached facts (enabled capability,
+/// frozen surface and member, target output) must name exactly the
+/// clicked output/surface, the bound surface SID must equal both the
+/// action's parsed surface and the rendered SID, the destination must
+/// still appear exactly once in that output's fresh native Space row,
+/// and separate-Spaces mode must be proven on (pinned Mission Control
+/// acts on one output's independent Space row). Returns the fresh row
+/// index plus the pinned `(CG display id, managed UUID)` pair; any
+/// mismatch or ambiguity refuses before a job is submitted. The route
+/// derives from the action variant plus the bound facts, never from a
+/// claim-carried authorization object.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn unhomed_fullscreen_submit_display(
+pub(crate) fn detached_fullscreen_submit_display(
     claim: &ClaimedSelect,
     published: &crate::runtime_shared::PublishedDisplayInputs,
     rows: &[crate::ffi::SlsDisplayRow],
@@ -194,50 +198,59 @@ pub(crate) fn unhomed_fullscreen_submit_display(
     } = &claim.action
     else {
         return Err(
-            "fullscreen slot route refuses a non-fullscreen action; no actuation".to_owned(),
-        );
-    };
-    let Some(grant) = claim.select_unhomed_fullscreen.as_ref() else {
-        return Err(
-            "fullscreen slot route refuses: claim carries no core authorization; no actuation"
+            "detached fullscreen slot route refuses a non-fullscreen action; no actuation"
                 .to_owned(),
         );
     };
-    if grant.destination.output.0 != *output
-        || grant.destination.surface.as_str() != surface
-        || claim.select_target_output.as_deref() != Some(output.as_str())
+    if !claim.select_detached_enabled
+        || claim.select_detached_member.is_none()
+        || claim.select_creation_operation.is_some()
     {
+        return Err(
+            "detached fullscreen slot route refuses: claim carries no reply-bound detached destination; no actuation"
+                .to_owned(),
+        );
+    }
+    if claim.select_target_output.as_deref() != Some(output.as_str()) {
         return Err(format!(
-            "fullscreen slot route refuses: claim identity does not exactly name the authorized destination on {output}; no actuation"
+            "detached fullscreen slot route refuses: claim identity does not exactly name the reply-bound destination on {output}; no actuation"
         ));
     }
-    let Some(target_sid) =
-        crate::runtime_types::detached_sid(&grant.destination).filter(|sid| *sid != 0)
+    let parsed_sid = tiler_core::ids::DetachedSurfaceId::parse(surface).and_then(|surface_id| {
+        crate::runtime_types::detached_sid(&tiler_core::world_report::DetachedRef {
+            output: tiler_core::directional::OutputId(output.clone()),
+            surface: surface_id,
+        })
+    });
+    let Some(target_sid) = claim
+        .select_detached_surface
+        .filter(|sid| *sid != 0)
+        .filter(|sid| Some(*sid) == parsed_sid)
     else {
         return Err(
-            "fullscreen slot route refuses: authorized destination names no usable native fullscreen SID; no actuation"
+            "detached fullscreen slot route refuses: reply-bound destination names no usable native fullscreen SID for the clicked surface; no actuation"
                 .to_owned(),
         );
     };
     if claim.expected_sid != Some(target_sid) {
         return Err(format!(
-            "fullscreen slot route refuses: rendered SID does not equal the authorized destination SID on {output}; no actuation"
+            "detached fullscreen slot route refuses: rendered SID does not equal the reply-bound destination SID on {output}; no actuation"
         ));
     }
     if published.separate != Some(true) {
         return Err(
-            "fullscreen slot route refuses: separate-Spaces mode unreadable or disabled; no actuation"
+            "detached fullscreen slot route refuses: separate-Spaces mode unreadable or disabled; no actuation"
                 .to_owned(),
         );
     }
     let (index, cgid, uuid) =
         crate::topology::display_index_for_output(&published.displays, rows, output)?;
     let row = rows.get(index).ok_or_else(|| {
-        format!("fullscreen slot route refuses: output {output} native row missing; no actuation")
+        format!("detached fullscreen slot route refuses: output {output} native row missing; no actuation")
     })?;
     if row.spaces.iter().filter(|sid| **sid == target_sid).count() != 1 {
         return Err(format!(
-            "fullscreen slot route refuses: authorized destination is not exactly one live Space on {output}; no actuation"
+            "detached fullscreen slot route refuses: reply-bound destination is not exactly one live Space on {output}; no actuation"
         ));
     }
     Ok((index, cgid, uuid))

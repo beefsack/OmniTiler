@@ -17,12 +17,14 @@ use crate::world_commands::SelectionTarget;
 use crate::world_engine::{SelectionResolution, WorldEngine, WorldOutcome};
 use crate::world_members::MemberState;
 use crate::world_report::{
-    AuthorityScope, DetachedDestination, DetachedRef, FrameSetter, HeldNativeRow, HeldScreenRow,
-    HeldWindowRow, NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnostic,
-    RowDiagnosticKind, RowDiagnosticLane, TransferKind, ViewAttempt, ViewRef, WindowFact,
-    WorldCommand, WorldReportV4,
+    AuthorityScope, CommandDisposition, DetachedDestination, DetachedRef, FrameSetter,
+    HeldNativeRow, HeldScreenRow, HeldWindowRow, NativeObservation, NativeOccupancy,
+    NativeWorkspaceFact, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, TransferKind,
+    ViewAttempt, ViewRef, WindowFact, WorldCommand, WorldReportV4,
 };
-use crate::world_v4_support_tests::{accepted, accepted_with_scratch, fact, report, screen};
+use crate::world_v4_support_tests::{
+    accepted, accepted_with_dispositions, accepted_with_scratch, fact, report, screen,
+};
 
 fn detached_caps() -> HostCapabilities {
     HostCapabilities {
@@ -324,15 +326,22 @@ fn exact_redundant_return_sends_no_view_and_no_focus() {
     let (outcome, _) = engine
         .handle_report_with_prepare(&report, &[], |candidate| {
             let exact = candidate
-                .redundant_detached_selection(10)
-                .expect("the exact redundant marker is visible before adoption");
-            assert_eq!(exact.surface, detached_ref("out-a", "surf-away"));
-            assert_eq!(exact.member, WindowId("win-fs".to_owned()));
+                .dispositions
+                .iter()
+                .find(|entry| entry.seq == 10)
+                .expect("the exact redundant disposition is visible before adoption");
+            match &exact.disposition {
+                CommandDisposition::RedundantDetached(destination) => {
+                    assert_eq!(destination.surface, detached_ref("out-a", "surf-away"));
+                    assert_eq!(destination.member, WindowId("win-fs".to_owned()));
+                    prepared_marker = Some(destination.clone());
+                }
+                other => panic!("expected redundant detached disposition, got {other:?}"),
+            }
             assert!(
-                candidate.redundant_detached_selection(9).is_none(),
-                "only the command sequence with an exact no-op carries a marker"
+                candidate.dispositions.iter().all(|entry| entry.seq != 9),
+                "only the command sequence with an exact no-op carries a redundant disposition"
             );
-            prepared_marker = Some(exact.clone());
             Ok::<(), ()>(())
         })
         .expect("the exact redundant candidate prepares");
@@ -365,13 +374,7 @@ fn exact_redundant_return_sends_no_view_and_no_focus() {
         engine.world.settlement.retained_selection.is_empty(),
         "no binding freezes for a proven redundant no-op"
     );
-    let exact = engine
-        .redundant_detached_selection(10)
-        .expect("exact no-flight selection has a local diagnostic witness");
-    assert_eq!(exact.surface, detached_ref("out-a", "surf-away"));
-    assert_eq!(exact.member.0, "win-fs");
-    assert!(engine.redundant_detached_selection(9).is_none());
-    accepted(
+    let (_, next_dispositions) = accepted_with_dispositions(
         &mut engine,
         &observation_report(
             11,
@@ -380,7 +383,11 @@ fn exact_redundant_return_sends_no_view_and_no_focus() {
             vec![detached_row("out-a", &["n-home", "n-away"], "surf-away")],
         ),
     );
-    assert!(engine.redundant_detached_selection(10).is_none());
+    assert!(
+        next_dispositions.iter().all(|entry| entry.seq != 10
+            && !matches!(entry.disposition, CommandDisposition::RedundantDetached(_))),
+        "a later observation-only report carries no redundant disposition: {next_dispositions:?}"
+    );
 }
 
 #[test]
@@ -391,7 +398,7 @@ fn same_home_gap_never_becomes_a_desktop_fallback_write() {
     native_binding(&mut engine, "out-a", "n-home", "ws-home");
     native_binding(&mut engine, "out-a", "n-away", "ws-away");
     member(&mut engine, "win-home", "out-a", "ws-away");
-    let reply = accepted(
+    let (reply, dispositions) = accepted_with_dispositions(
         &mut engine,
         &command_report(
             10,
@@ -407,7 +414,12 @@ fn same_home_gap_never_becomes_a_desktop_fallback_write() {
         "same-home read gap mints no Desktop fallback"
     );
     assert!(reply.focus_request.is_none());
-    assert!(engine.redundant_detached_selection(10).is_none());
+    assert!(
+        dispositions
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::RedundantDetached(_))),
+        "a read gap is never a redundant detached disposition: {dispositions:?}"
+    );
 }
 
 #[test]
@@ -2249,15 +2261,12 @@ fn redundant_desktop_report(seq: u64) -> WorldReportV4 {
 fn standalone_redundant_desktop_select_is_no_effect_without_detached_capability() {
     let mut engine = desktop_engine(false, false);
     seed_redundant_desktop(&mut engine);
-    let (reply, scratch) = accepted_with_scratch(&mut engine, &redundant_desktop_report(10));
+    let (reply, dispositions) =
+        accepted_with_dispositions(&mut engine, &redundant_desktop_report(10));
     assert!(
         reply.focus_request.is_none(),
         "a redundant Desktop select never invents focus: {:?}",
         reply.focus_request
-    );
-    assert!(
-        scratch.pending_selection.is_none(),
-        "a redundant Desktop select freezes no pending selection"
     );
     assert!(
         engine.world.settlement.retained_selection.is_empty(),
@@ -2269,8 +2278,9 @@ fn standalone_redundant_desktop_select_is_no_effect_without_detached_capability(
         "a redundant Desktop select retains no scope"
     );
     assert!(
-        engine.redundant_detached_selection(10).is_none(),
-        "no detached marker without a detached destination"
+        dispositions.iter().any(|entry| entry.seq == 10
+            && entry.disposition == CommandDisposition::Executed(None)),
+        "a redundant Desktop select is an ordinary executed no-op, never a redundant detached disposition: {dispositions:?}"
     );
 }
 
@@ -2278,15 +2288,12 @@ fn standalone_redundant_desktop_select_is_no_effect_without_detached_capability(
 fn standalone_redundant_desktop_select_is_no_effect_with_detached_capability() {
     let mut engine = desktop_engine(true, false);
     seed_redundant_desktop(&mut engine);
-    let (reply, scratch) = accepted_with_scratch(&mut engine, &redundant_desktop_report(10));
+    let (reply, dispositions) =
+        accepted_with_dispositions(&mut engine, &redundant_desktop_report(10));
     assert!(
         reply.focus_request.is_none(),
         "a redundant Desktop select never invents focus: {:?}",
         reply.focus_request
-    );
-    assert!(
-        scratch.pending_selection.is_none(),
-        "a redundant Desktop select freezes no pending selection"
     );
     assert!(
         engine.world.settlement.retained_selection.is_empty(),
@@ -2298,8 +2305,9 @@ fn standalone_redundant_desktop_select_is_no_effect_with_detached_capability() {
         "a redundant Desktop select retains no scope"
     );
     assert!(
-        engine.redundant_detached_selection(10).is_none(),
-        "no detached marker without a detached destination"
+        dispositions.iter().any(|entry| entry.seq == 10
+            && entry.disposition == CommandDisposition::Executed(None)),
+        "a redundant Desktop select is an ordinary executed no-op, never a redundant detached disposition: {dispositions:?}"
     );
 }
 
@@ -2983,7 +2991,7 @@ fn exact_detached_return_retires_the_superseded_binding_with_the_flight() {
     // The exact-current return to the other detached scene supersedes the
     // open flight without minting its own: the retired flight must not leave
     // the superseded binding stranded.
-    accepted(
+    let (_, dispositions) = accepted_with_dispositions(
         &mut engine,
         &command_report(
             11,
@@ -3008,8 +3016,13 @@ fn exact_detached_return_retires_the_superseded_binding_with_the_flight() {
         "the superseded scope is pruned"
     );
     assert!(
-        engine.redundant_detached_selection(11).is_some(),
-        "the exact detached return keeps its local marker"
+        dispositions.iter().any(|entry| entry.seq == 11
+            && entry.disposition
+                == CommandDisposition::RedundantDetached(DetachedDestination {
+                    surface: detached_ref("out-a", "surf-2"),
+                    member: WindowId("win-fs-2".to_owned()),
+                })),
+        "the exact detached return carries its redundant disposition: {dispositions:?}"
     );
 }
 

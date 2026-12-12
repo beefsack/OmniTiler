@@ -703,7 +703,11 @@ impl WorldTransaction<'_> {
                     windows,
                 });
             }
-            screens.push(PagerScreen { output, workspaces });
+            screens.push(PagerScreen {
+                output,
+                workspaces,
+                detached: Vec::new(),
+            });
         }
         screens
     }

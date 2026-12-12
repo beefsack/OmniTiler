@@ -989,7 +989,9 @@ impl WorldTransaction<'_> {
                 window.clone(),
                 self.world.state_revision + 1,
             )),
-            CommandApplied::Effect(_) | CommandApplied::Rejected { .. } => applied,
+            CommandApplied::Effect(_)
+            | CommandApplied::Rejected { .. }
+            | CommandApplied::RedundantDetached(_) => applied,
         }
     }
 
@@ -1388,6 +1390,7 @@ pub(crate) fn command_window(command: &WorldCommand) -> Option<WindowId> {
             window: WindowSubject::CurrentFocus,
         }
         | WorldCommand::SelectWorkspace { .. }
+        | WorldCommand::SelectDetached { .. }
         | WorldCommand::SelectNumbered { .. }
         | WorldCommand::SelectRelative { .. }
         | WorldCommand::SelectPrevious { .. }

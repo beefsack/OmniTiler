@@ -1,174 +1,97 @@
-//! In-process home classification for detached fullscreen surfaces with no
-//! logical Home.
+//! Home classification for detached fullscreen surfaces with no logical
+//! Home.
 //!
-//! The v4 wire carries no slot list and no physical-order lane for detached
-//! surfaces. This module derives a read-only, core-owned snapshot from one
-//! accepted observation: every detached surface grounded by clean fullscreen
-//! facts whose lifetimes are *not* retained workspace members, plus the exact
-//! accepted physical current for its output. A surface with any grounded
-//! member (a homed peer) is suppressed, so the classifier never invents a
-//! Home and never authorizes a select for a homed target.
-//!
-//! The snapshot and grant are Rust-only values: they never enter
-//! [`crate::world_report::WorldReplyV4`] and change no wire contract. The
-//! grant carries exact custody (`core_generation`), the accepted revision and
-//! observation sequence, the typed accepted source, and the detached
-//! destination, so a downstream route refuses a stale or redundant request
-//! before any native dispatch. Classification and authorization have no
-//! engine side effects: they read only the retained accepted evidence.
+//! This module derives, from one accepted observation, every detached
+//! surface grounded by clean fullscreen facts whose lifetimes are *not*
+//! retained workspace members. A surface with any grounded member (a homed
+//! peer) is suppressed, so the classifier never invents a Home and never
+//! selects a homed target. The surfaces publish as
+//! [`PagerDetachedSlot`](crate::world_presentation::PagerDetachedSlot) rows
+//! on the normal pager, and only the proven publication identity (core
+//! generation, state revision, observation sequence), the exact
+//! per-surface lifetime witness, and the per-output physical source are
+//! retained so a later [`SelectDetached`](crate::world_report::WorldCommand::SelectDetached)
+//! click can be stamp-checked against the last accepted render, prove
+//! the clicked surface and lifetime were published under that stamp, and
+//! then reclassify against its own fresh observation. Classification
+//! reads only: no member, view, focus, settlement, or hold state is
+//! written.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::directional::OutputId;
+use crate::directional::{OutputId, WindowId};
 use crate::ids::NativeWorkspaceId;
 use crate::session::DomainKey;
 use crate::world_engine::WorldState;
+use crate::world_presentation::PagerDetachedSlot;
 use crate::world_report::{
-    DetachedRef, HoldReason, NativeWorkspaceFact, ViewRef, WindowFact, WorldReplyV4,
+    DetachedDestination, DetachedRef, HoldReason, MAX_NATIVE_PER_OUTPUT, NativeWorkspaceFact,
+    ViewRef, WindowFact,
 };
 use crate::world_staged::StagedReport;
 use crate::world_workspace_state::WorkspaceState;
 
-/// One detached surface with grounded fullscreen facts and no retained
-/// logical Home. `current` is the exact accepted detached-current match on
-/// the same native observation, never a guessed or remembered view.
+/// Exact proven publication identity retained from the last accepted
+/// render: the custody generation, state revision, and observation
+/// sequence a pager slot was rendered under. A
+/// [`SelectDetached`](crate::world_report::WorldCommand::SelectDetached)
+/// click must carry this exact stamp; anything else is stale. Alongside
+/// it, only the exact published lifetime witness per surface and the
+/// typed physical source per output are retained — internal fences, no
+/// snapshot, slot list, or grant API.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnhomedFullscreenSlot {
-    pub surface: DetachedRef,
-    pub current: bool,
+pub(crate) struct DetachedRenderStamp {
+    pub(crate) core_generation: String,
+    pub(crate) revision: u64,
+    pub(crate) observation_seq: u64,
 }
 
-/// One output's unhomed detached surfaces plus the exact accepted physical
-/// current used as the pre-dispatch source evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnhomedFullscreenOutput {
-    pub output: OutputId,
-    pub current: ViewRef,
-    pub slots: Vec<UnhomedFullscreenSlot>,
-}
-
-/// Read-only accepted snapshot. Slots are deterministic by detached surface
-/// id; native Mission Control order is not carried on the wire and remains
-/// the adapter's mechanical live read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnhomedFullscreenSnapshot {
-    /// Engine custody that produced the evidence.
-    pub core_generation: String,
-    /// Accepted state revision the evidence was captured at.
-    pub revision: u64,
-    /// Accepted observation sequence the evidence was captured from.
-    pub observation_seq: u64,
-    /// Outputs with at least one unhomed detached surface. An output with no
-    /// slot is absent, never published as an empty group.
-    pub outputs: Vec<UnhomedFullscreenOutput>,
-}
-
-impl UnhomedFullscreenSnapshot {
-    /// Exact accepted identity this snapshot was captured under: the value a
-    /// render must bind and later authorize with.
-    #[must_use]
-    pub fn stamp(&self) -> UnhomedFullscreenStamp {
-        UnhomedFullscreenStamp {
-            core_generation: self.core_generation.clone(),
-            revision: self.revision,
-            observation_seq: self.observation_seq,
-        }
-    }
-}
-
-/// Exact accepted-snapshot identity stamped on a rendered unhomed slot and
-/// carried through its click into authorization. Possession binds the click
-/// to the observation the user saw: a newer accepted snapshot (even one that
-/// still lists the same surface) changes this stamp and the click refuses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnhomedFullscreenStamp {
-    pub core_generation: String,
-    pub revision: u64,
-    pub observation_seq: u64,
-}
-
-/// Exact authorization for one unhomed detached select. Possession of a grant
-/// proves the target was an unhomed slot at the named accepted snapshot and
-/// that `source` was the accepted physical current (not the target).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnhomedFullscreenGrant {
-    pub core_generation: String,
-    pub revision: u64,
-    pub observation_seq: u64,
-    /// Exact accepted physical source. Never the destination: a current
-    /// target is redundant and yields no grant.
-    pub source: ViewRef,
-    pub destination: DetachedRef,
-}
-
-/// Retained accepted classification. Not serialized and not part of any
-/// contract; the v4 reply never reads it.
+/// One accepted render's proven detached pager capture: the retained
+/// stamp (`None` when the accepted observation was not proven complete,
+/// so slots are unknown rather than known-empty) plus the proven slots
+/// per output that carry at least one surface.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct UnhomedHomeState {
-    core_generation: String,
-    revision: u64,
-    observation_seq: u64,
-    /// `false` means the accepted report was not proven complete, so the
-    /// snapshot is unknown rather than known-empty.
-    proven: bool,
-    outputs: Vec<UnhomedFullscreenOutput>,
+pub(crate) struct CapturedDetachedPager {
+    pub(crate) stamp: Option<DetachedRenderStamp>,
+    pub(crate) slots: Vec<(OutputId, Vec<PagerDetachedSlot>)>,
+    /// Exact published lifetime witness per projected surface: the
+    /// smallest proven peer at capture. A click must name this same
+    /// lifetime, so a closed or replaced witness, a reused surface id,
+    /// or a newly appeared surface refuses stale.
+    pub(crate) witnesses: BTreeMap<DetachedRef, WindowId>,
+    /// Typed physical source per structurally proven output at capture.
+    /// A click's fresh preimage must equal it, fencing a native switch
+    /// during fresh command capture.
+    pub(crate) sources: BTreeMap<OutputId, ViewRef>,
 }
 
-impl UnhomedHomeState {
-    #[must_use]
-    pub(crate) fn snapshot(&self) -> Option<UnhomedFullscreenSnapshot> {
-        self.proven.then(|| UnhomedFullscreenSnapshot {
-            core_generation: self.core_generation.clone(),
-            revision: self.revision,
-            observation_seq: self.observation_seq,
-            outputs: self.outputs.clone(),
-        })
-    }
-
-    #[must_use]
-    pub(crate) fn authorize(
-        &self,
-        core_generation: &str,
-        revision: u64,
-        observation_seq: u64,
-        destination: &DetachedRef,
-    ) -> Option<UnhomedFullscreenGrant> {
-        if !self.proven
-            || self.core_generation.as_str() != core_generation
-            || self.revision != revision
-            || self.observation_seq != observation_seq
-        {
-            return None;
-        }
-        let output = self
-            .outputs
-            .iter()
-            .find(|output| output.output == destination.output)?;
-        let slot = output
-            .slots
-            .iter()
-            .find(|slot| &slot.surface == destination)?;
-        if slot.current {
-            return None;
-        }
-        Some(UnhomedFullscreenGrant {
-            core_generation: self.core_generation.clone(),
-            revision: self.revision,
-            observation_seq: self.observation_seq,
-            source: output.current.clone(),
-            destination: destination.clone(),
-        })
-    }
+/// Fresh reclassification of one detached surface against a command's own
+/// observation: the frozen destination whose member is the stable witness
+/// (the smallest peer lifetime on the surface — a settlement witness,
+/// never a focus winner), the exact physical preimage, and whether the
+/// surface already is the physical current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FreshUnhomedDetached {
+    pub(crate) destination: DetachedDestination,
+    pub(crate) preimage: ViewRef,
+    pub(crate) current: bool,
 }
 
-/// Derive the retained classifier from one accepted transaction. Reads only:
-/// no member, view, focus, settlement, or hold state is written.
+/// Derive the proven pager capture from one accepted transaction. Reads
+/// only: no member, view, focus, settlement, or hold state is written.
+/// Structural proof (inventory, screens, typed currents) is
+/// capture-wide: any unproven leg withholds the stamp and every slot,
+/// so an unknown observation never renders as known-empty. A proven
+/// output with no eligible surface is known-empty and publishes no
+/// slots without suppressing a sibling output.
 pub(crate) fn capture(
     world: &WorldState,
     held_scopes: &BTreeSet<DomainKey>,
     detached_fullscreen_view: bool,
-    reply: &WorldReplyV4,
-) -> UnhomedHomeState {
+    core_generation: &str,
+    revision: u64,
+    observation_seq: u64,
+) -> CapturedDetachedPager {
     let WorldState {
         staged,
         workspace,
@@ -181,7 +104,7 @@ pub(crate) fn capture(
         || !staged.held_windows.is_empty()
         || !staged.held_native.is_empty()
     {
-        return UnhomedHomeState::default();
+        return CapturedDetachedPager::default();
     }
 
     let mut rows = BTreeMap::new();
@@ -189,41 +112,105 @@ pub(crate) fn capture(
         if rows.insert(&row.output, row).is_some() {
             // Duplicate native rows for one output are incoherent; the whole
             // accepted observation is unusable for exact-current evidence.
-            return UnhomedHomeState::default();
+            return CapturedDetachedPager::default();
         }
     }
-    // The snapshot's proof is capture-wide. No row can be treated as
+    // The stamp's proof is capture-wide. No row can be treated as
     // proven empty until all reported outputs have a typed current.
     if rows.len() != staged.screens.len() {
-        return UnhomedHomeState::default();
+        return CapturedDetachedPager::default();
     }
 
-    let mut outputs = Vec::new();
+    let mut slots = Vec::new();
+    let mut witnesses = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     for (output, row) in rows {
         if !screen_proven(&staged.screens, output) || output_held(hold_reasons, held_scopes, output)
         {
-            return UnhomedHomeState::default();
+            return CapturedDetachedPager::default();
         }
-        let Some(current) = accepted_current(row) else {
-            return UnhomedHomeState::default();
+        let Some(source) = accepted_current(row) else {
+            return CapturedDetachedPager::default();
         };
-        let slots = unhomed_slots(staged, workspace, output, row);
-        if slots.is_empty() {
+        sources.insert(output.clone(), source);
+        let output_slots = unhomed_slots(staged, workspace, output, row);
+        if !output_slots.is_empty() {
+            let mut projected = Vec::with_capacity(output_slots.len());
+            for (slot, member) in output_slots {
+                witnesses.insert(slot.surface.clone(), member);
+                projected.push(slot);
+            }
+            slots.push((output.clone(), projected));
+        }
+    }
+    CapturedDetachedPager {
+        stamp: Some(DetachedRenderStamp {
+            core_generation: core_generation.to_owned(),
+            revision,
+            observation_seq,
+        }),
+        slots,
+        witnesses,
+        sources,
+    }
+}
+
+/// Reclassify one detached surface against a fresh command observation.
+/// Every live peer on the exact surface must be coherently unhomed; any
+/// homed, held, excluded-adjacent, or otherwise unproven peer suppresses
+/// the whole surface. Several proven peers keep the surface eligible: the
+/// smallest peer lifetime freezes as the settlement witness. Reads only.
+pub(crate) fn fresh_unhomed_detached(
+    staged: &StagedReport,
+    workspace: &WorkspaceState,
+    hold_reasons: &BTreeMap<DomainKey, HoldReason>,
+    held_scopes: &BTreeSet<DomainKey>,
+    surface: &DetachedRef,
+) -> Option<FreshUnhomedDetached> {
+    if !staged.observation.inventory_complete
+        || !staged.held_screens.is_empty()
+        || !staged.held_windows.is_empty()
+        || !staged.held_native.is_empty()
+    {
+        return None;
+    }
+    let mut rows = staged
+        .observation
+        .native
+        .iter()
+        .filter(|row| row.output == surface.output);
+    let row = rows.next()?;
+    if rows.next().is_some() || !screen_proven(&staged.screens, &surface.output) {
+        return None;
+    }
+    if output_held(hold_reasons, held_scopes, &surface.output) {
+        return None;
+    }
+    let preimage = accepted_current(row)?;
+    let mut member: Option<WindowId> = None;
+    for fact in &staged.observation.raw_windows {
+        if fact.detached_surface.as_ref() != Some(surface)
+            || staged.excluded.contains(&fact.window)
+            || staged.closes.contains(&fact.window)
+        {
             continue;
         }
-        outputs.push(UnhomedFullscreenOutput {
-            output: output.clone(),
-            current,
-            slots,
-        });
+        if !proves_unhomed_peer(staged, workspace, fact, surface) {
+            return None;
+        }
+        if member.as_ref().is_none_or(|current| fact.window < *current) {
+            member = Some(fact.window.clone());
+        }
     }
-    UnhomedHomeState {
-        core_generation: reply.core_generation.clone(),
-        revision: reply.state_revision,
-        observation_seq: reply.based_on_observation_seq,
-        proven: true,
-        outputs,
-    }
+    let member = member?;
+    Some(FreshUnhomedDetached {
+        destination: DetachedDestination {
+            surface: surface.clone(),
+            member,
+        },
+        preimage,
+        current: row.detached_current.as_ref() == Some(surface),
+    })
 }
 
 /// Exact accepted physical current for one native row. Any unknown, partial,
@@ -327,9 +314,11 @@ fn unhomed_slots(
     workspace: &WorkspaceState,
     output: &OutputId,
     row: &crate::world_report::NativeObservation,
-) -> Vec<UnhomedFullscreenSlot> {
-    let mut surfaces: BTreeMap<&crate::ids::DetachedSurfaceId, (&DetachedRef, bool)> =
-        BTreeMap::new();
+) -> Vec<(PagerDetachedSlot, WindowId)> {
+    let mut surfaces: BTreeMap<
+        &crate::ids::DetachedSurfaceId,
+        (&DetachedRef, bool, Option<WindowId>),
+    > = BTreeMap::new();
     for fact in &staged.observation.raw_windows {
         let Some(surface) = fact.detached_surface.as_ref() else {
             continue;
@@ -340,19 +329,56 @@ fn unhomed_slots(
         {
             continue;
         }
-        let entry = surfaces.entry(&surface.surface).or_insert((surface, false));
+        let entry = surfaces
+            .entry(&surface.surface)
+            .or_insert((surface, false, None));
         if !proves_unhomed_peer(staged, workspace, fact, surface) {
             entry.1 = true;
+        } else if entry
+            .2
+            .as_ref()
+            .is_none_or(|current| fact.window < *current)
+        {
+            entry.2 = Some(fact.window.clone());
         }
     }
-    surfaces
+    let mut proven: Vec<(PagerDetachedSlot, WindowId)> = surfaces
         .into_values()
-        .filter(|(_, suppressed)| !*suppressed)
-        .map(|(surface, _)| UnhomedFullscreenSlot {
-            surface: (*surface).clone(),
-            current: row.detached_current.as_ref() == Some(surface),
+        .filter_map(|(surface, suppressed, member)| {
+            if suppressed {
+                return None;
+            }
+            let member = member?;
+            Some((
+                PagerDetachedSlot {
+                    surface: (*surface).clone(),
+                    current: row.detached_current.as_ref() == Some(surface),
+                },
+                member,
+            ))
         })
-        .collect()
+        .collect();
+    // Reply validation caps detached slots per output; projecting more
+    // would invalidate every reply from this output. Keep the exact
+    // current surface first, then the remaining proven surfaces in
+    // deterministic (surface-id) order, up to the cap. Witnesses are
+    // retained only for projected slots (the caller inserts from this
+    // returned vec), so dropped surfaces stay unclickable.
+    if proven.len() > MAX_NATIVE_PER_OUTPUT {
+        let mut kept: Vec<(PagerDetachedSlot, WindowId)> =
+            Vec::with_capacity(MAX_NATIVE_PER_OUTPUT);
+        let mut rest: Vec<(PagerDetachedSlot, WindowId)> = Vec::new();
+        for item in proven {
+            if item.0.current && kept.is_empty() {
+                kept.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        kept.extend(rest.into_iter().take(MAX_NATIVE_PER_OUTPUT - kept.len()));
+        proven = kept;
+    }
+    proven
 }
 
 fn proves_unhomed_peer(

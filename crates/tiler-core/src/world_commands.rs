@@ -31,8 +31,8 @@ use crate::world_engine::{
 };
 use crate::world_layout::{LayoutFailure, WorkspaceMigrationFailure, WorkspaceSwapSide};
 use crate::world_report::{
-    CommandResult, FocusDirectionalSubject, OneShotEffect, SendSource, TransferKind,
-    TransferTarget, WorldCommand,
+    CommandResult, DetachedDestination, FocusDirectionalSubject, OneShotEffect, SendSource,
+    TransferKind, TransferTarget, WorldCommand,
 };
 
 impl WorldTransaction<'_> {
@@ -563,6 +563,19 @@ impl WorldTransaction<'_> {
                 }
                 self.retain_explicit_view(command_seq, output, &workspace.0, held_scopes, by_id)
             }
+            WorldCommand::SelectDetached {
+                surface,
+                rendered_generation,
+                rendered_revision,
+                rendered_observation_seq,
+            } => self.select_detached(
+                command_seq,
+                surface,
+                rendered_generation,
+                *rendered_revision,
+                *rendered_observation_seq,
+                held_scopes,
+            ),
             WorldCommand::SelectNumbered { .. } => {
                 match self.resolve_positional_selection(command) {
                     SelectionTarget::Existing { output, workspace } => self.retain_explicit_view(
@@ -1927,6 +1940,11 @@ impl WorldEngine {
 pub(crate) enum CommandApplied {
     Effect(OneShotEffect),
     NoEffect,
+    /// Exact already-current detached no-op: no flight, effect, or focus.
+    /// The run maps this to the normal
+    /// [`CommandDisposition::RedundantDetached`](crate::world_report::CommandDisposition)
+    /// disposition for the command sequence.
+    RedundantDetached(DetachedDestination),
     Rejected {
         kind: &'static str,
         message: &'static str,

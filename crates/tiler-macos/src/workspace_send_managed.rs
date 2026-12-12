@@ -1929,7 +1929,6 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
         select_detached_member: None,
         select_detached_enabled: false,
         send_follow_view_operation: None,
-        select_unhomed_fullscreen: None,
     };
     let send_prep = crate::workspace_send::TrailingSendPrep {
         target_sid: prep.target_sid,

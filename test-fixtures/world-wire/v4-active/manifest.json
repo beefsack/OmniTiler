@@ -1765,6 +1765,16 @@
       "canonical": true
     },
     {
+      "id": "reply-pager-detached",
+      "file": "messages/reply-pager-detached.json",
+      "family": "WorldReply",
+      "direction": "core-to-adapter",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Nonempty pager detached lane on out-a; the detached key is omitted on every screen without slots."
+    },
+    {
       "id": "error-malformed",
       "file": "../v4/messages/error-malformed.json",
       "family": "WorldProtocolError",
@@ -6390,6 +6400,38 @@
         "pointer": "/focusRequest",
         "rule": "focus-request-missing-lane",
         "source": "reply-bootstrap"
+      }
+    },
+    {
+      "id": "invalid-pager-detached-unsupported",
+      "file": "messages/invalid-pager-detached-unsupported.json",
+      "family": "WorldReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "context": {
+        "handshake": "handshake-emulated"
+      },
+      "invalid": {
+        "pointer": "/presentation/pager/0/detached",
+        "rule": "detached-capability-false",
+        "source": "reply-pager-detached"
+      }
+    },
+    {
+      "id": "invalid-pager-detached-empty",
+      "file": "messages/invalid-pager-detached-empty.json",
+      "family": "WorldReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Present-but-empty detached lane at /presentation/pager/0/detached; canonical shape omits the key unless nonempty.",
+      "invalid": {
+        "pointer": "/presentation/pager/0/detached",
+        "rule": "pager-detached-empty",
+        "source": "reply-pager-detached"
       }
     },
     {

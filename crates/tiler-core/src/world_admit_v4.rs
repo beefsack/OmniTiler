@@ -237,6 +237,10 @@ pub(crate) fn dispositions_to_legacy_settlements(
                 seq: entry.seq,
                 result: Some(CommandResult::Rejected { kind: *kind }),
             }),
+            CommandDisposition::RedundantDetached(_) => Some(BatchSettlement {
+                seq: entry.seq,
+                result: None,
+            }),
             CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun => None,
         })
         .collect()
@@ -830,7 +834,6 @@ impl WorldEngine {
                 active_gesture_id,
                 dispositions: &bootstrap_dispositions,
                 shared_roster_plan: None,
-                redundant_detached: &[],
             };
             prepare(candidate)?;
             self.world.emit_published_settlement_trace(
@@ -1131,7 +1134,6 @@ impl WorldEngine {
             active_gesture_id,
             dispositions,
             shared_roster_plan: staged.settlement.shared_roster.plan(),
-            redundant_detached: &staged.staged.redundant_detached,
         };
         prepare(candidate)?;
         scratch.emit_staged_dropped_settlement_trace(reborrow_sink(&mut diagnostics), &reply);

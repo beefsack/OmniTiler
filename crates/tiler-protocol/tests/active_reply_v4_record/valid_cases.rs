@@ -3,16 +3,17 @@ use tiler_core::contract::DragSide;
 use tiler_core::directional::{NodeId, OutputId, WindowId, WorkspaceId};
 use tiler_core::geometry::Rect;
 use tiler_core::gesture::GestureSettled;
+use tiler_core::ids::DetachedSurfaceId;
 use tiler_core::intent_data::IntentData;
 use tiler_core::policy::PriorGroupEdge;
 use tiler_core::session::{DomainKey, DragHoverPrior};
 use tiler_core::world_presentation::{
-    GroupHideReason, PagerScreen, PagerWindow, PagerWorkspace, PresentationUnderlay,
-    PresentationUnderlayFound,
+    GroupHideReason, PagerDetachedSlot, PagerScreen, PagerWindow, PagerWorkspace,
+    PresentationUnderlay, PresentationUnderlayFound,
 };
 use tiler_core::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, AuthorityScope, BorderHideReasonV4,
-    BorderPresentationV4, DragPreviewV4, FloatOrigin, FocusRequest, FocusRequestCause,
+    BorderPresentationV4, DetachedRef, DragPreviewV4, FloatOrigin, FocusRequest, FocusRequestCause,
     FrameWitness, HoldReason, IntentDesire, NativeCreationDesire, OperationEvent, OperationOutcome,
     OutputDesire, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScopeStatus,
     StateProperty, StateTarget, SwitchEvent, SwitchFocus, SwitchOutcome, TilingMode, TransferKind,
@@ -64,6 +65,7 @@ fn default_pager() -> Vec<PagerScreen> {
                 windows: vec![],
             },
         ],
+        detached: Vec::new(),
     }]
 }
 
@@ -1102,8 +1104,21 @@ pub fn valid_reply_cases() -> Vec<(&'static str, DecodedReplyV4)> {
                                 windows: vec![],
                             },
                         ],
+                        detached: Vec::new(),
                     }],
                 };
+            }),
+        ),
+        (
+            "reply-pager-detached",
+            obs_with(|d| {
+                d.reply.presentation.pager[0].detached = vec![PagerDetachedSlot {
+                    surface: DetachedRef {
+                        output: OutputId("out-a".to_owned()),
+                        surface: DetachedSurfaceId::parse("native-a").expect("surface id"),
+                    },
+                    current: true,
+                }];
             }),
         ),
         (
@@ -1177,6 +1192,18 @@ pub fn contextual_reject_cases() -> Vec<(&'static str, DecodedReplyV4)> {
                     point: (20, 30),
                     pointer_baseline: Some(1),
                 });
+            }),
+        ),
+        (
+            "invalid-pager-detached-unsupported",
+            obs_with(|d| {
+                d.reply.presentation.pager[0].detached = vec![PagerDetachedSlot {
+                    surface: DetachedRef {
+                        output: OutputId("out-a".to_owned()),
+                        surface: DetachedSurfaceId::parse("native-a").expect("surface id"),
+                    },
+                    current: true,
+                }];
             }),
         ),
         (

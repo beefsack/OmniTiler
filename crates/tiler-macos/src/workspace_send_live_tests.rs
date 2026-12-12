@@ -215,7 +215,6 @@ fn admitted_claim() -> ClaimedSelect {
         select_detached_member: None,
         select_detached_enabled: false,
         send_follow_view_operation: None,
-        select_unhomed_fullscreen: None,
     }
 }
 
@@ -1834,7 +1833,6 @@ fn admitted_stay_claim() -> ClaimedSelect {
         select_detached_member: None,
         select_detached_enabled: false,
         send_follow_view_operation: None,
-        select_unhomed_fullscreen: None,
     }
 }
 
@@ -2606,7 +2604,6 @@ fn fixture_gate_controller_submit_refuses_unowned_before_any_owner_effect() {
         select_detached_member: None,
         select_detached_enabled: false,
         send_follow_view_operation: None,
-        select_unhomed_fullscreen: None,
     };
     let err = controller
         .submit_trailing(

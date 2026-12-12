@@ -1301,6 +1301,7 @@ pub(crate) fn changes_roster(command: &crate::world_report::WorldCommand) -> boo
             | MigrateWorkspace { .. }
             | MigrateDirectional { .. }
             | SelectWorkspace { .. }
+            | SelectDetached { .. }
             | SelectNumbered { .. }
             | SelectRelative { .. }
             | SelectPrevious { .. }

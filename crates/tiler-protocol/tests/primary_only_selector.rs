@@ -163,6 +163,7 @@ fn command_result(dispositions: &[BatchDisposition], seq: u64) -> Option<Command
         .and_then(|row| match &row.disposition {
             CommandDisposition::Executed(result) => result.clone(),
             CommandDisposition::Refused(kind) => Some(CommandResult::Rejected { kind: *kind }),
+            CommandDisposition::RedundantDetached(_) => None,
             CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun => None,
         })
 }

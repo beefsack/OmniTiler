@@ -66,6 +66,10 @@ pub fn produce(id: &str, fresh_source: &str, pointer: &str) -> String {
             )
         }
         "invalid-close-focus-unknown-cause" => (Some(json!("unknown")), unknown),
+        "invalid-pager-detached-empty" => (
+            Some(json!([])),
+            ("snapshot-invalid", "pager-detached-empty"),
+        ),
         _ => panic!("missing negative recipe: {id}"),
     };
     let mut invalid = source.clone();

@@ -371,6 +371,15 @@ pub fn valid_command(command: &WorldCommand) -> bool {
         WorldCommand::SelectWorkspace { output, workspace } => {
             is_opaque_id(&output.0) && is_opaque_id(&workspace.0)
         }
+        WorldCommand::SelectDetached {
+            surface,
+            rendered_generation,
+            ..
+        } => {
+            is_opaque_id(&surface.output.0)
+                && crate::ids::DetachedSurfaceId::parse(surface.surface.as_str()).is_some()
+                && crate::ids::is_generation_id(rendered_generation)
+        }
         WorldCommand::SelectNumbered { output, index } => {
             output.as_ref().is_none_or(|out| is_opaque_id(&out.0)) && (1..=9).contains(index)
         }

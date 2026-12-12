@@ -3,6 +3,8 @@ use crate::directional::{Direction, OutputId, WindowId, WindowSubject, Workspace
 use crate::geometry::Rect;
 use crate::session::DomainKey;
 
+use super::{DetachedDestination, DetachedRef};
+
 /// Source-output intent resolved before this report changes retained homing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendSource {
@@ -56,6 +58,20 @@ pub enum WorldCommand {
     SelectWorkspace {
         output: OutputId,
         workspace: WorkspaceId,
+    },
+    /// Detached fullscreen selection for a surface with no logical Home:
+    /// the surface plus the exact render stamp (core generation, state
+    /// revision, and observation sequence) of the accepted reply that
+    /// rendered its pager slot. Core compares the stamp against the last
+    /// accepted render, reclassifies the fresh observation, and retains
+    /// the ordinary detached View transfer (non-follow, no parent) whose
+    /// workspace field is only the correlation anchor. No Home is
+    /// invented and no focus is minted.
+    SelectDetached {
+        surface: DetachedRef,
+        rendered_generation: String,
+        rendered_revision: u64,
+        rendered_observation_seq: u64,
     },
     /// Planner-resolved numbered selection (D2): positional `1..=9` over
     /// the scoped ring (`0` is the trailing path and is invalid here).
@@ -558,6 +574,9 @@ pub enum ReportIncorporation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandDisposition {
     Executed(Option<CommandResult>),
+    /// The command named an already-current detached destination exactly:
+    /// no View flight, effect, or focus was minted for it.
+    RedundantDetached(DetachedDestination),
     Refused(CommandRejectKind),
     AlreadyConsumed,
     NotRun,

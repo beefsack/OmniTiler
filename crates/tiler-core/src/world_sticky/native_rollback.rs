@@ -385,7 +385,7 @@ impl WorldTransaction<'_> {
                 )
             };
             match applied {
-                CommandApplied::NoEffect => {}
+                CommandApplied::NoEffect | CommandApplied::RedundantDetached(_) => {}
                 CommandApplied::Rejected { .. } | CommandApplied::Effect(_) => continue,
             }
             match pre_desire {

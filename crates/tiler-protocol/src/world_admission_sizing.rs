@@ -1,12 +1,12 @@
 //! Protocol-owned conservative report estimate, preflight upper bound, and
 //! future reserve sizing for [`ProtocolAdmissionGate`](crate::world_admission::ProtocolAdmissionGate).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tiler_core::boundary::CoreCommand;
 use tiler_core::world_report::{
-    FocusChange, FocusChanges, NativeWorkspaceFact, WorldCommand, WorldReportV4,
-    is_intent_save_command_v4,
+    FocusChange, FocusChanges, MAX_NATIVE_PER_OUTPUT, NativeWorkspaceFact, WorldCommand,
+    WorldReportV4, is_intent_save_command_v4,
 };
 
 use crate::world_admission_rows::{
@@ -32,6 +32,47 @@ pub const MAX_TARGET_LANES_PER_WINDOW: usize = 626;
 /// and `pointerBaseline` decimals, and the widest carried `[x,y]` point
 /// integers, plus keys, quotes, separators and braces.
 pub const MAX_WARP_REQUEST_WIRE_BYTES: usize = 669;
+
+/// Widest wire bytes for one pager detached slot including its separator:
+/// `{"surface":{"kind":"detached","out":"<128>","surface":"<128>"},"current":true}`
+/// with both ids at their 128-byte opaque bounds (68 fixed bytes) plus the
+/// leading comma. The per-screen `,"detached":[` prefix (13 bytes) rides
+/// the term in [`reply_upper_bound_v4`].
+pub const MAX_PAGER_DETACHED_SLOT_BYTES: usize = 325;
+
+/// Pager detached lane reserve, sized from the report's own accepted
+/// facts. Core projects at most one slot per distinct current accepted
+/// raw detached `WindowFact` surface, and only when the detached
+/// capability is effective, so capability-false ordinary captures (every
+/// `detached_surface` is `None`, including KDE/Windows) reserve exactly
+/// zero and normal admission behavior is unchanged. Distinct surfaces
+/// are counted per detached output and bounded by the per-screen cap;
+/// held rows carry no detached fact and never project a slot (replay
+/// reports carry the same facts as the original capture). The exact
+/// counter and writer remain the emission authority; this keeps the
+/// preflight bound a sound upper bound before engine mutation.
+fn pager_detached_reserve(report: &WorldReportV4) -> usize {
+    let mut surfaces: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for window in &report.windows {
+        if let Some(surface) = &window.detached_surface {
+            surfaces.insert((surface.output.0.as_str(), surface.surface.as_str()));
+        }
+    }
+    if surfaces.is_empty() {
+        return 0;
+    }
+    let mut per_output: BTreeMap<&str, usize> = BTreeMap::new();
+    for (output, _) in &surfaces {
+        *per_output.entry(output).or_default() += 1;
+    }
+    per_output.values().fold(0usize, |total, distinct| {
+        total.saturating_add(
+            13 + (*distinct)
+                .min(MAX_NATIVE_PER_OUTPUT)
+                .saturating_mul(MAX_PAGER_DETACHED_SLOT_BYTES),
+        )
+    })
+}
 
 #[must_use]
 pub fn max_operation_settle_reserve(slot_count: usize) -> usize {
@@ -468,4 +509,5 @@ pub fn reply_upper_bound_v4(
         )
         .saturating_add(max_intent_save_bound_v4(report))
         .saturating_add(published_windows.saturating_mul(MAX_TARGET_LANES_PER_WINDOW))
+        .saturating_add(pager_detached_reserve(report))
 }

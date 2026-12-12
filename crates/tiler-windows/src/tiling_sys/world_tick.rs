@@ -298,6 +298,7 @@ fn world_command_kind(command: &WorldCommand) -> &'static str {
         WorldCommand::SelectRelative { .. } => "select-relative",
         WorldCommand::SelectPrevious { .. } => "select-previous",
         WorldCommand::SelectTrailing { .. } => "select-trailing",
+        WorldCommand::SelectDetached { .. } => "select-detached",
         WorldCommand::SendRelative { .. } => "send-relative",
         WorldCommand::SendNumbered { .. } => "send-numbered",
         WorldCommand::SetWorkspaceTiling { .. } => "set-workspace-tiling",
@@ -4102,6 +4103,7 @@ mod apply_diag_tests {
                     frame,
                 }],
             }],
+            detached: Vec::new(),
         }];
         reply
     }

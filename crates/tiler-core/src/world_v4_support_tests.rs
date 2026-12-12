@@ -215,6 +215,26 @@ pub(crate) fn accepted_with_scratch(
     }
 }
 
+/// Accepted reply plus the normal positional batch dispositions for the
+/// run, read from the typed transition result.
+pub(crate) fn accepted_with_dispositions(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+) -> (WorldReplyV4, Vec<crate::world_report::BatchDisposition>) {
+    let result = engine
+        .handle_report_with_gate_and_prepare(
+            report,
+            &[],
+            &crate::world_admit_v4::StructuralCoreAdmissionGate,
+            |_| Ok::<(), ()>(()),
+        )
+        .expect("prepare");
+    match result.outcome {
+        crate::world_run_v4::V4RunOutcome::Accepted(reply) => (reply, result.dispositions),
+        other => panic!("expected accepted, got {other:?}"),
+    }
+}
+
 pub(crate) fn accepted_with_settlements(
     engine: &mut WorldEngine,
     report: &WorldReportV4,

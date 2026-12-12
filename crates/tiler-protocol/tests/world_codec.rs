@@ -464,6 +464,10 @@ fn all_commands_decode_typed_and_refuse_bad_vocab() {
         ("select-previous", serde_json::json!({"out": "o"})),
         ("select-trailing", serde_json::json!({"out": "o"})),
         (
+            "select-detached",
+            serde_json::json!({"surface": {"kind": "detached", "out": "o", "surface": "native-a"}, "renderedGeneration": "gen-1", "renderedRevision": "42", "renderedObservationSeq": "7"}),
+        ),
+        (
             "send-relative",
             serde_json::json!({"win": "w", "source": {"explicit": "o"}, "delta": 1, "follow": false}),
         ),
@@ -528,6 +532,58 @@ fn all_commands_decode_typed_and_refuse_bad_vocab() {
     let bad_migrate =
         serde_json::json!({"op": "migrate-workspace", "from": "a", "to": "a", "ws": "ws-1"});
     assert!(decode_request(&with_command(&bad_migrate, "7")).is_err());
+    // Select-detached: exact keys, generation id coding, canonical quoted
+    // counters. Every rendered field is required; none may ride as a JSON
+    // number or a non-canonical spelling.
+    let detached_command = serde_json::json!({"op": "select-detached", "surface": {"kind": "detached", "out": "o", "surface": "native-a"}, "renderedGeneration": "gen-1", "renderedRevision": "42", "renderedObservationSeq": "7"});
+    let report =
+        decode_request(&with_command(&detached_command, "7")).expect("select-detached decodes");
+    match report.command {
+        Some(C::SelectDetached {
+            surface,
+            rendered_generation,
+            rendered_revision,
+            rendered_observation_seq,
+        }) => {
+            assert_eq!(surface.output.0, "o");
+            assert_eq!(surface.surface.as_str(), "native-a");
+            assert_eq!(rendered_generation, "gen-1");
+            assert_eq!(rendered_revision, 42);
+            assert_eq!(rendered_observation_seq, 7);
+        }
+        other => panic!("select-detached decoded, got {other:?}"),
+    }
+    let decoded = decode_report_v4(&with_command(&detached_command, "7"))
+        .expect("select-detached report decodes");
+    let encoded = tiler_protocol::world_protocol::encode_report_v4(&decoded)
+        .expect("select-detached encodes");
+    assert!(encoded.contains("\"op\":\"select-detached\""), "{encoded}");
+    assert!(
+        encoded.contains("\"renderedRevision\":\"42\""),
+        "counters encode quoted: {encoded}"
+    );
+    assert!(
+        report_estimate_v4(&decoded.report) >= encoded.len(),
+        "estimate covers the detached command wire"
+    );
+    for bad_detached in [
+        serde_json::json!({"op": "select-detached", "surface": {"kind": "detached", "out": "o", "surface": "native-a"}, "renderedRevision": "42", "renderedObservationSeq": "7"}),
+        serde_json::json!({"op": "select-detached", "surface": {"kind": "detached", "out": "o", "surface": "native-a"}, "renderedGeneration": "gen-1", "renderedRevision": 42, "renderedObservationSeq": "7"}),
+        serde_json::json!({"op": "select-detached", "surface": {"kind": "detached", "out": "o", "surface": "native-a"}, "renderedGeneration": "gen-1", "renderedRevision": "042", "renderedObservationSeq": "7"}),
+        serde_json::json!({"op": "select-detached", "surface": {"kind": "detached", "out": "o", "surface": "native-a"}, "renderedGeneration": "Gen_Upper", "renderedRevision": "42", "renderedObservationSeq": "7"}),
+        serde_json::json!({"op": "select-detached", "surface": null, "renderedGeneration": "gen-1", "renderedRevision": "42", "renderedObservationSeq": "7"}),
+        serde_json::json!({"op": "select-detached", "surface": {"kind": "detached", "out": "o", "surface": "native-a"}, "renderedGeneration": "gen-1", "renderedRevision": "42", "renderedObservationSeq": "7", "ws": "ws-1"}),
+    ] {
+        let error = decode_request(&with_command(&bad_detached, "7"))
+            .expect_err("strict select-detached refuses");
+        assert!(
+            error.kind == "unknown-field"
+                || error.kind == "unknown-value"
+                || error.kind == "malformed",
+            "refusal kind {}",
+            error.kind
+        );
+    }
     let bad_same_axis = serde_json::json!({"op": "move-directional", "win": "w", "direction": "down", "sameAxis": "sideways"});
     assert!(decode_request(&with_command(&bad_same_axis, "7")).is_err());
     let bad_unknown = serde_json::json!({"op": "frobnicate", "out": "o"});
@@ -2740,6 +2796,7 @@ fn reply_trailing_marker_encodes_on_v4_writer() {
                 windows: Vec::new(),
             },
         ],
+        detached: Vec::new(),
     }];
     let wire = reply_wire(&reply);
     assert_eq!(

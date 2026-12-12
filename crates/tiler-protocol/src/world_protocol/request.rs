@@ -4,15 +4,17 @@
 use crate::world_roster_wire::RosterFeedbackWire;
 use tiler_core::bounds::is_opaque_id;
 use tiler_core::directional::{OutputId, WindowId, WindowSubject, WorkspaceId};
+use tiler_core::ids::MAX_GENERATION_LEN;
 use tiler_core::world_report::{
     AttemptLaneV4, FocusDirectionalSubject, WorldCommand, WorldReportV4,
 };
 
 use super::error::{Result, WorldProtocolError, malformed, unknown_value};
 use super::report_v4::decode_report_v4;
+use super::rows::decode_detached_ref;
 use super::values::{
-    as_object, check_keys, decode_send_source, opt_id_or_null, parse_direction, req_bool, req_id,
-    req_str,
+    as_object, check_keys, decode_send_source, is_generation_text, opt_id_or_null, parse_direction,
+    req_bool, req_bounded, req_id, req_str, req_u64_str,
 };
 
 pub(crate) fn decode_command(value: &serde_json::Value) -> Result<WorldCommand> {
@@ -73,6 +75,29 @@ pub(crate) fn decode_command(value: &serde_json::Value) -> Result<WorldCommand> 
             check_keys(map, &["op", "out"])?;
             let output = opt_id_or_null(map, "out")?.map(OutputId);
             Ok(WorldCommand::SelectTrailing { output })
+        }
+        "select-detached" => {
+            check_keys(
+                map,
+                &[
+                    "op",
+                    "surface",
+                    "renderedGeneration",
+                    "renderedRevision",
+                    "renderedObservationSeq",
+                ],
+            )?;
+            Ok(WorldCommand::SelectDetached {
+                surface: decode_detached_ref(map.get("surface").ok_or_else(malformed)?)?,
+                rendered_generation: req_bounded(
+                    map,
+                    "renderedGeneration",
+                    MAX_GENERATION_LEN,
+                    is_generation_text,
+                )?,
+                rendered_revision: req_u64_str(map, "renderedRevision")?,
+                rendered_observation_seq: req_u64_str(map, "renderedObservationSeq")?,
+            })
         }
         "send-relative" => {
             check_keys(map, &["op", "win", "source", "delta", "follow"])?;
