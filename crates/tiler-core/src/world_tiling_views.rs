@@ -94,10 +94,11 @@ impl crate::world_engine::WorldState {
 }
 
 impl crate::world_engine::WorldEngine {
-    /// Adapter facing wrapper over
+    /// Test-only wrapper over
     /// [`crate::world_engine::WorldState::remembered_selection_member`]: the
     /// canonical remembered member for `home`, or `None` when the memory is
     /// absent or no longer homes there (never a fallback candidate).
+    #[cfg(test)]
     #[must_use]
     pub fn remembered_detached_selection_member(&self, home: &DomainKey) -> Option<WindowId> {
         self.world.remembered_selection_member(home).cloned()

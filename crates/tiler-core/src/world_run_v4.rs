@@ -1182,8 +1182,17 @@ impl WorldTransaction<'_> {
                 screen.detached = slots;
             }
         }
+        // Outputs whose slots remain unprojected (e.g. a suspended output
+        // omitted under `non_overlay_pager: false`) never rendered, so
+        // their witnesses must not be retained as clickable. Retaining in
+        // place against the leftover map keys avoids a second allocation.
+        let mut detached_witnesses = captured_detached.witnesses;
+        if !detached_by_output.is_empty() {
+            detached_witnesses
+                .retain(|surface, _| !detached_by_output.contains_key(&surface.output));
+        }
         self.world.detached_stamp = captured_detached.stamp;
-        self.world.detached_witnesses = captured_detached.witnesses;
+        self.world.detached_witnesses = detached_witnesses;
         self.world.detached_sources = captured_detached.sources;
         self.world.state_revision = issuing_revision;
         reply.state_revision = issuing_revision;

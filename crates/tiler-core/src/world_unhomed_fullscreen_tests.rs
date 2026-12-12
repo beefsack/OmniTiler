@@ -275,6 +275,80 @@ fn born_unhomed_detached_fullscreen_shows_pager_slot_without_home_or_window_row(
 }
 
 #[test]
+fn suspended_output_detached_witness_not_retained_when_pager_screen_omitted() {
+    // `detached_caps` leaves `non_overlay_pager: false`: the focused
+    // fullscreen window on `out-a` suspends that output and its pager
+    // screen is omitted entirely, so the captured `out-a` detached slot
+    // is never projected and its witness must not be retained. The
+    // visible `out-b` slot and witness are preserved.
+    let mut engine = make_engine(true);
+    seed_anchor(&mut engine);
+    ring(&mut engine, "out-b", &["ws-other"]);
+    view(&mut engine, "out-b", "ws-other");
+    native_binding(&mut engine, "out-b", "n-other", "ws-other");
+    let mut report = obs_report(
+        1,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![
+            detached_fact("win-fs", "out-a", "surf-fs", 100),
+            detached_fact("win-other", "out-b", "surf-other", 900),
+        ],
+        vec![
+            detached_row("out-a", &[], "surf-fs"),
+            detached_row("out-b", &[], "surf-other"),
+        ],
+    );
+    report.focused_global = "win-fs".to_owned();
+    report.foreground_known = true;
+    if let crate::world_report::PresentationRowV4::Valid(ingress) = &mut report.presentation {
+        ingress.foreground = "win-fs".to_owned();
+        ingress.foreground_out = Some(out("out-a"));
+        ingress.foreground_fullscreen = Some(true);
+    }
+    let (reply, _) = accepted_with_dispositions(&mut engine, &report);
+    assert_eq!(
+        reply.presentation.suspended_output,
+        Some(out("out-a")),
+        "the focused detached fullscreen suspends out-a"
+    );
+    assert!(
+        reply
+            .presentation
+            .pager
+            .iter()
+            .all(|screen| screen.output != "out-a"),
+        "the suspended screen is omitted under non_overlay_pager: false: {:?}",
+        reply
+            .presentation
+            .pager
+            .iter()
+            .map(|s| &s.output)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        pager_detached(&reply, "out-b").len(),
+        1,
+        "the visible out-b detached slot is still projected"
+    );
+    assert!(
+        !engine
+            .world
+            .detached_witnesses
+            .contains_key(&detached_ref("out-a", "surf-fs")),
+        "an unprojected suspended output retains no witness: {:?}",
+        engine.world.detached_witnesses.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        engine
+            .world
+            .detached_witnesses
+            .get(&detached_ref("out-b", "surf-other")),
+        Some(&WindowId("win-other".to_owned())),
+        "the projected out-b witness is retained"
+    );
+}
+
+#[test]
 fn slot_cap_keeps_exact_current_and_only_projected_surfaces_clickable() {
     let mut engine = make_engine(true);
     seed_anchor(&mut engine);

@@ -3217,8 +3217,8 @@ mod stale_anchor_fence {
                 fixture
                     .session
                     .engine_mut()
-                    .remembered_detached_selection_member(&home_key),
-                Some(w0_window()),
+                    .remembered_detached_selection_home(&w0_window()),
+                Some(home_key.clone()),
                 "canonical memory names the home member before the detach"
             );
 
@@ -3417,8 +3417,8 @@ mod stale_anchor_fence {
             "the view switched, the window did not land on a Desktop home"
         );
         assert_eq!(
-            engine.remembered_detached_selection_member(&home_key),
-            Some(w0_window())
+            engine.remembered_detached_selection_home(&w0_window()),
+            Some(home_key.clone())
         );
     }
 
@@ -3512,8 +3512,8 @@ mod stale_anchor_fence {
             "core adopted once"
         );
         assert_eq!(
-            engine.remembered_detached_selection_member(&home_key),
-            Some(w0_window())
+            engine.remembered_detached_selection_home(&w0_window()),
+            Some(home_key.clone())
         );
     }
 
