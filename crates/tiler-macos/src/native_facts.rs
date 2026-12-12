@@ -490,12 +490,13 @@ fn messaging_secs() -> f32 {
     crate::runtime_types::AX_CALL_TIMEOUT.as_secs_f32().max(0.5)
 }
 
-/// Read owner-app facts on the caller (main) thread: hidden state plus
-/// activation policy over public AppKit plus the own-process verdict and the
-/// neutral bundle ID for v4 `appId`. No AX, no titles. Missing/empty bundles
+/// Read owner-app facts on the caller (main) thread: hidden state,
+/// activation policy, and bundle ID from one fresh `NSRunningApplication`
+/// handle over public AppKit, plus the own-process verdict; the bundle ID
+/// rides as the neutral v4 `appId`. No AX, no titles. Missing/empty bundles
 /// are truthful unknown (`app_id: None`, never an error on that leg alone):
-/// own exclusion is pid-equality only, never a bundle comparison. Only genuine
-/// native read/liveness failures (hidden/policy lookup) fail closed.
+/// own exclusion is pid-equality only, never a bundle comparison. Only a
+/// missing running-application entry (hidden/policy liveness) fails closed.
 ///
 /// The scoped backend also calls this on its owning per-app AX thread (one
 /// justified off-main exception): every read underneath is an
@@ -506,10 +507,7 @@ pub fn read_app_facts(pid: u32) -> Result<NativeAppFacts, String> {
     if pid <= 1 || pid > i32::MAX as u32 {
         return Err(format!("refusing out-of-range pid {pid}"));
     }
-    let pid_i32 = pid as i32;
-    let hidden = crate::ffi::app_hidden_for_pid(pid_i32)?;
-    let policy_raw = crate::ffi::activation_policy_raw_for_pid(pid_i32)?;
-    let bundle = crate::ffi::bundle_id_for_pid(pid_i32).filter(|b| !b.is_empty());
+    let model = crate::ffi::app_model_facts_for_pid(pid as i32)?;
     // Own-process-only suppression (M1): same bundle in a different process
     // stays eligible. The classifier omits only the current process; a
     // missing bundle is unknown app_id, never assumed own and never an
@@ -517,10 +515,10 @@ pub fn read_app_facts(pid: u32) -> Result<NativeAppFacts, String> {
     let is_own_bundle = pid == std::process::id();
     Ok(NativeAppFacts {
         pid,
-        hidden,
-        activation_policy: map_activation_policy(policy_raw),
+        hidden: model.hidden,
+        activation_policy: map_activation_policy(model.activation_policy_raw),
         is_own_bundle,
-        app_id: bundle,
+        app_id: model.bundle_id,
     })
 }
 

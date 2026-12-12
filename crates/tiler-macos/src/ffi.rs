@@ -68,6 +68,20 @@ pub enum AxAttributePresence {
     Indeterminate,
 }
 
+/// One-handle AppKit model facts for one pid: hidden state, raw
+/// activation policy discriminant, and bundle ID, read by
+/// `app_model_facts_for_pid` from a single fresh `NSRunningApplication`
+/// lookup. Crate-private — the only consumer is
+/// `crate::native_facts::read_app_facts`. `bundle_id` is `None` when
+/// the identifier is nil or empty (truthful unknown, never an error
+/// on that leg).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NsAppModelFacts {
+    pub(crate) hidden: bool,
+    pub(crate) activation_policy_raw: i64,
+    pub(crate) bundle_id: Option<String>,
+}
+
 pub fn ax_error_name(code: i32) -> String {
     match code {
         0 => "kAXErrorSuccess".to_owned(),
@@ -11041,6 +11055,37 @@ mod macos {
         }
     }
 
+    /// Hidden state, raw activation policy, and bundle ID for `pid` from
+    /// one fresh `NSRunningApplication` handle
+    /// (`runningApplicationWithProcessIdentifier`): one lookup instead of
+    /// separate hidden/policy handles plus a workspace-wide bundle scan.
+    /// Public AppKit only (no AX consent), and no launch-date or
+    /// executable computation — that PID-reuse binding stays
+    /// [`ns_app_identity_for_pid`]'s separate job. `NSRunningApplication`
+    /// model-object reads involve no view, window, runloop, or
+    /// notification state, so per-app AX owners may call this off the
+    /// main thread (the same justified exception as
+    /// [`ns_app_identity_for_pid`]). A reserved pid or a pid with no
+    /// running-application entry fails closed (`Err`, never assumed
+    /// visible or policy); a nil or empty bundle identifier reads back
+    /// as `bundle_id: None`, never an error on that leg.
+    pub fn app_model_facts_for_pid(pid: i32) -> Result<super::NsAppModelFacts, String> {
+        if pid <= 1 {
+            return Err(format!("refusing reserved pid {pid}"));
+        }
+        use objc2_app_kit::NSRunningApplication;
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .ok_or_else(|| format!("no running application for pid {pid}"))?;
+        Ok(super::NsAppModelFacts {
+            hidden: app.isHidden(),
+            activation_policy_raw: app.activationPolicy().0 as i64,
+            bundle_id: app
+                .bundleIdentifier()
+                .map(|b| b.to_string())
+                .filter(|b| !b.is_empty()),
+        })
+    }
+
     /// One CGWindowList entry without the title leg: identity plus geometry
     /// plus layer/on-screen only. No `kCGWindowName` read, no owner names, no
     /// content — and therefore nothing to log.
@@ -11548,6 +11593,14 @@ pub use macos::{
     sls_window_at_point, space_swipe_gesture_preferences, terminate_process, warp_cursor_position,
 };
 
+// One-handle model facts are crate-private (sole consumer:
+// `crate::native_facts::read_app_facts`); the getter is re-exported
+// conditionally, the shared `NsAppModelFacts` type lives at this root.
+#[cfg(target_os = "macos")]
+pub(crate) use macos::app_model_facts_for_pid;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use stub::app_model_facts_for_pid;
+
 #[cfg(not(target_os = "macos"))]
 mod stub {
     use super::*;
@@ -12048,6 +12101,10 @@ mod stub {
     }
 
     pub fn activation_policy_raw_for_pid(_pid: i32) -> Result<i64, String> {
+        Err("macOS-only".to_owned())
+    }
+
+    pub fn app_model_facts_for_pid(_pid: i32) -> Result<super::NsAppModelFacts, String> {
         Err("macOS-only".to_owned())
     }
 
