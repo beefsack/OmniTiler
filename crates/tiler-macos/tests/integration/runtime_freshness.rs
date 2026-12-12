@@ -619,9 +619,6 @@ fn flush(handle: &RuntimeHandle) {
     assert!(handle.flush(FLUSH_TIMEOUT), "engine flush timed out");
 }
 /// Quiescence watermark for the asserting settlement fence below.
-/// Currently exercised by the regression legs; the phase-1 successor
-/// reuses it for its negative oracles.
-#[allow(dead_code)]
 fn settle_watermark(handle: &RuntimeHandle) -> Vec<u64> {
     // Every counter a quiescent settle round must leave untouched.
     // `engine_jobs_processed` is deliberately excluded: the fence's own
@@ -660,7 +657,6 @@ fn settle_watermark(handle: &RuntimeHandle) -> Vec<u64> {
 /// Repeats park on worker drain-mark events and engine barriers; the loop
 /// body never sleeps and never polls.
 /// Reused by the phase-1 successor for its negative oracles.
-#[allow(dead_code)]
 fn settle_known(handle: &RuntimeHandle, deadline: std::time::Instant) {
     let mut watermark = settle_watermark(handle);
     loop {
@@ -885,7 +881,11 @@ fn redundant_frame_writes_skipped_once_observed() {
             }
         }
     }
+    // Startup write readback can enqueue another plan after both first
+    // frames land. Settle that work before draining the startup records.
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT_TIMEOUT);
     drain_applied(&fixture);
+    let baseline = fixture.handle.diagnostics();
     // Report the planned geometry back as observed truth: the next identical
     // plan carries no new information, so every write is skipped — truth
     // still flows (the observation publishes) while redundant native writes
@@ -917,16 +917,16 @@ fn redundant_frame_writes_skipped_once_observed() {
     // re-planned commands must skip their native write.
     wait_diagnostics(
         &fixture.handle,
-        |d| d.frames_redundant_skipped >= 2,
-        "redundant skips",
+        |d| d.frames_redundant_skipped >= baseline.frames_redundant_skipped + 2,
+        "redundant skips after the new observation",
     );
-    flush(&fixture.handle);
+    settle_known(&fixture.handle, std::time::Instant::now() + WAIT_TIMEOUT);
     assert!(
         fixture.applied_rx.try_recv().is_err(),
         "identical geometry needs no native write"
     );
     assert!(
-        fixture.handle.diagnostics().observations_published >= 2,
+        fixture.handle.diagnostics().observations_published > baseline.observations_published,
         "truth still publishes while writes skip"
     );
     shutdown_clean(&fixture);
