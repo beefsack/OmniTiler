@@ -36,6 +36,8 @@ pub mod classifier;
 pub mod cli;
 #[cfg(test)]
 mod cli_tests;
+#[cfg(any(target_os = "macos", test))]
+mod composite_readback;
 pub mod config;
 mod controller_notifications;
 mod cursor_observer;
@@ -56,6 +58,8 @@ pub mod drag_session;
 pub mod engine;
 pub mod ffi;
 mod fixture_burst;
+#[cfg(target_os = "macos")]
+mod fixture_composite;
 #[cfg(target_os = "macos")]
 mod fixture_corrupt_store;
 #[cfg(target_os = "macos")]

@@ -5108,8 +5108,27 @@ mod macos {
     }
 
     /// Shared parser: `with_title == false` skips the `kCGWindowName` leg
-    /// entirely (no title acquisition, not even transiently).
+    /// entirely (no title acquisition, not even transiently). Production
+    /// callers keep the [`crate::config::MAX_WINDOWS`] truncation; the
+    /// qualification-only complete variant below never truncates and
+    /// counts every skipped entry instead.
     fn cg_window_list_inner(with_title: bool) -> Result<Vec<CgWindow>, String> {
+        Ok(cg_window_list_inner_full(with_title, false)?.0)
+    }
+
+    /// Parser accounting for the complete inventory: the array's total
+    /// entry count plus how many entries were skipped without a readable
+    /// positive window ID and owner PID (unknown-owner rows a global
+    /// absence proof must never silently drop).
+    struct CgListStats {
+        total: usize,
+        skipped: usize,
+    }
+
+    fn cg_window_list_inner_full(
+        with_title: bool,
+        complete: bool,
+    ) -> Result<(Vec<CgWindow>, CgListStats), String> {
         use core_foundation::array::CFArray;
         use core_foundation::base::TCFType;
         use core_foundation::boolean::CFBoolean;
@@ -5121,6 +5140,8 @@ mod macos {
         let list: CFArray =
             cgwin::copy_window_info(cgwin::kCGWindowListOptionAll, cgwin::kCGNullWindowID)
                 .ok_or_else(|| "CGWindowListCopyWindowInfo returned null".to_owned())?;
+        let total = usize::try_from(list.len()).unwrap_or(usize::MAX);
+        let mut skipped = 0_usize;
         // SAFETY: `kCGWindow*` are live framework constants;
         // `wrap_under_get_rule` borrows without ownership transfer; the list
         // outlives this call; numeric reads are gated by `to_*` results and
@@ -5166,15 +5187,19 @@ mod macos {
             };
             let mut out = Vec::new();
             for i in 0..list.len() {
-                if out.len() >= crate::config::MAX_WINDOWS {
+                if !complete && out.len() >= crate::config::MAX_WINDOWS {
                     break;
                 }
                 let item = match list.get(i) {
                     Some(v) => v,
-                    None => continue,
+                    None => {
+                        skipped += 1;
+                        continue;
+                    }
                 };
                 let dict_ref: *const std::ffi::c_void = *item;
                 if dict_ref.is_null() {
+                    skipped += 1;
                     continue;
                 }
                 let dict = CFDictionary::wrap_under_get_rule(dict_ref as CFDictionaryRef);
@@ -5186,9 +5211,13 @@ mod macos {
                     .filter(|v| *v > 0);
                 let (wid, pid) = match (wid, pid) {
                     (Some(w), Some(p)) => (w as u32, p as u32),
-                    _ => continue,
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
                 };
                 if wid == 0 {
+                    skipped += 1;
                     continue;
                 }
                 let layer = as_number(&dict, raw_key(&key_layer))
@@ -5235,7 +5264,7 @@ mod macos {
                     title,
                 });
             }
-            Ok(out)
+            Ok((out, CgListStats { total, skipped }))
         }
     }
 
@@ -11465,6 +11494,21 @@ mod macos {
         pub bounds: CgBounds,
     }
 
+    /// Complete title-free inventory for qualification-only global absence
+    /// proofs: every window-server entry is parsed (no
+    /// [`crate::config::MAX_WINDOWS`] truncation), with the array's total
+    /// count and the number skipped without a readable positive ID/PID.
+    /// A global "no window of owner PID X" claim is valid only when this
+    /// read succeeded and `skipped == 0`; a missing layer still defaults
+    /// to 0 in the shared parser, so an unknown-layer window of the
+    /// queried PID counts as presentation (conservative).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CgWindowListComplete {
+        pub windows: Vec<CgWindowBasic>,
+        pub total: usize,
+        pub skipped: usize,
+    }
+
     /// Title-free window list: the same maintained binding as
     /// [`cg_window_list_all`], parsed with the title leg skipped (no title
     /// acquisition, not even transiently).
@@ -11479,6 +11523,28 @@ mod macos {
                     bounds: w.bounds,
                 })
                 .collect()
+        })
+    }
+
+    /// Qualification-only complete inventory (see
+    /// [`CgWindowListComplete`]): same title-free parser, never truncated,
+    /// skipped unknown-owner rows counted rather than dropped silently.
+    /// Production readers keep [`cg_window_list_basic`] unchanged.
+    pub fn cg_window_list_complete() -> Result<CgWindowListComplete, String> {
+        let (list, stats) = cg_window_list_inner_full(false, true)?;
+        Ok(CgWindowListComplete {
+            windows: list
+                .into_iter()
+                .map(|w| CgWindowBasic {
+                    wid: w.wid,
+                    pid: w.pid,
+                    layer: w.layer,
+                    onscreen: w.onscreen,
+                    bounds: w.bounds,
+                })
+                .collect(),
+            total: stats.total,
+            skipped: stats.skipped,
         })
     }
 
@@ -12182,12 +12248,12 @@ pub(crate) use macos::ax_exact_focused_window_title;
 pub use macos::{
     AX_ATTRIBUTE_UNSUPPORTED, AX_FAILURE, AX_ILLEGAL_ARGUMENT, AX_NO_VALUE, AxElement, AxFrame,
     AxHitDetail, BorderCarrier, BorderCarrierFlags, CgBounds, CgWindow, CgWindowBasic,
-    DisplayChangeGuard, DisplayRect, DockExitWatch, DragMouseHit, DragMouseKind, DragTapSource,
-    GroupUnderlayCarrier, HotkeySpi, KeyCounts, MainRunloopWake, MouseCounts, NsAppIdentity,
-    NsDisplay, Phase1Observer, RunloopWake, SLPS_CPS_USER_GENERATED, SLPS_EVENT_LEN,
-    SegmentReadback, SegmentRow, SlpsPsn, SlsBridgedAvailability, SlsDisplayRow, SlsMoveSymbols,
-    TapChordSpec, TapHit, TapPump, TapSource, TapSourceReport, WorkspaceIndicator, activate_app,
-    activation_policy_raw_for_pid, app_hidden_for_pid, audit_self, ax_action_names,
+    CgWindowListComplete, DisplayChangeGuard, DisplayRect, DockExitWatch, DragMouseHit,
+    DragMouseKind, DragTapSource, GroupUnderlayCarrier, HotkeySpi, KeyCounts, MainRunloopWake,
+    MouseCounts, NsAppIdentity, NsDisplay, Phase1Observer, RunloopWake, SLPS_CPS_USER_GENERATED,
+    SLPS_EVENT_LEN, SegmentReadback, SegmentRow, SlpsPsn, SlsBridgedAvailability, SlsDisplayRow,
+    SlsMoveSymbols, TapChordSpec, TapHit, TapPump, TapSource, TapSourceReport, WorkspaceIndicator,
+    activate_app, activation_policy_raw_for_pid, app_hidden_for_pid, audit_self, ax_action_names,
     ax_app_focus_leg, ax_attribute_names, ax_attribute_presence, ax_bool_attribute, ax_children,
     ax_direct_focused_read, ax_display_id, ax_element_at_position, ax_element_attribute,
     ax_elements_equal, ax_focused_preimage, ax_focused_preimage_detailed,
@@ -12199,9 +12265,9 @@ pub use macos::{
     ax_system_focus_leg, ax_window_id, ax_window_id_detailed, ax_window_title,
     border_system_accent, bundle_id_for_pid, cg_carrier_above_target, cg_carrier_below_targets,
     cg_display_uuid, cg_post_event_access_known, cg_window_list_all, cg_window_list_basic,
-    copy_symbolic_hotkeys, drain_app_events, drain_app_events_counted, frontmost_app, host_now_ns,
-    host_timebase, hotkey_read, hotkey_set_enabled, hotkey_spi_available,
-    install_display_change_guard, key_counts_snapshot, launch_date_for_pid,
+    cg_window_list_complete, copy_symbolic_hotkeys, drain_app_events, drain_app_events_counted,
+    frontmost_app, host_now_ns, host_timebase, hotkey_read, hotkey_set_enabled,
+    hotkey_spi_available, install_display_change_guard, key_counts_snapshot, launch_date_for_pid,
     mach_absolute_time_ticks, macos_major, mc_launch_toggle, mouse_buttons_pressed,
     mouse_counts_snapshot, natural_scrolling_preference, ns_app_identity_for_pid,
     ns_display_snapshot, ns_image_for_bundle, ns_separate_spaces, own_bundle_id,
@@ -13479,7 +13545,9 @@ mod stub {
 
 // Mirror every `macos` re-export here: a stub function that exists but is
 // not re-exported compiles on macOS and fails only the hosted non-macOS
-// workspace check (unresolved import).
+// workspace check (unresolved import). One deliberate exception: the
+// qualification-only `cg_window_list_complete` is macOS-gated with its
+// sole consumer and has no stub.
 #[cfg(not(target_os = "macos"))]
 pub use stub::{
     AX_ATTRIBUTE_UNSUPPORTED, AxElement, AxFrame, AxHitDetail, BorderCarrier, BorderCarrierFlags,

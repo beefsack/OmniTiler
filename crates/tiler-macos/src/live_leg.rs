@@ -1613,6 +1613,13 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         }
     }
 
+    /// Unregister one owned fixture window this leg already proved closed
+    /// (the fixture server refuses a second close of the same caller, so
+    /// teardown must not retry-close a proven-closed window).
+    pub fn forget_owned_window(&mut self, caller: &str) {
+        self.owned_windows.retain(|window| window.caller != caller);
+    }
+
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn note_fixture_fullscreen(&mut self, sid: u64) {
         self.fixture_fullscreen_sid = Some(sid);

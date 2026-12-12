@@ -45,6 +45,27 @@ fn leg_bounds_reject_before_effects() {
 }
 
 #[test]
+fn composite_readback_chord_refuses_mixed_and_product_shapes() {
+    // Usage refusals before any baseline, Space, or launch effect: the
+    // qualification arm runs alone, Compatible, and without the product
+    // diagnostic probes.
+    let mixed = test_opts(vec![COMPOSITE_READBACK_CHORD, "focus-h"]);
+    let err = run_fixture_leg(mixed).unwrap_err();
+    assert_eq!(err.0, 2);
+    assert!(err.1.contains("must be the only --chord"), "{}", err.1);
+    let mut authentic = test_opts(vec![COMPOSITE_READBACK_CHORD]);
+    authentic.preset = InputPreset::Authentic;
+    let err = run_fixture_leg(authentic).unwrap_err();
+    assert_eq!(err.0, 2);
+    assert!(err.1.contains("needs --preset compatible"), "{}", err.1);
+    let mut hover = test_opts(vec![COMPOSITE_READBACK_CHORD]);
+    hover.hover_probe = true;
+    let err = run_fixture_leg(hover).unwrap_err();
+    assert_eq!(err.0, 2);
+    assert!(err.1.contains("refuses --hover-probe"), "{}", err.1);
+}
+
+#[test]
 fn stripped_fixture_requirement_refuses_at_preflight() {
     let mut opts = test_opts(vec![DETACHED_FULLSCREEN_CHORD]);
     opts.signer =

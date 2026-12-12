@@ -372,6 +372,54 @@ adoption in a user-run non-fixture leg; do not open the fixture creation gate.
 The controller removed the exact owned Spaces and returned to Desktop 1
 after each run. The disabled swipe preference values were restored exactly.
 
+#### `CompositeReadback` qualification (single display)
+
+On the macOS 27+ WindowManager-owned route only, `CompositeReadback` names
+a weaker exit proof than Dock `AXExposeExit`. Before pressing the exact
+`mc.spaces.add` control, bind it to the verified WindowManager PID. After
+one accepted press, a fresh would-post check requires all of the following:
+
+- The same authenticated PID's readable AX namespace has no `mc.display`
+  node, including replacement nodes. A partial or unreadable tree refuses.
+- A complete, title-free CG inventory has **zero** windows of that PID at
+  `layer >= 0` on **any** display. No display bounds or onscreen filter is
+  applied. Unknown ownership or an incomplete inventory refuses; an unknown
+  layer for that PID counts as presentation, not absence.
+- The fresh Space row is exactly the original row plus the owned new SID
+  at its tail, the source is still current, and other rows and display
+  identities are unchanged. The oldest read in the fresh sample set must
+  be at most **25 ms** old at the would-be post decision.
+
+The signed controller logged the following on one active display. Times
+are sampled from the accepted add press, not Dock notifications or visible
+animation completion.
+
+| Leg | Observed result |
+| --- | --- |
+| Closed baseline | **220/220** samples showed AX and global CG absence: 20 before each of 11 trials, over 631–655 ms per trial. |
+| Normal append and exit | **8/8** fresh checks would post, with no observed false refusals. First qualifying samples: **371, 387, 396, 399, 400, 402, 403, 408 ms** (median **399.5 ms**). Final sample-to-decision ages were **6–8 ms**. |
+| Transient AX disappearance | **83/83** AX-absent, CG-present samples refused as `cg-present`, among 142 append samples across the trials. |
+| Immediate Mission Control reopen | After a valid closed check, the controller reopened Mission Control; the open was verified **169 ms** after that check. The new sample refused as `ax-present` (age **7 ms**). |
+| Unrelated window close while Mission Control was open | The owned fixture window on a disposable Desktop disappeared from CG. Mission Control remained open and the **7 ms** sample refused as `ax-present`. |
+| Unexpected post-append row | A second, independently owned append changed the exact tail. The **6 ms** sample refused the first candidate as `topology-drift`. |
+
+There were no observed false acceptances and **zero Dock swipe posts**.
+Each invocation restored Desktop 1 and left no owned Space, window, or
+process residue. The fixture never launched the product or enabled its
+creation gate. Production still keeps the armed Dock `AXExposeExit` gate
+and posts nothing when exact exit is not observed. The polling result
+cannot prove internal WindowManager transition teardown or rule out a
+reopen after sampling. Multi-display native qualification and explicit
+approval to enable this proof remain open.
+
+To repeat, follow the signed bundle preflight and use `fixture-leg --chord
+composite-readback --preset compatible --seconds 60 --signer '<fixture
+designated requirement>'` with the signed launcher. Use each of
+`composite-readback-reopen`, `composite-readback-unrelated-close`, and
+`composite-readback-unexpected-row` alone for the negative trials. Begin
+on Desktop 1. Check the reported verdict and clean teardown before the
+next invocation; the launcher status is not proof of either.
+
 ### Detached fullscreen regression
 
 Use `fixture-leg --chord detached-fullscreen` with two extended displays

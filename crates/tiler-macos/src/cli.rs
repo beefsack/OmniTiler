@@ -729,6 +729,11 @@ pub fn help_text() -> String {
               \x20 \x20 before the product starts, selected by your own prompted\n\
               \x20 \x20 left-clicks on its indicator segments (no pointer input\n\
               \x20 \x20 is synthesized; needs --seconds 120);\n\
+              \x20 \x20 use --chord composite-readback alone under Compatible\n\
+              \x20 \x20 for one signed D2 append sample (single display, Desktop 1,\n\
+              \x20 \x20 macOS 27+). The -reopen, -unrelated-close and\n\
+              \x20 \x20 -unexpected-row suffixes select the negative legs.\n\
+              \x20 \x20 No product launch or Dock swipe; verdicts are logged only;\n\
               \x20 \x20 use socket-burst alone for two-display fixture churn with no tap,\n\
               \x20 \x20 frame-burst alone for guarded directional move chords, or\n\
               \x20 \x20 focus-burst alone for guarded directional focus with one\n\
@@ -2384,7 +2389,8 @@ pub fn parse_args(argv: &[String]) -> Result<CliRequest, String> {
                     crate::fixture_leg::DETACHED_FULLSCREEN_CHORD
                         | crate::fixture_leg::DETACHED_FOCUS_STAY_CHORD
                         | crate::fixture_leg::DETACHED_BORN_FULLSCREEN_CHORD
-                ) && crate::fixture_leg::burst_mode(chord).is_none()
+                ) && crate::fixture_leg::CompositeLeg::from_chord(chord).is_none()
+                    && crate::fixture_leg::burst_mode(chord).is_none()
                     && crate::live_leg::required_scope(chord).is_none()
                 {
                     return Err(format!("fixture-leg: unknown --chord '{chord}'"));

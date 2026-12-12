@@ -947,6 +947,24 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
             } if chords.as_slice() == [chord]
         ));
     }
+    // The composite-readback qualification chord parses under Compatible
+    // (its alone/preset refusals are the leg runner's, not the parser's).
+    let composite = parse_args(&argv(&[
+        "fixture-leg",
+        "--chord",
+        "composite-readback",
+        "--signer",
+        "designated => test",
+    ]))
+    .unwrap();
+    assert!(matches!(
+        composite.command,
+        Command::FixtureLeg {
+            ref chords,
+            preset: crate::input_policy::InputPreset::Compatible,
+            ..
+        } if chords.as_slice() == ["composite-readback"]
+    ));
     for retired in ["detached-away", "detached-away-any"] {
         let error = parse_args(&argv(&[
             "fixture-leg",

@@ -746,6 +746,59 @@ pub(crate) mod live {
         }
     }
 
+    /// Resolve the current session's exact WindowManager bundle and executable.
+    pub(crate) fn fixture_windowmanager_pid() -> Result<i32, McError> {
+        let owner = McSurface::WindowManager;
+        exact_surface_pid(owner)?
+            .filter(|&pid| {
+                crate::ffi::process_executable_path(pid).as_deref()
+                    == Some(surface_executable(owner))
+            })
+            .ok_or_else(|| McError::Ownership("WindowManager identity unavailable".to_owned()))
+    }
+
+    /// PID-keyed WindowManager namespace observation: the authenticated
+    /// press PID is re-verified by exact executable path on every call
+    /// (single-PID libproc read, sampler-thread safe), then traversed
+    /// fresh. A dead or replaced PID reads `Unreadable`, never absent.
+    pub(crate) fn windowmanager_ax_namespace_for_pid(
+        pid: i32,
+        cgid: u32,
+    ) -> crate::composite_readback::AxNamespace {
+        use crate::composite_readback::AxNamespace;
+        if fixture_windowmanager_pid().ok() != Some(pid) {
+            return AxNamespace::Unreadable;
+        }
+        let app = match ax_application_element(McSurface::WindowManager, pid) {
+            Ok(Some(app)) => app,
+            _ => return AxNamespace::Unreadable,
+        };
+        namespace_from_app(pid, cgid, app)
+    }
+
+    /// Key one fresh WindowManager application element's `mc.display`
+    /// nodes to `cgid` (shared tail of both namespace routes).
+    fn namespace_from_app(
+        pid: i32,
+        cgid: u32,
+        app: crate::ffi::AxElement,
+    ) -> crate::composite_readback::AxNamespace {
+        use crate::composite_readback::AxNamespace;
+        let displays = match surface_displays_from_application(McSurface::WindowManager, app) {
+            Ok(McSurfaceExposure::Present(displays)) => displays,
+            Ok(McSurfaceExposure::Absent) => return AxNamespace::Absent { pid },
+            Err(_) => return AxNamespace::Unreadable,
+        };
+        for display in &displays {
+            match crate::ffi::ax_display_id(display) {
+                Ok(Some(id)) if id == i64::from(cgid) => return AxNamespace::Present { pid },
+                Ok(_) => {}
+                Err(_) => return AxNamespace::Partial { pid },
+            }
+        }
+        AxNamespace::Partial { pid }
+    }
+
     /// Read-only MC-group presence: `mc.display` under the preferred surface
     /// (WindowManager direct, else the Dock `mc` root).
     pub fn mc_group_present() -> Result<bool, McError> {
@@ -1367,6 +1420,55 @@ pub(crate) mod live {
             |b| {
                 let add = await_add_child(cgid, b)?;
                 mc_add_pressed(&add, b, cleanup)
+            },
+        )
+    }
+
+    /// Fixture-only append observation. Share the guarded open, AX add
+    /// control, press and close; only the controller needs the extra PID
+    /// join and the hook between accepted press and close.
+    pub(crate) fn fixture_add_space_observed(
+        before: &TopologySnapshot,
+        cgid: u32,
+        uuid: &str,
+        budget: &mut ActionBudget,
+        pressed: impl FnOnce(i32),
+    ) -> Result<super::PressOutcome, McError> {
+        action_gates()?;
+        topology_preflight_matches(before, &fresh_snapshot()?)?;
+        run_mc_leg_opened(
+            "fixture-add-open",
+            super::McDismissal::Manual,
+            budget,
+            false,
+            || Ok(()),
+            |_| {
+                if !mc_open()? {
+                    return Err(McError::Blocked(
+                        "fixture append must open its own Mission Control surface".to_owned(),
+                    ));
+                }
+                Ok(true)
+            },
+            |b, _| {
+                let add = await_add_child(cgid, b)?;
+                let fresh = fresh_snapshot()?;
+                topology_preflight_matches(before, &fresh)?;
+                display_cgid_of_pinned(&fresh, 0, cgid, uuid)?;
+                let pid = add.element_pid().map_err(|code| {
+                    McError::Ownership(format!(
+                        "fixture add AX PID unreadable: {}",
+                        crate::ffi::ax_error_name(code)
+                    ))
+                })?;
+                if fixture_windowmanager_pid()? != pid {
+                    return Err(McError::Ownership(
+                        "fixture add control is not owned by verified WindowManager".to_owned(),
+                    ));
+                }
+                let outcome = mc_add_pressed(&add, b, false)?;
+                pressed(pid);
+                Ok(outcome)
             },
         )
     }

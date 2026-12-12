@@ -206,6 +206,31 @@ impl DetachedDisplayRole {
 /// hardcoded user ordinal) and performs no settings writes.
 pub const APPLY_SEND_CHORD: &str = "apply-send";
 
+/// D2 qualification-only arm: sampled CompositeReadback would-post
+/// verdicts around controller-owned appends, with no product launch and
+/// zero posts (see `fixture_composite`). Runs alone under Compatible.
+pub(crate) const COMPOSITE_READBACK_CHORD: &str = "composite-readback";
+
+#[derive(Clone, Copy)]
+pub(crate) enum CompositeLeg {
+    Normal,
+    Reopen,
+    UnrelatedClose,
+    UnexpectedRow,
+}
+
+impl CompositeLeg {
+    pub(crate) fn from_chord(chord: &str) -> Option<Self> {
+        Some(match chord {
+            COMPOSITE_READBACK_CHORD => Self::Normal,
+            "composite-readback-reopen" => Self::Reopen,
+            "composite-readback-unrelated-close" => Self::UnrelatedClose,
+            "composite-readback-unexpected-row" => Self::UnexpectedRow,
+            _ => return None,
+        })
+    }
+}
+
 /// Operator settle window (harness only): milliseconds the leg holds before
 /// its first chord and again after its last chord, so an operator can drive
 /// extra owned fixture windows over the announced control socket and read
@@ -937,7 +962,8 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
         if !matches!(
             chord.as_str(),
             DETACHED_FULLSCREEN_CHORD | DETACHED_FOCUS_STAY_CHORD | DETACHED_BORN_FULLSCREEN_CHORD
-        ) && burst_mode(chord).is_none()
+        ) && CompositeLeg::from_chord(chord).is_none()
+            && burst_mode(chord).is_none()
             && crate::live_leg::required_scope(chord).is_none()
         {
             return Err((
@@ -1006,6 +1032,33 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
             return Err((
                 2,
                 "apply-send refuses --hover-probe, --corrupt-intent-store and --focus-follows-cursor"
+                    .to_owned(),
+            ));
+        }
+    }
+    // The composite-readback qualification arm is exactly one Compatible
+    // controller-only run: no product launches and nothing posts, so the
+    // diagnostic probes and overrides that shape product evidence refuse
+    // before any baseline, Space, or launch effect.
+    if opts
+        .chords
+        .iter()
+        .any(|chord| CompositeLeg::from_chord(chord).is_some())
+    {
+        if opts.chords.len() != 1 {
+            return Err((2, "composite-readback must be the only --chord".to_owned()));
+        }
+        if opts.preset != InputPreset::Compatible {
+            return Err((
+                2,
+                "composite-readback needs --preset compatible (qualification-only, no product launch)"
+                    .to_owned(),
+            ));
+        }
+        if opts.hover_probe || opts.corrupt_intent_store || opts.focus_follows_cursor {
+            return Err((
+                2,
+                "composite-readback refuses --hover-probe, --corrupt-intent-store and --focus-follows-cursor"
                     .to_owned(),
             ));
         }
@@ -1854,6 +1907,45 @@ fn run_leg_body_macos(
     leg.register_fixture(fixture.clone())?;
     leg.transport_mut()
         .set_fixture_control(parsed.socket.clone(), run_dir.clone());
+    if let [chord] = opts.chords.as_slice()
+        && let Some(mode) = CompositeLeg::from_chord(chord)
+    {
+        // Dispatch identity join (mirrors the socket-burst join above):
+        // the canonical fixture executable must be the bundle executable
+        // and its designated requirement must equal the expected signer,
+        // so this mutation-capable arm never runs under an identity the
+        // operator did not pin.
+        {
+            use crate::fixture_post::{FixtureTransport, LiveTransport};
+            let joined = std::fs::canonicalize(&fixture.exe).is_ok_and(|actual| {
+                std::fs::canonicalize(fixture_bundle.join(FIXTURE_EXE_REL))
+                    .is_ok_and(|expected| expected == actual)
+            });
+            if !joined || std::path::Path::new(&parsed.socket) != run_dir.join("fixture.sock") {
+                return Err((
+                    1,
+                    "composite-readback: fixture launch identity did not join; refusing".to_owned(),
+                ));
+            }
+            let tail = LiveTransport
+                .designated_tail(&fixture.exe)
+                .map_err(|e| (1, format!("composite-readback: {e}")))?;
+            if tail != opts.signer.trim() {
+                return Err((
+                    1,
+                    "composite-readback: designated requirement mismatch (not the expected fixture signer); refusing"
+                        .to_owned(),
+                ));
+            }
+        }
+        let report = crate::fixture_composite::run(leg, mode, &fixture, &nonce)?;
+        return Ok(LegReports {
+            chords: vec![report],
+            hover_probe: None,
+            owned_space: None,
+            corrupt_store: None,
+        });
+    }
     if born {
         return run_born_detached_fullscreen(
             leg,
