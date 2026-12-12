@@ -51,13 +51,18 @@
 //! Wake discipline: the owner parks in its thread runloop through
 //! [`RunloopWake`], so the tap source services input and OS disable
 //! notifications with no timed slice. Every sticky producer (runtime stop,
-//! fixture directive) stores its flag FIRST and signals the shared
-//! [`MainWakeSignal`] SECOND; the owner snapshots the generation FIRST and
-//! takes the flags/channel SECOND, then parks only when no work is pending.
-//! One coalesced [`HOST_EVENT_FALLBACK`] deadline exists only for host
-//! facts that deliver no runloop source (a silent tap disable and
-//! session/lock/Secure Input transitions); real events never reset or
-//! shorten it.
+//! fixture directive, session notification) stores its flag FIRST and
+//! signals the shared [`MainWakeSignal`] SECOND; the owner snapshots the
+//! generation FIRST and takes the flags/channel SECOND, then parks only
+//! when no work is pending. The one coalesced [`HOST_EVENT_FALLBACK`]
+//! deadline is periodic TAP HEALTH (tap-enabled readback plus Secure
+//! Input) for a run with an explicitly subscribed session source
+//! ([`TapTileFactory::with_session_notifications`]); session/lock/
+//! foreground transitions then arrive event-driven through
+//! [`TapSessionNotifier`] and take a full fresh gate. Without that
+//! subscription (diagnostic users) the same deadline retains the full
+//! session fallback. Real events never reset or shorten the health
+//! deadline, and a notification handler never postpones it.
 //!
 //! Scoped eligibility (see [`crate::input_eligibility`]) gates AFTER
 //! suppression (consume-first, Windows parity): the owner attests fresh
@@ -92,6 +97,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ProbeModifier;
+use crate::controller_notifications::{
+    ControllerNotificationKind, ControllerNotificationState, SessionHint,
+};
 use crate::dev_selection::TileScope;
 use crate::ffi::{MainWakeSignal, RunloopWake, TapChordSpec, TapHit, TapPump, TapSource};
 use crate::input::cg_flag_bits;
@@ -118,14 +126,124 @@ pub const CG_ALT_BIT: u64 = 0x0008_0000;
 
 /// Coalesced fallback host-state check interval (at most 1 Hz). Real input
 /// and `TapDisabled*` notifications wake the owner through the tap's own
-/// runloop source, and every sticky producer signals the runloop wake; this
-/// deadline exists ONLY for host state that changes with no runloop source
-/// on the input thread: a silent CGEventTap disable
-/// (`CGEventTapIsEnabled` false with no notification, so no event can ever
-/// arrive to notice it) and session / lock / Secure Input transitions.
-/// It is never a poll cadence: unrelated native sources do not reset it,
-/// real events do not shorten it, and no other source's deadline folds in.
+/// runloop source, and every sticky producer signals the runloop wake.
+///
+/// With a subscribed session source (see
+/// [`TapTileFactory::with_session_notifications`]) this deadline is
+/// periodic TAP HEALTH only: one `CGEventTapIsEnabled` readback and one
+/// Secure Input read per turn (Secure Input has no session notification,
+/// so its active duration stays fail-closed with bounded recovery).
+/// Session / lock / foreground transitions are event-driven through
+/// [`TapSessionNotifier`] instead, and every disable recovery/rearm and
+/// every released-state return still takes a full fresh gate first.
+///
+/// Without a subscribed session source (diagnostic users) this same
+/// deadline retains the full fallback over session / lock / Secure Input
+/// transitions. It is never a poll cadence: unrelated native sources do
+/// not reset it, real events and session notifications do not shorten or
+/// postpone it, and no other source's deadline folds in.
 pub const HOST_EVENT_FALLBACK: Duration = Duration::from_secs(1);
+
+/// Event-driven session notifier for one tap factory: a thin handle over
+/// the tile controller's shared sticky notification state
+/// ([`ControllerNotificationState`], built on this factory's wake), so
+/// lock/unlock hint semantics are ONE implementation —
+/// [`SessionHint::Inactive`] after a resign/lock publication,
+/// [`SessionHint::Active`] after became-active/unlock, foreground
+/// activations carrying a turn with no direction. The tile controller
+/// publishes ONE authoritative combined hint per taken host-gate turn
+/// ([`TapSessionNotifier::publish`] with its state's current
+/// `session_hint()`) instead of replaying per-kind marks — a
+/// lock→unlock or unlock→lock burst coalesces to the latest combined
+/// hint here, never to a replayed intermediate; this notifier's
+/// publications poke the tap owner's runloop wake instead of the main
+/// one. Hints only tighten: an
+/// `Inactive` hint releases even while the session dictionary still
+/// lags unlocked, and an `Active` hint never enables by itself — the
+/// owner always confirms with a full fresh gate before enabling.
+/// Cheap to clone into observer callbacks; every publish is flags
+/// first, signal second (see [`ControllerNotificationState::mark`]).
+#[derive(Debug, Clone)]
+pub struct TapSessionNotifier {
+    state: ControllerNotificationState,
+}
+
+impl TapSessionNotifier {
+    fn new(wake: MainWakeSignal) -> Self {
+        Self {
+            state: ControllerNotificationState::with_wake(wake),
+        }
+    }
+
+    /// Publish the tile controller's authoritative combined hint for
+    /// one taken host-gate turn: the current sticky `session_hint()` of
+    /// the tile's shared state (`Some(Active)`/`Some(Inactive)`), or
+    /// `None` for a directionless turn (foreground), which leaves the
+    /// sticky hint level untouched. Flags first, signal second (the
+    /// shared state's mark protocol); bursts coalesce to the latest
+    /// combined hint. Seed once after subscribing (before the runtime
+    /// starts) with the then-current hint so the owner's first turn
+    /// sees the direction in force.
+    pub(crate) fn publish(&self, hint: Option<SessionHint>) {
+        self.state.mark(match hint {
+            Some(SessionHint::Active) => ControllerNotificationKind::ScreenUnlocked,
+            Some(SessionHint::Inactive) => ControllerNotificationKind::ScreenLocked,
+            None => ControllerNotificationKind::ForegroundActivated,
+        });
+    }
+
+    /// Owner-side take (owner thread only): true once per coalesced
+    /// host-gate burst (session/screen/foreground), false when nothing
+    /// is pending. Discovery kinds are not marked on this state.
+    pub(crate) fn take_turn(&self) -> bool {
+        self.state.take_host_gate()
+    }
+
+    /// Latest sticky session-direction hint (shared semantics with the
+    /// tile controller; read alongside the owner's fresh gate).
+    pub(crate) fn session_hint(&self) -> Option<SessionHint> {
+        self.state.session_hint()
+    }
+}
+
+/// Owner action for one taken session turn — the single transition seam
+/// every session-driven release/return passes through (notification
+/// turns and the released periodic return alike): a positive
+/// [`SessionHint::Inactive`] releases without consulting a possibly
+/// lagging dictionary; otherwise the full fresh gate decides, and an
+/// `Active` hint the gate contradicts keeps a bounded recheck (lagging
+/// dictionary) instead of enabling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionReleaseAction {
+    /// Release interception; `recheck` keeps the bounded periodic
+    /// deadline alive while hint and gate disagree.
+    Release { recheck: bool },
+    /// Released and the gate confirms the ordinary unlocked state:
+    /// finish the release and install a fresh guard.
+    ReturnToHeld,
+    /// Already held and the gate confirms the ordinary unlocked state.
+    StayHeld,
+}
+
+/// Pure session-turn decision (no OS touch), executed by
+/// `TapTileSource::apply_session_turn` on every taken notification.
+#[must_use]
+pub(crate) const fn session_release_action(
+    hint: Option<SessionHint>,
+    live_gate: Option<&'static str>,
+    released: bool,
+) -> SessionReleaseAction {
+    if let Some(SessionHint::Inactive) = hint {
+        return SessionReleaseAction::Release { recheck: false };
+    }
+    match live_gate {
+        Some(_) => SessionReleaseAction::Release {
+            recheck: matches!(hint, Some(SessionHint::Active)),
+        },
+        None if released => SessionReleaseAction::ReturnToHeld,
+        None => SessionReleaseAction::StayHeld,
+    }
+}
 
 /// The scoped-tile chord catalogue: 8 focus chords, 8 move
 /// chords (Shift arm), 8 grow chords (Alt arm, outwards), 8 shrink chords
@@ -540,10 +658,22 @@ pub struct TapTileFactory {
     drag_escape: DragEscapeWiring,
     /// Shared runloop wake: installed by the owner thread's source and
     /// signalled by every sticky producer (runtime stop through
-    /// [`InputSource::stop_wake`], fixture directives here) only AFTER its
-    /// flag is stored. Detached until install; a signal before install
-    /// stays visible through the generation.
-    wake: MainWakeSignal,
+    /// [`InputSource::stop_wake`], fixture directives here, session
+    /// notifications through the notifier below) only AFTER its flag is
+    /// stored. Detached until install; a signal before install stays
+    /// visible through the generation. `pub(crate)` for the unit-test
+    /// wake-generation protocol proof (same-crate tests only).
+    pub(crate) wake: MainWakeSignal,
+    /// Explicitly subscribed session source (`None` = diagnostic default:
+    /// the full 1 s fallback, unchanged). Set once via
+    /// [`TapTileFactory::with_session_notifications`]; the product tile
+    /// controller is the only production caller, and the notifier it
+    /// hands to its observers shares this factory's wake.
+    session_notifier: Option<TapSessionNotifier>,
+    /// Main-loop wake signalled after a terminal refusal is recorded
+    /// (see [`TapTileFactory::with_refusal_wake`]; `None` = no poke,
+    /// the pre-existing scan-on-turn behavior).
+    refusal_wake: Option<MainWakeSignal>,
 }
 
 impl TapTileFactory {
@@ -582,7 +712,51 @@ impl TapTileFactory {
             topology: None,
             drag_escape: None,
             wake: MainWakeSignal::detached(),
+            session_notifier: None,
+            refusal_wake: None,
         })
+    }
+
+    /// Explicitly subscribe this factory to event-driven session/lock/
+    /// foreground transitions (product tile path only; diagnostic
+    /// `input-session` users never call this and keep the full 1 s
+    /// fallback). The periodic deadline then carries tap health only
+    /// (tap-enabled readback plus Secure Input); transitions arrive
+    /// through the [`TapSessionNotifier`] from
+    /// [`TapTileFactory::session_notifier`] and take a full fresh gate
+    /// on the owner. A second call is a no-op (the first notifier, with
+    /// its coalesced state, stays wired).
+    #[must_use]
+    pub fn with_session_notifications(mut self) -> Self {
+        if self.session_notifier.is_none() {
+            self.session_notifier = Some(TapSessionNotifier::new(self.wake.clone()));
+        }
+        self
+    }
+
+    /// Cloneable notifier for the subscribing observer callbacks, or
+    /// `None` when [`TapTileFactory::with_session_notifications`] was
+    /// never called. The tile controller grabs this once after building
+    /// the factory (before `Runtime::start`), seeds it once with its
+    /// shared state's current hint (`publish(state.session_hint())`),
+    /// and after each taken host-gate turn on its own state publishes
+    /// that state's then-current combined hint the same way — one
+    /// authoritative publish per turn, never a per-kind replay.
+    #[must_use]
+    pub fn session_notifier(&self) -> Option<TapSessionNotifier> {
+        self.session_notifier.clone()
+    }
+
+    /// Signal `wake` (the tile main-loop wake) immediately AFTER the
+    /// owner records a terminal refusal in the factory's refusal slot,
+    /// so the tile loop observes it on its next wake instead of a
+    /// later periodic scan (slot first, signal second — the refusal is
+    /// sticky truth by the time the poke lands). Without this builder
+    /// the refusal surfaces only on the tile's own turns, as before.
+    #[must_use]
+    pub fn with_refusal_wake(mut self, wake: MainWakeSignal) -> Self {
+        self.refusal_wake = Some(wake);
+        self
     }
 
     /// Arm the tile drag-preview Escape watch: while `active` reads true,
@@ -774,6 +948,23 @@ impl InputSourceFactory for TapTileFactory {
         // Gate BEFORE the tap install: never intercept while locked, unknown,
         // Secure Input active, or frontmost unreadable.
         creation_gate()?;
+        // A seeded sticky inactive hint refuses creation outright — even
+        // when the authoritative dictionary read above still lags
+        // unlocked behind the lock notification — rather than installing
+        // a tap that would intercept until the owner's first turn. The
+        // hint level stays sticky in the shared state; an unlock publish
+        // supersedes it for any later creation attempt.
+        if self
+            .session_notifier
+            .as_ref()
+            .and_then(|notifier| notifier.session_hint())
+            == Some(SessionHint::Inactive)
+        {
+            return Err(
+                "refusing input source: session inactive hint (lock precedes dictionary)"
+                    .to_owned(),
+            );
+        }
         // Install the owner runloop wake before the tap can deliver: the
         // shared signal already exists (the factory retained it), and a
         // stop published before this point is still caught by the sticky
@@ -822,6 +1013,10 @@ impl InputSourceFactory for TapTileFactory {
             admission: Arc::clone(&self.admission),
             topology: self.topology.clone(),
             next_fallback: Instant::now() + HOST_EVENT_FALLBACK,
+            session_notifier: self.session_notifier.clone(),
+            refusal_wake: self.refusal_wake.clone(),
+            gate_reason: None,
+            gate_recheck: false,
             gate_since: None,
             was_ineligible: false,
             drag_escape: self.drag_escape.clone(),
@@ -862,9 +1057,25 @@ struct TapTileSource {
     scope: TileScope,
     admission: Arc<AdmissionCache>,
     topology: Option<Arc<TopologyContextStore>>,
-    /// Next coalesced host fallback check (see [`HOST_EVENT_FALLBACK`]).
-    /// Fixed-rate: real events neither reset nor shorten it.
+    /// Next periodic tap-health turn (see [`HOST_EVENT_FALLBACK`]).
+    /// Fixed-rate: real events and session notifications neither reset
+    /// nor shorten it; only a periodic turn re-arms it.
     next_fallback: Instant,
+    /// Subscribed session source, when the factory opted in (`None` =
+    /// full 1 s fallback, the diagnostic behavior).
+    session_notifier: Option<TapSessionNotifier>,
+    /// Main-loop wake signalled after `note_refusal` records a
+    /// terminal refusal (cloned from the factory; `None` = no poke).
+    refusal_wake: Option<MainWakeSignal>,
+    /// Reason of the current global release (the releasing gate's static
+    /// token) while `was_ineligible` holds; decides, with
+    /// `gate_recheck`, whether a subscribed release keeps a periodic
+    /// deadline (the released branch in `next`).
+    gate_reason: Option<&'static str>,
+    /// True while the last taken notification's positive held hint and
+    /// the full fresh gate disagreed (lagging dictionary): a bounded
+    /// periodic recheck runs until they agree.
+    gate_recheck: bool,
     /// Start of the current global-release interval (`gated_ms` accrual).
     gate_since: Option<Instant>,
     /// True while the last loop observed the global release gate (lock
@@ -1082,27 +1293,91 @@ impl TapTileSource {
 
     /// Enter a global-release interval: release interception, start the
     /// `gated_ms` accrual once, and remember to install a fresh guard when
-    /// the ordinary unlocked state returns.
-    fn release_for_gate(&mut self) {
+    /// the ordinary unlocked state returns. `reason` is the releasing
+    /// gate's static token (it later decides whether a subscribed
+    /// release keeps a periodic deadline).
+    fn release_for_gate(&mut self, reason: &'static str) {
         self.tap.set_enabled(false);
         self.gate_since.get_or_insert_with(Instant::now);
+        self.gate_reason = Some(reason);
         self.was_ineligible = true;
     }
 
     /// Finish the global-release interval and accrue its real elapsed
-    /// duration (no timed-slice approximation).
+    /// duration (no timed-slice approximation). Clearing
+    /// `was_ineligible` here is what actually returns the loop to held
+    /// servicing after the fresh guard installs; without it every
+    /// return would re-enter the released branch on the next turn.
     fn finish_gate_interval(&mut self) {
         if let Some(since) = self.gate_since.take() {
             let elapsed = since.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             self.gated_ms.fetch_add(elapsed, Ordering::SeqCst);
         }
+        self.was_ineligible = false;
+        self.gate_reason = None;
+        self.gate_recheck = false;
+    }
+
+    /// Finish the release interval and install the fresh guard for the
+    /// return to held — the single return dispatch shared by the
+    /// notification turn and the released periodic turn. A recreation
+    /// refusal is already recorded truthfully by
+    /// `recreate_on_return_to_held`; this only publishes the final
+    /// counters, logs the static line, and reports failure so the
+    /// caller ends the source fail-closed.
+    fn return_to_held(&mut self) -> bool {
+        self.finish_gate_interval();
+        if let Err(_reason) = self.recreate_on_return_to_held() {
+            self.publish_report();
+            eprintln!("tiler-macos tile-tap: scope-return re-arm refused; ending truthfully");
+            return false;
+        }
+        true
+    }
+
+    /// Apply one taken session turn (owner thread only; subscribed
+    /// runs only): the [`SessionHint::Inactive`] shortcut releases
+    /// immediately without trusting a lagging dictionary; every other
+    /// turn takes a full fresh gate through the one
+    /// [`session_release_action`] seam. The periodic deadline is never
+    /// touched here, so events cannot postpone it. Returns false when
+    /// the return recreation refused (the caller ends fail-closed).
+    fn apply_session_turn(&mut self) -> bool {
+        let hint = self
+            .session_notifier
+            .as_ref()
+            .and_then(|notifier| notifier.session_hint());
+        // An inactive hint needs no gate read to release; the seam
+        // treats the absent gate as its release shortcut.
+        let gate = if hint == Some(SessionHint::Inactive) {
+            None
+        } else {
+            live_gate()
+        };
+        match session_release_action(hint, gate, self.was_ineligible) {
+            SessionReleaseAction::Release { recheck } => {
+                self.gate_recheck = recheck;
+                // Release branches always carry their reason (the
+                // inactive shortcut names the lock it positively saw).
+                self.release_for_gate(gate.unwrap_or("session-locked"));
+                true
+            }
+            SessionReleaseAction::ReturnToHeld => self.return_to_held(),
+            SessionReleaseAction::StayHeld => true,
+        }
     }
 
     fn note_refusal(&self, reason: String) {
+        // Slot FIRST, signal SECOND: by the time the main wake lands,
+        // the sticky refusal is already readable on the tile loop's
+        // turn (never periodic-bound).
         *self
             .refusal
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(reason);
+        if let Some(wake) = &self.refusal_wake {
+            wake.signal();
+        }
     }
 
     /// Count one consumed-then-refused KeyDown hit with bounded logging:
@@ -1325,23 +1600,56 @@ impl InputSource for TapTileSource {
                 self.publish_direct_enabled();
                 self.holding_direct = false;
             }
+            // Subscribed session turns (event-driven; taken before any
+            // park decision, sticky through coalescing): a publication
+            // landing before this turn — including one that arrived while
+            // the fixture hold above looped — is applied here through
+            // the one seam. The periodic deadline below is untouched, so
+            // events cannot postpone it.
+            if self
+                .session_notifier
+                .as_ref()
+                .is_some_and(|notifier| notifier.take_turn())
+                && !self.apply_session_turn()
+            {
+                return None;
+            }
             // Global release interval (lock screen, Secure Input, unknown
             // session): interception stays released and nothing forwards
-            // until the coalesced fallback observes the ordinary unlocked
-            // state and a fresh guard installs. The release itself was
-            // entered through a notification or the same fallback.
+            // until the ordinary unlocked state returns and a fresh guard
+            // installs. One branch for both subscription shapes: the
+            // periodic return check (full fresh gate, shared
+            // `return_to_held` dispatch) runs when no notification is
+            // guaranteed to announce the return — always when
+            // unsubscribed (the diagnostic full fallback), and when
+            // subscribed only for Secure Input / unknown-session
+            // releases (Secure Input has no session notification; an
+            // unknown verdict may clear silently) or a hint/gate
+            // disagreement still settling. A stable subscribed lock
+            // parks with no deadline, exactly as quiet unlocked adds
+            // none; its unlock notification returns through the seam
+            // above.
             if self.was_ineligible {
-                if Instant::now() >= self.next_fallback {
-                    self.next_fallback = Instant::now() + HOST_EVENT_FALLBACK;
-                    if live_gate().is_none() {
-                        self.finish_gate_interval();
-                        if let Err(_reason) = self.recreate_on_return_to_held() {
-                            return None;
+                let periodic = self.session_notifier.is_none()
+                    || self.gate_recheck
+                    || matches!(
+                        self.gate_reason,
+                        Some("secure-input-active" | "session-unknown")
+                    );
+                let now = Instant::now();
+                if periodic && now >= self.next_fallback {
+                    self.next_fallback = now + HOST_EVENT_FALLBACK;
+                    match live_gate() {
+                        None => {
+                            if !self.return_to_held() {
+                                return None;
+                            }
                         }
-                        continue;
+                        Some(reason) => self.gate_reason = Some(reason),
                     }
+                    continue;
                 }
-                let _ = self.wake.park(seen, Some(self.next_fallback));
+                let _ = self.wake.park(seen, periodic.then_some(self.next_fallback));
                 continue;
             }
             // Notification-driven disable (immediate fast path): the tap
@@ -1352,6 +1660,17 @@ impl InputSource for TapTileSource {
             match self.tap.take_disable() {
                 TapPump::Held => {}
                 TapPump::TimeoutRecovered => {
+                    // Subscribed runs never stay enabled under a gate the
+                    // re-enable raced: the full fresh gate runs before
+                    // this turn counts as recovered, and a gated turn
+                    // releases instead (the fresh-guard return installs
+                    // later, gated again).
+                    if self.session_notifier.is_some()
+                        && let Some(reason) = live_gate()
+                    {
+                        self.release_for_gate(reason);
+                        continue;
+                    }
                     // Same-tap re-enable verified by the disable reader
                     // (counted in the report). Static tokens and counts
                     // only.
@@ -1375,6 +1694,16 @@ impl InputSource for TapTileSource {
                         DisableAction::ReenableSameTap | DisableAction::RefuseUserDisabled => {
                             unreachable!("timeout recovery never re-enables twice or refuses")
                         }
+                    }
+                    // Subscribed runs take the full fresh gate before
+                    // ANY rearm: gated turns release and defer the fresh
+                    // install to the gated return, never enabling under
+                    // a lock the notification may have raced.
+                    if self.session_notifier.is_some()
+                        && let Some(reason) = live_gate()
+                    {
+                        self.release_for_gate(reason);
+                        continue;
                     }
                     if let Err(reason) = self
                         .install_fresh_scoped()
@@ -1415,8 +1744,8 @@ impl InputSource for TapTileSource {
                             unreachable!("user-input notification recovers via same-tap re-enable")
                         }
                     }
-                    if live_gate().is_some() {
-                        self.release_for_gate();
+                    if let Some(reason) = live_gate() {
+                        self.release_for_gate(reason);
                         continue;
                     }
                     if let Err(reason) = self.recover_disabled("user-input", false) {
@@ -1430,17 +1759,32 @@ impl InputSource for TapTileSource {
                     continue;
                 }
             }
-            // One coalesced fallback check per HOST_EVENT_FALLBACK turn, and
-            // only for host state that delivers no runloop source: session /
-            // lock / Secure Input transitions and a silent CGEventTap
-            // disable (no notification means no tap event can ever arrive
-            // to notice it). Real input and notifications returned above
-            // without moving this deadline, so this is not a poll cadence.
+            // One periodic turn per HOST_EVENT_FALLBACK interval, and only
+            // for host state that delivers no runloop source. Subscribed
+            // runs read tap health only here (Secure Input plus the
+            // enabled readback, full fresh gate before any recovery);
+            // unsubscribed runs retain the full session fallback. Real
+            // input, disable notifications, and session notifications
+            // returned above without moving this deadline, so this is not
+            // a poll cadence and events cannot postpone it.
             let now = Instant::now();
             if now >= self.next_fallback {
                 self.next_fallback = now + HOST_EVENT_FALLBACK;
-                if let Some(_reason) = live_gate() {
-                    self.release_for_gate();
+                let secure_active = crate::ffi::secure_input_known() == Some(true);
+                let direct_enabled = self.tap.is_tap_direct_enabled();
+                self.direct_enabled
+                    .store(u64::from(direct_enabled), Ordering::SeqCst);
+                // The one difference between subscription shapes on this
+                // turn: the quiet subscribed path (Secure clear, tap
+                // enabled) omits the session/frontmost reads entirely.
+                // Every other turn — unsubscribed always, subscribed
+                // whenever Secure Input is active or the enabled
+                // readback disagrees — takes the full fresh gate below
+                // before any release, recovery, or rearm.
+                let quiet_subscribed =
+                    self.session_notifier.is_some() && !secure_active && direct_enabled;
+                if !quiet_subscribed && let Some(reason) = live_gate() {
+                    self.release_for_gate(reason);
                     continue;
                 }
                 // Silent-disable recovery: one actual enabled readback per
@@ -1452,9 +1796,6 @@ impl InputSource for TapTileSource {
                     self.direct_hold.load(Ordering::SeqCst),
                     self.holding_direct,
                 );
-                let direct_enabled = self.tap.is_tap_direct_enabled();
-                self.direct_enabled
-                    .store(u64::from(direct_enabled), Ordering::SeqCst);
                 match unnotified_disable_action(direct_enabled, held) {
                     None => {}
                     Some(DisableAction::ReenableSameTap) => {
@@ -1497,13 +1838,14 @@ impl InputSource for TapTileSource {
                     let snapshot = (owned_down && !self.admission.is_unrestricted())
                         .then(|| attest_live(&self.scope, self.topology.as_ref()));
                     if let Some(snapshot) = &snapshot
-                        && crate::input_eligibility::receipt_gate(snapshot).is_some()
+                        && let Some(reason) = crate::input_eligibility::receipt_gate(snapshot)
                     {
                         // A grant from before the global-release
                         // transition never authorizes this hit: release
                         // interception, count the consumed edge as
-                        // ignored, and recreate on the fallback return.
-                        self.release_for_gate();
+                        // ignored, and recreate on the gated return
+                        // (notification or bounded recheck).
+                        self.release_for_gate(reason);
                         self.gated_edges.fetch_add(1, Ordering::SeqCst);
                         continue;
                     }
@@ -1543,9 +1885,10 @@ impl InputSource for TapTileSource {
                 }
             }
             self.publish_report();
-            // One park with one deadline: the coalesced fallback. Native
-            // input, disable notifications, fixture directives, and stop
-            // all return it immediately; sticky flags remain the truth.
+            // One park with one deadline: the periodic tap health turn.
+            // Native input, disable notifications, session notifications,
+            // fixture directives, and stop all return it immediately;
+            // sticky flags remain the truth.
             let _ = self.wake.park(seen, Some(self.next_fallback));
         }
     }

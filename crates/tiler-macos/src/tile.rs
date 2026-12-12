@@ -628,14 +628,15 @@ impl TileOutcome {
     }
 }
 
-/// Heartbeat stride in main-loop cadences (250 ms each): verbose every
-/// ~10 s, trace every ~2 s. `None` disables the heartbeat (normal).
+/// Heartbeat interval: verbose every 10 s, trace every 2 s. `None`
+/// disables the heartbeat (normal). Time-based (not a body stride):
+/// bodies no longer run at a fixed cadence.
 #[must_use]
-pub const fn heartbeat_stride(log: TileLogLevel) -> Option<u64> {
+pub const fn heartbeat_interval(log: TileLogLevel) -> Option<std::time::Duration> {
     match log {
         TileLogLevel::Normal => None,
-        TileLogLevel::Verbose => Some(40),
-        TileLogLevel::Trace => Some(8),
+        TileLogLevel::Verbose => Some(std::time::Duration::from_secs(10)),
+        TileLogLevel::Trace => Some(std::time::Duration::from_secs(2)),
     }
 }
 
@@ -853,8 +854,28 @@ mod native {
     use crate::runtime_backend::InputSourceFactory;
     use crate::topology::{TopologyPoll, TopologySnapshot, build_snapshot};
 
-    /// Main-thread cadence for discovery/topology/evidence/lock polling.
-    const CADENCE: Duration = Duration::from_millis(250);
+    /// Main controller recovery backstop for Secure Input, delayed
+    /// topology/creation receipts, border publication and indicator
+    /// toggles. Input refusal and exact-run stop have their own wakes.
+    const PERIODIC: Duration = Duration::from_secs(1);
+    /// Gate-held backstop: a held iteration parks event-driven on the
+    /// wake (session/foreground notifications return it immediately via
+    /// the mark-before-signal generation protocol) and rechecks at most
+    /// this late, covering a missed notification or a lagging session
+    /// dictionary.
+    const HELD_BACKSTOP: Duration = Duration::from_secs(1);
+    /// Discovery backstop: pending launch/terminate notifications run a
+    /// pass on the event; this bounds a missed notification at 5 s.
+    const DISCOVERY_BACKSTOP: Duration = Duration::from_secs(5);
+    /// Bounded discovery retry spacing (a refused launch grant retries
+    /// quickly, a bounded number of times, then waits for the backstop).
+    const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+    /// Maximum refused-launch retries per discovery pass chain.
+    const DISCOVERY_MAX_RETRIES: u32 = 4;
+    /// Display-refresh recheck: one bounded second delivery for displays
+    /// still joining at the AppKit trailing edge (the former 250 ms
+    /// cadence role inside [`DisplayRefresh`]).
+    const DISPLAY_RECHECK: Duration = Duration::from_millis(250);
     /// Bounded shutdown independent of blocked AX (joins proven exits only;
     /// the rest retain for reap instead of hanging the exit).
     const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
@@ -920,14 +941,14 @@ mod native {
     /// Idle wait for gate-held iterations (locked/unknown session,
     /// loginwindow foreground, unreadable foreground): park in the host
     /// runloop until a publisher signals past the top-of-loop `seen` or
-    /// one cadence elapses, then recheck the gate. `seen` is carried from
-    /// the loop top (before the sticky takes): a publisher landing between
-    /// the takes and this park advances past `seen`, so the park returns
-    /// immediately instead of swallowing a known signal until the
-    /// backstop. Never resnapshots here. The deadline is the existing
-    /// idle backstop, never a new timer.
+    /// the held backstop elapses, then recheck the gate. `seen` is carried
+    /// from the loop top (before the sticky takes): a publisher landing
+    /// between the takes and this park advances past `seen`, so the park
+    /// returns immediately instead of swallowing a known signal until the
+    /// backstop — a session notification marks sticky state before
+    /// signalling, so it returns here at once. Never resnapshots here.
     fn park_held(wake: &crate::ffi::MainRunloopWake, seen: u64) {
-        wake.park_until(seen, Instant::now() + CADENCE);
+        wake.park_until(seen, Instant::now() + HELD_BACKSTOP);
     }
 
     /// Event-driven shutdown wait: service application events, then park in
@@ -1071,22 +1092,13 @@ mod native {
         }
     }
 
-    /// Stop file for this exact run: `<run_dir>/stop-requested`. Shared by
-    /// the main-loop poll and the indicator's in-tracking menu poll, so the
-    /// two can never disagree about which file ends the run; `None` and
-    /// empty run dirs never stop this way.
+    /// Stop file for this exact run: shared by the watchdog, the startup
+    /// check and the indicator's in-tracking menu check.
     fn run_stop_file(run_dir: &Option<String>) -> Option<std::path::PathBuf> {
         run_dir
             .as_deref()
             .filter(|dir| !dir.is_empty())
             .map(|dir| std::path::Path::new(dir).join("stop-requested"))
-    }
-
-    /// True when the launcher published a stop for this exact run: the
-    /// [`run_stop_file`] exists. Std-only polling (one stat per main-loop
-    /// cadence).
-    fn stop_requested(run_dir: &Option<String>) -> bool {
-        run_stop_file(run_dir).is_some_and(|file| file.exists())
     }
 
     /// Owned production border carrier on the tile main thread: created on
@@ -1366,6 +1378,12 @@ mod native {
         toggle_rx:
             Option<std::sync::mpsc::Receiver<crate::workspace_indicator::IndicatorToggleClick>>,
         handle: Option<crate::ffi::WorkspaceIndicator>,
+        /// Clicks already moved off the channel by the loop-top poll
+        /// ([`Self::poll_pending_clicks`]): the poll is the wake truth
+        /// (it runs the body on the event), this stash is what the
+        /// drain consumes first. A body that cannot drain yet (no fresh
+        /// row) leaves the stash intact for the next body.
+        pending_clicks: std::collections::VecDeque<crate::workspace_indicator::IndicatorClick>,
         /// Exact-run stop file ([`run_stop_file`]) bound into every handle
         /// this guard creates: the presentation path arms a common-mode
         /// poll for it, so a stop requested while the mirror menu tracks
@@ -1479,6 +1497,7 @@ mod native {
                 toggle_tx,
                 toggle_rx,
                 handle: None,
+                pending_clicks: std::collections::VecDeque::new(),
                 stop_file: None,
                 icons: std::collections::HashMap::new(),
                 controller,
@@ -1542,6 +1561,7 @@ mod native {
         /// Input, and stale-topology paths refuse narrowly instead of
         /// switching under an unsafe context).
         fn discard_clicks(&mut self) {
+            self.pending_clicks.clear();
             if let Some(rx) = self.rx.as_ref() {
                 while rx.try_recv().is_ok() {}
             }
@@ -2095,6 +2115,21 @@ mod native {
             );
         }
 
+        /// Loop-top click poll: move every queued click off the channel
+        /// into the guard stash and report whether any arrived, so the
+        /// main loop wakes the body on the event instead of a periodic
+        /// tick. Nothing dispatches here — the stash is drained (fenced
+        /// fresh) by [`Self::drain_clicks`] in the body it woke.
+        fn poll_pending_clicks(&mut self) -> bool {
+            let before = self.pending_clicks.len();
+            if let Some(rx) = self.rx.as_ref() {
+                while let Ok(click) = rx.try_recv() {
+                    self.pending_clicks.push_back(click);
+                }
+            }
+            self.pending_clicks.len() != before
+        }
+
         /// Drain queued click bindings. Core-order rows resolve through the
         /// driver's generation-scoped side-table (the rendered rows carry
         /// the immutable core output/id/binding/designation): the click
@@ -2138,7 +2173,14 @@ mod native {
                 return;
             }
             let current_generation = self.controller.driver().generation();
+            // Stash first (the loop-top poll moved these off the channel
+            // to wake this body), then anything that landed since.
+            let mut clicks: Vec<crate::workspace_indicator::IndicatorClick> =
+                self.pending_clicks.drain(..).collect();
             while let Ok(click) = rx.try_recv() {
+                clicks.push(click);
+            }
+            for click in clicks {
                 let position = click.position;
                 let kind = click.kind.as_str();
                 let rendered = self.controller.driver().last().and_then(|projection| {
@@ -2591,29 +2633,125 @@ mod native {
             // SLS may still report the rehomed order at the AppKit edge
             // before all returning displays have joined. Allow one normal
             // cadence interval for that second delivery, never poll for it.
-            self.next = std::mem::take(&mut self.recheck).then(|| now + CADENCE);
+            self.next = std::mem::take(&mut self.recheck).then(|| now + DISPLAY_RECHECK);
             true
         }
     }
 
-    /// Main-thread cadence gate over explicit inputs (pure, testable): the
-    /// 250 ms cadence stays the idle backstop, but a pending display/Space
-    /// notification, a staged effect completion, or a published engine claim
-    /// (each stashed before the gate, so the flag take never loses it)
-    /// runs the cadence body early - topology, the send/select completion
-    /// polls, and the claim drain settle on the event instead of the next
-    /// cadence. The early run resets the cadence clock, so idle polling
-    /// never permanently quickens.
+    /// Absolute periodic deadline: fires once per [`PERIODIC`] from its
+    /// scheduled instant. Event-driven bodies never reset it (only a
+    /// periodic firing advances it, by whole periods from the scheduled
+    /// deadline, so a long stall coalesces into one firing), which is
+    /// what event-first scheduling buys: bursts of topology/claim/settle
+    /// work cannot starve the periodic recovery checks behind a perpetually-reset
+    /// clock.
+    #[derive(Debug, Clone, Copy)]
+    struct PeriodicSchedule {
+        next: Instant,
+    }
+
+    impl PeriodicSchedule {
+        fn new(now: Instant) -> Self {
+            Self { next: now }
+        }
+
+        fn due(&self, now: Instant) -> bool {
+            now >= self.next
+        }
+
+        fn deadline(&self) -> Instant {
+            self.next
+        }
+
+        /// Advance past `now` by whole periods from the scheduled
+        /// deadline (missed periods coalesce into this one firing).
+        fn fire(&mut self, now: Instant) {
+            if now < self.next {
+                return;
+            }
+            let missed = u32::try_from((now - self.next).as_millis() / PERIODIC.as_millis())
+                .unwrap_or(u32::MAX);
+            self.next += PERIODIC * missed.saturating_add(1);
+        }
+    }
+
+    /// Discovery deadline: launch/terminate notifications run a pass on
+    /// the event; [`DISCOVERY_BACKSTOP`] bounds a missed notification; a
+    /// refused launch grant retries promptly at
+    /// [`DISCOVERY_RETRY_INTERVAL`], bounded by [`DISCOVERY_MAX_RETRIES`]
+    /// per chain (an event or backstop pass re-arms the retry budget).
+    #[derive(Debug, Clone, Copy)]
+    struct DiscoverySchedule {
+        next: Instant,
+        retries_left: u32,
+        retry_pending: bool,
+    }
+
+    impl DiscoverySchedule {
+        fn new(now: Instant) -> Self {
+            Self {
+                next: now,
+                retries_left: DISCOVERY_MAX_RETRIES,
+                retry_pending: false,
+            }
+        }
+
+        fn due(&self, now: Instant) -> bool {
+            now >= self.next
+        }
+
+        fn deadline(&self) -> Instant {
+            self.next
+        }
+
+        /// Whether the due pass is a retry of a refused chain (its
+        /// budget carries over instead of resetting).
+        fn via_retry(&self) -> bool {
+            self.retry_pending
+        }
+
+        /// Begin a pass: the next deadline is the backstop from now,
+        /// unless the pass refuses (see [`Self::note_refused`]). A
+        /// non-retry pass re-arms the full retry budget.
+        fn begin_pass(&mut self, now: Instant, via_retry: bool) {
+            if !via_retry {
+                self.retries_left = DISCOVERY_MAX_RETRIES;
+            }
+            self.retry_pending = false;
+            self.next = now + DISCOVERY_BACKSTOP;
+        }
+
+        /// Record a refused launch in the pass that just ran: schedule
+        /// the bounded retry (budget permitting); exhaustion waits for
+        /// the backstop/event deadline set by `begin_pass`.
+        fn note_refused(&mut self, now: Instant) {
+            if self.retries_left > 0 {
+                self.retries_left -= 1;
+                self.retry_pending = true;
+                self.next = now + DISCOVERY_RETRY_INTERVAL;
+            }
+        }
+    }
+
+    /// Main-loop body gate over explicit inputs (pure, testable): the
+    /// absolute [`PERIODIC`] deadline is the idle backstop, but a pending
+    /// display/Space notification, a staged effect completion, a
+    /// published engine claim, a session/foreground notification turn, a
+    /// discovery wake, or a polled indicator click (each stashed before
+    /// the gate, so a take never loses it) runs the body early —
+    /// topology, the send/select completion polls, and the claim drain
+    /// settle on the event instead of the next periodic tick. An early
+    /// event run never moves the periodic deadline.
     ///
-    /// Scheduling truth: the settle/claim flags are plain takes checked
-    /// every iteration, and the idle park behind this gate is an immediate
-    /// host runloop wake (self-pipe source: the publisher's poke returns
-    /// the park on the event, while native sources keep servicing). No
-    /// pump quantum stands between an event and its reconcile — a claim
-    /// stored, a completion staged, or a notification delivered wakes the
-    /// park directly.
-    fn cadence_due(elapsed: Duration, event_pending: bool) -> bool {
-        elapsed >= CADENCE || event_pending
+    /// Scheduling truth: the settle/claim/notification flags are plain
+    /// takes checked every iteration, and the idle park behind this gate
+    /// is an immediate host runloop wake (self-pipe source: the
+    /// publisher's poke returns the park on the event, while native
+    /// sources keep servicing). No pump quantum stands between an event
+    /// and its reconcile — a claim stored, a completion staged, or a
+    /// notification delivered wakes the park directly.
+    fn body_due(periodic_due: bool, event_pending: bool) -> bool {
+        periodic_due || event_pending
     }
 
     /// Whether a terminal effect settlement requests one whole-owner
@@ -2810,9 +2948,28 @@ mod native {
 
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| (2, "tile must run on the main thread".to_owned()))?;
-        // Lock pre-check: the actual session verdict first (never act without
-        // a readable unlocked desktop), then the loginwindow heuristic.
-        match crate::ffi::session_state().lock {
+        // Host event-driven main wake + controller-notification guard,
+        // installed BEFORE the first session read: subscription precedes
+        // the lock pre-check below, so a lock landing between subscribe
+        // and read is retained in the sticky hint and fails admission
+        // closed even while the session dictionary still lags. The wake
+        // (self-pipe runloop source) stays the transport; the sticky
+        // notification state is the truth. Both live until the end of
+        // this function — owners join and the runtime shuts down before
+        // they drop, so no signal races teardown.
+        let main_wake = crate::ffi::MainRunloopWake::install()
+            .map_err(|reason| (1, format!("main wake refused: {reason}")))?;
+        let wake_signal = main_wake.signal_handle();
+        let (_controller_guard, controller_state) =
+            crate::ffi::install_controller_notification_guard(&wake_signal)
+                .map_err(|reason| (1, format!("controller guard refused: {reason}")))?;
+        // Lock pre-check: the sticky hint tightens the actual session
+        // verdict (never act without a readable unlocked desktop), then
+        // the loginwindow heuristic.
+        match crate::controller_notifications::session_admission(
+            crate::ffi::session_state().lock,
+            controller_state.session_hint(),
+        ) {
             crate::ffi::SessionLock::Unlocked => {}
             crate::ffi::SessionLock::Locked => {
                 let mut outcome = TileOutcome::refused(&request, "locked at start".to_owned());
@@ -2968,7 +3125,9 @@ mod native {
                     .map(|f| {
                         let wired = f
                             .with_scope(selection.clone())
-                            .with_topology_store(Arc::clone(&topology_store));
+                            .with_topology_store(Arc::clone(&topology_store))
+                            .with_session_notifications()
+                            .with_refusal_wake(wake_signal.clone());
                         match &drag_escape_tx {
                             Some(tx) => wired.with_drag_escape_watch(
                                 Arc::clone(&drag_escape_armed),
@@ -2986,6 +3145,10 @@ mod native {
         let input_factory: Arc<dyn InputSourceFactory> = match &input {
             InputGuard::Tap(factory) => Arc::clone(factory) as Arc<dyn InputSourceFactory>,
             InputGuard::Off(factory) => Arc::clone(factory) as Arc<dyn InputSourceFactory>,
+        };
+        let tap_session = match &input {
+            InputGuard::Tap(factory) => factory.session_notifier(),
+            InputGuard::Off(_) => None,
         };
         // Development-only fixture gate (adapter boundary, default
         // disabled): validated before the runtime starts, never by a later
@@ -3033,42 +3196,35 @@ mod native {
             ..RuntimeConfig::default()
         };
         config.validate().map_err(|reason| (2, reason))?;
-        // Hard lifetime for BOUNDED runs, armed BEFORE any runtime/input
-        // effect: finite startup plus soft run lifetime plus bounded
-        // teardown plus finite grace, then a dirty forced exit. `Drop`
-        // disarms as a backstop so early errors never leave a delayed
-        // forced exit behind. Unbounded product runs (unscoped `--seconds
-        // 0`) arm no watchdog: owner exit or exact-PID stop ends them.
+        // Arm before any runtime/input effects. Bounded runs keep their
+        // absolute hard lifetime; unbounded runs only get a hard deadline
+        // after the owned stop request. Both wake the main loop on stop.
         let unbounded = request.is_unbounded();
-        let mut watchdog = if unbounded {
-            None
-        } else {
+        let lifetime = (!unbounded).then(|| {
+            watchdog_limit(
+                config.startup_ready_timeout,
+                request.seconds,
+                SHUTDOWN_BOUND,
+                WATCHDOG_GRACE,
+            )
+        });
+        let stop_file = run_stop_file(&request.run_dir);
+        let mut watchdog = if let Some(stop_file) = stop_file {
+            let wake = wake_signal.clone();
             Some(
-                Watchdog::arm(watchdog_limit(
-                    config.startup_ready_timeout,
-                    request.seconds,
-                    SHUTDOWN_BOUND,
-                    WATCHDOG_GRACE,
-                ))
+                Watchdog::arm_with_stop(
+                    lifetime,
+                    Some(stop_file),
+                    unbounded.then(|| stop_limit(SHUTDOWN_BOUND, STOP_WATCHDOG_GRACE)),
+                    Some(Arc::new(move || wake.signal())),
+                )
                 .map_err(|reason| (1, reason))?,
             )
-        };
-        // Observe stop independently from startup and all main-thread native
-        // reads; a wedged controller must not postpone the stop deadline.
-        let mut stop_watchdog = if unbounded {
-            request
-                .run_dir
-                .as_ref()
-                .map(|dir| {
-                    Watchdog::arm_on_stop(
-                        std::path::Path::new(dir).join("stop-requested"),
-                        stop_limit(SHUTDOWN_BOUND, STOP_WATCHDOG_GRACE),
-                    )
-                })
+        } else {
+            lifetime
+                .map(Watchdog::arm)
                 .transpose()
                 .map_err(|reason| (1, reason))?
-        } else {
-            None
         };
         // Started marker for the fixture harness: exact tiler PID plus a
         // per-run ID on stdout BEFORE any runtime/input effect, so an
@@ -3113,7 +3269,7 @@ mod native {
         // A stop published before startup still stops exactly this run
         // (before any input/AX effect): no runtime starts, the stopped
         // outcome publishes like any other terminal state.
-        if stop_requested(&request.run_dir) {
+        if watchdog.as_ref().is_some_and(Watchdog::stop_requested) {
             let mut outcome = TileOutcome::refused(&request, "stop requested".to_owned());
             outcome.outcome = "stopped".to_owned();
             outcome.shutdown_outcome = "not-started".to_owned();
@@ -3139,6 +3295,9 @@ mod native {
             })
             .map_err(|reason| (2, reason))?,
         );
+        if let Some(tap_session) = &tap_session {
+            tap_session.publish(controller_state.session_hint());
+        }
         let handle = Runtime::start(config, ax_factory, input_factory).map_err(|failure| {
             (
                 1,
@@ -3149,17 +3308,13 @@ mod native {
                 .unwrap_or_default(),
             )
         })?;
-        // Host event-driven main wake (self-pipe runloop source, installed
-        // on this main thread): engine claim stores, effect-owner terminal
-        // finishes, owner exits, and the display/Space observer below poke
-        // it, so the main park returns on the event instead of a tick. The
-        // sticky flags stay the work truth; the wake (plus its generation)
-        // only shortens the wait. Lives until the end of this function —
-        // owners join and the runtime shuts down before it drops, so no
-        // signal races teardown.
-        let main_wake = crate::ffi::MainRunloopWake::install()
-            .map_err(|reason| (1, format!("main wake refused: {reason}")))?;
-        let wake_signal = main_wake.signal_handle();
+        // Host event-driven main wake (installed at the top of `run`,
+        // before the first session read): engine claim stores,
+        // effect-owner terminal finishes, owner exits, the
+        // display/Space observer below, and every controller
+        // notification poke it, so the main park returns on the event
+        // instead of a tick. The sticky flags stay the work truth; the
+        // wake (plus its generation) only shortens the wait.
         handle.publish_main_wake(wake_signal.clone());
         // Display/Space-change observer (events trigger resnapshot;
         // the wake poke above returns a parked main thread immediately —
@@ -3273,10 +3428,17 @@ mod native {
         } else {
             Some(Instant::now() + Duration::from_secs(request.seconds))
         };
-        let mut cadence_count = 0u64;
-        let mut last_cadence = Instant::now()
-            .checked_sub(CADENCE)
-            .unwrap_or_else(Instant::now);
+        // Absolute periodic deadline + discovery deadline (see the
+        // schedule types): event bodies never reset the periodic clock.
+        let mut periodic = PeriodicSchedule::new(Instant::now());
+        let mut discovery_schedule = DiscoverySchedule::new(Instant::now());
+        // Discovery stays pending while a host gate prevents admission.
+        let mut discovery_pending = false;
+        // Indicator clicks polled off the channel at the loop top (the
+        // guard stash is the drain truth; this is only the wake hint,
+        // spent when a body runs).
+        let mut indicator_clicks_pending = false;
+        let mut last_heartbeat_at: Option<Instant> = None;
         // Stash active-Space notifications before the cadence gate. Screen
         // changes use independent trailing-edge and settlement deadlines.
         let mut display_pending = false;
@@ -3373,6 +3535,18 @@ mod native {
                 crate::ffi::pump_runloop_once(0);
             });
             let seen = wake_signal.generation();
+            // Both producers publish sticky state before signaling, so
+            // neither a session hold nor an idle park can delay shutdown.
+            if let InputGuard::Tap(factory) = &input
+                && let Some(reason) = factory.refusal()
+            {
+                early_refusal = Some(reason);
+                break;
+            }
+            if watchdog.as_ref().is_some_and(Watchdog::stop_observed) {
+                stopped = true;
+                break;
+            }
             // Space changes wake immediately; screen changes schedule a
             // bounded follow-up without delaying the Space-select wake.
             if display_flag.take_changed() {
@@ -3390,7 +3564,7 @@ mod native {
             // Two flag takes per iteration (the polls themselves clear the
             // flags when they take, so steady state stays quiet). The wake
             // poke behind each stage returns a parked main thread on the
-            // event (see `cadence_due`): settle-to-reconcile waits on the
+            // event (see `body_due`): settle-to-reconcile waits on the
             // signal, never a full cadence.
             let select_settled = select_controller.take_settled();
             let send_settled = send_controller.take_settled();
@@ -3406,20 +3580,44 @@ mod native {
             if handle.take_select_claim_pending() {
                 claim_pending = true;
             }
+            // Recheck admission on a host turn and send that same turn
+            // to the tap owner. Pass the current combined hold, not the
+            // orderless set of notification kinds in the coalesced turn.
+            let host_turn = controller_state.take_host_gate();
+            if host_turn && let Some(tap_session) = &tap_session {
+                tap_session.publish(controller_state.session_hint());
+            }
+            if controller_state.take_discovery() {
+                discovery_pending = true;
+            }
+            // Indicator clicks: poll the channel into the guard stash so
+            // a click wakes this body on the event (the stash stays the
+            // drain truth; the hint is spent when the body runs).
+            if indicator.poll_pending_clicks() {
+                indicator_clicks_pending = true;
+            }
             // Border-only fast path: a publisher publish/invalidation sets
             // the wakeup flag, and this re-runs ONLY the border join (no
             // topology, no tiling, no AX) - throttled so AX-frequency
             // publishes never spin the join. Idle runs never set the flag
             // (unchanged snapshots don't republish), so this costs two
             // atomic loads per iteration. The take happens only on a joining
-            // tick, so a throttled burst keeps its wakeup; the 250 ms
-            // cadence below stays the backstop (slow polls, heartbeats,
-            // stop file).
-            if border_fast_due(
-                request.border.enabled,
-                border_store.is_dirty(),
-                last_border_fast.elapsed(),
-            ) && border_store.take_dirty()
+            // tick, so a throttled burst keeps its wakeup; the periodic
+            // body below stays the backstop (slow polls, heartbeats,
+            // stop file). The sticky session hint skips this lane
+            // entirely: after a lock notification the session
+            // dictionary may still lag unlocked, and this lane precedes
+            // the admission gate — it must never join/drive from a
+            // stale unlocked read (the tick below re-derives after the
+            // fresh gate instead).
+            if controller_state.session_hint()
+                != Some(crate::controller_notifications::SessionHint::Inactive)
+                && border_fast_due(
+                    request.border.enabled,
+                    border_store.is_dirty(),
+                    last_border_fast.elapsed(),
+                )
+                && border_store.take_dirty()
             {
                 last_border_fast = Instant::now();
                 border_tick_once(
@@ -3433,28 +3631,43 @@ mod native {
                     &handle,
                 );
             }
-            if cadence_due(
-                last_cadence.elapsed(),
-                display_pending || display_refresh.due(now) || effects_pending || claim_pending,
+            let periodic_due = periodic.due(now);
+            if body_due(
+                periodic_due,
+                display_pending
+                    || display_refresh.due(now)
+                    || effects_pending
+                    || claim_pending
+                    || host_turn
+                    || discovery_pending
+                    || discovery_schedule.due(now)
+                    || indicator_clicks_pending,
             ) {
-                last_cadence = Instant::now();
+                if periodic_due {
+                    // Absolute clock: advance from the scheduled deadline,
+                    // never from this (possibly event-late) body.
+                    periodic.fire(now);
+                }
             } else {
                 // Idle: park in the host runloop until a publisher signals
-                // past `seen` or the cadence backstop elapses. The takes
+                // past `seen` or the nearest deadline elapses. The takes
                 // above already stashed the guard flag (in
                 // `display_pending`), the settle flags (in
-                // `effects_pending`), and the claim flag (in
-                // `claim_pending`), so an early run skipped here keeps all
-                // wakeups for the next iteration — nothing is lost by
-                // waiting. Native main-loop sources (display/Space
-                // notifications, app events) keep servicing while parked.
-                let cadence = last_cadence + CADENCE;
-                main_wake.park_until(
-                    seen,
-                    display_refresh
-                        .next
-                        .map_or(cadence, |next| cadence.min(next)),
-                );
+                // `effects_pending`), the claim flag (in
+                // `claim_pending`), the discovery turn, and the
+                // indicator hint, so nothing is lost by waiting. Native
+                // main-loop sources (display/Space notifications, app
+                // events, controller notifications) keep servicing while
+                // parked.
+                let mut park_deadline = periodic.deadline();
+                if let Some(next) = display_refresh.next {
+                    park_deadline = park_deadline.min(next);
+                }
+                park_deadline = park_deadline.min(discovery_schedule.deadline());
+                if let Some(limit) = deadline {
+                    park_deadline = park_deadline.min(limit);
+                }
+                main_wake.park_until(seen, park_deadline);
                 continue;
             }
             // Consume the stashed notification at the topology site below
@@ -3462,16 +3675,19 @@ mod native {
             // consuming): a concurrent flag set between the pre-gate take
             // and that poll joins via a second take, so no event is lost
             // either way.
-            cadence_count += 1;
+            // The guard's click stash survives skipped drains; only
+            // this hint is spent, so a held gate does not spin.
+            indicator_clicks_pending = false;
             // Foreground verbosity: lifecycle/recovery lines always stream;
             // verbose adds a counter heartbeat, trace shortens it and adds
             // input forward/ignore counters. Static tokens plus numbers
             // only - never titles, bundles, or paths. Heartbeats are
             // change-only: an idle run prints once, then stays quiet until
             // a counter moves.
-            if let Some(stride) = heartbeat_stride(request.log)
-                && cadence_count.is_multiple_of(stride)
+            if let Some(interval) = heartbeat_interval(request.log)
+                && last_heartbeat_at.is_none_or(|last| now.duration_since(last) >= interval)
             {
+                last_heartbeat_at = Some(now);
                 if request.log == TileLogLevel::Trace {
                     let diagnostics = handle.diagnostics();
                     let state = HeartbeatState {
@@ -3525,27 +3741,18 @@ mod native {
                 }
             }
 
-            // Input refusal (tap user-disable) ends the run truthfully:
-            // never a silent success.
-            if let InputGuard::Tap(factory) = &input
-                && let Some(reason) = factory.refusal()
-            {
-                early_refusal = Some(reason);
-                break;
-            }
-
-            // Exact-run stop: break out to the existing bounded shutdown
-            // below, which publishes the stopped terminal outcome.
-            if stop_requested(&request.run_dir) {
-                stopped = true;
-                break;
-            }
-
-            // Lock gate: the actual session verdict plus the loginwindow
-            // heuristic. A locked session stops effects (terminate every
-            // worker; interception already released by the tap gate). An
-            // unreadable session holds discovery without destroying.
-            match crate::ffi::session_state().lock {
+            // Lock gate: the sticky notification hint tightens the actual
+            // session verdict (fail-closed over a lagging dictionary),
+            // plus the loginwindow heuristic. A locked session stops
+            // effects (terminate every worker; interception already
+            // released by the tap gate). An unreadable session holds
+            // discovery without destroying. A session notification
+            // returns `park_held` immediately, so the recheck below
+            // lands on the event, with the held backstop behind it.
+            match crate::controller_notifications::session_admission(
+                crate::ffi::session_state().lock,
+                controller_state.session_hint(),
+            ) {
                 crate::ffi::SessionLock::Unlocked => {}
                 crate::ffi::SessionLock::Locked => {
                     lock_stops += 1;
@@ -3579,6 +3786,11 @@ mod native {
                         tracked.remove(&pid);
                         terminated += 1;
                     }
+                    // Repopulate immediately on unlock: every tracked app
+                    // was just terminated above, so the unlock event's
+                    // body runs discovery at once instead of waiting
+                    // out the backstop.
+                    discovery_pending = true;
                     // Gate-held: wait event-driven (a display/claim/settle
                     // poke returns early; the backstop rechecks the gate).
                     park_held(&main_wake, seen);
@@ -3618,6 +3830,9 @@ mod native {
                         tracked.remove(&pid);
                         terminated += 1;
                     }
+                    // Same immediate repopulation on unlock as the lock
+                    // branch above (all tracked apps terminated there).
+                    discovery_pending = true;
                     // Gate-held: wait event-driven (same backstop shape as
                     // the lock gate above).
                     park_held(&main_wake, seen);
@@ -4508,49 +4723,64 @@ mod native {
             // Discovery: running scoped apps bind launchDate/exe/bundle and
             // launch async (never blocking AppKit); vanished apps terminate
             // without blocking; a launch-date change relaunches the
-            // lifetime. No titles, no exe paths in any log.
-            let mut live: BTreeSet<u32> = BTreeSet::new();
-            for (pid_i32, bundle) in crate::ffi::running_apps() {
-                if pid_i32 <= 1 {
-                    continue;
+            // lifetime. No titles, no exe paths in any log. Event-first:
+            // a launch/terminate notification (or the discovery deadline)
+            // runs the pass; a refused launch grant retries bounded
+            // times, then waits for the backstop/event deadline.
+            if discovery_schedule.due(now) || discovery_pending {
+                discovery_pending = false;
+                let via_retry = discovery_schedule.via_retry();
+                discovery_schedule.begin_pass(now, via_retry);
+                let mut refused_any = false;
+                let mut live: BTreeSet<u32> = BTreeSet::new();
+                for (pid_i32, bundle) in crate::ffi::running_apps() {
+                    if pid_i32 <= 1 {
+                        continue;
+                    }
+                    let pid = pid_i32 as u32;
+                    if !selection_launchable(&selection, pid, &bundle) {
+                        continue;
+                    }
+                    live.insert(pid);
+                    let launch_date = crate::ffi::ns_app_identity_for_pid(pid_i32).launch_date;
+                    let drifted = tracked
+                        .get(&pid)
+                        .map(|t| t.launch_date != launch_date)
+                        .unwrap_or(true);
+                    if !drifted {
+                        continue;
+                    }
+                    if tracked.contains_key(&pid) {
+                        handle.terminate_app(pid);
+                        border_store.invalidate_pid(pid);
+                        terminated += 1;
+                    }
+                    match handle.launch_app_async(pid) {
+                        Ok(_) => {
+                            tracked.insert(pid, TrackedApp { launch_date });
+                            launched += 1;
+                        }
+                        Err(_) => {
+                            launch_refused += 1;
+                            refused_any = true;
+                        }
+                    }
                 }
-                let pid = pid_i32 as u32;
-                if !selection_launchable(&selection, pid, &bundle) {
-                    continue;
-                }
-                live.insert(pid);
-                let launch_date = crate::ffi::ns_app_identity_for_pid(pid_i32).launch_date;
-                let drifted = tracked
-                    .get(&pid)
-                    .map(|t| t.launch_date != launch_date)
-                    .unwrap_or(true);
-                if !drifted {
-                    continue;
-                }
-                if tracked.contains_key(&pid) {
+                for pid in tracked
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .filter(|pid| !live.contains(pid))
+                {
                     handle.terminate_app(pid);
                     border_store.invalidate_pid(pid);
+                    tracked.remove(&pid);
                     terminated += 1;
                 }
-                match handle.launch_app_async(pid) {
-                    Ok(_) => {
-                        tracked.insert(pid, TrackedApp { launch_date });
-                        launched += 1;
-                    }
-                    Err(_) => launch_refused += 1,
+                if refused_any {
+                    discovery_schedule.note_refused(now);
                 }
-            }
-            for pid in tracked
-                .keys()
-                .copied()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .filter(|pid| !live.contains(pid))
-            {
-                handle.terminate_app(pid);
-                border_store.invalidate_pid(pid);
-                tracked.remove(&pid);
-                terminated += 1;
             }
 
             // Active border: join the frontmost PID's owner-published
@@ -4611,7 +4841,7 @@ mod native {
         // Bounded shutdown independent of blocked AX: only proven exits
         // join; the rest retain for reap. Windows stay in place - nothing
         // restores geometry on any path. The independent stop-file watcher
-        // was installed before runtime startup; normal disarm is one slice.
+        // was installed before runtime startup and disarms by waking its park.
         // Indicator teardown first: remove the status item explicitly (the
         // guard `Drop` below is the backstop); queued clicks were already
         // refused on every gate above.
@@ -4930,14 +5160,8 @@ mod native {
             dispatch_closed: diagnostics.input_dispatch_closed,
         };
         let input_reconciled = tap_report.is_none() || input_tally.reconciled();
-        // The hard lifetime is met on bounded runs: cancel the watchdog
-        // before reporting (unbounded runs armed none). The stop-file
-        // watcher disarms here on the normal path; its forced exit only
-        // fires when shutdown wedges past the bound plus grace (honest
-        // dirty exit, never a success claim).
-        if let Some(watchdog) = stop_watchdog.as_mut() {
-            watchdog.disarm();
-        }
+        // Cancel only after shutdown: expiry before this point is a dirty
+        // exit, never an unearned clean report.
         if let Some(watchdog) = watchdog.as_mut() {
             watchdog.disarm();
         }
@@ -5079,28 +5303,14 @@ mod native {
 
         #[test]
         fn run_stop_file_is_the_exact_run_directory_join() {
-            // The main-loop poll and the indicator's in-tracking menu poll
-            // must read ONE file: absent and empty run dirs never stop
-            // either path (such presentations arm no timer at all).
+            // The watcher, startup check, and menu must agree on the
+            // exact stop file; absent and empty run dirs have none.
             assert_eq!(run_stop_file(&None), None);
             assert_eq!(run_stop_file(&Some(String::new())), None);
-            static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let unique = format!(
-                "{}-{}",
-                std::process::id(),
-                TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            assert_eq!(
+                run_stop_file(&Some("owned-run".to_owned())),
+                Some(std::path::PathBuf::from("owned-run/stop-requested"))
             );
-            let dir = std::env::temp_dir().join(format!("omnitiler-menu-stop-{unique}"));
-            std::fs::create_dir(&dir).expect("temporary run directory");
-            let run_dir = Some(dir.to_string_lossy().into_owned());
-            assert_eq!(run_stop_file(&run_dir), Some(dir.join("stop-requested")));
-            // The exact file the menu poll stats is the one the main-loop
-            // poll reports: absent first, then present.
-            assert!(!stop_requested(&run_dir));
-            std::fs::write(dir.join("stop-requested"), []).expect("stop request");
-            assert!(stop_requested(&run_dir));
-            assert!(run_stop_file(&run_dir).expect("stop file").exists());
-            std::fs::remove_dir_all(&dir).expect("remove directory");
         }
 
         #[test]
@@ -5168,37 +5378,46 @@ mod native {
         }
 
         #[test]
-        fn cadence_gate_runs_early_only_on_a_stashed_event() {
-            // Idle pumps stay quiet: a fresh elapsed time with no stashed
-            // event never runs the body, so the 250 ms cadence stays the
-            // idle backstop.
-            assert!(!cadence_due(Duration::from_millis(0), false));
-            assert!(!cadence_due(Duration::from_millis(50), false));
-            assert!(!cadence_due(Duration::from_millis(249), false));
-            // A stashed display/Space notification runs the body early
-            // (topology plus the completion polls settle on the event).
-            assert!(cadence_due(Duration::from_millis(0), true));
-            assert!(cadence_due(Duration::from_millis(50), true));
-            // A staged effect completion wakes the same gate: the settle
-            // flags (`effects_pending`) OR into the event arm, so a
-            // verified arrival reconciles on the next flag take instead
-            // of the next 250 ms tick. Worst case settle-to-reconcile
-            // drops from one full cadence to the wake itself; steady
-            // state (no event) never quickens.
-            let settle_at_ms = [0u64, 10, 125, 249];
-            for at in settle_at_ms {
-                assert!(
-                    cadence_due(Duration::from_millis(at), true),
-                    "settle at +{at}ms must run the body early"
-                );
-                assert!(
-                    !cadence_due(Duration::from_millis(at), false),
-                    "no settle at +{at}ms must wait out the cadence"
-                );
-            }
-            // The cadence itself still fires with no event.
-            assert!(cadence_due(Duration::from_millis(250), false));
-            assert!(cadence_due(Duration::from_secs(10), false));
+        fn body_gate_runs_on_event_or_periodic_never_on_a_quantum() {
+            // No event and no periodic deadline: the body stays parked —
+            // there is no 250 ms quantum anywhere in the new schedule.
+            assert!(!body_due(false, false));
+            // Any stashed event arm (display, settle, claim, session
+            // turn, discovery wake, indicator click) runs the body early.
+            assert!(body_due(false, true));
+            // The absolute periodic deadline alone also runs it.
+            assert!(body_due(true, false));
+            assert!(body_due(true, true));
+        }
+
+        #[test]
+        fn periodic_schedule_is_absolute_and_event_bodies_never_reset_it() {
+            // The periodic clock advances only on a periodic firing, by
+            // whole periods from the scheduled deadline: event-driven
+            // bodies in between leave the deadline untouched, so bursts
+            // cannot starve the periodic-only checks (stop file, tap
+            // refusal, secure input, receipt lag), and a long stall
+            // coalesces into one firing instead of a catch-up burst.
+            let start = Instant::now();
+            let mut periodic = PeriodicSchedule::new(start);
+            assert!(periodic.due(start));
+            periodic.fire(start);
+            assert_eq!(periodic.deadline(), start + PERIODIC);
+            // An event body before the deadline: not due, and firing is
+            // a no-op without the periodic gate — deadline unchanged.
+            let event_at = start + Duration::from_millis(400);
+            assert!(!periodic.due(event_at));
+            periodic.fire(event_at);
+            assert_eq!(periodic.deadline(), start + PERIODIC);
+            // The periodic firing at the deadline advances one period.
+            let at = start + PERIODIC;
+            assert!(periodic.due(at));
+            periodic.fire(at);
+            assert_eq!(periodic.deadline(), start + PERIODIC * 2);
+            // A stall to +5.5 periods coalesces into the +6s deadline.
+            let late = start + PERIODIC * 5 + Duration::from_millis(500);
+            periodic.fire(late);
+            assert_eq!(periodic.deadline(), start + PERIODIC * 6);
         }
 
         #[test]
@@ -5224,27 +5443,38 @@ mod native {
         }
 
         #[test]
-        fn published_claim_runs_body_on_take_not_on_a_quantum() {
-            // Event-driven schedule (no pump quantum): a published claim —
-            // like a staged settle or a display notification — runs the body
-            // on the next flag take at whatever phase it lands, with no
-            // deadline advance and no periodic pump. The gate fires with the
-            // event arm at every sub-cadence phase (0, mid, and backstop
-            // edge alike) and stays shut without one; the 250 ms backstop
-            // still fires with no event.
-            for phase in [0u64, 10, 49, 50, 125, 249] {
-                let elapsed = Duration::from_millis(phase);
-                assert!(
-                    cadence_due(elapsed, true),
-                    "claim at +{phase}ms must run the body at +{phase}ms, not a later quantum"
-                );
-                assert!(
-                    !cadence_due(elapsed, false),
-                    "no claim at +{phase}ms must wait out the cadence"
-                );
+        fn discovery_schedule_retries_bounded_then_backstops() {
+            // An event/backstop pass arms the full retry budget with the
+            // next deadline at the backstop; each refusal schedules one
+            // prompt retry, at most `DISCOVERY_MAX_RETRIES` per chain,
+            // after which the pass waits out the backstop; the backstop
+            // (or next event) pass re-arms the budget.
+            let start = Instant::now();
+            let mut schedule = DiscoverySchedule::new(start);
+            assert!(schedule.due(start));
+            assert!(!schedule.via_retry());
+            schedule.begin_pass(start, schedule.via_retry());
+            assert_eq!(schedule.deadline(), start + DISCOVERY_BACKSTOP);
+            let mut now = start;
+            for _ in 0..DISCOVERY_MAX_RETRIES {
+                schedule.note_refused(now);
+                assert!(schedule.via_retry());
+                now += DISCOVERY_RETRY_INTERVAL;
+                assert!(schedule.due(now));
+                schedule.begin_pass(now, schedule.via_retry());
+                assert_eq!(schedule.deadline(), now + DISCOVERY_BACKSTOP);
             }
-            assert!(cadence_due(CADENCE, false), "backstop still fires idle");
-            assert!(cadence_due(Duration::from_secs(10), false));
+            // Budget spent: another refusal schedules no retry.
+            schedule.note_refused(now);
+            assert!(!schedule.via_retry());
+            assert_eq!(schedule.deadline(), now + DISCOVERY_BACKSTOP);
+            // The backstop pass re-arms the budget.
+            let later = now + DISCOVERY_BACKSTOP;
+            assert!(schedule.due(later));
+            schedule.begin_pass(later, schedule.via_retry());
+            schedule.note_refused(later);
+            assert!(schedule.via_retry());
+            assert_eq!(schedule.deadline(), later + DISCOVERY_RETRY_INTERVAL);
         }
 
         #[test]
@@ -5528,7 +5758,7 @@ mod native {
             //   `finish` plus direct send handoff `finish`);
             // - production scheduler event-taking and gating
             //   (`take_select_claim_pending` / `take_settled` /
-            //   `cadence_due`);
+            //   `body_due`);
             // - serialized FIFO drain/release
             //   (`claim_select_for_drain` /
             //   `release_select_after_drain`).
@@ -5537,7 +5767,6 @@ mod native {
             // its release, and a completion staged after its release. No
             // sleeps; causal condvar waits only (bounds fail wedged
             // owners, never prove promptness).
-            const LOGICAL: Duration = Duration::ZERO;
             let handle = test_handle();
             let signal = crate::ffi::MainWakeSignal::detached();
             crate::runtime::lock_shared(&handle.shared).main_wake = Some(signal.clone());
@@ -5559,11 +5788,11 @@ mod native {
                 "publication wakes the scheduler"
             );
             assert!(
-                cadence_due(LOGICAL, true),
+                body_due(false, true),
                 "stashed claim runs the body at fixed time"
             );
             assert!(
-                !cadence_due(LOGICAL, false),
+                !body_due(false, false),
                 "no stashed event stays shut at the same fixed time"
             );
 
@@ -5590,7 +5819,7 @@ mod native {
                 handle.take_select_claim_pending(),
                 "during-drain publication wakes the scheduler"
             );
-            assert!(cadence_due(LOGICAL, true), "during-drain wake runs early");
+            assert!(body_due(false, true), "during-drain wake runs early");
 
             // Completion BEFORE release (select lane): the real owner
             // thread stages op-1's terminal completion through `finish`
@@ -5631,7 +5860,7 @@ mod native {
                 "select completion wakes on its event"
             );
             assert!(thread.take_settled(), "select settle flag stages");
-            assert!(cadence_due(LOGICAL, true), "select settle runs early");
+            assert!(body_due(false, true), "select settle runs early");
             let done = thread
                 .poll_completion()
                 .expect("select completion polls exactly once");
@@ -5658,7 +5887,7 @@ mod native {
                 handle.take_select_claim_pending(),
                 "release re-arms the sticky wake"
             );
-            assert!(cadence_due(LOGICAL, true));
+            assert!(body_due(false, true));
 
             // FIFO order: op-2 drains next with op-3 still queued behind
             // the held drain.
@@ -5710,7 +5939,7 @@ mod native {
                 "send staging pokes exactly once"
             );
             assert!(send.take_settled(), "send settle flag stages");
-            assert!(cadence_due(LOGICAL, true), "late send settle runs early");
+            assert!(body_due(false, true), "late send settle runs early");
             assert!(
                 send.poll_completion_for(&pinned)
                     .is_some_and(|completion| completion.operation_id == "op-2"),
@@ -5736,7 +5965,7 @@ mod native {
                 "drained queue stays empty: no replay"
             );
             assert!(
-                !cadence_due(LOGICAL, false),
+                !body_due(false, false),
                 "quiet scheduler stays shut at fixed time"
             );
         }
@@ -5877,10 +6106,16 @@ mod tests {
         assert!(TileLogLevel::parse("debug").is_err());
         assert_eq!(TileLogLevel::default(), TileLogLevel::Normal);
         assert_eq!(TileLogLevel::Trace.as_str(), "trace");
-        // Heartbeat strides: normal off, verbose ~10 s, trace ~2 s.
-        assert_eq!(heartbeat_stride(TileLogLevel::Normal), None);
-        assert_eq!(heartbeat_stride(TileLogLevel::Verbose), Some(40));
-        assert_eq!(heartbeat_stride(TileLogLevel::Trace), Some(8));
+        // Heartbeat intervals: normal off, verbose 10 s, trace 2 s.
+        assert_eq!(heartbeat_interval(TileLogLevel::Normal), None);
+        assert_eq!(
+            heartbeat_interval(TileLogLevel::Verbose),
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            heartbeat_interval(TileLogLevel::Trace),
+            Some(std::time::Duration::from_secs(2))
+        );
     }
 
     #[test]

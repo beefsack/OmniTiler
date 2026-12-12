@@ -37,6 +37,7 @@ pub mod cli;
 #[cfg(test)]
 mod cli_tests;
 pub mod config;
+mod controller_notifications;
 mod cursor_observer;
 pub mod cursor_probe;
 pub mod desktop_shortcuts;

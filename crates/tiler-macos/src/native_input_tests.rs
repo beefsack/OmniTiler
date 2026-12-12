@@ -1143,3 +1143,95 @@ fn typed_consumed_refusals_split_shared_tally_and_join_partition() {
     assert_eq!(joined.consumed_refused, consumed_refused);
     assert_eq!(joined.channel_dropped, 4);
 }
+
+#[test]
+fn subscribed_notifier_is_opt_in_and_sticky_before_park() {
+    use crate::controller_notifications::SessionHint;
+    use crate::ffi::MainWakeSignal;
+    // No subscription (diagnostic users): no notifier exists, so the
+    // full 1 s fallback in the owner is structurally retained.
+    let plain = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue()).unwrap();
+    assert!(plain.session_notifier().is_none());
+
+    // The refusal wake builder wires without signalling at build time.
+    let refusal_wake = MainWakeSignal::detached();
+    let factory = TapTileFactory::new(ProbeModifier::Ctrl, tile_catalogue())
+        .unwrap()
+        .with_session_notifications()
+        .with_refusal_wake(refusal_wake.clone());
+    assert_eq!(refusal_wake.generation(), 0, "no poke before any refusal");
+    let notifier = factory
+        .session_notifier()
+        .expect("subscribed factory hands out its notifier");
+    assert!(!notifier.take_turn());
+    assert_eq!(notifier.session_hint(), None);
+
+    // Publication before the owner's park (snapshot generation first,
+    // sticky flags second, signal third — the shared state's own
+    // protocol): the take still sees it, so a park snapshot taken
+    // before the publish can never sleep through it.
+    let seen = factory.wake.generation();
+    notifier.publish(Some(SessionHint::Inactive));
+    assert_ne!(factory.wake.generation(), seen);
+    assert!(notifier.take_turn());
+    assert_eq!(notifier.session_hint(), Some(SessionHint::Inactive));
+    assert!(!notifier.take_turn(), "taken once per burst");
+
+    // Coalescing on the shared state: a directionless publish never
+    // clears the sticky inactive hint; a combined unlock publish
+    // supersedes it (lock→unlock bursts collapse to the latest hint,
+    // never a replayed intermediate).
+    notifier.publish(Some(SessionHint::Inactive));
+    notifier.publish(None);
+    assert!(notifier.take_turn());
+    assert_eq!(notifier.session_hint(), Some(SessionHint::Inactive));
+    notifier.publish(Some(SessionHint::Inactive));
+    notifier.publish(Some(SessionHint::Active));
+    assert!(notifier.take_turn());
+    assert_eq!(notifier.session_hint(), Some(SessionHint::Active));
+}
+
+#[test]
+fn session_release_action_never_enables_under_inactive_hint() {
+    use crate::controller_notifications::SessionHint;
+    // The one executed transition seam: a positive inactive hint
+    // releases even when the gate still reads clean (the notification
+    // precedes the dictionary transition) — never enable under the
+    // authoritative lock hint, released or held.
+    assert_eq!(
+        session_release_action(Some(SessionHint::Inactive), None, false),
+        SessionReleaseAction::Release { recheck: false }
+    );
+    assert_eq!(
+        session_release_action(Some(SessionHint::Inactive), None, true),
+        SessionReleaseAction::Release { recheck: false }
+    );
+    // An active hint never authorizes by itself: the gate decides, and
+    // a contradicting gate keeps a bounded recheck (lagging
+    // dictionary) instead of enabling or parking forever.
+    assert_eq!(
+        session_release_action(Some(SessionHint::Active), Some("session-locked"), true),
+        SessionReleaseAction::Release { recheck: true }
+    );
+    assert_eq!(
+        session_release_action(Some(SessionHint::Active), None, true),
+        SessionReleaseAction::ReturnToHeld
+    );
+    assert_eq!(
+        session_release_action(Some(SessionHint::Active), None, false),
+        SessionReleaseAction::StayHeld
+    );
+    // Generic turns (no direction) are pure gate reads.
+    assert_eq!(
+        session_release_action(None, Some("lock-screen"), false),
+        SessionReleaseAction::Release { recheck: false }
+    );
+    assert_eq!(
+        session_release_action(None, None, true),
+        SessionReleaseAction::ReturnToHeld
+    );
+    assert_eq!(
+        session_release_action(None, None, false),
+        SessionReleaseAction::StayHeld
+    );
+}

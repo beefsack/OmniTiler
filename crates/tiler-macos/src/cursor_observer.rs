@@ -728,7 +728,9 @@ mod tests {
             let stop = AtomicBool::new(false);
             waiter_gate.park_until_serving(&stop);
         });
-        entered_rx.recv_timeout(WAKE_WITHIN).expect("waiter entered");
+        entered_rx
+            .recv_timeout(WAKE_WITHIN)
+            .expect("waiter entered");
         assert_wakes(&done_rx, "serving-before-wait");
 
         // Stop set (and wake sent, as `ObserverHandle::stop` does) before
@@ -743,7 +745,6 @@ mod tests {
             waiter_gate.park_until_serving(&waiter_stop);
         });
         assert_wakes(&done_rx, "stop-before-wait");
-
     }
 
     #[test]
@@ -760,7 +761,9 @@ mod tests {
                 let stop = AtomicBool::new(false);
                 waiter_gate.park_until_serving(&stop);
             });
-            entered_rx.recv_timeout(WAKE_WITHIN).expect("waiter entered");
+            entered_rx
+                .recv_timeout(WAKE_WITHIN)
+                .expect("waiter entered");
             gate.publish(resumed.0, resumed.1);
             assert_wakes(&done_rx, "resume edge");
         }
@@ -773,7 +776,9 @@ mod tests {
         let (entered_rx, done_rx) = gated_waiter(move || {
             waiter_gate.park_until_serving(&waiter_stop);
         });
-        entered_rx.recv_timeout(WAKE_WITHIN).expect("waiter entered");
+        entered_rx
+            .recv_timeout(WAKE_WITHIN)
+            .expect("waiter entered");
         stop.store(true, Ordering::SeqCst);
         gate.wake();
         assert_wakes(&done_rx, "stop wake");
@@ -789,7 +794,9 @@ mod tests {
             let stop = AtomicBool::new(false);
             waiter_gate.park_for_tick(&stop, Duration::from_secs(60));
         });
-        entered_rx.recv_timeout(WAKE_WITHIN).expect("waiter entered");
+        entered_rx
+            .recv_timeout(WAKE_WITHIN)
+            .expect("waiter entered");
         gate.publish(false, false);
         assert_wakes(&done_rx, "disable edge during tick park");
     }

@@ -520,7 +520,6 @@ impl DisplayChangeFlag {
         self.wake.clone()
     }
 }
-
 /// Event-driven active-Space wake shared between the main-thread observer
 /// and off-main select owners. The observer bumps the generation and wakes
 /// all waiters on every `NSWorkspaceActiveSpaceDidChangeNotification`.
@@ -1013,6 +1012,374 @@ impl MainWakeSignal {
             if res.timed_out() {
                 return self.inner.generation.load(Ordering::SeqCst) != from;
             }
+        }
+    }
+}
+
+/// `F_SETNOSIGPIPE` from xnu `sys/fcntl.h` (value 73; absent from the
+/// pinned libc, same local constant as the runloop wake pipe): writes
+/// with no reader fail closed as `EPIPE` instead of raising `SIGPIPE`.
+#[cfg(target_os = "macos")]
+const DIR_WATCH_SET_NOSIGPIPE: libc::c_int = 73;
+
+/// Set nonblocking, close-on-exec, and `NOSIGPIPE` on one fresh dir-watch
+/// pipe end. Fails closed; the caller owns cleanup on error.
+#[cfg(target_os = "macos")]
+fn dir_watch_pipe_end(fd: libc::c_int) -> Result<(), String> {
+    // SAFETY: `fcntl` flag twiddles on a just-created owned pipe end;
+    // checked returns, no memory access.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err("dir watch pipe flags unreadable".to_owned());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err("dir watch pipe nonblocking refused".to_owned());
+        }
+        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            return Err("dir watch pipe cloexec refused".to_owned());
+        }
+        if libc::fcntl(fd, DIR_WATCH_SET_NOSIGPIPE, 1) < 0 {
+            return Err("dir watch pipe nosigpipe refused".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn zero_kevent() -> libc::kevent {
+    libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    }
+}
+
+/// Whether `name` names a normal regular file directly inside the
+/// pinned directory `dir`: `fstatat` relative to the opened fd with
+/// `AT_SYMLINK_NOFOLLOW`, so neither a path replacement nor a symlink
+/// or non-regular marker at the same path can impersonate the exact
+/// run's marker. Pure read; `EINTR` retries, every refusal is false.
+#[cfg(target_os = "macos")]
+pub(crate) fn dir_marker_present(dir: &std::fs::File, name: &std::ffi::CStr) -> bool {
+    use std::os::unix::io::AsFd;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    loop {
+        // SAFETY: `dir` is a live opened directory fd; `name` is a
+        // NUL-terminated basename owned by the caller for the call;
+        // `stat` is a live stack cell the kernel fills on success.
+        let rc = unsafe {
+            libc::fstatat(
+                dir.as_fd().as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: success initializes the whole struct.
+            let stat = unsafe { stat.assume_init() };
+            return stat.st_mode & libc::S_IFMT == libc::S_IFREG;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// Wake outcome of one [`DirWatch::wait`]: the cancel pipe fired, a
+/// watched directory changed, or the caller's timeout elapsed.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirWait {
+    TimedOut,
+    Cancelled,
+    Changed,
+}
+
+/// Cancel handle for a [`DirWatch`]: [`DirWatchCancel::wake`] writes one
+/// byte to the watch's self-pipe so a parked `kevent` wait returns at
+/// once. The shared write end keeps the fd valid across concurrent
+/// wakes; a wake after the reader closed fails closed (`EPIPE`), ignored.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+pub(crate) struct DirWatchCancel {
+    write: Arc<OwnedFd>,
+}
+
+#[cfg(target_os = "macos")]
+impl DirWatchCancel {
+    pub(crate) fn wake(&self) {
+        let buf = [1u8];
+        loop {
+            // SAFETY: the shared write end stays alive across this write
+            // (the `Arc` is held by every live cancel handle); the pipe
+            // is nonblocking, so a full pipe reports already-readable.
+            let written = unsafe {
+                libc::write(
+                    self.write.as_fd().as_raw_fd(),
+                    buf.as_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if written >= 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+    }
+}
+
+/// macOS kqueue watch on one owned run directory: `EVFILT_VNODE` on the
+/// opened directory plus `EVFILT_READ` on a cancel self-pipe.
+/// [`DirWatch::wait`] parks in `kevent` until the directory changes,
+/// the cancel pipe fires, or the caller's deadline elapses — there is
+/// no timer and no polling interval of its own.
+///
+/// The opened directory fd pins the exact inode registered at
+/// construction. A replacement directory at the same path is NEVER
+/// followed as if it were that exact run: [`DirWatch::path_is_watched`]
+/// reports false once the path stops naming the pinned inode (rename,
+/// unlink, or recreation all surface as vnode events on the pinned fd),
+/// and the caller treats that as watcher loss. Registration uses
+/// `EV_CLEAR` (edge-delivered), so callers MUST check their predicate
+/// once after construction (covering a file created before
+/// registration) and again after every wake.
+#[cfg(target_os = "macos")]
+pub(crate) struct DirWatch {
+    kq: OwnedFd,
+    dir_file: std::fs::File,
+    dir_key: (u64, u64),
+    cancel_read: OwnedFd,
+}
+
+#[cfg(target_os = "macos")]
+impl DirWatch {
+    /// Open `dir`, create the queue plus cancel pipe, and register both
+    /// filters before returning (the caller's post-construction
+    /// predicate check therefore races no registration gap). Fails
+    /// closed on any refusal; callers must not fall back to polling
+    /// when this refuses.
+    pub(crate) fn new(dir: &std::path::Path) -> Result<(Self, DirWatchCancel), String> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::FromRawFd;
+        let dir_file =
+            std::fs::File::open(dir).map_err(|error| format!("dir watch open refused: {error}"))?;
+        let dir_meta = dir_file
+            .metadata()
+            .map_err(|error| format!("dir watch stat refused: {error}"))?;
+        if !dir_meta.is_dir() {
+            return Err("dir watch target is not a directory".to_owned());
+        }
+        // SAFETY: `kqueue` creates a fresh queue fd owned below; the
+        // return is checked before any other use.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return Err(format!(
+                "dir watch kqueue refused: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `kqueue` succeeded, so the fd is fresh and owned here.
+        let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `pipe` writes two fresh fds into the stack array on
+        // success; checked return before any other use.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(format!(
+                "dir watch pipe refused: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `pipe` succeeded, so both entries are fresh owned fds;
+        // `OwnedFd` closes them on every path below.
+        let cancel_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let cancel_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        dir_watch_pipe_end(cancel_read.as_raw_fd())?;
+        dir_watch_pipe_end(cancel_write.as_raw_fd())?;
+        let watch = Self {
+            kq,
+            dir_file,
+            dir_key: (dir_meta.dev(), dir_meta.ino()),
+            cancel_read,
+        };
+        watch.register_vnode(watch.dir_file.as_fd().as_raw_fd())?;
+        watch.register_readable()?;
+        Ok((
+            watch,
+            DirWatchCancel {
+                write: Arc::new(cancel_write),
+            },
+        ))
+    }
+
+    /// Park until a watched directory changes, [`DirWatchCancel::wake`]
+    /// fires, or `timeout` elapses (`None` parks indefinitely; only a
+    /// real event or a cancel returns). `EINTR` retries within the
+    /// caller's remaining slice.
+    pub(crate) fn wait(&self, timeout: Option<std::time::Duration>) -> Result<DirWait, String> {
+        let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
+        let mut events = [zero_kevent(), zero_kevent(), zero_kevent(), zero_kevent()];
+        loop {
+            let mut span = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let span_ptr = match deadline {
+                None => std::ptr::null(),
+                Some(end) => {
+                    let remaining = end.saturating_duration_since(std::time::Instant::now());
+                    span.tv_sec =
+                        libc::time_t::try_from(remaining.as_secs()).unwrap_or(libc::time_t::MAX);
+                    span.tv_nsec = remaining.subsec_nanos() as libc::c_long;
+                    &span
+                }
+            };
+            // SAFETY: the queue fd is owned by `self`; the changelist is
+            // empty (null/0), the event buffer is a live stack array, and
+            // `span` outlives the call. Returns are checked per branch.
+            let count = unsafe {
+                libc::kevent(
+                    self.kq.as_fd().as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    span_ptr,
+                )
+            };
+            if count < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                        return Ok(DirWait::TimedOut);
+                    }
+                    continue;
+                }
+                return Err(format!("dir watch wait refused: {error}"));
+            }
+            let mut cancelled = false;
+            let mut changed = false;
+            for event in &events[..count as usize] {
+                if event.flags & libc::EV_ERROR != 0 {
+                    // `kevent` is packed: copy the payload out before use.
+                    let data = event.data;
+                    return Err(format!("dir watch event error: {data}"));
+                }
+                if event.filter == libc::EVFILT_READ
+                    && event.ident == self.cancel_read.as_raw_fd() as libc::uintptr_t
+                {
+                    cancelled = true;
+                } else if event.filter == libc::EVFILT_VNODE {
+                    changed = true;
+                }
+            }
+            return Ok(if cancelled {
+                DirWait::Cancelled
+            } else if changed {
+                DirWait::Changed
+            } else {
+                DirWait::TimedOut
+            });
+        }
+    }
+
+    /// Whether `dir` still names the exact directory pinned at
+    /// construction (same device/inode through the opened path). False
+    /// when the path is missing, is not a directory, or names a
+    /// replacement directory: the pinned watch must never follow a
+    /// replacement as if it were the exact owned run, so callers treat
+    /// false (after a vnode wake) as watcher loss.
+    pub(crate) fn path_is_watched(&self, dir: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(file) = std::fs::File::open(dir) else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        meta.is_dir() && (meta.dev(), meta.ino()) == self.dir_key
+    }
+
+    /// Pin-validated marker read: whether `name` is a normal regular
+    /// file inside the pinned directory (see [`dir_marker_present`]).
+    /// Reads through the pinned fd, so a replacement directory at the
+    /// same path can never present its marker as this run's.
+    pub(crate) fn marker_present(&self, name: &std::ffi::CStr) -> bool {
+        dir_marker_present(&self.dir_file, name)
+    }
+
+    /// Duplicate handle to the pinned directory fd, for pin-validated
+    /// marker reads off the watcher thread (same inode for the run).
+    pub(crate) fn pinned_dir(&self) -> Result<std::fs::File, String> {
+        self.dir_file
+            .try_clone()
+            .map_err(|error| format!("dir watch pin clone refused: {error}"))
+    }
+
+    fn register_vnode(&self, fd: libc::c_int) -> Result<(), String> {
+        self.submit(libc::kevent {
+            ident: fd as libc::uintptr_t,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_EXTEND,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        })
+    }
+
+    fn register_readable(&self) -> Result<(), String> {
+        self.submit(libc::kevent {
+            ident: self.cancel_read.as_raw_fd() as libc::uintptr_t,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        })
+    }
+
+    fn submit(&self, change: libc::kevent) -> Result<(), String> {
+        let mut events = [zero_kevent()];
+        // Registration must not wait: a null timeout with an event
+        // buffer would park until an event arrives, so submit with a
+        // zero timeout and collect only the registration receipt/error.
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        loop {
+            // SAFETY: both buffers (and `zero`) are live stack values
+            // for the call; the queue fd is owned by `self`. The result
+            // count and any `EV_ERROR` payload are checked before
+            // returning.
+            let count = unsafe {
+                libc::kevent(
+                    self.kq.as_fd().as_raw_fd(),
+                    &change,
+                    1,
+                    events.as_mut_ptr(),
+                    1,
+                    &zero,
+                )
+            };
+            if count < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("dir watch kevent refused: {error}"));
+            }
+            if count == 1 && events[0].flags & libc::EV_ERROR != 0 {
+                // `kevent` is packed: copy the payload out before use.
+                let data = events[0].data;
+                return Err(format!("dir watch registration refused: {data}"));
+            }
+            return Ok(());
         }
     }
 }
@@ -11547,10 +11914,266 @@ mod macos {
             flag,
         ))
     }
+
+    // -- Main-thread controller-notification guard (read-only events) --
+    //
+    // Same minimal shape as the display guard above: callbacks only mark
+    // the sticky [`crate::controller_notifications::ControllerNotificationState`] (hint, pending
+    // bits, generation, wake poke — no snapshot, no AX, no log, no
+    // payload read). Registration subscribes BEFORE the consumer's first
+    // session read, so a lock landing between subscribe and read is
+    // retained in the hint and fails admission closed even while the
+    // session dictionary still lags (see [`crate::controller_notifications::session_admission`]).
+    // Screen-lock kinds ride the distributed center with
+    // deliver-immediately suspension so a lock is never held behind a
+    // suspended center; all other kinds ride the workspace center with a
+    // nil object (any app / any poster).
+
+    #[repr(C)]
+    struct ControllerNotificationIvars {
+        state: crate::controller_notifications::ControllerNotificationState,
+    }
+
+    // SAFETY: opaque observer state passed through the `init` shape (same
+    // pattern as `DisplayChangeIvars`); never dereferenced as an ObjC
+    // object.
+    unsafe impl objc2::Encode for ControllerNotificationIvars {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Object;
+    }
+
+    objc2::define_class! {
+        // SAFETY: `NSObject` imposes no subclassing requirements and this
+        // class implements no `Drop`; callbacks mark atomics only (no AX,
+        // no snapshot, no log, no panics).
+        #[unsafe(super(objc2_foundation::NSObject))]
+        #[ivars = Box<ControllerNotificationIvars>]
+        struct ControllerNotificationObserver;
+
+        // SAFETY: each signature matches its selector invocation below
+        // (`name:` with one `NSNotification` argument).
+        impl ControllerNotificationObserver {
+            #[unsafe(method(sessionDidBecomeActive:))]
+            fn session_did_become_active(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::SessionBecameActive);
+            }
+
+            #[unsafe(method(sessionDidResignActive:))]
+            fn session_did_resign_active(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::SessionResignedActive);
+            }
+
+            #[unsafe(method(screenDidLock:))]
+            fn screen_did_lock(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::ScreenLocked);
+            }
+
+            #[unsafe(method(screenDidUnlock:))]
+            fn screen_did_unlock(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::ScreenUnlocked);
+            }
+
+            #[unsafe(method(applicationDidActivate:))]
+            fn application_did_activate(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::ForegroundActivated);
+            }
+
+            #[unsafe(method(applicationDidLaunch:))]
+            fn application_did_launch(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::AppLaunched);
+            }
+
+            #[unsafe(method(applicationDidTerminate:))]
+            fn application_did_terminate(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::AppTerminated);
+            }
+        }
+    }
+
+    /// Main-thread-owned controller-notification observer guard.
+    /// `!Send + !Sync` via `PhantomData<Rc<()>` (no `unsafe impl`):
+    /// install, use, and drop on the main thread. `Drop` unregisters from
+    /// both centers best-effort (removal is thread-safe; explicit
+    /// main-thread drop is the honest path). The shareable sticky state
+    /// outlives the guard by clone (late marks after removal simply
+    /// never occur).
+    pub(crate) struct ControllerNotificationGuard {
+        observer: objc2::rc::Retained<ControllerNotificationObserver>,
+        _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl Drop for ControllerNotificationGuard {
+        fn drop(&mut self) {
+            // SAFETY: live observer in maintained wrappers; removals are
+            // teardown-only and thread-safe; statuses ignored (explicit
+            // main-thread drop is the honest path).
+            unsafe {
+                use objc2_app_kit::NSWorkspace;
+                use objc2_foundation::NSDistributedNotificationCenter;
+                NSWorkspace::sharedWorkspace()
+                    .notificationCenter()
+                    .removeObserver(&self.observer);
+                NSDistributedNotificationCenter::defaultCenter().removeObserver(&self.observer);
+            }
+        }
+    }
+
+    fn install_controller_notifications(
+        main_wake: &super::MainWakeSignal,
+    ) -> Result<
+        (
+            ControllerNotificationGuard,
+            crate::controller_notifications::ControllerNotificationState,
+        ),
+        String,
+    > {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::NSString;
+        let state = crate::controller_notifications::ControllerNotificationState::with_wake(
+            main_wake.clone(),
+        );
+        let ivars = ControllerNotificationIvars {
+            state: state.clone(),
+        };
+        let allocated: objc2::rc::Allocated<ControllerNotificationObserver> =
+            ControllerNotificationObserver::alloc();
+        let observer: objc2::rc::Retained<ControllerNotificationObserver> =
+            unsafe { objc2::msg_send![super(allocated.set_ivars(Box::new(ivars))), init] };
+        // SAFETY: observer/centers/names live in maintained wrappers;
+        // selectors match the `define_class!` methods above; the observer
+        // is retained by the guard (centers hold weak references). The
+        // distributed registrations deliver immediately so a screen lock
+        // is never coalesced behind suspension.
+        unsafe {
+            use objc2::sel;
+            use objc2_app_kit::{
+                NSWorkspaceDidActivateApplicationNotification,
+                NSWorkspaceDidLaunchApplicationNotification,
+                NSWorkspaceDidTerminateApplicationNotification,
+                NSWorkspaceSessionDidBecomeActiveNotification,
+                NSWorkspaceSessionDidResignActiveNotification,
+            };
+            let workspace = NSWorkspace::sharedWorkspace();
+            let center = workspace.notificationCenter();
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(sessionDidBecomeActive:),
+                Some(NSWorkspaceSessionDidBecomeActiveNotification),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(sessionDidResignActive:),
+                Some(NSWorkspaceSessionDidResignActiveNotification),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(applicationDidActivate:),
+                Some(NSWorkspaceDidActivateApplicationNotification),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(applicationDidLaunch:),
+                Some(NSWorkspaceDidLaunchApplicationNotification),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(applicationDidTerminate:),
+                Some(NSWorkspaceDidTerminateApplicationNotification),
+                None,
+            );
+            let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
+            let locked =
+                NSString::from_str(crate::controller_notifications::SCREEN_LOCKED_NOTIFICATION);
+            let unlocked =
+                NSString::from_str(crate::controller_notifications::SCREEN_UNLOCKED_NOTIFICATION);
+            distributed.addObserver_selector_name_object_suspensionBehavior(
+                &observer,
+                sel!(screenDidLock:),
+                Some(&locked),
+                None,
+                objc2_foundation::NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
+            distributed.addObserver_selector_name_object_suspensionBehavior(
+                &observer,
+                sel!(screenDidUnlock:),
+                Some(&unlocked),
+                None,
+                objc2_foundation::NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
+        }
+        Ok((
+            ControllerNotificationGuard {
+                observer,
+                _not_send: std::marker::PhantomData,
+            },
+            state,
+        ))
+    }
+
+    /// Install the controller-notification observer on the calling (main)
+    /// thread: workspace session active/resign, foreground activation, and
+    /// app launch/terminate on the workspace center, plus distributed
+    /// screen lock/unlock. Returns the main-thread guard plus the
+    /// shareable sticky state whose marks poke `main_wake`. Any other
+    /// thread fails closed before touching notification state (callers
+    /// subscribe before their first session read).
+    pub(crate) fn install_controller_notification_guard(
+        main_wake: &super::MainWakeSignal,
+    ) -> Result<
+        (
+            ControllerNotificationGuard,
+            crate::controller_notifications::ControllerNotificationState,
+        ),
+        String,
+    > {
+        if objc2::MainThreadMarker::new().is_none() {
+            return Err("controller notification guard requires the main thread".to_owned());
+        }
+        install_controller_notifications(main_wake)
+    }
+
+    /// Test-only install on the calling thread (any thread's notification
+    /// centers — registration and removal are thread-safe, and the
+    /// callbacks touch atomics only — so headless test threads can prove
+    /// registration and local delivery without a main thread or a real
+    /// lock; tests must never post the distributed screen-lock names,
+    /// which broadcast system-wide).
+    #[cfg(test)]
+    pub(crate) fn install_controller_notification_guard_for_test(
+        main_wake: &super::MainWakeSignal,
+    ) -> Result<
+        (
+            ControllerNotificationGuard,
+            crate::controller_notifications::ControllerNotificationState,
+        ),
+        String,
+    > {
+        install_controller_notifications(main_wake)
+    }
 }
 
 #[cfg(all(target_os = "macos", test))]
 pub(crate) use macos::TapChordTable;
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::install_controller_notification_guard;
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::ax_exact_focused_window_title;
@@ -13751,6 +14374,47 @@ mod tests {
         let shared = flag.clone();
         shared.mark_changed();
         assert!(flag.take_changed());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn controller_notification_guard_registers_and_delivers_local_launch() {
+        // Native registration without real effects and without any real
+        // lock: the production install fails closed off the main thread;
+        // the test install registers on the real centers, and one
+        // process-local synthetic launch post (never a distributed
+        // screen-lock name, which would broadcast system-wide) delivers
+        // to the discovery take.
+        if objc2::MainThreadMarker::new().is_none() {
+            assert!(
+                install_controller_notification_guard(&MainWakeSignal::detached()).is_err(),
+                "production install requires the main thread"
+            );
+        }
+        let (_guard, state) = super::macos::install_controller_notification_guard_for_test(
+            &MainWakeSignal::detached(),
+        )
+        .expect("test install registers without a desktop");
+        // Drain anything a parallel test may have posted process-locally.
+        let _ = state.take_host_gate();
+        let _ = state.take_discovery();
+        assert_eq!(state.session_hint(), None);
+        {
+            use objc2_app_kit::{NSWorkspace, NSWorkspaceDidLaunchApplicationNotification};
+            // SAFETY: process-local synthetic post with a nil object on
+            // the workspace center only (never a distributed name, which
+            // would broadcast system-wide); delivers to the observer
+            // registered above and nothing else.
+            unsafe {
+                NSWorkspace::sharedWorkspace()
+                    .notificationCenter()
+                    .postNotificationName_object(NSWorkspaceDidLaunchApplicationNotification, None);
+            }
+        }
+        assert!(
+            state.take_discovery(),
+            "registered observer delivers the local launch post"
+        );
+        assert!(!state.take_host_gate());
     }
 
     #[test]
