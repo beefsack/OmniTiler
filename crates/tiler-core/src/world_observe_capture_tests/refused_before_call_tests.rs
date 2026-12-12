@@ -920,3 +920,327 @@ fn host_send_refused_before_call_superseding_send_settles_after_refused_predeces
     );
     assert_eq!(host_home(&engine, "win-a"), home);
 }
+
+#[test]
+fn host_send_refused_before_call_unreadable_membership_holds() {
+    // Staged homing falls back to the optimistic target when membership is
+    // unreadable (and under a gesture barrier); independent proof is
+    // absent, so a valid no-call refusal must latch the transfer held
+    // instead of publishing it as live/re-dispatchable.
+    for (name, barrier) in [("unreadable", false), ("unreadable-barrier", true)] {
+        let (mut engine, _home, target) = refused_before_call_rig();
+        let mut raced = host_report(
+            3,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_unknown_fact("win-a", "out-a", 0),
+                host_fact("peer-a", "out-a", 100, "na1"),
+            ],
+            "win-a",
+            None,
+        );
+        raced.gesture_barrier = barrier;
+        raced.member_attempts = vec![refused_before_call_exact_attempt(&target)];
+        let reply = host_accepted(&mut engine, &raced);
+        let reply_transfer = reply
+            .transfers
+            .iter()
+            .find(|t| t.operation_id == "op-2")
+            .unwrap_or_else(|| panic!("{name}: refused send in reply"));
+        assert!(
+            reply_transfer.held,
+            "{name}: the consumer-visible reply transfer is held: {reply_transfer:?}"
+        );
+        let retained = engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .find(|row| row.target.operation_id == "op-2")
+            .unwrap_or_else(|| panic!("{name}: refused send retained"));
+        assert!(
+            retained.target.held,
+            "{name}: a raw member reply with fallback homing and no \
+             independent proof latches held: {retained:?}"
+        );
+    }
+}
+
+#[test]
+fn host_send_refused_before_call_called_refused_unreadable_holds() {
+    // The same fallback-homing branch on a called refusal: the raw reply
+    // is a proven refusal, homing still falls back to the target, and no
+    // independent proof exists, so the transfer latches held.
+    let (mut engine, _home, target) = refused_before_call_rig();
+    let mut raced = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2"], "na1")],
+        vec![
+            host_unknown_fact("win-a", "out-a", 0),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ],
+        "win-a",
+        None,
+    );
+    raced.member_attempts = vec![MemberAttempt {
+        operation_id: "op-2".to_owned(),
+        window: WindowId("win-a".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: target.clone(),
+        disposition: crate::world_report::MemberDisposition::Called(FrameSetter::Refused),
+        pre: Some(refused_before_call_native_ref("out-a", "na1")),
+        post: Some(refused_before_call_native_ref("out-a", "na1")),
+        attempt_ms: 0,
+    }];
+    let reply = host_accepted(&mut engine, &raced);
+    let reply_transfer = reply
+        .transfers
+        .iter()
+        .find(|t| t.operation_id == "op-2")
+        .expect("called-refused send in reply");
+    assert!(
+        reply_transfer.held,
+        "the consumer-visible reply transfer is held: {reply_transfer:?}"
+    );
+    let retained = engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .find(|row| row.target.operation_id == "op-2")
+        .expect("called-refused send retained");
+    assert!(
+        retained.target.held,
+        "called refusal with fallback homing latches held: {retained:?}"
+    );
+}
+
+#[test]
+fn host_send_refused_before_call_other_foreground_retires_focus_and_warp() {
+    // Another focused window prevents foreground equality from retiring
+    // the request before refusal settlement handles it.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            warp: true,
+            fullscreen: true,
+            maximize: true,
+            native_sticky: true,
+            above: true,
+            ..Default::default()
+        },
+        vec![("cursorWarp".to_owned(), RawSettingValue::Bool(true))],
+    )
+    .expect("generation");
+    let screens = || vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")];
+    let natives = || {
+        vec![
+            host_native("out-a", &["na1", "na2"], "na1"),
+            host_native("out-b", &["nb1"], "nb1"),
+        ]
+    };
+    let windows = || {
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+            host_fact("win-b", "out-b", 800, "nb1"),
+        ]
+    };
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(1, screens(), natives(), windows(), "win-a", None),
+    );
+    let home = host_home(&engine, "win-a");
+    let target = boot
+        .workspaces
+        .iter()
+        .find(|row| row.native_binding.as_deref() == Some("na2"))
+        .expect("bound target")
+        .id
+        .clone();
+    let mut send_report = host_report(
+        2,
+        screens(),
+        natives(),
+        windows(),
+        "win-a",
+        Some((
+            2,
+            WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(target.clone()),
+                follow: true,
+            },
+        )),
+    );
+    send_report.cursor = Some((900, 10));
+    send_report.pointer_activity = Some(7);
+    let sent = host_accepted(&mut engine, &send_report);
+    assert!(sent.transfers.iter().any(|t| t.operation_id == "op-2"));
+    let focus = engine
+        .world
+        .focus
+        .pending_focus
+        .as_ref()
+        .expect("the follow send minted a pending focus");
+    assert_eq!(focus.cmd_seq, Some(2));
+    // The send publishes a held destination, which prevents a warp mint in
+    // that turn. Seed the correlated tuple to exercise its retirement.
+    engine.world.focus.pending_warp = Some(crate::world_cursor::PendingWarp {
+        id: "warp-1".to_owned(),
+        target: focus.target.clone(),
+        revision: focus.issued_revision,
+        output: focus.output.clone(),
+        workspace: WorkspaceId(focus.workspace.clone()),
+        point: (50, 50),
+        pointer_baseline: Some(7),
+    });
+    // The focused peer is a floating window, so no automatic-admission
+    // focus may re-emit for the rolled-back source home either: the
+    // refusal reply must carry neither request.
+    let mut peer = float_fact("peer-a", "out-a", 100, 100);
+    peer.native_workspace = NativeWorkspaceFact::Value("na1".to_owned());
+    let mut raced = host_report(
+        3,
+        screens(),
+        natives(),
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            peer,
+            host_fact("win-b", "out-b", 800, "nb1"),
+        ],
+        "peer-a",
+        None,
+    );
+    raced.cursor = Some((900, 10));
+    raced.pointer_activity = Some(7);
+    raced.member_attempts = vec![refused_before_call_exact_attempt(&target)];
+    let reply = host_accepted(&mut engine, &raced);
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the refused send settled: {:?}",
+        reply.transfers
+    );
+    assert_eq!(host_home(&engine, "win-a"), home);
+    assert!(
+        reply.focus_request.is_none() && reply.warp_request.is_none(),
+        "the refusal publishes neither focus nor warp: focus={:?} warp={:?}",
+        reply.focus_request,
+        reply.warp_request
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "the correlated pending focus retired: {:?}",
+        engine.world.focus.pending_focus
+    );
+    assert!(
+        engine.world.focus.pending_warp.is_none(),
+        "the correlated pending warp retired: {:?}",
+        engine.world.focus.pending_warp
+    );
+}
+
+#[test]
+fn host_send_refused_before_call_floating_follow_retires_focus_and_warp() {
+    // A floating-scope follow mints its explicit focus directly, with no
+    // retained-selection binding, so refusal retirement cannot depend on
+    // a retired binding revision existing.
+    let mut engine = engine_settle_host();
+    let screens = || vec![host_screen("out-a", 0, "a")];
+    let natives = || vec![host_native("out-a", &["na1", "na2"], "na1")];
+    let windows = || {
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ]
+    };
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(1, screens(), natives(), windows(), "win-a", None),
+    );
+    let target = boot
+        .workspaces
+        .iter()
+        .find(|row| row.native_binding.as_deref() == Some("na2"))
+        .expect("bound target")
+        .id
+        .clone();
+    // Floating scopes rebuild each run from per-domain tiling modes, so
+    // the destination becomes a floating scope through its tiling mode.
+    engine.world.workspace.tiling.insert(
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(target.clone()),
+        },
+        crate::world_report::TilingMode::Floating,
+    );
+    let sent = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            screens(),
+            natives(),
+            windows(),
+            "win-a",
+            Some((
+                2,
+                WorldCommand::Send {
+                    window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+                    target_output: OutputId("out-a".to_owned()),
+                    target_workspace: WorkspaceId(target.clone()),
+                    follow: true,
+                },
+            )),
+        ),
+    );
+    assert!(
+        sent.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "floating follow send retained: {:?}",
+        sent.transfers
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-2"),
+        "floating follow mints no selection binding: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("floating follow minted a pending focus");
+    assert_eq!(
+        pending.cmd_seq,
+        Some(2),
+        "floating follow focus carries the send command sequence: {pending:?}"
+    );
+    let mut raced = host_report(3, screens(), natives(), windows(), "peer-a", None);
+    raced.member_attempts = vec![refused_before_call_exact_attempt(&target)];
+    let reply = host_accepted(&mut engine, &raced);
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the floating refused send settled: {:?}",
+        reply.transfers
+    );
+    assert!(
+        reply.focus_request.is_none() && reply.warp_request.is_none(),
+        "the floating refusal publishes neither focus nor warp: focus={:?} warp={:?}",
+        reply.focus_request,
+        reply.warp_request
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "the floating follow pending focus retired: {:?}",
+        engine.world.focus.pending_focus
+    );
+}

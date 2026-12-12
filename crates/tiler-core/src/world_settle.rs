@@ -1213,6 +1213,46 @@ impl WorldTransaction<'_> {
     /// with it. Newer selections carry their own parent/revision and are
     /// never revoked, and a mismatched parent leaves all bindings untouched.
     fn retire_refused_follow(&mut self, parent_op: &str, command_seq: Option<u64>) {
+        // Capture exact focus/warp correlation before the bindings drop.
+        // A floating-scope follow mints its explicit focus directly with
+        // no retained-selection entry, so retirement cannot depend on a
+        // retired binding revision existing: the pending request also
+        // matches on its shown-operation stamp or its command sequence.
+        // A newer selection carries its own sequence and stamp, so it is
+        // never matched here.
+        let (focus_matches, warp_matches) = {
+            let pending = self.world.focus.pending_focus.as_ref();
+            let focus_matches = pending.is_some_and(|pending| {
+                pending.cause == FocusRequestCause::ExplicitCommand
+                    && (self
+                        .world
+                        .settlement
+                        .retained_selection
+                        .values()
+                        .filter(|binding| binding.parent_op == parent_op)
+                        .filter_map(|binding| binding.effect.as_ref())
+                        .any(|effect| {
+                            pending.id == effect.id
+                                && pending.target == effect.target
+                                && pending.issued_revision == effect.issued_revision
+                        })
+                        || pending
+                            .after_shown
+                            .as_ref()
+                            .is_some_and(|after| after.op == parent_op)
+                        || command_seq.is_some_and(|seq| pending.cmd_seq == Some(seq)))
+            });
+            // Without a matching focus retirement the pending warp belongs
+            // to an unrelated live focus; only the correlated focus's warp
+            // may retire here.
+            let warp_matches = focus_matches
+                && pending.is_some_and(|pending| {
+                    self.world.focus.pending_warp.as_ref().is_some_and(|warp| {
+                        warp.target == pending.target && warp.revision == pending.issued_revision
+                    })
+                });
+            (focus_matches, warp_matches)
+        };
         let mut revs: BTreeSet<u64> = BTreeSet::new();
         self.world
             .settlement
@@ -1227,6 +1267,15 @@ impl WorldTransaction<'_> {
                 }
                 !matched
             });
+        if focus_matches {
+            self.world.focus.pending_focus = None;
+            // With no pending request left, seeding refreshes the logical
+            // cursor from the observed foreground subject.
+            self.seed_focus_cursor();
+        }
+        if warp_matches {
+            self.world.focus.pending_warp = None;
+        }
         if revs.is_empty() {
             return;
         }
@@ -1502,7 +1551,13 @@ impl WorldTransaction<'_> {
                                 && !(independent_blocked_by_predecessors && !raw_arrival_proves);
                             if !independent_proves {
                                 let mut held = retained;
-                                if ambiguous {
+                                // Any raw member reply (proven refusal
+                                // included) with fallback homing at the
+                                // target and no independent arrival proof
+                                // latches held: the reply already spent
+                                // its call, so the flight must never
+                                // publish as live/re-dispatchable.
+                                if raw_member.is_some() {
                                     held.target.held = true;
                                 }
                                 keep.push(held);
