@@ -18,6 +18,14 @@ path = "src/bin/probe_target.rs"
 name = "integration"
 path = "tests/integration/main.rs"
 
+# Main-thread-only native keyboard-layout snapshot check: `main` must
+# run on the process main thread, which libtest's spawned threads
+# cannot provide.
+[[test]]
+name = "keyboard_layout_main"
+path = "tests/keyboard_layout_main.rs"
+harness = false
+
 [features]
 test-support = []
 

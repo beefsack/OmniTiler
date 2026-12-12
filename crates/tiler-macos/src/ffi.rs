@@ -12367,6 +12367,11 @@ mod macos {
 
     type TisCopyCurrentFn = unsafe extern "C" fn() -> RawRef;
     type TisGetPropertyFn = unsafe extern "C" fn(RawRef, RawConstRef) -> RawConstRef;
+    // SDK `UnicodeUtilities.h`: `OSStatus UCKeyTranslate(const
+    // UCKeyboardLayout *, UInt16, UInt16, UInt32, UInt32, OptionBits,
+    // UInt32 *, UniCharCount, UniCharCount *, UniChar [])` with
+    // `UniCharCount` = `unsigned long` (`MacTypes.h`), i.e. `usize` on
+    // 64-bit macOS — params 8/9 below are pointer-width, not `u32`.
     type UcKeyTranslateFn = unsafe extern "C" fn(
         *const u8,
         u16,
@@ -12375,8 +12380,8 @@ mod macos {
         u32,
         u32,
         *mut u32,
-        u32,
-        *mut u32,
+        usize,
+        *mut usize,
         *mut u16,
     ) -> i32;
     type LmGetKbdTypeFn = unsafe extern "C" fn() -> u8;
@@ -12526,7 +12531,7 @@ mod macos {
             let translate_plane = |code: u16, modifiers: u32| -> Option<u8> {
                 let mut dead_keys: u32 = 0;
                 let mut buf = [0u16; 4];
-                let mut len: u32 = 0;
+                let mut len: usize = 0;
                 // SAFETY: `uchr` points into the retained `data` bytes
                 // above; code < 128; dead/len/buf are live stack
                 // locals; max length matches the buffer; action 3 is
@@ -12549,7 +12554,7 @@ mod macos {
                 if status != 0 {
                     return None;
                 }
-                super::keyboard_layout_glyph(&buf[..(len as usize).min(buf.len())])
+                super::keyboard_layout_glyph(&buf[..len.min(buf.len())])
             };
             let mut table: super::KeyboardLayoutTable = [(None, None); 128];
             for code in 0..128u16 {
@@ -12561,6 +12566,25 @@ mod macos {
             });
         }
         None
+    }
+
+    /// Test-support bridge for the `harness=false` keyboard-layout
+    /// main-thread test (`tests/keyboard_layout_main.rs`): builds the
+    /// unforgeable marker internally (fails closed off the main thread)
+    /// and returns the count of ASCII-alphabetic base-plane glyphs in
+    /// the native snapshot, so the external test binary needs no
+    /// `objc2` dependency and no crate-private types.
+    #[cfg(feature = "test-support")]
+    pub fn keyboard_layout_letter_count_for_test() -> Option<usize> {
+        let mtm = objc2::MainThreadMarker::new()?;
+        let snapshot = current_keyboard_layout_snapshot(mtm)?;
+        Some(
+            snapshot
+                .table
+                .iter()
+                .filter(|(base, _)| matches!(base, Some(c) if c.is_ascii_alphabetic()))
+                .count(),
+        )
     }
 
     // -- Keyboard-layout-change distributed observer (main thread) --
@@ -12668,6 +12692,8 @@ pub(crate) use macos::TapChordTable;
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::install_controller_notification_guard;
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+pub use macos::keyboard_layout_letter_count_for_test;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     KeyboardLayoutChangeGuard, current_keyboard_layout_snapshot,
