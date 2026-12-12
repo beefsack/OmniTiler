@@ -1346,6 +1346,11 @@ pub fn select_scoped_reread_trigger(
 /// refuse whole (`build_scoped_snapshot`) and preserve retained state, so
 /// the backstop never publishes a partial replacement. Failure backoff uses
 /// the same cadence (a failed reread never retries faster than this).
+///
+/// D1: 2 s halves idle backstop rereads versus the old 1 s cadence without
+/// delaying notifications; only silent-source recovery waits. This passed
+/// the single-window idle budget. Coalesce onto `HostRecoveryGrid` if
+/// multi-app idle or G3 exceeds the process-wide budget.
 pub const SCOPED_BACKSTOP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Registration failure keeps its own retry interval.
@@ -1364,6 +1369,22 @@ pub(crate) fn observer_registration_attempt_due(
         None => true,
         Some(retry_at) => !paused && now >= retry_at,
     }
+}
+
+/// Park without a deadline if paused or unable to register: polling an
+/// expired retry without a context spins without making an attempt. A
+/// context publication or pause edge wakes the owner for the real retry.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+pub(crate) fn observer_retry_poll_deadline(
+    paused: bool,
+    has_native_context: bool,
+    retry_at: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    if paused || !has_native_context {
+        return None;
+    }
+    retry_at
 }
 
 /// Pure backstop decision over millisecond timestamps (fake-clock seam for
@@ -2785,14 +2806,14 @@ mod native {
         /// event-driven only.
         pub(super) fn next_poll_deadline_native(&self) -> Option<std::time::Instant> {
             if self.observer.is_none() {
-                // Suspended observer retry under game pause: no periodic
-                // deadline exists until the pause falling edge wakes
-                // this owner (events still wake it immediately).
-                let paused = self
-                    .hook
-                    .as_ref()
-                    .is_some_and(|hook| hook.cell.game_paused());
-                return if paused { None } else { self.observer_retry_at };
+                let hook = self.hook.as_ref()?;
+                let paused = hook.cell.game_paused();
+                let has_native_context = !paused && hook.cell.load().is_some();
+                return super::observer_retry_poll_deadline(
+                    paused,
+                    has_native_context,
+                    self.observer_retry_at,
+                );
             }
             let hook = self.hook.as_ref()?;
             let paused = hook.cell.game_paused();

@@ -201,6 +201,30 @@ fn observer_registration_retry_waits_for_its_deadline_unless_first_creation() {
 }
 
 #[test]
+fn missing_observer_deadline_parks_without_context_but_recovers_with_one() {
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let stale = Some(now - Duration::from_secs(5));
+    let future = Some(now + Duration::from_secs(1));
+    // Spin regression: no observer and a cleared native context. The poll
+    // refuses before any registration attempt, so no retry instant — stale
+    // in the past or still ahead — may arm an immediate/future deadline;
+    // the owner parks event-driven until republication wakes it.
+    assert_eq!(observer_retry_poll_deadline(false, false, stale), None);
+    assert_eq!(observer_retry_poll_deadline(false, false, future), None);
+    assert_eq!(observer_retry_poll_deadline(false, false, None), None);
+    // Game pause withholds the deadline even with a context (unchanged).
+    assert_eq!(observer_retry_poll_deadline(true, true, stale), None);
+    // Real recovery preserved: with a context published the retry instant
+    // is honoured as-is — a stale one is due and runs on the next poll, a
+    // future one keeps its backoff, and first creation stays immediate.
+    assert_eq!(observer_retry_poll_deadline(false, true, stale), stale);
+    assert_eq!(observer_retry_poll_deadline(false, true, future), future);
+    assert_eq!(observer_retry_poll_deadline(false, true, None), None);
+}
+
+#[test]
 fn window_subscription_set_carries_the_minimize_pair() {
     // The tile-path consumer of the window-level set: minimize and
     // deminimize must ride alongside move/resize/destroyed, or the

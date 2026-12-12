@@ -3637,8 +3637,12 @@ pub(crate) fn process_job(
             // can promote a deferred receipt; otherwise there is no
             // covering truth to carry and a report would be speculative.
             let dispatch = dispatch_context(shared, session);
-            if !session.has_pending_creations()
-                && !session.has_eligible_deferred_creations(&dispatch)
+            // After topology invalidation a synthetic report would drain
+            // the receipt against `space: 0`. Leave it pending so the next
+            // native publication queues a reconcile against real topology.
+            if (session.is_native() && !matches!(dispatch, DispatchContext::Native(_)))
+                || (!session.has_pending_creations()
+                    && !session.has_eligible_deferred_creations(&dispatch))
             {
                 // Shared -> Inbox, as in the NativeCreation settle above.
                 let mut guard = lock_shared(shared);
@@ -15824,6 +15828,82 @@ mod trailing_join_tests {
             );
             let _ = reply;
         }
+    }
+
+    /// A creation reconcile that lands after topology
+    /// invalidation (native mode, no published native context) must never
+    /// fall back to a Synthetic dispatch, whose skeleton build would drain
+    /// the pending receipt against `space: 0` truth. The receipt lane and
+    /// the shared pending hint stay armed until a genuine native context
+    /// republishes and a native reconcile carries the receipt.
+    #[test]
+    fn creation_receipt_reconcile_without_native_context_keeps_receipt_pending() {
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(ctx(), retained_occupied_trailing());
+        // The unconditional pending lane (unchanged Accepted leg), armed
+        // exactly as the NativeCreation settle arms the shared hint.
+        let wake = session.queue_creation_receipt(
+            &crate::world_runtime::DispatchContext::native(ctx()),
+            crate::runtime_types::CreationWitness::acquired_now(),
+            "op-receipt-stranded",
+            "ws-3",
+            output(),
+            FrameSetter::Accepted,
+            &[1, 277],
+            &[1, 277],
+            None,
+            crate::input_eligibility::now_ms(),
+        );
+        assert!(wake && session.has_pending_creations());
+        lock_shared(&shared).creation_receipt_pending = true;
+
+        // Topology invalidation clears the published context and its
+        // publication while the receipt is still owed.
+        {
+            let mut guard = lock_shared(&shared);
+            guard.native_context = None;
+            guard.native_publication = None;
+        }
+        let revision_before = session.engine_mut().state_revision();
+        process_job(
+            EngineJob::CreationReceiptReconcile,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(
+            session.has_pending_creations(),
+            "invalidated native reconcile must not drain the receipt into a synthetic report"
+        );
+        assert!(
+            lock_shared(&shared).creation_receipt_pending,
+            "pending hint stays armed so republication queues the covering reconcile"
+        );
+        assert_eq!(
+            session.engine_mut().state_revision(),
+            revision_before,
+            "no report is dispatched without a native context"
+        );
+
+        // Republication recovers: the next reconcile runs against a real
+        // native context and its build drains the stranded receipt.
+        lock_shared(&shared).native_context = Some(ctx());
+        process_job(
+            EngineJob::CreationReceiptReconcile,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(
+            !session.has_pending_creations(),
+            "republished native context drains the stranded receipt"
+        );
     }
 }
 
