@@ -75,6 +75,7 @@ something looks subtle or surprising.
 
 ### D. Rust First, Memory Safety & Simplicity (`docs/principles.md#simplicity`, `#rust-and-memory-safety`, `#file-size`)
 - Safe Rust crates preserve `#![forbid(unsafe_code)]`; any unavoidable `unsafe` stays minimal and isolated behind safe APIs.
+- For manually `dlsym`'d / `transmute`'d FFI function pointers, verify every parameter and return width against the host SDK C header (especially `unsigned long` / `size_t` / `UniCharCount` vs `u32` on 64-bit targets), particularly when the call site lacks live execution coverage.
 - Required C++ uses RAII (no owning raw `new` pointers) and runs under ASan/UBSan in CI.
 - Replaced code, shims, and compatibility paths are deleted in the same change (or tracked in `docs/backlog.md`).
 - No unjustified timeouts, expiry windows, or retry caps without a stated reason at definition.
@@ -82,6 +83,7 @@ something looks subtle or surprising.
 
 ### E. Test Honesty & Verification (`docs/principles.md#testing`)
 - Fixtures match real producer wire shapes (sentinel values, native types, object disappearance).
+- For string-parsed log or trace assertions in unit tests, cross-check the test fixture string against the producer's exact `format!`/`Debug` implementation (including newtype `Debug` formatting) so synthetic fixtures cannot mask a real-output mismatch.
 - Whenever a commit modifies existing test assertions, confirm the change reflects intended spec/contract semantics rather than hiding a regression.
 - Verify offline vs live evidence honesty: live-untested items must not be marked fully closed without keeping deferred live verification tracked in `docs/backlog.md` or port notes.
 - Run fast read-only checks when the working tree is not contending with active builds (for example `git ls-files docs/changes/archive`, `node scripts/check-anti-cheat.mjs`, `node --test scripts/*.test.mjs`, or targeted read-only linters/tests).
