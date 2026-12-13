@@ -7054,10 +7054,10 @@ mod macos {
     }
 
     /// One-shot self-pipe callback: intentionally empty. The byte stays
-    /// queued until the owning thread's post-park
-    /// [`RunloopWake::service_wake`] drains and re-arms; keeping the
-    /// callback minimal (no reads, no log, no panic) matches the observer
-    /// callback policy (callback bodies never panic).
+    /// queued until the owning thread's next `service_wake` (park entry
+    /// or park return) drains and re-arms; keeping the callback minimal
+    /// (no reads, no log, no panic) matches the observer callback policy
+    /// (callback bodies never panic).
     unsafe extern "C-unwind" fn main_wake_callback(
         _fd: *mut CFFileDescriptor,
         _flags: CFOptionFlags,
@@ -7185,6 +7185,18 @@ mod macos {
             seen: u64,
             deadline: Option<std::time::Instant>,
         ) -> super::RunloopPark {
+            // Re-arm + drain BEFORE the generation recheck: an external
+            // pump on this thread since the last park (loop-top
+            // `pump_runloop_once(0)`, an AppKit event drain) may already
+            // have handled the one-shot wake source outside any park —
+            // empty callback, callbacks auto-disabled, poke byte still
+            // queued. Entering the runloop in that state would sleep
+            // deaf until the deadline. Servicing first closes the race
+            // for every publisher: one signalling during the drain
+            // advances the generation the recheck below observes (fast
+            // path), and one signalling after it writes onto an armed
+            // descriptor the runloop below handles promptly.
+            self.service_wake();
             if self.signal.generation() != seen {
                 return super::RunloopPark::Signaled;
             }
@@ -7215,11 +7227,16 @@ mod macos {
         }
 
         /// Re-arm the one-shot descriptor callback, then drain every
-        /// pending poke byte (coalesced bursts collapse here). Runs on the
-        /// owning thread after every park return. Correctness never depends
-        /// on the byte — the generation is the truth — so a drain/re-arm
-        /// race only ever costs a redundant immediate park return and can
-        /// never lose work.
+        /// pending poke byte (coalesced bursts collapse here). Runs on
+        /// the owning thread at every park entry (before the generation
+        /// recheck, so an external pump that already consumed the
+        /// one-shot source outside a park cannot leave the park deaf)
+        /// and after every park return. Correctness never depends on
+        /// the byte — the generation is the truth — so a drain/re-arm
+        /// race only ever costs a redundant immediate park return and
+        /// can never lose work: a signal landing during the drain
+        /// either advances the generation the caller's recheck observes
+        /// or writes its byte onto the just-armed descriptor.
         fn service_wake(&self) {
             self.fd_ref.enable_call_backs(kCFFileDescriptorReadCallBack);
             let mut buf = [0u8; 256];
@@ -15321,6 +15338,185 @@ mod tests {
         rl.remove_source(Some(&source), mode);
         fd_ref.invalidate();
         assert_eq!(outcome, RunloopPark::SourceHandled);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runloop_wake_external_pump_cannot_deafen_the_park() {
+        // Regression for the per-hop ~1 s delay: the loop-top external
+        // pump (`pump_runloop_once(0)`, as in the tile main loop before
+        // its generation snapshot and sticky takes) services the same
+        // runloop OUTSIDE the park and handles the one-shot
+        // `CFFileDescriptor` wake source. The callback is empty, so the
+        // callback auto-disables and the poke byte stays queued —
+        // `service_wake` (re-arm + drain) ran only after an actual
+        // park — and the next park slept deaf until its deadline even
+        // though a publisher signalled during it.
+        //
+        // Forced order, causal (no sleeps; the only time witness is
+        // "returned strictly before the park bound", an exact
+        // event-order fact, never an elapsed-duration threshold):
+        // claim signal -> external pump -> claim take -> park entered
+        // (runloop observer entry, i.e. past the park's generation
+        // check) -> real select-ticket enqueue + signal.
+        // The park must return `Signaled` strictly before its bound
+        // and the signalled ticket must be pending for service; the
+        // legacy deaf park returns only at the bound.
+        use objc2_core_foundation::{
+            CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CFRunLoopObserverContext,
+            CFRunLoopRunResult, kCFRunLoopDefaultMode,
+        };
+        use std::sync::atomic::AtomicBool as TestAtomicBool;
+        use std::time::Duration;
+
+        unsafe extern "C-unwind" fn parked_observer(
+            _observer: *mut CFRunLoopObserver,
+            activity: CFRunLoopActivity,
+            info: *mut std::ffi::c_void,
+        ) {
+            if (activity == CFRunLoopActivity::Entry
+                || activity == CFRunLoopActivity::BeforeWaiting)
+                && !info.is_null()
+            {
+                // SAFETY: `info` is the test's `Arc<AtomicBool>` payload,
+                // kept alive and unmoved on this thread until the
+                // observer is removed below; the callback only stores.
+                unsafe {
+                    (*(info as *const TestAtomicBool)).store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let wake = test_runloop_wake();
+        let signal = wake.signal_handle();
+        let channel = crate::select_main_request::SelectMainRequestChannel::new(signal.clone());
+
+        // Observer on the default mode: sets `entered` only once the
+        // park's runloop has entered — after its generation check.
+        let entered = Arc::new(TestAtomicBool::new(false));
+        let release = Arc::new(TestAtomicBool::new(false));
+        let rl = CFRunLoop::current().expect("test thread runloop");
+        // SAFETY: extern-static default-mode read (same pattern as the
+        // descriptor source test above).
+        let mode = unsafe { kCFRunLoopDefaultMode };
+        let mut context = CFRunLoopObserverContext {
+            version: 0,
+            info: Arc::as_ptr(&entered).cast_mut().cast::<std::ffi::c_void>(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+        };
+        // SAFETY: the callback stores only through `info` into the live
+        // `entered` payload, which outlives the observer (removed
+        // below before the Arc drops); no retain/release hooks, so the
+        // test owns the payload lifetime.
+        let observer = unsafe {
+            CFRunLoopObserver::new(
+                None,
+                (CFRunLoopActivity::Entry | CFRunLoopActivity::BeforeWaiting).bits(),
+                true,
+                0,
+                Some(parked_observer),
+                &mut context,
+            )
+        }
+        .expect("test observer");
+        rl.add_observer(Some(&observer), mode);
+
+        // Claim first: sticky flag set, then signal (publisher protocol).
+        let claim_pending = TestAtomicBool::new(false);
+        claim_pending.store(true, Ordering::SeqCst);
+        signal.signal();
+        // External pump in the tile loop-top shape (production:
+        // zero-time `pump_runloop_once(0)` servicing an already-ready
+        // source). Descriptor readiness can queue asynchronously, so a
+        // bounded run forces it and asserts the precondition exactly:
+        // the sole wake source is handled outside any park.
+        let pumped = CFRunLoop::run_in_mode(mode, 5.0, true);
+        assert_eq!(
+            pumped,
+            CFRunLoopRunResult::HandledSource,
+            "external pump must handle the wake source outside the park"
+        );
+        // Loop-top snapshot after the pump, then the claim take.
+        let seen = signal.generation();
+        assert!(
+            claim_pending.swap(false, Ordering::SeqCst),
+            "claim taken after the pump"
+        );
+
+        // The pump phase may already have fired the entry observer;
+        // reset so only the park's own entry releases the publisher.
+        // `release` is the escape hatch set after the park returns, so
+        // the publisher can never spin forever if a broken park never
+        // reaches its runloop wait.
+        entered.store(false, Ordering::SeqCst);
+        let publisher = {
+            let channel = channel.clone();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            std::thread::spawn(move || {
+                while !entered.load(Ordering::SeqCst) && !release.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                // Enqueue second, through the real channel (slot publish
+                // first, wake signal second), only once the park is
+                // inside the runloop.
+                let latch = SpaceSelectLatch::detached();
+                let cancel = Arc::new(TestAtomicBool::new(false));
+                channel.request(
+                    crate::select_main_request::SelectMainRequestKind::Frontmost,
+                    crate::select_main_request::SelectMainRequestScope::Normal,
+                    &latch,
+                    &cancel,
+                    std::time::Instant::now() + Duration::from_secs(10),
+                )
+            })
+        };
+        let bound = std::time::Instant::now() + Duration::from_secs(2);
+        // Park like the production loop: a handled source without a
+        // signal re-parks against the same bound; only the publisher's
+        // signal (or the bound) ends the wait.
+        let mut outcome = wake.park_until(seen, bound);
+        while outcome == RunloopPark::SourceHandled {
+            outcome = wake.park_until(seen, bound);
+        }
+        let prompt = outcome == RunloopPark::Signaled && std::time::Instant::now() < bound;
+        release.store(true, Ordering::SeqCst);
+        rl.remove_observer(Some(&observer), mode);
+        drop(observer);
+        // Service or release deterministically either way so the
+        // publisher always terminates (on the legacy deaf path the
+        // ticket is still pending after the bound, so service succeeds
+        // and only the promptness witness fails).
+        let serviced = if channel.has_pending() {
+            channel.service(|kind| {
+                assert_eq!(
+                    kind,
+                    crate::select_main_request::SelectMainRequestKind::Frontmost
+                );
+                crate::select_main_request::SelectMainResponse::Frontmost(None)
+            })
+        } else {
+            channel.close();
+            None
+        };
+        let reply = publisher.join().expect("publisher");
+        assert!(
+            prompt,
+            "second signal during the park must wake it before the bound, \
+             not leave it deaf until the bound (outcome: {outcome:?})"
+        );
+        assert_eq!(
+            serviced,
+            Some(crate::select_main_request::SelectMainServiceOutcome::Serviced)
+        );
+        assert_eq!(
+            reply,
+            Ok(crate::select_main_request::SelectMainResponse::Frontmost(
+                None
+            ))
+        );
     }
 
     #[test]
