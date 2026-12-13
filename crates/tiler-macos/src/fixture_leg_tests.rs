@@ -66,6 +66,57 @@ fn composite_readback_chord_refuses_mixed_and_product_shapes() {
 }
 
 #[test]
+fn composite_secondary_chords_pin_explicit_target_without_fallback() {
+    use CompositeKind::{Normal, Reopen};
+    let leg = |chord: &str| CompositeLeg::from_chord(chord).unwrap();
+    // Default (no segment) stays the main target on every existing kind.
+    assert_eq!(
+        leg(COMPOSITE_READBACK_CHORD),
+        CompositeLeg {
+            kind: Normal,
+            secondary: false,
+        }
+    );
+    assert_eq!(leg("composite-readback-reopen").kind, Reopen);
+    assert!(!leg("composite-readback-reopen").secondary);
+    assert_eq!(
+        leg("composite-readback-unrelated-close").kind,
+        CompositeKind::UnrelatedClose
+    );
+    assert_eq!(
+        leg("composite-readback-unexpected-row").kind,
+        CompositeKind::UnexpectedRow
+    );
+    // Only the exact secondary normal and reopen chords pin the explicit
+    // non-main target.
+    assert_eq!(leg("composite-readback-secondary").kind, Normal);
+    assert!(leg("composite-readback-secondary").secondary);
+    assert_eq!(leg("composite-readback-reopen-secondary").kind, Reopen);
+    assert!(leg("composite-readback-reopen-secondary").secondary);
+    // Every other secondary spelling — the infix alias, secondary
+    // negatives, doubled or bogus segments — is unknown, never parsed
+    // as a main-target chord.
+    for chord in [
+        "composite-readback-secondary-reopen",
+        "composite-readback-unrelated-close-secondary",
+        "composite-readback-unexpected-row-secondary",
+        "composite-readback-secondary-secondary",
+        "composite-readback-secondary-bogus",
+        "composite-readback-bogus-secondary",
+        "composite-readback-secondar",
+        "secondary",
+    ] {
+        assert!(CompositeLeg::from_chord(chord).is_none(), "{chord}");
+    }
+    // The secondary arm inherits the same alone/Compatible usage gate.
+    let mut authentic = test_opts(vec!["composite-readback-secondary"]);
+    authentic.preset = InputPreset::Authentic;
+    let err = run_fixture_leg(authentic).unwrap_err();
+    assert_eq!(err.0, 2);
+    assert!(err.1.contains("needs --preset compatible"), "{}", err.1);
+}
+
+#[test]
 fn stripped_fixture_requirement_refuses_at_preflight() {
     let mut opts = test_opts(vec![DETACHED_FULLSCREEN_CHORD]);
     opts.signer =

@@ -16,7 +16,7 @@ use crate::composite_readback::{
     COMPOSITE_SAMPLE_INTERVAL_MS, CgPresentation, CompositeCandidate, CompositeRefusal,
     ProcessIdentity, composite_would_post, presentation_for_pid,
 };
-use crate::fixture_leg::CompositeLeg;
+use crate::fixture_leg::{CompositeKind, CompositeLeg};
 use crate::live_leg::{FixtureRecord, LegTransport, LiveLeg, LiveLegTransport};
 use crate::mc_lifecycle::{await_create_effect, live};
 use crate::mc_probe::{ActionBudget, McSurface, TopologySnapshot};
@@ -137,18 +137,17 @@ fn readback_error(stage: &str, error: impl std::fmt::Display, evidence: Value) -
 fn append(
     leg: &mut LiveLeg<LiveLegTransport>,
     route: Route,
+    pin: &crate::fixture_shared::DisplayPin,
     before: &TopologySnapshot,
     on_press: impl FnOnce(&mut LiveLeg<LiveLegTransport>, Instant),
 ) -> Result<u64, String> {
-    let [row] = before.displays.as_slice() else {
-        return Err("append requires one display".to_owned());
-    };
-    let uuid = row
-        .identifier
-        .as_deref()
-        .ok_or("managed display UUID unreadable")?;
-    if row.spaces.len() >= 9 {
-        return Err("append requires one display and a free Desktop ordinal through 9".to_owned());
+    let (_, count) =
+        crate::mc_lifecycle::display_cgid_of_pinned(before, pin.row, pin.cg_id, &pin.uuid)
+            .map_err(|error| error.to_string())?;
+    if count >= 9 {
+        return Err(
+            "append requires a free Desktop ordinal through 9 on the pinned display".to_owned(),
+        );
     }
     if !live::windowmanager_identity_continues(route.identity) {
         return Err("WindowManager identity changed before append".to_owned());
@@ -159,8 +158,10 @@ fn append(
     // expiry refuses before dispatch. Same shape as the shared fixture add.
     let outcome = live::fixture_add_space_observed(
         before,
-        route.cgid,
-        uuid,
+        pin.row,
+        pin.cg_id,
+        &pin.uuid,
+        route.identity,
         &mut ActionBudget::new(45),
         |pid| {
             pressed_pid = Some(pid);
@@ -168,17 +169,22 @@ fn append(
         },
     )
     .map_err(|error| error.to_string())?;
-    let (_, sid) = await_create_effect(before, 0)
-        .or_else(|| await_create_effect(before, 0))
+    let (_, sid) = await_create_effect(before, pin.row)
+        .or_else(|| await_create_effect(before, pin.row))
         .ok_or_else(|| format!("accepted AX add press, but exact tail never settled; current topology {:?}; no guessed ownership", live::fresh_snapshot().ok()))?;
-    leg.note_owned_space(0, sid);
+    // Ownership is recorded before any later failure below (close
+    // shortfall or identity change), so teardown removes exactly the
+    // accepted append on the pinned row.
+    leg.note_owned_space(pin.row, sid);
     if let Some(error) = outcome.close_error {
         return Err(format!(
             "append tracked; Mission Control close unproven: {error}"
         ));
     }
-    if pressed_pid != Some(route.identity.pid) {
-        return Err("append tracked; WindowManager PID changed at press".to_owned());
+    if pressed_pid != Some(route.identity.pid)
+        || !live::windowmanager_identity_continues(route.identity)
+    {
+        return Err("append tracked; WindowManager identity changed at press".to_owned());
     }
     Ok(sid)
 }
@@ -237,19 +243,33 @@ fn run_trial(
     leg: &mut LiveLeg<LiveLegTransport>,
     mode: CompositeLeg,
     route: Route,
+    pin: &crate::fixture_shared::DisplayPin,
+    expected: &TopologySnapshot,
     fixture_window: Option<(&FixtureRecord, u32)>,
 ) -> Result<Value, (i32, String)> {
     let before =
         live::fresh_snapshot().map_err(|e| readback_error("pre-append", e, Value::Null))?;
-    let source_sid = before
-        .displays
-        .first()
-        .and_then(|row| row.current)
+    // Never adopt unplanned drift: the trial-entry topology must equal
+    // the fenced baseline exactly, or that baseline plus precisely the
+    // staged unrelated-close owned append (current on the pinned row,
+    // siblings unchanged) when that branch staged one.
+    if before != *expected {
+        return Err(readback_error(
+            "pre-append",
+            "trial-entry topology does not exactly match the fenced baseline; refusing unplanned drift",
+            json!({
+                "expected": expected.ordered_layouts(),
+                "observed": before.ordered_layouts(),
+            }),
+        ));
+    }
+    let source_sid = before.displays[pin.row]
+        .current
         .ok_or_else(|| readback_error("pre-append", "current source unavailable", Value::Null))?;
     let stop = Arc::new(AtomicBool::new(false));
     let mut capture = None;
     let mut unrelated = None;
-    let created = append(leg, route, &before, |leg, pressed| {
+    let created = append(leg, route, pin, &before, |leg, pressed| {
         let stop = Arc::clone(&stop);
         capture = Some((
             pressed,
@@ -277,7 +297,7 @@ fn run_trial(
             surface: McSurface::WindowManager,
             identity: route.identity,
         },
-        display: 0,
+        display: pin.row,
         source_sid,
         appended_sid: sid,
         original: before,
@@ -294,6 +314,7 @@ fn run_trial(
     samples.push(fresh);
     let mut report = json!({
         "proof": "CompositeReadback", "posts": 0, "samples": samples.len(),
+        "display_row": pin.row, "secondary_target": mode.secondary,
         "transient_cg_present_refusals": samples.iter().filter(|s| s.verdict(route, pressed, &candidate, s.completed) == Err(CompositeRefusal::CgPresent)).count(),
         "first_would_post_after_press_ms": first_would_post, "fresh_verdict": verdict_token(initial),
         "fresh_sample_to_decision_ms": samples.last().map(|s| s.age(decision)),
@@ -302,23 +323,23 @@ fn run_trial(
     if let Err(reason) = initial {
         return Err(readback_error("post-append", reason.reason(), report));
     }
-    match mode {
-        CompositeLeg::Normal => return Ok(report),
-        CompositeLeg::UnexpectedRow => {
+    match mode.kind {
+        CompositeKind::Normal => return Ok(report),
+        CompositeKind::UnexpectedRow => {
             let row = live::fresh_snapshot()
                 .map_err(|e| readback_error("unexpected-row", e, report.clone()))?;
-            append(leg, route, &row, |_, _| {})
+            append(leg, route, pin, &row, |_, _| {})
                 .map_err(|e| readback_error("unexpected-row", e, report.clone()))?;
         }
-        CompositeLeg::Reopen => {
+        CompositeKind::Reopen => {
             if !live::mc_open().map_err(|e| readback_error("reopen", e, report.clone()))? {
                 return Err(readback_error("reopen", "did not own the reopen", report));
             }
             report["reopen_after_closed_proof_ms"] = json!(milliseconds(decision.elapsed()));
         }
-        CompositeLeg::UnrelatedClose => {}
+        CompositeKind::UnrelatedClose => {}
     }
-    let (negative, checked_at) = if matches!(mode, CompositeLeg::UnrelatedClose) {
+    let (negative, checked_at) = if matches!(mode.kind, CompositeKind::UnrelatedClose) {
         let negative = unrelated
             .ok_or_else(|| {
                 readback_error(
@@ -337,15 +358,19 @@ fn run_trial(
     let refusal = negative.verdict(route, pressed, &candidate, checked_at);
     report["negative_verdict"] = json!(verdict_token(refusal));
     report["negative_sample_to_decision_ms"] = json!(negative.age(checked_at));
-    if matches!(mode, CompositeLeg::Reopen) {
+    if matches!(mode.kind, CompositeKind::Reopen) {
         live::mc_close().map_err(|e| readback_error("reopen-cleanup", e, report.clone()))?;
     }
-    let expected = match mode {
-        CompositeLeg::UnexpectedRow => CompositeRefusal::TopologyDrift,
+    let expected_refusal = match mode.kind {
+        CompositeKind::UnexpectedRow => CompositeRefusal::TopologyDrift,
         _ => CompositeRefusal::AxPresent,
     };
-    if refusal != Err(expected) {
-        return Err(readback_error("negative", expected.reason(), report));
+    if refusal != Err(expected_refusal) {
+        return Err(readback_error(
+            "negative",
+            expected_refusal.reason(),
+            report,
+        ));
     }
     Ok(report)
 }
@@ -360,26 +385,14 @@ pub(crate) fn run(
     let major = crate::ffi::macos_major()
         .filter(|&major| major >= COMPOSITE_MIN_MACOS_MAJOR)
         .ok_or_else(|| setup("requires macOS 27+".to_owned()))?;
-    let initial = live::fresh_snapshot().map_err(|e| setup(e.to_string()))?;
-    let displays = crate::ffi::ns_display_snapshot().map_err(setup)?;
-    let ([row], [screen]) = (initial.displays.as_slice(), displays.as_slice()) else {
-        return Err(setup("requires one active display".to_owned()));
-    };
-    if row.identifier.is_none()
-        || row.identifier != screen.uuid
-        || row
-            .spaces
-            .first()
-            .is_none_or(|sid| Some(*sid) != row.current)
-    {
-        return Err(setup(
-            "requires a joined display with Desktop 1 current".to_owned(),
-        ));
-    }
+    let rows = crate::ffi::sls_display_rows().map_err(setup)?;
+    let initial = TopologySnapshot::from_rows(&rows);
+    let pin =
+        crate::fixture_shared::bind_composite_display(&rows, mode.secondary).map_err(setup)?;
     let identity = live::fixture_windowmanager_identity().map_err(|e| setup(e.to_string()))?;
     let route = Route {
         major,
-        cgid: screen.cg_id,
+        cgid: pin.cg_id,
         identity,
     };
     let baseline_start = Instant::now();
@@ -406,9 +419,29 @@ pub(crate) fn run(
         }
     }
     let baseline_ms = milliseconds(baseline_start.elapsed());
-    leg.prove_return()?;
-    let owned_window = if matches!(mode, CompositeLeg::UnrelatedClose) {
-        let owned = crate::fixture_owned_space::append_post_only_owned_space_on(leg, 0)?;
+    leg.prove_return_on(pin.row)?;
+    // `prove_return_on` restores the leg-begin baseline, which may
+    // predate this preflight: immediately re-fence the exact preflight
+    // topology and never adopt any drift it left behind.
+    let after_return = live::fresh_snapshot().map_err(|e| setup(e.to_string()))?;
+    if after_return != initial {
+        return Err(readback_error(
+            "preflight",
+            "return proof did not restore the exact preflight topology; refusing unplanned baseline drift",
+            json!({
+                "expected": initial.ordered_layouts(),
+                "observed": after_return.ordered_layouts(),
+            }),
+        ));
+    }
+    let mut expected = initial;
+    let owned_window = if matches!(mode.kind, CompositeKind::UnrelatedClose) {
+        let owned = crate::fixture_owned_space::append_post_only_owned_space_on(leg, pin.row)?;
+        // The staging append on the pinned row is the only permitted
+        // deviation from the baseline; all sibling rows must stay exact.
+        let row = &mut expected.displays[pin.row];
+        row.spaces.push(owned.sid);
+        row.current = Some(owned.sid);
         let joined = crate::fixture_leg::spawn_join_owned_windows(
             leg,
             fixture.pid,
@@ -433,7 +466,7 @@ pub(crate) fn run(
     } else {
         None
     };
-    let mut report = run_trial(leg, mode, route, owned_window)?;
+    let mut report = run_trial(leg, mode, route, &pin, &expected, owned_window)?;
     report["closed_baseline"] =
         json!({"samples": BASELINE_SAMPLES, "all_absent": true, "duration_ms": baseline_ms});
     Ok(report)

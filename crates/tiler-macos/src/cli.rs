@@ -730,9 +730,12 @@ pub fn help_text() -> String {
               \x20 \x20 left-clicks on its indicator segments (no pointer input\n\
               \x20 \x20 is synthesized; needs --seconds 120);\n\
               \x20 \x20 use --chord composite-readback alone under Compatible\n\
-              \x20 \x20 for one signed D2 append sample (single display, Desktop 1,\n\
-              \x20 \x20 macOS 27+). The -reopen, -unrelated-close and\n\
-              \x20 \x20 -unexpected-row suffixes select the negative legs.\n\
+              \x20 \x20 for one signed D2 append sample (main display default,\n\
+              \x20 \x20 Desktop 1 current on every display, macOS 27+; one or\n\
+              \x20 \x20 more extended displays). The -reopen, -unrelated-close and\n\
+              \x20 \x20 -unexpected-row suffixes select the negative legs; the\n\
+              \x20 \x20 -secondary and -reopen-secondary chords (main only\n\
+              \x20 \x20 otherwise) pin the unique non-main display.\n\
               \x20 \x20 No product launch or Dock swipe; verdicts are logged only;\n\
               \x20 \x20 use socket-burst alone for two-display fixture churn with no tap,\n\
               \x20 \x20 frame-burst alone for guarded directional move chords, or\n\

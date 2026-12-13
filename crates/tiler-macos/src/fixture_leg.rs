@@ -211,23 +211,41 @@ pub const APPLY_SEND_CHORD: &str = "apply-send";
 /// zero posts (see `fixture_composite`). Runs alone under Compatible.
 pub(crate) const COMPOSITE_READBACK_CHORD: &str = "composite-readback";
 
-#[derive(Clone, Copy)]
-pub(crate) enum CompositeLeg {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompositeKind {
     Normal,
     Reopen,
     UnrelatedClose,
     UnexpectedRow,
 }
 
+/// One composite-readback qualification leg: the trial kind plus its
+/// pinned display target. The default target is the CG main display;
+/// only the exact `-secondary` normal and `-reopen-secondary` chords
+/// pin the unique non-main display instead, and an explicit secondary
+/// target never falls back to main when it cannot be pinned. Any
+/// other secondary spelling is an unknown chord.
+/// The fields are consumed by the macOS composite arm; the non-macOS
+/// lib build gets the same scoped allowance as [`BurstMode`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompositeLeg {
+    pub(crate) kind: CompositeKind,
+    pub(crate) secondary: bool,
+}
+
 impl CompositeLeg {
     pub(crate) fn from_chord(chord: &str) -> Option<Self> {
-        Some(match chord {
-            COMPOSITE_READBACK_CHORD => Self::Normal,
-            "composite-readback-reopen" => Self::Reopen,
-            "composite-readback-unrelated-close" => Self::UnrelatedClose,
-            "composite-readback-unexpected-row" => Self::UnexpectedRow,
+        let (kind, secondary) = match chord {
+            COMPOSITE_READBACK_CHORD => (CompositeKind::Normal, false),
+            "composite-readback-reopen" => (CompositeKind::Reopen, false),
+            "composite-readback-unrelated-close" => (CompositeKind::UnrelatedClose, false),
+            "composite-readback-unexpected-row" => (CompositeKind::UnexpectedRow, false),
+            "composite-readback-secondary" => (CompositeKind::Normal, true),
+            "composite-readback-reopen-secondary" => (CompositeKind::Reopen, true),
             _ => return None,
-        })
+        };
+        Some(Self { kind, secondary })
     }
 }
 

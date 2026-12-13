@@ -446,6 +446,43 @@ mod tests {
     }
 
     #[test]
+    fn pinned_second_row_candidate_preserves_sibling_row() {
+        // The pin names display 1: the tail lands only there and the
+        // sibling row 0 stays byte-identical in spaces and current.
+        let mut row_one = candidate();
+        row_one.display = 1;
+        row_one.source_sid = 20;
+        row_one.original = snap(&[("D0", &[10, 11], Some(10)), ("D1", &[20, 21], Some(20))]);
+        let (ax, cg) = absent();
+        let appended = snap(&[("D0", &[10, 11], Some(10)), ("D1", &[20, 21, 99], Some(20))]);
+        assert_eq!(
+            composite_would_post(Some(27), &row_one, &ax, &cg, &appended, 1_100, 1_100),
+            Ok(())
+        );
+        // A sibling-row drift (spaces or current) refuses as topology
+        // drift, even when the pinned row itself appended exactly.
+        for drifted in [
+            snap(&[
+                ("D0", &[10, 11, 12], Some(10)),
+                ("D1", &[20, 21, 99], Some(20)),
+            ]),
+            snap(&[("D0", &[10, 11], Some(11)), ("D1", &[20, 21, 99], Some(20))]),
+        ] {
+            assert_eq!(
+                composite_would_post(Some(27), &row_one, &ax, &cg, &drifted, 1_100, 1_100),
+                Err(CompositeRefusal::TopologyDrift)
+            );
+        }
+        // An append landing on the sibling row instead of the pinned row
+        // refuses the same way: never re-pinned by position or outcome.
+        let wrong_row = snap(&[("D0", &[10, 11, 99], Some(10)), ("D1", &[20, 21], Some(20))]);
+        assert_eq!(
+            composite_would_post(Some(27), &row_one, &ax, &cg, &wrong_row, 1_100, 1_100),
+            Err(CompositeRefusal::TopologyDrift)
+        );
+    }
+
+    #[test]
     fn os_and_surface_gates_refuse() {
         let (ax, cg) = absent();
         for os in [None, Some(26), Some(15)] {

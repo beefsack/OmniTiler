@@ -410,7 +410,7 @@ creation gate. Production still keeps the armed Dock `AXExposeExit` gate
 and posts nothing when exact exit is not observed. The polling result
 cannot prove internal WindowManager transition teardown or rule out a
 reopen after sampling. Explicit approval is required before enabling this
-proof, and multi-display native qualification is still open.
+proof.
 
 To repeat, follow the signed bundle preflight and use `fixture-leg --chord
 composite-readback --preset compatible --seconds 60 --signer '<fixture
@@ -420,25 +420,42 @@ designated requirement>'` with the signed launcher. Use each of
 on Desktop 1. Check the reported verdict and clean teardown before the
 next invocation; the launcher status is not proof of either.
 
-#### `CompositeReadback` qualification attempt (two extended displays)
+#### `CompositeReadback` qualification (two extended displays)
 
-The signed controller refused before taking a sample: the qualification
-arm requires exactly one active display. Its append helper also requires
-a single Space row, so the current arm cannot exercise the multi-display
-topology fence.
+The signed fixture now joins the active, non-mirrored displays to distinct
+native Space rows, requires separate Spaces and Desktop 1 current on each,
+and pins the append to the main display unless explicitly targeting its
+unique sibling. The other row must remain unchanged. The AX and CG
+absence checks still cover the entire WindowManager presentation, not
+just the pinned display.
 
-| Leg | Verdict | Samples / age | Swipe posts |
-| --- | --- | --- | --- |
-| Normal append and exit | `preflight`: `requires one active display` | 0 / not measured | 0 |
-| Immediate reopen | Not run: same preflight | Not measured | Not run |
-| Unrelated window close | Not run: same preflight | Not measured | Not run |
-| Unexpected post-append row | Not run: same preflight | Not measured | Not run |
+| Leg | Append samples / transient `cg-present` refusals | First would-post after press | Fresh age | Negative verdict (age) |
+| --- | ---: | ---: | ---: | --- |
+| Main: normal | 14 / 9 | 392 ms | 3 ms | N/A |
+| Main: reopen | 14 / 9 | 389 ms | 3 ms | `ax-present` (4 ms) |
+| Main: unrelated close | 25 / 9 | 771 ms | 4 ms | `ax-present` (4 ms) |
+| Main: unexpected row | 14 / 8 | 373 ms | 4 ms | `topology-drift` (3 ms) |
+| Secondary: normal | 13 / 8 | 386 ms | 4 ms | N/A |
+| Secondary: reopen | 14 / 9 | 396 ms | 8 ms | `ax-present` (4 ms) |
 
-The normal invocation left no owned Space, fixture process, awake companion,
-or retained receipt. A signed readback confirmed Desktop 1 remained current
-on both displays. The refusal preceded WindowManager identity capture: it
-did not exercise the `proc_pidinfo` start-time and `proc_pidpath` continuity
-check, nor did it test for false acceptances. No product gate changed.
+All **120/120** closed-baseline samples had AX and global CG absence,
+20 per invocation. Reopen was verified 184 ms after the closed proof on
+the main display and 185 ms on the secondary. In the unrelated-close
+case, the fixture independently proved the owned window gone from CG
+while Mission Control was still open. All decision samples were within
+the 25 ms freshness limit. There were no observed false acceptances and
+**zero Dock swipe posts**. Every leg restored Desktop 1 on both displays,
+closed Mission Control, and left no owned resources or retained receipt.
+
+The passing appends and samples exercised the live `proc_pidinfo` start-time
+and `proc_pidpath` executable continuity checks for the authenticated
+WindowManager. They establish readability and continuity during these
+samples, not resistance to an induced live PID replacement. No product
+gate changed.
+
+Use the same signed procedure as above, one chord per invocation.
+On two extended displays, `composite-readback-secondary` and
+`composite-readback-reopen-secondary` pin the non-main display.
 
 ### Detached fullscreen regression
 

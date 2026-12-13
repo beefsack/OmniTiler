@@ -723,6 +723,134 @@ pub(crate) fn join_one_display(
     })
 }
 
+pub(crate) fn bind_composite_display(
+    rows: &[ffi::SlsDisplayRow],
+    secondary: bool,
+) -> Result<DisplayPin, String> {
+    use core_graphics::display::CGDisplay;
+
+    let screens = ffi::ns_display_snapshot()?;
+    let mut active =
+        CGDisplay::active_displays().map_err(|_| "active CG display set unreadable")?;
+    let mut joined: Vec<_> = screens.iter().map(|screen| screen.cg_id).collect();
+    active.sort_unstable();
+    joined.sort_unstable();
+    if active != joined
+        || active
+            .iter()
+            .any(|&id| CGDisplay::new(id).is_in_mirror_set())
+    {
+        return Err("qualification requires an exact join of non-mirrored displays".to_owned());
+    }
+    pin_display(
+        rows,
+        &screens,
+        ffi::ns_separate_spaces(),
+        CGDisplay::main().id,
+        secondary,
+    )
+}
+
+/// Pin the signed CompositeReadback qualification target display by its
+/// exact `(row, CG id, UUID)` triple, never by position. The default
+/// target is the CG main display; `secondary` selects the unique
+/// non-main display and refuses unless exactly two extended displays
+/// are joined — an explicit secondary target never falls back to main.
+/// This is an exact ID/UUID join only (screen CG id + UUID against the
+/// SLS rows); display geometry is not consulted. Every joined display
+/// must join uniquely to an SLS row by UUID, every captured row must be
+/// first/current (Desktop 1 current), and a multi-display pin
+/// additionally requires Displays-have-separate-Spaces (no unified or
+/// mirrored session; the live preflight further refuses any display in
+/// a mirror set). The retained single-display procedure (one row,
+/// Desktop 1 current) pins through this same path. Unsupported or
+/// ambiguously joined topologies refuse before any append.
+pub(crate) fn pin_display(
+    rows: &[ffi::SlsDisplayRow],
+    screens: &[ffi::NsDisplay],
+    separate_spaces: Option<bool>,
+    main_cg_id: u32,
+    secondary: bool,
+) -> Result<DisplayPin, String> {
+    if screens.is_empty() || rows.is_empty() {
+        return Err("composite pin requires at least one joined display and SLS row".to_owned());
+    }
+    if screens.len() != rows.len() {
+        return Err(format!(
+            "composite pin requires an exact display/row join (read {} displays and {} SLS rows); refusing ambiguous attribution",
+            screens.len(),
+            rows.len()
+        ));
+    }
+    if main_cg_id == 0 {
+        return Err("CG main display id is unreadable; refusing composite pin".to_owned());
+    }
+    if screens.len() > 1 && separate_spaces != Some(true) {
+        return Err(
+            "multi-display composite pin needs Displays-have-separate-Spaces (no unified/mirrored session)"
+                .to_owned(),
+        );
+    }
+    let mut seen_cg = std::collections::BTreeSet::new();
+    let mut seen_uuid = std::collections::BTreeSet::new();
+    for display in screens {
+        if display.cg_id == 0 || !seen_cg.insert(display.cg_id) {
+            return Err("native display identity is absent or repeats".to_owned());
+        }
+        let uuid = display
+            .uuid
+            .as_deref()
+            .ok_or("a native display UUID is unreadable; refusing composite pin")?;
+        if uuid.is_empty() || !seen_uuid.insert(uuid) {
+            return Err("native display UUID is absent or repeats".to_owned());
+        }
+    }
+    for row in rows {
+        if row.identifier.is_none()
+            || row.spaces.is_empty()
+            || row.current != row.spaces.first().copied()
+        {
+            return Err(
+                "composite pin requires every captured row first/current (Desktop 1 current)"
+                    .to_owned(),
+            );
+        }
+    }
+    // Exact-join every sibling too, so an ambiguously joined non-target
+    // row refuses here rather than slipping into the preserved-rows proof.
+    for display in screens {
+        if let Some(uuid) = display.uuid.as_deref() {
+            crate::topology::unique_row_for_display(rows, uuid)?;
+        }
+    }
+    let main_index = screens
+        .iter()
+        .position(|display| display.cg_id == main_cg_id)
+        .ok_or("CG main display is not one of the joined displays; refusing composite pin")?;
+    let target_index = if secondary {
+        if screens.len() != 2 {
+            return Err(
+                "secondary composite pin requires exactly two extended displays; refusing without fallback"
+                    .to_owned(),
+            );
+        }
+        if main_index == 0 { 1 } else { 0 }
+    } else {
+        main_index
+    };
+    let target = &screens[target_index];
+    let uuid = target
+        .uuid
+        .as_deref()
+        .ok_or("a native display UUID is unreadable; refusing composite pin")?;
+    let row = crate::topology::unique_row_for_display(rows, uuid)?;
+    Ok(DisplayPin {
+        row,
+        cg_id: target.cg_id,
+        uuid: uuid.to_owned(),
+    })
+}
+
 /// Scale-safe placement from the historical targeted Dock swipe fixture: winit
 /// converts runtime positions with the window's current scale, so the
 /// integer origin must fit inside the display under BOTH joined scales with
@@ -1048,5 +1176,140 @@ pub(crate) const fn active_exit(quiesced: bool, sid: Option<u64>) -> Option<u64>
     match sid {
         Some(surface) if quiesced => Some(surface),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ns(cg_id: u32, uuid: &str, x: f64, y: f64) -> ffi::NsDisplay {
+        ffi::NsDisplay {
+            cg_id,
+            uuid: Some(uuid.to_owned()),
+            frame: ffi::DisplayRect {
+                x,
+                y,
+                w: 1440.0,
+                h: 900.0,
+            },
+            visible: ffi::DisplayRect {
+                x,
+                y,
+                w: 1440.0,
+                h: 900.0,
+            },
+            scale: 2.0,
+        }
+    }
+
+    fn row(identifier: Option<&str>, spaces: &[u64], current: Option<u64>) -> ffi::SlsDisplayRow {
+        ffi::SlsDisplayRow {
+            identifier: identifier.map(str::to_owned),
+            spaces: spaces.to_vec(),
+            current,
+        }
+    }
+
+    #[test]
+    fn pin_display_is_uuid_exact_for_main_secondary_and_single() {
+        // Rows shuffled against screen order: the pin follows the UUID
+        // join, never the row position. Main (cg 1) is row 1 here.
+        let screens = vec![ns(1, "u1", 0.0, 0.0), ns(2, "u2", 1440.0, 0.0)];
+        let rows = vec![
+            row(Some("u2"), &[21, 22], Some(21)),
+            row(Some("u1"), &[11, 12], Some(11)),
+        ];
+        assert_eq!(
+            pin_display(&rows, &screens, Some(true), 1, false).unwrap(),
+            DisplayPin {
+                row: 1,
+                cg_id: 1,
+                uuid: "u1".to_owned(),
+            }
+        );
+        assert_eq!(
+            pin_display(&rows, &screens, Some(true), 1, true).unwrap(),
+            DisplayPin {
+                row: 0,
+                cg_id: 2,
+                uuid: "u2".to_owned(),
+            }
+        );
+        // The retained single-display procedure still pins the sole main
+        // display without a separate-Spaces reading, and an explicit
+        // secondary target refuses there instead of falling back to main.
+        let single = vec![ns(7, "u7", 0.0, 0.0)];
+        let single_rows = vec![row(Some("u7"), &[71], Some(71))];
+        assert_eq!(
+            pin_display(&single_rows, &single, None, 7, false)
+                .unwrap()
+                .row,
+            0
+        );
+        assert!(pin_display(&single_rows, &single, None, 7, true).is_err());
+        // Main stays uniquely pinned across three extended displays; a
+        // secondary target is ambiguous there and refuses without fallback.
+        let three = vec![
+            ns(1, "u1", 0.0, 0.0),
+            ns(2, "u2", 1440.0, 0.0),
+            ns(3, "u3", 2880.0, 0.0),
+        ];
+        let three_rows = vec![
+            row(Some("u3"), &[31], Some(31)),
+            row(Some("u1"), &[11], Some(11)),
+            row(Some("u2"), &[21], Some(21)),
+        ];
+        assert_eq!(
+            pin_display(&three_rows, &three, Some(true), 1, false)
+                .unwrap()
+                .row,
+            1
+        );
+        assert!(pin_display(&three_rows, &three, Some(true), 1, true).is_err());
+    }
+
+    #[test]
+    fn pin_display_refuses_ambiguous_or_unsupported_topologies() {
+        let screens = vec![ns(1, "u1", 0.0, 0.0), ns(2, "u2", 1440.0, 0.0)];
+        let rows = vec![
+            row(Some("u1"), &[11], Some(11)),
+            row(Some("u2"), &[21], Some(21)),
+        ];
+        // Multi-display needs separate Spaces: unified/mirrored refuses.
+        for separate in [None, Some(false)] {
+            assert!(pin_display(&rows, &screens, separate, 1, false).is_err());
+            assert!(pin_display(&rows, &screens, separate, 1, true).is_err());
+        }
+        // Exact join only: mirrored/unified row counts and an absent or
+        // zero main id never pin positionally.
+        assert!(pin_display(&rows[..1], &screens, Some(true), 1, false).is_err());
+        assert!(pin_display(&rows, &screens, Some(true), 99, false).is_err());
+        assert!(pin_display(&rows, &screens, Some(true), 0, false).is_err());
+        // Duplicate CG ids, duplicate UUIDs, and a missing UUID are ambiguous.
+        let dup_cg = vec![ns(1, "u1", 0.0, 0.0), ns(1, "u2", 1440.0, 0.0)];
+        assert!(pin_display(&rows, &dup_cg, Some(true), 1, false).is_err());
+        let dup_uuid = vec![ns(1, "u1", 0.0, 0.0), ns(2, "u1", 1440.0, 0.0)];
+        assert!(pin_display(&rows, &dup_uuid, Some(true), 1, false).is_err());
+        let mut no_uuid = ns(2, "u2", 1440.0, 0.0);
+        no_uuid.uuid = None;
+        let missing_uuid = vec![ns(1, "u1", 0.0, 0.0), no_uuid];
+        assert!(pin_display(&rows, &missing_uuid, Some(true), 1, false).is_err());
+        // A duplicate row identifier makes the sibling join ambiguous too.
+        let dup_rows = vec![
+            row(Some("u1"), &[11], Some(11)),
+            row(Some("u1"), &[12], Some(12)),
+        ];
+        assert!(pin_display(&dup_rows, &screens, Some(true), 1, false).is_err());
+        // Every captured row must be first/current, sibling rows included.
+        let drifted = vec![
+            row(Some("u1"), &[11], Some(11)),
+            row(Some("u2"), &[21, 22], Some(22)),
+        ];
+        assert!(pin_display(&drifted, &screens, Some(true), 1, false).is_err());
+        assert!(pin_display(&drifted, &screens, Some(true), 1, true).is_err());
+        // A zero CG id refuses.
+        let zero_cg = vec![ns(0, "u1", 0.0, 0.0)];
+        assert!(pin_display(&rows[..1], &zero_cg, None, 0, false).is_err());
     }
 }
