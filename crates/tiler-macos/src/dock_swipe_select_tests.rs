@@ -2237,7 +2237,7 @@ fn post_create_27_wm_owned_routes_to_composite_candidate() {
     // WindowManager-owned press on 27: the Dock watch armed first (error
     // retained), the leg classifies the actual owner, and the select
     // tears the unused watch down and carries the composite candidate
-    // to the targeted hook — no Dock await ever runs.
+    // to the targeted hook - no Dock await ever runs.
     let (mut backend, log) = composite_backend(
         ScriptedPoster::targeted(Ok(())),
         vec![open_gates(), open_gates()],
@@ -2268,7 +2268,7 @@ fn post_create_27_wm_owned_routes_to_composite_candidate() {
 fn post_create_27_unproven_owner_throws_closed() {
     // Hooked create with neither an armed Dock watch (arm failed, error
     // retained on 27) nor a WindowManager owner: the select fails
-    // closed — the append is retained and nothing dispatches.
+    // closed - the append is retained and nothing dispatches.
     let (mut backend, log) = composite_backend(
         ScriptedPoster::targeted(Ok(())),
         vec![open_gates()],
@@ -2300,7 +2300,7 @@ fn post_create_27_unproven_owner_throws_closed() {
 #[test]
 fn post_create_27_dock_owned_keeps_dock_route() {
     // Dock-owned press on 27 (no acquired identity): the armed watch
-    // awaits exactly as the legacy route — a valid Dock append is never
+    // awaits exactly as the legacy route - a valid Dock append is never
     // refused for lacking a WindowManager binding.
     let (mut backend, log) = composite_backend(
         ScriptedPoster::targeted(Ok(())),
@@ -2570,7 +2570,7 @@ fn composite_boundary_stale_proof_until_deadline_throws() {
 fn composite_boundary_cancel_after_final_sample_throws() {
     // Cancellation lands during the final sample, after the guarded
     // checks passed: the post-sample re-check refuses acceptance and
-    // the typed Threw survives — no warp, no replay.
+    // the typed Threw survives - no warp, no replay.
     let (result, calls, _) = run_boundary_loop(
         vec![loop_absent(loop_topo(&[10, 11, 99], 10), 5)],
         100_000,

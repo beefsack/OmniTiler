@@ -981,7 +981,7 @@ mod native {
     /// ticket: session unlocked (the sticky hint tightening the fresh
     /// read), Secure Input not known active, and the frontmost app
     /// provably not the loginwindow. Evaluated only when a ticket is
-    /// actually pending — shared by the live top-of-loop check and the
+    /// actually pending - shared by the live top-of-loop check and the
     /// shutdown drain, never run on idle turns with nothing pending.
     fn select_main_host_open(
         session_hint: Option<crate::controller_notifications::SessionHint>,
@@ -1004,7 +1004,7 @@ mod native {
     /// readback/close of an already-issued effect can dispatch; a
     /// host hold (locked/unknown session, Secure Input, loginwindow
     /// or unreadable frontmost) instead suppresses the pending ticket
-    /// for this turn — no gate bypass — without leaving cleanup-only
+    /// for this turn - no gate bypass - without leaving cleanup-only
     /// mode. A cleanup publication signals the shared wake, so the
     /// drain park also returns on the next cleanup round.
     fn service_select_main_drain(
@@ -3727,7 +3727,7 @@ mod native {
             // wake. Consume at most one request before normal cadence or
             // idle park, even when no tiling work is due. A host hold
             // suppresses that one pending ticket instead of servicing it
-            // later — per-ticket only: availability stays open, so a
+            // later - per-ticket only: availability stays open, so a
             // transient refusal cannot wedge the channel across the idle
             // park below (the next publication re-wakes this loop and is
             // gated fresh). The locked/unknown/loginwindow parks below
@@ -5065,7 +5065,7 @@ mod native {
         // on this main thread during the drain (the dispatch seam,
         // including its Mission Control `launchApplication:` toggle)
         // cannot be preempted and can overrun `SHUTDOWN_BOUND` until it
-        // returns — see `ffi::mc_launch_toggle`. The common path (no
+        // returns - see `ffi::mc_launch_toggle`. The common path (no
         // owned SIDs, prompt cancel) settles in milliseconds.
         let mut select_unclean: Option<String> = None;
         if let Some((completion, reaped)) = select_controller.poll() {

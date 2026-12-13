@@ -1741,7 +1741,7 @@ pub(crate) mod live {
     /// actual owner by its own PID and exact executable. A WindowManager
     /// control must authenticate against the caller's libproc-acquired
     /// identity when one was acquired (replaced, unreadable, or
-    /// disguised identities refuse the press — never a Dock substitute);
+    /// disguised identities refuse the press - never a Dock substitute);
     /// with no acquired identity, the control's own PID is authenticated
     /// in place (exact executable + kernel start time). A Dock control
     /// presses only when the caller's Dock exit watch armed successfully

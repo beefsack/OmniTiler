@@ -411,8 +411,8 @@ fn composite_cancelled_threw() -> DispatchError {
 /// The one composite sampling loop, at the final zero-post boundary: one
 /// absolute deadline (`wait_ms` from the first clock read) generates
 /// bounded samples until a candidate sample accepts and the guarded
-/// final checks — re-run fresh inside the loop, just before a final
-/// sample — plus that final sample and both cancellation flags all
+/// final checks - re-run fresh inside the loop, just before a final
+/// sample - plus that final sample and both cancellation flags all
 /// prove together before acceptance. Cancellation and deadline are
 /// re-checked after every sample, before any accept. Composite
 /// refusals keep sampling to the deadline and fail closed as a typed
@@ -562,13 +562,13 @@ pub(crate) fn production_composite_sample(
 }
 
 /// Route decision for one pinned create, made by the backend before the
-/// leg and carried by the leg's pre-press hook: `hooked` (macOS ≥27)
+/// leg and carried by the leg's pre-press hook: `hooked` (macOS >=27)
 /// classifies the exact control's actual owner at the press; the legacy
 /// path runs unhooked. `expected_wm` is the libproc-acquired
 /// WindowManager identity when acquisition succeeded (a WindowManager
 /// control must authenticate against it; never a Dock substitute).
 /// `dock_armed` records whether the Dock exit watch armed before the
-/// open — a Dock-owned press requires it.
+/// open - a Dock-owned press requires it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CreateRoute {
     pub hooked: bool,
@@ -1657,12 +1657,12 @@ pub struct TargetedSwipeJob<'a> {
 /// zero AppKit touch. Generic over the topology/poster seams so tests
 /// script every leg; [`LiveOwnerSelectBackend`] is the production shape.
 /// Pending post-append exit proof after a create on this backend: the
-/// single exit state the next select consumes. `Dock` — the armed Dock
+/// single exit state the next select consumes. `Dock` - the armed Dock
 /// watch (or an unhooked legacy create under an armed watch) proves the
-/// exit. `Composite` — a WindowManager-owned press carrying its
+/// exit. `Composite` - a WindowManager-owned press carrying its
 /// authenticated identity and the pre-open topology; the select builds
 /// the candidate from its caller-proven target SID and the boundary
-/// loop proves exit at the post. `Unproven` — a hooked create left
+/// loop proves exit at the post. `Unproven` - a hooked create left
 /// neither (no armed watch, no WindowManager binding): fail closed.
 enum PendingExit {
     None,
@@ -2478,7 +2478,7 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         // hooked and classifies the exact control's actual owner at the
         // press; everywhere else the legacy unhooked path runs unchanged
         // (pre-27 behavior byte-identical). Identity acquisition is
-        // libproc-only (exact system executable + kernel start time) — no
+        // libproc-only (exact system executable + kernel start time) - no
         // running-application table read, no AppKit display snapshot.
         let hooked = self
             .os_major
@@ -2491,11 +2491,11 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         // Arm the Dock exit watch BEFORE the create leg opens Mission
         // Control: an exit delivered mid-leg (even before the leg's close
         // returns) is retained in the latch generation, never lost. On the
-        // legacy path an arm failure refuses pre-effect — nothing appended,
-        // nothing to adopt. On the hooked ≥27 path the arm error is
+        // legacy path an arm failure refuses pre-effect - nothing appended,
+        // nothing to adopt. On the hooked >=27 path the arm error is
         // retained, not fatal: a WindowManager-owned press proves exit by
         // the composite readback instead, while a Dock-owned press refuses
-        // in the leg unless this arm succeeded — so no Dock-owned append
+        // in the leg unless this arm succeeded - so no Dock-owned append
         // lands without its armed watch either way.
         let dock_armed = match self.exit_gate.arm() {
             Ok(()) => {
@@ -2573,8 +2573,8 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         // already-captured append proof (ownership stays adoptable)
         // while dispatching nothing. Normal existing selects never armed
         // the watch and pay no wait here. Exactly one proof owns the
-        // wait, by the pending state: the armed Dock watch, or — for a
-        // WindowManager-owned press — the composite candidate built
+        // wait, by the pending state: the armed Dock watch, or - for a
+        // WindowManager-owned press - the composite candidate built
         // here from the caller-proven target SID, proven by
         // [`await_composite_boundary`] at the final zero-post boundary
         // inside the augmented poster. The unused armed watch is torn

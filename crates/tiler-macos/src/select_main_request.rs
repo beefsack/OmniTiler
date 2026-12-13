@@ -16,7 +16,7 @@
 //! one request per call. It re-checks availability, both cancellation
 //! flags, and the deadline while holding the slot lock, transitions the
 //! ticket to claimed, drops the lock, and only then runs the caller's
-//! dispatch callback — the mutex is never held during the callback. The
+//! dispatch callback - the mutex is never held during the callback. The
 //! callback is the production main-only seam: the tile controller passes
 //! its live `MainThreadMarker` into the real callback (for example the
 //! fresh `NSWorkspace` frontmost/running-application reads, fresh
@@ -36,8 +36,8 @@
 //! and begun dispatch, a missing exact proof (deadline, cancellation, or
 //! abandonment while the callback runs) is
 //! [`ClaimedUnproved`](SelectMainRequestError::ClaimedUnproved): the
-//! effect may already have happened — for
-//! [`Toggle`](SelectMainRequestKind::Toggle) it may have toggled — and
+//! effect may already have happened - for
+//! [`Toggle`](SelectMainRequestKind::Toggle) it may have toggled - and
 //! must never be reported as "never called".
 //!
 //! Availability is a mode. [`pause`](SelectMainRequestChannel::pause)
@@ -342,7 +342,7 @@ impl SelectMainRequestChannel {
         }
     }
 
-    /// Re-open servicing after a held park — symmetrically with
+    /// Re-open servicing after a held park - symmetrically with
     /// `pause`, and only from held: cleanup-only and closed modes are
     /// never re-opened by a stray resume. A ticket suppressed while
     /// held stays suppressed (its owner collects `Unavailable`); only
@@ -358,7 +358,7 @@ impl SelectMainRequestChannel {
     /// never-called `Unavailable` without changing the mode. This is
     /// the transient fresh-gate refusal: the ticket fails closed, but
     /// availability is untouched, so the next publication still
-    /// signals main awake and is gated fresh on that turn — the
+    /// signals main awake and is gated fresh on that turn - the
     /// refusal cannot wedge the channel across an idle park. Returns
     /// whether a ticket was suppressed. An already-claimed ticket is
     /// untouched.
@@ -687,7 +687,7 @@ impl SelectMainRequestChannel {
     /// checked under the slot lock immediately before dispatch. In
     /// cleanup-only mode only cleanup-scope tickets are claimed; a
     /// normal pending ticket is refused `Unavailable` before the call.
-    /// The lock is dropped before `dispatch` runs — the callback may itself
+    /// The lock is dropped before `dispatch` runs - the callback may itself
     /// be slow (a toggle/launch) without blocking the owner from
     /// observing its deadline or cancellation and abandoning the ticket
     /// as claimed-unproved. The callback must return the exact typed
@@ -774,7 +774,7 @@ impl SelectMainRequestChannel {
                     // cancellation or the deadline intervening during
                     // dispatch, or a kind-mismatched reply, leaves the
                     // ticket finished-unproved (the callback already
-                    // ran — never reported as never-called).
+                    // ran - never reported as never-called).
                     let intervened =
                         ticket.cancel.load(Ordering::SeqCst) || ticket.latch.cancelled();
                     let bound = mode.capped(ticket.deadline);
@@ -1498,7 +1498,7 @@ mod tests {
             Err(SelectMainRequestError::Unavailable)
         );
 
-        // Availability is untouched — no resume is called or needed —
+        // Availability is untouched - no resume is called or needed -
         // so the channel cannot wedge across an idle park: the next
         // publication still signals main and is serviced normally.
         assert!(
