@@ -49,7 +49,9 @@ use crate::composite_readback::{
     AxNamespace, CgPresentation, CompositeRefusal, composite_would_post,
 };
 use crate::ffi::{LatchWait, SpaceSelectLatch};
-use crate::mc_probe::{McSurface, TopologySnapshot};
+use crate::mc_probe::McSurface;
+#[cfg(any(target_os = "macos", test))]
+use crate::mc_probe::TopologySnapshot;
 use crate::runtime_types::SelectPhysical;
 use crate::space_switch_edges::{GesturePairsOutcome, gesture_payload_allowed, swipe_plan};
 use crate::workspace_select::{DispatchError, SelectGates, SelectionBackend, SelectionSnapshot};
@@ -2384,7 +2386,12 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
     }
 
     fn empty(&mut self, sid: u64) -> Result<bool, String> {
-        crate::workspace_select::probe_trailing_emptiness(sid)
+        // Only main-thread cleanup probes emptiness: enumerating window
+        // members reads AppKit bundle identities. For this backend an
+        // emptiness query is unproved, never empty.
+        Err(format!(
+            "trailing emptiness unknown for Space {sid}: the select owner never probes emptiness off main; main-thread cleanup owns the proof"
+        ))
     }
 
     fn detached_membership(

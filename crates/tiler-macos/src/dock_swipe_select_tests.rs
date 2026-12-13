@@ -3583,6 +3583,20 @@ fn owner_backend_capability_and_creation_are_multi_display_explicit() {
     );
 }
 
+#[test]
+fn owner_backend_empty_fails_closed_without_native_probe() {
+    // Only main-thread cleanup can prove emptiness. The owner reports
+    // the query as unknown rather than reading AppKit bundle identities.
+    let mut backend = pinned_gate_backend(1, Some(true), 7);
+    match backend.empty(4242) {
+        Err(reason) => assert!(
+            reason.contains("select owner"),
+            "fail-closed emptiness must name the owner boundary: {reason}"
+        ),
+        Ok(empty) => panic!("owner emptiness must fail closed, got Ok({empty})"),
+    }
+}
+
 /// Scripted pinned backend for route-advertisement and gate tests: no
 /// topology reads are scripted, so an accidental read panics rather than
 /// succeeding.
