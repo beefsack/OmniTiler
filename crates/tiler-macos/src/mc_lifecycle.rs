@@ -1595,11 +1595,16 @@ pub(crate) mod live {
         budget: &mut ActionBudget,
         cleanup: bool,
     ) -> Result<super::PressOutcome, McError> {
-        Ok(mc_add_space_pinned_impl(display, pinned_cgid, pinned_uuid, budget, cleanup, None)?.0)
+        Ok(
+            mc_add_space_pinned_impl(display, pinned_cgid, pinned_uuid, budget, cleanup, |_| {
+                Ok(())
+            })?
+            .0,
+        )
     }
 
     /// The one pinned-add implementation: budgeted open, exact add press,
-    /// folded close. An optional pre-press hook runs immediately before
+    /// folded close. The caller's pre-press hook runs immediately before
     /// the press (after the pinned identity re-verifies) and refusal
     /// blocks the press; the hook carries the actual-owner classification
     /// for the composite variant. Returns the press outcome plus the
@@ -1610,7 +1615,7 @@ pub(crate) mod live {
         pinned_uuid: &str,
         budget: &mut ActionBudget,
         cleanup: bool,
-        mut hook: Option<&mut dyn FnMut(&crate::ffi::AxElement) -> Result<(), McError>>,
+        hook: impl FnOnce(&crate::ffi::AxElement) -> Result<(), McError>,
     ) -> Result<(super::PressOutcome, TopologySnapshot), McError> {
         action_gates()?;
         let snapshot = fresh_snapshot()?;
@@ -1630,9 +1635,7 @@ pub(crate) mod live {
                         "CG display ID changed during open (was {cgid}, now {cgid_fresh}); refusing stale dispatch"
                     )));
                 }
-                if let Some(hook) = hook.as_deref_mut() {
-                    hook(&add)?;
-                }
+                hook(&add)?;
                 mc_add_pressed(&add, b, cleanup)
             },
         )?;
@@ -1718,7 +1721,7 @@ pub(crate) mod live {
             Dock,
         }
         let mut actual = None;
-        let mut classify = |add: &crate::ffi::AxElement| -> Result<(), McError> {
+        let classify = |add: &crate::ffi::AxElement| -> Result<(), McError> {
             let pid = add.element_pid().map_err(|code| {
                 McError::Ownership(format!(
                     "add control AX PID unreadable: {}",
@@ -1774,14 +1777,8 @@ pub(crate) mod live {
                 )),
             }
         };
-        let (outcome, snapshot) = mc_add_space_pinned_impl(
-            display,
-            pinned_cgid,
-            pinned_uuid,
-            budget,
-            false,
-            Some(&mut classify),
-        )?;
+        let (outcome, snapshot) =
+            mc_add_space_pinned_impl(display, pinned_cgid, pinned_uuid, budget, false, classify)?;
         let owner = match actual {
             Some(Classified::WindowManager(identity)) => {
                 Some(super::PinnedActualOwner::WindowManager {

@@ -398,9 +398,10 @@ impl SelectMainRequestChannel {
                         // now abandons the ticket: the outcome is
                         // claimed-unproved, and main's later reply will
                         // find no matching ticket and be discarded.
-                        if ticket.cancel.load(Ordering::SeqCst) || ticket.latch.cancelled() {
-                            Some(Err(SelectMainRequestError::ClaimedUnproved))
-                        } else if Instant::now() >= deadline {
+                        if ticket.cancel.load(Ordering::SeqCst)
+                            || ticket.latch.cancelled()
+                            || Instant::now() >= deadline
+                        {
                             Some(Err(SelectMainRequestError::ClaimedUnproved))
                         } else {
                             ticket.phase = Phase::Claimed;

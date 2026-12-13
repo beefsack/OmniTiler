@@ -2434,7 +2434,7 @@ fn run_boundary_loop(
         }
     };
     let mut guarded_queue: std::collections::VecDeque<_> = guarded_results.into();
-    let guarded = move || guarded_queue.pop_front().unwrap_or_else(|| Ok(()));
+    let guarded = move || guarded_queue.pop_front().unwrap_or(Ok(()));
     let clock_read = std::rc::Rc::clone(&clock);
     let clock_ms = move || clock_read.get();
     let park_clock = std::rc::Rc::clone(&clock);
