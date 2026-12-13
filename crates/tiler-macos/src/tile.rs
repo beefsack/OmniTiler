@@ -949,8 +949,16 @@ mod native {
     /// returns immediately instead of swallowing a known signal until the
     /// backstop — a session notification marks sticky state before
     /// signalling, so it returns here at once. Never resnapshots here.
-    fn park_held(wake: &crate::ffi::MainRunloopWake, seen: u64) {
+    fn park_held(
+        wake: &crate::ffi::MainRunloopWake,
+        seen: u64,
+        select_main: &crate::select_main_request::SelectMainRequestChannel,
+    ) {
+        select_main.pause();
         wake.park_until(seen, Instant::now() + HELD_BACKSTOP);
+        // A woken loop already checks the host gates before dispatching
+        // each ticket, even if the cadence body parks idle again.
+        select_main.resume();
     }
 
     /// Event-driven shutdown wait: service application events, then park in
@@ -967,6 +975,51 @@ mod native {
             crate::ffi::drain_app_events(app);
         });
         wake.park_until(seen, deadline);
+    }
+
+    /// Fresh host verdict for servicing one pending select-main
+    /// ticket: session unlocked (the sticky hint tightening the fresh
+    /// read), Secure Input not known active, and the frontmost app
+    /// provably not the loginwindow. Evaluated only when a ticket is
+    /// actually pending — shared by the live top-of-loop check and the
+    /// shutdown drain, never run on idle turns with nothing pending.
+    fn select_main_host_open(
+        session_hint: Option<crate::controller_notifications::SessionHint>,
+    ) -> bool {
+        matches!(
+            crate::controller_notifications::session_admission(
+                crate::ffi::session_state().lock,
+                session_hint,
+            ),
+            crate::ffi::SessionLock::Unlocked
+        ) && crate::ffi::secure_input_known() != Some(true)
+            && crate::ffi::frontmost_app()
+                .is_some_and(|(_, bundle)| !crate::focus::is_loginwindow_bundle(&bundle))
+    }
+
+    /// Shutdown-drain servicing on main: consume at most one pending
+    /// select-main ticket per call. The channel is in cleanup-only
+    /// mode for the whole drain, so `service` itself refuses any
+    /// normal ticket never-called and only cleanup-scope
+    /// readback/close of an already-issued effect can dispatch; a
+    /// host hold (locked/unknown session, Secure Input, loginwindow
+    /// or unreadable frontmost) instead suppresses the pending ticket
+    /// for this turn — no gate bypass — without leaving cleanup-only
+    /// mode. A cleanup publication signals the shared wake, so the
+    /// drain park also returns on the next cleanup round.
+    fn service_select_main_drain(
+        select_main: &crate::select_main_request::SelectMainRequestChannel,
+        session_hint: Option<crate::controller_notifications::SessionHint>,
+        mtm: objc2::MainThreadMarker,
+    ) {
+        if !select_main.has_pending() {
+            return;
+        }
+        if select_main_host_open(session_hint) {
+            let _ = select_main.service(|kind| crate::select_main_context::dispatch(mtm, kind));
+        } else {
+            select_main.suppress_pending();
+        }
     }
 
     /// Read the active keyboard layout on this (main) thread and publish
@@ -3673,24 +3726,20 @@ mod native {
             // The selection owner publishes before signaling the host
             // wake. Consume at most one request before normal cadence or
             // idle park, even when no tiling work is due. A host hold
-            // suppresses pending requests instead of servicing them later.
+            // suppresses that one pending ticket instead of servicing it
+            // later — per-ticket only: availability stays open, so a
+            // transient refusal cannot wedge the channel across the idle
+            // park below (the next publication re-wakes this loop and is
+            // gated fresh). The locked/unknown/loginwindow parks below
+            // own the global held pause/resume pair.
             if select_main.has_pending() {
                 let allowed = deadline.is_none_or(|d| Instant::now() < d)
-                    && matches!(
-                        crate::controller_notifications::session_admission(
-                            crate::ffi::session_state().lock,
-                            controller_state.session_hint(),
-                        ),
-                        crate::ffi::SessionLock::Unlocked
-                    )
-                    && crate::ffi::secure_input_known() != Some(true)
-                    && crate::ffi::frontmost_app()
-                        .is_some_and(|(_, bundle)| !crate::focus::is_loginwindow_bundle(&bundle));
+                    && select_main_host_open(controller_state.session_hint());
                 if allowed {
                     let _ =
                         select_main.service(|kind| crate::select_main_context::dispatch(mtm, kind));
                 } else {
-                    select_main.pause();
+                    select_main.suppress_pending();
                 }
             }
             // Keyboard-layout change: the observer marked sticky state
@@ -3930,13 +3979,11 @@ mod native {
                     discovery_pending = true;
                     // Gate-held: wait event-driven (a display/claim/settle
                     // poke returns early; the backstop rechecks the gate).
-                    select_main.pause();
-                    park_held(&main_wake, seen);
+                    park_held(&main_wake, seen, &select_main);
                     continue;
                 }
                 crate::ffi::SessionLock::Unknown => {
-                    select_main.pause();
-                    park_held(&main_wake, seen);
+                    park_held(&main_wake, seen, &select_main);
                     continue;
                 }
             }
@@ -3974,13 +4021,11 @@ mod native {
                     discovery_pending = true;
                     // Gate-held: wait event-driven (same backstop shape as
                     // the lock gate above).
-                    select_main.pause();
-                    park_held(&main_wake, seen);
+                    park_held(&main_wake, seen, &select_main);
                     continue;
                 }
                 None => {
-                    select_main.pause();
-                    park_held(&main_wake, seen);
+                    park_held(&main_wake, seen, &select_main);
                     continue;
                 }
                 Some(_) => {}
@@ -3993,9 +4038,7 @@ mod native {
                 select_controller.cancel();
                 // Same for indicator clicks queued under capture.
                 indicator.discard_clicks();
-                select_main.pause();
-            } else {
-                select_main.resume();
+                select_main.suppress_pending();
             }
 
             // Keep the live topology poll and the display-input lane
@@ -4948,7 +4991,15 @@ mod native {
             }
         }
 
-        select_main.pause();
+        // The shutdown drain window opens now: the select-main channel
+        // admits only cleanup-scope tickets (genuine readback/close of
+        // an already-issued effect), each capped at the drain deadline
+        // below; queued normal tickets are suppressed never-called and
+        // no ordinary claim is serviced from here on. The existing
+        // bounded drain loops below service those cleanup tickets
+        // (host-gated, no gate bypass); the channel closes at drain end.
+        let drain_deadline = Instant::now() + SHUTDOWN_BOUND;
+        select_main.begin_cleanup_only(drain_deadline);
 
         // Worker readiness at teardown (main thread never waited on it).
         let mut workers_ready = 0u64;
@@ -4987,27 +5038,35 @@ mod native {
         let (indicator_updates, indicator_clicks) = (indicator.updates(), indicator.clicks());
         // Live-select cooperative shutdown drain: new admissions already
         // stopped with the loop exit above - no claim is submitted past
-        // this point. An already-staged completion settles inline exactly
-        // like the live poll; otherwise the inflight job is cancelled and
-        // the main thread parks event-driven while polling nonblocking
-        // until the terminal completion stages or the bound expires. The proof adopts exactly like the live poll on BOTH
+        // this point, and the select-main channel (cleanup-only above)
+        // admits no normal ticket here. An already-staged completion
+        // settles inline exactly like the live poll; otherwise the
+        // inflight job is cancelled and the main thread parks
+        // event-driven while polling nonblocking (and servicing
+        // cleanup-scope tickets, host-gated) until the terminal
+        // completion stages or the bound expires. The proof adopts exactly like the live poll on BOTH
         // outcomes, so a late append is never silently lost. Only then is
         // the owner stop-signalled and reaped once finished, and only then
         // does the preexisting main-thread trailing cleanup below run.
         // Runs before the send shutdown so lane teardown order is
-        // deterministic. The bound reuses `SHUTDOWN_BOUND`: a cancelled job
-        // settles promptly through its latch, but a wedged owner (hung
-        // WindowServer/AX leg inside the off-main MC create) must never
-        // stall the main thread here - expiry reports unclean with the
-        // retained ownership, never clean. Residual bound (no exact hard
-        // lifetime claimed beyond the named constants): this drain spends
+        // deterministic. The bound reuses `SHUTDOWN_BOUND` for the
+        // asynchronous waits: a cancelled job settles promptly through
+        // its latch, but a wedged owner (hung WindowServer/AX leg inside
+        // the off-main MC create) must never stall the main thread here
+        // - expiry reports unclean with the retained ownership, never
+        // clean. Residual bound (no exact hard lifetime claimed beyond
+        // the named constants): the park/poll waits of this drain spend
         // at most `SHUTDOWN_BOUND`, after which trailing cleanup (at most
         // `TRAILING_CLEANUP_BUDGET_SECS`) plus the runtime shutdown
         // (`SHUTDOWN_BOUND`) still follow - a fully wedged shutdown can
         // therefore overrun the watchdog grace into its forced dirty exit,
-        // which stays honest (never a success claim). The common path (no
+        // which stays honest (never a success claim). One exception to
+        // the wait bound: a synchronous native callback already claimed
+        // on this main thread during the drain (the dispatch seam,
+        // including its Mission Control `launchApplication:` toggle)
+        // cannot be preempted and can overrun `SHUTDOWN_BOUND` until it
+        // returns — see `ffi::mc_launch_toggle`. The common path (no
         // owned SIDs, prompt cancel) settles in milliseconds.
-        let drain_deadline = Instant::now() + SHUTDOWN_BOUND;
         let mut select_unclean: Option<String> = None;
         if let Some((completion, reaped)) = select_controller.poll() {
             settle_select_at_shutdown(&handle, &mut trailing_lifecycle, completion, reaped);
@@ -5019,6 +5078,11 @@ mod native {
                 if let Some((completion, reaped)) = select_controller.poll() {
                     settle_select_at_shutdown(&handle, &mut trailing_lifecycle, completion, reaped);
                 }
+                // Service one cleanup-scope ticket (if any) between
+                // polls: cleanup of the cancelled job's already-issued
+                // effect still completes here, and its publication
+                // signals the shared wake the park below waits on.
+                service_select_main_drain(&select_main, controller_state.session_hint(), mtm);
                 if select_controller.is_busy() {
                     // Wait event-driven: the owner's terminal `finish`
                     // pokes the wake (flag-set then signal), so this
@@ -5035,12 +5099,13 @@ mod native {
             }
         }
         select_controller.request_shutdown();
-        while !select_controller.is_finished() && Instant::now() < drain_deadline {
-            // Wait event-driven: the owner exit pokes the wake, so this
-            // returns on the joinable exit instead of a quantum. The bound
-            // stays the shutdown failure backstop (a wedged owner retains
-            // the lane and reports unclean below).
-            park_shutdown(&app, &main_wake, wake_signal.generation(), drain_deadline);
+        while Instant::now() < drain_deadline {
+            let seen = wake_signal.generation();
+            if select_controller.is_finished() {
+                break;
+            }
+            service_select_main_drain(&select_main, controller_state.session_hint(), mtm);
+            park_shutdown(&app, &main_wake, seen, drain_deadline);
         }
         match select_controller.try_reap() {
             Some(_) => {}
@@ -5049,6 +5114,11 @@ mod native {
                     Some("select owner still live at the drain bound; lane retained".to_owned());
             }
         }
+        // Drain end: close the channel for good. A still-pending
+        // ticket (wedged owner mid-cleanup) is suppressed so its wait
+        // fails closed promptly; no ordinary claim is serviced past
+        // this point.
+        select_main.close();
         if let Some(reason) = select_unclean.as_ref() {
             eprintln!(
                 "tiler-macos dev select shutdown unclean reason={reason} owned={:?} complete=false",

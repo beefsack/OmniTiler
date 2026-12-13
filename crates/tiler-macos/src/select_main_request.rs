@@ -40,15 +40,17 @@
 //! [`Toggle`](SelectMainRequestKind::Toggle) it may have toggled — and
 //! must never be reported as "never called".
 //!
-//! Pause semantics: the main thread calls
-//! [`pause`](SelectMainRequestChannel::pause) when it parks or shuts
-//! down without servicing, and
-//! [`resume`](SelectMainRequestChannel::resume) when servicing resumes.
-//! Pausing suppresses a still-pending ticket to `Unavailable` and
-//! pulses its latch so the owner fails closed promptly; a suppressed
-//! ticket is never resurrected by a later resume. A ticket main has
-//! already claimed is not suppressed: its callback is running on the
-//! main thread and finishes into the normal claimed outcome rules.
+//! Availability is a mode. [`pause`](SelectMainRequestChannel::pause)
+//! (a real held park) suppresses a pending ticket to `Unavailable`;
+//! [`resume`](SelectMainRequestChannel::resume) re-opens only a held
+//! channel. [`suppress_pending`](SelectMainRequestChannel::suppress_pending)
+//! refuses one ticket without changing the mode, so a transient gate
+//! refusal cannot wedge the channel across an idle park.
+//! [`begin_cleanup_only`](SelectMainRequestChannel::begin_cleanup_only)
+//! opens the shutdown drain (only cleanup-scope tickets, capped at
+//! its deadline); [`close`](SelectMainRequestChannel::close) ends it.
+//! Suppressed tickets are never resurrected; a claimed ticket is
+//! never suppressed and finishes into the normal claimed rules.
 //!
 //! This primitive deliberately never calls
 //! [`SpaceSelectLatch::attach_cancel_wake`]. That single wake slot on
@@ -87,6 +89,18 @@ pub(crate) enum SelectMainRequestKind {
     Toggle,
     /// Fresh bundle-id verification for exactly this pid.
     BundleId(i32),
+}
+
+/// Publication scope of one request. `Normal` is an ordinary owner
+/// request (a new open, a Space selection, fresh discovery reads).
+/// `Cleanup` is readback or close of an effect the job already
+/// issued; it survives job cancellation and is the only scope main
+/// admits while draining shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SelectMainRequestScope {
+    #[default]
+    Normal,
+    Cleanup,
 }
 
 /// Typed main-thread reply, matched exactly against the request kind
@@ -186,17 +200,61 @@ enum Phase {
 struct Ticket {
     id: u64,
     kind: SelectMainRequestKind,
+    scope: SelectMainRequestScope,
     deadline: Instant,
     latch: SpaceSelectLatch,
     cancel: Arc<AtomicBool>,
     phase: Phase,
 }
 
+/// Servicing mode of the single slot. `Open` admits and services
+/// every scope; `Held` is a real held park refusing everything;
+/// `CleanupOnly` (the shutdown drain) admits and services only
+/// cleanup-scope tickets, each capped at the drain deadline;
+/// `Closed` (after the drain) admits and services nothing.
+#[derive(Debug, Clone, Copy, Default)]
+enum Mode {
+    Open,
+    Held,
+    CleanupOnly(Instant),
+    #[default]
+    Closed,
+}
+
+impl Mode {
+    /// `deadline` capped at the drain deadline in cleanup-only mode;
+    /// unchanged in every other mode.
+    fn capped(&self, deadline: Instant) -> Instant {
+        match self {
+            Mode::CleanupOnly(drain_deadline) => deadline.min(*drain_deadline),
+            _ => deadline,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
-    available: bool,
+    mode: Mode,
     next_id: u64,
     current: Option<Ticket>,
+}
+
+impl State {
+    /// Refuse the pending ticket as never-called `Unavailable`
+    /// (normal tickets only when `normal_only`) and return its latch
+    /// for the caller to pulse after dropping the slot lock.
+    fn refuse_pending(&mut self, normal_only: bool) -> Option<SpaceSelectLatch> {
+        match self.current.as_mut() {
+            Some(ticket)
+                if matches!(ticket.phase, Phase::Pending)
+                    && (!normal_only || ticket.scope == SelectMainRequestScope::Normal) =>
+            {
+                ticket.phase = Phase::RefusedBeforeCall(SelectMainRequestError::Unavailable);
+                Some(ticket.latch.clone())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -222,7 +280,7 @@ impl SelectMainRequestChannel {
             inner: Arc::new(Inner {
                 wake,
                 state: Mutex::new(State {
-                    available: true,
+                    mode: Mode::Open,
                     ..State::default()
                 }),
             }),
@@ -236,12 +294,12 @@ impl SelectMainRequestChannel {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Whether main is currently servicing (not paused for park or
-    /// shutdown).
+    /// Whether main is currently servicing every scope (open mode;
+    /// held, cleanup-only, and closed modes are not fully available).
     #[cfg(test)]
     #[must_use]
     pub(crate) fn is_available(&self) -> bool {
-        self.lock_state().available
+        matches!(self.lock_state().mode, Mode::Open)
     }
 
     /// Cheap slot inspection: whether a ticket is published and still
@@ -260,24 +318,21 @@ impl SelectMainRequestChannel {
             .is_some_and(|ticket| matches!(ticket.phase, Phase::Pending))
     }
 
-    /// Suppress servicing: a still-pending ticket is refused as
-    /// `Unavailable` and its latch is pulsed so the owner fails closed
-    /// promptly instead of waiting out its deadline. An already-claimed
-    /// ticket is left to finish under the claimed outcome rules. Call
-    /// on main park and on shutdown; pair with `resume` only when main
-    /// servicing actually resumes. In production the tile main thread
-    /// is the sole `pause`/`resume`/`service` caller.
+    /// Suppress servicing for a real held park: a still-pending ticket
+    /// is refused as `Unavailable` and its latch is pulsed so the
+    /// owner fails closed promptly instead of waiting out its deadline.
+    /// An already-claimed ticket is left to finish under the claimed
+    /// outcome rules. No-op once cleanup-only or closed (a held park
+    /// never downgrades the shutdown drain). In production the tile
+    /// main thread is the sole `pause`/`resume`/`service` caller.
     pub(crate) fn pause(&self) {
         let latch = {
             let mut state = self.lock_state();
-            state.available = false;
-            match state.current.as_mut() {
-                Some(ticket) if matches!(ticket.phase, Phase::Pending) => {
-                    ticket.phase = Phase::RefusedBeforeCall(SelectMainRequestError::Unavailable);
-                    Some(ticket.latch.clone())
-                }
-                _ => None,
+            if matches!(state.mode, Mode::CleanupOnly(_) | Mode::Closed) {
+                return;
             }
+            state.mode = Mode::Held;
+            state.refuse_pending(false)
         };
         // Notify only after dropping the slot lock: the latch pulse
         // wakes the owner to collect the terminal phase under that same
@@ -287,11 +342,92 @@ impl SelectMainRequestChannel {
         }
     }
 
-    /// Re-open servicing after a park. A ticket suppressed while paused
-    /// stays suppressed (its owner collects `Unavailable`); only future
-    /// publications are admitted.
+    /// Re-open servicing after a held park — symmetrically with
+    /// `pause`, and only from held: cleanup-only and closed modes are
+    /// never re-opened by a stray resume. A ticket suppressed while
+    /// held stays suppressed (its owner collects `Unavailable`); only
+    /// future publications are admitted.
     pub(crate) fn resume(&self) {
-        self.lock_state().available = true;
+        let mut state = self.lock_state();
+        if matches!(state.mode, Mode::Held) {
+            state.mode = Mode::Open;
+        }
+    }
+
+    /// Refuse the one currently pending ticket (if any) as
+    /// never-called `Unavailable` without changing the mode. This is
+    /// the transient fresh-gate refusal: the ticket fails closed, but
+    /// availability is untouched, so the next publication still
+    /// signals main awake and is gated fresh on that turn — the
+    /// refusal cannot wedge the channel across an idle park. Returns
+    /// whether a ticket was suppressed. An already-claimed ticket is
+    /// untouched.
+    pub(crate) fn suppress_pending(&self) -> bool {
+        let latch = {
+            let mut state = self.lock_state();
+            state.refuse_pending(false)
+        };
+        // Notify only after dropping the slot lock (slot-then-latch
+        // lock order, as in `pause`).
+        match latch {
+            Some(latch) => {
+                latch.notify();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Open the bounded shutdown drain: from now on only
+    /// cleanup-scope tickets are admitted or serviced, each capped at
+    /// the earliest of its own deadline and `deadline`. A still-
+    /// pending normal ticket is refused as `Unavailable` (never
+    /// called, owner pulsed promptly). A still-pending cleanup ticket
+    /// stays pending, but if `deadline` shortens its wait its latch is
+    /// pulsed so the parked owner re-decides under the new bound
+    /// instead of sleeping through it; a claimed ticket is untouched.
+    /// Pair with `close` at drain end.
+    pub(crate) fn begin_cleanup_only(&self, deadline: Instant) {
+        let (refused, pulse) = {
+            let mut state = self.lock_state();
+            state.mode = Mode::CleanupOnly(deadline);
+            let refused = state.refuse_pending(true);
+            let pulse = match state.current.as_mut() {
+                Some(ticket)
+                    if matches!(ticket.phase, Phase::Pending)
+                        && ticket.scope == SelectMainRequestScope::Cleanup
+                        && deadline < ticket.deadline =>
+                {
+                    Some(ticket.latch.clone())
+                }
+                _ => None,
+            };
+            (refused, pulse)
+        };
+        // Notify only after dropping the slot lock (as in `pause`).
+        if let Some(latch) = refused {
+            latch.notify();
+        }
+        if let Some(latch) = pulse {
+            latch.notify();
+        }
+    }
+
+    /// Close the channel for good at drain end: any still-pending
+    /// ticket (e.g. a wedged owner mid-cleanup) is refused as
+    /// `Unavailable` and pulsed so its wait fails closed instead of
+    /// hanging on a deadline main will never service again, and no
+    /// later publication is admitted. An already-claimed ticket is
+    /// left to finish into the claimed outcome rules.
+    pub(crate) fn close(&self) {
+        let latch = {
+            let mut state = self.lock_state();
+            state.mode = Mode::Closed;
+            state.refuse_pending(false)
+        };
+        if let Some(latch) = latch {
+            latch.notify();
+        }
     }
 
     /// Publish one request and await its exact reply on `latch` until
@@ -302,25 +438,35 @@ impl SelectMainRequestChannel {
     /// is re-read after every wake so an atomics-only cancel set before
     /// a wake is never missed. This call blocks the owner (never the
     /// main thread) and never polls.
+    ///
+    /// `scope` is explicit: in cleanup-only mode a normal publication
+    /// is refused `Unavailable` before publishing (no wake signal); a
+    /// cleanup publication's stored deadline is the earlier of
+    /// `deadline` and the drain deadline.
     pub(crate) fn request(
         &self,
         kind: SelectMainRequestKind,
+        scope: SelectMainRequestScope,
         latch: &SpaceSelectLatch,
         cancel: &Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<SelectMainResponse, SelectMainRequestError> {
         let id = {
             let mut state = self.lock_state();
-            if !state.available {
+            if matches!(state.mode, Mode::Held | Mode::Closed)
+                || (matches!(state.mode, Mode::CleanupOnly(_))
+                    && scope != SelectMainRequestScope::Cleanup)
+            {
                 return Err(SelectMainRequestError::Unavailable);
             }
+            let effective_deadline = state.mode.capped(deadline);
             if state.current.is_some() {
                 return Err(SelectMainRequestError::Busy);
             }
             if cancel.load(Ordering::SeqCst) || latch.cancelled() {
                 return Err(SelectMainRequestError::Cancelled);
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= effective_deadline {
                 return Err(SelectMainRequestError::Expired);
             }
             state.next_id = state.next_id.wrapping_add(1);
@@ -328,7 +474,8 @@ impl SelectMainRequestChannel {
             state.current = Some(Ticket {
                 id,
                 kind,
-                deadline,
+                scope,
+                deadline: effective_deadline,
                 latch: latch.clone(),
                 cancel: cancel.clone(),
                 phase: Phase::Pending,
@@ -347,7 +494,7 @@ impl SelectMainRequestChannel {
             // snapshot, so the wait below returns immediately instead
             // of sleeping through the result.
             let from = latch.generation();
-            let decision = {
+            let (decision, bound) = {
                 let mut state = self.lock_state();
                 let Some(mut ticket) = state.current.take() else {
                     // Only this owner clears its own ticket, and only
@@ -363,6 +510,9 @@ impl SelectMainRequestChannel {
                     state.current = Some(ticket);
                     return Err(SelectMainRequestError::Unavailable);
                 }
+                // Earliest bound wins: caller's, stored ticket, and any
+                // drain deadline entered after publication.
+                let bound = state.mode.capped(deadline.min(ticket.deadline));
                 // Move the phase out of the taken ticket: a Done reply
                 // is handed to the owner by value (the RunningApps
                 // process table is never cloned), and wait branches
@@ -377,15 +527,21 @@ impl SelectMainRequestChannel {
                     Phase::FinishedUnproved => Some(Err(SelectMainRequestError::ClaimedUnproved)),
                     Phase::RefusedBeforeCall(err) => Some(Err(err)),
                     Phase::Pending => {
+                        // Defensive mode check: `pause`/`close` and a
+                        // normal ticket under cleanup-only transition
+                        // pending tickets to RefusedBeforeCall under
+                        // this same lock, so a live pending ticket of
+                        // an admitted scope is expected here.
+                        let suppressed = match state.mode {
+                            Mode::Open => false,
+                            Mode::CleanupOnly(_) => ticket.scope != SelectMainRequestScope::Cleanup,
+                            Mode::Held | Mode::Closed => true,
+                        };
                         if ticket.cancel.load(Ordering::SeqCst) || ticket.latch.cancelled() {
                             Some(Err(SelectMainRequestError::Cancelled))
-                        } else if !state.available {
-                            // Defensive: `pause` transitions pending
-                            // tickets to RefusedBeforeCall under this
-                            // same lock, so a live pending ticket here
-                            // is available.
+                        } else if suppressed {
                             Some(Err(SelectMainRequestError::Unavailable))
-                        } else if Instant::now() >= deadline {
+                        } else if Instant::now() >= bound {
                             Some(Err(SelectMainRequestError::Expired))
                         } else {
                             ticket.phase = Phase::Pending;
@@ -400,7 +556,7 @@ impl SelectMainRequestChannel {
                         // find no matching ticket and be discarded.
                         if ticket.cancel.load(Ordering::SeqCst)
                             || ticket.latch.cancelled()
-                            || Instant::now() >= deadline
+                            || Instant::now() >= bound
                         {
                             Some(Err(SelectMainRequestError::ClaimedUnproved))
                         } else {
@@ -414,12 +570,12 @@ impl SelectMainRequestChannel {
                 }
                 // On a decision the ticket stays taken (slot cleared):
                 // this owner is the sole collector of its outcome.
-                outcome
+                (outcome, bound)
             };
             if let Some(outcome) = decision {
                 return outcome;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = bound.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 // Loop once more so the decision above stamps the exact
                 // expired/claimed-unproved outcome under the lock.
@@ -438,11 +594,18 @@ impl SelectMainRequestChannel {
     /// for the outcome contract.
     pub(crate) fn request_frontmost(
         &self,
+        scope: SelectMainRequestScope,
         latch: &SpaceSelectLatch,
         cancel: &Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Option<(i32, String)>, SelectMainRequestError> {
-        match self.request(SelectMainRequestKind::Frontmost, latch, cancel, deadline)? {
+        match self.request(
+            SelectMainRequestKind::Frontmost,
+            scope,
+            latch,
+            cancel,
+            deadline,
+        )? {
             SelectMainResponse::Frontmost(value) => Ok(value),
             _ => Err(SelectMainRequestError::ClaimedUnproved),
         }
@@ -452,11 +615,18 @@ impl SelectMainRequestChannel {
     /// [`request`](Self::request) for the outcome contract.
     pub(crate) fn request_running_apps(
         &self,
+        scope: SelectMainRequestScope,
         latch: &SpaceSelectLatch,
         cancel: &Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Vec<(i32, String)>, SelectMainRequestError> {
-        match self.request(SelectMainRequestKind::RunningApps, latch, cancel, deadline)? {
+        match self.request(
+            SelectMainRequestKind::RunningApps,
+            scope,
+            latch,
+            cancel,
+            deadline,
+        )? {
             SelectMainResponse::RunningApps(value) => Ok(value),
             _ => Err(SelectMainRequestError::ClaimedUnproved),
         }
@@ -467,11 +637,18 @@ impl SelectMainRequestChannel {
     /// happened; see the error docs.
     pub(crate) fn request_toggle(
         &self,
+        scope: SelectMainRequestScope,
         latch: &SpaceSelectLatch,
         cancel: &Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<bool, SelectMainRequestError> {
-        match self.request(SelectMainRequestKind::Toggle, latch, cancel, deadline)? {
+        match self.request(
+            SelectMainRequestKind::Toggle,
+            scope,
+            latch,
+            cancel,
+            deadline,
+        )? {
             SelectMainResponse::Toggle(value) => Ok(value),
             _ => Err(SelectMainRequestError::ClaimedUnproved),
         }
@@ -482,6 +659,7 @@ impl SelectMainRequestChannel {
     /// from discovery).
     pub(crate) fn request_bundle_id(
         &self,
+        scope: SelectMainRequestScope,
         pid: i32,
         latch: &SpaceSelectLatch,
         cancel: &Arc<AtomicBool>,
@@ -489,6 +667,7 @@ impl SelectMainRequestChannel {
     ) -> Result<Option<String>, SelectMainRequestError> {
         match self.request(
             SelectMainRequestKind::BundleId(pid),
+            scope,
             latch,
             cancel,
             deadline,
@@ -503,9 +682,12 @@ impl SelectMainRequestChannel {
     /// slot, an already-claimed ticket, and an already-terminal ticket
     /// all return `None` immediately without invoking `dispatch`.
     ///
-    /// Availability, both cancellation flags, and the deadline are
-    /// checked under the slot lock immediately before dispatch, and the
-    /// lock is dropped before `dispatch` runs — the callback may itself
+    /// Mode, both cancellation flags, and the earliest deadline (the
+    /// ticket's, and the drain deadline in cleanup-only mode) are
+    /// checked under the slot lock immediately before dispatch. In
+    /// cleanup-only mode only cleanup-scope tickets are claimed; a
+    /// normal pending ticket is refused `Unavailable` before the call.
+    /// The lock is dropped before `dispatch` runs — the callback may itself
     /// be slow (a toggle/launch) without blocking the owner from
     /// observing its deadline or cancellation and abandoning the ticket
     /// as claimed-unproved. The callback must return the exact typed
@@ -523,7 +705,7 @@ impl SelectMainRequestChannel {
     {
         let claimed = {
             let mut state = self.lock_state();
-            let available = state.available;
+            let mode = state.mode;
             let ticket = state.current.as_mut()?;
             if !matches!(ticket.phase, Phase::Pending) {
                 return None;
@@ -533,7 +715,11 @@ impl SelectMainRequestChannel {
             // first (owner expiry/cancel collection vs. this claim)
             // decides whether the callback may run, with no window
             // between the check and the claim.
-            let refused = if !available {
+            let bound = mode.capped(ticket.deadline);
+            let refused = if matches!(mode, Mode::Held | Mode::Closed)
+                || (matches!(mode, Mode::CleanupOnly(_))
+                    && ticket.scope != SelectMainRequestScope::Cleanup)
+            {
                 Some((
                     SelectMainRequestError::Unavailable,
                     SelectMainServiceOutcome::UnavailableBeforeCall,
@@ -543,7 +729,7 @@ impl SelectMainRequestChannel {
                     SelectMainRequestError::Cancelled,
                     SelectMainServiceOutcome::CancelledBeforeCall,
                 ))
-            } else if Instant::now() >= ticket.deadline {
+            } else if Instant::now() >= bound {
                 Some((
                     SelectMainRequestError::Expired,
                     SelectMainServiceOutcome::ExpiredBeforeCall,
@@ -580,6 +766,7 @@ impl SelectMainRequestChannel {
         let mut notify_latch = None;
         let outcome = {
             let mut state = self.lock_state();
+            let mode = state.mode;
             match state.current.as_mut() {
                 Some(ticket) if ticket.id == id && matches!(ticket.phase, Phase::Claimed) => {
                     // The owner has not abandoned this ticket. Accept
@@ -590,14 +777,13 @@ impl SelectMainRequestChannel {
                     // ran — never reported as never-called).
                     let intervened =
                         ticket.cancel.load(Ordering::SeqCst) || ticket.latch.cancelled();
-                    let phase = if intervened
-                        || Instant::now() > ticket.deadline
-                        || !response.matches_kind(kind)
-                    {
-                        Phase::FinishedUnproved
-                    } else {
-                        Phase::Done(response)
-                    };
+                    let bound = mode.capped(ticket.deadline);
+                    let phase =
+                        if intervened || Instant::now() > bound || !response.matches_kind(kind) {
+                            Phase::FinishedUnproved
+                        } else {
+                            Phase::Done(response)
+                        };
                     let serviced = matches!(phase, Phase::Done(_));
                     ticket.phase = phase;
                     notify_latch = Some(ticket.latch.clone());
@@ -635,6 +821,10 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    /// Ordinary scope for these tests; cleanup sites spell
+    /// `SelectMainRequestScope::Cleanup` explicitly.
+    const NORMAL: SelectMainRequestScope = SelectMainRequestScope::Normal;
 
     fn test_channel() -> (SelectMainRequestChannel, MainWakeSignal) {
         let wake = MainWakeSignal::detached();
@@ -684,6 +874,7 @@ mod tests {
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
             channel.request(
                 SelectMainRequestKind::Frontmost,
+                NORMAL,
                 &owner_latch,
                 &owner_cancel,
                 long_deadline(),
@@ -721,7 +912,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_running_apps(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_running_apps(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
         let outcome = channel.service(|kind| {
@@ -744,7 +935,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_toggle(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_toggle(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
         let outcome = channel.service(|kind| {
@@ -759,7 +950,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_bundle_id(777, &owner_latch, &owner_cancel, long_deadline())
+            channel.request_bundle_id(NORMAL, 777, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
         let outcome = channel.service(|kind| match kind {
@@ -786,7 +977,7 @@ mod tests {
         let latch = SpaceSelectLatch::detached();
         let cancel = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            channel.request_frontmost(&latch, &cancel, Instant::now()),
+            channel.request_frontmost(NORMAL, &latch, &cancel, Instant::now()),
             Err(SelectMainRequestError::Expired)
         );
 
@@ -794,7 +985,7 @@ mod tests {
         let cancelled_latch = SpaceSelectLatch::detached();
         cancelled_latch.cancel();
         assert_eq!(
-            channel.request_frontmost(&cancelled_latch, &cancel, long_deadline()),
+            channel.request_frontmost(NORMAL, &cancelled_latch, &cancel, long_deadline()),
             Err(SelectMainRequestError::Cancelled)
         );
 
@@ -822,7 +1013,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_frontmost(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
         // Move the service's deadline behind the clock without racing a
@@ -858,7 +1049,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_frontmost(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
         assert!(channel.has_pending());
@@ -868,7 +1059,7 @@ mod tests {
         let other_latch = SpaceSelectLatch::detached();
         let other_cancel = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            channel.request_toggle(&other_latch, &other_cancel, long_deadline()),
+            channel.request_toggle(NORMAL, &other_latch, &other_cancel, long_deadline()),
             Err(SelectMainRequestError::Busy)
         );
 
@@ -893,7 +1084,7 @@ mod tests {
 
         // Publications while paused are refused before they happen.
         assert_eq!(
-            channel.request_frontmost(&other_latch, &other_cancel, long_deadline()),
+            channel.request_frontmost(NORMAL, &other_latch, &other_cancel, long_deadline()),
             Err(SelectMainRequestError::Unavailable)
         );
 
@@ -904,7 +1095,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_toggle(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_toggle(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
         let outcome = channel.service(|kind| {
@@ -923,7 +1114,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_frontmost(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
 
@@ -957,7 +1148,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_frontmost(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
 
@@ -989,7 +1180,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_toggle(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_toggle(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
 
@@ -1058,7 +1249,7 @@ mod tests {
         let owner_latch = latch.clone();
         let owner_cancel = cancel.clone();
         let (before, first_owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_frontmost(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
 
@@ -1091,7 +1282,7 @@ mod tests {
         let owner_latch = second_latch.clone();
         let owner_cancel = second_cancel.clone();
         let (before, second_owner) = spawn_owner(&channel, &wake, move |channel| {
-            channel.request_frontmost(&owner_latch, &owner_cancel, long_deadline())
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
         });
         assert_published(&wake, before);
 
@@ -1114,5 +1305,255 @@ mod tests {
             Ok(Some((2, "fresh".to_owned()))),
             "the newer request must receive its own exact reply, never the late one"
         );
+    }
+
+    #[test]
+    fn cleanup_only_mode_suppresses_normal_and_services_cleanup() {
+        let (channel, wake) = test_channel();
+        let latch = SpaceSelectLatch::detached();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // A normal ticket already pending when the drain opens is
+        // suppressed never-called; its callback never runs.
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
+        });
+        assert_published(&wake, before);
+        channel.begin_cleanup_only(long_deadline());
+        assert_eq!(
+            owner.join().unwrap(),
+            Err(SelectMainRequestError::Unavailable)
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cb_calls = calls.clone();
+        assert_eq!(
+            channel.service(move |_| {
+                cb_calls.fetch_add(1, Ordering::SeqCst);
+                SelectMainResponse::Frontmost(None)
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // A normal publication during the drain is refused before it
+        // is ever published (no wake signal for main).
+        let before = wake.generation();
+        assert_eq!(
+            channel.request_frontmost(NORMAL, &latch, &cancel, long_deadline()),
+            Err(SelectMainRequestError::Unavailable)
+        );
+        assert_eq!(
+            wake.generation(),
+            before,
+            "a suppressed normal request must not signal main"
+        );
+
+        // Cleanup-scope readback is the one admitted scope in the drain.
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_frontmost(
+                SelectMainRequestScope::Cleanup,
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            )
+        });
+        assert_published(&wake, before);
+        let outcome = channel.service(|kind| {
+            assert_eq!(kind, SelectMainRequestKind::Frontmost);
+            SelectMainResponse::Frontmost(Some((9, "com.example.cleanup".to_owned())))
+        });
+        assert_eq!(outcome, Some(SelectMainServiceOutcome::Serviced));
+        assert_eq!(
+            owner.join().unwrap(),
+            Ok(Some((9, "com.example.cleanup".to_owned())))
+        );
+
+        // Genuine cleanup of an already-issued toggle is serviced too.
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_toggle(
+                SelectMainRequestScope::Cleanup,
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            )
+        });
+        assert_published(&wake, before);
+        let outcome = channel.service(|kind| {
+            assert_eq!(kind, SelectMainRequestKind::Toggle);
+            SelectMainResponse::Toggle(true)
+        });
+        assert_eq!(outcome, Some(SelectMainServiceOutcome::Serviced));
+        assert_eq!(owner.join().unwrap(), Ok(true));
+    }
+
+    #[test]
+    fn cleanup_only_mode_honors_earliest_deadline_and_close_suppresses_pending() {
+        let latch = SpaceSelectLatch::detached();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // A drain deadline already elapsed refuses a cleanup ticket at
+        // publication, however long its own deadline is.
+        let (channel, _wake) = test_channel();
+        channel.begin_cleanup_only(Instant::now());
+        assert_eq!(
+            channel.request_frontmost(
+                SelectMainRequestScope::Cleanup,
+                &latch,
+                &cancel,
+                long_deadline()
+            ),
+            Err(SelectMainRequestError::Expired)
+        );
+
+        // The earliest deadline also wins at service for a cleanup
+        // ticket published before the drain opened: pending cleanup
+        // survives `begin_cleanup_only`, then the pre-dispatch check
+        // refuses it expired without calling the callback.
+        let (channel, wake) = test_channel();
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_frontmost(
+                SelectMainRequestScope::Cleanup,
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            )
+        });
+        assert_published(&wake, before);
+        channel.begin_cleanup_only(Instant::now());
+        // Either the service pre-dispatch check refuses it, or the
+        // owner collects the same earliest-bound expiry itself first;
+        // the dispatched callback must never run either way.
+        assert!(matches!(
+            channel.service(|_| panic!("service must not call a drain-expired cleanup")),
+            None | Some(SelectMainServiceOutcome::ExpiredBeforeCall)
+        ));
+        assert_eq!(owner.join().unwrap(), Err(SelectMainRequestError::Expired));
+
+        // Close at drain end suppresses a still-pending cleanup ticket
+        // and refuses every later publication; nothing is serviced.
+        let (channel, wake) = test_channel();
+        channel.begin_cleanup_only(long_deadline());
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_frontmost(
+                SelectMainRequestScope::Cleanup,
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            )
+        });
+        assert_published(&wake, before);
+        channel.close();
+        assert_eq!(
+            owner.join().unwrap(),
+            Err(SelectMainRequestError::Unavailable)
+        );
+        assert_eq!(
+            channel.request_frontmost(
+                SelectMainRequestScope::Cleanup,
+                &latch,
+                &cancel,
+                long_deadline()
+            ),
+            Err(SelectMainRequestError::Unavailable)
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cb_calls = calls.clone();
+        assert_eq!(
+            channel.service(move |_| {
+                cb_calls.fetch_add(1, Ordering::SeqCst);
+                SelectMainResponse::Frontmost(None)
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn transient_suppression_leaves_channel_open_for_next_request() {
+        let (channel, wake) = test_channel();
+        let latch = SpaceSelectLatch::detached();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
+        });
+        assert_published(&wake, before);
+
+        // A transient fresh-gate refusal suppresses only this ticket.
+        assert!(channel.suppress_pending());
+        assert_eq!(
+            owner.join().unwrap(),
+            Err(SelectMainRequestError::Unavailable)
+        );
+
+        // Availability is untouched — no resume is called or needed —
+        // so the channel cannot wedge across an idle park: the next
+        // publication still signals main and is serviced normally.
+        assert!(
+            channel.is_available(),
+            "transient refusal must not wedge availability"
+        );
+        assert!(!channel.suppress_pending(), "nothing is pending now");
+
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_frontmost(NORMAL, &owner_latch, &owner_cancel, long_deadline())
+        });
+        // The next request must signal main again (open-again).
+        assert_published(&wake, before);
+        let outcome = channel.service(|kind| {
+            assert_eq!(kind, SelectMainRequestKind::Frontmost);
+            SelectMainResponse::Frontmost(Some((3, "com.example.again".to_owned())))
+        });
+        assert_eq!(outcome, Some(SelectMainServiceOutcome::Serviced));
+        assert_eq!(
+            owner.join().unwrap(),
+            Ok(Some((3, "com.example.again".to_owned())))
+        );
+    }
+
+    #[test]
+    fn shortened_drain_deadline_pulses_parked_cleanup_owner() {
+        let (channel, wake) = test_channel();
+        let latch = SpaceSelectLatch::detached();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let owner_channel = channel.clone();
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let before = wake.generation();
+        let owner = thread::spawn(move || {
+            let _ = tx.send(owner_channel.request_frontmost(
+                SelectMainRequestScope::Cleanup,
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            ));
+        });
+        assert_published(&wake, before);
+        // A cleanup owner parked on its long deadline must be pulsed
+        // when the drain deadline shortens its wait, so it collects
+        // the earliest-bound expiry promptly instead of sleeping
+        // through the old bound.
+        channel.begin_cleanup_only(Instant::now());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("parked cleanup owner was not pulsed"),
+            Err(SelectMainRequestError::Expired)
+        );
+        owner.join().unwrap();
     }
 }

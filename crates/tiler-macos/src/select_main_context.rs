@@ -10,7 +10,7 @@ use crate::ffi::{self, SpaceSelectLatch};
 use crate::mc_probe::{MC_GROUP_POLL_MS, McError};
 use crate::select_main_request::{
     SelectMainRequestChannel, SelectMainRequestError as RequestError, SelectMainRequestKind,
-    SelectMainResponse,
+    SelectMainRequestScope, SelectMainResponse,
 };
 
 struct OwnerContext {
@@ -73,8 +73,11 @@ pub(crate) fn until<T>(deadline: Instant, body: impl FnOnce() -> T) -> T {
 }
 
 /// Only readback and cleanup of an already-issued MC effect survive job
-/// cancellation. The main loop can still suppress all requests on host hold
-/// or shutdown. Neither a new open nor a Space selection can use this scope.
+/// cancellation, and cleanup scope is the only scope the main loop admits
+/// while it drains shutdown (capped at the drain deadline). The main loop
+/// can still suppress an individual ticket on host hold (session lock,
+/// Secure Input, loginwindow) and closes the channel at drain end.
+/// Neither a new open nor a Space selection can use this scope.
 pub(crate) fn cleanup<T>(body: impl FnOnce() -> T) -> T {
     CLEANUP.with(|flag| scoped_cell(flag, true, body))
 }
@@ -82,6 +85,7 @@ pub(crate) fn cleanup<T>(body: impl FnOnce() -> T) -> T {
 fn request<T>(
     send: impl FnOnce(
         &SelectMainRequestChannel,
+        SelectMainRequestScope,
         &SpaceSelectLatch,
         &Arc<AtomicBool>,
         Instant,
@@ -106,7 +110,12 @@ fn request<T>(
         };
         let deadline = Instant::now() + Duration::from_millis(MC_GROUP_POLL_MS);
         let deadline = DEADLINE.get().map_or(deadline, |d| d.min(deadline));
-        Some(send(channel, latch, cancel, deadline))
+        let scope = if CLEANUP.get() {
+            SelectMainRequestScope::Cleanup
+        } else {
+            SelectMainRequestScope::Normal
+        };
+        Some(send(channel, scope, latch, cancel, deadline))
     })
 }
 
@@ -127,8 +136,8 @@ pub(crate) fn running_apps() -> Result<Vec<(i32, String)>, String> {
 }
 
 pub(crate) fn bundle_id_for_pid(pid: i32) -> Result<Option<String>, String> {
-    match request(|channel, latch, cancel, deadline| {
-        channel.request_bundle_id(pid, latch, cancel, deadline)
+    match request(|channel, scope, latch, cancel, deadline| {
+        channel.request_bundle_id(scope, pid, latch, cancel, deadline)
     }) {
         Some(result) => result.map_err(|error| format!("bundle identity unavailable: {error:?}")),
         None => Ok(ffi::bundle_id_for_pid(pid)),
@@ -160,5 +169,40 @@ pub(crate) fn dispatch(
             SelectMainResponse::BundleId(ffi::bundle_id_for_pid(pid))
         }
         SelectMainRequestKind::Toggle => SelectMainResponse::Toggle(ffi::mc_launch_toggle()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_owner_can_close_an_issued_toggle_during_shutdown() {
+        let wake = ffi::MainWakeSignal::default();
+        let channel = SelectMainRequestChannel::new(wake.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        channel.begin_cleanup_only(deadline);
+        let seen = wake.generation();
+        let owner_channel = channel.clone();
+        let owner = std::thread::spawn(move || {
+            let latch = Arc::new(SpaceSelectLatch::detached());
+            latch.cancel();
+            during_job(
+                Some(owner_channel),
+                latch,
+                Arc::new(AtomicBool::new(true)),
+                || {
+                    assert!(matches!(launch_toggle(), Err(McError::Blocked(_))));
+                    cleanup(launch_toggle)
+                },
+            )
+        });
+
+        assert!(wake.wait_for_advance(seen, Duration::from_secs(2)));
+        channel.service(|kind| {
+            assert_eq!(kind, SelectMainRequestKind::Toggle);
+            SelectMainResponse::Toggle(true)
+        });
+        assert!(owner.join().unwrap().expect("cleanup close was serviced"));
     }
 }
