@@ -575,6 +575,24 @@ two-display birth placement cannot be established. It does not count as
 two-display coverage; it neither weakens the membership gate nor allows
 bypassing a retained controller receipt.
 
+On two extended displays, startup misplacement reproduced before the
+product's first frame write: non-main windows first appeared on the main
+display and remained members of its Desktop. The independent calibration
+had passed because it used a runtime position setter rather than relying
+on the window creation position. For positioned macOS windowed fixture
+spawns, the fixture now creates the window hidden, sets its outer position
+on the existing native window, and only then shows it. The burst's origins
+fit their target under either display scale; the setter does not promise
+an exact physical origin across scales.
+
+The signed rerun proved all six startup windows were exact singleton
+members of their assigned Desktop at each cadence. It captured 319/338
+startup/churn frame samples at the nominal zero gap and 323/381 at 25 ms.
+All 12 final frames matched the product's last applied targets, with no
+missing, off-target, or overlapping windows. No swipe was posted. The
+controller restored both starting Desktops and shell presentation, reaped
+its processes, and left no owned residue or retained receipt.
+
 Use `fixture-leg --chord frame-burst` alone for guarded directional move
 chords. It stages multiple fixture windows on one owned Desktop and applies
 the same two cadences without waiting for one chord's effect before posting

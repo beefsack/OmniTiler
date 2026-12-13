@@ -190,6 +190,40 @@ fn renderer_gate(renderer_error: &Option<String>) -> Result<(), String> {
     }
 }
 
+/// The position a macOS spawn must apply with the runtime setter before
+/// the window is first shown, instead of the winit creation attribute.
+/// Pure; unit-tested below.
+///
+/// winit 0.30.13's macOS `new_window` converts `attrs.position` with the
+/// main screen's scale into the `initWithContentRect` frame and orders a
+/// visible window front at creation; in the live two-display socket-burst
+/// leg a window aimed at the non-main display was thereby born on the
+/// main display (and its Space) before any runtime setter ran. The
+/// runtime `set_outer_position` converts with the window's current
+/// backing scale -- the main screen's, for a just-created hidden window
+/// -- so it promises no exact physical origin either; but `setFrameOrigin`
+/// on the existing window puts its frame on the screen containing the
+/// converted origin, and the burst arms derive scale-safe origins that
+/// lie inside the target display under either joined scale. Creating
+/// hidden, placing, then showing therefore gives those spawns a first
+/// onscreen frame on the target display, at the converted (not the
+/// exact requested) origin. Everywhere else the creation attribute is
+/// exact and stays unchanged; fullscreen spawns keep their existing
+/// path, and a refused position (no backend support) is never deferred.
+fn defer_position_to_pre_show(
+    is_macos: bool,
+    position: Option<[i32; 2]>,
+    windowed_or_minimized: bool,
+    caps_position: bool,
+    caps_visible: bool,
+) -> Option<[i32; 2]> {
+    if is_macos && windowed_or_minimized && caps_position && caps_visible {
+        position
+    } else {
+        None
+    }
+}
+
 impl Windows {
     fn backend_name(&self) -> String {
         self.backend_shared
@@ -320,6 +354,19 @@ impl Windows {
             attrs = attrs.with_decorations(decorations);
             accept(&mut outcomes, "decorations");
         }
+        // Deferred macOS position (see `defer_position_to_pre_show`): this
+        // spawn is created hidden and without the creation position, then
+        // placed and shown after creation below.
+        let deferred_position = defer_position_to_pre_show(
+            cfg!(target_os = "macos"),
+            requested.position_outer_px,
+            matches!(
+                requested.mode.unwrap_or(WindowMode::Windowed),
+                WindowMode::Windowed | WindowMode::Minimized
+            ),
+            caps.position,
+            caps.visible,
+        );
         // Visibility is a no-op on Wayland: only honor explicit requests
         // where the backend supports them, and report the rest.
         if let Some(visible) = requested.visible {
@@ -337,6 +384,9 @@ impl Windows {
             }
         }
 
+        if deferred_position.is_some() && requested.visible != Some(false) {
+            attrs = attrs.with_visible(false);
+        }
         // Initial fullscreen is deferred to a post-create `set_fullscreen`
         // on Windows only: winit 0.30.13's Windows creation path follows
         // its internal `set_fullscreen` with `force_window_active` (an
@@ -400,7 +450,9 @@ impl Windows {
         }
         if let Some(pos) = requested.position_outer_px {
             if caps.position {
-                attrs = attrs.with_position(PhysicalPosition::new(pos[0], pos[1]));
+                if deferred_position.is_none() {
+                    attrs = attrs.with_position(PhysicalPosition::new(pos[0], pos[1]));
+                }
                 accept(&mut outcomes, "position_outer_px");
             } else {
                 deny(
@@ -492,6 +544,17 @@ impl Windows {
         let window = event_loop
             .create_window(attrs)
             .map_err(|e| format!("window creation failed: {e}"))?;
+        // Deferred macOS position: place the still-hidden window with the
+        // runtime setter, then show it. For the scale-safe origins the
+        // burst arms derive, the converted frame lies on the target
+        // display, so the first onscreen frame is born there. A spawn
+        // that asked to stay hidden keeps the placement and stays hidden.
+        if let Some(pos) = deferred_position {
+            window.set_outer_position(PhysicalPosition::new(pos[0], pos[1]));
+            if requested.visible != Some(false) {
+                window.set_visible(true);
+            }
+        }
         if mode == WindowMode::Minimized {
             window.set_minimized(true);
         }
@@ -1527,6 +1590,39 @@ mod tests {
         assert!(all.contains(WindowButtons::MINIMIZE));
         assert!(all.contains(WindowButtons::MAXIMIZE));
         assert_eq!(map_buttons(&[WindowButton::Close]), WindowButtons::CLOSE);
+    }
+
+    #[test]
+    fn macos_position_defers_to_pre_show_only_where_it_applies() {
+        let pos = Some([-1160, 390]);
+        // The spawn-to-another-display case: macOS, windowed, with both
+        // position and visibility support -> runtime placement pre-show.
+        assert_eq!(defer_position_to_pre_show(true, pos, true, true, true), pos);
+        // No position requested: nothing to defer.
+        assert_eq!(
+            defer_position_to_pre_show(true, None, true, true, true),
+            None
+        );
+        // Off macOS the creation attribute is exact: unchanged.
+        assert_eq!(
+            defer_position_to_pre_show(false, pos, true, true, true),
+            None
+        );
+        // Fullscreen spawns keep their existing creation path.
+        assert_eq!(
+            defer_position_to_pre_show(true, pos, false, true, true),
+            None
+        );
+        // An unsupported position is refused, never deferred; without
+        // visibility support there is no hidden-then-shown order to use.
+        assert_eq!(
+            defer_position_to_pre_show(true, pos, true, false, true),
+            None
+        );
+        assert_eq!(
+            defer_position_to_pre_show(true, pos, true, true, false),
+            None
+        );
     }
 
     #[test]
