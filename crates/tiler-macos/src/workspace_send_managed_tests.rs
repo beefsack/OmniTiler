@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tiler_core::directional::{OutputId, WorkspaceId};
 use tiler_core::world_report::FrameSetter;
@@ -199,6 +199,8 @@ struct FakeManaged {
     /// `membership`). Models async completion landing late: script wrong
     /// values first, then the exact arrival.
     settle_script: VecDeque<Option<Vec<u64>>>,
+    settle_time: Instant,
+    settle_waited: Duration,
 }
 
 impl FakeManaged {
@@ -268,6 +270,8 @@ impl FakeManaged {
             focused_follow: Some("4242_7".to_owned()),
             order: Vec::new(),
             settle_script: VecDeque::new(),
+            settle_time: Instant::now(),
+            settle_waited: Duration::ZERO,
         }
     }
 
@@ -555,6 +559,12 @@ impl ManagedSendBackend for FakeManaged {
     }
     fn effect_poll_ms(&self) -> u64 {
         1
+    }
+    fn bridged_settle_now(&self) -> Instant {
+        self.settle_time + self.settle_waited
+    }
+    fn wait_bridged_settle_poll(&mut self, delay: Duration) {
+        self.settle_waited += delay;
     }
     fn counts(&self) -> PostCounts {
         self.counts
@@ -3626,6 +3636,7 @@ fn bridged_late_membership_still_applies_after_select() {
     let (outcome, leg, _) = execute(&target, &mut backend, &lane);
     assert_eq!(outcome, SendEffectOutcome::Applied);
     let leg = leg.expect("late arrival still carries readback");
+    assert_eq!(backend.settle_waited, Duration::from_millis(2));
     assert_eq!(leg.membership, vec![3]);
     assert_eq!(leg.current, 3);
     assert_eq!(backend.bridged_calls.len(), 1);
@@ -3642,6 +3653,7 @@ fn bridged_missing_membership_after_select_holds() {
     backend.unreadable = true;
     let (outcome, _, _) = execute(&target, &mut backend, &lane);
     assert_eq!(outcome, SendEffectOutcome::PossiblyExecuted);
+    assert_eq!(backend.settle_waited, Duration::from_millis(30));
     assert_eq!(backend.bridged_calls.len(), 1);
     assert_eq!(backend.destination_calls, vec![3], "one select, no replay");
 }

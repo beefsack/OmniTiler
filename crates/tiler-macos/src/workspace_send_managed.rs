@@ -291,6 +291,14 @@ pub trait ManagedSendBackend: Send {
     fn effect_poll_ms(&self) -> u64 {
         crate::space_drag_transfer::EFFECT_POLL_MS
     }
+    /// Monotonic clock and wait for the bridged completion poll. A
+    /// scripted backend may advance both in lockstep without sleeping.
+    fn bridged_settle_now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+    fn wait_bridged_settle_poll(&mut self, delay: std::time::Duration) {
+        std::thread::sleep(delay);
+    }
     fn counts(&self) -> PostCounts;
 }
 
@@ -1159,8 +1167,8 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
     // honors cancel for a prompt stop (still possibly-executed: the
     // dispatch and the selector both already executed).
     let deadline_ms = backend.effect_deadline_ms();
-    let poll_ms = backend.effect_poll_ms().max(1);
-    let start = std::time::Instant::now();
+    let poll_delay = std::time::Duration::from_millis(backend.effect_poll_ms().max(1));
+    let start = backend.bridged_settle_now();
     loop {
         if handoff.cancel_requested() {
             let reason = "bridged arrival stopped: cancel requested during settle await (dispatch and select already executed; no replay)";
@@ -1191,7 +1199,9 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
             }
             _ => {}
         }
-        if start.elapsed() >= std::time::Duration::from_millis(deadline_ms) {
+        if backend.bridged_settle_now().duration_since(start)
+            >= std::time::Duration::from_millis(deadline_ms)
+        {
             let reason = format!(
                 "bridged arrival unproven: membership/current not exactly [{goal}] on {goal} within {deadline_ms}ms async-completion settle after select (dispatch and select already executed; no replay)"
             );
@@ -1215,14 +1225,14 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
         }
         if crate::stage_timing::enabled() {
             let wait_start = crate::stage_timing::now_us();
-            std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+            backend.wait_bridged_settle_poll(poll_delay);
             crate::stage_timing::add_wait(
                 crate::stage_timing::WaitKind::ArrivalPoll,
                 crate::stage_timing::now_us().saturating_sub(wait_start),
                 1,
             );
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+            backend.wait_bridged_settle_poll(poll_delay);
         }
     }
     let (membership, current) = match (backend.read_membership(), backend.read_current()) {
