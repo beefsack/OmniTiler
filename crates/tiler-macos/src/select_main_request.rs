@@ -419,6 +419,10 @@ impl SelectMainRequestChannel {
     /// notes the exact interval at each body exit (loop bottom or
     /// lock-gate park entry); idle parks never note, so park time can
     /// never be billed to the body. Disabled: one flag load, no store.
+    /// macOS-only: the production cadence instrumentation (the tile
+    /// main loop) is macOS-only, so off-macOS a body is never noted and
+    /// `cadence_at` reports the zero interval via the portable math.
+    #[cfg(target_os = "macos")]
     pub(crate) fn note_cadence_body(&self, start_us: u64, end_us: u64) {
         if start_us == 0 || !crate::mc_presentation_trace::enabled() {
             return;
@@ -1095,11 +1099,15 @@ impl SelectMainRequestChannel {
 /// Cadence-body guard: notes the exact body interval at `park()` (before
 /// a native park) or drop, covering every loop exit; idle parks never
 /// begin one. Disabled: start stamp 0, finishing is a no-op.
+/// macOS-only with its sole caller (the tile main loop in
+/// `tile::native`, itself macOS-gated); off-macOS it would be dead code.
+#[cfg(target_os = "macos")]
 pub(crate) struct CadenceBodyGuard<'a> {
     channel: &'a SelectMainRequestChannel,
     start_us: u64,
 }
 
+#[cfg(target_os = "macos")]
 impl<'a> CadenceBodyGuard<'a> {
     pub(crate) fn begin(channel: &'a SelectMainRequestChannel) -> Self {
         Self {
@@ -1122,6 +1130,7 @@ impl<'a> CadenceBodyGuard<'a> {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for CadenceBodyGuard<'_> {
     fn drop(&mut self) {
         self.finish();

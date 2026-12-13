@@ -893,15 +893,34 @@ mod tests {
         assert!(reap_if_exited(&mut child));
     }
 
+    /// Use a native immediate-exit child, not whichever `true` a
+    /// Windows runner happens to expose on PATH. Disable cmd AutoRun
+    /// so the bounded exit check does not depend on shell startup hooks.
+    fn spawn_immediate_exit_child(context: &str) -> std::process::Child {
+        #[cfg(windows)]
+        let mut command = {
+            let comspec = std::env::var_os("ComSpec")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+            let mut command = std::process::Command::new(comspec);
+            command.args(["/D", "/C", "exit", "0"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = std::process::Command::new("/usr/bin/true");
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect(context)
+    }
+
     /// Guard shutdown on an already-exited child skips every signal, still
     /// reaps, and only then clears the record.
     #[test]
     fn shutdown_skips_signal_for_dead_child() {
-        let mut child = std::process::Command::new("true")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("true helper for dead-child test");
+        let mut child = spawn_immediate_exit_child("immediate-exit helper for dead-child test");
         assert!(poll_exit(&mut child, 5_000));
         let pid = child.id();
         let mut guard = ChildGuard {
@@ -938,21 +957,14 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// Forced owned-child early failure without AppKit: a pure `true` child
-    /// exits immediately, so liveness fails exactly like an early-exiting
-    /// helper. The error path must clean the exact Child (bounded kill +
-    /// reap, record removed only on the verified exit) and emit structured
-    /// error JSON — stage/error plus the held PID and the full SessionStop
-    /// (pid, reaped, record_removed, process_gone, cg_residue) plus the
-    /// final layout readback when available. Membership after cleanup is no
-    /// longer readable and must be absent (null), never fabricated.
+    /// An immediate-exit child exercises owned-helper liveness failure
+    /// without AppKit. The error path must clean the exact Child (bounded
+    /// kill and reap, record removed only after verified exit) and emit
+    /// structured JSON with stage/error, PID, full SessionStop, and final
+    /// layout readback when available. Membership after cleanup is null.
     #[test]
     fn early_child_failure_emits_structured_cleanup_json() {
-        let mut child = std::process::Command::new("true")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("true helper for early-failure test");
+        let mut child = spawn_immediate_exit_child("immediate-exit helper for early-failure test");
         assert!(poll_exit(&mut child, 5_000));
         let pid = child.id();
         assert_ne!(pid, 0, "test seam must hold a real child PID");
