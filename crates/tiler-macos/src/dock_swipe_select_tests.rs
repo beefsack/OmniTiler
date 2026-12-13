@@ -204,12 +204,14 @@ struct FakeCreate {
 }
 
 impl McCreateEffect for FakeCreate {
+    // These fixtures model Dock-owned appends. Unknown ownership is
+    // exercised separately with ScriptedCreate.
     fn create_append(
         &mut self,
         display: usize,
         cgid: u32,
         uuid: &str,
-        _route: crate::dock_swipe_select::CreateRoute,
+        route: crate::dock_swipe_select::CreateRoute,
         _budget: &mut crate::mc_probe::ActionBudget,
     ) -> Result<crate::dock_swipe_select::CreateOutcome, DispatchError> {
         self.calls.push((display, cgid, uuid.to_owned()));
@@ -218,7 +220,11 @@ impl McCreateEffect for FakeCreate {
             .pop_front()
             .expect("scripted create result")
             .map_err(DispatchError::threw)
-            .map(|()| crate::dock_swipe_select::CreateOutcome { owner: None })
+            .map(|()| crate::dock_swipe_select::CreateOutcome {
+                owner: route
+                    .hooked
+                    .then_some(crate::mc_lifecycle::PinnedActualOwner::Dock),
+            })
     }
 }
 
@@ -1560,6 +1566,7 @@ fn owner_backend_select_wires_before_gates_and_seams() {
         latch,
         cancel,
         budget_secs: 30,
+        os_major: Some(26),
         gate_reads: Box::new(FakeGates {
             gates: vec![open_gates()].into(),
         }),
@@ -1637,6 +1644,7 @@ fn owner_backend_create_refuses_cancelled_and_locked_without_touch() {
                 latch,
                 cancel,
                 budget_secs: 30,
+                os_major: Some(26),
                 gate_reads: Box::new(FakeGates {
                     gates: gates.map(|g| vec![g]).unwrap_or_default().into(),
                 }),
@@ -1739,11 +1747,12 @@ fn trailing_backend<P: SwipePoster>(
     let mut gate = FakeExitGate::new(std::rc::Rc::clone(&log));
     gate.arm_results = arm_results.into();
     gate.await_results = await_results.into();
-    let mut backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
+    let backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
         legs,
         latch,
         cancel: Arc::clone(&cancel),
         budget_secs: 30,
+        os_major: Some(26),
         gate_reads: Box::new(FakeGates {
             gates: gates.into(),
         }),
@@ -1759,7 +1768,6 @@ fn trailing_backend<P: SwipePoster>(
         t_base: Instant::now(),
         fixture_gate: None,
     });
-    backend.test_force_os_major(26);
     (backend, log, cancel)
 }
 
@@ -2200,11 +2208,12 @@ fn composite_backend<P: SwipePoster>(
     let mut gate = FakeExitGate::new(std::rc::Rc::clone(&log));
     gate.arm_results = arm_results.into();
     gate.await_results = await_results.into();
-    let mut backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
+    let backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
         legs,
         latch,
         cancel,
         budget_secs: 30,
+        os_major: Some(27),
         gate_reads: Box::new(FakeGates {
             gates: gates.into(),
         }),
@@ -2220,7 +2229,6 @@ fn composite_backend<P: SwipePoster>(
         t_base: Instant::now(),
         fixture_gate: None,
     });
-    backend.test_force_os_major(27);
     (backend, log)
 }
 
@@ -2980,11 +2988,12 @@ fn async_backend(
         published_separate: None,
         settle_deadline: Duration::from_millis(deadline_ms),
     };
-    let mut backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
+    let backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
         legs,
         latch,
         cancel: Arc::clone(&cancel),
         budget_secs: 30,
+        os_major: Some(26),
         gate_reads: Box::new(FakeGates {
             gates: vec![open_gates(), open_gates()].into(),
         }),
@@ -3002,7 +3011,6 @@ fn async_backend(
         t_base: Instant::now(),
         fixture_gate: None,
     });
-    backend.test_force_os_major(26);
     (backend, cancel)
 }
 
@@ -3127,6 +3135,7 @@ fn drain_intermediate_notification_confirms_without_replay() {
         latch: Arc::new(latch.clone()),
         cancel,
         budget_secs: 30,
+        os_major: Some(26),
         gate_reads: Box::new(FakeGates {
             gates: vec![open_gates()].into(),
         }),
@@ -3356,6 +3365,7 @@ fn gated_backend(
         latch,
         cancel,
         budget_secs: 30,
+        os_major: Some(26),
         gate_reads: Box::new(FakeGates {
             gates: vec![open_gates()].into(),
         }),
@@ -3514,6 +3524,7 @@ fn owner_backend_capability_and_creation_are_multi_display_explicit() {
             latch,
             cancel: Arc::new(AtomicBool::new(false)),
             budget_secs: 30,
+            os_major: Some(26),
             gate_reads: Box::new(FakeGates {
                 gates: VecDeque::new(),
             }),
@@ -3606,6 +3617,7 @@ fn pinned_gate_backend(
         latch: Arc::new(wake.subscribe()),
         cancel: Arc::new(AtomicBool::new(false)),
         budget_secs: 30,
+        os_major: Some(26),
         gate_reads: Box::new(FakeGates {
             // One open read is scripted for a regression test that exercises
             // the old classic branch; other callers never read it.
@@ -3829,6 +3841,7 @@ fn pinned_route_backend_on_latch<P: SwipePoster>(
         latch: Arc::clone(&latch),
         cancel,
         budget_secs: 30,
+        os_major: Some(27),
         gate_reads: gates,
         creator: Box::new(FakeCreate {
             results: VecDeque::new(),

@@ -1757,7 +1757,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             t_base: args.t_base,
             fixture_gate: args.fixture_gate,
             membership: None,
-            os_major: crate::ffi::macos_major(),
+            os_major: args.os_major,
             targeted_keyboard_select: false,
             pinned_keyboard_select: false,
             bound_desktop_select: false,
@@ -1822,6 +1822,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
 /// seam count inside the argument-count lint).
 pub(crate) struct OwnerBackendArgs<T: SwipeTopology, P: SwipePoster> {
     pub legs: PinnedLegs,
+    pub os_major: Option<u32>,
     pub latch: Arc<SpaceSelectLatch>,
     pub cancel: Arc<AtomicBool>,
     pub budget_secs: u64,
@@ -1860,6 +1861,7 @@ impl OwnerSelectBackend<LiveSwipeTopology, LiveSwipePoster> {
         );
         let mut backend = Self::pinned_with(OwnerBackendArgs {
             legs,
+            os_major: crate::ffi::macos_major(),
             latch,
             cancel,
             budget_secs,
@@ -2282,6 +2284,7 @@ pub(crate) fn pinned_mc_select_fallback(
     );
     let mut backend = OwnerSelectBackend::pinned_with(OwnerBackendArgs {
         legs,
+        os_major: crate::ffi::macos_major(),
         latch: Arc::new(latch),
         cancel,
         budget_secs: PINNED_MC_SELECT_BUDGET_SECS,
