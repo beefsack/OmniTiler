@@ -68,7 +68,7 @@
 //! after every latch wake and only waits again when none of them fired;
 //! an unrelated advance is a re-check, never a guessed success.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -205,6 +205,125 @@ struct Ticket {
     latch: SpaceSelectLatch,
     cancel: Arc<AtomicBool>,
     phase: Phase,
+    /// Trace-only metadata (one cheap copy; `None` when disabled).
+    trace: Option<TicketTrace>,
+}
+
+/// One ticket's trace copy: enqueue instant (under the lock) + identity.
+#[derive(Debug, Clone)]
+struct TicketTrace {
+    id: u64,
+    kind: SelectMainRequestKind,
+    scope: SelectMainRequestScope,
+    enqueue_us: u64,
+    identity: Option<crate::mc_presentation_trace::Identity>,
+}
+
+impl TicketTrace {
+    fn emit(&self, us: u64, event: &str, fields: std::fmt::Arguments<'_>) {
+        if let Some(identity) = &self.identity {
+            crate::mc_presentation_trace::emit_stage_at_for(us, identity, event, fields);
+        }
+    }
+
+    /// One ticket record: the shared ticket/kind/pid/scope prefix plus
+    /// the caller's remaining fields.
+    fn emit_ticket(&self, us: u64, event: &str, fields: std::fmt::Arguments<'_>) {
+        self.emit(
+            us,
+            event,
+            format_args!(
+                " ticket={} kind={}{} scope={}{fields}",
+                self.id,
+                kind_token(self.kind).0,
+                self.pid_suffix(),
+                scope_token(self.scope),
+            ),
+        );
+    }
+
+    fn pid_suffix(&self) -> FieldSuffix {
+        FieldSuffix("pid", kind_token(self.kind).1.map(i64::from))
+    }
+}
+
+/// Allocation-free optional ` name=<i64>` write suffix (pid / sent).
+struct FieldSuffix(&'static str, Option<i64>);
+
+impl std::fmt::Display for FieldSuffix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.1 {
+            Some(value) => write!(f, " {}={value}", self.0),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Static token for one request kind (plus its pid for `BundleId`).
+fn kind_token(kind: SelectMainRequestKind) -> (&'static str, Option<i32>) {
+    match kind {
+        SelectMainRequestKind::Frontmost => ("frontmost", None),
+        SelectMainRequestKind::RunningApps => ("running-apps", None),
+        SelectMainRequestKind::Toggle => ("toggle", None),
+        SelectMainRequestKind::BundleId(pid) => ("bundle-id", Some(pid)),
+    }
+}
+
+fn scope_token(scope: SelectMainRequestScope) -> &'static str {
+    match scope {
+        SelectMainRequestScope::Normal => "normal",
+        SelectMainRequestScope::Cleanup => "cleanup",
+    }
+}
+
+/// Never-called outcome token for an owner-collected request error
+/// (`None` for `ClaimedUnproved`: the callback may have run, so no
+/// refused record may claim otherwise).
+fn never_called_token(error: SelectMainRequestError) -> Option<&'static str> {
+    match error {
+        SelectMainRequestError::Busy => Some("busy-before-call"),
+        SelectMainRequestError::Unavailable => Some("unavailable-before-call"),
+        SelectMainRequestError::Expired => Some("expired-before-call"),
+        SelectMainRequestError::Cancelled => Some("cancelled-before-call"),
+        SelectMainRequestError::ClaimedUnproved => None,
+    }
+}
+
+fn service_outcome_token(outcome: SelectMainServiceOutcome) -> &'static str {
+    match outcome {
+        SelectMainServiceOutcome::Serviced => "serviced",
+        SelectMainServiceOutcome::FinishedUnproved => "finished-unproved",
+        SelectMainServiceOutcome::ExpiredBeforeCall => "expired-before-call",
+        SelectMainServiceOutcome::CancelledBeforeCall => "cancelled-before-call",
+        SelectMainServiceOutcome::UnavailableBeforeCall => "unavailable-before-call",
+    }
+}
+
+/// Full duration of one cadence-body interval (0 when none/inverted).
+#[must_use]
+pub(crate) fn cadence_body_duration_us(body_start_us: u64, body_end_us: u64) -> u64 {
+    if body_start_us == 0 || body_end_us < body_start_us {
+        0
+    } else {
+        body_end_us - body_start_us
+    }
+}
+
+/// Overlap of `[body_start, body_end]` with `[enqueue, claim]` (0 when
+/// the wait sat in an idle park after the body ended). Saturating math.
+#[must_use]
+pub(crate) fn cadence_overlap_us(
+    body_start_us: u64,
+    body_end_us: u64,
+    enqueue_us: u64,
+    claim_us: u64,
+) -> u64 {
+    if body_start_us == 0 || body_end_us < body_start_us {
+        return 0;
+    }
+    let start = body_start_us.max(enqueue_us);
+    let end = body_end_us.min(claim_us);
+    end.saturating_sub(start)
 }
 
 /// Servicing mode of the single slot. `Open` admits and services
@@ -261,6 +380,12 @@ impl State {
 struct Inner {
     wake: MainWakeSignal,
     state: Mutex<State>,
+    /// Last main-loop synchronous cadence body interval on the trace
+    /// origin, noted by the tile loop (atomics: the claim reads them
+    /// under the slot lock without a second lock or any I/O). Zero when
+    /// no body was noted; idle parks never touch these.
+    body_start_us: AtomicU64,
+    body_end_us: AtomicU64,
 }
 
 /// Shareable single-slot rendezvous between the serial select owner
@@ -283,8 +408,34 @@ impl SelectMainRequestChannel {
                     mode: Mode::Open,
                     ..State::default()
                 }),
+                ..Inner::default()
             }),
         }
+    }
+
+    /// Note the last synchronous main-loop cadence body interval (trace
+    /// origin microseconds) so a ticket claimed after it can attribute
+    /// the part of its queue wait the body blocked. The tile main loop
+    /// notes the exact interval at each body exit (loop bottom or
+    /// lock-gate park entry); idle parks never note, so park time can
+    /// never be billed to the body. Disabled: one flag load, no store.
+    pub(crate) fn note_cadence_body(&self, start_us: u64, end_us: u64) {
+        if start_us == 0 || !crate::mc_presentation_trace::enabled() {
+            return;
+        }
+        self.inner.body_end_us.store(end_us, Ordering::SeqCst);
+        self.inner.body_start_us.store(start_us, Ordering::SeqCst);
+    }
+
+    /// `(full body duration, overlap with [enqueue, claim])` for the
+    /// last noted cadence body.
+    fn cadence_at(&self, enqueue_us: u64, claim_us: u64) -> (u64, u64) {
+        let start = self.inner.body_start_us.load(Ordering::SeqCst);
+        let end = self.inner.body_end_us.load(Ordering::SeqCst);
+        (
+            cadence_body_duration_us(start, end),
+            cadence_overlap_us(start, end, enqueue_us, claim_us),
+        )
     }
 
     fn lock_state(&self) -> MutexGuard<'_, State> {
@@ -451,41 +602,77 @@ impl SelectMainRequestChannel {
         cancel: &Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<SelectMainResponse, SelectMainRequestError> {
-        let id = {
+        // Trace entry stamp and identity clone happen once, before any
+        // lock; disabled costs one flag load and clones nothing. The
+        // enqueue stamp itself is taken at publication under the lock
+        // and emitted after it drops (below), so no I/O runs under it.
+        let trace_on = crate::mc_presentation_trace::enabled();
+        let entry_us = if trace_on {
+            crate::stage_timing::now_us()
+        } else {
+            0
+        };
+        let identity = if trace_on {
+            crate::mc_presentation_trace::scoped_identity()
+        } else {
+            None
+        };
+        let published: Result<(u64, Option<TicketTrace>), SelectMainRequestError> = {
             let mut state = self.lock_state();
             if matches!(state.mode, Mode::Held | Mode::Closed)
                 || (matches!(state.mode, Mode::CleanupOnly(_))
                     && scope != SelectMainRequestScope::Cleanup)
             {
-                return Err(SelectMainRequestError::Unavailable);
+                Err(SelectMainRequestError::Unavailable)
+            } else if state.current.is_some() {
+                Err(SelectMainRequestError::Busy)
+            } else if cancel.load(Ordering::SeqCst) || latch.cancelled() {
+                Err(SelectMainRequestError::Cancelled)
+            } else {
+                let effective_deadline = state.mode.capped(deadline);
+                if Instant::now() >= effective_deadline {
+                    Err(SelectMainRequestError::Expired)
+                } else {
+                    state.next_id = state.next_id.wrapping_add(1);
+                    let id = state.next_id;
+                    // Enqueue stamp captured at publication under the
+                    // lock; its record emits after the wake, outside it.
+                    let trace = trace_on.then(|| TicketTrace {
+                        id,
+                        kind,
+                        scope,
+                        enqueue_us: crate::stage_timing::now_us(),
+                        identity: identity.clone(),
+                    });
+                    state.current = Some(Ticket {
+                        id,
+                        kind,
+                        scope,
+                        deadline: effective_deadline,
+                        latch: latch.clone(),
+                        cancel: cancel.clone(),
+                        phase: Phase::Pending,
+                        trace: trace.clone(),
+                    });
+                    Ok((id, trace))
+                }
             }
-            let effective_deadline = state.mode.capped(deadline);
-            if state.current.is_some() {
-                return Err(SelectMainRequestError::Busy);
-            }
-            if cancel.load(Ordering::SeqCst) || latch.cancelled() {
-                return Err(SelectMainRequestError::Cancelled);
-            }
-            if Instant::now() >= effective_deadline {
-                return Err(SelectMainRequestError::Expired);
-            }
-            state.next_id = state.next_id.wrapping_add(1);
-            let id = state.next_id;
-            state.current = Some(Ticket {
-                id,
-                kind,
-                scope,
-                deadline: effective_deadline,
-                latch: latch.clone(),
-                cancel: cancel.clone(),
-                phase: Phase::Pending,
-            });
-            id
         };
+        let (id, trace_meta) = published?;
         // Sticky slot first, wake signal second (the shared wake's
         // race-closed publication protocol): a main park that wakes on
         // this generation is guaranteed to find the ticket in the slot.
         self.inner.wake.signal();
+        if let Some(meta) = &trace_meta {
+            meta.emit_ticket(
+                meta.enqueue_us,
+                "main-ticket-enqueue",
+                format_args!(
+                    " request_wait_us={}",
+                    meta.enqueue_us.saturating_sub(entry_us)
+                ),
+            );
+        }
 
         loop {
             // Snapshot the latch generation BEFORE taking the decision
@@ -501,6 +688,7 @@ impl SelectMainRequestChannel {
                     // while returning; a vanished ticket here violates
                     // the slot invariant. Fail closed, never guess
                     // success.
+                    drop(state);
                     return Err(SelectMainRequestError::Unavailable);
                 };
                 if ticket.id != id {
@@ -508,6 +696,7 @@ impl SelectMainRequestChannel {
                     // publication). Restore it untouched and fail
                     // closed rather than consuming a newer request.
                     state.current = Some(ticket);
+                    drop(state);
                     return Err(SelectMainRequestError::Unavailable);
                 }
                 // Earliest bound wins: caller's, stored ticket, and any
@@ -573,6 +762,26 @@ impl SelectMainRequestChannel {
                 (outcome, bound)
             };
             if let Some(outcome) = decision {
+                // The single terminal never-called record: emitted here,
+                // where the owner holds the final typed error for every
+                // RefusedBeforeCall / pending timeout-cancel-suppress
+                // decision (never for ClaimedUnproved, where the callback
+                // may have run). Service-side suppression funnels into
+                // this same decision via the latch.
+                if let (Err(error), Some(meta)) = (&outcome, &trace_meta)
+                    && let Some(token) = never_called_token(*error)
+                {
+                    let return_us = crate::mc_presentation_trace::timing_now_us();
+                    meta.emit_ticket(
+                        return_us,
+                        "main-ticket-refused",
+                        format_args!(
+                            " enqueue_us={} wait_us={} outcome={token}",
+                            meta.enqueue_us,
+                            return_us.saturating_sub(meta.enqueue_us),
+                        ),
+                    );
+                }
                 return outcome;
             }
             let remaining = bound.saturating_duration_since(Instant::now());
@@ -743,25 +952,63 @@ impl SelectMainRequestChannel {
                     // Wake the owner after dropping the lock (below) so
                     // it collects the refused outcome promptly instead
                     // of waiting out its deadline.
-                    PreCall::Refused(ticket.latch.clone(), outcome)
+                    PreCall::Refused {
+                        latch: ticket.latch.clone(),
+                        outcome,
+                    }
                 }
                 None => {
+                    // Claim stamp and cadence attribution are captured
+                    // under the lock at the transition; the claim record
+                    // emits only after the callback returns and the
+                    // reply is published (its stamp keeps the order), so
+                    // no log widens the claim-to-call safety window.
+                    let claim_us = crate::mc_presentation_trace::timing_now_us();
+                    let (body_us, cadence_overlap_us) = match &ticket.trace {
+                        Some(meta) if claim_us != 0 => self.cadence_at(meta.enqueue_us, claim_us),
+                        _ => (0, 0),
+                    };
                     ticket.phase = Phase::Claimed;
-                    PreCall::Claimed(ticket.id, ticket.kind)
+                    PreCall::Claimed {
+                        id: ticket.id,
+                        kind: ticket.kind,
+                        meta: ticket.trace.clone(),
+                        claim_us,
+                        body_us,
+                        cadence_overlap_us,
+                    }
                 }
             }
         };
-        let (id, kind) = match claimed {
-            PreCall::Refused(latch, outcome) => {
+        let (id, kind, meta, claim_us, body_us, cadence_overlap_us) = match claimed {
+            PreCall::Refused { latch, outcome } => {
                 latch.notify();
                 return Some(outcome);
             }
-            PreCall::Claimed(id, kind) => (id, kind),
+            PreCall::Claimed {
+                id,
+                kind,
+                meta,
+                claim_us,
+                body_us,
+                cadence_overlap_us,
+            } => (id, kind, meta, claim_us, body_us, cadence_overlap_us),
         };
 
-        // No slot lock is held from here on: the dispatch callback runs
-        // lock-free on the main thread.
+        // The production Toggle arm does only the native launch call.
+        // Stamp that dispatch separately from the claim; do not log
+        // until the reply has been adjudicated and its latch notified.
+        let launch_start_us = if kind == SelectMainRequestKind::Toggle {
+            crate::mc_presentation_trace::timing_now_us()
+        } else {
+            0
+        };
         let response = dispatch(kind);
+        let dispatch_return_us = crate::mc_presentation_trace::timing_now_us();
+        let sent = match &response {
+            SelectMainResponse::Toggle(sent) => Some(*sent),
+            _ => None,
+        };
 
         let mut notify_latch = None;
         let outcome = {
@@ -778,14 +1025,12 @@ impl SelectMainRequestChannel {
                     let intervened =
                         ticket.cancel.load(Ordering::SeqCst) || ticket.latch.cancelled();
                     let bound = mode.capped(ticket.deadline);
-                    let phase = if intervened
-                        || Instant::now() >= bound
-                        || !response.matches_kind(kind)
-                    {
-                        Phase::FinishedUnproved
-                    } else {
-                        Phase::Done(response)
-                    };
+                    let phase =
+                        if intervened || Instant::now() >= bound || !response.matches_kind(kind) {
+                            Phase::FinishedUnproved
+                        } else {
+                            Phase::Done(response)
+                        };
                     let serviced = matches!(phase, Phase::Done(_));
                     ticket.phase = phase;
                     notify_latch = Some(ticket.latch.clone());
@@ -806,14 +1051,100 @@ impl SelectMainRequestChannel {
         if let Some(latch) = notify_latch {
             latch.notify();
         }
+        // Emit at the captured boundaries only after the response is
+        // adjudicated and the owner notified. No stderr write enters
+        // the gate-to-dispatch or deadline-to-reply path.
+        if let Some(meta) = &meta {
+            meta.emit_ticket(
+                claim_us,
+                "main-ticket-claim",
+                format_args!(
+                    " enqueue_us={} wait_us={} body_us={body_us} cadence_overlap_us={cadence_overlap_us}",
+                    meta.enqueue_us,
+                    claim_us.saturating_sub(meta.enqueue_us),
+                ),
+            );
+            if let Some(sent) = sent.filter(|_| kind == SelectMainRequestKind::Toggle) {
+                meta.emit_ticket(launch_start_us, "mc-launch-call-start", format_args!(""));
+                meta.emit_ticket(
+                    dispatch_return_us,
+                    "mc-launch-call-return",
+                    format_args!(
+                        " sent={} call_us={}",
+                        u8::from(sent),
+                        dispatch_return_us.saturating_sub(launch_start_us),
+                    ),
+                );
+            }
+            meta.emit_ticket(
+                dispatch_return_us,
+                "main-ticket-return",
+                format_args!(
+                    " enqueue_us={} claim_us={claim_us} wait_us={} outcome={}{}",
+                    meta.enqueue_us,
+                    dispatch_return_us.saturating_sub(meta.enqueue_us),
+                    service_outcome_token(outcome),
+                    FieldSuffix("sent", sent.map(|sent| i64::from(u8::from(sent)))),
+                ),
+            );
+        }
         Some(outcome)
     }
 }
 
-/// Internal result of the `service` pre-dispatch lock section.
+/// Cadence-body guard: notes the exact body interval at `park()` (before
+/// a native park) or drop, covering every loop exit; idle parks never
+/// begin one. Disabled: start stamp 0, finishing is a no-op.
+pub(crate) struct CadenceBodyGuard<'a> {
+    channel: &'a SelectMainRequestChannel,
+    start_us: u64,
+}
+
+impl<'a> CadenceBodyGuard<'a> {
+    pub(crate) fn begin(channel: &'a SelectMainRequestChannel) -> Self {
+        Self {
+            channel,
+            start_us: crate::mc_presentation_trace::timing_now_us(),
+        }
+    }
+
+    /// End the body interval now, before a native park.
+    pub(crate) fn park(&mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        if self.start_us != 0 {
+            self.channel
+                .note_cadence_body(self.start_us, crate::mc_presentation_trace::timing_now_us());
+            self.start_us = 0;
+        }
+    }
+}
+
+impl Drop for CadenceBodyGuard<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Internal result of the `service` pre-dispatch lock section. The
+/// timing fields are captured under the lock at the decision; claim
+/// records emit after the lock drops, the return record at callback
+/// completion.
 enum PreCall {
-    Claimed(u64, SelectMainRequestKind),
-    Refused(SpaceSelectLatch, SelectMainServiceOutcome),
+    Claimed {
+        id: u64,
+        kind: SelectMainRequestKind,
+        meta: Option<TicketTrace>,
+        claim_us: u64,
+        body_us: u64,
+        cadence_overlap_us: u64,
+    },
+    Refused {
+        latch: SpaceSelectLatch,
+        outcome: SelectMainServiceOutcome,
+    },
 }
 
 #[cfg(test)]
@@ -860,6 +1191,61 @@ mod tests {
 
     fn long_deadline() -> Instant {
         Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn ticket_timing_sample_and_cadence_math() {
+        // Cadence math: full body duration and wait overlap reported
+        // separately; a wait spent after the body (idle park) overlaps 0.
+        assert_eq!(cadence_body_duration_us(100_000, 500_000), 400_000);
+        assert_eq!(
+            cadence_overlap_us(100_000, 500_000, 200_000, 650_000),
+            300_000
+        );
+        assert_eq!(cadence_overlap_us(100_000, 500_000, 600_000, 900_000), 0);
+        assert_eq!(cadence_overlap_us(0, 0, 200_000, 400_000), 0);
+        assert_eq!(cadence_body_duration_us(500, 100), 0);
+
+        // Production-formatter sample for one ticket's claim and return
+        // (printed under --nocapture; ms schema kept, us exact).
+        let identity = crate::mc_presentation_trace::IdentityRef::Operation("op-424242");
+        let meta = TicketTrace {
+            id: 7,
+            kind: SelectMainRequestKind::Toggle,
+            scope: NORMAL,
+            enqueue_us: 200_000,
+            identity: Some(crate::mc_presentation_trace::Identity::Operation(
+                std::sync::Arc::from("op-424242"),
+            )),
+        };
+        let (claim_us, return_us) = (650_000, 655_000);
+        let (body_us, overlap_us) = (
+            cadence_body_duration_us(100_000, 500_000),
+            cadence_overlap_us(100_000, 500_000, meta.enqueue_us, claim_us),
+        );
+        let mut claim = String::new();
+        crate::mc_presentation_trace::write_timing_line(
+            &mut claim,
+            claim_us,
+            identity,
+            "main-ticket-claim",
+            format_args!(
+                " ticket={} kind=toggle{} scope=normal enqueue_us={} wait_us={} body_us={body_us} cadence_overlap_us={overlap_us}",
+                meta.id,
+                meta.pid_suffix(),
+                meta.enqueue_us,
+                claim_us - meta.enqueue_us,
+            ),
+        );
+        eprintln!("{claim}");
+        assert_eq!(
+            claim,
+            "tiler-diag stage=mc-presentation ms=650 us=650000 op=op-424242 \
+             event=main-ticket-claim ticket=7 kind=toggle scope=normal \
+             enqueue_us=200000 wait_us=450000 body_us=400000 cadence_overlap_us=300000"
+        );
+        // Return wait is the same subtraction at callback completion.
+        assert_eq!(return_us - meta.enqueue_us, 455_000);
     }
 
     #[test]

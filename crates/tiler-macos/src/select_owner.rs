@@ -597,6 +597,26 @@ impl SelectHandoff {
     }
 }
 
+/// Settlement outcome token shared by the owner-side and poll-side
+/// settlement records.
+fn settlement_outcome(result: &Result<SelectSuccess, SelectFailure>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(failure)
+            if matches!(
+                failure.setter,
+                tiler_core::world_report::FrameSetter::Refused
+            ) =>
+        {
+            "refused"
+        }
+        Err(failure) if matches!(failure.setter, tiler_core::world_report::FrameSetter::Threw) => {
+            "threw"
+        }
+        Err(_) => "unproved",
+    }
+}
+
 /// Execute one selection job on the calling (owner) thread with
 /// owner-fresh gates: the armed and single-display rules, the live binding
 /// lookup for the reply-derived target (or the single authorized creation
@@ -605,11 +625,13 @@ impl SelectHandoff {
 /// The trailing proof is taken on BOTH outcomes so the main side adopts an
 /// append even when its post-create select failed.
 pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) -> SelectCompletion {
+    let owner_start_us = crate::mc_presentation_trace::timing_now_us();
     if crate::mc_presentation_trace::enabled() {
         crate::mc_presentation_trace::begin_select(
             job.claim.operation_id.as_deref(),
             crate::workspace_input::workspace_action_id(&job.claim.action),
         );
+        crate::mc_presentation_trace::emit_stage("owner-start", format_args!(""));
     }
     let mut gate_reads = LiveGateReads;
     let fresh = gate_reads.read_gates();
@@ -641,6 +663,16 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
         job.trailing_enabled,
     );
     let proof = state.take_trailing_proof();
+    // Terminal owner result (before the identity clears). An Ok result
+    // alone is not an arrival proof; that has its own route-specific event.
+    crate::mc_presentation_trace::emit_stage(
+        "settlement",
+        format_args!(
+            " site=owner outcome={} total_us={}",
+            settlement_outcome(&result),
+            crate::mc_presentation_trace::timing_now_us().saturating_sub(owner_start_us),
+        ),
+    );
     let completion = SelectCompletion {
         operation_id: job.claim.operation_id.clone(),
         target_output: job
@@ -720,6 +752,22 @@ impl SelectThread {
                         if job.cancel.load(Ordering::SeqCst) || job.latch.cancelled() {
                             crate::stage_timing::reset_native_agg();
                             let exec = crate::stage_timing::PhaseClock::start();
+                            // Cancelled before any actuation: still an
+                            // owner start and a refused settlement, never
+                            // a post. Identity-scoped like a live job.
+                            crate::mc_presentation_trace::begin_select(
+                                job.claim.operation_id.as_deref(),
+                                crate::workspace_input::workspace_action_id(&job.claim.action),
+                            );
+                            crate::mc_presentation_trace::emit_stage(
+                                "owner-start",
+                                format_args!(" outcome=cancelled-before-dispatch"),
+                            );
+                            crate::mc_presentation_trace::emit_stage(
+                                "settlement",
+                                format_args!(" site=owner outcome=cancelled"),
+                            );
+                            crate::mc_presentation_trace::end_select();
                             let completion = cancelled_completion(&job);
                             thread_handoff.store_native_report(
                                 crate::stage_timing::LaneNativeReport {
@@ -918,6 +966,11 @@ pub struct SelectController {
 struct SelectInflight {
     operation_id: Option<String>,
     fullscreen_labels: Option<(&'static str, &'static str)>,
+    /// Submit stamp on the trace origin (taken before lane publication,
+    /// 0 when disabled) and the claim identity (Arc-cheap), for the
+    /// poll-side settlement record.
+    submitted_trace_us: u64,
+    trace_identity: Option<crate::mc_presentation_trace::Identity>,
 }
 
 impl SelectInflight {
@@ -1020,7 +1073,26 @@ impl SelectController {
     /// spawns the bounded caffeinate companion, and submits through the
     /// serialized lane. Refuses busy while a select is inflight.
     pub fn submit(&mut self, claim: &ClaimedSelect, legs: SelectSubmit<'_>) -> Result<(), String> {
+        let action_token = crate::workspace_input::workspace_action_id(&claim.action);
+        // Identity + submit stamp captured once, before any publication
+        // attempt (lane submit is the publication; the owner thread can
+        // only start after it, so owner-start can never precede this
+        // stamp). One common emission covers every submit outcome.
+        let trace_identity =
+            crate::mc_presentation_trace::identity_for(claim.operation_id.as_deref(), action_token);
+        let submitted_trace_us = crate::mc_presentation_trace::timing_now_us();
+        let emit_submit = |outcome: &'static str| {
+            if let Some(identity) = &trace_identity {
+                crate::mc_presentation_trace::emit_stage_at_for(
+                    submitted_trace_us,
+                    identity,
+                    "submit",
+                    format_args!(" outcome={outcome}"),
+                );
+            }
+        };
         if self.inflight.is_some() {
+            emit_submit("refused-busy");
             return Err(
                 "select-busy: one Dock-swipe select already inflight; refusing overlap".to_owned(),
             );
@@ -1035,8 +1107,15 @@ impl SelectController {
         if let (Some(thread), Some(wake)) = (self.thread.as_ref(), self.main_wake.as_ref()) {
             thread.set_wake(wake.clone());
         }
-        let held = crate::mc_lifecycle::live::CaffeinateGuard::spawn(60)
-            .map_err(|e| format!("product select refuses: caffeinate unspawnable ({e})"))?;
+        let held = match crate::mc_lifecycle::live::CaffeinateGuard::spawn(60) {
+            Ok(held) => held,
+            Err(e) => {
+                emit_submit("spawn-failed");
+                return Err(format!(
+                    "product select refuses: caffeinate unspawnable ({e})"
+                ));
+            }
+        };
         let job = SelectJob {
             claim: claim.clone(),
             display_index: legs.display_index,
@@ -1053,12 +1132,19 @@ impl SelectController {
             submitted_at: Instant::now(),
         };
         let Some(thread) = self.thread.as_ref() else {
+            emit_submit("unavailable");
             return Err("select-busy: no select owner; refusing".to_owned());
         };
-        thread.submit(job).map_err(|e| e.to_owned())?;
+        if let Err(e) = thread.submit(job) {
+            emit_submit("submit-failed");
+            return Err(e.to_owned());
+        }
+        emit_submit("ok");
         self.inflight = Some(SelectInflight {
             operation_id: claim.operation_id.clone(),
             fullscreen_labels: legs.fullscreen_labels,
+            submitted_trace_us,
+            trace_identity,
         });
         self.awake = Some(held);
         Ok(())
@@ -1075,6 +1161,21 @@ impl SelectController {
         debug_assert_eq!(completion.operation_id, inflight.operation_id);
         let reaped = self.awake.as_mut().map(|a| a.stop()).unwrap_or(true);
         let _ = self.awake.take();
+        // Settlement observed on main: stored submit identity, total
+        // against the pre-publication submit stamp.
+        if let Some(identity) = &inflight.trace_identity {
+            let observed_us = crate::stage_timing::now_us();
+            crate::mc_presentation_trace::emit_stage_at_for(
+                observed_us,
+                identity,
+                "settlement",
+                format_args!(
+                    " site=owner-poll outcome={} total_us={}",
+                    settlement_outcome(&completion.result),
+                    observed_us.saturating_sub(inflight.submitted_trace_us),
+                ),
+            );
+        }
         let (action, route) = inflight.observed_labels();
         eprintln!(
             "tiler-macos dev select action={action} observed route={route} complete={} observed_ms={}",
@@ -1164,6 +1265,8 @@ mod tests {
         let mut inflight = SelectInflight {
             operation_id: None,
             fullscreen_labels: Some(fullscreen_labels),
+            submitted_trace_us: 0,
+            trace_identity: None,
         };
         assert_eq!(inflight.observed_labels(), fullscreen_labels);
         inflight.operation_id = Some("op-1".to_owned());

@@ -31,9 +31,11 @@
 use std::cell::RefCell;
 #[cfg(target_os = "macos")]
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 #[cfg(target_os = "macos")]
 use std::thread::JoinHandle;
 
@@ -92,15 +94,17 @@ impl Drop for Scope {
 }
 
 /// Which submitted identity keys a record: a core operation or the exact
-/// action token submitted for an operation-less fullscreen slot.
+/// action token submitted for an operation-less fullscreen slot. The
+/// operation is allocated once per submitted job (`Arc<str>`); cloning
+/// onto a main-thread ticket is one refcount bump, never a copy.
 #[derive(Debug, Clone)]
-enum Identity {
-    Operation(String),
+pub(crate) enum Identity {
+    Operation(Arc<str>),
     Action(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
-enum IdentityRef<'a> {
+pub(crate) enum IdentityRef<'a> {
     Operation(&'a str),
     Action(&'static str),
 }
@@ -137,17 +141,79 @@ thread_local! {
     static ACTIVE_PRESS: RefCell<Option<PressTrace>> = const { RefCell::new(None) };
 }
 
+/// Microsecond stamp on the shared origin for callers capturing a stage
+/// boundary (local fence/cadence stamps). Disabled: flag load, returns 0.
+#[must_use]
+pub(crate) fn timing_now_us() -> u64 {
+    if enabled() {
+        crate::stage_timing::now_us()
+    } else {
+        0
+    }
+}
+
+/// Build the identity one submitted select keys its records by: the core
+/// operation when present, else the exact action token. Disabled: one
+/// flag load, no allocation, `None`.
+#[must_use]
+pub(crate) fn identity_for(
+    operation_id: Option<&str>,
+    action: Option<&'static str>,
+) -> Option<Identity> {
+    if !enabled() {
+        return None;
+    }
+    match operation_id {
+        Some(operation) if !operation.is_empty() => Some(Identity::Operation(Arc::from(operation))),
+        _ => action.map(Identity::Action),
+    }
+}
+
 /// Record the identity of the selection job about to execute on this
 /// thread. Disabled: one flag load, no allocation.
 pub(crate) fn begin_select(operation_id: Option<&str>, action: Option<&'static str>) {
-    if !enabled() {
+    let identity = identity_for(operation_id, action);
+    if identity.is_none() && !enabled() {
         return;
     }
-    let identity = match operation_id {
-        Some(operation) if !operation.is_empty() => Some(Identity::Operation(operation.to_owned())),
-        _ => action.map(Identity::Action),
-    };
     SELECT_IDENTITY.with(|cell| *cell.borrow_mut() = identity);
+}
+
+/// Emit the pre-effect gate record for one fence that actually passed:
+/// `fence_us` is the caller's local stamp taken at that fence's return,
+/// emitted only after the post it authorized (or its no-post/refusal
+/// exit), so no log lands between the final gate and the first post.
+/// No stamp (disabled) emits nothing.
+pub(crate) fn emit_gate_done(fence_us: u64, posted: bool, outcome: &'static str) {
+    if fence_us != 0 {
+        emit_stage_at(
+            fence_us,
+            "pre-effect-gate-done",
+            format_args!(" posted={} outcome={outcome}", u8::from(posted)),
+        );
+    }
+}
+
+/// One `*-done` wait record (`ax-readiness-done` / `control-lookup-done`)
+/// from a caller-held start stamp. No stamp (disabled) emits nothing.
+pub(crate) fn emit_wait_done(event: &str, site: &'static str, started_us: u64, outcome: &str) {
+    if started_us != 0 {
+        emit_stage(
+            event,
+            format_args!(
+                " site={site} wait_us={} outcome={outcome}",
+                crate::stage_timing::now_us().saturating_sub(started_us)
+            ),
+        );
+    }
+}
+
+/// One exact-arrival record for a route/target/outcome triple.
+pub(crate) fn emit_arrival(route: &str, target: u64, outcome: &'static str) {
+    emit_stage(
+        "arrival-verified",
+        format_args!(" route={route} target={target} outcome={outcome}"),
+    );
 }
 
 /// Clear the identity once the job's synchronous phase ends. The detached
@@ -174,7 +240,7 @@ fn with_identity(f: impl FnOnce(IdentityRef<'_>)) {
     });
 }
 
-fn scoped_identity() -> Option<Identity> {
+pub(crate) fn scoped_identity() -> Option<Identity> {
     if !enabled() {
         return None;
     }
@@ -337,6 +403,24 @@ fn stop_active_sampler() {
 
 // Record grammar (one line per event, all on the common monotonic clock):
 //   tiler-diag stage=mc-presentation ms=<u64> op=op-N|action=<id> event=<...>
+// Timing events add us=<u64> (same origin; ms kept), subtracting exactly:
+//   submit outcome= | owner-start [outcome=cancelled-before-dispatch]
+//   main-ticket-enqueue ticket= kind= [pid=] scope= request_wait_us=
+//   main-ticket-claim    ticket= kind= [pid=] scope= enqueue_us= wait_us=
+//                        body_us=<full body> cadence_overlap_us=<overlap>
+//   main-ticket-refused  ticket= kind= [pid=] scope= enqueue_us= wait_us=
+//                        outcome=*-before-call (never claimed)
+//   main-ticket-return   ticket= kind= [pid=] scope= enqueue_us=
+//                        claim_us= wait_us= outcome= [sent=]
+//                        (at callback completion; call = us - claim_us)
+//   pre-effect-gate-done posted= outcome= (stamp = actual final fence;
+//                        emitted after its post or proven no-post)
+//   mc-launch-call-start/-return ticket= kind= scope= [sent=] [call_us=]
+//   ax-readiness-done site=open-poll|dual-open|child wait_us= outcome=
+//   control-lookup-done site=add|list wait_us= outcome=
+//   post route= target= ... (actual post return only)
+//   arrival-verified route= target= outcome=arrived|noop
+//   settlement site=owner|owner-poll outcome= [total_us=]
 // Use press_ms to join repeated operation-less actions: every press-attempt,
 // arrival, and sampler line carries the press instant.
 // Events and their fields:
@@ -383,9 +467,80 @@ fn emit(identity: IdentityRef<'_>, event: &str, fields: std::fmt::Arguments<'_>)
     emit_at(monotonic_ms(), identity, event, fields);
 }
 
+/// `fmt::Write` adapter over the locked stderr (`StderrLock` itself only
+/// implements `io::Write`), so production emission uses the one
+/// formatter above with no intermediate buffer.
+struct IoSink<'a>(std::io::StderrLock<'a>);
+
+impl std::fmt::Write for IoSink<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0
+            .write_all(text.as_bytes())
+            .map_err(|_| std::fmt::Error)
+    }
+}
+
 fn emit_at(ms: u64, identity: IdentityRef<'_>, event: &str, fields: std::fmt::Arguments<'_>) {
     let (key, value) = identity.field();
     eprintln!("tiler-diag stage={STAGE} ms={ms} {key}={value} event={event}{fields}");
+}
+
+/// The production timing-line formatter: writes one per-stage record
+/// (classic ms stamp retained for existing readers, exact `us` added)
+/// to any `fmt::Write` sink. Production emission writes it straight to
+/// the locked stderr; tests write it to a `String` buffer.
+pub(crate) fn write_timing_line(
+    out: &mut impl std::fmt::Write,
+    us: u64,
+    identity: IdentityRef<'_>,
+    event: &str,
+    fields: std::fmt::Arguments<'_>,
+) {
+    let (key, value) = identity.field();
+    let ms = us / 1_000;
+    let _ = write!(
+        out,
+        "tiler-diag stage={STAGE} ms={ms} us={us} {key}={value} event={event}{fields}"
+    );
+}
+
+fn emit_timing_at(
+    us: u64,
+    identity: IdentityRef<'_>,
+    event: &str,
+    fields: std::fmt::Arguments<'_>,
+) {
+    let stderr = std::io::stderr();
+    let mut sink = IoSink(stderr.lock());
+    write_timing_line(&mut sink, us, identity, event, fields);
+    let _ = std::fmt::Write::write_str(&mut sink, "\n");
+}
+
+/// Emit one per-stage timing record at a captured instant under this
+/// thread's select identity. Disabled or unscoped: one flag load.
+pub(crate) fn emit_stage_at(us: u64, event: &str, fields: std::fmt::Arguments<'_>) {
+    with_identity(|identity| emit_timing_at(us, identity, event, fields));
+}
+
+/// Emit one per-stage timing record at the current instant under this
+/// thread's select identity. Disabled or unscoped: one flag load.
+pub(crate) fn emit_stage(event: &str, fields: std::fmt::Arguments<'_>) {
+    with_identity(|identity| {
+        emit_timing_at(crate::stage_timing::now_us(), identity, event, fields)
+    });
+}
+
+/// Emit under an explicit identity at a captured instant (stamps taken
+/// under a lock, emitted after it drops). Disabled: one flag load.
+pub(crate) fn emit_stage_at_for(
+    us: u64,
+    identity: &Identity,
+    event: &str,
+    fields: std::fmt::Arguments<'_>,
+) {
+    if enabled() {
+        emit_timing_at(us, identity.view(), event, fields);
+    }
 }
 
 /// An NSWorkspace Mission Control launch is about to be attempted.

@@ -1110,7 +1110,18 @@ pub(crate) mod live {
                 "Mission Control launch not sent (NSWorkspace refused)".to_owned(),
             ));
         }
-        crate::select_main_context::cleanup(|| poll_group(true))?;
+        let ready_started_us = crate::mc_presentation_trace::timing_now_us();
+        let ready = crate::select_main_context::cleanup(|| poll_group(true));
+        crate::mc_presentation_trace::emit_wait_done(
+            "ax-readiness-done",
+            "open-poll",
+            ready_started_us,
+            match &ready {
+                Ok(true) => "ready",
+                _ => "refused",
+            },
+        );
+        ready?;
         Ok(true)
     }
 
@@ -1153,9 +1164,9 @@ pub(crate) mod live {
         // tightens an outer bound): without it each sample's bundle
         // request would mint a fresh two-second deadline and the
         // wait could overrun the action bound past its final sample.
-        let open_deadline =
-            launched + std::time::Duration::from_millis(MC_ACTION_TIMEOUT_MS);
-        crate::select_main_context::cleanup(|| {
+        let open_deadline = launched + std::time::Duration::from_millis(MC_ACTION_TIMEOUT_MS);
+        let ready_started_us = crate::mc_presentation_trace::timing_now_us();
+        let readiness = crate::select_main_context::cleanup(|| {
             crate::select_main_context::until(open_deadline, || {
                 super::await_open_until_ax(
                     MC_ACTION_TIMEOUT_MS,
@@ -1165,7 +1176,18 @@ pub(crate) mod live {
                     || (mc_group_present(), mc_windowmanager_presentation_present()),
                 )
             })
-        })?;
+        });
+        crate::mc_presentation_trace::emit_wait_done(
+            "ax-readiness-done",
+            "dual-open",
+            ready_started_us,
+            if readiness.is_ok() {
+                "ready"
+            } else {
+                "refused"
+            },
+        );
+        readiness?;
         Ok(true)
     }
 
@@ -1233,14 +1255,31 @@ pub(crate) mod live {
         use std::time::{Duration, Instant};
         budget.ensure_not_cancelled("Mission Control readiness wait")?;
         action_gates()?;
+        let ready_started_us = crate::mc_presentation_trace::timing_now_us();
         let deadline = Instant::now() + Duration::from_millis(MC_GROUP_POLL_MS);
         loop {
             budget.ensure_not_cancelled("Mission Control readiness wait")?;
             let result = crate::select_main_context::until(deadline, &mut read);
             let remaining = deadline.saturating_duration_since(Instant::now());
             match result {
-                Ok(child) if !remaining.is_zero() => return Ok(child),
-                Err(e @ (McError::Ownership(_) | McError::Unsupported(_))) => return Err(e),
+                Ok(child) if !remaining.is_zero() => {
+                    crate::mc_presentation_trace::emit_wait_done(
+                        "ax-readiness-done",
+                        "child",
+                        ready_started_us,
+                        "ready",
+                    );
+                    return Ok(child);
+                }
+                Err(e @ (McError::Ownership(_) | McError::Unsupported(_))) => {
+                    crate::mc_presentation_trace::emit_wait_done(
+                        "ax-readiness-done",
+                        "child",
+                        ready_started_us,
+                        "refused",
+                    );
+                    return Err(e);
+                }
                 result => {
                     if !remaining.is_zero() {
                         std::thread::sleep(remaining.min(Duration::from_millis(25)));
@@ -1249,6 +1288,12 @@ pub(crate) mod live {
                         }
                     }
                     let cause = result.err().map_or_else(String::new, |e| format!(": {e}"));
+                    crate::mc_presentation_trace::emit_wait_done(
+                        "ax-readiness-done",
+                        "child",
+                        ready_started_us,
+                        "refused",
+                    );
                     return Err(McError::Blocked(format!(
                         "Mission Control action child was not ready within {MC_GROUP_POLL_MS}ms{cause}"
                     )));
@@ -1342,10 +1387,18 @@ pub(crate) mod live {
     }
 
     fn await_add_child(cgid: u32, budget: &ActionBudget) -> Result<crate::ffi::AxElement, McError> {
-        await_mc_child(budget, || {
+        let started_us = crate::mc_presentation_trace::timing_now_us();
+        let child = await_mc_child(budget, || {
             child_with_id(&spaces_group(cgid)?, MC_ID_SPACES_ADD)?
                 .ok_or_else(|| McError::System("mc.spaces.add missing for display".to_owned()))
-        })
+        });
+        crate::mc_presentation_trace::emit_wait_done(
+            "control-lookup-done",
+            "add",
+            started_us,
+            if child.is_ok() { "ok" } else { "failure" },
+        );
+        child
     }
 
     fn await_list_child(
@@ -1354,7 +1407,8 @@ pub(crate) mod live {
         expected_count: usize,
         budget: &ActionBudget,
     ) -> Result<crate::ffi::AxElement, McError> {
-        await_mc_child(budget, || {
+        let started_us = crate::mc_presentation_trace::timing_now_us();
+        let child = await_mc_child(budget, || {
             let children = spaces_list_children(&spaces_group(cgid)?)?;
             if children.len() != expected_count {
                 return Err(McError::Blocked(format!(
@@ -1365,7 +1419,14 @@ pub(crate) mod live {
             children.into_iter().nth(index).ok_or_else(|| {
                 McError::Blocked("Mission Control target Space child is missing".to_owned())
             })
-        })
+        });
+        crate::mc_presentation_trace::emit_wait_done(
+            "control-lookup-done",
+            "list",
+            started_us,
+            if child.is_ok() { "ok" } else { "failure" },
+        );
+        child
     }
 
     /// Fresh SLS rows → snapshot.
@@ -1869,7 +1930,20 @@ pub(crate) mod live {
     ) -> Result<super::PressOutcome, McError> {
         super::spend_leg(budget, cleanup, "add-press")?;
         action_gates()?;
-        crate::ffi::ax_perform_action(add, MC_ACTION_PRESS).map_err(|code| {
+        let fence_us = crate::mc_presentation_trace::timing_now_us();
+        let pressed = crate::ffi::ax_perform_action(add, MC_ACTION_PRESS);
+        crate::mc_presentation_trace::emit_gate_done(
+            fence_us,
+            pressed.is_ok(),
+            if pressed.is_ok() { "posted" } else { "refused" },
+        );
+        if pressed.is_ok() {
+            crate::mc_presentation_trace::emit_stage(
+                "post",
+                format_args!(" route=mc-add-press result=ok"),
+            );
+        }
+        pressed.map_err(|code| {
             McError::Dispatch(format!(
                 "mc.spaces.add press refused: {}",
                 crate::ffi::ax_error_name(code)
@@ -2186,12 +2260,26 @@ pub(crate) mod live {
                 // Mission Control; a refusal here is zero-press and the leg
                 // error path closes the surface it opened.
                 fence().map_err(|e| McError::Blocked(format!("MC selection refused: {e}")))?;
+                let fence_us = crate::mc_presentation_trace::timing_now_us();
                 let trace = crate::mc_presentation_trace::start_press(sid, cgid, pinned_uuid);
                 let pressed = crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS);
                 crate::mc_presentation_trace::press_result(
                     trace.as_ref(),
                     pressed.as_ref().err().copied(),
                 );
+                // Actual AX press returned: emit the local final-fence
+                // stamp now, with the post record — never between.
+                crate::mc_presentation_trace::emit_gate_done(
+                    fence_us,
+                    pressed.is_ok(),
+                    if pressed.is_ok() { "posted" } else { "refused" },
+                );
+                if pressed.is_ok() {
+                    crate::mc_presentation_trace::emit_stage(
+                        "post",
+                        format_args!(" route=mc-ax-press target={sid} result=ok"),
+                    );
+                }
                 pressed.map_err(|code| {
                     McError::Dispatch(format!(
                         "pinned goto press refused: {}",

@@ -764,6 +764,14 @@ impl SwipePoster for LiveSwipePoster {
                 return Err(refuse("Dock swipe cancelled before dispatch".to_owned()));
             }
             if row.current == target && job.composite.is_none() {
+                // Already-there proof on the just-reproved row and the
+                // cancellation check above: nothing posts.
+                crate::mc_presentation_trace::emit_gate_done(
+                    crate::mc_presentation_trace::timing_now_us(),
+                    false,
+                    "noop",
+                );
+                crate::mc_presentation_trace::emit_arrival("dock-swipe-27", target, "noop");
                 return Ok(());
             }
             let (sign, steps) = swipe_plan(&row.full_order, row.current, target).map_err(refuse)?;
@@ -780,6 +788,7 @@ impl SwipePoster for LiveSwipePoster {
                 Ok((plan, bounds))
             };
             let cancelled = || cancel.load(Ordering::SeqCst) || latch.cancelled();
+            let fence_us = std::cell::Cell::new(0u64);
             let mut observed = latch.generation();
             let boundary = |bounds| {
                 if cancelled() {
@@ -803,6 +812,9 @@ impl SwipePoster for LiveSwipePoster {
                 if cancelled() {
                     return Err("Dock swipe cancelled before dispatch".to_owned());
                 }
+                // Final fence passed: local stamp only (the gate record
+                // emits after the post this boundary authorized).
+                fence_us.set(crate::mc_presentation_trace::timing_now_us());
                 Ok(())
             };
             let posted = if let Some(candidate) = job.composite {
@@ -834,6 +846,7 @@ impl SwipePoster for LiveSwipePoster {
                             fresh_gate_fence(&mut LiveGateReads, cancel, latch, "composite select")
                                 .map_err(|e| e.reason)?;
                             PreparedGesture27::recheck_post_gates()?;
+                            fence_us.set(crate::mc_presentation_trace::timing_now_us());
                             prepared = Some(plan);
                             Ok(())
                         })
@@ -862,6 +875,25 @@ impl SwipePoster for LiveSwipePoster {
                 let (plan, bounds) = prepare().map_err(refuse)?;
                 plan.post_after(|| boundary(bounds)).map_err(refuse)?
             };
+            // Actual post returned: the final-fence stamp (boundary /
+            // composite guard) emits now, never between gate and post.
+            // Zero posted events is no post: gate only, no post record.
+            if posted == 0 {
+                crate::mc_presentation_trace::emit_gate_done(fence_us.get(), false, "no-post");
+            } else {
+                crate::mc_presentation_trace::emit_gate_done(fence_us.get(), true, "posted");
+                crate::mc_presentation_trace::emit_stage(
+                    "post",
+                    format_args!(
+                        " route={} target={target} events={posted}",
+                        if job.composite.is_some() {
+                            "composite-readback"
+                        } else {
+                            "dock-swipe-27"
+                        }
+                    ),
+                );
+            }
             eprintln!(
                 "tiler-macos select route=dock-swipe-27 phase=posted op={op} source={} target={} events={posted}",
                 row.current, target
@@ -879,6 +911,15 @@ impl SwipePoster for LiveSwipePoster {
                         validate_goto_effect(&pre, &after, index, current)
                             .map_err(|err| DispatchError::accepted(err.to_string()))?;
                         if current == target && !cancelled() {
+                            crate::mc_presentation_trace::emit_arrival(
+                                if job.composite.is_some() {
+                                    "composite-readback"
+                                } else {
+                                    "dock-swipe-27"
+                                },
+                                target,
+                                "arrived",
+                            );
                             let elapsed = job.t_base.elapsed().as_millis();
                             eprintln!(
                                 "tiler-macos select route=dock-swipe-27 phase=settled op={op} target={target} elapsed_ms={elapsed}"
@@ -1265,6 +1306,7 @@ pub fn execute_dock_swipe_select(
                 && pre.full_order == row0.full_order
                 && pre.user_spaces == row0.user_spaces =>
         {
+            let fence_us = crate::mc_presentation_trace::timing_now_us();
             eprintln!(
                 "{}",
                 format_dock_swipe_settled_line(
@@ -1276,6 +1318,9 @@ pub fn execute_dock_swipe_select(
                     elapsed_ms()
                 )
             );
+            // Already-there proof: passes, nothing posts.
+            crate::mc_presentation_trace::emit_gate_done(fence_us, false, "noop");
+            crate::mc_presentation_trace::emit_arrival("dock-swipe", req.target, "noop");
             return Ok(false);
         }
         Ok(pre) if pre.current == req.target => {
@@ -1321,17 +1366,36 @@ pub fn execute_dock_swipe_select(
             ),
         ));
     }
-    if let Err(e) = seams.poster.fence(&row0.display_id) {
-        return Err(refused(
-            Some(row0.current),
-            format!("dock-swipe refused: {e}; no swipe dispatched"),
-        ));
-    }
+    // The final fence is the poster fence immediately before the post;
+    // its local stamp emits only after `post_pairs` returns.
+    let fence_us = match seams.poster.fence(&row0.display_id) {
+        Ok(()) => crate::mc_presentation_trace::timing_now_us(),
+        Err(e) => {
+            return Err(refused(
+                Some(row0.current),
+                format!("dock-swipe refused: {e}; no swipe dispatched"),
+            ));
+        }
+    };
     eprintln!(
         "{}",
         format_dock_swipe_dispatch_line(op, row0.current, req.target, pairs, sign, elapsed_ms())
     );
     let posted = seams.poster.post_pairs(sign, pairs);
+    if posted.began_posted == 0 && posted.ended_posted == 0 {
+        // Neither phase posted: no actual post happened, so no post
+        // record — the gate record alone says the fence passed.
+        crate::mc_presentation_trace::emit_gate_done(fence_us, false, "no-post");
+    } else {
+        crate::mc_presentation_trace::emit_gate_done(fence_us, true, "posted");
+        crate::mc_presentation_trace::emit_stage(
+            "post",
+            format_args!(
+                " route=dock-swipe target={} began={} ended={}",
+                req.target, posted.began_posted, posted.ended_posted
+            ),
+        );
+    }
     eprintln!(
         "{}",
         format_dock_swipe_posted_line(
@@ -1424,6 +1488,7 @@ pub fn execute_dock_swipe_select(
                             .to_owned(),
                     ));
                 }
+                crate::mc_presentation_trace::emit_arrival("dock-swipe", req.target, "arrived");
                 return Ok(row0.current != req.target);
             }
             // Posted but unproven within the bound (delayed arrival): the OS
@@ -1498,6 +1563,7 @@ pub fn execute_dock_swipe_select(
                                 .to_owned(),
                         ));
                     }
+                    crate::mc_presentation_trace::emit_arrival("dock-swipe", req.target, "arrived");
                     return Ok(row0.current != req.target);
                 }
                 _ => {
@@ -2267,8 +2333,12 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
                 "multi-display indicator select dispatched but the arrival snapshot was unreadable ({e}); refusing unproven arrival"
             ))
         })?;
-        crate::select_owner::multi_select_arrived(&pre, &post, sid, &self.legs.pinned_uuid)
-            .map_err(DispatchError::threw)
+        let arrived =
+            crate::select_owner::multi_select_arrived(&pre, &post, sid, &self.legs.pinned_uuid);
+        if arrived.is_ok() {
+            crate::mc_presentation_trace::emit_arrival("mc-pinned", sid, "arrived");
+        }
+        arrived.map_err(DispatchError::threw)
     }
 }
 

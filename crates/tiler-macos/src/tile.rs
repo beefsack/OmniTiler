@@ -3764,6 +3764,13 @@ mod native {
                     }
                 });
             }
+            // All synchronous main work between service opportunities
+            // runs inside the cadence guard: begun here, right after the
+            // service point, it notes the exact interval at each park
+            // entry or drop, so no top-of-loop work escapes attribution
+            // and no idle/lock park is ever billed to a body.
+            let mut cadence_guard =
+                crate::select_main_request::CadenceBodyGuard::begin(&select_main);
             // Keyboard-layout change: the observer marked sticky state
             // before signalling this wake (generation already snapshotted
             // above); take the mark and re-read only on a take, then the
@@ -3875,9 +3882,11 @@ mod native {
                 if let Some(limit) = deadline {
                     park_deadline = park_deadline.min(limit);
                 }
+                cadence_guard.park();
                 main_wake.park_until(seen, park_deadline);
                 continue;
             }
+            // (The cadence guard above already covers this body.)
             // Consume the stashed notification at the topology site below
             // (after the lock/secure gates, which `continue` without
             // consuming): a concurrent flag set between the pre-gate take
@@ -4001,10 +4010,13 @@ mod native {
                     discovery_pending = true;
                     // Gate-held: wait event-driven (a display/claim/settle
                     // poke returns early; the backstop rechecks the gate).
+                    // The synchronous body ends here, before the park.
+                    cadence_guard.park();
                     park_held(&main_wake, seen, &select_main);
                     continue;
                 }
                 crate::ffi::SessionLock::Unknown => {
+                    cadence_guard.park();
                     park_held(&main_wake, seen, &select_main);
                     continue;
                 }
@@ -4042,11 +4054,14 @@ mod native {
                     // branch above (all tracked apps terminated there).
                     discovery_pending = true;
                     // Gate-held: wait event-driven (same backstop shape as
-                    // the lock gate above).
+                    // the lock gate above). The synchronous body ends
+                    // here, before the park.
+                    cadence_guard.park();
                     park_held(&main_wake, seen, &select_main);
                     continue;
                 }
                 None => {
+                    cadence_guard.park();
                     park_held(&main_wake, seen, &select_main);
                     continue;
                 }
@@ -5011,6 +5026,7 @@ mod native {
                     &handle,
                 );
             }
+            // `cadence_guard` drops here: notes the body interval.
         }
 
         // The shutdown drain window opens now: the select-main channel
