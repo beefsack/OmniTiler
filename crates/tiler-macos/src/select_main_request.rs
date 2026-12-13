@@ -1017,11 +1017,18 @@ mod tests {
         });
         assert_published(&wake, before);
         // Move the service's deadline behind the clock without racing a
-        // sleeping test thread against a wall-clock timeout.
+        // sleeping test thread against a wall-clock timeout. The owner
+        // may observe the stored deadline first and clear its own
+        // ticket, so main then finds nothing to consume; either way the
+        // callback never runs.
         channel.lock_state().current.as_mut().unwrap().deadline = Instant::now();
-        assert_eq!(
-            channel.service(|_| panic!("service must not call an expired request")),
-            Some(SelectMainServiceOutcome::ExpiredBeforeCall)
+        let serviced = channel.service(|_| panic!("service must not call an expired request"));
+        assert!(
+            matches!(
+                serviced,
+                None | Some(SelectMainServiceOutcome::ExpiredBeforeCall)
+            ),
+            "{serviced:?}"
         );
         assert_eq!(
             owner.join().unwrap(),
