@@ -339,6 +339,12 @@ impl RuntimeHandle {
         post: Option<crate::runtime_types::SelectPhysical>,
         baseline: Option<crate::runtime_types::SelectPhysical>,
         post_member: Option<tiler_core::directional::WindowId>,
+        // Explicit terminal-reconcile tag: true only for correlated
+        // unissued select refusals (submit-time refusal, unissued
+        // owner refusal — genuine or zero-post, readable or not);
+        // false for ordinary read-carrying feedback (send follow
+        // rows), whose admission and gating stay unchanged.
+        terminal_reconcile: bool,
     ) {
         if operation_id.is_empty() {
             return;
@@ -349,14 +355,6 @@ impl RuntimeHandle {
         lock_shared(&self.shared)
             .select_actuator
             .note_unissued_select_report(operation_id);
-        // Bare refusals (submit-time refusal edge) carry no reads and
-        // no paired observation will re-derive them: admit them past
-        // data saturation so the terminal receipt can never drop.
-        let bare_refusal = setter == FrameSetter::Refused
-            && pre.is_none()
-            && post.is_none()
-            && baseline.is_none()
-            && post_member.is_none();
         let job = EngineJob::ViewAttempt {
             operation_id: operation_id.to_owned(),
             target_output: target_output
@@ -366,20 +364,23 @@ impl RuntimeHandle {
             post,
             baseline,
             post_member,
+            terminal_reconcile,
         };
         // Bump before enqueue (see `invalidate_clock` in runtime).
         invalidate_clock(&self.shared);
-        let sent = if bare_refusal {
-            // One Shared lock across send + arm (mirrors the creation
-            // admission ordering): a publisher reread racing this
-            // admission either sees the queued row with the gate
-            // armed, or an engine settle recomputing under Shared
-            // (session truth + queued scan) keeps it armed. The bare
-            // staging settle recomputes from the same combined truth.
+        let sent = if terminal_reconcile {
+            // Correlated unissued refusal: admit past data saturation
+            // so the terminal receipt can never drop, under one Shared
+            // lock across send + arm (mirrors the creation admission
+            // ordering): a publisher reread racing this admission
+            // either sees the queued row with the gate armed, or an
+            // engine settle recomputing under Shared (session truth +
+            // queued scan) keeps it armed. The staging settle
+            // recomputes from the same combined truth.
             let mut guard = lock_shared(&self.shared);
             let sent = self.inbox.send_terminal_data(job);
             if sent {
-                guard.select_actuator.set_bare_view_receipt_owed(true);
+                guard.select_actuator.set_terminal_view_receipt_owed(true);
             }
             sent
         } else {
@@ -535,6 +536,7 @@ impl RuntimeHandle {
                 post_view.map(crate::runtime_types::SelectPhysical::Desktop),
                 baseline,
                 None,
+                false,
             );
         }
     }
@@ -790,6 +792,7 @@ impl RuntimeHandle {
                         post: None,
                         baseline: None,
                         post_member: None,
+                        terminal_reconcile: true,
                     }
                 };
                 // Bump before enqueue (see `invalidate_clock` in runtime).
@@ -807,7 +810,7 @@ impl RuntimeHandle {
                     let mut guard = lock_shared(&self.shared);
                     let sent = self.inbox.send_terminal_data(job);
                     if sent {
-                        guard.select_actuator.set_bare_view_receipt_owed(true);
+                        guard.select_actuator.set_terminal_view_receipt_owed(true);
                     }
                     sent
                 };
@@ -1089,6 +1092,75 @@ mod tests {
             }
         }
         assert!(staged, "bare refusal receipt queued past saturation");
+    }
+
+    #[test]
+    fn readable_pre_unissued_refusal_admits_terminal_past_full_lane() {
+        // The tag, not the receipt shape, routes admission: a genuine
+        // readable-pre unissued refusal queues past saturation and
+        // arms the gate; an untagged (ordinary follow) row under the
+        // same saturation still drops best-effort, unchanged.
+        let handle = test_handle();
+        let observation = || EngineJob::Observation {
+            pid: 9,
+            generation: 1,
+            seq: 1,
+            windows: Vec::new(),
+            focused_wid: None,
+        };
+        for _ in 0..16 {
+            assert!(handle.inbox.try_send_data(observation()));
+        }
+        assert!(!handle.inbox.try_send_data(observation()), "lane full");
+        handle.report_select_attempt(
+            "op-unissued",
+            Some("macos-display-1"),
+            tiler_core::world_report::FrameSetter::Refused,
+            Some(crate::runtime_types::SelectPhysical::Desktop(1)),
+            Some(crate::runtime_types::SelectPhysical::Desktop(1)),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(
+            lock_shared(&handle.shared).diagnostics.data_dropped_full,
+            0,
+            "tagged refusal admitted, not dropped"
+        );
+        assert!(
+            handle.has_actuator_reconciliation_pending(),
+            "tagged refusal arms the shared gate at admission"
+        );
+        handle.report_select_attempt(
+            "op-follow",
+            Some("macos-display-1"),
+            tiler_core::world_report::FrameSetter::Refused,
+            Some(crate::runtime_types::SelectPhysical::Desktop(1)),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            lock_shared(&handle.shared).diagnostics.data_dropped_full,
+            1,
+            "untagged ordinary feedback still drops best-effort when full"
+        );
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut tagged = false;
+        while let Some(job) = handle.inbox.recv(&stop) {
+            if matches!(
+                job,
+                EngineJob::ViewAttempt {
+                    terminal_reconcile: true,
+                    ..
+                }
+            ) {
+                tagged = true;
+                break;
+            }
+        }
+        assert!(tagged, "readable-pre refusal queued past saturation");
     }
 
     #[test]

@@ -280,7 +280,13 @@ pub(crate) enum EngineJob {
     /// planner-owned view target.
     /// Data lane (drops counted when full, never blocks); a dropped row
     /// merely delays settlement - retained core targets never re-actuate
-    /// without fresh proof.
+    /// without fresh proof. The explicit `terminal_reconcile` tag (set
+    /// only by correlated unissued select-refusal admission: submit-time
+    /// refusal, pending-discard, unissued owner refusal) routes the row
+    /// through authoritative terminal admission and the shared
+    /// reconciliation gate regardless of read shape — genuine and
+    /// zero-post readable-pre refusals included. Ordinary read-carrying
+    /// feedback (send follow rows) stays untagged best-effort.
     ViewAttempt {
         operation_id: String,
         /// Exact core-owned output the attempt correlates on; `None` when no
@@ -299,6 +305,10 @@ pub(crate) enum EngineJob {
         /// Adapter-bracketed membership read for an accepted exact detached
         /// post (`None` withholds proof; never focus evidence).
         post_member: Option<tiler_core::directional::WindowId>,
+        /// Explicit terminal-reconcile tag (see variant doc): the single
+        /// typed marker admission, staging, queue scan, and session
+        /// pending truth all read — no receipt-shape predicates.
+        terminal_reconcile: bool,
     },
     /// Raw mechanical membership-attempt evidence from one proven
     /// send-drain outcome (never a verdict): the setter disposition plus
@@ -657,29 +667,19 @@ impl Inbox {
             .any(|job| matches!(job, EngineJob::NativeCreation { .. }))
     }
 
-    /// Whether a bare terminal view refusal is still queued behind
-    /// the job the engine is processing. Same Shared-across-scan
-    /// contract as [`Self::has_queued_native_creation`]: the bare-gate
-    /// recompute at a settle combines session pending truth with this
-    /// scan so a publisher-armed newer row queued behind the settle
-    /// keeps the gate armed instead of being clobbered to false.
-    pub(crate) fn has_queued_bare_view_attempt(&self) -> bool {
+    /// Whether a tagged terminal-reconcile view row is still queued
+    /// behind the job the engine is processing. Same
+    /// Shared-across-scan contract as
+    /// [`Self::has_queued_native_creation`]: the bare-gate recompute
+    /// at a settle combines session pending truth with this scan so a
+    /// publisher-armed newer row queued behind the settle keeps the
+    /// gate armed instead of being clobbered to false.
+    pub(crate) fn has_queued_terminal_view_attempt(&self) -> bool {
         let state = self.state.lock().expect("inbox mutex");
         state.queue.iter().any(|job| match job {
             EngineJob::ViewAttempt {
-                setter,
-                pre,
-                post,
-                baseline,
-                post_member,
-                ..
-            } => {
-                *setter == tiler_core::world_report::FrameSetter::Refused
-                    && pre.is_none()
-                    && post.is_none()
-                    && baseline.is_none()
-                    && post_member.is_none()
-            }
+                terminal_reconcile, ..
+            } => *terminal_reconcile,
             _ => false,
         })
     }
@@ -3373,6 +3373,7 @@ pub(crate) fn process_job(
             post,
             baseline,
             post_member,
+            terminal_reconcile,
         } => {
             // Raw drain evidence staged for the next report (never a
             // verdict: the core derives confirmation, refusal, ambiguity,
@@ -3383,11 +3384,6 @@ pub(crate) fn process_job(
             // against that retained View target exactly like any other
             // view, by the exact `(op,out)` pair. The ring line makes
             // staging observable end to end.
-            let bare_refusal = setter == tiler_core::world_report::FrameSetter::Refused
-                && pre.is_none()
-                && post.is_none()
-                && baseline.is_none()
-                && post_member.is_none();
             session.stage_view_attempt(
                 &operation_id,
                 target_output.as_ref(),
@@ -3396,22 +3392,22 @@ pub(crate) fn process_job(
                 post,
                 baseline,
                 post_member,
+                terminal_reconcile,
             );
-            if bare_refusal {
+            if terminal_reconcile {
                 // Sole-receipt lane: recompute the shared
                 // reconciliation gate from session pending truth plus
-                // any bare row still queued behind this job, under
+                // any tagged row still queued behind this job, under
                 // one Shared lock across the inbox scan (mirrors the
                 // creation hint settle), so a publisher-armed newer
                 // row is never clobbered to false before its staging.
                 // The next same-content topology reread then queues
                 // the covering reconcile even when no owner
-                // observation changes. Ordinary read-carrying rows
-                // never arm it.
+                // observation changes. Untagged rows never arm it.
                 let mut guard = lock_shared(shared);
-                let owed = session.has_pending_bare_view_receipts()
-                    || inbox.has_queued_bare_view_attempt();
-                guard.select_actuator.set_bare_view_receipt_owed(owed);
+                let owed = session.has_pending_terminal_receipts()
+                    || inbox.has_queued_terminal_view_attempt();
+                guard.select_actuator.set_terminal_view_receipt_owed(owed);
             }
             emit(shared, 0, 0, 0, "feedback", "staged", 1);
             // Drain settlement is the select per-action TOTAL (trace origin
@@ -3971,9 +3967,9 @@ pub(crate) fn process_job(
                 guard.creation_receipt_pending = session.has_pending_creations()
                     || session.has_deferred_creations()
                     || inbox.has_queued_native_creation();
-                guard.select_actuator.set_bare_view_receipt_owed(
-                    session.has_pending_bare_view_receipts()
-                        || inbox.has_queued_bare_view_attempt(),
+                guard.select_actuator.set_terminal_view_receipt_owed(
+                    session.has_pending_terminal_receipts()
+                        || inbox.has_queued_terminal_view_attempt(),
                 );
                 return;
             }
@@ -4001,8 +3997,8 @@ pub(crate) fn process_job(
             // armed gate survives until its own staging and seal.
             let mut guard = lock_shared(shared);
             let owed =
-                session.has_pending_bare_view_receipts() || inbox.has_queued_bare_view_attempt();
-            guard.select_actuator.set_bare_view_receipt_owed(owed);
+                session.has_pending_terminal_receipts() || inbox.has_queued_terminal_view_attempt();
+            guard.select_actuator.set_terminal_view_receipt_owed(owed);
         }
         EngineJob::Barrier(tx) => {
             let _ = tx.send(());
@@ -4711,6 +4707,7 @@ mod tests {
         assert!(inbox.try_send_data(observation()));
         assert!(!inbox.try_send_data(observation()));
         assert!(inbox.send_terminal_data(EngineJob::ViewAttempt {
+            terminal_reconcile: false,
             operation_id: "op-terminal".to_owned(),
             target_output: Some(tiler_core::directional::OutputId(
                 "macos-display-1".to_owned(),
@@ -7590,6 +7587,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: away_op.clone(),
+                terminal_reconcile: false,
                 target_output: away_output,
                 setter: FrameSetter::Accepted,
                 pre: moved.pre,
@@ -7865,6 +7863,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: away_op.clone(),
+                terminal_reconcile: false,
                 target_output,
                 setter: FrameSetter::Accepted,
                 pre: moved.pre,
@@ -8805,6 +8804,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: parent_op.clone(),
+                terminal_reconcile: false,
                 target_output: Some(output()),
                 setter: tiler_core::world_report::FrameSetter::Accepted,
                 pre: pre_sid.map(SelectPhysical::Desktop),
@@ -10697,6 +10697,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: op.clone(),
+                terminal_reconcile: false,
                 target_output,
                 setter: failure.setter,
                 pre: failure.pre,
@@ -10816,6 +10817,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: first_op,
+                terminal_reconcile: false,
                 target_output: first_output,
                 setter: FrameSetter::Accepted,
                 pre: moved.pre,
@@ -10902,6 +10904,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: prev_op,
+                terminal_reconcile: false,
                 target_output: prev_output,
                 setter: FrameSetter::Accepted,
                 pre: back.pre,
@@ -11195,6 +11198,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: stale.operation_id.clone().expect("operation rides"),
+                terminal_reconcile: false,
                 target_output: None,
                 setter: FrameSetter::Refused,
                 pre: None,
@@ -11249,6 +11253,7 @@ mod trailing_join_tests {
         for job in [
             EngineJob::ViewAttempt {
                 operation_id: "op-404".to_owned(),
+                terminal_reconcile: false,
                 target_output: None,
                 setter: FrameSetter::Accepted,
                 pre: Some(SelectPhysical::Desktop(1)),
@@ -15845,6 +15850,7 @@ mod trailing_join_tests {
             process_job(
                 EngineJob::ViewAttempt {
                     operation_id: op.clone(),
+                    terminal_reconcile: false,
                     target_output: Some(output()),
                     setter: success.setter,
                     pre: success.pre,
@@ -16792,6 +16798,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: op.clone(),
+                terminal_reconcile: true,
                 target_output: out,
                 setter: FrameSetter::Refused,
                 pre: None,
@@ -16807,7 +16814,7 @@ mod trailing_join_tests {
             8,
         );
         assert!(
-            session.has_pending_bare_view_receipts(),
+            session.has_pending_terminal_receipts(),
             "bare receipt staged in-session"
         );
         assert!(
@@ -16834,7 +16841,7 @@ mod trailing_join_tests {
             8,
         );
         assert!(
-            !session.has_pending_bare_view_receipts(),
+            !session.has_pending_terminal_receipts(),
             "reconcile sealed the bare row"
         );
         assert!(
@@ -16865,6 +16872,127 @@ mod trailing_join_tests {
                 .is_none(),
             "no second speculative publication"
         );
+    }
+    #[test]
+    fn readable_pre_unissued_refusal_reconciles_on_same_content_reread() {
+        // Unissued owner refusals with readable preimages (genuine
+        // pre==post, and zero-post) never issue a press, so no paired
+        // observation re-derives them either: the explicit terminal
+        // tag (not receipt shape) must arm the gate and seal them on
+        // the same-content reread exactly like bare rows.
+        use crate::runtime_types::SelectPhysical;
+        for (label, pre, post) in [
+            (
+                "genuine readable-pre",
+                Some(SelectPhysical::Desktop(1)),
+                Some(SelectPhysical::Desktop(1)),
+            ),
+            (
+                "zero-post readable-pre",
+                Some(SelectPhysical::Desktop(1)),
+                None,
+            ),
+        ] {
+            let native = ctx();
+            let (mut session, mut retained, shared, inbox, focus_queue) =
+                harness(Arc::clone(&native), retained_send_subject());
+            bootstrap_observation(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                &native,
+            );
+            assert_fixture_admitted(&session, &retained);
+            let handle = release_handle(&shared, &inbox, &focus_queue);
+            handle_select_action_with(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+                ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
+                true,
+            );
+            let claimed = lock_shared(&shared)
+                .select_pending
+                .pop_front()
+                .expect("away select stores its operation");
+            let op = claimed.operation_id.clone().expect("operation rides");
+            let out = claimed
+                .select_target_output
+                .clone()
+                .map(tiler_core::directional::OutputId);
+            assert!(
+                handle
+                    .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                    .is_none(),
+                "{label}: no owe before the refusal stages"
+            );
+            process_job(
+                EngineJob::ViewAttempt {
+                    operation_id: op.clone(),
+                    terminal_reconcile: true,
+                    target_output: out.clone(),
+                    setter: FrameSetter::Refused,
+                    pre,
+                    post,
+                    baseline: None,
+                    post_member: None,
+                },
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            assert!(
+                session.has_pending_terminal_receipts(),
+                "{label}: tagged receipt staged in-session"
+            );
+            assert!(
+                handle.has_actuator_reconciliation_pending(),
+                "{label}: shared gate armed by the tag, not the shape"
+            );
+            let started = crate::runtime_types::next_causal_stamp();
+            let publication = handle
+                .refresh_publication_read(started)
+                .expect("owed reread publishes");
+            assert_eq!(publication.begun, started, "{label}");
+            let job = inbox.recv(&AtomicBool::new(false)).unwrap();
+            assert!(
+                matches!(job, EngineJob::CreationReceiptReconcile),
+                "{label}"
+            );
+            process_job(
+                job,
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            assert!(
+                !session.has_pending_terminal_receipts(),
+                "{label}: reconcile sealed the row"
+            );
+            assert!(
+                !handle.has_actuator_reconciliation_pending(),
+                "{label}: gate disarms after the covering reply"
+            );
+            assert!(
+                !session
+                    .engine_mut()
+                    .retained_transfers()
+                    .iter()
+                    .any(|row| row.operation_id == op),
+                "{label}: transfer retired by the sealed refusal"
+            );
+        }
     }
     #[test]
     fn bare_gate_survives_reconcile_settle_with_newer_bare_row_queued() {
@@ -16913,12 +17041,13 @@ mod trailing_join_tests {
             let mut guard = lock_shared(&shared);
             let sent = inbox.send_terminal_data(job);
             if sent {
-                guard.select_actuator.set_bare_view_receipt_owed(true);
+                guard.select_actuator.set_terminal_view_receipt_owed(true);
             }
             sent
         };
         let bare = |out: Option<tiler_core::directional::OutputId>| EngineJob::ViewAttempt {
             operation_id: op.clone(),
+            terminal_reconcile: true,
             target_output: out,
             setter: FrameSetter::Refused,
             pre: None,
@@ -16937,7 +17066,7 @@ mod trailing_join_tests {
             &focus_queue,
             8,
         );
-        assert!(session.has_pending_bare_view_receipts());
+        assert!(session.has_pending_terminal_receipts());
         assert!(handle.has_actuator_reconciliation_pending());
         // Same-content reread queues the covering reconcile.
         assert!(
@@ -16959,7 +17088,7 @@ mod trailing_join_tests {
             8,
         );
         assert!(
-            !session.has_pending_bare_view_receipts(),
+            !session.has_pending_terminal_receipts(),
             "first row sealed by the reconcile"
         );
         assert!(

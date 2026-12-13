@@ -1034,6 +1034,7 @@ fn raw_attempt_staging_drops_unknown_operations_without_evidence() {
         None,
         None,
         None,
+        false,
     );
     session.stage_member_attempt("op-404", FrameSetter::Accepted, None, Some(12));
     let retained = RetainedCore::default();
@@ -1845,6 +1846,7 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
         Some(Detached(42)),
         Some(Detached(41)),
         Some(WindowId("1001_7".to_owned())),
+        false,
     );
     let withheld = session
         .pending_views
@@ -1862,6 +1864,7 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
         Some(Desktop(12)),
         Some(Desktop(11)),
         None,
+        false,
     );
     // The same operation on another output must not overwrite this row.
     let foreign = OutputId("macos-display-other".to_owned());
@@ -1873,6 +1876,7 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
         None,
         None,
         None,
+        false,
     );
     assert_eq!(session.pending_views.len(), 1);
     // Window transfer via Send to the hidden logical workspace retains
@@ -1935,6 +1939,7 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
         Some(Desktop(12)),
         Some(Desktop(11)),
         None,
+        false,
     );
     session.stage_member_attempt("op-404", FrameSetter::Accepted, None, Some(12));
     let retained = RetainedCore::default();

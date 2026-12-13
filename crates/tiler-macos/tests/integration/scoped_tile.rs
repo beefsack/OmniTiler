@@ -4715,6 +4715,7 @@ fn select_drain_and_discard_outcomes_stage_feedback_end_to_end() {
         None,
         None,
         None,
+        false,
     );
     assert!(fixture.handle.flush(FLUSH));
     assert_eq!(staged_count(), 1, "drain outcome must stage exactly once");

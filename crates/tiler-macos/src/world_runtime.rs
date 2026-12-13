@@ -272,6 +272,9 @@ pub(crate) struct WorldSession {
     /// describe attempted actuation, never retry themselves. A sibling
     /// output's row can never stand in for another output's flight.
     pub(crate) pending_views: BTreeMap<(String, OutputId), ViewAttempt>,
+    /// Whether a tagged terminal receipt is waiting in `pending_views`.
+    /// The whole lane drains together, so there is no per-view index.
+    pending_terminal_view: bool,
     /// Durable claim-bound view receipts adopted from the shared owner
     /// slot (the exact terminal `ViewAttempt` the drain owner staged on
     /// completion — never an inbox copy, never a retained-transfer
@@ -570,6 +573,7 @@ impl WorldSession {
                 native_mode,
                 focus_route: route,
                 pending_views: BTreeMap::new(),
+                pending_terminal_view: false,
                 held_views: BTreeMap::new(),
                 last_incorporation: None,
                 carried_views: Vec::new(),
@@ -645,6 +649,7 @@ impl WorldSession {
             native_mode,
             focus_route: route,
             pending_views: BTreeMap::new(),
+            pending_terminal_view: false,
             held_views: BTreeMap::new(),
             last_incorporation: None,
             carried_views: Vec::new(),
@@ -1108,6 +1113,7 @@ impl WorldSession {
         post: Option<SelectPhysical>,
         baseline: Option<SelectPhysical>,
         post_member: Option<WindowId>,
+        terminal_reconcile: bool,
     ) {
         let Some(target_output) = target_output else {
             return;
@@ -1125,6 +1131,7 @@ impl WorldSession {
         };
         let key = (attempt.operation_id.clone(), attempt.target_output.clone());
         self.pending_views.insert(key.clone(), attempt.clone());
+        self.pending_terminal_view |= terminal_reconcile;
         // Durable lane (latest-wins, like the pending lane): rows staged
         // here are genuine actuation receipts correlated to a retained
         // transfer — follow flights above all, which have no owner-slot
@@ -1699,19 +1706,13 @@ impl WorldSession {
         !self.pending_creations.is_empty()
     }
 
-    /// Whether a bare terminal view refusal (Refused with no typed
-    /// reads) still waits in the pending lane for a report build: its
-    /// sole receipt has no paired observation to carry it, so the
-    /// shared reconciliation gate derives from this truth at staging
-    /// and reconcile settles (mirrors `has_pending_creations`).
-    pub(crate) fn has_pending_bare_view_receipts(&self) -> bool {
-        self.pending_views.values().any(|attempt| {
-            attempt.disposition == tiler_core::world_report::FrameSetter::Refused
-                && attempt.pre.is_none()
-                && attempt.post.is_none()
-                && attempt.baseline.is_none()
-                && attempt.post_member.is_none()
-        })
+    /// Whether a tagged terminal-reconcile row still waits in the
+    /// pending lane for a report build: its sole receipt may have no
+    /// paired observation to carry it, so the shared reconciliation
+    /// gate derives from this truth at staging and reconcile settles
+    /// (mirrors `has_pending_creations`).
+    pub(crate) fn has_pending_terminal_receipts(&self) -> bool {
+        self.pending_terminal_view
     }
 
     /// Whether this dispatch could promote at least one deferred receipt;
@@ -1771,6 +1772,7 @@ impl WorldSession {
     fn take_view_rows_for_build(&mut self) -> Vec<ViewAttempt> {
         let mut rows: BTreeMap<(String, OutputId), ViewAttempt> =
             std::mem::take(&mut self.pending_views);
+        self.pending_terminal_view = false;
         for (key, attempt) in &self.held_views {
             rows.insert(key.clone(), attempt.clone());
         }

@@ -1165,6 +1165,10 @@ mod native {
                 post,
                 baseline,
                 None,
+                // Correlated unissued refusal (genuine or zero-post,
+                // readable-pre included): terminal admission + gate.
+                // Other unissued dispositions keep ordinary feedback.
+                setter == tiler_core::world_report::FrameSetter::Refused,
             );
         }
         true
@@ -4983,6 +4987,7 @@ mod native {
                                     None,
                                     None,
                                     None,
+                                    true,
                                 );
                                 handle.request_owner_reread();
                                 effects_pending = post_terminal_early_body_due(true);

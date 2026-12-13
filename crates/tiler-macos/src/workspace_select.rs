@@ -2851,6 +2851,7 @@ pub(crate) fn run_batch_step(
                 success.post,
                 success.effect.baseline,
                 success.post_member.clone(),
+                false,
             );
             if let Some(report) = success.creation.as_ref() {
                 session.stage_native_creation(
@@ -2875,6 +2876,7 @@ pub(crate) fn run_batch_step(
                 failure.post,
                 failure.baseline,
                 None,
+                false,
             );
             if let Some(report) = failure.creation.as_ref() {
                 session.stage_native_creation(
