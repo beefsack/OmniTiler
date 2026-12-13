@@ -409,8 +409,8 @@ process residue. The fixture never launched the product or enabled its
 creation gate. Production still keeps the armed Dock `AXExposeExit` gate
 and posts nothing when exact exit is not observed. The polling result
 cannot prove internal WindowManager transition teardown or rule out a
-reopen after sampling. Multi-display native qualification and explicit
-approval to enable this proof remain open.
+reopen after sampling. Explicit approval is required before enabling this
+proof, and multi-display native qualification is still open.
 
 To repeat, follow the signed bundle preflight and use `fixture-leg --chord
 composite-readback --preset compatible --seconds 60 --signer '<fixture
@@ -419,6 +419,26 @@ designated requirement>'` with the signed launcher. Use each of
 `composite-readback-unexpected-row` alone for the negative trials. Begin
 on Desktop 1. Check the reported verdict and clean teardown before the
 next invocation; the launcher status is not proof of either.
+
+#### `CompositeReadback` qualification attempt (two extended displays)
+
+The signed controller refused before taking a sample: the qualification
+arm requires exactly one active display. Its append helper also requires
+a single Space row, so the current arm cannot exercise the multi-display
+topology fence.
+
+| Leg | Verdict | Samples / age | Swipe posts |
+| --- | --- | --- | --- |
+| Normal append and exit | `preflight`: `requires one active display` | 0 / not measured | 0 |
+| Immediate reopen | Not run: same preflight | Not measured | Not run |
+| Unrelated window close | Not run: same preflight | Not measured | Not run |
+| Unexpected post-append row | Not run: same preflight | Not measured | Not run |
+
+The normal invocation left no owned Space, fixture process, awake companion,
+or retained receipt. A signed readback confirmed Desktop 1 remained current
+on both displays. The refusal preceded WindowManager identity capture: it
+did not exercise the `proc_pidinfo` start-time and `proc_pidpath` continuity
+check, nor did it test for false acceptances. No product gate changed.
 
 ### Detached fullscreen regression
 
