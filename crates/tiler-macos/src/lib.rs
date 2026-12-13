@@ -77,6 +77,7 @@ mod fixture_owned_space;
 mod fixture_pager;
 pub mod fixture_post;
 mod fixture_presentation;
+mod fixture_rapid;
 pub mod fixture_restart;
 pub mod fixture_sample;
 #[cfg(target_os = "macos")]

@@ -169,7 +169,18 @@ pub(crate) fn validate_burst_options(
     chords: &[String],
     incompatible_probe: bool,
 ) -> Result<(), String> {
-    let Some(chord) = chords.iter().find(|chord| burst_mode(chord).is_some()) else {
+    // Burst and rapid arms share this alone/incompatible-probe shape: one
+    // controller chord, no hover probe, corrupt store, or cursor-follow
+    // override muddying the measured sequence evidence.
+    let chord = chords
+        .iter()
+        .find(|chord| burst_mode(chord).is_some())
+        .or_else(|| {
+            chords
+                .iter()
+                .find(|chord| crate::fixture_rapid::RapidKind::from_chord(chord).is_some())
+        });
+    let Some(chord) = chord else {
         return Ok(());
     };
     if chords.len() != 1 {
@@ -982,6 +993,7 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
             DETACHED_FULLSCREEN_CHORD | DETACHED_FOCUS_STAY_CHORD | DETACHED_BORN_FULLSCREEN_CHORD
         ) && CompositeLeg::from_chord(chord).is_none()
             && burst_mode(chord).is_none()
+            && crate::fixture_rapid::RapidKind::from_chord(chord).is_none()
             && crate::live_leg::required_scope(chord).is_none()
         {
             return Err((
@@ -1081,6 +1093,22 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
             ));
         }
     }
+    // The rapid workspace-selection arms stage controller-owned Desktops
+    // and post space-mutating chords under Compatible only: Authentic
+    // writes Desktop-N holders (system settings), which these arms never
+    // do. Alone/incompatible-probe refusal already ran above.
+    if opts
+        .chords
+        .iter()
+        .any(|chord| crate::fixture_rapid::RapidKind::from_chord(chord).is_some())
+        && opts.preset != InputPreset::Compatible
+    {
+        return Err((
+            2,
+            "rapid workspace sequences need --preset compatible (no holder/settings writes)"
+                .to_owned(),
+        ));
+    }
     if opts.chords.len() < 2
         && opts
             .chords
@@ -1178,15 +1206,23 @@ fn run_fixture_case(
         ));
     }
     let burst = opts.chords.first().and_then(|chord| burst_mode(chord));
+    // Rapid arms reuse the burst retention/presentation plumbing: locked
+    // sessions refuse, raw product evidence is kept, and failures retain
+    // the receipt beside the teardown proof.
+    let rapid = opts
+        .chords
+        .first()
+        .and_then(|chord| crate::fixture_rapid::RapidKind::from_chord(chord));
+    let traced = burst.is_some() || rapid.is_some();
     #[cfg(target_os = "macos")]
-    if burst.is_some() && crate::ffi::session_state().lock != crate::ffi::SessionLock::Unlocked {
+    if traced && crate::ffi::session_state().lock != crate::ffi::SessionLock::Unlocked {
         return Err((1, "fixture burst: session locked or unreadable".to_owned()));
     }
     // LiveLeg's native baseline uses the AppKit-initializing mode getter.
     let mut transport = LiveLegTransport::new();
     let mut leg = LiveLeg::begin(&mut transport, opts.seconds.saturating_add(60))?;
     #[cfg(target_os = "macos")]
-    if burst.is_some() {
+    if traced {
         leg.keep_product_launch_evidence();
     }
     // From here every failure runs the teardown: finish consumes the leg.
@@ -1239,7 +1275,7 @@ fn run_fixture_case(
             }
         }
         Err(error) => {
-            if detached_role.is_some() || born || burst.is_some() {
+            if detached_role.is_some() || born || traced {
                 // Keep the primary stop and the final restoration proof
                 // together even when the measured sequence failed.
                 let failure = serde_json::from_str::<serde_json::Value>(&error.1)
@@ -1810,11 +1846,15 @@ fn run_leg_body_macos(
         }) => Some((kind, windows, actions)),
         _ => None,
     };
-    // Burst-only pre-setup shell presentation: captured before the owned
+    let rapid = opts
+        .chords
+        .first()
+        .and_then(|chord| crate::fixture_rapid::RapidKind::from_chord(chord));
+    // Burst/rapid pre-setup shell presentation: captured before the owned
     // Desktop, fixture launch or any effect, and compared at both
     // checkpoints. Unreadable evidence refuses before setup and retains its
     // readable readings in the failure body.
-    if burst.is_some() {
+    if burst.is_some() || rapid.is_some() {
         let presentation_baseline = crate::fixture_presentation::baseline()?;
         leg.set_shell_presentation_baseline(presentation_baseline);
     }
@@ -2016,6 +2056,7 @@ fn run_leg_body_macos(
     let mut starting_sid: Option<u64> = None;
     let mut owned_space: Option<PostOnlyOwnedSpace> = None;
     let mut pager_destination = None;
+    let mut rapid_setup: Option<crate::fixture_rapid::RapidSetup> = None;
     let mut one_send: Option<OneSendSetup> = None;
     let mut socket_placement = if let Some((_, main_only)) = socket_windows {
         let placement = crate::fixture_socket_burst::prepare(leg, main_only)?;
@@ -2127,6 +2168,18 @@ fn run_leg_body_macos(
             owned_sids.push(created.sid);
             pager_destination = Some((established.sid, created.sid));
         }
+    } else if let Some(kind) = rapid {
+        // Rapid arm: cursor pin plus capacity check, then the shared
+        // post-only establishment (proved return route, fresh occupancy)
+        // whose append is the first ring SID, then four contiguous
+        // appends; every staged SID rides the product gate flags, and
+        // the established post-only evidence below re-proves membership
+        // and current before the product launches and again before any post.
+        let setup = crate::fixture_rapid::stage(leg, kind)?;
+        owned_sids.extend(setup.sids().iter().copied());
+        starting_sid = Some(setup.starting_sid());
+        owned_space = Some(setup.first_evidence());
+        rapid_setup = Some(setup);
     }
     let joined = if socket_placement.is_some() {
         Vec::new()
@@ -2180,13 +2233,13 @@ fn run_leg_body_macos(
             .to_string(),
         ));
     }
-    // Burst-only post-setup shell-presentation checkpoint: the owned-Desktop
+    // Burst/rapid post-setup shell-presentation checkpoint: the owned-Desktop
     // proof above covers logical current/membership/focus only. Refuse
     // before the product launches or the burst dispatches when Mission
     // Control is open or any exactly joined display lacks a readable
     // onscreen desktop surface. The blocking receipt is retained by the
     // burst failure path.
-    let burst_presentation = if burst.is_some() {
+    let burst_presentation = if burst.is_some() || rapid.is_some() {
         let baseline = leg.shell_presentation_baseline().ok_or_else(|| {
             (
                 1,
@@ -2280,9 +2333,9 @@ fn run_leg_body_macos(
         &owned_sids,
         starting_sid,
     );
-    // The diagnostic arm needs the raw product trace (frame-set fence tokens
+    // The diagnostic arms need the raw product trace (frame-set fence tokens
     // plus cause/stage records); adapter argv only, never a settings write.
-    if burst.is_some() {
+    if burst.is_some() || rapid.is_some() {
         argv.extend(crate::fixture_burst::PRODUCT_TRACE_ARGV.map(str::to_owned));
     }
     if socket_placement.is_some() {
@@ -2299,7 +2352,7 @@ fn run_leg_body_macos(
         &store_dir,
         &argv,
         &run_id,
-        opts.hover_probe || burst.is_some(),
+        opts.hover_probe || burst.is_some() || rapid.is_some(),
     ) {
         Ok(product) => leg.register_product_ls(product)?,
         Err(e) => {
@@ -2334,7 +2387,15 @@ fn run_leg_body_macos(
         .chords
         .iter()
         .find(|chord| required_scope(chord) == Some(AdmissionScope::SpaceMutating));
-    let admission = leg.admit(parsed.pid, widest.map(String::as_str))?;
+    // Rapid arms admit through their first actual appended-ordinal chord
+    // (space-mutating), proved by the staging away/return above; the
+    // controller alias itself never reaches the post resolver.
+    let admission_chord: Option<String> = widest.cloned().or_else(|| {
+        rapid_setup
+            .as_ref()
+            .map(|setup| setup.first_chord().to_owned())
+    });
+    let admission = leg.admit(parsed.pid, admission_chord.as_deref())?;
     let live = crate::fixture_post::LiveTransport;
     let driver = crate::fixture_post::FixtureDriver::bind(
         &live,
@@ -2403,6 +2464,23 @@ fn run_leg_body_macos(
     if let Some((source, destination)) = pager_destination {
         let report =
             crate::fixture_pager::run(leg, source, destination, &product_dir.join("stderr.log"))?;
+        return Ok(LegReports {
+            chords: vec![report],
+            hover_probe: None,
+            owned_space: owned_space.map(|evidence| evidence.evidence()),
+            corrupt_store: None,
+        });
+    }
+    // Rapid workspace sequences: one focus, observed first issue, then
+    // back-to-back guarded follow-ups; the arm classifies the trace
+    // against the independent final-current readback and refuses any
+    // non-matching outcome with its evidence retained.
+    if let Some(setup) = rapid_setup {
+        let mut report =
+            crate::fixture_rapid::run(leg, &driver, &setup, &joined, &product_dir, opts.modifier)?;
+        if let Some(presentation) = burst_presentation {
+            report["shell_presentation"] = presentation;
+        }
         return Ok(LegReports {
             chords: vec![report],
             hover_probe: None,

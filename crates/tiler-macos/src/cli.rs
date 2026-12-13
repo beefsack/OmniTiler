@@ -744,7 +744,13 @@ pub fn help_text() -> String {
               \x20 \x20 both chord bursts use 0ms and 25ms dispatch gaps, independent\n\
               \x20 \x20 native frame sampling and retained product trace. The -wide\n\
               \x20 \x20 variants increase the window count. Burst arms refuse --hover-probe,\n\
-              \x20 \x20 --corrupt-intent-store and --focus-follows-cursor)\n\
+              \x20 \x20 --corrupt-intent-store and --focus-follows-cursor; use\n\
+              \x20 \x20 rapid-numbered, rapid-right-x3, rapid-previous,\n\
+              \x20 \x20 rapid-burst13-first5 or rapid-burst13-first4 alone under\n\
+              \x20 \x20 Compatible for guarded rapid workspace-selection sequences\n\
+              \x20 \x20 on five controller-owned Desktops (one focus, observed\n\
+              \x20 \x20 first issue before back-to-back follow-ups, trace-\n\
+              \x20 \x20 classified with independent final-current readback))\n\
               \x20 fixture-restart --mode m3|m4 --signer REQUIREMENT [--windows N] [--floats N] [--seconds N] [--preset compatible|authentic]\n\
               \x20 \x20 (development-only guarded two-launch controller: one\n\
               \x20 \x20 authenticated fixture instance, its owned windows and one\n\
@@ -2394,6 +2400,7 @@ pub fn parse_args(argv: &[String]) -> Result<CliRequest, String> {
                         | crate::fixture_leg::DETACHED_BORN_FULLSCREEN_CHORD
                 ) && crate::fixture_leg::CompositeLeg::from_chord(chord).is_none()
                     && crate::fixture_leg::burst_mode(chord).is_none()
+                    && crate::fixture_rapid::RapidKind::from_chord(chord).is_none()
                     && crate::live_leg::required_scope(chord).is_none()
                 {
                     return Err(format!("fixture-leg: unknown --chord '{chord}'"));

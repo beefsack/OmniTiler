@@ -1010,6 +1010,48 @@ fn fixture_commands_parse_with_announcement_identity_and_fixture_chords() {
             assert!(parse_args(&argv(&invalid)).is_err(), "{arm} {extra:?}");
         }
     }
+    for arm in [
+        "rapid-numbered",
+        "rapid-right-x3",
+        "rapid-previous",
+        "rapid-burst13-first5",
+        "rapid-burst13-first4",
+    ] {
+        let args = [
+            "fixture-leg",
+            "--chord",
+            arm,
+            "--signer",
+            "designated => test",
+        ];
+        let rapid = parse_args(&argv(&args)).unwrap();
+        assert!(matches!(
+            rapid.command,
+            Command::FixtureLeg { ref chords, .. } if chords.as_slice() == [arm]
+        ));
+        for extra in [
+            &["--chord", "focus-h"][..],
+            &["--hover-probe"][..],
+            &["--corrupt-intent-store"][..],
+            &["--focus-follows-cursor"][..],
+        ] {
+            let mut invalid = args.to_vec();
+            invalid.extend_from_slice(extra);
+            assert!(parse_args(&argv(&invalid)).is_err(), "{arm} {extra:?}");
+        }
+        // Near-miss spellings stay unknown at parse.
+        let near = format!("{arm}-x");
+        assert!(
+            parse_args(&argv(&[
+                "fixture-leg",
+                "--chord",
+                &near,
+                "--signer",
+                "designated => test",
+            ]))
+            .is_err()
+        );
+    }
     // Defaults: 90 seconds, Compatible preset (no holder writes).
     let r = parse_args(&argv(&[
         "fixture-leg",

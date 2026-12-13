@@ -282,6 +282,11 @@ borderless/non-resizable window. Future integrated tests must explicitly
 scope this bundle and follow the [macOS live guide](../../docs/live-macos-testing.md#fixture-first-live-tests).
 Integrated coverage is listed below.
 
+For rapid workspace selections, use the guarded
+[`fixture-leg` rapid workspace procedure](../../docs/live-macos-testing.md#rapid-workspace-selection).
+It posts bounded chords to one owned fixture window, then checks the native
+current Desktop independently of the product trace.
+
 For the detached fullscreen regression, use the guarded
 [`fixture-leg --chord detached-fullscreen` procedure](../../docs/live-macos-testing.md#detached-fullscreen-regression).
 It launches its own signed fixture and product for each case; do not start a

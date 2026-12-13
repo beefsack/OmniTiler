@@ -777,6 +777,59 @@ fn fixture_burst_usage_refuses_before_any_effect() {
 }
 
 #[test]
+fn rapid_usage_refuses_before_any_effect() {
+    // Rapid aliases run alone under Compatible with no diagnostic probes;
+    // mixed chords, incompatible options, and Authentic (holder writes)
+    // refuse at usage before any baseline, Space, or launch effect. The
+    // aliases themselves are controller-only: no admission scope and no
+    // post-resolver entry (admission rides the derived actual chord).
+    for chord in [
+        "rapid-numbered",
+        "rapid-right-x3",
+        "rapid-previous",
+        "rapid-burst13-first5",
+        "rapid-burst13-first4",
+    ] {
+        assert!(crate::fixture_rapid::RapidKind::from_chord(chord).is_some());
+        let mixed = run_fixture_leg(test_opts(vec![chord, "focus-h"])).unwrap_err();
+        assert_eq!(mixed.0, 2, "{mixed:?}");
+        assert!(mixed.1.contains("only --chord"), "{mixed:?}");
+        for set in [
+            |opts: &mut FixtureLegOpts| opts.hover_probe = true,
+            |opts: &mut FixtureLegOpts| opts.corrupt_intent_store = true,
+            |opts: &mut FixtureLegOpts| opts.focus_follows_cursor = true,
+        ] {
+            let mut opts = test_opts(vec![chord]);
+            set(&mut opts);
+            let err = run_fixture_leg(opts).unwrap_err();
+            assert_eq!(err.0, 2, "{err:?}");
+            assert!(err.1.contains("refuses"), "{err:?}");
+        }
+        let mut authentic = test_opts(vec![chord]);
+        authentic.preset = InputPreset::Authentic;
+        let err = run_fixture_leg(authentic).unwrap_err();
+        assert_eq!(err.0, 2, "{err:?}");
+        assert!(err.1.contains("need --preset compatible"), "{err:?}");
+        assert_eq!(crate::live_leg::required_scope(chord), None);
+        assert!(crate::fixture_post::resolve_fixture_chord(chord).is_none());
+        assert!(crate::fixture_post::resolve_fixture_bound(chord).is_none());
+    }
+    // The actual posted chords keep their space-mutating scope.
+    assert_eq!(
+        crate::live_leg::required_scope("select-5"),
+        Some(crate::live_leg::AdmissionScope::SpaceMutating)
+    );
+    assert_eq!(
+        crate::live_leg::required_scope("rel-next"),
+        Some(crate::live_leg::AdmissionScope::SpaceMutating)
+    );
+    assert_eq!(
+        crate::live_leg::required_scope("prev-toggle"),
+        Some(crate::live_leg::AdmissionScope::SpaceMutating)
+    );
+}
+
+#[test]
 fn focus_burst_uses_move_defaults_without_a_wide_variant() {
     // The focus arm reuses the six-window/24-action default and both
     // cadences; it adds no wide variant and no fullscreen/workspace chord.

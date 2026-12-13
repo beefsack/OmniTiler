@@ -693,6 +693,33 @@ and final commit on the new window. Any further disagreement refuses the
 post; no action is retried after an edge. Use actual post spacing for cadence
 analysis; a product receipt is not proof the window was painted.
 
+### Rapid workspace selection
+
+After the signed bundle preflight, use each chord in a separate Compatible
+leg. Keep the pointer on the first native display row throughout the run.
+That row must have room for five contiguous owned Desktops through Desktop 9.
+The arm uses the freshly observed ordinals, not the literal Desktop numbers
+in the reference scenarios. It does not move the pointer or write settings.
+Compatible with the default Ctrl role leaves numbered selections to macOS.
+For arms that post a numbered selection, pass `--ctrl=shift` to change the
+role for that invocation only.
+
+```sh
+mise exec -- just launch -- --timeout 180 -- fixture-leg --chord rapid-numbered --preset compatible --ctrl=shift --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
+```
+
+Use `rapid-right-x3` with the default Ctrl role for the relative case,
+`rapid-previous` for Previous after issue, or `rapid-burst13-first5` and
+`rapid-burst13-first4` for the two 13-press cases. The controller focuses once and waits for the first
+native issue before posting the remaining owned chords without a per-key
+settle.
+A run is not evidence for the before-arrival case unless the trace proves
+that the follow-ups executed in core before the first verified arrival.
+Use the independent native final Desktop and the product trace together;
+require verified restoration before another leg. These runs do not cover a
+deterministically unissued selection, cross-display interleave, or physical
+input and shell presentation latency.
+
 ## TCC, Signing, And Permission Experiments
 
 - Request only the TCC services the approved experiment needs
