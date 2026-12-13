@@ -6187,11 +6187,12 @@ mod macos {
     pub fn mc_launch_toggle() -> bool {
         use objc2_app_kit::NSWorkspace;
         use objc2_foundation::NSString;
-        // `launchApplication:` is deprecated upstream in favor of the async
-        // `openApplicationAtURL:configuration:completionHandler:` route, which
-        // needs a runloop-held completion handler — unsuitable for this
-        // bounded probe. The sync launch is still public API (not SPI), so
-        // the deprecation is noted, not bypassed.
+        // `launchApplication:` is deprecated but still public API. The async
+        // replacement needs a runloop-held completion handler and is not a
+        // drop-in for the caller's synchronous dispatch proof. The select
+        // owner can time out and report an unproved toggle, but cannot
+        // preempt this call: AppKit can block the tile main loop (including
+        // the shutdown drain) until launchApplication returns.
         let workspace = NSWorkspace::sharedWorkspace();
         let name = NSString::from_str("Mission Control");
         workspace.launchApplication(&name)

@@ -456,7 +456,7 @@ gate changed.
 
 Use the same signed procedure as above, one chord per invocation.
 On two extended displays, `composite-readback-secondary` and
- `composite-readback-reopen-secondary` pin the non-main display.
+`composite-readback-reopen-secondary` pin the non-main display.
 
 #### User-run product trailing append
 
@@ -497,7 +497,7 @@ two-display checks.
    exact new empty tail remains, remove only that Desktop via Mission
    Control; verify the starting rows and currents are restored.
 
- ### Detached fullscreen regression
+### Detached fullscreen regression
 
 Use `fixture-leg --chord detached-fullscreen` with two extended displays
 and separate Spaces. Leave room for three owned Desktops on the non-main
