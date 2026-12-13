@@ -2064,14 +2064,21 @@ pub(crate) fn drain_claimed_select_with(
             superseded: false,
         });
     }
+    // Only a physically valid read on the original display can supply
+    // the post end of this bracket.
+    let exact_post = |row: &SelectionSnapshot| -> Option<SelectPhysical> {
+        (row.display == before.display && row.validate_physical().is_ok()).then(|| row.physical())
+    };
     // Spend exactly once per core lifetime, immediately before the native
     // call. A repeated drain refuses above without a second append.
     if !state.spend_creation(&creation_op) {
-        let fresh = read_physical(&mut *backend);
+        let fresh = backend.snapshot().ok().as_ref().and_then(exact_post);
         return Err(SelectFailure {
             reason: format!("select refuses: creation {creation_op} already spent; no replay"),
             setter: FrameSetter::Refused,
-            pre: fresh,
+            // The genuine `before` snapshot brackets the fresh re-read;
+            // never echo the one fresh read as both ends.
+            pre: Some(live_pre),
             post: fresh,
             baseline,
             creation: None,
@@ -2104,32 +2111,38 @@ pub(crate) fn drain_claimed_select_with(
             return Err(superseded_failure(e.reason, pre, post));
         }
         // Typed disposition, never a string classifier:
-        // - Refused: no native effect was attempted. The genuine re-read
-        //   (when readable) proves the desktop untouched.
+        // - Refused: no native effect was attempted. Stage the genuine
+        //   bracket: the `before` snapshot plus the re-read already taken
+        //   for the creation report (reused, never re-sampled). The equal
+        //   readable pair proves the refusal; a changed post stays
+        //   visible verbatim; a missing post holds in the core.
         // - Threw: a partial or erroneous dispatch may have run. The
-        //   drain reports the typed setter verbatim so the core holds
-        //   instead of settling a proven refusal. Retain a local pending
-        //   receipt with the genuine pre-order and original stamp when the
-        //   post is unreadable; submit nothing fabricated.
+        //   drain reports the typed setter verbatim with the same genuine
+        //   reads so the core holds instead of settling a proven refusal.
+        //   Retain a local pending receipt with the genuine pre-order and
+        //   original stamp when the post is unreadable; submit nothing
+        //   fabricated.
         if e.setter == FrameSetter::Refused {
             let after = backend
                 .snapshot()
                 .ok()
-                .filter(|row| row.display == before.display && row.validate().is_ok());
+                .filter(|row| row.display == before.display);
+            let post = after.as_ref().and_then(exact_post);
+            let creation = after.filter(|row| row.validate().is_ok()).map(|after| {
+                mk_creation(
+                    FrameSetter::Refused,
+                    before.spaces.clone(),
+                    after.spaces,
+                    None,
+                )
+            });
             return Err(SelectFailure {
                 reason: e.reason,
                 setter: FrameSetter::Refused,
-                pre: None,
-                post: None,
+                pre: Some(live_pre),
+                post,
                 baseline,
-                creation: after.map(|after| {
-                    mk_creation(
-                        FrameSetter::Refused,
-                        before.spaces.clone(),
-                        after.spaces,
-                        None,
-                    )
-                }),
+                creation,
                 attempt_ms,
                 superseded: false,
             });
@@ -2137,17 +2150,19 @@ pub(crate) fn drain_claimed_select_with(
         let after = backend
             .snapshot()
             .ok()
-            .filter(|row| row.display == before.display && row.validate().is_ok());
-        let creation =
-            after.map(|after| mk_creation(e.setter, before.spaces.clone(), after.spaces, None));
+            .filter(|row| row.display == before.display);
+        let post = after.as_ref().and_then(exact_post);
+        let creation = after
+            .filter(|row| row.validate().is_ok())
+            .map(|after| mk_creation(e.setter, before.spaces.clone(), after.spaces, None));
         if creation.is_none() {
             retain_pending(state, e.setter);
         }
         return Err(SelectFailure {
             reason: e.reason,
             setter: e.setter,
-            pre: None,
-            post: None,
+            pre: Some(live_pre),
+            post,
             baseline,
             creation,
             attempt_ms,
@@ -2164,7 +2179,7 @@ pub(crate) fn drain_claimed_select_with(
             return Err(SelectFailure {
                 reason: "create dispatched; post-order unreadable, receipt pending".to_owned(),
                 setter: FrameSetter::Refused,
-                pre: None,
+                pre: Some(live_pre),
                 post: None,
                 baseline,
                 creation: None,
@@ -2190,12 +2205,13 @@ pub(crate) fn drain_claimed_select_with(
         let no_delta = readable && after.spaces == before.spaces && after.current == before.current;
         if readable && !no_delta {
             let order_after = after.spaces.clone();
+            let post = exact_post(&after);
             return Err(SelectFailure {
                 reason: "create effect is not an exact same-display append; adoption refused"
                     .to_owned(),
                 setter: FrameSetter::Threw,
-                pre: None,
-                post: None,
+                pre: Some(live_pre),
+                post,
                 baseline,
                 creation: Some(mk_creation(
                     FrameSetter::Threw,
@@ -2248,7 +2264,7 @@ pub(crate) fn drain_claimed_select_with(
                     "workspace topology unreadable before select; created SID {created:?} ({e})"
                 ),
                 setter: FrameSetter::Refused,
-                pre: None,
+                pre: Some(live_pre),
                 post: None,
                 baseline,
                 creation: Some(creation_ok),
