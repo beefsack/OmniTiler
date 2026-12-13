@@ -920,16 +920,18 @@ mod tests {
         let temp = TestDir::new("timeout");
         let pid_path = temp.path().join("child.pid");
         // `exec` keeps the overrunning sleep on the recorded pid so the
-        // killed child owns every pipe writer.
+        // killed child owns every pipe writer. The deadline leaves a
+        // loaded CI runner time to start `sh` and write the pid file
+        // before the kill.
         let mut command = Command::new("sh");
         command
-            .args(["-c", "echo $$ > \"$1\"; exec sleep 5", "sh"])
+            .args(["-c", "echo $$ > \"$1\"; exec sleep 30", "sh"])
             .arg(&pid_path);
         let started = std::time::Instant::now();
-        let output = output_with_deadline(&mut command, Duration::from_millis(200));
+        let output = output_with_deadline(&mut command, Duration::from_secs(2));
         assert!(output.is_none(), "deadline did not cancel the child");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(10),
             "deadline took {:?}",
             started.elapsed()
         );
