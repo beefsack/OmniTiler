@@ -16853,8 +16853,10 @@ mod trailing_join_tests {
                 .engine_mut()
                 .retained_transfers()
                 .iter()
-                .all(|row| row.operation_id != op),
-            "covering reply retired the select transfer (observed source published)"
+                .any(|row| row.operation_id == op),
+            "covering reply carries the bare row but cannot retire the transfer: \
+             an unreadable-post refusal proves nothing in the core, so the \
+             flight holds (held against replay, never re-actuated)"
         );
         let replies_after: u64 = lock_shared(&shared)
             .diagnostics
@@ -16876,21 +16878,25 @@ mod trailing_join_tests {
     #[test]
     fn readable_pre_unissued_refusal_reconciles_on_same_content_reread() {
         // Unissued owner refusals with readable preimages (genuine
-        // pre==post, and zero-post) never issue a press, so no paired
-        // observation re-derives them either: the explicit terminal
-        // tag (not receipt shape) must arm the gate and seal them on
-        // the same-content reread exactly like bare rows.
+        // pre==post, and unreadable-post) never issue a press, so no
+        // paired observation re-derives them either: the explicit
+        // terminal tag (not receipt shape) must arm the gate and seal
+        // them on the same-content reread exactly like bare rows. Only
+        // the genuine readable pair retires the transfer in the core;
+        // the unreadable-post row seals but holds unproven there.
         use crate::runtime_types::SelectPhysical;
-        for (label, pre, post) in [
+        for (label, pre, post, retires) in [
             (
                 "genuine readable-pre",
                 Some(SelectPhysical::Desktop(1)),
                 Some(SelectPhysical::Desktop(1)),
+                true,
             ),
             (
-                "zero-post readable-pre",
+                "unreadable-post readable-pre",
                 Some(SelectPhysical::Desktop(1)),
                 None,
+                false,
             ),
         ] {
             let native = ctx();
@@ -16984,13 +16990,14 @@ mod trailing_join_tests {
                 !handle.has_actuator_reconciliation_pending(),
                 "{label}: gate disarms after the covering reply"
             );
-            assert!(
-                !session
+            assert_eq!(
+                session
                     .engine_mut()
                     .retained_transfers()
                     .iter()
                     .any(|row| row.operation_id == op),
-                "{label}: transfer retired by the sealed refusal"
+                !retires,
+                "{label}: transfer retirement follows the readable pair only"
             );
         }
     }
@@ -17102,8 +17109,9 @@ mod trailing_join_tests {
                 .is_some(),
             "no clobbered false for the queued row"
         );
-        // Drain the newer row and its reconcile: gate disarms and the
-        // transfer stands retired.
+        // Drain the newer row and its reconcile: the gate disarms, but
+        // the transfer stands held — bare rows seal without proving a
+        // refusal in the core.
         let job = inbox.recv(&AtomicBool::new(false)).unwrap();
         process_job(
             job,
@@ -17131,8 +17139,8 @@ mod trailing_join_tests {
                 .engine_mut()
                 .retained_transfers()
                 .iter()
-                .all(|row| row.operation_id != op),
-            "select transfer retired"
+                .any(|row| row.operation_id == op),
+            "select transfer held: bare rows seal but never prove refusal"
         );
     }
 
