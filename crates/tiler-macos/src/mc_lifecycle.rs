@@ -628,6 +628,15 @@ pub(crate) mod live {
         element: &crate::ffi::AxElement,
         want: &str,
     ) -> Result<Vec<crate::ffi::AxElement>, McError> {
+        children_with_id_before(element, want, |_| Ok(()))
+    }
+
+    fn children_with_id_before(
+        element: &crate::ffi::AxElement,
+        want: &str,
+        mut before_read: impl FnMut(&crate::ffi::AxElement) -> Result<(), McError>,
+    ) -> Result<Vec<crate::ffi::AxElement>, McError> {
+        before_read(element)?;
         let mut found = Vec::new();
         for child in crate::ffi::ax_children(element).map_err(|code| {
             McError::System(format!(
@@ -635,6 +644,7 @@ pub(crate) mod live {
                 crate::ffi::ax_error_name(code)
             ))
         })? {
+            before_read(&child)?;
             match crate::ffi::ax_identifier(&child) {
                 Ok(Some(id)) if id == want => found.push(child),
                 Ok(_) => {}
@@ -828,7 +838,36 @@ pub(crate) mod live {
             Ok(Some(app)) => app,
             _ => return AxNamespace::Unreadable,
         };
-        namespace_from_app(identity, cgid, app)
+        namespace_from_app(identity, cgid, app, |_| Ok(()))
+    }
+
+    /// Product traversal: an IPC begun late cannot spend the general
+    /// two-second AX timeout on each child. Stop once the sample's own
+    /// freshness budget (or remaining exit time) runs out.
+    pub(crate) fn windowmanager_ax_namespace_until(
+        identity: crate::composite_readback::ProcessIdentity,
+        cgid: u32,
+        deadline: std::time::Instant,
+    ) -> crate::composite_readback::AxNamespace {
+        use crate::composite_readback::AxNamespace;
+        let Some(app) = crate::ffi::AxElement::application(identity.pid) else {
+            return AxNamespace::Unreadable;
+        };
+        namespace_from_app(identity, cgid, app, |element| {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(McError::Blocked("WindowManager sample deadline".to_owned()));
+            }
+            let status = crate::ffi::ax_set_messaging_timeout(element, remaining.as_secs_f32());
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(McError::System(format!(
+                    "WindowManager AX messaging timeout unset: {}",
+                    crate::ffi::ax_error_name(status)
+                )))
+            }
+        })
     }
 
     /// Key one fresh WindowManager application element's `mc.display`
@@ -837,16 +876,18 @@ pub(crate) mod live {
         identity: crate::composite_readback::ProcessIdentity,
         cgid: u32,
         app: crate::ffi::AxElement,
+        mut before_read: impl FnMut(&crate::ffi::AxElement) -> Result<(), McError>,
     ) -> crate::composite_readback::AxNamespace {
         use crate::composite_readback::AxNamespace;
-        let displays = match surface_displays_from_application(McSurface::WindowManager, app) {
-            Ok(McSurfaceExposure::Present(displays)) => displays,
-            Ok(McSurfaceExposure::Absent) => {
-                return AxNamespace::Absent { identity };
-            }
+        let displays = match children_with_id_before(&app, MC_ID_DISPLAY, &mut before_read) {
+            Ok(displays) if displays.is_empty() => return AxNamespace::Absent { identity },
+            Ok(displays) => displays,
             Err(_) => return AxNamespace::Unreadable,
         };
         for display in &displays {
+            if before_read(display).is_err() {
+                return AxNamespace::Partial { identity };
+            }
             match crate::ffi::ax_display_id(display) {
                 Ok(Some(id)) if id == i64::from(cgid) => {
                     return AxNamespace::Present { identity };

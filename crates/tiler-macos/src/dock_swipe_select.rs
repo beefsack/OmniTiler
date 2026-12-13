@@ -513,6 +513,7 @@ pub(crate) fn production_composite_sample(
     pinned_cgid: u32,
     pinned_uuid: &str,
     identity: ProcessIdentity,
+    exit_deadline: Instant,
 ) -> CompositeSample {
     #[cfg(target_os = "macos")]
     {
@@ -528,14 +529,20 @@ pub(crate) fn production_composite_sample(
                 )
                 .is_ok()
             });
-        let ax =
-            crate::mc_lifecycle::live::windowmanager_ax_namespace_traverse(identity, pinned_cgid);
-        let cg_list = crate::ffi::cg_window_list_complete();
+        let deadline = exit_deadline.min(
+            started + Duration::from_millis(crate::composite_readback::COMPOSITE_FRESHNESS_MS),
+        );
+        let ax = crate::mc_lifecycle::live::windowmanager_ax_namespace_until(
+            identity,
+            pinned_cgid,
+            deadline,
+        );
+        let cg_list = (Instant::now() < deadline).then(crate::ffi::cg_window_list_complete);
         let (ax, cg) = if !crate::mc_lifecycle::live::windowmanager_identity_continues(identity) {
             (AxNamespace::Unreadable, CgPresentation::Incomplete)
         } else {
             let cg = match cg_list {
-                Ok(list) if list.skipped == 0 => {
+                Some(Ok(list)) if list.skipped == 0 => {
                     presentation_for_pid(identity, list.windows.iter().map(|w| (w.pid, w.layer)))
                 }
                 _ => CgPresentation::Incomplete,
@@ -815,6 +822,7 @@ impl SwipePoster for LiveSwipePoster {
                             cgid,
                             uuid,
                             candidate.provenance.identity,
+                            deadline,
                         )
                     },
                     || {
