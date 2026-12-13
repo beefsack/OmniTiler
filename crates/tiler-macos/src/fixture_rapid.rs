@@ -12,11 +12,12 @@
 //! Actual appended ordinals are bound, never literal user Desktops.
 //! The product launches with every staged SID gated and the raw trace
 //! on; one focus, one wait for the first exact-output `issue`, then
-//! guarded back-to-back posts. The pure oracle separates timing
-//! failures (`stimulus-not-established`: no matching unique first
-//! issue/arrival or ack timing window) from established-stimulus
-//! deviations (`mismatch`: missing/early converging issue, stale or
-//! wasted dispatch, wrong target/output/final). Intermediate resolved
+//! guarded back-to-back posts (`rapid-right-once` measures only the first
+//! hop). The pure oracle separates timing failures
+//! (`stimulus-not-established`: no unique first issue/arrival or missed
+//! ack window) from established-stimulus deviations (`mismatch`: missing
+//! or early converging issue, stale or wasted dispatch, or wrong
+//! target/output/final). Intermediate resolved
 //! targets are simulation inference (the producer emits no target on
 //! `issue`); first/converging targets are genuine records. Delayed
 //! effects after the settled span remain an explicit limitation — the
@@ -35,6 +36,7 @@ enum Step {
 pub(crate) enum RapidKind {
     Numbered,
     RightX3,
+    RightOnce,
     PreviousIssued,
     Burst13First5,
     Burst13First4,
@@ -50,6 +52,7 @@ impl RapidKind {
         Some(match chord {
             "rapid-numbered" => Self::Numbered,
             "rapid-right-x3" => Self::RightX3,
+            "rapid-right-once" => Self::RightOnce,
             "rapid-previous" => Self::PreviousIssued,
             "rapid-burst13-first5" => Self::Burst13First5,
             "rapid-burst13-first4" => Self::Burst13First4,
@@ -61,6 +64,7 @@ impl RapidKind {
         match self {
             Self::Numbered => "rapid-numbered",
             Self::RightX3 => "rapid-right-x3",
+            Self::RightOnce => "rapid-right-once",
             Self::PreviousIssued => "rapid-previous",
             Self::Burst13First5 => "rapid-burst13-first5",
             Self::Burst13First4 => "rapid-burst13-first4",
@@ -79,6 +83,7 @@ impl RapidKind {
         match self {
             Self::Numbered => vec![S(5), S(2), S(3), S(4)],
             Self::RightX3 => vec![R; 3],
+            Self::RightOnce => vec![R],
             Self::PreviousIssued => vec![S(2), P],
             Self::Burst13First5 => burst(5),
             Self::Burst13First4 => burst(4),
@@ -88,8 +93,10 @@ impl RapidKind {
     fn expected_final_abstract(self) -> usize {
         matched_targets(self).last().copied().unwrap_or(1)
     }
-    /// Converging press posts its own switch unless the first issued
-    /// destination already is the final abstract position.
+    /// Last press posts its own switch unless a distinct converging
+    /// press is superseded because the first issued destination
+    /// already is the final abstract position. The one-press arm's
+    /// last press is its first, so it still posts exactly once.
     #[cfg(target_os = "macos")]
     fn expect_final_post(self) -> bool {
         self != Self::Burst13First4
@@ -408,7 +415,8 @@ pub(crate) fn classify(
         return finish(verdict, TIMING, "follow-up acknowledgement outside the (first issue, first verified arrival) window; before-arrival stimulus not established".to_owned());
     }
     // Stimulus established: converging issue, stale and wasted dispatch
-    // deviations are mismatches, never not-established.
+    // deviations are mismatches, never not-established. In a single-hop
+    // calibration the first and last op are the same, not two issues.
     let want_last = usize::from(kind.expect_final_post());
     if issues_last.len() != want_last {
         return finish(
@@ -420,9 +428,10 @@ pub(crate) fn classify(
             ),
         );
     }
-    if issues_last
-        .first()
-        .is_some_and(|issue| issue.us <= arrival1.us)
+    if first_op != last_op
+        && issues_last
+            .first()
+            .is_some_and(|issue| issue.us <= arrival1.us)
     {
         return finish(verdict, "mismatch", "converging issue at/before the verified predecessor arrival; exactly one after required".to_owned());
     }
@@ -1047,6 +1056,7 @@ mod tests {
         for (chord, kind) in [
             ("rapid-numbered", RapidKind::Numbered),
             ("rapid-right-x3", RapidKind::RightX3),
+            ("rapid-right-once", RapidKind::RightOnce),
             ("rapid-previous", RapidKind::PreviousIssued),
             ("rapid-burst13-first5", RapidKind::Burst13First5),
             ("rapid-burst13-first4", RapidKind::Burst13First4),
@@ -1057,6 +1067,8 @@ mod tests {
         for chord in [
             "rapid",
             "rapid-right-x4",
+            "rapid-right",
+            "rapid-right-once-x",
             "rapid-burst13-first6",
             "rapid-cross-display",
             "select-5",
@@ -1077,6 +1089,10 @@ mod tests {
         assert_eq!(
             actual_chords(RapidKind::RightX3, 4).unwrap(),
             ["rel-next"; 3]
+        );
+        assert_eq!(
+            actual_chords(RapidKind::RightOnce, 4).unwrap(),
+            ["rel-next"]
         );
         assert_eq!(
             actual_chords(RapidKind::PreviousIssued, 4).unwrap(),
@@ -1163,6 +1179,60 @@ mod tests {
             &parse_trace(&lines.join("\n")),
             Some(53),
         );
+        assert_eq!(v.outcome, "mismatch", "{v:?}");
+    }
+
+    #[test]
+    fn rapid_right_once_single_hop_exact_final_no_second_post() {
+        let one_hop = |extra: &[String]| {
+            let mut lines = vec![
+                rec("op-1", "core-select-ack", 100, " input_us=90"),
+                out_rec("op-1", "issue", 150, " route=r"),
+                out_rec("op-1", "post", 160, " route=r target=51 events=1"),
+                out_rec(
+                    "op-1",
+                    "arrival-verified",
+                    500,
+                    " route=r target=51 outcome=arrived",
+                ),
+            ];
+            lines.extend(extra.iter().cloned());
+            lines.push(String::new());
+            parse_trace(&lines.join("\n"))
+        };
+
+        // Exact native final: the sole hop lands on ring SID 51 (next
+        // after source 50), with exactly one post and no stale/waste.
+        // First and last are the same press, so there is no distinct
+        // converging hop to require after the first arrival.
+        let records = one_hop(&[]);
+        let v = classify_with(RapidKind::RightOnce, &records, Some(51));
+        assert_eq!(v.outcome, "match", "{v:?}");
+        assert_eq!(v.ack_ops, ["op-1"]);
+        assert_eq!(v.dispatch_per_target, [0, 1, 0, 0, 0]);
+        assert_eq!((v.stale_refusals, v.wasted_posts), (0, 0));
+        assert_eq!(v.ack_to_issue_us, Some(50));
+        assert_eq!(v.issue_to_arrival_us, Some(350));
+        assert_eq!(v.last_ack_to_issue_us, v.ack_to_issue_us);
+        assert_eq!(v.last_issue_to_arrival_us, v.issue_to_arrival_us);
+
+        // No second post: a duplicate dispatch by the sole op is a
+        // mismatch, not another converging hop.
+        let records = one_hop(&[out_rec("op-1", "post", 170, " route=r target=51 events=1")]);
+        let v = classify_with(RapidKind::RightOnce, &records, Some(51));
+        assert_eq!(v.outcome, "mismatch", "{v:?}");
+
+        // A post by any other op also fails the exact post audit.
+        let records = one_hop(&[out_rec("op-2", "post", 170, " route=r target=51 events=1")]);
+        let v = classify_with(RapidKind::RightOnce, &records, Some(51));
+        assert_eq!(v.outcome, "mismatch", "{v:?}");
+
+        // Stale refusal on the sole press, and landing back on the
+        // source SID 50 instead of the next SID 51, are mismatches.
+        let records = one_hop(&[out_rec("op-1", "stale-refusal", 510, " route=r")]);
+        let v = classify_with(RapidKind::RightOnce, &records, Some(51));
+        assert_eq!(v.outcome, "mismatch", "{v:?}");
+        let v = classify_with(RapidKind::RightOnce, &one_hop(&[]), Some(50));
         assert_eq!(v.outcome, "mismatch", "{v:?}");
     }
 

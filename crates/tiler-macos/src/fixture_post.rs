@@ -1208,19 +1208,22 @@ pub(crate) fn fixture_designated_tail(exe: &str) -> Result<String, String> {
     extract_designated_tail(&combined).map_err(|e| format!("signature: {e}"))
 }
 
-/// The ordinary AX list wins. Only an exact singleton fullscreen join
-/// admits a title from AXFocusedWindow when the list cannot name it.
+/// The ordinary AX list wins. When the list cannot name the window, the
+/// exact focused read (`ax_exact_focused_window_title`) may supply the
+/// title: that read joins the focused element by the same
+/// `_AXUIElementGetWindow` identity the list join uses and refuses any
+/// other (or zero) wid, so the title's attribution is identity-equal to
+/// the listed read. No Space-type precondition gates it: space membership
+/// is not identity evidence, and a window between Spaces mid-transition
+/// (the rapid before-arrival posts) or in fullscreen can be absent from
+/// `AXWindows` while the focused read still exact-joins. The caller,
+/// run-tag, and incarnation checks downstream are unchanged.
 #[cfg(any(target_os = "macos", test))]
 fn fixture_ax_title(
     listed: Option<String>,
-    singleton_type: impl FnOnce() -> Option<crate::ffi::SlsSpaceType>,
     exact_focused: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    listed.or_else(|| {
-        (singleton_type() == Some(crate::ffi::SlsSpaceType::Fullscreen))
-            .then(exact_focused)
-            .flatten()
-    })
+    listed.or_else(exact_focused)
 }
 
 #[cfg(target_os = "macos")]
@@ -1233,17 +1236,9 @@ fn ax_title_for_wid(pid: u32, wid: u32) -> Option<String> {
             .find(|element| crate::ffi::ax_window_id(element) == Some(wid))
             .and_then(|element| crate::ffi::ax_window_title(element).ok().flatten())
     });
-    fixture_ax_title(
-        listed,
-        || {
-            let spaces = crate::ffi::sls_spaces_for_window(wid).ok()?;
-            let [sid] = spaces.as_slice() else {
-                return None;
-            };
-            crate::ffi::sls_space_type(*sid).ok()
-        },
-        || crate::ffi::ax_exact_focused_window_title(pid, wid),
-    )
+    fixture_ax_title(listed, || {
+        crate::ffi::ax_exact_focused_window_title(pid, wid)
+    })
 }
 
 /// Native AX titles do not exist off macOS; the live transport's portable
@@ -1464,8 +1459,9 @@ impl FixtureTransport for LiveTransport {
             .into_iter()
             .find(|window| window.wid == wid)
             .map(|window| (window.pid, ax_title_for_wid(window.pid, wid)));
-        // The title itself came from an exact AX id join; a fullscreen
-        // window may not be in AXWindows, but can still be AXFocusedWindow.
+        // The title itself came from an exact AX id join; a window in
+        // fullscreen or between Spaces may not be in AXWindows, but can
+        // still be the exact AXFocusedWindow.
         let ax_contains = cg_entry.as_ref().is_some_and(|(_, title)| title.is_some())
             || ax_contains_wid(sess.pid, wid).is_ok();
         Ok(FullReads {
@@ -3111,30 +3107,31 @@ mod tests {
     }
 
     #[test]
-    fn fixture_title_requires_singleton_fullscreen_for_focused_fallback() {
-        use crate::ffi::SlsSpaceType::{Fullscreen, User};
+    fn fixture_title_fallback_admits_exact_focused_when_list_misses() {
         let sentinel = "OmniTilerTestWindow:a:abc123";
+        // Listed title wins; the focused read is not even consulted, so a
+        // hostile or foreign focused window cannot displace it.
         assert_eq!(
-            fixture_ax_title(
-                Some(sentinel.to_owned()),
-                || panic!("listed title wins"),
-                || None
-            ),
+            fixture_ax_title(Some(sentinel.to_owned()), || panic!("listed wins")),
             Some(sentinel.to_owned()),
         );
-        for kind in [None, Some(User)] {
-            assert_eq!(
-                fixture_ax_title(None, || kind, || panic!("not fullscreen")),
-                None
-            );
-        }
-        assert_eq!(fixture_ax_title(None, || Some(Fullscreen), || None), None);
-        let title =
-            fixture_ax_title(None, || Some(Fullscreen), || Some(sentinel.to_owned())).unwrap();
+        // List miss (fullscreen, or a Desktop window between Spaces
+        // mid-transition): the exact focused title is admitted with no
+        // Space-type precondition. This is the rapid gap: the selected
+        // proof had just exact-joined this wid, yet the old singleton-
+        // fullscreen gate refused the commit's title read.
+        let title = fixture_ax_title(None, || Some(sentinel.to_owned())).unwrap();
         assert_eq!(
             parse_fixture_title(&title).unwrap(),
             ("a".to_owned(), "abc123".to_owned())
         );
+        // Missing focused window still misses: no title is invented, and
+        // the downstream check refuses the unreadable target.
+        assert_eq!(fixture_ax_title(None, || None), None);
+        // Admission is not acceptance: a foreign focused title passes
+        // through verbatim and the unchanged parser still refuses it.
+        let foreign = fixture_ax_title(None, || Some("TextEdit".to_owned())).unwrap();
+        assert!(parse_fixture_title(&foreign).is_err());
     }
 
     #[test]

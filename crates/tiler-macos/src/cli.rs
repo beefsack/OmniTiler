@@ -745,7 +745,8 @@ pub fn help_text() -> String {
               \x20 \x20 native frame sampling and retained product trace. The -wide\n\
               \x20 \x20 variants increase the window count. Burst arms refuse --hover-probe,\n\
               \x20 \x20 --corrupt-intent-store and --focus-follows-cursor; use\n\
-              \x20 \x20 rapid-numbered, rapid-right-x3, rapid-previous,\n\
+              \x20 \x20 rapid-numbered, rapid-right-x3, rapid-right-once,\n\
+              \x20 \x20 rapid-previous,\n\
               \x20 \x20 rapid-burst13-first5 or rapid-burst13-first4 alone under\n\
               \x20 \x20 Compatible for guarded rapid workspace-selection sequences\n\
               \x20 \x20 on five controller-owned Desktops (one focus, observed\n\
