@@ -30,6 +30,8 @@ use crate::world_selection::PendingSelection;
 pub(crate) struct TransactionScratch {
     pub(crate) pending_forget: Vec<(DomainKey, WindowId)>,
     pub(crate) pending_selection: Option<PendingSelection>,
+    /// Command whose provisional selection was pruned before its focus could publish.
+    pub(crate) pruned_selection_command: Option<u64>,
     pub(crate) pending_policy_selections: Vec<PendingSelection>,
     pub(crate) staged_dropped_operations: BTreeMap<(WindowId, OperationKind), OperationEvent>,
     pub(crate) staged_dropped_switches: BTreeMap<OutputId, SwitchEvent>,

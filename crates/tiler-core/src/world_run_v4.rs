@@ -1022,12 +1022,30 @@ impl WorldTransaction<'_> {
         self.upsert_ordinary_toggle_float_save(bookkeeping, &result);
         self.restage_classification();
         self.build_staged_domains();
-        // A later detached selection supersedes earlier unissued focus on
-        // those outputs; it must not reappear in the batch winner pass.
+        // Focus from a pruned provisional selection must not be promoted
+        // to an unguarded request by the batch winner pass. Detached
+        // guards also block earlier focus, including non-selection focus.
+        let pruned = self.scratch.pruned_selection_command.take();
+        let mut pruned_cursor = false;
         let before = effects.len();
         effects.retain(|existing| {
-            existing.kind != EffectKind::Focus || !self.guarded_focus_subject(&existing.target)
+            if existing.kind != EffectKind::Focus {
+                return true;
+            }
+            if pruned.is_some() && existing.command_seq == pruned {
+                pruned_cursor |=
+                    self.world.focus.logical_focus_cursor.as_ref() == Some(&existing.target);
+                return false;
+            }
+            !self.guarded_focus_subject(&existing.target)
         });
+        if pruned_cursor
+            && effect
+                .as_ref()
+                .is_none_or(|effect| effect.kind != EffectKind::Focus)
+        {
+            self.seed_focus_cursor();
+        }
         if effects.len() != before {
             self.world.staged.batch_focus_issued = effects
                 .iter()

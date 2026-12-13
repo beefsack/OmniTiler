@@ -59,8 +59,8 @@ use crate::world_engine::WorldState;
 use crate::world_focus::{FocusVerdict, classify_focus_feedback};
 use crate::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, DetachedDestination, EffectKind, FocusFeedback,
-    HeldScreenRow, HoldReason, OneShotEffect, ScopeAuthority, ScreenReport, SwitchEvent,
-    SwitchFocus, SwitchOutcome, TransferKind, ViewRef, VisibilityTarget, WindowDesire,
+    FocusRequestCause, HeldScreenRow, HoldReason, OneShotEffect, ScopeAuthority, ScreenReport,
+    SwitchEvent, SwitchFocus, SwitchOutcome, TransferKind, ViewRef, VisibilityTarget, WindowDesire,
     WorldCommand, WorldReportV4,
 };
 use crate::world_transaction::WorldTransaction;
@@ -486,6 +486,20 @@ impl WorldTransaction<'_> {
     /// non-focus route completes nothing and leaves the dropped scope
     /// without stale controlled targets.
     pub(crate) fn prune_selection_for_outputs(&mut self, affected: &[OutputId]) {
+        let focus = &mut self.world.focus;
+        if let Some(pending) = focus.pending_focus.as_ref().filter(|pending| {
+            affected.contains(&pending.output)
+                && pending.cause == FocusRequestCause::ExplicitCommand
+                && pending.after_shown.is_some()
+        }) {
+            if focus.pending_warp.as_ref().is_some_and(|warp| {
+                warp.target == pending.target && warp.revision == pending.issued_revision
+            }) {
+                focus.pending_warp = None;
+            }
+            focus.pending_focus = None;
+            self.seed_focus_cursor();
+        }
         self.world
             .settlement
             .selection_scopes
@@ -498,17 +512,13 @@ impl WorldTransaction<'_> {
             .settlement
             .retained_selection
             .retain(|output, _| !affected.contains(output));
-        if self
-            .scratch
-            .pending_selection
-            .as_ref()
-            .is_some_and(|pending| {
-                pending
-                    .affected_outputs
-                    .iter()
-                    .any(|out| affected.contains(out))
-            })
-        {
+        if let Some(pending) = self.scratch.pending_selection.as_ref().filter(|pending| {
+            pending
+                .affected_outputs
+                .iter()
+                .any(|out| affected.contains(out))
+        }) {
+            self.scratch.pruned_selection_command = pending.command_seq;
             self.scratch.pending_selection = None;
         }
         // Latest intent wins over policy carriers too: a command on an

@@ -1135,6 +1135,11 @@ describe("world genuine-producer workspace selection journeys", () => {
     it("supersedes a rapid return with no native view write and no focus effect", async () => {
         const h = await makeHarness("win-a", ["win-a", "win-b"], { desktops: ["ws1", "ws2"] });
         try {
+            // win-b solely homes ws2 as the eligible non-focused member:
+            // Select 2 genuinely resolves a Focus(win-b) grant, so the
+            // same-batch Select 1 return must supersede that unissued
+            // focus work (a focusless ws2 would mint nothing to leak).
+            winById(h, "win-b").desktops = [deskById(h, "ws2")];
             await discover(h);
             await h.settle();
             // Stage the rapid pair behind a normal commandless observation:
@@ -1178,6 +1183,8 @@ describe("world genuine-producer workspace selection journeys", () => {
             );
             assert.ok(takes.every((t) => t["result"] === null), "outcomes resolve null, never a switch receipt");
             const reply = lastDescribeReply(h);
+            const batchReply = JSON.parse(h.replies.get(dispatch) as string) as Record<string, unknown>;
+            assert.equal(batchReply["focusRequest"], null, "the superseded Select 2 focus grant never publishes on the batch capture");
             assert.equal("result" in reply, false, "actuator lane never carries a terminal");
             assert.deepEqual(reply["switchSettled"], [], "superseded open parent emits no terminal");
             assert.equal("effects" in reply, false, "retired effects key omitted on the v4 wire");
@@ -1196,8 +1203,11 @@ describe("world genuine-producer workspace selection journeys", () => {
         // reply before any setter runs (no view write, no focus, no raw
         // ViewAttempt on the next wire). Previous then rides its own
         // capture and returns the readable current to 1 with the latest
-        // ordinary (focusless) settlement. Windows home to ws2 so the
-        // Previous target (ws1) is the focusless leg, mirroring the
+        // ordinary (focusless) settlement. The focused win-a homes to
+        // ws1 (the Previous target) while win-b solely homes ws2 as the
+        // non-focused eligible member, so Select 2 genuinely publishes
+        // a Focus(win-b) request and Previous to ws1 (already current,
+        // win-a already foreground) is the focusless leg, mirroring the
         // empty-selection settlement shape above. The production-shaped
         // shared selector runs here: per-output desktops disabled in the
         // entry options, so the handshake negotiates the all-outputs
@@ -1211,7 +1221,6 @@ describe("world genuine-producer workspace selection journeys", () => {
             options: { perOutputVirtualDesktops: false },
         });
         try {
-            winById(h, "win-a").desktops = [deskById(h, "ws2")];
             winById(h, "win-b").desktops = [deskById(h, "ws2")];
             await discover(h);
             await h.settle();
@@ -1253,6 +1262,9 @@ describe("world genuine-producer workspace selection journeys", () => {
             assert.equal(firstView["ws"], logical2, "the published view targets logical ws2");
             const firstViewOp = firstView["op"] as string;
             assert.ok(firstViewOp.length > 0, "published view names its operation");
+            const firstFocus = firstReply["focusRequest"] as Record<string, unknown> | null;
+            assert.ok(firstFocus !== null, "Select 2 genuinely publishes its focus request");
+            assert.equal(firstFocus["target"], "win-b", "published focus targets the non-focused eligible ws2 member");
             h.answered.add(first);
             h.replies.set(first, firstReplyText);
             // Previous parks behind the in-flight Select 2 capture, then a
@@ -1262,7 +1274,12 @@ describe("world genuine-producer workspace selection journeys", () => {
             const parked = describeCount(h);
             h.handle.requestWorkspacePrevious();
             assert.equal(describeCount(h), parked, "Previous stays parked behind the Select 2 flight");
-            h.fire("windowActivated");
+            // Fence via a desktop-list invalidation (no focus-change
+            // event): the reply is superseded before any setter runs,
+            // while the broker focus-evidence interval stays intact, so
+            // only the superseding Previous itself can retire the
+            // published Focus(win-b) slot.
+            h.fire("desktopsChanged");
             firstCall.callback(firstReplyText);
             assert.deepEqual(h.viewWrites, [], "fenced Select 2 view issues no native view write");
             assert.equal(h.sharedViewWrites.length, shared0, "fenced Select 2 view issues no shared-selector write");
@@ -1290,6 +1307,7 @@ describe("world genuine-producer workspace selection journeys", () => {
             await h.flushAt(second);
             const secondReply = JSON.parse(h.replies.get(second) as string) as Record<string, unknown>;
             assert.equal(secondReply["rosterPlan"], undefined, "shared route publishes no roster plan on the Previous drain");
+            assert.equal(secondReply["focusRequest"], null, "Previous to the already-focused ws1 publishes no focus request: the fenced Focus(win-b) must not survive onto this capture");
             const secondViewOp = ((secondReply["transfers"] as Array<Record<string, unknown>>) ?? [])
                 .find((row) => row["kind"] === "view")?.["op"] as string | undefined;
             h.runTimers();

@@ -1741,6 +1741,174 @@ fn empty_selection_freezes_hide_then_supersedes_without_completing() {
     );
 }
 
+// --- Review 5 Blocking 1: superseding a selection must not leave its
+// pending focus published. Native-free: w2 is the sole, eligible,
+// nonfocused member of `away`, so selecting `away` really mints
+// Focus(w2); selecting on to an empty workspace must then publish no
+// focus request at all. Host-owned Previous variants below stage the
+// native echo that makes the home return already-focused, so the
+// superseding Previous mints no focus of its own.
+
+#[test]
+fn cross_report_select_then_select_empty_leaves_no_stale_focus_request() {
+    let (mut engine, home, away) = select_setup();
+    let granted = select(&mut engine, 3, &away);
+    assert_eq!(
+        granted
+            .focus_request
+            .as_ref()
+            .expect("selecting away mints focus")
+            .target
+            .0,
+        "w2",
+        "precondition: the first selection really publishes Focus(w2)"
+    );
+    // Occupying the trailing spare minted a fresh empty one; selecting
+    // it resolves no focus for the new view.
+    let ring = ring_ids(&granted, "out-a");
+    assert!(
+        ring.len() >= 3,
+        "occupied spare mints a fresh spare: {ring:?}"
+    );
+    let empty = ring.last().expect("fresh trailing spare").clone();
+    assert_ne!(empty, away, "spare is not the occupied workspace");
+    assert_ne!(empty, home, "spare is not the home workspace");
+    let reply = select(&mut engine, 4, &empty);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(empty.as_str()),
+        "the empty selection lands on the empty view"
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "selecting an empty workspace leaves no stale Focus(w2)"
+    );
+}
+
+fn host_previous_windows() -> Vec<WindowFact> {
+    vec![hfact("w0", "n0", 0, true), hfact("w1", "n1", 100, false)]
+}
+
+/// Host-owned boot plus one staged observation: w0 focused on the
+/// native-echoed home view, w1 the sole eligible nonfocused member of
+/// the away view. Returns the engine with `(away, home)` logical ids.
+fn host_focus_previous_setup() -> (WorldEngine, String, String) {
+    let (mut engine, away) = host_boot();
+    let mut staged = host_native_report(2, host_previous_windows(), "n0", None, None);
+    staged.focused_global = "w0".to_owned();
+    staged.foreground_known = true;
+    let boot = accepted(&mut engine, &staged);
+    let home = boot
+        .workspaces
+        .iter()
+        .find(|row| row.native_binding.as_deref() == Some("n0"))
+        .expect("n0-backed home workspace")
+        .id
+        .clone();
+    (engine, away, home)
+}
+
+#[test]
+fn same_batch_select_then_previous_to_focused_home_leaves_no_stale_focus_request() {
+    let (mut engine, away, home) = host_focus_previous_setup();
+    let mut staged = host_native_report(3, host_previous_windows(), "n0", None, None);
+    staged.focused_global = "w0".to_owned();
+    staged.foreground_known = true;
+    let queued = [
+        (
+            3,
+            WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(away.clone()),
+            },
+        ),
+        (
+            4,
+            WorldCommand::SelectPrevious {
+                output: Some(OutputId("out-a".to_owned())),
+            },
+        ),
+    ];
+    let (outcome, settlements) = engine.handle_report(&staged, &queued);
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("batch must accept, got {other:?}"),
+    };
+    assert_eq!(
+        settlements.len(),
+        2,
+        "both commands settle: {settlements:?}"
+    );
+    assert!(
+        settlements.iter().all(|settlement| !matches!(
+            settlement.result,
+            Some(crate::world_report::CommandResult::Rejected { .. })
+        )),
+        "neither select rejects: {settlements:?}"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(home.as_str()),
+        "previous lands back on the focused home view"
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "the unissued Focus(w1) from the superseded in-batch select must not publish"
+    );
+}
+
+#[test]
+fn cross_report_select_then_previous_to_focused_home_leaves_no_stale_focus_request() {
+    let (mut engine, away, home) = host_focus_previous_setup();
+    let granted = host_select_windows(&mut engine, 3, &away, host_previous_windows(), "n0", "w0");
+    assert_eq!(
+        granted
+            .focus_request
+            .as_ref()
+            .expect("selecting away mints focus")
+            .target
+            .0,
+        "w1",
+        "precondition: the first selection really publishes Focus(w1)"
+    );
+    let mut staged = host_native_report(
+        4,
+        host_previous_windows(),
+        "n0",
+        Some(4),
+        Some(WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        }),
+    );
+    staged.focused_global = "w0".to_owned();
+    staged.foreground_known = true;
+    let reply = accepted(&mut engine, &staged);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(home.as_str()),
+        "previous lands back on the focused home view"
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "previous to the already-focused home window leaves no stale Focus(w1)"
+    );
+}
+
 #[test]
 fn selection_two_outputs_retain_independent_bindings() {
     // Per-output-local mode (the default): one explicit selection per
