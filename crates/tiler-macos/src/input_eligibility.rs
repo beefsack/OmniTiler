@@ -14,16 +14,20 @@
 //!   cache.
 //! - The input owner triages each consumed hit owner-side from one
 //!   [`AdmissionCache`]. A fresh cached grant is reused (bounded by
-//!   [`STALE_AFTER`]); a scoped owned KeyDown received with no cached grant
-//!   or a stale one re-attests once at receipt from cheap live reads
-//!   OUTSIDE the callback (session verdict, Secure Input, NSWorkspace
-//!   frontmost identity, SLPS front, exact scope, and a plain store read of
-//!   typed topology). There is no idle attest cadence, and unrelated or
-//!   key-up edges read nothing. A denied hit drops with a static token and
-//!   no effects. Each scoped owned KeyDown is also re-bound to the grant at
-//!   receipt: the live SLPS front PID must still equal the NSWorkspace PID
-//!   the grant checked (no second NSWorkspace read, no AX), and a
-//!   grant-left topology invalidation denies immediately.
+//!   [`STALE_AFTER`]) only while the receipt snapshot still names that
+//!   same front subject; a scoped owned KeyDown received with no cached
+//!   grant, a stale one, or a different current front re-attests once at
+//!   receipt from cheap live reads OUTSIDE the callback (session verdict,
+//!   Secure Input, NSWorkspace frontmost identity, SLPS front, exact
+//!   scope, and a plain store read of typed topology). There is no idle
+//!   attest cadence, and unrelated or key-up edges read nothing. A denied
+//!   hit drops with a static token and no effects. Each scoped owned
+//!   KeyDown is also re-bound to the grant at receipt: the live SLPS
+//!   front PID must still equal the NSWorkspace PID the grant checked
+//!   (no second NSWorkspace read, no AX), and a grant-left topology
+//!   invalidation denies immediately. A different agreeing front instead
+//!   re-attests from that same snapshot and publishes as the new grant;
+//!   a failed changed-front proof revokes the old grant.
 //! - After a global-release interval only, the owner drops its old guard
 //!   and installs a fresh guard on return to held interception
 //!   to avoid a disabled sticky cycle. Scoped denial never releases the
@@ -323,13 +327,26 @@ pub fn receipt_gate(s: &AttestSnapshot) -> Option<&'static str> {
 }
 
 /// Owner receipt admission over ONE already-gathered snapshot (no OS read
-/// here): reuse a fresh cached grant, otherwise attest directly from this
-/// snapshot and re-bind it, then require the grant to still agree with the
-/// SAME snapshot's live SLPS front and typed topology. Callers gate with
-/// [`receipt_gate`] FIRST so a global-release transition can never forward
-/// a previously valid grant, and gather the snapshot once so a stale
-/// re-attest never repeats the session/Secure Input/frontmost reads. The
-/// unrestricted fixture gate keeps its exemption and never attests.
+/// here): reuse a fresh cached grant only while this snapshot still names
+/// that same front subject, otherwise attest directly from this snapshot,
+/// publish its verdict, and re-bind it. A different front whose
+/// NSWorkspace and SLPS identities agree and whose full snapshot passes
+/// [`attest_verdict`] therefore publishes and binds as the new subject
+/// inside the same fresh window; a changed front that fails that proof
+/// publishes the refusal and revokes the old grant instead of reusing it.
+/// Both disagreement orientations refuse: NSWorkspace still naming the
+/// grant while SLPS moved keeps its receipt-bind refusal, and
+/// NSWorkspace moving (or becoming unreadable) while SLPS still names
+/// the grant re-attests and refuses instead of admitting on SLPS alone.
+/// For the same front, the exact SLPS/topology bind below keeps its
+/// established receipt reasons (including
+/// [`AdmissionRefusal::ReceiptForegroundChanged`] when only SLPS moved).
+/// Callers gate with
+/// [`receipt_gate`] FIRST so a global-release transition can never
+/// forward a previously valid grant, and gather the snapshot once so a
+/// stale re-attest never repeats the session/Secure Input/frontmost
+/// reads. The unrestricted fixture gate keeps its exemption and never
+/// attests.
 pub fn receipt_admission_from_snapshot(
     cache: &AdmissionCache,
     snapshot: &AttestSnapshot,
@@ -338,10 +355,19 @@ pub fn receipt_admission_from_snapshot(
         cache.verdict()?;
         return Ok(());
     }
-    if cache.verdict().is_err() {
-        // Absent, stale, or previously refused: publish the snapshot's
-        // verdict (same foreground read as the bind below), never a second
-        // OS read.
+    let cached = cache.verdict();
+    let granted_pid = cache.owner_pid();
+    let same_front = granted_pid > 1
+        && snapshot.frontmost_pid == Some(granted_pid)
+        && snapshot.frontmost_bundle_known;
+    if cached.is_err() || (granted_pid > 1 && !same_front) {
+        // Absent, stale, or previously refused, or a valid cached PID
+        // no longer exactly named by this snapshot's NSWorkspace front
+        // (different PID, unreadable, or bundle unknown): publish this
+        // snapshot's full verdict (same foreground reads as the bind
+        // below, never a second OS read). Publishing a refusal revokes
+        // the old grant, so a failed fresh proof is never reused;
+        // publishing a grant installs the new subject.
         cache.publish(
             attest_verdict(snapshot),
             snapshot.frontmost_pid.unwrap_or(0),
@@ -871,6 +897,93 @@ mod tests {
             Err(AdmissionRefusal::OutOfScope),
             "the snapshot's refusal is the published grant"
         );
+    }
+
+    #[test]
+    fn changed_front_reattests_from_the_same_snapshot_without_inheriting_the_old_grant() {
+        // Eligible changed front: NSWorkspace and SLPS agree on a new
+        // in-scope subject while the 4242 grant is still fresh. The
+        // snapshot's full attest publishes the new subject instead of
+        // refusing it for differing from the old grant.
+        let cache = AdmissionCache::new_scoped();
+        cache.publish_at_ms(Ok(()), 4242, now_ms());
+        let mut changed = snapshot();
+        changed.frontmost_pid = Some(5151);
+        changed.slps_pid = Some(5151);
+        assert_eq!(
+            receipt_admission_from_snapshot(&cache, &changed),
+            Ok(()),
+            "agreeing eligible changed front admits on its own proof"
+        );
+        assert_eq!(
+            cache.owner_pid(),
+            5151,
+            "fresh proof publishes the new subject"
+        );
+        assert_eq!(cache.verdict(), Ok(()));
+        assert_eq!(
+            receipt_admission_from_snapshot(&cache, &changed),
+            Ok(()),
+            "the new front is the granted subject from here on"
+        );
+
+        // Denied changed fronts: each mutation is a change from the fresh
+        // 4242 grant, so each must refuse with its attest reason and the
+        // failed proof must revoke the old grant (never reused).
+        for (name, reason) in [
+            ("own-pid", AdmissionRefusal::OutOfScope),
+            ("scope-disallowed", AdmissionRefusal::OutOfScope),
+            ("front-unknown", AdmissionRefusal::FrontmostUnknown),
+            ("bundle-unknown", AdmissionRefusal::FrontmostUnknown),
+            (
+                "ws-changed-slps-old",
+                AdmissionRefusal::ForegroundDisagreement,
+            ),
+            (
+                "ws-changed-slps-third",
+                AdmissionRefusal::ForegroundDisagreement,
+            ),
+            (
+                "ws-changed-slps-none",
+                AdmissionRefusal::ForegroundDisagreement,
+            ),
+            (
+                "changed-topology-unknown",
+                AdmissionRefusal::TopologyUnknown,
+            ),
+            ("changed-secure-input", AdmissionRefusal::SecureInputActive),
+        ] {
+            let cache = AdmissionCache::new_scoped();
+            cache.publish_at_ms(Ok(()), 4242, now_ms());
+            let mut s = snapshot();
+            s.frontmost_pid = Some(5151);
+            s.slps_pid = Some(5151);
+            match name {
+                "own-pid" => s.own_pid = 5151,
+                "scope-disallowed" => s.scope_allowed = false,
+                "front-unknown" => {
+                    s.frontmost_pid = None;
+                    s.slps_pid = Some(4242);
+                }
+                "bundle-unknown" => s.frontmost_bundle_known = false,
+                "ws-changed-slps-old" => s.slps_pid = Some(4242),
+                "ws-changed-slps-third" => s.slps_pid = Some(9999),
+                "ws-changed-slps-none" => s.slps_pid = None,
+                "changed-topology-unknown" => s.topology_known = false,
+                "changed-secure-input" => s.secure_active = Some(true),
+                _ => unreachable!("changed-front denial case"),
+            }
+            assert_eq!(
+                receipt_admission_from_snapshot(&cache, &s),
+                Err(reason),
+                "{name} refuses on the current snapshot"
+            );
+            assert_eq!(
+                cache.verdict(),
+                Err(reason),
+                "{name}: failed fresh proof revokes the old grant"
+            );
+        }
     }
 
     #[test]
