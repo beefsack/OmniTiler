@@ -368,6 +368,7 @@ where
             legs,
             op: None,
             t_base: std::time::Instant::now(),
+            composite: None,
         };
         match poster.post_targeted_27(&job, topo, latch, cancel) {
             Ok(()) => return Ok(()),

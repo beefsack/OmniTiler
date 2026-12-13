@@ -36,7 +36,6 @@ pub mod classifier;
 pub mod cli;
 #[cfg(test)]
 mod cli_tests;
-#[cfg(any(target_os = "macos", test))]
 mod composite_readback;
 pub mod config;
 mod controller_notifications;

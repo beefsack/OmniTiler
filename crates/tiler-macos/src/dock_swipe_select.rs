@@ -41,7 +41,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use crate::composite_readback::presentation_for_pid;
+use crate::composite_readback::{AppendProvenance, CompositeCandidate, ProcessIdentity};
+#[cfg(any(target_os = "macos", test))]
+use crate::composite_readback::{
+    AxNamespace, CgPresentation, CompositeRefusal, composite_would_post,
+};
 use crate::ffi::{LatchWait, SpaceSelectLatch};
+use crate::mc_probe::{McSurface, TopologySnapshot};
 use crate::runtime_types::SelectPhysical;
 use crate::space_switch_edges::{GesturePairsOutcome, gesture_payload_allowed, swipe_plan};
 use crate::workspace_select::{DispatchError, SelectGates, SelectionBackend, SelectionSnapshot};
@@ -345,23 +353,256 @@ where
     }
 }
 
-/// Injectable pinned single-Space create leg: the exact pre-existing
-/// `mc_add_space_pinned` create plus exact-append proof. Production
+/// One fresh composite sample set: the all-row SLS topology (when the
+/// pinned display join still verifies), the WindowManager AX namespace
+/// observation, the complete global CG presentation observation, and the
+/// age in milliseconds of the oldest read at the decision boundary.
+#[derive(Debug, Clone)]
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct CompositeSample {
+    pub topology: Option<TopologySnapshot>,
+    pub ax: AxNamespace,
+    pub cg: CgPresentation,
+    pub age_ms: u64,
+}
+
+/// Evaluate one composite sample set against the append candidate.
+/// An unreadable topology is drift (the tail check cannot run), never
+/// absence.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn evaluate_composite_sample(
+    os_major: Option<u32>,
+    candidate: &CompositeCandidate,
+    sample: &CompositeSample,
+) -> Result<(), CompositeRefusal> {
+    match &sample.topology {
+        Some(topology) => composite_would_post(
+            os_major,
+            candidate,
+            &sample.ax,
+            &sample.cg,
+            topology,
+            0,
+            sample.age_ms,
+        ),
+        None => Err(CompositeRefusal::TopologyDrift),
+    }
+}
+
+/// Park seam result for the composite boundary loop: the sleep advanced
+/// (latch generation moved or the slice elapsed), timed out, or the
+/// latch cancellation woke it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
+pub(crate) enum CompositePark {
+    Continue,
+    Cancelled,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn composite_cancelled_threw() -> DispatchError {
+    DispatchError::threw(
+        "trailing post-create select unproven: cancelled while awaiting Mission Control exit (CompositeReadback); created Space retained with proof; no gesture dispatched",
+    )
+}
+
+/// The one composite sampling loop, at the final zero-post boundary: one
+/// absolute deadline (`wait_ms` from the first clock read) generates
+/// bounded samples until a candidate sample accepts and the guarded
+/// final checks — re-run fresh inside the loop, just before a final
+/// sample — plus that final sample and both cancellation flags all
+/// prove together before acceptance. Cancellation and deadline are
+/// re-checked after every sample, before any accept. Composite
+/// refusals keep sampling to the deadline and fail closed as a typed
+/// `Threw` (outer `Err`); guarded-check failures return their refusal
+/// string immediately (`Ok(Err(reason))`, zero posts, ordinary
+/// refusal). Clock, park, sample, and guarded seams are injectable so
+/// refusal/deadline behavior is deterministic in tests; production
+/// parks on the settle latch and reads the live sets. Sampling runs
+/// only inside this live append wait; no other route polls.
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)] // Native reads, clock, park, and guarded boundary are independent seams.
+pub(crate) fn await_composite_boundary<F, G, C, P>(
+    candidate: &CompositeCandidate,
+    os_major: Option<u32>,
+    cancel: &AtomicBool,
+    latch: &SpaceSelectLatch,
+    wait_ms: u64,
+    sample_interval: Duration,
+    mut sample: F,
+    mut guarded: G,
+    mut clock_ms: C,
+    mut park: P,
+) -> Result<Result<(), String>, DispatchError>
+where
+    F: FnMut() -> CompositeSample,
+    G: FnMut() -> Result<(), String>,
+    C: FnMut() -> u64,
+    P: FnMut(Duration) -> CompositePark,
+{
+    let start_ms = clock_ms();
+    let deadline_ms = start_ms.saturating_add(wait_ms);
+    let interval_ms = u64::try_from(sample_interval.as_millis())
+        .unwrap_or(25)
+        .max(1);
+    let cancelled = || cancel.load(Ordering::SeqCst) || latch.cancelled();
+    let mut last = CompositeRefusal::CgIncomplete;
+    loop {
+        if cancelled() {
+            return Err(composite_cancelled_threw());
+        }
+        if clock_ms() >= deadline_ms {
+            break;
+        }
+        match evaluate_composite_sample(os_major, candidate, &sample()) {
+            Err(reason) => last = reason,
+            Ok(()) => {
+                if cancelled() {
+                    return Err(composite_cancelled_threw());
+                }
+                if clock_ms() >= deadline_ms {
+                    break;
+                }
+                let guarded_result = guarded();
+                if cancelled() {
+                    return Err(composite_cancelled_threw());
+                }
+                if let Err(reason) = guarded_result {
+                    return Ok(Err(reason));
+                }
+                if clock_ms() >= deadline_ms {
+                    break;
+                }
+                let verdict = evaluate_composite_sample(os_major, candidate, &sample());
+                if cancelled() {
+                    return Err(composite_cancelled_threw());
+                }
+                match verdict {
+                    Ok(()) if clock_ms() < deadline_ms => return Ok(Ok(())),
+                    Ok(()) => last = CompositeRefusal::StaleProof,
+                    Err(reason) => last = reason,
+                }
+            }
+        }
+        let remaining_ms = deadline_ms.saturating_sub(clock_ms());
+        if remaining_ms == 0 {
+            break;
+        }
+        if park(Duration::from_millis(remaining_ms.min(interval_ms))) == CompositePark::Cancelled {
+            return Err(composite_cancelled_threw());
+        }
+    }
+    if cancelled() {
+        return Err(composite_cancelled_threw());
+    }
+    Err(DispatchError::threw(format!(
+        "trailing post-create select unproven: Mission Control exit (CompositeReadback) unproven within {}ms (last refusal: {}); created Space retained with proof; no gesture dispatched",
+        wait_ms,
+        last.reason()
+    )))
+}
+
+/// One production composite sample set on the calling (owner) thread:
+/// SLS topology first (the oldest read; its age bounds the set), joined
+/// against the pinned `(cgid, UUID)`; then a fresh WindowManager AX
+/// namespace traversal and the complete CG inventory, joined by one
+/// libproc identity-continuity post-check.
+#[cfg(target_os = "macos")]
+pub(crate) fn production_composite_sample(
+    display: usize,
+    pinned_cgid: u32,
+    pinned_uuid: &str,
+    identity: ProcessIdentity,
+) -> CompositeSample {
+    #[cfg(target_os = "macos")]
+    {
+        let started = Instant::now();
+        let topology = crate::mc_lifecycle::live::fresh_snapshot()
+            .ok()
+            .filter(|snapshot| {
+                crate::mc_lifecycle::display_cgid_of_pinned(
+                    snapshot,
+                    display,
+                    pinned_cgid,
+                    pinned_uuid,
+                )
+                .is_ok()
+            });
+        let ax =
+            crate::mc_lifecycle::live::windowmanager_ax_namespace_traverse(identity, pinned_cgid);
+        let cg_list = crate::ffi::cg_window_list_complete();
+        let (ax, cg) = if !crate::mc_lifecycle::live::windowmanager_identity_continues(identity) {
+            (AxNamespace::Unreadable, CgPresentation::Incomplete)
+        } else {
+            let cg = match cg_list {
+                Ok(list) if list.skipped == 0 => {
+                    presentation_for_pid(identity, list.windows.iter().map(|w| (w.pid, w.layer)))
+                }
+                _ => CgPresentation::Incomplete,
+            };
+            (ax, cg)
+        };
+        CompositeSample {
+            topology,
+            ax,
+            cg,
+            age_ms: u64::try_from(started.elapsed().as_nanos().div_ceil(1_000_000))
+                .unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// Route decision for one pinned create, made by the backend before the
+/// leg and carried by the leg's pre-press hook: `hooked` (macOS ≥27)
+/// classifies the exact control's actual owner at the press; the legacy
+/// path runs unhooked. `expected_wm` is the libproc-acquired
+/// WindowManager identity when acquisition succeeded (a WindowManager
+/// control must authenticate against it; never a Dock substitute).
+/// `dock_armed` records whether the Dock exit watch armed before the
+/// open — a Dock-owned press requires it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CreateRoute {
+    pub hooked: bool,
+    pub expected_wm: Option<ProcessIdentity>,
+    pub dock_armed: bool,
+}
+
+/// Injectable pinned single-Space create leg: the one pre-existing
+/// pinned create implementation (hooked or plain). Production
 /// ([`LiveMcCreateEffect`]) runs the live leg; tests script the outcome
 /// and never open Mission Control.
 pub(crate) trait McCreateEffect {
+    /// Libproc-only WindowManager identity acquisition: the exact
+    /// system executable plus kernel start time for the current
+    /// WindowManager owner. `None` means no identity could be acquired;
+    /// the hooked leg then authenticates the control's own PID in
+    /// place. Production never reads the running-application table or
+    /// an AppKit display snapshot here.
+    fn composite_identity(&mut self) -> Option<ProcessIdentity> {
+        None
+    }
     /// Run the pinned create on `display` (joined by the exact
-    /// `(cgid, managed UUID)` identity) inside `budget`. `Ok` carries the
-    /// verified exact append (OS accepted, close shortfall folded as
-    /// accepted); `Err(refused)` appends nothing (pre-effect refusal);
-    /// `Err(threw)` ran at or after the touch with an unknown effect.
+    /// `(cgid, managed UUID)` identity) inside `budget` under `route`.
+    /// `Ok` carries the press outcome and, on the hooked route, the
+    /// actual owner classified at the exact press; `Err(refused)`
+    /// appends nothing (pre-effect refusal); `Err(threw)` ran at or
+    /// after the touch with an unknown effect.
     fn create_append(
         &mut self,
         display: usize,
         cgid: u32,
         uuid: &str,
+        route: CreateRoute,
         budget: &mut crate::mc_probe::ActionBudget,
-    ) -> Result<(), DispatchError>;
+    ) -> Result<CreateOutcome, DispatchError>;
+}
+
+/// Pinned-create outcome: the actual owner classified at the exact press
+/// on the hooked route; `None` on the legacy route (the armed Dock
+/// watch owns the proof there).
+#[derive(Debug, Clone)]
+pub(crate) struct CreateOutcome {
+    pub owner: Option<crate::mc_lifecycle::PinnedActualOwner>,
 }
 
 /// Production pinned create: the pre-existing create leg (fresh SLS join,
@@ -370,20 +611,40 @@ pub(crate) trait McCreateEffect {
 pub(crate) struct LiveMcCreateEffect;
 
 impl McCreateEffect for LiveMcCreateEffect {
+    fn composite_identity(&mut self) -> Option<ProcessIdentity> {
+        crate::mc_lifecycle::live::windowmanager_identity_libproc().ok()
+    }
+
     fn create_append(
         &mut self,
         display: usize,
         cgid: u32,
         uuid: &str,
+        route: CreateRoute,
         budget: &mut crate::mc_probe::ActionBudget,
-    ) -> Result<(), DispatchError> {
+    ) -> Result<CreateOutcome, DispatchError> {
+        if route.hooked {
+            let (outcome, owner) = crate::mc_lifecycle::live::mc_add_space_pinned_wm_bound(
+                display,
+                cgid,
+                uuid,
+                route.expected_wm,
+                route.dock_armed,
+                budget,
+            )
+            .map_err(DispatchError::from_mc)?;
+            if let Some(e) = outcome.close_error {
+                eprintln!("tiler-macos select pinned create close shortfall accepted ({e})");
+            }
+            return Ok(CreateOutcome { owner });
+        }
         let outcome =
             crate::mc_lifecycle::live::mc_add_space_pinned(display, cgid, uuid, budget, false)
                 .map_err(DispatchError::from_mc)?;
         if let Some(e) = outcome.close_error {
             eprintln!("tiler-macos select pinned create close shortfall accepted ({e})");
         }
-        Ok(())
+        Ok(CreateOutcome { owner: None })
     }
 }
 
@@ -493,48 +754,104 @@ impl SwipePoster for LiveSwipePoster {
             if cancel.load(Ordering::SeqCst) || latch.cancelled() {
                 return Err(refuse("Dock swipe cancelled before dispatch".to_owned()));
             }
-            if row.current == target {
+            if row.current == target && job.composite.is_none() {
                 return Ok(());
             }
             let (sign, steps) = swipe_plan(&row.full_order, row.current, target).map_err(refuse)?;
-            let plan = crate::space_switch_candidate_27::prepare_gesture_27(sign, steps)
-                .map_err(refuse)?;
-            let bounds = objc2_core_graphics::CGDisplayBounds(cgid);
-            if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
-                return Err(refuse(
-                    "Dock swipe target has no positive display bounds".to_owned(),
+            let prepare = || {
+                let bounds = objc2_core_graphics::CGDisplayBounds(cgid);
+                if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+                    return Err("Dock swipe target has no positive display bounds".to_owned());
+                }
+                let plan = crate::space_switch_candidate_27::prepare_gesture_27(sign, steps)?;
+                plan.locate(objc2_core_foundation::CGPoint::new(
+                    bounds.origin.x + bounds.size.width / 2.0,
+                    bounds.origin.y + bounds.size.height / 2.0,
                 ));
-            }
-            plan.locate(objc2_core_foundation::CGPoint::new(
-                bounds.origin.x + bounds.size.width / 2.0,
-                bounds.origin.y + bounds.size.height / 2.0,
-            ));
+                Ok((plan, bounds))
+            };
             let cancelled = || cancel.load(Ordering::SeqCst) || latch.cancelled();
             let mut observed = latch.generation();
-            let posted = plan
-                .post_after(|| {
-                    if cancelled() {
-                        return Err("Dock swipe cancelled before dispatch".to_owned());
-                    }
-                    if crate::ffi::cg_display_uuid(cgid).as_deref() != Some(uuid)
-                        || objc2_core_graphics::CGDisplayBounds(cgid) != bounds
-                        || !mc_closed_verified().map_err(|err| err.to_string())?
-                    {
-                        return Err(
-                            "Dock swipe target or Mission Control changed before dispatch"
-                                .to_owned(),
-                        );
-                    }
-                    let fresh = fresh_snapshot().map_err(|err| err.to_string())?;
-                    validate_goto_effect(&pre, &fresh, index, before.current)
-                        .map_err(|err| err.to_string())?;
-                    crate::space_synthetic_gate::require_swipe_target(index, Some(uuid))?;
-                    if cancelled() {
-                        return Err("Dock swipe cancelled before dispatch".to_owned());
-                    }
-                    Ok(())
-                })
+            let boundary = |bounds| {
+                if cancelled() {
+                    return Err("Dock swipe cancelled before dispatch".to_owned());
+                }
+                // A WindowManager append proves MC closure with the
+                // final composite sample instead of this Dock-route check.
+                if crate::ffi::cg_display_uuid(cgid).as_deref() != Some(uuid)
+                    || objc2_core_graphics::CGDisplayBounds(cgid) != bounds
+                    || (job.composite.is_none()
+                        && !mc_closed_verified().map_err(|err| err.to_string())?)
+                {
+                    return Err(
+                        "Dock swipe target or Mission Control changed before dispatch".to_owned(),
+                    );
+                }
+                let fresh = fresh_snapshot().map_err(|err| err.to_string())?;
+                validate_goto_effect(&pre, &fresh, index, before.current)
+                    .map_err(|err| err.to_string())?;
+                crate::space_synthetic_gate::require_swipe_target(index, Some(uuid))?;
+                if cancelled() {
+                    return Err("Dock swipe cancelled before dispatch".to_owned());
+                }
+                Ok(())
+            };
+            let posted = if let Some(candidate) = job.composite {
+                use crate::space_switch_candidate_27::PreparedGesture27;
+                let started = Instant::now();
+                let deadline = started + Duration::from_millis(MC_EXIT_WAIT_MS);
+                let mut generation = latch.generation();
+                let mut prepared = None;
+                await_composite_boundary(
+                    candidate,
+                    crate::ffi::macos_major(),
+                    cancel,
+                    latch,
+                    MC_EXIT_WAIT_MS,
+                    Duration::from_millis(crate::composite_readback::COMPOSITE_SAMPLE_INTERVAL_MS),
+                    || {
+                        production_composite_sample(
+                            index,
+                            cgid,
+                            uuid,
+                            candidate.provenance.identity,
+                        )
+                    },
+                    || {
+                        crate::select_main_context::until(deadline, || {
+                            let (plan, bounds) = prepare()?;
+                            boundary(bounds)?;
+                            fresh_gate_fence(&mut LiveGateReads, cancel, latch, "composite select")
+                                .map_err(|e| e.reason)?;
+                            PreparedGesture27::recheck_post_gates()?;
+                            prepared = Some(plan);
+                            Ok(())
+                        })
+                    },
+                    || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    |slice| match latch.wait(generation, slice) {
+                        LatchWait::Advanced(next) => {
+                            generation = next;
+                            CompositePark::Continue
+                        }
+                        LatchWait::TimedOut => CompositePark::Continue,
+                        LatchWait::Cancelled => CompositePark::Cancelled,
+                    },
+                )?
                 .map_err(refuse)?;
+                // The full final sample and cancellation check authorize
+                // this first post. Do not log or marshal anything between.
+                let posted = prepared
+                    .expect("fresh composite guard prepared the plan")
+                    .post_prechecked();
+                eprintln!(
+                    "tiler-macos select route=composite-readback phase=accepted op={op} target={target} events={posted}"
+                );
+                posted
+            } else {
+                let (plan, bounds) = prepare().map_err(refuse)?;
+                plan.post_after(|| boundary(bounds)).map_err(refuse)?
+            };
             eprintln!(
                 "tiler-macos select route=dock-swipe-27 phase=posted op={op} source={} target={} events={posted}",
                 row.current, target
@@ -1318,12 +1635,35 @@ pub struct TargetedSwipeJob<'a> {
     pub legs: &'a PinnedLegs,
     pub op: Option<&'a str>,
     pub t_base: Instant,
+    /// Post-append WindowManager binding when this select owes the
+    /// composite exit proof; `None` on every ordinary select. The live
+    /// poster re-checks it fresh as the final authorization immediately
+    /// before posting.
+    pub composite: Option<&'a CompositeCandidate>,
 }
 
 /// Owner-side select backend: fresh SLS proof plus pinned display join
 /// plus pinned MC create plus Dock-swipe select — all on the owner thread,
 /// zero AppKit touch. Generic over the topology/poster seams so tests
 /// script every leg; [`LiveOwnerSelectBackend`] is the production shape.
+/// Pending post-append exit proof after a create on this backend: the
+/// single exit state the next select consumes. `Dock` — the armed Dock
+/// watch (or an unhooked legacy create under an armed watch) proves the
+/// exit. `Composite` — a WindowManager-owned press carrying its
+/// authenticated identity and the pre-open topology; the select builds
+/// the candidate from its caller-proven target SID and the boundary
+/// loop proves exit at the post. `Unproven` — a hooked create left
+/// neither (no armed watch, no WindowManager binding): fail closed.
+enum PendingExit {
+    None,
+    Dock,
+    Composite {
+        identity: ProcessIdentity,
+        original: crate::mc_probe::TopologySnapshot,
+    },
+    Unproven,
+}
+
 pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     legs: PinnedLegs,
     latch: Arc<SpaceSelectLatch>,
@@ -1336,7 +1676,9 @@ pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     gate_reads: Box<dyn GateReads>,
     creator: Box<dyn McCreateEffect>,
     exit_gate: Box<dyn McExitGate>,
-    exit_armed: bool,
+    /// The one pending post-append exit state (see [`PendingExit`]):
+    /// what the next select owes as its exit proof after a create.
+    pending_exit: PendingExit,
     topo: T,
     poster: P,
     op: Option<String>,
@@ -1400,7 +1742,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             gate_reads: args.gate_reads,
             creator: args.creator,
             exit_gate: args.exit_gate,
-            exit_armed: false,
+            pending_exit: PendingExit::None,
             topo: args.topo,
             poster: args.poster,
             op: args.op,
@@ -1603,6 +1945,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
         &mut self,
         before: &SelectionSnapshot,
         sid: u64,
+        composite: Option<&CompositeCandidate>,
     ) -> Result<(), DispatchError> {
         let job = TargetedSwipeJob {
             before,
@@ -1610,6 +1953,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             legs: &self.legs,
             op: self.op.as_deref(),
             t_base: self.t_base,
+            composite,
         };
         match self
             .poster
@@ -2110,32 +2454,85 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         {
             return Err(DispatchError::refused("pre-create topology drift"));
         }
+        // Route decision before any arm: on macOS >=27 the create leg runs
+        // hooked and classifies the exact control's actual owner at the
+        // press; everywhere else the legacy unhooked path runs unchanged
+        // (pre-27 behavior byte-identical). Identity acquisition is
+        // libproc-only (exact system executable + kernel start time) — no
+        // running-application table read, no AppKit display snapshot.
+        let hooked = self
+            .os_major
+            .is_some_and(|major| major >= crate::composite_readback::COMPOSITE_MIN_MACOS_MAJOR);
+        let expected_wm = if hooked {
+            self.creator.composite_identity()
+        } else {
+            None
+        };
         // Arm the Dock exit watch BEFORE the create leg opens Mission
         // Control: an exit delivered mid-leg (even before the leg's close
-        // returns) is retained in the latch generation, never lost. Arm
-        // failure refuses pre-effect — nothing appended, nothing to adopt.
-        self.exit_gate
-            .arm()
-            .map_err(|e| DispatchError::refused(format!("trailing create refused: {e}")))?;
-        // The job's existing settle-latch cancellation (lane cancel,
-        // shutdown, stop) must poke the exit wait immediately: share the
-        // armed watch's wake through that latch before the select can park.
-        self.exit_gate.attach_cancel_wake(&self.latch);
-        self.exit_armed = true;
+        // returns) is retained in the latch generation, never lost. On the
+        // legacy path an arm failure refuses pre-effect — nothing appended,
+        // nothing to adopt. On the hooked ≥27 path the arm error is
+        // retained, not fatal: a WindowManager-owned press proves exit by
+        // the composite readback instead, while a Dock-owned press refuses
+        // in the leg unless this arm succeeded — so no Dock-owned append
+        // lands without its armed watch either way.
+        let dock_armed = match self.exit_gate.arm() {
+            Ok(()) => {
+                // The job's settle-latch cancellation (lane cancel,
+                // shutdown, stop) must poke an armed exit wait immediately:
+                // share the watch's wake through that latch before the
+                // select can park.
+                self.exit_gate.attach_cancel_wake(&self.latch);
+                true
+            }
+            Err(e) if !hooked => {
+                return Err(DispatchError::refused(format!(
+                    "trailing create refused: {e}"
+                )));
+            }
+            Err(_) => false,
+        };
         let append = self.creator.create_append(
             self.legs.display_index,
             self.legs.pinned_cgid,
             &self.legs.pinned_uuid,
+            CreateRoute {
+                hooked,
+                expected_wm,
+                dock_armed,
+            },
             &mut self.budget,
         );
-        if append.is_err() {
-            // Armed but never awaited (no select follows a failed
-            // create): tear the watch down promptly; the backend `Drop`
-            // is only the backstop.
-            self.exit_armed = false;
-            self.exit_gate.disarm();
+        match append {
+            Err(e) => {
+                // Armed but never awaited (no select follows a failed
+                // create): tear the watch down promptly; the backend `Drop`
+                // is only the backstop.
+                self.pending_exit = PendingExit::None;
+                self.exit_gate.disarm();
+                Err(e)
+            }
+            Ok(outcome) => {
+                // The legacy path always rides the armed Dock watch. The
+                // hooked path routes by the actual owner classified at the
+                // press. An unclassified hooked outcome proves neither
+                // route, even when the Dock observer was armed.
+                self.pending_exit = if !hooked {
+                    PendingExit::Dock
+                } else {
+                    match outcome.owner {
+                        Some(crate::mc_lifecycle::PinnedActualOwner::WindowManager {
+                            identity,
+                            original,
+                        }) => PendingExit::Composite { identity, original },
+                        Some(crate::mc_lifecycle::PinnedActualOwner::Dock) => PendingExit::Dock,
+                        None => PendingExit::Unproven,
+                    }
+                };
+                Ok(())
+            }
         }
-        append
     }
 
     fn select(&mut self, before: &SelectionSnapshot, sid: u64) -> Result<(), DispatchError> {
@@ -2151,18 +2548,46 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
             )));
         }
         // Post-create gate: the trailing append left Mission Control
-        // open, and the gesture is a no-op while Dock still reports it
-        // active (`space_manager_focus_space` refuses under
-        // `mission_control_is_active`, which clears only on Dock
-        // `AXExposeExit` — never on the AX-group read the close poll
-        // uses). Wait for the actual exit before any post; failure keeps
-        // the already-captured append proof (ownership stays adoptable)
+        // open, and the gesture is a no-op while the exit is unproven.
+        // Wait for the actual exit before any post; failure keeps the
+        // already-captured append proof (ownership stays adoptable)
         // while dispatching nothing. Normal existing selects never armed
-        // the watch and pay no wait here.
-        let post_append = self.exit_armed;
+        // the watch and pay no wait here. Exactly one proof owns the
+        // wait, by the pending state: the armed Dock watch, or — for a
+        // WindowManager-owned press — the composite candidate built
+        // here from the caller-proven target SID, proven by
+        // [`await_composite_boundary`] at the final zero-post boundary
+        // inside the augmented poster. The unused armed watch is torn
+        // down on the composite route; no second proof is awaited.
+        let pending = std::mem::replace(&mut self.pending_exit, PendingExit::None);
+        let post_append = !matches!(pending, PendingExit::None);
+        let mut composite_candidate: Option<CompositeCandidate> = None;
         if post_append {
-            self.exit_armed = false;
-            self.exit_gate.await_exit(&self.cancel)?;
+            match pending {
+                PendingExit::Composite { identity, original } => {
+                    self.exit_gate.disarm();
+                    composite_candidate = Some(CompositeCandidate {
+                        provenance: AppendProvenance {
+                            surface: McSurface::WindowManager,
+                            identity,
+                        },
+                        display: self.legs.display_index,
+                        source_sid: before.current,
+                        appended_sid: sid,
+                        original,
+                        first_sample_ms: 0,
+                    });
+                }
+                PendingExit::Dock => {
+                    self.exit_gate.await_exit(&self.cancel)?;
+                }
+                PendingExit::Unproven => {
+                    return Err(DispatchError::threw(
+                        "trailing post-create select unproven: Mission Control exit unproven (no WindowManager composite binding and no armed Dock exit watch); created Space retained with proof; no gesture dispatched",
+                    ));
+                }
+                PendingExit::None => {}
+            }
         }
         // Augmented macOS 27 exact-SID Dock swipe. Claim-shaped keyboard
         // selects keep their existing live-route gate; a post-append select
@@ -2177,8 +2602,33 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
             // Both cancellation signals and owner-fresh gates fence the
             // targeted poster: a cancelled or gate-closed request dispatches
             // nothing, and Secure Input cannot ride the augmented swipe.
-            self.fresh_effect_fence("targeted select")?;
-            match self.select_targeted_27(before, sid) {
+            if composite_candidate.is_none() {
+                self.fresh_effect_fence("targeted select")?;
+            }
+            match self.select_targeted_27(before, sid, composite_candidate.as_ref()) {
+                Err(err)
+                    if composite_candidate.is_some()
+                        && err.setter == tiler_core::world_report::FrameSetter::Refused =>
+                {
+                    eprintln!(
+                        "tiler-macos select route=composite-readback phase=refused target={sid} reason={}",
+                        err.reason
+                    );
+                    return Err(DispatchError::threw(format!(
+                        "trailing post-create select unproven: {}; created Space retained with proof; no gesture dispatched",
+                        err.reason
+                    )));
+                }
+                Err(err)
+                    if composite_candidate.is_some()
+                        && err.setter == tiler_core::world_report::FrameSetter::Threw =>
+                {
+                    eprintln!(
+                        "tiler-macos select route=composite-readback phase=refused target={sid} reason={}",
+                        err.reason
+                    );
+                    return Err(err);
+                }
                 Err(err)
                     if !post_append
                         && self.targeted_keyboard_select
@@ -2199,6 +2649,11 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
                 }
                 result => return result,
             }
+        }
+        if composite_candidate.is_some() {
+            return Err(DispatchError::threw(
+                "trailing post-create select unproven: targeted swipe is not qualified on this release; created Space retained with proof; no gesture dispatched",
+            ));
         }
         if self.legs.published_displays.len() > 1 {
             return self.select_pinned_mc(before, SelectPhysical::Desktop(sid));

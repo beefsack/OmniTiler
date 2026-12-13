@@ -1,14 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! D2 qualification-only composite readback predicate (pure).
+//! Composite Mission Control exit readback predicate (pure).
 //!
-//! This is the fixture-route fence candidate from the live-testing record:
-//! after a controller-owned trailing Desktop append, a would-be switch may
-//! be authorized only when the exact WindowManager AX namespace that owned
-//! the append action is freshly absent AND the global CG inventory shows
-//! no presentation window of the authenticated WindowManager PID. It is
-//! NOT the production Dock `AXExposeExit` fence and grants no capability:
-//! the fixture arm logs the would-post verdict and posts nothing.
+//! On the macOS 27+ WindowManager trailing route, a post may be authorized
+//! only when the exact owner AX namespace is freshly absent and the complete
+//! global CG inventory shows no presentation window of that identity.
+//! The qualification fixture evaluates the same predicate without posting.
 //!
 //! Every input is a freshly read observation, never a cached handle: AX
 //! handles from the append are invalid after close, so absence is proven
@@ -21,7 +18,9 @@
 //! error-as-empty is unrepresentable because absence variants require an
 //! authenticated PID and a readable namespace/inventory.
 
-use crate::mc_probe::{McSurface, TopologySnapshot, check_same_shape};
+#[cfg(any(target_os = "macos", test))]
+use crate::mc_probe::check_same_shape;
+use crate::mc_probe::{McSurface, TopologySnapshot};
 
 /// Minimum OS major for this fence (the WindowManager-owned shape).
 pub const COMPOSITE_MIN_MACOS_MAJOR: u32 = 27;
@@ -44,6 +43,7 @@ pub const COMPOSITE_SAMPLE_INTERVAL_MS: u64 = 25;
 /// (decision age, not inter-sample spacing). Past this bound the
 /// candidate refuses as stale and the live arm revalidates on a fresh
 /// sample immediately before deciding.
+#[cfg(any(target_os = "macos", test))]
 pub const COMPOSITE_FRESHNESS_MS: u64 = 25;
 
 /// Authenticated process identity for the fenced surface: a PID plus its
@@ -69,6 +69,7 @@ pub struct ProcessIdentity {
 /// never absence; `Unreadable` collapses every identity/AX failure and
 /// can never be read as empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub enum AxNamespace {
     Absent { identity: ProcessIdentity },
     Present { identity: ProcessIdentity },
@@ -76,6 +77,7 @@ pub enum AxNamespace {
     Unreadable,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl AxNamespace {
     /// Stable evidence token. macOS arm only.
     #[cfg(target_os = "macos")]
@@ -97,6 +99,7 @@ impl AxNamespace {
 /// read failed, truncated, or skipped unknown-owner rows, so absence is
 /// unprovable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub enum CgPresentation {
     Absent {
         identity: ProcessIdentity,
@@ -108,6 +111,7 @@ pub enum CgPresentation {
     Incomplete,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl CgPresentation {
     /// Stable evidence token. macOS arm only.
     #[cfg(target_os = "macos")]
@@ -130,6 +134,7 @@ impl CgPresentation {
 /// the queried identity onto the verdict; the caller fences its joined
 /// sample with a native continuity post-check.
 #[must_use]
+#[cfg(any(target_os = "macos", test))]
 pub fn presentation_for_pid(
     identity: ProcessIdentity,
     windows: impl IntoIterator<Item = (u32, i32)>,
@@ -179,6 +184,7 @@ pub struct CompositeCandidate {
 /// Every refusal of the composite fence. Variants are the evidence
 /// vocabulary; [`CompositeRefusal::reason`] is the stable token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub enum CompositeRefusal {
     OsTooOld,
     AppendNotWindowManager,
@@ -195,9 +201,9 @@ pub enum CompositeRefusal {
     TopologyDrift,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl CompositeRefusal {
-    /// Stable evidence token. macOS arm only.
-    #[cfg(target_os = "macos")]
+    /// Stable evidence token shared by product and qualification.
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
@@ -221,6 +227,7 @@ impl CompositeRefusal {
 /// exactly the original row plus `appended_sid` at the tail, the source
 /// is still the target row's current, and every other row (spaces and
 /// current) is unchanged.
+#[cfg(any(target_os = "macos", test))]
 pub fn check_tail_append(
     original: &TopologySnapshot,
     current: &TopologySnapshot,
@@ -283,12 +290,12 @@ pub fn check_tail_append(
     Ok(())
 }
 
-/// The composite would-post decision over one fresh sample set. `Ok`
-/// authorizes the (fixture-route, logged-only) would-be post; every
-/// refusal is named. `sample_ms` precedes the oldest observation and
+/// The composite decision over one fresh sample set. Every refusal is
+/// named. `sample_ms` precedes the oldest observation and
 /// `decision_ms` bounds its age at the would-be post, not just the age of
 /// the last observation. Callers must read fresh state again at the post
 /// boundary; this cannot detect a reopen after all observations.
+#[cfg(any(target_os = "macos", test))]
 pub fn composite_would_post(
     os_major: Option<u32>,
     candidate: &CompositeCandidate,

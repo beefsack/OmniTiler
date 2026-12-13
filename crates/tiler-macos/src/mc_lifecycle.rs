@@ -1595,10 +1595,27 @@ pub(crate) mod live {
         budget: &mut ActionBudget,
         cleanup: bool,
     ) -> Result<super::PressOutcome, McError> {
+        Ok(mc_add_space_pinned_impl(display, pinned_cgid, pinned_uuid, budget, cleanup, None)?.0)
+    }
+
+    /// The one pinned-add implementation: budgeted open, exact add press,
+    /// folded close. An optional pre-press hook runs immediately before
+    /// the press (after the pinned identity re-verifies) and refusal
+    /// blocks the press; the hook carries the actual-owner classification
+    /// for the composite variant. Returns the press outcome plus the
+    /// pre-open topology snapshot.
+    fn mc_add_space_pinned_impl(
+        display: usize,
+        pinned_cgid: u32,
+        pinned_uuid: &str,
+        budget: &mut ActionBudget,
+        cleanup: bool,
+        mut hook: Option<&mut dyn FnMut(&crate::ffi::AxElement) -> Result<(), McError>>,
+    ) -> Result<(super::PressOutcome, TopologySnapshot), McError> {
         action_gates()?;
         let snapshot = fresh_snapshot()?;
         let (cgid, _) = display_cgid_of_pinned(&snapshot, display, pinned_cgid, pinned_uuid)?;
-        run_mc_leg(
+        let outcome = run_mc_leg(
             "add-open",
             super::McDismissal::Manual,
             budget,
@@ -1613,9 +1630,169 @@ pub(crate) mod live {
                         "CG display ID changed during open (was {cgid}, now {cgid_fresh}); refusing stale dispatch"
                     )));
                 }
+                if let Some(hook) = hook.as_deref_mut() {
+                    hook(&add)?;
+                }
                 mc_add_pressed(&add, b, cleanup)
             },
-        )
+        )?;
+        Ok((outcome, snapshot))
+    }
+
+    /// Fresh libproc process table plus the current CG inventory's owner
+    /// PIDs, for the libproc-only WindowManager surface reads below. No
+    /// `running_apps` / NSWorkspace table read enters this journey: the
+    /// table is `proc_listallpids` + `proc_pidpath`, and an incomplete CG
+    /// inventory refuses instead of proving absence from a partial read.
+    fn wm_processes_and_window_pids()
+    -> Result<(ProcessIdentityTable, std::collections::BTreeSet<u32>), McError> {
+        let processes = trace_process_executables()?;
+        let windows = crate::ffi::cg_window_list_complete()
+            .map_err(|e| McError::Unsupported(format!("CG window list unreadable: {e}")))?;
+        if windows.skipped != 0 {
+            return Err(McError::Unsupported(
+                "CG window inventory incomplete; WindowManager absence unprovable".to_owned(),
+            ));
+        }
+        Ok((processes, windows.windows.iter().map(|w| w.pid).collect()))
+    }
+
+    /// Authenticated WindowManager identity acquired libproc-only: the
+    /// exact system executable from a fresh libproc process table
+    /// (multi-session ambiguity resolved only by a unique CG window
+    /// owner, never guessed), PID-reuse fenced by the kernel start time,
+    /// with the single-PID executable path and start time re-read before
+    /// returning. No NSWorkspace running-application table read, so this
+    /// is safe on the select-owner thread.
+    pub(crate) fn windowmanager_identity_libproc()
+    -> Result<crate::composite_readback::ProcessIdentity, McError> {
+        let (processes, window_pids) = wm_processes_and_window_pids()?;
+        let pid = exact_surface_pid_os(&processes, McSurface::WindowManager, &window_pids)?
+            .ok_or_else(|| McError::Ownership("WindowManager identity unavailable".to_owned()))?;
+        if crate::ffi::process_executable_path(pid).as_deref()
+            != Some(surface_executable(McSurface::WindowManager))
+        {
+            return Err(McError::Ownership(
+                "WindowManager executable identity unavailable".to_owned(),
+            ));
+        }
+        let (start_sec, start_usec) = crate::ffi::process_start_time(pid).ok_or_else(|| {
+            McError::Ownership("WindowManager process start time unreadable".to_owned())
+        })?;
+        let identity = crate::composite_readback::ProcessIdentity {
+            pid,
+            start_sec,
+            start_usec,
+        };
+        if !windowmanager_identity_continues(identity) {
+            return Err(McError::Ownership(
+                "WindowManager identity changed during acquisition".to_owned(),
+            ));
+        }
+        Ok(identity)
+    }
+
+    /// Composite pinned add: the one pinned implementation with a
+    /// pre-press hook classifying the exact `mc.spaces.add` control's
+    /// actual owner by its own PID and exact executable. A WindowManager
+    /// control must authenticate against the caller's libproc-acquired
+    /// identity when one was acquired (replaced, unreadable, or
+    /// disguised identities refuse the press — never a Dock substitute);
+    /// with no acquired identity, the control's own PID is authenticated
+    /// in place (exact executable + kernel start time). A Dock control
+    /// presses only when the caller's Dock exit watch armed successfully
+    /// before the open; otherwise the press refuses so no Dock-owned
+    /// append lands without its exit proof. Any other owner refuses.
+    /// Caller-proven append evidence stays with the caller; this leg
+    /// mints no binding of its own.
+    pub fn mc_add_space_pinned_wm_bound(
+        display: usize,
+        pinned_cgid: u32,
+        pinned_uuid: &str,
+        expected: Option<crate::composite_readback::ProcessIdentity>,
+        dock_armed: bool,
+        budget: &mut ActionBudget,
+    ) -> Result<(super::PressOutcome, Option<super::PinnedActualOwner>), McError> {
+        enum Classified {
+            WindowManager(crate::composite_readback::ProcessIdentity),
+            Dock,
+        }
+        let mut actual = None;
+        let mut classify = |add: &crate::ffi::AxElement| -> Result<(), McError> {
+            let pid = add.element_pid().map_err(|code| {
+                McError::Ownership(format!(
+                    "add control AX PID unreadable: {}",
+                    crate::ffi::ax_error_name(code)
+                ))
+            })?;
+            match crate::ffi::process_executable_path(pid).as_deref() {
+                Some(exe) if exe == surface_executable(McSurface::WindowManager) => {
+                    let identity = match expected {
+                        Some(expected) if pid == expected.pid => expected,
+                        Some(_) => {
+                            return Err(McError::Ownership(
+                                "add control WindowManager PID replaced the acquired identity; refusing"
+                                    .to_owned(),
+                            ));
+                        }
+                        None => {
+                            let (start_sec, start_usec) =
+                                crate::ffi::process_start_time(pid).ok_or_else(|| {
+                                    McError::Ownership(
+                                        "add control WindowManager start time unreadable".to_owned(),
+                                    )
+                                })?;
+                            crate::composite_readback::ProcessIdentity {
+                                pid,
+                                start_sec,
+                                start_usec,
+                            }
+                        }
+                    };
+                    if !windowmanager_identity_continues(identity) {
+                        return Err(McError::Ownership(
+                            "add control WindowManager identity does not continue at the press; refusing"
+                                .to_owned(),
+                        ));
+                    }
+                    actual = Some(Classified::WindowManager(identity));
+                    Ok(())
+                }
+                Some(exe) if exe == surface_executable(McSurface::Dock) => {
+                    if !dock_armed {
+                        return Err(McError::Blocked(
+                            "Dock-owned append without an armed Dock exit watch; refusing before the press"
+                                .to_owned(),
+                        ));
+                    }
+                    actual = Some(Classified::Dock);
+                    Ok(())
+                }
+                _ => Err(McError::Ownership(
+                    "add control owner is neither the exact WindowManager nor the exact Dock executable; refusing"
+                        .to_owned(),
+                )),
+            }
+        };
+        let (outcome, snapshot) = mc_add_space_pinned_impl(
+            display,
+            pinned_cgid,
+            pinned_uuid,
+            budget,
+            false,
+            Some(&mut classify),
+        )?;
+        let owner = match actual {
+            Some(Classified::WindowManager(identity)) => {
+                Some(super::PinnedActualOwner::WindowManager {
+                    identity,
+                    original: snapshot,
+                })
+            }
+            Some(Classified::Dock) => Some(super::PinnedActualOwner::Dock),
+            None => None,
+        };
+        Ok((outcome, owner))
     }
 
     fn mc_add_pressed(
@@ -2180,6 +2357,22 @@ pub(crate) mod live {
         unsupported("Mission Control lifecycle")
     }
 
+    pub fn windowmanager_identity_libproc()
+    -> Result<crate::composite_readback::ProcessIdentity, McError> {
+        unsupported("Mission Control lifecycle")
+    }
+
+    pub fn mc_add_space_pinned_wm_bound(
+        _display: usize,
+        _pinned_cgid: u32,
+        _pinned_uuid: &str,
+        _expected: Option<crate::composite_readback::ProcessIdentity>,
+        _dock_armed: bool,
+        _budget: &mut ActionBudget,
+    ) -> Result<(super::PressOutcome, Option<super::PinnedActualOwner>), McError> {
+        unsupported("Mission Control lifecycle")
+    }
+
     pub fn mc_goto_sid(
         _sid: u64,
         _budget: &mut ActionBudget,
@@ -2238,6 +2431,21 @@ pub(crate) mod live {
     ) -> Result<TopologySnapshot, McError> {
         unsupported("Mission Control lifecycle")
     }
+}
+
+/// Actual owner classified at the exact `mc.spaces.add` press by the
+/// control's own PID: the WindowManager identity the control provably
+/// belonged to (plus the pre-open SLS row order), or the Dock. A
+/// WindowManager-owned press routes the post-append proof to the
+/// composite readback; a Dock-owned press keeps the armed Dock exit
+/// route. Classification never promotes one surface for the other.
+#[derive(Debug, Clone)]
+pub enum PinnedActualOwner {
+    WindowManager {
+        identity: crate::composite_readback::ProcessIdentity,
+        original: TopologySnapshot,
+    },
+    Dock,
 }
 
 /// Press outcome: a sent press always yields one, carrying the post-press

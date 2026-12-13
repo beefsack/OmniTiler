@@ -209,14 +209,47 @@ impl McCreateEffect for FakeCreate {
         display: usize,
         cgid: u32,
         uuid: &str,
+        _route: crate::dock_swipe_select::CreateRoute,
         _budget: &mut crate::mc_probe::ActionBudget,
-    ) -> Result<(), DispatchError> {
+    ) -> Result<crate::dock_swipe_select::CreateOutcome, DispatchError> {
         self.calls.push((display, cgid, uuid.to_owned()));
         self.log.borrow_mut().push("append".to_owned());
         self.results
             .pop_front()
             .expect("scripted create result")
             .map_err(DispatchError::threw)
+            .map(|()| crate::dock_swipe_select::CreateOutcome { owner: None })
+    }
+}
+
+/// Scripted hooked creator for the post-append CompositeReadback
+/// backend tests: scripts the libproc identity acquisition and the
+/// actual owner classified at the press, without live reads.
+struct ScriptedCreate {
+    identity: VecDeque<Option<crate::composite_readback::ProcessIdentity>>,
+    owners: VecDeque<Result<Option<crate::mc_lifecycle::PinnedActualOwner>, String>>,
+    log: EventLog,
+}
+
+impl McCreateEffect for ScriptedCreate {
+    fn composite_identity(&mut self) -> Option<crate::composite_readback::ProcessIdentity> {
+        self.identity.pop_front().unwrap_or(None)
+    }
+
+    fn create_append(
+        &mut self,
+        _display: usize,
+        _cgid: u32,
+        _uuid: &str,
+        _route: crate::dock_swipe_select::CreateRoute,
+        _budget: &mut crate::mc_probe::ActionBudget,
+    ) -> Result<crate::dock_swipe_select::CreateOutcome, DispatchError> {
+        self.log.borrow_mut().push("append".to_owned());
+        self.owners
+            .pop_front()
+            .expect("scripted create owner")
+            .map_err(DispatchError::threw)
+            .map(|owner| crate::dock_swipe_select::CreateOutcome { owner })
     }
 }
 
@@ -2107,6 +2140,457 @@ fn post_create_exit_wait_answers_cancellation() {
         "no gesture posts on the cancelled path"
     );
     assert_eq!(*log.borrow(), vec!["arm", "append", "await"]);
+}
+
+// --- Post-append CompositeReadback (macOS >=27 WindowManager route) ---
+//
+// The committed WindowManager route replaces the Dock `AXExposeExit`
+// wait exclusively: no Dock watch arms, the composite gate awaits in
+// its place, and the binding rides the targeted job for the final
+// fresh check. Every other route keeps the legacy Dock wait.
+
+fn composite_wm_identity() -> crate::composite_readback::ProcessIdentity {
+    crate::composite_readback::ProcessIdentity {
+        pid: 4242,
+        start_sec: 1_700_000_000,
+        start_usec: 123_456,
+    }
+}
+
+fn wm_owner() -> crate::mc_lifecycle::PinnedActualOwner {
+    crate::mc_lifecycle::PinnedActualOwner::WindowManager {
+        identity: composite_wm_identity(),
+        original: crate::mc_probe::TopologySnapshot {
+            displays: vec![crate::mc_probe::DisplaySpaces {
+                identifier: Some(FIX_UUID.to_owned()),
+                spaces: vec![71, 72],
+                current: Some(72),
+            }],
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_backend<P: SwipePoster>(
+    poster: P,
+    gates: Vec<SelectGates>,
+    identity: Option<crate::composite_readback::ProcessIdentity>,
+    creator_results: Vec<Result<Option<crate::mc_lifecycle::PinnedActualOwner>, String>>,
+    arm_results: Vec<Result<(), String>>,
+    await_results: Vec<Result<(), String>>,
+) -> (OwnerSelectBackend<FakeTopo, P>, EventLog) {
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let wake = SpaceSelectWake::new();
+    let latch = Arc::new(wake.subscribe());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let legs = crate::dock_swipe_select::PinnedLegs {
+        display_index: 0,
+        pinned_cgid: 7,
+        pinned_uuid: FIX_UUID.to_owned(),
+        published_displays: vec![crate::topology::DisplayGeometry {
+            cg_id: 7,
+            uuid: Some(FIX_UUID.to_owned()),
+            cg_bounds: None,
+            visible: None,
+            scale: 2.0,
+        }],
+        published_separate: Some(true),
+        settle_deadline: Duration::from_millis(100),
+    };
+    let mut gate = FakeExitGate::new(std::rc::Rc::clone(&log));
+    gate.arm_results = arm_results.into();
+    gate.await_results = await_results.into();
+    let mut backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
+        legs,
+        latch,
+        cancel,
+        budget_secs: 30,
+        gate_reads: Box::new(FakeGates {
+            gates: gates.into(),
+        }),
+        creator: Box::new(ScriptedCreate {
+            identity: vec![identity].into(),
+            owners: creator_results.into(),
+            log: std::rc::Rc::clone(&log),
+        }),
+        exit_gate: Box::new(gate),
+        topo: trailing_topo(),
+        poster,
+        op: Some("op-composite".to_owned()),
+        t_base: Instant::now(),
+        fixture_gate: None,
+    });
+    backend.test_force_os_major(27);
+    (backend, log)
+}
+
+#[test]
+fn post_create_27_wm_owned_routes_to_composite_candidate() {
+    // WindowManager-owned press on 27: the Dock watch armed first (error
+    // retained), the leg classifies the actual owner, and the select
+    // tears the unused watch down and carries the composite candidate
+    // to the targeted hook — no Dock await ever runs.
+    let (mut backend, log) = composite_backend(
+        ScriptedPoster::targeted(Ok(())),
+        vec![open_gates(), open_gates()],
+        Some(composite_wm_identity()),
+        vec![Ok(Some(wm_owner()))],
+        vec![Ok(())],
+        vec![],
+    );
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("composite append succeeds");
+    backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect("composite candidate releases the post-append select");
+    assert_eq!(
+        *backend.test_poster().targeted_calls.lock().unwrap(),
+        vec![(72, 73)],
+        "exactly one shared macOS 27 hook call"
+    );
+    assert_eq!(
+        *log.borrow(),
+        vec!["arm", "append", "disarm"],
+        "armed first, classified at the press, unused watch torn down; no Dock await"
+    );
+}
+
+#[test]
+fn post_create_27_unproven_owner_throws_closed() {
+    // Hooked create with neither an armed Dock watch (arm failed, error
+    // retained on 27) nor a WindowManager owner: the select fails
+    // closed — the append is retained and nothing dispatches.
+    let (mut backend, log) = composite_backend(
+        ScriptedPoster::targeted(Ok(())),
+        vec![open_gates()],
+        Some(composite_wm_identity()),
+        vec![Ok(None)],
+        vec![Err("no Dock watch available".to_owned())],
+        vec![],
+    );
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("arm error retained on 27; append still runs");
+    let err = backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect_err("unproven exit holds the select");
+    assert_eq!(err.setter, FrameSetter::Threw);
+    assert!(err.reason.contains("no gesture dispatched"), "{err}");
+    assert!(
+        backend
+            .test_poster()
+            .targeted_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "no gesture dispatches on an unproven exit"
+    );
+    assert_eq!(*log.borrow(), vec!["arm", "append"]);
+}
+
+#[test]
+fn post_create_27_dock_owned_keeps_dock_route() {
+    // Dock-owned press on 27 (no acquired identity): the armed watch
+    // awaits exactly as the legacy route — a valid Dock append is never
+    // refused for lacking a WindowManager binding.
+    let (mut backend, log) = composite_backend(
+        ScriptedPoster::targeted(Ok(())),
+        vec![open_gates(), open_gates()],
+        None,
+        vec![Ok(Some(crate::mc_lifecycle::PinnedActualOwner::Dock))],
+        vec![Ok(())],
+        vec![Ok(())],
+    );
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("Dock-owned append succeeds");
+    backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect("Dock exit releases the targeted hook");
+    assert_eq!(
+        *backend.test_poster().targeted_calls.lock().unwrap(),
+        vec![(72, 73)]
+    );
+    assert_eq!(*log.borrow(), vec!["arm", "append", "await"]);
+}
+
+#[test]
+fn post_create_26_owner_ignored_dock_route_unchanged() {
+    // Version fence: before 27 the create runs unhooked, the identity is
+    // never acquired, and a scripted owner is ignored; the Dock watch
+    // arms, awaits, and settles the classic select exactly as before.
+    let (mut backend, log) = composite_backend(
+        paired_poster(1),
+        vec![open_gates(), open_gates()],
+        Some(composite_wm_identity()),
+        vec![Ok(Some(wm_owner()))],
+        vec![Ok(())],
+        vec![Ok(())],
+    );
+    backend.test_force_os_major(26);
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("legacy append succeeds");
+    backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect("Dock exit releases the classic post-create select");
+    assert_eq!(backend.test_poster().posted, vec![(1.0, 1)]);
+    assert_eq!(
+        *log.borrow(),
+        vec!["arm", "append", "await"],
+        "the original Dock watch route is unchanged"
+    );
+}
+
+fn loop_candidate() -> crate::composite_readback::CompositeCandidate {
+    crate::composite_readback::CompositeCandidate {
+        provenance: crate::composite_readback::AppendProvenance {
+            surface: crate::mc_probe::McSurface::WindowManager,
+            identity: composite_wm_identity(),
+        },
+        display: 0,
+        source_sid: 10,
+        appended_sid: 99,
+        original: crate::mc_probe::TopologySnapshot {
+            displays: vec![crate::mc_probe::DisplaySpaces {
+                identifier: Some("D0".to_owned()),
+                spaces: vec![10, 11],
+                current: Some(10),
+            }],
+        },
+        first_sample_ms: 0,
+    }
+}
+
+fn loop_topo(spaces: &[u64], current: u64) -> crate::mc_probe::TopologySnapshot {
+    crate::mc_probe::TopologySnapshot {
+        displays: vec![crate::mc_probe::DisplaySpaces {
+            identifier: Some("D0".to_owned()),
+            spaces: spaces.to_vec(),
+            current: Some(current),
+        }],
+    }
+}
+
+fn loop_sample(
+    ax: crate::composite_readback::AxNamespace,
+    cg: crate::composite_readback::CgPresentation,
+    topology: crate::mc_probe::TopologySnapshot,
+    age_ms: u64,
+) -> crate::dock_swipe_select::CompositeSample {
+    crate::dock_swipe_select::CompositeSample {
+        topology: Some(topology),
+        ax,
+        cg,
+        age_ms,
+    }
+}
+
+fn loop_absent(
+    topology: crate::mc_probe::TopologySnapshot,
+    age_ms: u64,
+) -> crate::dock_swipe_select::CompositeSample {
+    use crate::composite_readback::{AxNamespace, CgPresentation};
+    loop_sample(
+        AxNamespace::Absent {
+            identity: composite_wm_identity(),
+        },
+        CgPresentation::Absent {
+            identity: composite_wm_identity(),
+        },
+        topology,
+        age_ms,
+    )
+}
+
+fn run_boundary_loop(
+    samples: Vec<crate::dock_swipe_select::CompositeSample>,
+    wait_ms: u64,
+    cancel_on_sample: Option<usize>,
+    guarded_results: Vec<Result<(), String>>,
+) -> (Result<Result<(), String>, DispatchError>, usize, u64) {
+    use std::cell::Cell;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let latch = SpaceSelectLatch::detached();
+    let clock = std::rc::Rc::new(Cell::new(0u64));
+    let calls = std::rc::Rc::new(Cell::new(0usize));
+    let mut queue: std::collections::VecDeque<_> = samples.into();
+    let mut last = queue.back().cloned().expect("at least one scripted sample");
+    let sample_cancel = Arc::clone(&cancel);
+    let sample_calls = std::rc::Rc::clone(&calls);
+    let sample = move || {
+        let call = sample_calls.get() + 1;
+        sample_calls.set(call);
+        if cancel_on_sample == Some(call) {
+            sample_cancel.store(true, Ordering::SeqCst);
+        }
+        match queue.pop_front() {
+            Some(sample) => {
+                last = sample.clone();
+                sample
+            }
+            None => last.clone(),
+        }
+    };
+    let mut guarded_queue: std::collections::VecDeque<_> = guarded_results.into();
+    let guarded = move || guarded_queue.pop_front().unwrap_or_else(|| Ok(()));
+    let clock_read = std::rc::Rc::clone(&clock);
+    let clock_ms = move || clock_read.get();
+    let park_clock = std::rc::Rc::clone(&clock);
+    let park = move |slice: Duration| {
+        park_clock.set(park_clock.get() + u64::try_from(slice.as_millis()).unwrap_or(0));
+        crate::dock_swipe_select::CompositePark::Continue
+    };
+    let result = crate::dock_swipe_select::await_composite_boundary(
+        &loop_candidate(),
+        Some(27),
+        &cancel,
+        &latch,
+        wait_ms,
+        Duration::from_millis(1),
+        sample,
+        guarded,
+        clock_ms,
+        park,
+    );
+    (result, calls.get(), clock.get())
+}
+
+fn ax_present_sample() -> crate::dock_swipe_select::CompositeSample {
+    use crate::composite_readback::{AxNamespace, CgPresentation};
+    loop_sample(
+        AxNamespace::Present {
+            identity: composite_wm_identity(),
+        },
+        CgPresentation::Absent {
+            identity: composite_wm_identity(),
+        },
+        loop_topo(&[10, 11, 99], 10),
+        5,
+    )
+}
+
+#[test]
+fn composite_boundary_accepts_after_transient_ax_present() {
+    let (result, calls, elapsed_ms) = run_boundary_loop(
+        vec![
+            ax_present_sample(),
+            loop_absent(loop_topo(&[10, 11, 99], 10), 5),
+        ],
+        2_000,
+        None,
+        vec![],
+    );
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "candidate plus guarded checks plus final sample accept together"
+    );
+    assert_eq!(
+        calls, 3,
+        "transient candidate, accepting candidate, final sample"
+    );
+    assert_eq!(elapsed_ms, 1, "one deterministic park slice elapsed");
+}
+
+#[test]
+fn composite_boundary_ax_present_until_deadline_throws() {
+    let (result, calls, _) = run_boundary_loop(vec![ax_present_sample()], 10, None, vec![]);
+    let err = result.expect_err("persistent AX presence holds to the deadline");
+    assert_eq!(err.setter, FrameSetter::Threw);
+    assert!(err.reason.contains("ax-present"), "{err}");
+    assert!(err.reason.contains("no gesture dispatched"), "{err}");
+    assert!(calls > 1, "kept sampling through the deadline: {calls}");
+}
+
+#[test]
+fn composite_boundary_cg_present_until_deadline_throws() {
+    use crate::composite_readback::{AxNamespace, CgPresentation};
+    let sample = loop_sample(
+        AxNamespace::Absent {
+            identity: composite_wm_identity(),
+        },
+        CgPresentation::Present {
+            identity: composite_wm_identity(),
+            windows: 2,
+        },
+        loop_topo(&[10, 11, 99], 10),
+        5,
+    );
+    let (result, calls, _) = run_boundary_loop(vec![sample], 10, None, vec![]);
+    let err = result.expect_err("persistent CG presentation holds");
+    assert!(err.reason.contains("cg-present"), "{err}");
+    assert!(calls > 1, "kept sampling through the deadline: {calls}");
+}
+
+#[test]
+fn composite_boundary_identity_mismatch_until_deadline_throws() {
+    use crate::composite_readback::{AxNamespace, CgPresentation, ProcessIdentity};
+    let other = ProcessIdentity {
+        pid: 7777,
+        start_sec: 1_700_000_000,
+        start_usec: 123_456,
+    };
+    let sample = loop_sample(
+        AxNamespace::Absent { identity: other },
+        CgPresentation::Absent {
+            identity: composite_wm_identity(),
+        },
+        loop_topo(&[10, 11, 99], 10),
+        5,
+    );
+    let (result, calls, _) = run_boundary_loop(vec![sample], 10, None, vec![]);
+    let err = result.expect_err("a foreign identity holds");
+    assert!(err.reason.contains("pid-mismatch"), "{err}");
+    assert!(calls > 1, "kept sampling through the deadline: {calls}");
+}
+
+#[test]
+fn composite_boundary_stale_proof_until_deadline_throws() {
+    let (result, calls, _) = run_boundary_loop(
+        vec![loop_absent(loop_topo(&[10, 11, 99], 10), 26)],
+        10,
+        None,
+        vec![],
+    );
+    let err = result.expect_err("an over-age proof never authorizes");
+    assert!(err.reason.contains("stale-proof"), "{err}");
+    assert!(calls > 1, "kept sampling through the deadline: {calls}");
+}
+
+#[test]
+fn composite_boundary_cancel_after_final_sample_throws() {
+    // Cancellation lands during the final sample, after the guarded
+    // checks passed: the post-sample re-check refuses acceptance and
+    // the typed Threw survives — no warp, no replay.
+    let (result, calls, _) = run_boundary_loop(
+        vec![loop_absent(loop_topo(&[10, 11, 99], 10), 5)],
+        100_000,
+        Some(2),
+        vec![],
+    );
+    let err = result.expect_err("cancel observed after the final sample holds");
+    assert_eq!(err.setter, FrameSetter::Threw);
+    assert!(err.reason.contains("cancelled"), "{err}");
+    assert_eq!(calls, 2, "candidate sample plus final sample, then held");
+}
+
+#[test]
+fn composite_boundary_guarded_failure_is_immediate_refusal() {
+    // Guarded final checks re-run inside the loop just before the final
+    // sample: their failure is an ordinary zero-post refusal returned
+    // at once, never a deadline Threw and never a pre-wait read.
+    let (result, calls, _) = run_boundary_loop(
+        vec![loop_absent(loop_topo(&[10, 11, 99], 10), 5)],
+        100_000,
+        None,
+        vec![Err("guard changed".to_owned())],
+    );
+    assert!(
+        matches!(&result, Ok(Err(reason)) if reason == "guard changed"),
+        "guarded refusal surfaces verbatim: {result:?}"
+    );
+    assert_eq!(calls, 1, "guarded checks failed before any final sample");
 }
 
 #[cfg(target_os = "macos")]

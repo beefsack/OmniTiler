@@ -385,18 +385,8 @@ impl PreparedGesture27 {
         self.requested_right
     }
 
-    /// Post the prepared plan in order: all three phases of step 1, then step
-    /// 2, and so on (WhichSpace v1.5.0 `postSwipeGesture` per step).
-    ///
-    /// Before the first post this rechecks the shared synthetic gates and the
-    /// held-button precondition, then runs the caller's final focus and
-    /// topology boundary. Any failure posts nothing. The plan is consumed:
-    /// one dispatch, no replay.
-    pub(crate) fn post_after(
-        self,
-        boundary: impl FnOnce() -> Result<(), String>,
-    ) -> Result<u32, String> {
-        use objc2_core_graphics::{CGEvent, CGEventTapLocation};
+    /// Shared edge gate for every prepared 27 dispatch.
+    pub(crate) fn recheck_post_gates() -> Result<(), String> {
         crate::space_switch_edges::edge_synth_gates("gesture-27-post")
             .map_err(|e| e.to_string())?;
         if crate::ffi::mouse_buttons_pressed() {
@@ -405,13 +395,29 @@ impl PreparedGesture27 {
                     .to_owned(),
             );
         }
+        Ok(())
+    }
+
+    /// Post only after the shared gates and the caller's final boundary.
+    pub(crate) fn post_after(
+        self,
+        boundary: impl FnOnce() -> Result<(), String>,
+    ) -> Result<u32, String> {
+        Self::recheck_post_gates()?;
         boundary()?;
+        Ok(self.post_prechecked())
+    }
+
+    /// The composite lane calls this only after its shared edge checks and
+    /// a final fresh exit sample. No read or logging interposes before post.
+    pub(crate) fn post_prechecked(self) -> u32 {
+        use objc2_core_graphics::{CGEvent, CGEventTapLocation};
         let mut posted = 0u32;
         for event in &self.events {
             CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
             posted += 1;
         }
-        Ok(posted)
+        posted
     }
 }
 
