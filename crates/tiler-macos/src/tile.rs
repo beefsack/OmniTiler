@@ -1012,14 +1012,21 @@ mod native {
         session_hint: Option<crate::controller_notifications::SessionHint>,
         mtm: objc2::MainThreadMarker,
     ) {
-        if !select_main.has_pending() {
-            return;
-        }
-        if select_main_host_open(session_hint) {
-            let _ = select_main.service(|kind| crate::select_main_context::dispatch(mtm, kind));
-        } else {
-            select_main.suppress_pending();
-        }
+        // The host check and the dispatch callback both touch AppKit
+        // (frontmost read, toggle, running-apps table) on this thread:
+        // drain their autoreleased objects per ticket instead of
+        // accumulating them across the shutdown drain parks.
+        objc2::rc::autoreleasepool(|_| {
+            if !select_main.has_pending() {
+                return;
+            }
+            if select_main_host_open(session_hint) {
+                let _ =
+                    select_main.service(|kind| crate::select_main_context::dispatch(mtm, kind));
+            } else {
+                select_main.suppress_pending();
+            }
+        });
     }
 
     /// Read the active keyboard layout on this (main) thread and publish
@@ -3733,14 +3740,29 @@ mod native {
             // gated fresh). The locked/unknown/loginwindow parks below
             // own the global held pause/resume pair.
             if select_main.has_pending() {
-                let allowed = deadline.is_none_or(|d| Instant::now() < d)
-                    && select_main_host_open(controller_state.session_hint());
-                if allowed {
-                    let _ =
-                        select_main.service(|kind| crate::select_main_context::dispatch(mtm, kind));
-                } else {
-                    select_main.suppress_pending();
+                // A finite soft deadline that elapsed mid-iteration
+                // ends the live loop here instead of suppressing the
+                // pending ticket: the shutdown drain below opens
+                // cleanup-only mode, which refuses a normal ticket
+                // never-called while a pending cleanup ticket
+                // (readback/close of an already-issued effect) stays
+                // pending for host-gated drain service capped at the
+                // drain deadline - before trailing cleanup and
+                // teardown, with no new normal effect granted.
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
                 }
+                // AppKit reads/effects (host check and dispatch) drain
+                // their autoreleased objects per ticket, never across
+                // the parks below.
+                objc2::rc::autoreleasepool(|_| {
+                    if select_main_host_open(controller_state.session_hint()) {
+                        let _ = select_main
+                            .service(|kind| crate::select_main_context::dispatch(mtm, kind));
+                    } else {
+                        select_main.suppress_pending();
+                    }
+                });
             }
             // Keyboard-layout change: the observer marked sticky state
             // before signalling this wake (generation already snapshotted

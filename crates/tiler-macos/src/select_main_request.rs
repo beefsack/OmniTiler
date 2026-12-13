@@ -778,12 +778,14 @@ impl SelectMainRequestChannel {
                     let intervened =
                         ticket.cancel.load(Ordering::SeqCst) || ticket.latch.cancelled();
                     let bound = mode.capped(ticket.deadline);
-                    let phase =
-                        if intervened || Instant::now() > bound || !response.matches_kind(kind) {
-                            Phase::FinishedUnproved
-                        } else {
-                            Phase::Done(response)
-                        };
+                    let phase = if intervened
+                        || Instant::now() >= bound
+                        || !response.matches_kind(kind)
+                    {
+                        Phase::FinishedUnproved
+                    } else {
+                        Phase::Done(response)
+                    };
                     let serviced = matches!(phase, Phase::Done(_));
                     ticket.phase = phase;
                     notify_latch = Some(ticket.latch.clone());
@@ -1397,6 +1399,46 @@ mod tests {
         });
         assert_eq!(outcome, Some(SelectMainServiceOutcome::Serviced));
         assert_eq!(owner.join().unwrap(), Ok(true));
+    }
+
+    #[test]
+    fn pending_cleanup_survives_drain_open_and_is_serviced() {
+        // The tile loop breaks into the shutdown drain on a finite
+        // soft deadline without suppressing the pending ticket. The
+        // discriminating edge: a cleanup ticket published BEFORE the
+        // drain opens (under a still-future drain deadline) survives
+        // the transition pending and is serviced with its exact
+        // reply - while the normal counterpart at the same
+        // transition is refused never-called (covered by
+        // `cleanup_only_mode_suppresses_normal_and_services_cleanup`).
+        let (channel, wake) = test_channel();
+        let latch = SpaceSelectLatch::detached();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_frontmost(
+                SelectMainRequestScope::Cleanup,
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            )
+        });
+        assert_published(&wake, before);
+        channel.begin_cleanup_only(long_deadline());
+        assert!(
+            channel.has_pending(),
+            "the pre-transition cleanup ticket stays pending"
+        );
+        let outcome = channel.service(|kind| {
+            assert_eq!(kind, SelectMainRequestKind::Frontmost);
+            SelectMainResponse::Frontmost(Some((9, "com.example.cleanup".to_owned())))
+        });
+        assert_eq!(outcome, Some(SelectMainServiceOutcome::Serviced));
+        assert_eq!(
+            owner.join().unwrap(),
+            Ok(Some((9, "com.example.cleanup".to_owned())))
+        );
     }
 
     #[test]

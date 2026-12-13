@@ -1976,10 +1976,20 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
                 Ok(())
             }
             Err(error) => {
-                // Accepted/Threw means a dispatch may have posted (or its
-                // postimage is unknown): hold the row pending without
-                // replaying. Refused is proven zero-post.
-                if error.setter != tiler_core::world_report::FrameSetter::Refused {
+                // Accepted means a dispatch posted (or its postimage is
+                // unknown): hold the row pending without replaying.
+                // Refused is proven zero-post. A composite `Threw` is
+                // likewise proven zero-post: in production it comes only
+                // from the pre-post composite boundary (deadline or
+                // cancellation before the first post), so it must not
+                // poison fresh snapshots - the genuine post read stays
+                // available to the caller. A non-composite `Threw`
+                // keeps the uncertain hold.
+                let known_zero_post_composite_threw = composite.is_some()
+                    && error.setter == tiler_core::world_report::FrameSetter::Threw;
+                if error.setter != tiler_core::world_report::FrameSetter::Refused
+                    && !known_zero_post_composite_threw
+                {
                     self.unproven_swipe_27 = true;
                 }
                 Err(error)
@@ -2602,6 +2612,12 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
                     self.exit_gate.await_exit(&self.cancel)?;
                 }
                 PendingExit::Unproven => {
+                    // The create may have armed the Dock watch (its
+                    // error is only retained on the hooked path), and
+                    // no await will ever consume it on this route:
+                    // tear it down now instead of leaking the armed
+                    // observer until a later arm or backend drop.
+                    self.exit_gate.disarm();
                     return Err(DispatchError::threw(
                         "trailing post-create select unproven: Mission Control exit unproven (no WindowManager composite binding and no armed Dock exit watch); created Space retained with proof; no gesture dispatched",
                     ));

@@ -95,6 +95,23 @@ fn decide_close(
     }
 }
 
+/// Positive floor for a remaining-deadline AX messaging timeout: a
+/// sub-millisecond remainder would otherwise reach
+/// `AXUIElementSetMessagingTimeout` as a near-zero (effectively
+/// unbounded or rejected) value and silently defeat the sample
+/// deadline. The caller's zero-remainder check still names the
+/// deadline; this floor only keeps a live remainder's timeout sane.
+#[cfg(any(target_os = "macos", test))]
+const AX_TIMEOUT_FLOOR_SECS: f32 = 0.001;
+
+/// AX messaging timeout (seconds) for one read begun under a sample
+/// deadline: the genuine remainder, floored at
+/// [`AX_TIMEOUT_FLOOR_SECS`].
+#[cfg(any(target_os = "macos", test))]
+fn ax_timeout_secs_for_remaining(remaining: std::time::Duration) -> f32 {
+    remaining.as_secs_f32().max(AX_TIMEOUT_FLOOR_SECS)
+}
+
 /// Sampling cadence for the native detached dual-source Mission Control open.
 #[cfg(any(target_os = "macos", test))]
 const MC_OPEN_SAMPLE_MS: u64 = 250;
@@ -858,7 +875,10 @@ pub(crate) mod live {
             if remaining.is_zero() {
                 return Err(McError::Blocked("WindowManager sample deadline".to_owned()));
             }
-            let status = crate::ffi::ax_set_messaging_timeout(element, remaining.as_secs_f32());
+            let status = crate::ffi::ax_set_messaging_timeout(
+                element,
+                super::ax_timeout_secs_for_remaining(remaining),
+            );
             if status == 0 {
                 Ok(())
             } else {
@@ -1128,14 +1148,23 @@ pub(crate) mod live {
                 "Mission Control launch not sent (NSWorkspace refused)".to_owned(),
             ));
         }
+        // Propagate the same launched-relative bound into every
+        // main-thread request the probe makes (`until` only ever
+        // tightens an outer bound): without it each sample's bundle
+        // request would mint a fresh two-second deadline and the
+        // wait could overrun the action bound past its final sample.
+        let open_deadline =
+            launched + std::time::Duration::from_millis(MC_ACTION_TIMEOUT_MS);
         crate::select_main_context::cleanup(|| {
-            super::await_open_until_ax(
-                MC_ACTION_TIMEOUT_MS,
-                super::MC_OPEN_SAMPLE_MS,
-                || u64::try_from(launched.elapsed().as_millis()).unwrap_or(u64::MAX),
-                |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
-                || (mc_group_present(), mc_windowmanager_presentation_present()),
-            )
+            crate::select_main_context::until(open_deadline, || {
+                super::await_open_until_ax(
+                    MC_ACTION_TIMEOUT_MS,
+                    super::MC_OPEN_SAMPLE_MS,
+                    || u64::try_from(launched.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+                    || (mc_group_present(), mc_windowmanager_presentation_present()),
+                )
+            })
         })?;
         Ok(true)
     }
@@ -3352,8 +3381,9 @@ pub fn run_mc_lifecycle(
 #[cfg(test)]
 mod tests {
     use super::{
-        CloseDecision, MC_OPEN_SAMPLE_MS, McDismissal, PinnedOpenRoute, await_open_until_ax,
-        decide_close, fixture_goto_open_route, poll_until_ms_cancelled, topology_preflight_matches,
+        AX_TIMEOUT_FLOOR_SECS, CloseDecision, MC_OPEN_SAMPLE_MS, McDismissal, PinnedOpenRoute,
+        await_open_until_ax, ax_timeout_secs_for_remaining, decide_close, fixture_goto_open_route,
+        poll_until_ms_cancelled, topology_preflight_matches,
     };
     use crate::mc_probe::{
         ActionBudget, DisplaySpaces, MC_ACTION_TIMEOUT_MS, MC_GROUP_POLL_MS, McError,
@@ -3370,6 +3400,30 @@ mod tests {
             spaces: spaces.to_vec(),
             current,
         }
+    }
+
+    #[test]
+    fn ax_timeout_for_remaining_floors_sub_millisecond_remainders() {
+        use std::time::Duration;
+        // A near-zero remainder must never reach the AX messaging
+        // timeout as an effectively unbounded/rejected near-zero
+        // value; ordinary remainders pass through unchanged.
+        assert_eq!(
+            ax_timeout_secs_for_remaining(Duration::from_micros(500)),
+            AX_TIMEOUT_FLOOR_SECS
+        );
+        assert_eq!(
+            ax_timeout_secs_for_remaining(Duration::ZERO),
+            AX_TIMEOUT_FLOOR_SECS
+        );
+        assert!(
+            (ax_timeout_secs_for_remaining(Duration::from_millis(2)) - 0.002).abs() < 1e-6,
+            "a 2ms remainder keeps its genuine timeout"
+        );
+        assert!(
+            (ax_timeout_secs_for_remaining(Duration::from_secs(2)) - 2.0).abs() < 1e-6,
+            "a 2s remainder keeps its genuine timeout"
+        );
     }
 
     #[test]

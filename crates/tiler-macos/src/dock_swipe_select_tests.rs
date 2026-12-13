@@ -2294,7 +2294,91 @@ fn post_create_27_unproven_owner_throws_closed() {
             .is_empty(),
         "no gesture dispatches on an unproven exit"
     );
-    assert_eq!(*log.borrow(), vec!["arm", "append"]);
+    assert_eq!(*log.borrow(), vec!["arm", "append", "disarm"]);
+}
+
+#[test]
+fn post_create_27_unproven_owner_disarms_armed_watch() {
+    // Same unclassified outcome, but the Dock watch DID arm: the
+    // unproven select must tear it down explicitly - no await will
+    // ever consume it on this route.
+    let (mut backend, log) = composite_backend(
+        ScriptedPoster::targeted(Ok(())),
+        vec![open_gates()],
+        Some(composite_wm_identity()),
+        vec![Ok(None)],
+        vec![Ok(())],
+        vec![],
+    );
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("hooked append succeeds");
+    let err = backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect_err("unproven exit holds the select");
+    assert_eq!(err.setter, FrameSetter::Threw);
+    assert_eq!(
+        *log.borrow(),
+        vec!["arm", "append", "disarm"],
+        "the armed-but-unawaitable watch is torn down on the unproven route"
+    );
+}
+
+#[test]
+fn composite_zero_post_threw_does_not_hold_row_unproven() {
+    // A composite-boundary `Threw` (deadline/cancel before the first
+    // post) is known zero-post: the row must stay snapshot-readable so
+    // the caller records the genuine unchanged post instead of `None`.
+    let (mut backend, _log) = composite_backend(
+        ScriptedPoster::targeted(Err(DispatchError::threw(
+            "trailing post-create select unproven: Mission Control exit (CompositeReadback) unproven within 2000ms; created Space retained with proof; no gesture dispatched",
+        ))),
+        vec![open_gates()],
+        Some(composite_wm_identity()),
+        vec![Ok(Some(wm_owner()))],
+        vec![Ok(())],
+        vec![],
+    );
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("composite append succeeds");
+    let err = backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect_err("the zero-post boundary throw holds the select");
+    assert_eq!(err.setter, FrameSetter::Threw);
+    let post = backend
+        .snapshot()
+        .expect("a known zero-post composite throw must not poison the row");
+    assert_eq!(post.current, 72, "the genuine unchanged post stays readable");
+    assert_eq!(post.spaces, vec![71, 72, 73]);
+}
+
+#[test]
+fn composite_accepted_still_holds_row_unproven() {
+    // Contrast: a composite `Accepted` means the gesture posted with
+    // an unproven arrival - the uncertain hold (and its unreadable
+    // post) is preserved exactly.
+    let (mut backend, _log) = composite_backend(
+        ScriptedPoster::targeted(Err(DispatchError::accepted(
+            "Dock swipe arrival unproven; no replay",
+        ))),
+        vec![open_gates()],
+        Some(composite_wm_identity()),
+        vec![Ok(Some(wm_owner()))],
+        vec![Ok(())],
+        vec![],
+    );
+    backend
+        .create(&before_row(&[71, 72], 72))
+        .expect("composite append succeeds");
+    let err = backend
+        .select(&before_row(&[71, 72, 73], 72), 73)
+        .expect_err("the posted composite attempt holds");
+    assert_eq!(err.setter, FrameSetter::Accepted);
+    assert!(
+        backend.snapshot().is_err(),
+        "a posted-but-unproven composite attempt keeps the row held"
+    );
 }
 
 #[test]

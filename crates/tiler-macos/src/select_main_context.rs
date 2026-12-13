@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Adapter for the serialized tile select lane. Standalone MC and swipe
 //! callers keep their existing native reads; a scoped owner never falls
 //! back to AppKit if the tile main loop cannot answer.
