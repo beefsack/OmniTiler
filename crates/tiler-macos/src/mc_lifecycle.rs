@@ -1487,9 +1487,9 @@ pub(crate) mod live {
     /// `display` row joins the caller's `(cgid, uuid)` exactly: full
     /// topology preflight runs before the open and again after it, and
     /// [`display_cgid_of_pinned`] re-verifies that row on the fresh
-    /// snapshot immediately before the AX add press — never row 0 by
+    /// snapshot immediately before the AX add press, never row 0 by
     /// assumption, never a positional fallback. The press guard also
-    /// re-joins `cgid`↔`uuid` on a fresh AppKit display snapshot and
+    /// re-joins `cgid` to `uuid` on a fresh AppKit display snapshot and
     /// verifies the AX owner's PID against the caller's captured
     /// libproc identity (exact executable + start time); the caller
     /// retains its post-press continuity re-check.
@@ -1523,7 +1523,7 @@ pub(crate) mod live {
                 let fresh = fresh_snapshot()?;
                 topology_preflight_matches(before, &fresh)?;
                 display_cgid_of_pinned(&fresh, display, cgid, uuid)?;
-                // Fresh CG↔UUID join: exactly one screen carries the
+                // Fresh CG-to-UUID join: exactly one screen carries the
                 // pinned CG id (with the pinned UUID) and exactly one
                 // carries the pinned UUID (with the pinned CG id).
                 let screens = crate::ffi::ns_display_snapshot().map_err(|error| {

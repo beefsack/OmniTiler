@@ -755,7 +755,7 @@ pub(crate) fn bind_composite_display(
 /// exact `(row, CG id, UUID)` triple, never by position. The default
 /// target is the CG main display; `secondary` selects the unique
 /// non-main display and refuses unless exactly two extended displays
-/// are joined — an explicit secondary target never falls back to main.
+/// are joined; an explicit secondary target never falls back to main.
 /// This is an exact ID/UUID join only (screen CG id + UUID against the
 /// SLS rows); display geometry is not consulted. Every joined display
 /// must join uniquely to an SLS row by UUID, every captured row must be

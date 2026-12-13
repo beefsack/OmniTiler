@@ -93,8 +93,8 @@ fn composite_secondary_chords_pin_explicit_target_without_fallback() {
     assert!(leg("composite-readback-secondary").secondary);
     assert_eq!(leg("composite-readback-reopen-secondary").kind, Reopen);
     assert!(leg("composite-readback-reopen-secondary").secondary);
-    // Every other secondary spelling — the infix alias, secondary
-    // negatives, doubled or bogus segments — is unknown, never parsed
+    // Every other secondary spelling (the infix alias, secondary
+    // negatives, doubled or bogus segments) is unknown, never parsed
     // as a main-target chord.
     for chord in [
         "composite-readback-secondary-reopen",
