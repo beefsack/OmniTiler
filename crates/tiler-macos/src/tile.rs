@@ -1021,8 +1021,7 @@ mod native {
                 return;
             }
             if select_main_host_open(session_hint) {
-                let _ =
-                    select_main.service(|kind| crate::select_main_context::dispatch(mtm, kind));
+                let _ = select_main.service(|kind| crate::select_main_context::dispatch(mtm, kind));
             } else {
                 select_main.suppress_pending();
             }

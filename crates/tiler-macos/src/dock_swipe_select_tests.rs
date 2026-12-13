@@ -2349,7 +2349,10 @@ fn composite_zero_post_threw_does_not_hold_row_unproven() {
     let post = backend
         .snapshot()
         .expect("a known zero-post composite throw must not poison the row");
-    assert_eq!(post.current, 72, "the genuine unchanged post stays readable");
+    assert_eq!(
+        post.current, 72,
+        "the genuine unchanged post stays readable"
+    );
     assert_eq!(post.spaces, vec![71, 72, 73]);
 }
 
