@@ -406,11 +406,12 @@ animation completion.
 There were no observed false acceptances and **zero Dock swipe posts**.
 Each invocation restored Desktop 1 and left no owned Space, window, or
 process residue. The fixture never launched the product or enabled its
-creation gate. Production still keeps the armed Dock `AXExposeExit` gate
-and posts nothing when exact exit is not observed. The polling result
-cannot prove internal WindowManager transition teardown or rule out a
-reopen after sampling. Explicit approval is required before enabling this
-proof.
+creation gate. At qualification time, production still kept the armed
+Dock `AXExposeExit` gate and posted nothing when exact exit was not
+observed. The polling result cannot prove internal WindowManager transition
+teardown or rule out a reopen after sampling; the
+[approved route](decisions/macos.md#managed-native-spaces-input-and-transfers)
+does not treat the proofs as interchangeable.
 
 To repeat, follow the signed bundle preflight and use `fixture-leg --chord
 composite-readback --preset compatible --seconds 60 --signer '<fixture
@@ -455,9 +456,48 @@ gate changed.
 
 Use the same signed procedure as above, one chord per invocation.
 On two extended displays, `composite-readback-secondary` and
-`composite-readback-reopen-secondary` pin the non-main display.
+ `composite-readback-reopen-secondary` pin the non-main display.
 
-### Detached fullscreen regression
+#### User-run product trailing append
+
+The signed qualification above was controller-only; it is not a product
+append pass. Use a physical, user-run leg for product creation. The gated
+fixture product still cannot create Desktops. Do not change display
+arrangement or System Settings to run this check; use an available
+single-display session for the append and the extended session for the
+two-display checks.
+
+1. Start on Desktop 1 on each active display. Note the Desktop order in
+   Mission Control. For the append check make sure there is room through
+   Desktop 9 and the last Desktop is occupied (a disposable TextEdit
+   window suffices); an empty last Desktop can be reused instead.
+2. Build and sign with `mise exec -- just app 'OmniTiler Mac Dev'`, then
+   run `mise exec -- just preflight-app` and require `ax_trusted:true`.
+   Start the signed product in trace mode with
+   `mise exec -- just dev trace --scope com.apple.TextEdit --input tap --seconds 120`.
+   Focus a disposable TextEdit window on the display under test. Use the
+   product's configured trailing-select binding (default Ctrl+0) once.
+3. On one display require exactly one new tail Desktop, a
+   `route=composite-readback phase=accepted` for that target, and exact
+   arrival on the new Desktop. Match `route=dock-swipe-27 phase=posted` and
+   `phase=settled` to that operation and target. If the exit proof refuses
+   or expires after append, require the `no gesture dispatched` refusal,
+   no post or fallback selection for that action, and the source still
+   current. If a pre-dispatch gate refuses, expect no append. Neither
+   refusal counts as an arrival pass. Ctrl+Shift+0 tests send-follow
+   separately; it does not establish this selection fence.
+4. With two extended displays and separate Spaces, focus each display in
+   turn. An existing bound empty tail may be reused, without a new Desktop
+   or an append proof. With no reusable tail the product must refuse
+   creation without posting and leave both rows unchanged. This is a
+   negative capability check, not a two-display product append pass.
+5. Return to Desktop 1 on each display. Stop the exact test run using
+   `mise exec -- just dev-stop` if it is still running and check its clean
+   terminal outcome. Close the disposable TextEdit windows. If the run's
+   exact new empty tail remains, remove only that Desktop via Mission
+   Control; verify the starting rows and currents are restored.
+
+ ### Detached fullscreen regression
 
 Use `fixture-leg --chord detached-fullscreen` with two extended displays
 and separate Spaces. Leave room for three owned Desktops on the non-main

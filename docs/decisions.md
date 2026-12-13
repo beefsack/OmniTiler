@@ -101,6 +101,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-12: User decision: use the [2 s registered scoped AX recovery cadence](decisions/macos.md#fixture-and-scoped-input-defaults) on macOS (D1).
 - 2026-12-13: Record the ratified [member-only `refused-before-call` disposition](decisions/contract.md#state-centric-contract): fresh home evidence, no retry or view change, and correlated follow retirement after proof.
 - 2026-12-13: User decision: grant [one-off live fixture size exceptions](decisions/development.md#macos-live-fixture-harness-cost) for the D3.1 born-fullscreen and D2 composite readback arms; reassess at D3.4 without changing the cap for future arms.
+- 2026-12-13: User decision: enable [`CompositeReadback` for macOS 27+ WindowManager-owned trailing selection](decisions/macos.md#managed-native-spaces-input-and-transfers); keep Dock `AXExposeExit` elsewhere (review 4, Decision 1 Option A).
 
 ## Tentative decisions
 
