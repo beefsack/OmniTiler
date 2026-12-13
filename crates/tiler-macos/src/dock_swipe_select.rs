@@ -2284,7 +2284,9 @@ pub(crate) fn pinned_mc_select_fallback(
     );
     let mut backend = OwnerSelectBackend::pinned_with(OwnerBackendArgs {
         legs,
-        os_major: crate::ffi::macos_major(),
+        // This one-shot backend goes straight to pinned MC, never to a
+        // version-coupled gesture route.
+        os_major: None,
         latch: Arc::new(latch),
         cancel,
         budget_secs: PINNED_MC_SELECT_BUDGET_SECS,
