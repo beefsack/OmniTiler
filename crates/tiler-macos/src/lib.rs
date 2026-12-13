@@ -145,6 +145,8 @@ mod runtime_worker;
 pub mod scope;
 pub mod scope_inspect;
 mod select_feedback;
+#[cfg(test)]
+mod select_main_request;
 pub mod select_owner;
 #[cfg(test)]
 mod select_owner_tests;
