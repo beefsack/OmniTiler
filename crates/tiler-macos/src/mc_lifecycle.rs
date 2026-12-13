@@ -1931,6 +1931,14 @@ pub(crate) mod live {
         super::spend_leg(budget, cleanup, "add-press")?;
         action_gates()?;
         let fence_us = crate::mc_presentation_trace::timing_now_us();
+        // Exact first-effect mark immediately before the append press
+        // (covers an already-open surface where no toggle issued this
+        // job). Cleanup legs bypass, like the goto fence.
+        if !cleanup && !crate::select_main_context::job_permit_mark_issued() {
+            return Err(McError::Superseded(
+                "mc.spaces.add press superseded before dispatch; no press sent".to_owned(),
+            ));
+        }
         let pressed = crate::ffi::ax_perform_action(add, MC_ACTION_PRESS);
         crate::mc_presentation_trace::emit_gate_done(
             fence_us,
@@ -1942,6 +1950,7 @@ pub(crate) mod live {
                 "post",
                 format_args!(" route=mc-add-press result=ok"),
             );
+            crate::select_main_context::emit_job_issue("mc-add-press");
         }
         pressed.map_err(|code| {
             McError::Dispatch(format!(
@@ -2262,6 +2271,17 @@ pub(crate) mod live {
                 fence().map_err(|e| McError::Blocked(format!("MC selection refused: {e}")))?;
                 let fence_us = crate::mc_presentation_trace::timing_now_us();
                 let trace = crate::mc_presentation_trace::start_press(sid, cgid, pinned_uuid);
+                // Exact first-effect mark when Mission Control was
+                // already open (no toggle issued this job): the last
+                // check before the AX press on this acting thread — no
+                // marshaling or safety check intervenes between mark
+                // and effect. A refusal here is zero-press; the leg
+                // error path still closes the surface it opened.
+                if !crate::select_main_context::job_permit_mark_issued() {
+                    return Err(McError::Superseded(
+                        "MC goto press superseded before dispatch; no press sent".to_owned(),
+                    ));
+                }
                 let pressed = crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS);
                 crate::mc_presentation_trace::press_result(
                     trace.as_ref(),
@@ -2279,6 +2299,7 @@ pub(crate) mod live {
                         "post",
                         format_args!(" route=mc-ax-press target={sid} result=ok"),
                     );
+                    crate::select_main_context::emit_job_issue("mc-ax-press");
                 }
                 pressed.map_err(|code| {
                     McError::Dispatch(format!(

@@ -3925,6 +3925,7 @@ mod send_join_tests {
             select_pending: VecDeque::new(),
             select_busy: false,
             select_claim_pending: false,
+            select_actuator: Default::default(),
             selection_focus_pending: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,

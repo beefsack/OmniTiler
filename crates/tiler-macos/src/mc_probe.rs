@@ -205,6 +205,12 @@ pub enum McError {
     Blocked(String),
     System(String),
     Dispatch(String),
+    /// Local latest-world supersession checked at the actual first MC
+    /// effect: the job's issue permit was revoked before issuance, so no
+    /// native toggle/press was sent. Distinct from `Blocked` (a gate
+    /// refusal) and from `Dispatch` (an effect may have run): nothing was
+    /// attempted, and the outcome is never a native refusal.
+    Superseded(String),
 }
 
 impl std::fmt::Display for McError {
@@ -214,6 +220,7 @@ impl std::fmt::Display for McError {
             Self::Ownership(r) => write!(f, "ownership refused: {r}"),
             Self::Blocked(r) => write!(f, "blocked: {r}"),
             Self::System(r) | Self::Dispatch(r) => write!(f, "mission-control probe error: {r}"),
+            Self::Superseded(r) => write!(f, "superseded before dispatch: {r}"),
         }
     }
 }

@@ -87,6 +87,7 @@ fn refusal(reason: &str) -> SelectFailure {
         baseline: None,
         creation: None,
         attempt_ms: 0,
+        superseded: false,
     }
 }
 
@@ -142,6 +143,11 @@ impl Script {
                 result: out.result,
                 proof: out.proof,
                 base: job.submitted_at,
+                target_workspace: None,
+                superseded: false,
+                issue_permit: None,
+                #[cfg(target_os = "macos")]
+                detached_view: false,
             }
         })
     }
@@ -184,6 +190,7 @@ fn serialized_admission_frees_only_on_poll() {
         wake: wake.clone(),
         cancel: Arc::new(AtomicBool::new(false)),
         submitted_at: Instant::now(),
+        issue_permit: None,
     };
     thread.submit(job("op-1")).expect("first submits");
     assert!(thread.is_busy());
@@ -237,6 +244,7 @@ fn settle_wake_sets_once_clears_on_poll_and_covers_refusals() {
         wake: wake.clone(),
         cancel: Arc::new(AtomicBool::new(false)),
         submitted_at: Instant::now(),
+        issue_permit: None,
     };
     thread.submit(job("op-1")).expect("first submits");
     // Bounded wait for the owner to stage (5 ms sleeps like poll_block).
@@ -299,6 +307,7 @@ fn terminal_finish_pokes_installed_main_wake() {
         wake: wake.clone(),
         cancel: Arc::new(AtomicBool::new(false)),
         submitted_at: Instant::now(),
+        issue_permit: None,
     };
     thread.submit(job).expect("submits");
     // Causal wait on the installed main wake (flag-set then signal):
@@ -400,6 +409,11 @@ fn reply_plan_previous_actuates_bound_target() {
                 result,
                 proof,
                 base: job.submitted_at,
+                target_workspace: None,
+                superseded: false,
+                issue_permit: None,
+                #[cfg(target_os = "macos")]
+                detached_view: false,
             }
         }));
     // Core-resolved previous target rides the reply plan (binding plus
@@ -423,6 +437,7 @@ fn reply_plan_previous_actuates_bound_target() {
         wake: wake.clone(),
         cancel: Arc::new(AtomicBool::new(false)),
         submitted_at: Instant::now(),
+        issue_permit: None,
     };
     thread.submit(job).expect("previous submits");
     let done = poll_block(&thread);
@@ -470,6 +485,11 @@ fn cancelled_job_terminal_completes_without_actuation_and_frees_lane() {
                 result: Err(refusal(reason)),
                 proof: None,
                 base: job.submitted_at,
+                target_workspace: None,
+                superseded: false,
+                issue_permit: None,
+                #[cfg(target_os = "macos")]
+                detached_view: false,
             }
         },
     ));
@@ -491,6 +511,7 @@ fn cancelled_job_terminal_completes_without_actuation_and_frees_lane() {
             wake: wake.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             submitted_at: Instant::now(),
+            issue_permit: None,
         })
         .expect("submits");
     assert!(thread.cancel());
@@ -529,6 +550,7 @@ fn cancelled_job_terminal_completes_without_actuation_and_frees_lane() {
             wake: wake.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             submitted_at: Instant::now(),
+            issue_permit: None,
         })
         .expect("lane free after cancel");
 }
@@ -563,6 +585,11 @@ fn cancelled_inflight_job_settles_promptly_through_latch() {
                 )),
                 proof: None,
                 base: job.submitted_at,
+                target_workspace: None,
+                superseded: false,
+                issue_permit: None,
+                #[cfg(target_os = "macos")]
+                detached_view: false,
             }
         },
     ));
@@ -584,6 +611,7 @@ fn cancelled_inflight_job_settles_promptly_through_latch() {
             wake: wake.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             submitted_at: Instant::now(),
+            issue_permit: None,
         })
         .expect("submits");
     let t0 = Instant::now();
@@ -636,6 +664,7 @@ fn failure_carries_proof_and_later_request_succeeds() {
         wake: wake.clone(),
         cancel: Arc::new(AtomicBool::new(false)),
         submitted_at: Instant::now(),
+        issue_permit: None,
     };
     thread.submit(job("op-fail")).expect("submits");
     let failed = poll_block(&thread);
@@ -666,6 +695,11 @@ fn busy_poll_is_nonblocking_while_owner_runs() {
                 result: Ok(effect(1001, 1002)),
                 proof: None,
                 base: job.submitted_at,
+                target_workspace: None,
+                superseded: false,
+                issue_permit: None,
+                #[cfg(target_os = "macos")]
+                detached_view: false,
             }
         }));
     thread
@@ -683,6 +717,7 @@ fn busy_poll_is_nonblocking_while_owner_runs() {
             wake: wake.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             submitted_at: Instant::now(),
+            issue_permit: None,
         })
         .expect("submits");
     let t0 = Instant::now();
@@ -769,6 +804,11 @@ fn shutdown_pending_job_terminal_completes_without_actuation() {
                     result: Err(refusal("select refused: cancelled before dispatch")),
                     proof: None,
                     base: job.submitted_at,
+                    target_workspace: None,
+                    superseded: false,
+                    issue_permit: None,
+                    #[cfg(target_os = "macos")]
+                    detached_view: false,
                 };
             }
             act.store(true, Ordering::SeqCst);
@@ -782,6 +822,11 @@ fn shutdown_pending_job_terminal_completes_without_actuation() {
                 result: Err(refusal("executor actuated a shutdown job")),
                 proof: None,
                 base: job.submitted_at,
+                target_workspace: None,
+                superseded: false,
+                issue_permit: None,
+                #[cfg(target_os = "macos")]
+                detached_view: false,
             }
         },
     ));
@@ -803,6 +848,7 @@ fn shutdown_pending_job_terminal_completes_without_actuation() {
             wake: wake.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             submitted_at: Instant::now(),
+            issue_permit: None,
         })
         .expect("submits");
     thread.request_shutdown();
@@ -851,6 +897,11 @@ fn shutdown_inflight_failure_proof_adopts_as_owned_residue() {
                 )),
                 proof: Some(proof(888)),
                 base: job.submitted_at,
+                target_workspace: None,
+                superseded: false,
+                issue_permit: None,
+                #[cfg(target_os = "macos")]
+                detached_view: false,
             }
         },
     ));
@@ -869,6 +920,7 @@ fn shutdown_inflight_failure_proof_adopts_as_owned_residue() {
             wake: wake.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             submitted_at: Instant::now(),
+            issue_permit: None,
         })
         .expect("submits");
     // Shutdown only after the owner took the job inflight so the scripted
@@ -924,6 +976,11 @@ fn shutdown_after_create_proof_terminal_orders_cleanup_newest_first() {
                 result: Ok(effect(1001, 2003)),
                 proof: Some(proof(2003)),
                 base: job.submitted_at,
+                target_workspace: None,
+                superseded: false,
+                issue_permit: None,
+                #[cfg(target_os = "macos")]
+                detached_view: false,
             }
         },
     ));
@@ -942,6 +999,7 @@ fn shutdown_after_create_proof_terminal_orders_cleanup_newest_first() {
             wake: wake.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             submitted_at: Instant::now(),
+            issue_permit: None,
         })
         .expect("submits");
     // Shutdown only after the owner took the job inflight so the scripted
@@ -987,23 +1045,39 @@ fn controller_shutdown_request_reaps_idle() {
     assert_eq!(idle.try_reap(), Some(false));
 }
 
-/// Controller submit path (caffeinate companion plus production owner)
-/// is macOS-only. The previous toggle with empty owner history refuses
-/// before any topology post leg, so this performs zero Space effects while
-/// proving the real submit/poll/refusal/resubmit lane end to end.
+#[cfg(target_os = "macos")]
+fn refusing_controller() -> SelectController {
+    SelectController::with_test_executor(Box::new(|job, _| SelectCompletion {
+        operation_id: job.claim.operation_id.clone(),
+        target_output: None,
+        target_workspace: None,
+        result: Err(crate::workspace_select::SelectFailure {
+            reason: "scripted owner refusal".to_owned(),
+            setter: tiler_core::world_report::FrameSetter::Refused,
+            pre: None,
+            post: None,
+            baseline: None,
+            creation: None,
+            attempt_ms: 0,
+            superseded: false,
+        }),
+        proof: None,
+        base: job.submitted_at,
+        superseded: false,
+        issue_permit: job.issue_permit.clone(),
+        detached_view: false,
+    }))
+}
+
+/// Exercise the real controller and serialized lane without a WindowServer
+/// or a main-thread AppKit request from the test worker.
 #[cfg(target_os = "macos")]
 #[test]
 fn controller_submit_poll_refusal_then_resubmit() {
     let wake = SpaceSelectWake::new();
     let published = displays();
-    let mut controller = SelectController::new();
+    let mut controller = refusing_controller();
     assert!(!controller.is_busy());
-    // Warm the one-time Secure-Input framework init outside the measured
-    // window: a cold `IsSecureEventInputEnabled` resolution initializes
-    // SkyLight/CFBundle directory state once per process (~10+s on some
-    // hosts). The product amortizes it over its lifetime, so the lane
-    // bound below measures the lane, not framework init.
-    let _ = crate::ffi::secure_input_known();
     controller
         .submit(
             &tap_claim(InputSemanticAction::WorkspacePrevious, "op-prev"),
@@ -1011,16 +1085,13 @@ fn controller_submit_poll_refusal_then_resubmit() {
         )
         .expect("first submits");
     assert!(controller.is_busy());
-    // Generous bound: the lane itself settles in milliseconds, but a loaded
-    // host (full parallel suite) slows even warmed framework reads; the
-    // bound still detects a wedged owner.
     let t0 = Instant::now();
     let (completion, _reaped) = loop {
         if let Some(done) = controller.poll() {
             break done;
         }
         assert!(
-            t0.elapsed() < Duration::from_secs(60),
+            t0.elapsed() < Duration::from_secs(5),
             "controller completion never staged"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -1028,7 +1099,7 @@ fn controller_submit_poll_refusal_then_resubmit() {
     assert_eq!(completion.operation_id.as_deref(), Some("op-prev"));
     assert!(
         completion.result.is_err(),
-        "empty previous history refuses without actuation"
+        "terminal owner refusal reaches the controller"
     );
     assert!(completion.proof.is_none());
     assert!(!controller.is_busy());
@@ -1038,6 +1109,87 @@ fn controller_submit_poll_refusal_then_resubmit() {
             submit_legs(&wake, &published, true),
         )
         .expect("lane free after refusal poll");
+}
+
+/// The stored issue permit attaches to the NEXT successful submit
+/// only: an early busy error retains it, and the submit that finally
+/// queues consumes it (the following submit carries none).
+#[cfg(target_os = "macos")]
+#[test]
+fn issue_permit_attaches_to_next_submit_only_and_survives_early_error() {
+    let wake = SpaceSelectWake::new();
+    let published = displays();
+    let mut controller = refusing_controller();
+    let poll_one = |controller: &mut SelectController| {
+        let t0 = Instant::now();
+        loop {
+            if let Some((completion, _reaped)) = controller.poll() {
+                break completion;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "controller completion never staged"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let permit = |id: u64, op: &str| {
+        crate::select_actuator::SelectIssuePermit::new(
+            id,
+            op.to_owned(),
+            tiler_core::directional::OutputId("macos-display-1".to_owned()),
+            0,
+            None,
+        )
+    };
+    controller.set_issue_permit(Some(permit(5, "op-permit-1")));
+    controller
+        .submit(
+            &tap_claim(InputSemanticAction::WorkspacePrevious, "op-permit-1"),
+            submit_legs(&wake, &published, true),
+        )
+        .expect("first submits");
+    // Busy-submit errors before any job queues: the next permit set
+    // here must survive that error and attach to the following submit.
+    controller.set_issue_permit(Some(permit(6, "op-permit-2")));
+    assert!(
+        controller
+            .submit(
+                &tap_claim(InputSemanticAction::WorkspacePrevious, "op-permit-busy"),
+                submit_legs(&wake, &published, true),
+            )
+            .is_err(),
+        "busy lane refuses the second submit"
+    );
+    let first = poll_one(&mut controller);
+    assert_eq!(
+        first.issue_permit.as_ref().map(|p| p.id()),
+        Some(5),
+        "first submit carried the first permit"
+    );
+    controller
+        .submit(
+            &tap_claim(InputSemanticAction::WorkspacePrevious, "op-permit-2"),
+            submit_legs(&wake, &published, true),
+        )
+        .expect("retained permit attaches to the retry submit");
+    let second = poll_one(&mut controller);
+    assert_eq!(
+        second.issue_permit.as_ref().map(|p| p.id()),
+        Some(6),
+        "retry submit carried the retained permit"
+    );
+    controller
+        .submit(
+            &tap_claim(InputSemanticAction::WorkspacePrevious, "op-permit-3"),
+            submit_legs(&wake, &published, true),
+        )
+        .expect("third submits");
+    let third = poll_one(&mut controller);
+    assert!(
+        third.issue_permit.is_none(),
+        "consumed permit is never carried by a later submit"
+    );
 }
 
 fn geometry(cg_id: u32, uuid: Option<&str>) -> crate::topology::DisplayGeometry {

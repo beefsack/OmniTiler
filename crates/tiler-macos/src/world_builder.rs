@@ -307,6 +307,16 @@ pub(crate) struct ReportInput<'a> {
     pub gesture_barrier: bool,
     /// Primary output (`None` = first output in context order).
     pub primary_output: Option<OutputId>,
+    /// Output-local selector mask, sealed by the caller at report-build
+    /// time against the causal publication and the current issue state
+    /// (never a wallclock reading): the named output — and only that
+    /// output — publishes `currentKnown: false`, `currentNative: null`,
+    /// and `detachedCurrent: null` (both current arms suppressed), so a
+    /// read captured before an issued select can never pose as the
+    /// post-issue selector when it is delivered late. Sibling outputs
+    /// keep their observed current arms, and this output's native order,
+    /// occupancy, screens, and every window/frame fact ride unchanged.
+    pub masked_output: Option<OutputId>,
     /// Adapter monotonic clock in milliseconds (arbitrary process epoch).
     /// `0` means unreported (stage 1: no clock source claimed).
     pub monotonic_ms: u64,
@@ -378,6 +388,7 @@ impl<'a> ReportInput<'a> {
             incomplete_outputs: &[],
             gesture_barrier: false,
             primary_output: None,
+            masked_output: None,
             monotonic_ms: 0,
             cursor: None,
             cursor_hit: None,
@@ -499,13 +510,17 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
                     count: None,
                 })
                 .collect();
+            // Selector mask: strictly this output's two current arms go
+            // false/null/null; native order, occupancy, and every other
+            // output's observation are untouched.
+            let masked = input.masked_output.as_ref() == Some(output);
             NativeObservation {
                 output: output.clone(),
                 native_order,
-                current_known: current_native.is_some() || detached_current.is_some(),
-                current_native,
+                current_known: !masked && (current_native.is_some() || detached_current.is_some()),
+                current_native: if masked { None } else { current_native },
                 occupancy,
-                detached_current,
+                detached_current: if masked { None } else { detached_current },
             }
         })
         .collect();
@@ -1022,6 +1037,113 @@ mod tests {
         assert_eq!(report.screens[1].full_rect, Some(rect(1440, 0, 1440, 900)));
         assert_eq!(report.screens[0].work_area, Some(rect(0, 25, 1440, 875)));
         assert!(report.inventory_complete);
+    }
+
+    #[test]
+    fn builder_mask_is_output_local_false_null_null_both_arms() {
+        // B3 selector mask: strictly the named output publishes
+        // false/null/null across BOTH current arms (Desktop native and
+        // detached); the sibling output keeps its observed current, and
+        // masked-output window/frame facts ride unchanged.
+        use tiler_core::world_report::{FrameAttempt, FramePurpose, FrameSetter};
+        let mut ctx = two_display_ctx();
+        // Second display carries no current Desktop: its current arm is
+        // the detached surface, so both arms are exercised across the
+        // two mask builds below.
+        ctx.domains[2].current = false;
+        ctx.domains.push(native_domain(2, 22, false, 1440, 1440));
+        ctx.detached_spaces.insert(9, (2, true));
+        let out1 = OutputId(crate::topology::output_key(1));
+        let out2 = OutputId(crate::topology::output_key(2));
+        let mut members: BTreeMap<DomainKey, Vec<(u32, ObservedWindow)>> = BTreeMap::new();
+        members.insert(
+            key(&out1.0, "space-11"),
+            vec![(1001, observed(2, 10, 30, 400, 300))],
+        );
+        let detached_members: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+        let frame = FrameAttempt {
+            window: WindowId("1001_2".to_owned()),
+            target: rect(10, 30, 400, 300),
+            disposition: FrameSetter::Accepted,
+            readback: Some(rect(10, 30, 400, 300)),
+            dpi_before: None,
+            dpi_after: None,
+            attempt_id: 7,
+            attempt_ms: Some(3),
+            purpose: FramePurpose::Layout,
+        };
+        let build = |masked: Option<OutputId>| {
+            let (closed, unreadable) = (Vec::new(), BTreeMap::new());
+            let memory = empty_memory();
+            let owned_id = "req-mask".to_owned();
+            let mut input = ReportInput::new(
+                INCARNATION,
+                GENERATION,
+                &ctx,
+                1,
+                1,
+                &owned_id,
+                &members,
+                &memory,
+                &closed,
+                &unreadable,
+                &[],
+                "",
+                false,
+            );
+            input.detached_members = Some(&detached_members);
+            input.frames = std::slice::from_ref(&frame);
+            input.masked_output = masked;
+            build_report(&mut input)
+        };
+        let row = |report: &WorldReportV4, output: &OutputId| {
+            report
+                .native
+                .iter()
+                .find(|row| row.output == *output)
+                .expect("one native row per output")
+                .clone()
+        };
+        // Unmasked baseline: Desktop arm on out1, detached arm on out2.
+        let plain = build(None);
+        assert!(row(&plain, &out1).current_known);
+        assert_eq!(
+            row(&plain, &out1).current_native.as_deref(),
+            Some("space-11")
+        );
+        assert!(row(&plain, &out2).current_known);
+        assert_eq!(row(&plain, &out2).current_native, None);
+        assert!(row(&plain, &out2).detached_current.is_some());
+        // Mask out1: false/null/null there; sibling detached arm intact.
+        let masked1 = build(Some(out1.clone()));
+        let m1 = row(&masked1, &out1);
+        assert!(!m1.current_known);
+        assert_eq!(m1.current_native, None);
+        assert_eq!(m1.detached_current, None);
+        assert_eq!(
+            m1.native_order,
+            vec!["space-11".to_owned(), "space-12".to_owned()]
+        );
+        let s2 = row(&masked1, &out2);
+        assert!(s2.current_known);
+        assert!(s2.detached_current.is_some());
+        // Mask out2: detached arm suppressed too; sibling Desktop intact.
+        let masked2 = build(Some(out2.clone()));
+        let m2 = row(&masked2, &out2);
+        assert!(!m2.current_known);
+        assert_eq!(m2.current_native, None);
+        assert_eq!(m2.detached_current, None);
+        let s1 = row(&masked2, &out1);
+        assert!(s1.current_known);
+        assert_eq!(s1.current_native.as_deref(), Some("space-11"));
+        // Window and frame facts are never collateral of the mask.
+        for report in [&masked1, &masked2] {
+            assert!(
+                report.windows.iter().any(|fact| fact.window.0 == "1001_2"),
+                "masked output window facts still ride"
+            );
+            assert_eq!(report.frames, vec![frame.clone()]);
+        }
     }
 
     #[test]

@@ -143,6 +143,7 @@ pub mod runtime_types;
 mod runtime_worker;
 pub mod scope;
 pub mod scope_inspect;
+pub mod select_actuator;
 mod select_feedback;
 #[cfg(target_os = "macos")]
 mod select_main_context;

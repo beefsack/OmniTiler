@@ -18,6 +18,9 @@ struct Fake {
     drift: bool,
     detached_target_proven: bool,
     detached_fullscreen: bool,
+    superseded_select: bool,
+    superseded_create: bool,
+    require_source: bool,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -41,10 +44,16 @@ impl Default for Fake {
             drift: false,
             detached_target_proven: false,
             detached_fullscreen: false,
+            superseded_select: false,
+            superseded_create: false,
+            require_source: false,
         }
     }
 }
 impl SelectionBackend for Fake {
+    fn requires_incorporated_source(&self) -> bool {
+        self.require_source
+    }
     fn display_count(&mut self) -> Result<usize, String> {
         Ok(self.displays)
     }
@@ -94,6 +103,11 @@ impl SelectionBackend for Fake {
         &mut self,
         _: &SelectionSnapshot,
     ) -> Result<(), crate::workspace_select::DispatchError> {
+        if self.superseded_create {
+            return Err(DispatchError::superseded(
+                "test supersession before create post".to_owned(),
+            ));
+        }
         self.creates += 1;
         if self.effect {
             let next = if !self.row.spaces.contains(&21) {
@@ -115,6 +129,11 @@ impl SelectionBackend for Fake {
         _: &SelectionSnapshot,
         sid: u64,
     ) -> Result<(), crate::workspace_select::DispatchError> {
+        if self.superseded_select {
+            return Err(DispatchError::superseded(
+                "test supersession before select post".to_owned(),
+            ));
+        }
         self.selects.push(sid);
         if self.effect {
             self.row.current = sid;
@@ -203,6 +222,119 @@ fn reply_reuse_selects_bound_target_with_baseline() {
     assert_eq!(fake.selects, vec![3]);
     assert!(state.take_trailing_proof().is_none());
     assert!(success.creation.is_none());
+}
+
+#[test]
+fn fresh_but_unincorporated_source_never_selects_or_spends_creation_authority() {
+    for (binding, creation) in [
+        (Some("space-3"), None),
+        (None, Some(("cop-3", "ws-3", "macos-display-1"))),
+    ] {
+        let mut fake = Fake {
+            require_source: true,
+            ..Fake::default()
+        };
+        let mut state = SelectionState::default();
+        for baseline in [None, Some(3)] {
+            let claim = plan_claim(
+                Action::WorkspaceSelect { index: 3 },
+                "op-3",
+                "macos-display-1",
+                "ws-3",
+                binding,
+                creation,
+                baseline,
+            );
+            let failure =
+                drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+                    .expect_err("unincorporated source defers before native issue");
+            assert!(failure.superseded);
+            assert!(failure.creation.is_none());
+            assert!(fake.selects.is_empty());
+            assert_eq!(fake.creates, 0);
+            assert!(!state.is_creation_spent("cop-3"));
+        }
+        let claim = plan_claim(
+            Action::WorkspaceSelect { index: 3 },
+            "op-3",
+            "macos-display-1",
+            "ws-3",
+            binding,
+            creation,
+            Some(20),
+        );
+        let success = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+            .expect("core incorporation of the actual source allows the still-latest work");
+        assert_eq!(fake.selects, [success.effect.target]);
+        assert_eq!(fake.creates, usize::from(creation.is_some()));
+    }
+}
+
+#[test]
+fn superseded_select_leg_is_typed_with_zero_posts() {
+    let mut fake = Fake {
+        superseded_select: true,
+        ..Fake::default()
+    };
+    let mut state = SelectionState::default();
+    let claim = plan_claim(
+        Action::WorkspaceSelect { index: 2 },
+        "op-sup-1",
+        "macos-display-1",
+        "ws-2",
+        Some("space-3"),
+        None,
+        Some(20),
+    );
+    let failure = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect_err("superseded backend select refuses the drain");
+    assert!(failure.superseded, "typed superseded outcome: {failure:?}");
+    assert_eq!(failure.setter, FrameSetter::Refused);
+    assert!(fake.selects.is_empty(), "zero select posts");
+    assert_eq!(fake.row.current, 20, "no actuation");
+}
+
+#[test]
+fn superseded_create_leg_unspends_creation_and_retry_succeeds() {
+    let mut fake = Fake {
+        superseded_create: true,
+        ..Fake::default()
+    };
+    let mut state = SelectionState::default();
+    let claim = plan_claim(
+        Action::WorkspaceSelect { index: 3 },
+        "op-sup-2",
+        "macos-display-1",
+        "ws-3",
+        None,
+        Some(("cop-sup-2", "ws-3", "macos-display-1")),
+        Some(20),
+    );
+    let failure = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect_err("superseded backend create refuses the drain");
+    assert!(failure.superseded, "typed superseded outcome: {failure:?}");
+    assert_eq!(fake.creates, 0, "zero create posts");
+    assert_eq!(fake.row.spaces, vec![20, 3], "no append happened");
+    assert!(
+        !state.is_creation_spent("cop-sup-2"),
+        "creation authority unspent on supersession"
+    );
+    // The same desire may be retried once authority is reissued: the
+    // unspend above is what makes this second drain legal.
+    fake.superseded_create = false;
+    let claim = plan_claim(
+        Action::WorkspaceSelect { index: 3 },
+        "op-sup-2",
+        "macos-display-1",
+        "ws-3",
+        None,
+        Some(("cop-sup-2", "ws-3", "macos-display-1")),
+        Some(20),
+    );
+    let success = drain_claimed_select_with(&mut state, &mut fake, claim, &open_gates(), true)
+        .expect("retry after supersession creates exactly once");
+    assert_eq!(fake.creates, 1);
+    assert!(success.effect.created.is_some());
 }
 
 #[test]

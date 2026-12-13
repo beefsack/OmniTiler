@@ -481,6 +481,23 @@ pub(crate) enum GesturePairsOutcome {
 /// counts.
 #[cfg(target_os = "macos")]
 pub(crate) fn post_gesture_pairs(sign: f64, pairs: usize) -> GesturePairsOutcome {
+    post_gesture_pairs_guarded(sign, pairs, None)
+}
+
+/// [`post_gesture_pairs`] with a checked-before-first-post guard: the
+/// guard runs at the exact pre-first-`CGEvent::post` point (after every
+/// safety gate, the lock-screen foreground marshal, and the first
+/// `began` event creation — all of which can still refuse with zero
+/// posts), immediately before that first post and nothing else. A
+/// guard refusal is a zero-post [`GesturePairsOutcome::Refused`] with
+/// the guard's error string. `None` is the unchanged unguarded baseline
+/// every other caller (send lanes) rides.
+#[cfg(target_os = "macos")]
+pub(crate) fn post_gesture_pairs_guarded(
+    sign: f64,
+    pairs: usize,
+    guard: Option<&dyn Fn() -> Result<(), String>>,
+) -> GesturePairsOutcome {
     use objc2_core_graphics::CGEventTapLocation;
     let mut report = GesturePostReport {
         began_posted: 0,
@@ -509,6 +526,7 @@ pub(crate) fn post_gesture_pairs(sign: f64, pairs: usize) -> GesturePairsOutcome
             error: "gesture began refused: lock screen pre-dispatch".to_owned(),
         };
     }
+    let mut guard_pending = guard.is_some();
     for _ in 0..pairs {
         let began = match gesture_event(sign, GESTURE_PHASE_BEGAN) {
             Some(e) => e,
@@ -519,6 +537,14 @@ pub(crate) fn post_gesture_pairs(sign: f64, pairs: usize) -> GesturePairsOutcome
                 };
             }
         };
+        if guard_pending {
+            guard_pending = false;
+            if let Some(guard) = guard
+                && let Err(error) = guard()
+            {
+                return GesturePairsOutcome::Refused { report, error };
+            }
+        }
         objc2_core_graphics::CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&began));
         report.began_posted += 1;
         let ended = match gesture_event(sign, GESTURE_PHASE_ENDED) {
@@ -535,6 +561,21 @@ pub(crate) fn post_gesture_pairs(sign: f64, pairs: usize) -> GesturePairsOutcome
         report.ended_posted += 1;
     }
     GesturePairsOutcome::Paired(report)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn post_gesture_pairs_guarded(
+    _sign: f64,
+    _pairs: usize,
+    _guard: Option<&dyn Fn() -> Result<(), String>>,
+) -> GesturePairsOutcome {
+    GesturePairsOutcome::Refused {
+        report: GesturePostReport {
+            began_posted: 0,
+            ended_posted: 0,
+        },
+        error: "gesture posts are macOS-only".to_owned(),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

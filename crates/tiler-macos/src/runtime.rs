@@ -58,6 +58,7 @@ pub use crate::runtime_types::{
     TerminateOutcome, TileBinding, TopologyMode, WorkerReadiness, parse_window_id, window_id,
 };
 pub use crate::scope::{AppScope, ProcessIdentity};
+pub use crate::select_actuator::SelectIssuePermit;
 pub use crate::topology::TopologySnapshot;
 /// Shared fixed-size admission predicate plus hint vector, re-exported so
 /// offline tests drive both D1 predicate modes without a core dependency.
@@ -321,6 +322,7 @@ impl Runtime {
                 select_pending: VecDeque::new(),
                 select_busy: false,
                 select_claim_pending: false,
+                select_actuator: Default::default(),
                 selection_focus_pending: None,
                 arrival_captures: BTreeMap::new(),
                 selection_focus_floor_seq: 0,
@@ -393,6 +395,7 @@ impl Runtime {
             select_pending: VecDeque::new(),
             select_busy: false,
             select_claim_pending: false,
+            select_actuator: Default::default(),
             selection_focus_pending: None,
             arrival_captures: BTreeMap::new(),
             selection_focus_floor_seq: 0,
@@ -1000,10 +1003,9 @@ impl RuntimeHandle {
     /// after a creation receipt's completed after-image read is causally
     /// able to prove it; a publication merely delivered later is not.
     ///
-    /// When the engine holds pending or deferred creation receipts (or one
-    /// is still queued), one scope-limited reconcile is enqueued after the
-    /// publication so the covering report runs even without a further
-    /// observation.
+    /// When the engine or actuator owes terminal evidence, one
+    /// scope-limited reconcile is enqueued after publication so the
+    /// covering report runs without a further input or app observation.
     pub(crate) fn update_topology_read(
         &self,
         snapshot: TopologySnapshot,
@@ -1055,7 +1057,7 @@ impl RuntimeHandle {
             (
                 (before - queue.len()) as u64,
                 changed,
-                guard.creation_receipt_pending,
+                guard.creation_receipt_pending || guard.actuator_reconciliation_pending(),
             )
         };
         if changed {
@@ -1079,9 +1081,8 @@ impl RuntimeHandle {
         }
         emit(&self.shared, 0, 0, revision, "topology", "updated", 0);
         if reconcile {
-            // Scope-limited receipt reconcile: the engine itself decides
-            // whether this publication can carry a pending or deferred
-            // receipt before opening any report, so no speculative wake runs.
+            // The engine checks the native capture and owed receipts once
+            // the job reaches the front of the queue.
             let _ = self
                 .inbox
                 .send_control(crate::runtime_thread::EngineJob::CreationReceiptReconcile);
@@ -1112,33 +1113,30 @@ impl RuntimeHandle {
     /// Advance the causal publication of the *already published* native
     /// context for one same-content snapshot read that began at
     /// `read_started`. Change-only republication skips identical topology,
-    /// but a pending or deferred creation receipt can still wait for a
-    /// publication begun after its completed after-image read; the content
-    /// already reflects the append, so this refreshes only the causal
-    /// identity (never rebuilds or re-derives the context, never bumps the
-    /// invalidation clock). Returns the fresh publication when an owed
-    /// receipt made it necessary, and queues the same scope-limited
-    /// reconcile after releasing the publication lock.
-    #[cfg(target_os = "macos")]
+    /// but a terminal effect can still owe a publication begun after
+    /// receipt acquisition. Refresh only the causal identity, leaving the
+    /// native context and observation clock intact, and schedule the
+    /// same scope-limited reconcile after releasing the publication lock.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn refresh_publication_read(
         &self,
         read_started: u64,
     ) -> Option<crate::runtime_types::NativePublication> {
-        let (publication, reconcile) = {
+        let publication = {
             let mut guard = lock_shared(&self.shared);
-            if !guard.creation_receipt_pending || guard.native_context.is_none() {
+            if guard.native_context.is_none()
+                || !(guard.creation_receipt_pending || guard.actuator_reconciliation_pending())
+            {
                 return None;
             }
             let publication = crate::runtime_types::NativePublication::begun_at(read_started);
             guard.native_publication = Some(publication);
-            (Some(publication), guard.creation_receipt_pending)
+            publication
         };
-        if reconcile {
-            let _ = self
-                .inbox
-                .send_control(crate::runtime_thread::EngineJob::CreationReceiptReconcile);
-        }
-        publication
+        let _ = self
+            .inbox
+            .send_control(crate::runtime_thread::EngineJob::CreationReceiptReconcile);
+        Some(publication)
     }
 
     /// Test-support only: stamp a causal start, run `reread` (the caller's

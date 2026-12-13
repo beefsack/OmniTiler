@@ -62,9 +62,42 @@ const WALLPAPER_AGENT_EXE: &str =
 /// foreground diagnostic, not a timing instrument.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    static CAPTURE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn capturing() -> bool {
+    CAPTURE.with(|capture| capture.borrow().is_some())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn capture_timing(run: impl FnOnce()) -> String {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            end_select();
+            CAPTURE.with(|capture| capture.borrow_mut().take());
+        }
+    }
+
+    CAPTURE.with(|capture| {
+        assert!(capture.borrow().is_none(), "trace capture cannot nest");
+        *capture.borrow_mut() = Some(String::new());
+    });
+    let _reset = Reset;
+    run();
+    CAPTURE.with(|capture| std::mem::take(capture.borrow_mut().as_mut().unwrap()))
+}
+
 /// Whether the presentation trace is armed for this run.
 #[must_use]
 pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if capturing() {
+        return true;
+    }
     ENABLED.load(Ordering::Acquire)
 }
 
@@ -100,12 +133,17 @@ impl Drop for Scope {
 #[derive(Debug, Clone)]
 pub(crate) enum Identity {
     Operation(Arc<str>),
+    OperationOnOutput {
+        operation: Arc<str>,
+        output: Arc<str>,
+    },
     Action(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum IdentityRef<'a> {
     Operation(&'a str),
+    OperationOnOutput(&'a str, &'a str),
     Action(&'static str),
 }
 
@@ -113,6 +151,9 @@ impl Identity {
     fn view(&self) -> IdentityRef<'_> {
         match self {
             Self::Operation(operation) => IdentityRef::Operation(operation),
+            Self::OperationOnOutput { operation, output } => {
+                IdentityRef::OperationOnOutput(operation, output)
+            }
             Self::Action(action) => IdentityRef::Action(action),
         }
     }
@@ -121,8 +162,15 @@ impl Identity {
 impl<'a> IdentityRef<'a> {
     fn field(self) -> (&'static str, &'a str) {
         match self {
-            Self::Operation(operation) => ("op", operation),
+            Self::Operation(operation) | Self::OperationOnOutput(operation, _) => ("op", operation),
             Self::Action(action) => ("action", action),
+        }
+    }
+
+    fn output(self) -> Option<&'a str> {
+        match self {
+            Self::OperationOnOutput(_, output) => Some(output),
+            Self::Operation(_) | Self::Action(_) => None,
         }
     }
 }
@@ -159,20 +207,32 @@ pub(crate) fn timing_now_us() -> u64 {
 pub(crate) fn identity_for(
     operation_id: Option<&str>,
     action: Option<&'static str>,
+    output: Option<&str>,
 ) -> Option<Identity> {
     if !enabled() {
         return None;
     }
-    match operation_id {
-        Some(operation) if !operation.is_empty() => Some(Identity::Operation(Arc::from(operation))),
-        _ => action.map(Identity::Action),
+    if let Some(operation) = operation_id.filter(|operation| !operation.is_empty()) {
+        let operation = Arc::from(operation);
+        return Some(match output {
+            Some(output) => Identity::OperationOnOutput {
+                operation,
+                output: Arc::from(output),
+            },
+            None => Identity::Operation(operation),
+        });
     }
+    action.map(Identity::Action)
 }
 
 /// Record the identity of the selection job about to execute on this
 /// thread. Disabled: one flag load, no allocation.
-pub(crate) fn begin_select(operation_id: Option<&str>, action: Option<&'static str>) {
-    let identity = identity_for(operation_id, action);
+pub(crate) fn begin_select(
+    operation_id: Option<&str>,
+    action: Option<&'static str>,
+    output: Option<&str>,
+) {
+    let identity = identity_for(operation_id, action, output);
     if identity.is_none() && !enabled() {
         return;
     }
@@ -403,7 +463,11 @@ fn stop_active_sampler() {
 
 // Record grammar (one line per event, all on the common monotonic clock):
 //   tiler-diag stage=mc-presentation ms=<u64> op=op-N|action=<id> event=<...>
-// Timing events add us=<u64> (same origin; ms kept), subtracting exactly:
+// Timing events add us=<u64> (same origin; ms kept). Native per-output
+// stages carry out=<output>; the core acknowledgement is per press.
+//   core-select-ack [input_us=] (command execution, not native application)
+//   issue (first native effect authorization stamp, emitted after the call)
+//   stale-refusal (genuine stale-source refusal, not unissued supersession)
 //   submit outcome= | owner-start [outcome=cancelled-before-dispatch]
 //   main-ticket-enqueue ticket= kind= [pid=] scope= request_wait_us=
 //   main-ticket-claim    ticket= kind= [pid=] scope= enqueue_us= wait_us=
@@ -421,6 +485,11 @@ fn stop_active_sampler() {
 //   post route= target= ... (actual post return only)
 //   arrival-verified route= target= outcome=arrived|noop
 //   settlement site=owner|owner-poll outcome= [total_us=]
+// For a measured burst, match core acknowledgements by op, native stages
+// by (op, out), and take successive issue/arrival stamps in actuator order.
+// Count stale-refusal records and posts for discarded intermediate targets
+// inside the selected burst, excluding the already-issued entry effect and
+// the converging target. These diagnostics never establish native authority.
 // Use press_ms to join repeated operation-less actions: every press-attempt,
 // arrival, and sampler line carries the press instant.
 // Events and their fields:
@@ -482,7 +551,13 @@ impl std::fmt::Write for IoSink<'_> {
 
 fn emit_at(ms: u64, identity: IdentityRef<'_>, event: &str, fields: std::fmt::Arguments<'_>) {
     let (key, value) = identity.field();
-    eprintln!("tiler-diag stage={STAGE} ms={ms} {key}={value} event={event}{fields}");
+    if let Some(output) = identity.output() {
+        eprintln!(
+            "tiler-diag stage={STAGE} ms={ms} {key}={value} out={output} event={event}{fields}"
+        );
+    } else {
+        eprintln!("tiler-diag stage={STAGE} ms={ms} {key}={value} event={event}{fields}");
+    }
 }
 
 /// The production timing-line formatter: writes one per-stage record
@@ -500,8 +575,12 @@ pub(crate) fn write_timing_line(
     let ms = us / 1_000;
     let _ = write!(
         out,
-        "tiler-diag stage={STAGE} ms={ms} us={us} {key}={value} event={event}{fields}"
+        "tiler-diag stage={STAGE} ms={ms} us={us} {key}={value}"
     );
+    if let Some(output) = identity.output() {
+        let _ = write!(out, " out={output}");
+    }
+    let _ = write!(out, " event={event}{fields}");
 }
 
 fn emit_timing_at(
@@ -510,6 +589,19 @@ fn emit_timing_at(
     event: &str,
     fields: std::fmt::Arguments<'_>,
 ) {
+    #[cfg(test)]
+    if CAPTURE.with(|capture| {
+        let mut capture = capture.borrow_mut();
+        if let Some(out) = capture.as_mut() {
+            write_timing_line(out, us, identity, event, fields);
+            out.push('\n');
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
     let stderr = std::io::stderr();
     let mut sink = IoSink(stderr.lock());
     write_timing_line(&mut sink, us, identity, event, fields);
@@ -540,6 +632,18 @@ pub(crate) fn emit_stage_at_for(
 ) {
     if enabled() {
         emit_timing_at(us, identity.view(), event, fields);
+    }
+}
+
+/// Emit an engine-side stage by exact operation without owning a trace identity.
+pub(crate) fn emit_operation_stage_at(
+    us: u64,
+    operation: &str,
+    event: &str,
+    fields: std::fmt::Arguments<'_>,
+) {
+    if enabled() {
+        emit_timing_at(us, IdentityRef::Operation(operation), event, fields);
     }
 }
 
@@ -1417,10 +1521,106 @@ impl PressTrace {
 #[cfg(test)]
 mod tests {
     use super::{
-        NativeState, Rect, SamplerStep, ShellRole, ShellState, ShellWindowSample, sampler_step,
-        shell_state, target_arrival,
+        IdentityRef, NativeState, Rect, SamplerStep, ShellRole, ShellState, ShellWindowSample,
+        sampler_step, shell_state, target_arrival, write_timing_line,
     };
     use crate::mc_probe::{DisplaySpaces, TopologySnapshot};
+
+    #[test]
+    fn wire_trace_accounts_for_all_press_latency_and_wasted_work_in_a_burst() {
+        // One already-issued effect, two superseded presses (one actually
+        // posts and one genuinely refuses), and the converging effect.
+        // An `issue` line may be emitted after the corresponding post; a
+        // concurrent sibling row for the same command is not our arrival.
+        let mut log = String::new();
+        for (seq, input, ack) in [
+            (7, 990, 1_020),
+            (8, 1_055, 1_080),
+            (9, 1_090, 1_100),
+            (10, 1_130, 1_145),
+        ] {
+            let operation = format!("op-{seq}");
+            write_timing_line(
+                &mut log,
+                ack,
+                IdentityRef::Operation(&operation),
+                "core-select-ack",
+                format_args!(" input_us={input}"),
+            );
+            log.push('\n');
+        }
+        for (op, output, event, stamp) in [
+            ("op-7", "out-a", "post", 1_060),
+            ("op-7", "out-a", "issue", 1_050),
+            ("op-7", "out-b", "arrival-verified", 1_075),
+            ("op-7", "out-a", "arrival-verified", 1_115),
+            ("op-8", "out-a", "issue", 1_120),
+            ("op-8", "out-a", "post", 1_125),
+            ("op-8", "out-a", "arrival-verified", 1_140),
+            ("op-9", "out-a", "stale-refusal", 1_141),
+            ("op-10", "out-a", "issue", 1_150),
+            ("op-10", "out-a", "post", 1_169),
+            ("op-10", "out-a", "arrival-verified", 1_200),
+        ] {
+            write_timing_line(
+                &mut log,
+                stamp,
+                IdentityRef::OperationOnOutput(op, output),
+                event,
+                format_args!(""),
+            );
+            log.push('\n');
+        }
+
+        let mut acknowledgements = std::collections::BTreeMap::new();
+        let mut issues = std::collections::BTreeMap::new();
+        let mut arrivals = std::collections::BTreeMap::new();
+        let mut stale_refusals = 0;
+        let mut wasted_posts = 0;
+        for line in log.lines() {
+            let fields: std::collections::HashMap<_, _> = line
+                .split_whitespace()
+                .filter_map(|word| word.split_once('='))
+                .collect();
+            assert_eq!(fields["stage"], "mc-presentation");
+            let us = fields["us"].parse::<u64>().expect("stage stamp");
+            let op = fields["op"];
+            if fields["event"] == "core-select-ack" {
+                let input = fields["input_us"].parse::<u64>().expect("input stamp");
+                acknowledgements.insert(op, (input, us));
+            } else if fields["out"] == "out-a" {
+                match fields["event"] {
+                    "issue" => {
+                        issues.insert(op, us);
+                    }
+                    "arrival-verified" => {
+                        arrivals.insert(op, us);
+                    }
+                    "stale-refusal" => stale_refusals += 1,
+                    "post" if op != "op-7" && op != "op-10" => wasted_posts += 1,
+                    _ => {}
+                }
+            }
+        }
+        let input_to_core: Vec<_> = ["op-7", "op-8", "op-9", "op-10"]
+            .map(|op| {
+                let (input, core) = acknowledgements[op];
+                core - input
+            })
+            .into();
+        let issued_ops = ["op-7", "op-8", "op-10"];
+        let core_to_issue = issued_ops.map(|op| issues[op] - acknowledgements[op].1);
+        let issue_to_verified = issued_ops.map(|op| arrivals[op] - issues[op]);
+        let verified_to_next_issue: Vec<_> = issued_ops
+            .windows(2)
+            .map(|ops| issues[ops[1]] - arrivals[ops[0]])
+            .collect();
+        assert_eq!(input_to_core, [30, 25, 10, 15]);
+        assert_eq!(core_to_issue, [30, 40, 5]);
+        assert_eq!(issue_to_verified, [65, 20, 50]);
+        assert_eq!(verified_to_next_issue, [5, 10]);
+        assert_eq!((stale_refusals, wasted_posts), (1, 1));
+    }
 
     fn window(
         role: Option<ShellRole>,

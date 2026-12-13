@@ -190,6 +190,12 @@ fn live_revision() -> Option<u64> {
 
 pub trait SelectionBackend {
     fn snapshot(&mut self) -> Result<SelectionSnapshot, String>;
+    /// Production latest-world selects may act only from a typed source
+    /// already incorporated by core. The diagnostic drains do not own
+    /// a world publication or send evidence to core.
+    fn requires_incorporated_source(&self) -> bool {
+        false
+    }
     /// Native display-row count for the product single-display rule (one
     /// fresh read-only row query, no mutation). The explicit batch CLI
     /// resolves its own display and never consults this.
@@ -305,6 +311,13 @@ pub trait SelectionBackend {
 pub struct DispatchError {
     pub setter: FrameSetter,
     pub reason: String,
+    /// Local latest-world supersession: the job's issue permit was
+    /// revoked before its first irreversible native effect, checked at
+    /// the actual post/press/toggle on the acting thread. Guarantees no
+    /// native effect was attempted (like a pre-call refusal), but it is
+    /// NOT a native refusal: the drain surfaces it as a distinct local
+    /// superseded outcome and never stages it as setter evidence.
+    pub superseded: bool,
 }
 
 impl DispatchError {
@@ -312,11 +325,14 @@ impl DispatchError {
         Self {
             setter: FrameSetter::Accepted,
             reason: reason.into(),
+            superseded: false,
         }
     }
 
     pub(crate) fn from_mc(error: crate::mc_probe::McError) -> Self {
-        if matches!(error, crate::mc_probe::McError::Dispatch(_)) {
+        if matches!(error, crate::mc_probe::McError::Superseded(_)) {
+            Self::superseded(error.to_string())
+        } else if matches!(error, crate::mc_probe::McError::Dispatch(_)) {
             Self::threw(error.to_string())
         } else {
             Self::refused(error.to_string())
@@ -328,6 +344,7 @@ impl DispatchError {
         Self {
             setter: FrameSetter::Refused,
             reason: reason.into(),
+            superseded: false,
         }
     }
 
@@ -336,6 +353,19 @@ impl DispatchError {
         Self {
             setter: FrameSetter::Threw,
             reason: reason.into(),
+            superseded: false,
+        }
+    }
+
+    /// No native effect was attempted: the acting thread found the
+    /// job's issue permit revoked-and-unissued immediately before the
+    /// first irreversible act. Callers must not spend creation authority.
+    #[must_use]
+    pub fn superseded(reason: impl Into<String>) -> Self {
+        Self {
+            setter: FrameSetter::Refused,
+            reason: reason.into(),
+            superseded: true,
         }
     }
 }
@@ -429,6 +459,15 @@ impl SelectionState {
             return false;
         }
         self.spent_creations.insert(operation_id.to_owned())
+    }
+
+    /// Refund one creation spend that provably never dispatched: only
+    /// the superseded-before-append path calls this (the backend
+    /// guarantees zero native effect attempted), so the single
+    /// authorization is unspent again instead of speculative. Never
+    /// clears a pending receipt.
+    pub(crate) fn unspend_creation(&mut self, operation_id: &str) {
+        self.spent_creations.remove(operation_id);
     }
 
     /// Whether one creation operation is already spent (duplicate claim or
@@ -623,6 +662,13 @@ pub struct SelectFailure {
     pub baseline: Option<SelectPhysical>,
     pub creation: Option<Box<CreationReport>>,
     pub attempt_ms: u64,
+    /// Local latest-world supersession before the first irreversible
+    /// native effect (issue permit revoked at the acting thread): no
+    /// native call was made, no creation authority was spent, and this
+    /// is never a native `Refused` receipt - the reporting side must
+    /// suppress receipt staging and focus for it. Genuine `pre`/`post`
+    /// reads are still carried for diagnostics.
+    pub superseded: bool,
 }
 
 /// Narrow runtime-created trailing-SID ownership for lifecycle cleanup
@@ -929,6 +975,7 @@ pub(crate) fn drain_claimed_select_with(
     state.last_created = None;
     state.last_proof = None;
     let baseline = claim.select_baseline;
+    let require_source = backend.requires_incorporated_source();
     let attempt_ms = crate::input_eligibility::now_ms();
     // Refused with no reads: nothing actuated, nothing read.
     let refused_bare = |reason: String| SelectFailure {
@@ -939,6 +986,32 @@ pub(crate) fn drain_claimed_select_with(
         baseline,
         creation: None,
         attempt_ms,
+        superseded: false,
+    };
+    // Local deferral: first effect lost authority, or the fresh source
+    // has not been incorporated. No native call ran and no creation
+    // authority was spent; never staged as a native refusal.
+    let superseded_failure = |reason: String,
+                              pre: Option<SelectPhysical>,
+                              post: Option<SelectPhysical>|
+     -> SelectFailure {
+        SelectFailure {
+            reason,
+            setter: FrameSetter::Refused,
+            pre,
+            post,
+            baseline,
+            creation: None,
+            attempt_ms,
+            superseded: true,
+        }
+    };
+    let source_not_incorporated = || {
+        superseded_failure(
+            "select deferred: fresh typed source not incorporated; no native effect".to_owned(),
+            None,
+            None,
+        )
     };
     if !gates.session_unlocked {
         return Err(refused_bare(
@@ -1100,6 +1173,7 @@ pub(crate) fn drain_claimed_select_with(
                     baseline: claim.select_baseline,
                     creation: None,
                     attempt_ms,
+                    superseded: false,
                 });
             }
             return Err(refused_bare(
@@ -1188,6 +1262,9 @@ pub(crate) fn drain_claimed_select_with(
             return Err(refused_bare(reason));
         }
         let Some(source) = claim.select_baseline else {
+            if require_source {
+                return Err(source_not_incorporated());
+            }
             return Err(refused_bare(
                 "detached fullscreen slot select refuses: no bound typed baseline; no actuation"
                     .to_owned(),
@@ -1195,6 +1272,7 @@ pub(crate) fn drain_claimed_select_with(
         };
         let before = match backend.snapshot() {
             Ok(row) => row,
+            Err(_) if require_source => return Err(source_not_incorporated()),
             Err(e) => {
                 return Err(refused_bare(format!(
                     "detached fullscreen slot select refuses: fresh row unreadable ({e}); no actuation"
@@ -1202,6 +1280,9 @@ pub(crate) fn drain_claimed_select_with(
             }
         };
         if let Err(e) = before.validate_physical() {
+            if require_source {
+                return Err(source_not_incorporated());
+            }
             return Err(refused_bare(format!(
                 "detached fullscreen slot select refuses: fresh row unprovable ({e}); no actuation"
             )));
@@ -1215,6 +1296,9 @@ pub(crate) fn drain_claimed_select_with(
                 .map(|row| row.physical())
         };
         if live_pre != source {
+            if require_source {
+                return Err(source_not_incorporated());
+            }
             return Err(SelectFailure {
                 reason: format!(
                     "detached fullscreen slot select refuses: source moved between reply and drain (bound {} != live {}); no select dispatched",
@@ -1227,6 +1311,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         let target = SelectPhysical::Detached(target_sid);
@@ -1241,6 +1326,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         match backend.detached_membership(&member.window.0, member.generation, target_sid) {
@@ -1257,6 +1343,7 @@ pub(crate) fn drain_claimed_select_with(
                     baseline,
                     creation: None,
                     attempt_ms,
+                    superseded: false,
                 });
             }
             Err(e) => {
@@ -1271,10 +1358,18 @@ pub(crate) fn drain_claimed_select_with(
                     baseline,
                     creation: None,
                     attempt_ms,
+                    superseded: false,
                 });
             }
         }
         if let Err(e) = backend.select_detached_view(&before, target) {
+            if e.superseded {
+                return Err(superseded_failure(
+                    e.reason,
+                    Some(live_pre),
+                    confirm_post(&mut *backend),
+                ));
+            }
             return Err(SelectFailure {
                 reason: e.reason,
                 setter: e.setter,
@@ -1283,6 +1378,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         let after = match backend.snapshot() {
@@ -1404,10 +1500,12 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         let before = match backend.snapshot() {
             Ok(row) => row,
+            Err(_) if require_source => return Err(source_not_incorporated()),
             Err(e) => {
                 return Err(refused_bare(format!(
                     "select refuses: fresh row unreadable ({e})"
@@ -1415,6 +1513,9 @@ pub(crate) fn drain_claimed_select_with(
             }
         };
         if let Err(e) = before.validate_physical() {
+            if require_source {
+                return Err(source_not_incorporated());
+            }
             return Err(refused_bare(format!(
                 "select refuses: fresh row unprovable ({e})"
             )));
@@ -1427,10 +1528,24 @@ pub(crate) fn drain_claimed_select_with(
         // drift stays indicator-only so own-append growth (same current)
         // executes.
         let live_pre = before.physical();
+        if require_source && baseline != Some(live_pre) {
+            return Err(source_not_incorporated());
+        }
         if let Some(want_baseline) = baseline
             && want_baseline != live_pre
         {
             let (pre, post) = confirm_post(&mut *backend, Some(live_pre));
+            // Genuine remaining stale-source refusal (typed baseline vs
+            // fresh live current): the one typed stale-refusal record.
+            // Supersession and read gaps never emit this.
+            crate::mc_presentation_trace::emit_stage(
+                "stale-refusal",
+                format_args!(
+                    " route=drain-baseline baseline={} live={}",
+                    want_baseline.sid(),
+                    live_pre.sid()
+                ),
+            );
             return Err(SelectFailure {
                 reason: format!(
                     "stale queued select discarded: source view moved between admission and drain (baseline {} != live current {}; no select dispatched",
@@ -1443,6 +1558,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         if !before.spaces.contains(&sid) {
@@ -1457,6 +1573,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         // Detached destination admission: only an eligible standalone
@@ -1493,17 +1610,15 @@ pub(crate) fn drain_claimed_select_with(
         let detached_source = matches!(live_pre, SelectPhysical::Detached(_));
         if detached_source && detached_target.is_none() && !existing_view_target {
             let (pre, post) = confirm_post(&mut *backend, Some(live_pre));
-            return Err(SelectFailure {
-                reason:
-                    "select refuses: detached fullscreen current moved by a non-standalone explicit select; no select dispatched"
-                        .to_owned(),
-                setter: FrameSetter::Refused,
-                pre,
-                post,
-                baseline,
-                creation: None,
-                attempt_ms,
-            });
+            return Err(SelectFailure { reason:
+                "select refuses: detached fullscreen current moved by a non-standalone explicit select; no select dispatched"
+                    .to_owned(),
+            setter: FrameSetter::Refused,
+            pre,
+            post,
+            baseline,
+            creation: None,
+            attempt_ms, superseded: false });
         }
         // Detached actuation (onto a detached surface or out of one) needs
         // the exact typed observation-time baseline: an unobserved source
@@ -1523,6 +1638,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         // Fullscreen no-write fence: with the bound detached-view
@@ -1543,6 +1659,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         if let Some((surface, member)) = detached_target {
@@ -1586,6 +1703,7 @@ pub(crate) fn drain_claimed_select_with(
                         baseline,
                         creation: None,
                         attempt_ms,
+                        superseded: false,
                     });
                 }
                 Err(e) => {
@@ -1601,10 +1719,18 @@ pub(crate) fn drain_claimed_select_with(
                         baseline,
                         creation: None,
                         attempt_ms,
+                        superseded: false,
                     });
                 }
             }
             if let Err(e) = backend.select_detached_view(&before, target) {
+                if e.superseded {
+                    return Err(superseded_failure(
+                        e.reason,
+                        Some(live_pre),
+                        read_physical(&mut *backend),
+                    ));
+                }
                 let post = read_physical(&mut *backend);
                 return Err(SelectFailure {
                     reason: e.reason,
@@ -1614,6 +1740,7 @@ pub(crate) fn drain_claimed_select_with(
                     baseline,
                     creation: None,
                     attempt_ms,
+                    superseded: false,
                 });
             }
             let after = match backend.snapshot() {
@@ -1688,6 +1815,13 @@ pub(crate) fn drain_claimed_select_with(
             backend.select(&before, sid)
         };
         if let Err(e) = selected {
+            if e.superseded {
+                return Err(superseded_failure(
+                    e.reason,
+                    Some(live_pre),
+                    read_physical(&mut *backend),
+                ));
+            }
             // Typed mechanical disposition: `Refused` means nothing was
             // attempted (genuine unchanged reads); `Threw` means a partial
             // or erroneous dispatch ran (genuine post read, never a guess).
@@ -1700,6 +1834,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
         let after = match backend.snapshot() {
@@ -1808,6 +1943,7 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: None,
             attempt_ms,
+            superseded: false,
         });
     }
     let mk_creation = |setter: FrameSetter,
@@ -1832,6 +1968,7 @@ pub(crate) fn drain_claimed_select_with(
     // unreadable pre-order never consumes the single authorization.
     let before = match backend.snapshot() {
         Ok(row) => row,
+        Err(_) if require_source => return Err(source_not_incorporated()),
         Err(e) => {
             return Err(SelectFailure {
                 reason: format!("select refuses: fresh row unreadable ({e})"),
@@ -1841,10 +1978,14 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
     };
     if let Err(e) = before.validate_physical() {
+        if require_source {
+            return Err(source_not_incorporated());
+        }
         return Err(SelectFailure {
             reason: format!("select refuses: fresh row unprovable ({e})"),
             setter: FrameSetter::Refused,
@@ -1853,6 +1994,7 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: None,
             attempt_ms,
+            superseded: false,
         });
     }
     // Same queued-tap source fence as the reuse leg above: a baseline
@@ -1862,6 +2004,9 @@ pub(crate) fn drain_claimed_select_with(
     // untouched. A detached physical current also refuses: detachment
     // never authorizes a Desktop append from a covered surface.
     let live_pre = before.physical();
+    if require_source && baseline != Some(live_pre) {
+        return Err(source_not_incorporated());
+    }
     if let SelectPhysical::Detached(surface) = live_pre {
         let (pre, post) = confirm_post(&mut *backend, Some(live_pre));
         return Err(SelectFailure {
@@ -1874,12 +2019,23 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: None,
             attempt_ms,
+            superseded: false,
         });
     }
     if let Some(want_baseline) = baseline
         && want_baseline != live_pre
     {
         let (pre, post) = confirm_post(&mut *backend, Some(live_pre));
+        // Genuine remaining stale-source refusal, as on the bound leg:
+        // the one typed stale-refusal record for the creation leg.
+        crate::mc_presentation_trace::emit_stage(
+            "stale-refusal",
+            format_args!(
+                " route=drain-baseline-create baseline={} live={}",
+                want_baseline.sid(),
+                live_pre.sid()
+            ),
+        );
         return Err(SelectFailure {
             reason: format!(
                 "stale queued select discarded: source view moved between admission and drain (baseline {} != live current {}; no create dispatched",
@@ -1892,6 +2048,7 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: None,
             attempt_ms,
+            superseded: false,
         });
     }
     if before.spaces.len() >= tiler_core::workspace::MAX_ORDERED {
@@ -1904,6 +2061,7 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: None,
             attempt_ms,
+            superseded: false,
         });
     }
     // Spend exactly once per core lifetime, immediately before the native
@@ -1918,6 +2076,7 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: None,
             attempt_ms,
+            superseded: false,
         });
     }
     // Helper: retain a local pending receipt for a dispatched create whose
@@ -1936,6 +2095,14 @@ pub(crate) fn drain_claimed_select_with(
         });
     };
     if let Err(e) = backend.create(&before) {
+        if e.superseded {
+            // Revoked before the append press: nothing was dispatched,
+            // so the single creation authorization is refunded (never
+            // speculatively spent) and no pending receipt is retained.
+            state.unspend_creation(&creation_op);
+            let (pre, post) = confirm_post(&mut *backend, Some(live_pre));
+            return Err(superseded_failure(e.reason, pre, post));
+        }
         // Typed disposition, never a string classifier:
         // - Refused: no native effect was attempted. The genuine re-read
         //   (when readable) proves the desktop untouched.
@@ -1964,6 +2131,7 @@ pub(crate) fn drain_claimed_select_with(
                     )
                 }),
                 attempt_ms,
+                superseded: false,
             });
         }
         let after = backend
@@ -1983,6 +2151,7 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation,
             attempt_ms,
+            superseded: false,
         });
     }
     let after = match backend.snapshot() {
@@ -2000,6 +2169,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: None,
                 attempt_ms,
+                superseded: false,
             });
         }
     };
@@ -2034,6 +2204,7 @@ pub(crate) fn drain_claimed_select_with(
                     None,
                 )),
                 attempt_ms,
+                superseded: false,
             });
         }
         retain_pending(state, FrameSetter::Accepted);
@@ -2049,6 +2220,7 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: None,
             attempt_ms,
+            superseded: false,
         });
     }
     let sid = *after.spaces.last().expect("appended row");
@@ -2081,6 +2253,7 @@ pub(crate) fn drain_claimed_select_with(
                 baseline,
                 creation: Some(creation_ok),
                 attempt_ms,
+                superseded: false,
             });
         }
     };
@@ -2100,12 +2273,17 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: Some(creation_ok),
             attempt_ms,
+            superseded: false,
         });
     }
     if let Err(e) = backend.select(&now, sid) {
         // Verified append, typed select disposition: the Space persists
         // (adopted from the proof on both outcomes) while the view holds.
         // `Refused` means the select never ran; `Threw` means it may have.
+        // The append already issued this job, so a superseded select
+        // cannot occur here; if a backend ever returned one, the error
+        // stays a typed failure below with the creation report preserved
+        // (never a superseded outcome, never a spend refund).
         let post = read_physical(&mut *backend);
         return Err(SelectFailure {
             reason: format!("{}; created SID {created:?}", e.reason),
@@ -2115,6 +2293,7 @@ pub(crate) fn drain_claimed_select_with(
             baseline,
             creation: Some(creation_ok),
             attempt_ms,
+            superseded: false,
         });
     }
     let settled = match backend.snapshot() {
@@ -2469,6 +2648,7 @@ pub(crate) fn drain_live_claimed_with(
             baseline: claim.select_baseline,
             creation: None,
             attempt_ms: crate::input_eligibility::now_ms(),
+            superseded: false,
         });
     }
     let mut awake =
@@ -2483,6 +2663,7 @@ pub(crate) fn drain_live_claimed_with(
                     baseline: claim.select_baseline,
                     creation: None,
                     attempt_ms: crate::input_eligibility::now_ms(),
+                    superseded: false,
                 });
             }
         };
@@ -2577,6 +2758,7 @@ pub(crate) fn run_batch_step(
         baseline: None,
         creation: None,
         attempt_ms: crate::input_eligibility::now_ms(),
+        superseded: false,
     };
     let command = match select_command_with_capability(&action, None, trailing_enabled) {
         Some(command) => command,

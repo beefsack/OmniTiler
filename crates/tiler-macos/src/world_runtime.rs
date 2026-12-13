@@ -272,6 +272,70 @@ pub(crate) struct WorldSession {
     /// describe attempted actuation, never retry themselves. A sibling
     /// output's row can never stand in for another output's flight.
     pub(crate) pending_views: BTreeMap<(String, OutputId), ViewAttempt>,
+    /// Durable claim-bound view receipts adopted from the shared owner
+    /// slot (the exact terminal `ViewAttempt` the drain owner staged on
+    /// completion — never an inbox copy, never a retained-transfer
+    /// lookup, never fabricated for a no-call or superseded claim). Each
+    /// receipt clones into every report build until the dispatch ack
+    /// path proves valid incorporation of the exact carried row, so it
+    /// survives supersession, a full inbox, a no-context build, report
+    /// rejection, and held grading. Latest-wins per exact
+    /// `(operation, output)` pair; one issued slot bounds the live set.
+    held_views: BTreeMap<(String, OutputId), ViewAttempt>,
+    /// Incorporation verdict of the latest core transition (see
+    /// [`crates/tiler_core::world_engine::TransitionResult`]): the ack
+    /// path releases a carried receipt only on `Incorporated` — never on
+    /// replay, bootstrap-intent-only, not-admitted, or rejected.
+    pub(crate) last_incorporation: Option<tiler_core::world_report::ReportIncorporation>,
+    /// Exact view rows the latest build carried, retained for the ack
+    /// match in the coherent-reply consumption path. Overwritten by the
+    /// next build and taken by that consumption; a refused or incoherent
+    /// reply never consumes the stash for a stale report.
+    carried_views: Vec<ViewAttempt>,
+    /// `(operation, output)` pairs of the member rows the latest build
+    /// carried: the send/follow receipt ack candidates, matched exactly
+    /// in the coherent-reply consumption path like the view rows.
+    carried_members: Vec<(String, OutputId)>,
+    /// Output-local selector mask sealed for the next build by the
+    /// dispatch path (causal publication plus issue state, never
+    /// wallclock); `None` masks nothing. Consumed only as the builder's
+    /// `masked_output` input.
+    seal_masked_output: Option<OutputId>,
+    /// Carrier capture pins sealed with the mask: the dispatch's exact
+    /// captured native context and causal publication. The coherent-
+    /// reply refresh reauthorizes against THESE pins (the facts this
+    /// report actually incorporated; the watermark pin rides the reply's
+    /// incorporated observation seq), never against live shared
+    /// clock/context/publication state, which may already name newer
+    /// unincorporated facts. Single-flight dispatch makes the stash name
+    /// the carrier exactly at coherent consumption time.
+    seal_capture_context: Option<Arc<NativeContext>>,
+    seal_capture_publication: Option<NativePublication>,
+    /// Durable owner-ingress creation receipts (issued-select appends
+    /// and delayed select receipts) adopted from the shared owner slot
+    /// with their causal witnesses. Unlike the legacy
+    /// [`Self::pending_creations`] lane (drain-once, the send path),
+    /// these clone into every publication-eligible build until the ack
+    /// path proves valid incorporation of the exact carried operation,
+    /// so an issued append survives rejection, replay, and held
+    /// grading. Keyed by creation operation; the serialized owner slot
+    /// bounds the live set.
+    held_creations: BTreeMap<String, (NativeCreationAttempt, CreationWitness)>,
+    /// Creation operations the latest build carried (held-lane rows
+    /// included only when causally eligible), for the ack match.
+    carried_creations: Vec<String>,
+    /// Durable send-terminal rows adopted from the shared actuator
+    /// carrier at seal (called-settle member evidence and proved
+    /// no-call refusals alike). Unlike the legacy
+    /// [`Self::pending_members`] lane (drain-once through a lossy data
+    /// job), these ride every build until the ack path proves valid
+    /// incorporation of the exact carried operation, so a terminal send
+    /// row survives rejection, replay, and held grading. Keyed by send
+    /// operation; the single actuator carrier slot bounds adoption.
+    held_send_rows: BTreeMap<String, MemberAttempt>,
+    /// Send operations whose held carrier rows rode the latest build,
+    /// for the ack match.
+    carried_send_ops: Vec<String>,
     /// Staged raw membership attempts, latest-wins per (operation, window).
     pub(crate) pending_members: BTreeMap<(String, String), MemberAttempt>,
     /// Staged raw native creation attempts, latest-wins per creation
@@ -506,6 +570,17 @@ impl WorldSession {
                 native_mode,
                 focus_route: route,
                 pending_views: BTreeMap::new(),
+                held_views: BTreeMap::new(),
+                last_incorporation: None,
+                carried_views: Vec::new(),
+                carried_members: Vec::new(),
+                seal_masked_output: None,
+                seal_capture_context: None,
+                seal_capture_publication: None,
+                held_creations: BTreeMap::new(),
+                carried_creations: Vec::new(),
+                held_send_rows: BTreeMap::new(),
+                carried_send_ops: Vec::new(),
                 pending_members: BTreeMap::new(),
                 pending_creations: BTreeMap::new(),
                 deferred_creations: BTreeMap::new(),
@@ -570,6 +645,17 @@ impl WorldSession {
             native_mode,
             focus_route: route,
             pending_views: BTreeMap::new(),
+            held_views: BTreeMap::new(),
+            last_incorporation: None,
+            carried_views: Vec::new(),
+            carried_members: Vec::new(),
+            seal_masked_output: None,
+            seal_capture_context: None,
+            seal_capture_publication: None,
+            held_creations: BTreeMap::new(),
+            carried_creations: Vec::new(),
+            held_send_rows: BTreeMap::new(),
+            carried_send_ops: Vec::new(),
             pending_members: BTreeMap::new(),
             pending_creations: BTreeMap::new(),
             deferred_creations: BTreeMap::new(),
@@ -1026,14 +1112,54 @@ impl WorldSession {
         let Some(target_output) = target_output else {
             return;
         };
-        let transfer = self.engine.retained_transfers().into_iter().find(|target| {
-            target.operation_id == operation_id
-                && target.target_output == *target_output
-                && matches!(target.kind, tiler_core::world_report::TransferKind::View)
-        });
-        let Some(transfer) = transfer else {
+        let Some(attempt) = self.view_attempt_row(
+            operation_id,
+            target_output,
+            disposition,
+            pre,
+            post,
+            baseline,
+            post_member,
+        ) else {
             return;
         };
+        let key = (attempt.operation_id.clone(), attempt.target_output.clone());
+        self.pending_views.insert(key.clone(), attempt.clone());
+        // Durable lane (latest-wins, like the pending lane): rows staged
+        // here are genuine actuation receipts correlated to a retained
+        // transfer — follow flights above all, which have no owner-slot
+        // receipt. They must survive a rejected/replayed carrier report
+        // exactly like slot-adopted receipts; seal-time slot adoption
+        // (before the next build, after this staging) still overwrites
+        // via `adopt_view_receipt`, and the ack path releases the exact
+        // carried row.
+        self.held_views.insert(key, attempt);
+    }
+
+    /// Build the follow/standalone view row for one operation from its
+    /// retained View transfer. Shared by the legacy staging lane and
+    /// the durable send-carrier follow pin so both construct identical
+    /// rows from the same reads.
+    #[allow(clippy::too_many_arguments)]
+    fn view_attempt_row(
+        &self,
+        operation_id: &str,
+        target_output: &OutputId,
+        disposition: FrameSetter,
+        pre: Option<SelectPhysical>,
+        post: Option<SelectPhysical>,
+        baseline: Option<SelectPhysical>,
+        post_member: Option<WindowId>,
+    ) -> Option<ViewAttempt> {
+        let transfer = self
+            .engine
+            .retained_transfers()
+            .into_iter()
+            .find(|target| {
+                target.operation_id == operation_id
+                    && target.target_output == *target_output
+                    && matches!(target.kind, tiler_core::world_report::TransferKind::View)
+            })?;
         // The bound capability owns whether a detached surface is a reportable
         // view at all: with `detachedFullscreenView` off, a typed detached
         // pre/post/baseline is withheld instead of being published as a
@@ -1044,7 +1170,7 @@ impl WorldSession {
             (detached_view || !matches!(physical, SelectPhysical::Detached(_)))
                 .then(|| physical.to_view(&transfer.target_output))
         };
-        let attempt = ViewAttempt {
+        Some(ViewAttempt {
             operation_id: operation_id.to_owned(),
             target_output: transfer.target_output.clone(),
             target_workspace: transfer.target_workspace.clone(),
@@ -1054,9 +1180,143 @@ impl WorldSession {
             baseline: baseline.and_then(to_view),
             attempt_ms: 0,
             post_member: if detached_view { post_member } else { None },
-        };
-        self.pending_views
-            .insert((operation_id.to_owned(), transfer.target_output), attempt);
+        })
+    }
+
+    /// Adopt one exact terminal view receipt from the shared owner slot
+    /// into the durable lane. The row is the drain owner's genuine
+    /// completion evidence for its issued claim (exact operation, output,
+    /// target, disposition, and pre/post/baseline reads): adoption never
+    /// re-derives it from a live retained transfer (a superseded claim's
+    /// transfer may already be gone) and never fabricates a row for an
+    /// exact-current no-call or an unissued superseded claim — those
+    /// stages carry no receipt at all and the core report itself settles
+    /// them. Latest-wins per exact `(operation, output)` pair.
+    pub(crate) fn adopt_view_receipt(&mut self, attempt: ViewAttempt) {
+        self.held_views.insert(
+            (attempt.operation_id.clone(), attempt.target_output.clone()),
+            attempt,
+        );
+    }
+
+    /// Release one durable receipt after the ack path proved valid
+    /// incorporation of the exact carried row. Returns whether the exact
+    /// row was held (a differing row for the same pair stays held).
+    pub(crate) fn release_view_receipt(&mut self, attempt: &ViewAttempt) -> bool {
+        let key = (attempt.operation_id.clone(), attempt.target_output.clone());
+        if self
+            .held_views
+            .get(&key)
+            .is_some_and(|held| held == attempt)
+        {
+            self.held_views.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Adopt one owner-ingress creation receipt (typed row + causal
+    /// witness) into the durable lane. The row is the issued owner's
+    /// genuine creation evidence; empty identities drop (the stage-time
+    /// validation already refused them — adoption never fabricates).
+    /// Latest-wins per creation operation.
+    pub(crate) fn adopt_creation_receipt(
+        &mut self,
+        attempt: NativeCreationAttempt,
+        witness: CreationWitness,
+    ) {
+        if attempt.operation_id.is_empty() || attempt.logical_workspace.is_empty() {
+            return;
+        }
+        self.held_creations
+            .insert(attempt.operation_id.clone(), (attempt, witness));
+    }
+
+    /// The held creation attempt for one operation, if any.
+    pub(crate) fn held_creation_attempt(
+        &self,
+        operation_id: &str,
+    ) -> Option<NativeCreationAttempt> {
+        self.held_creations
+            .get(operation_id)
+            .map(|(attempt, _)| attempt.clone())
+    }
+
+    /// Release one durable creation receipt after the ack path proved
+    /// valid incorporation of the exact carried row. Returns whether
+    /// the exact row was held.
+    pub(crate) fn release_creation_receipt(&mut self, attempt: &NativeCreationAttempt) -> bool {
+        if self
+            .held_creations
+            .get(&attempt.operation_id)
+            .is_some_and(|(held, _)| held == attempt)
+        {
+            self.held_creations.remove(&attempt.operation_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Take the creation operations the latest build carried (ack match).
+    pub(crate) fn take_carried_creations(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.carried_creations)
+    }
+
+    /// Seal (or clear) the output-local selector mask for the next build.
+    /// The dispatch path computes this at sealing time from the causal
+    /// dispatch publication and the issue state — never a wallclock.
+    pub(crate) fn set_seal_masked_output(&mut self, masked: Option<OutputId>) {
+        self.seal_masked_output = masked;
+    }
+
+    /// Seal the carrier capture pins for the next build (see the field
+    /// docs): called by the dispatch path at sealing time alongside the
+    /// mask, from the actual dispatch context.
+    pub(crate) fn set_seal_capture_pins(
+        &mut self,
+        context: Option<Arc<NativeContext>>,
+        publication: Option<NativePublication>,
+    ) {
+        self.seal_capture_context = context;
+        self.seal_capture_publication = publication;
+    }
+
+    /// The sealed carrier capture pins `(context, publication)` for the
+    /// coherent-reply refresh (see [`Self::set_seal_capture_pins`]).
+    pub(crate) fn seal_capture_pins(
+        &self,
+    ) -> (Option<Arc<NativeContext>>, Option<NativePublication>) {
+        (
+            self.seal_capture_context.clone(),
+            self.seal_capture_publication,
+        )
+    }
+
+    /// Record the exact rows the latest build carried, for the ack match
+    /// when the coherent reply is consumed. Overwrites any previous
+    /// unconsumed stash: a build that never reaches coherent consumption
+    /// (rejected, replayed, incoherent) leaves its candidates to be
+    /// replaced by the next build, while durable held rows re-carry.
+    fn note_carried_rows(&mut self, views: &[ViewAttempt], members: &[MemberAttempt]) {
+        self.carried_views = views.to_vec();
+        self.carried_members = members
+            .iter()
+            .map(|row| (row.operation_id.clone(), row.target_output.clone()))
+            .collect();
+    }
+
+    /// Take the carried view rows for the ack match (coherent consumption
+    /// only; taken exactly once per carrier build).
+    pub(crate) fn take_carried_views(&mut self) -> Vec<ViewAttempt> {
+        std::mem::take(&mut self.carried_views)
+    }
+
+    /// Take the carried member `(operation, output)` pairs for the send
+    /// ack match (coherent consumption only).
+    pub(crate) fn take_carried_members(&mut self) -> Vec<(String, OutputId)> {
+        std::mem::take(&mut self.carried_members)
     }
 
     /// Stage one raw membership-attempt row for the next dispatched report.
@@ -1076,16 +1336,35 @@ impl WorldSession {
         pre_sid: Option<u64>,
         post_sid: Option<u64>,
     ) {
+        let Some(attempt) = self.member_attempt_row(operation_id, setter, pre_sid, post_sid) else {
+            return;
+        };
+        self.pending_members.insert(
+            (attempt.operation_id.clone(), attempt.window.0.clone()),
+            attempt,
+        );
+    }
+
+    /// Build the called-settle member row for one send operation from
+    /// its retained window transfer (subject window and logical target
+    /// ride the transfer verbatim). `None` when no retained window
+    /// transfer names the operation. Shared by the legacy pending
+    /// staging and the durable carrier adoption so both lanes construct
+    /// byte-identical rows from the same carrier payload.
+    fn member_attempt_row(
+        &self,
+        operation_id: &str,
+        setter: FrameSetter,
+        pre_sid: Option<u64>,
+        post_sid: Option<u64>,
+    ) -> Option<MemberAttempt> {
         let transfer = self
             .engine
             .retained_transfers()
             .into_iter()
-            .find(|target| target.operation_id == operation_id);
-        let Some(transfer) = transfer else {
-            return;
-        };
+            .find(|target| target.operation_id == operation_id)?;
         let tiler_core::world_report::TransferKind::Window(window) = transfer.kind.clone() else {
-            return;
+            return None;
         };
         let target_output = transfer.target_output.clone();
         let target_workspace = transfer.target_workspace.clone();
@@ -1096,7 +1375,7 @@ impl WorldSession {
             ))
             .expect("valid native workspace"),
         };
-        let attempt = MemberAttempt {
+        Some(MemberAttempt {
             operation_id: operation_id.to_owned(),
             window: window.clone(),
             target_output: target_output.clone(),
@@ -1105,9 +1384,7 @@ impl WorldSession {
             pre: pre_sid.map(to_native),
             post: post_sid.map(to_native),
             attempt_ms: 0,
-        };
-        self.pending_members
-            .insert((operation_id.to_owned(), window.0.clone()), attempt);
+        })
     }
 
     /// Stage one dedicated no-call membership-attempt row for a proved
@@ -1123,17 +1400,35 @@ impl WorldSession {
         post_output: &OutputId,
         post_sid: u64,
     ) {
-        if post_sid == 0 {
-            return;
-        }
-        let Some(transfer) = self
-            .engine
-            .retained_transfers()
-            .into_iter()
-            .find(|target| target.operation_id == operation_id)
+        let Some(attempt) = self.member_refused_row(operation_id, window, post_output, post_sid)
         else {
             return;
         };
+        self.pending_members.insert(
+            (attempt.operation_id.clone(), attempt.window.0.clone()),
+            attempt,
+        );
+    }
+
+    /// Build the proved-refusal member row from its retained window
+    /// transfer (exact subject correlation; `post_sid == 0` proves
+    /// nothing). Shared by the legacy pending staging and the durable
+    /// carrier adoption (see [`WorldSession::member_attempt_row`]).
+    fn member_refused_row(
+        &self,
+        operation_id: &str,
+        window: &str,
+        post_output: &OutputId,
+        post_sid: u64,
+    ) -> Option<MemberAttempt> {
+        if post_sid == 0 {
+            return None;
+        }
+        let transfer = self
+            .engine
+            .retained_transfers()
+            .into_iter()
+            .find(|target| target.operation_id == operation_id)?;
         let tiler_core::world_report::TransferTarget {
             kind,
             target_output,
@@ -1141,12 +1436,12 @@ impl WorldSession {
             ..
         } = transfer;
         let tiler_core::world_report::TransferKind::Window(subject) = kind else {
-            return;
+            return None;
         };
         if subject.0 != window {
-            return;
+            return None;
         }
-        let attempt = MemberAttempt {
+        Some(MemberAttempt {
             operation_id: operation_id.to_owned(),
             window: subject.clone(),
             target_output,
@@ -1161,9 +1456,109 @@ impl WorldSession {
                 .expect("valid native workspace"),
             }),
             attempt_ms: 0,
-        };
-        self.pending_members
-            .insert((operation_id.to_owned(), subject.0), attempt);
+        })
+    }
+
+    /// Adopt one send-terminal carrier row into the durable lane,
+    /// constructing the report row through the same retained-transfer
+    /// correlation as the legacy staging lanes. A called send with an
+    /// eligible follow pin adopts member + follow ViewAttempt
+    /// atomically (both-or-neither from the single slot snapshot): a
+    /// construction miss on either leaves the carrier for the next
+    /// seal's retry; the actuator slot retains it until the ack clears
+    /// it. The follow row joins the durable view lane, so the pair
+    /// survives full inboxes (no job ever carries it) and rejected
+    /// reports alike.
+    pub(crate) fn adopt_send_carrier(
+        &mut self,
+        operation_id: &str,
+        row: &crate::select_actuator::SendTerminalRow,
+    ) -> bool {
+        use crate::select_actuator::SendTerminalRow;
+
+        match row {
+            SendTerminalRow::Member {
+                setter,
+                pre_sid,
+                post_sid,
+                follow,
+            } => {
+                let Some(attempt) =
+                    self.member_attempt_row(operation_id, *setter, *pre_sid, *post_sid)
+                else {
+                    return false;
+                };
+                let follow_attempt = match follow {
+                    Some(pin) => {
+                        let Some(target_output) = pin.target_output.as_ref() else {
+                            return false;
+                        };
+                        let Some(follow_row) = self.view_attempt_row(
+                            &pin.operation_id,
+                            target_output,
+                            *setter,
+                            pin.pre,
+                            pin.post,
+                            pin.baseline,
+                            None,
+                        ) else {
+                            return false;
+                        };
+                        Some(follow_row)
+                    }
+                    None => None,
+                };
+                self.adopt_send_terminal_row(attempt);
+                if let Some(follow_row) = follow_attempt {
+                    self.adopt_view_receipt(follow_row);
+                }
+                true
+            }
+            SendTerminalRow::RefusedBeforeCall {
+                window,
+                post_output,
+                post_sid,
+            } => {
+                let Some(attempt) =
+                    self.member_refused_row(operation_id, window, post_output, *post_sid)
+                else {
+                    return false;
+                };
+                self.adopt_send_terminal_row(attempt);
+                true
+            }
+        }
+    }
+
+    /// Adopt one constructed send-terminal row into the durable lane.
+    pub(crate) fn adopt_send_terminal_row(&mut self, attempt: MemberAttempt) {
+        self.held_send_rows
+            .insert(attempt.operation_id.clone(), attempt);
+    }
+
+    /// The held carrier row for one send operation, if adopted.
+    pub(crate) fn held_send_attempt(&self, operation_id: &str) -> Option<MemberAttempt> {
+        self.held_send_rows.get(operation_id).cloned()
+    }
+
+    /// Release one held carrier row after the ack path proved valid
+    /// incorporation of the exact carried row. Exact-row only.
+    pub(crate) fn release_send_terminal(&mut self, attempt: &MemberAttempt) -> bool {
+        if self
+            .held_send_rows
+            .get(attempt.operation_id.as_str())
+            .is_some_and(|held| held == attempt)
+        {
+            self.held_send_rows.remove(attempt.operation_id.as_str());
+            return true;
+        }
+        false
+    }
+
+    /// Take the held-carrier send operations the latest build carried,
+    /// for the ack match (coherent consumption only).
+    pub(crate) fn take_carried_send_ops(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.carried_send_ops)
     }
 
     /// Stage one raw native creation attempt for the next dispatched
@@ -1353,22 +1748,71 @@ impl WorldSession {
         self.cursor_sample.as_ref()
     }
 
-    fn take_view_attempts(&mut self) -> Vec<ViewAttempt> {
-        std::mem::take(&mut self.pending_views)
-            .into_values()
-            .collect()
+    /// View rows for one report build: the legacy pending lane drained
+    /// once (unchanged send/follow staging semantics), merged under the
+    /// durable lane — held receipts clone into every build until acked
+    /// and win a same-pair collision, so an exact claim-bound receipt is
+    /// never drained away by a rejected, replayed, or held report.
+    fn take_view_rows_for_build(&mut self) -> Vec<ViewAttempt> {
+        let mut rows: BTreeMap<(String, OutputId), ViewAttempt> =
+            std::mem::take(&mut self.pending_views);
+        for (key, attempt) in &self.held_views {
+            rows.insert(key.clone(), attempt.clone());
+        }
+        rows.into_values().collect()
     }
 
-    fn take_member_attempts(&mut self) -> Vec<MemberAttempt> {
-        std::mem::take(&mut self.pending_members)
-            .into_values()
-            .collect()
+    /// Member rows for one report build: the legacy pending lane
+    /// drained once (unchanged send-path semantics), merged under the
+    /// durable carrier lane — held send-terminal rows always ride (no
+    /// causal witness gates membership evidence) and win a
+    /// same-(operation, window) collision with the identical
+    /// constructor output. The carried held-operation set is stashed
+    /// for the coherent-reply ack match; held rows stay held until
+    /// acked, so rejection or replay loses nothing.
+    fn take_member_rows_for_build(&mut self) -> Vec<MemberAttempt> {
+        let mut rows: BTreeMap<(String, String), MemberAttempt> =
+            std::mem::take(&mut self.pending_members);
+        for (operation_id, attempt) in &self.held_send_rows {
+            rows.insert(
+                (operation_id.clone(), attempt.window.0.clone()),
+                attempt.clone(),
+            );
+        }
+        let included: Vec<MemberAttempt> = rows.into_values().collect();
+        self.carried_send_ops = included
+            .iter()
+            .filter(|row| {
+                self.held_send_rows
+                    .get(row.operation_id.as_str())
+                    .is_some_and(|held| held == *row)
+            })
+            .map(|row| row.operation_id.clone())
+            .collect();
+        included
     }
 
-    fn take_creation_attempts(&mut self) -> Vec<NativeCreationAttempt> {
-        std::mem::take(&mut self.pending_creations)
-            .into_values()
-            .collect()
+    /// Creation rows for one report build: the legacy pending lane
+    /// drained once (unchanged send-path semantics, including deferred
+    /// promotions landing here), merged under the durable owner-ingress
+    /// lane — held receipts clone in only when this dispatch publication
+    /// causally proves their after-image ([`publication_eligible`]) and
+    /// win a same-operation collision. The carried operation set is
+    /// stashed for the coherent-reply ack match; held rows stay held
+    /// until acked, so rejection or replay loses nothing.
+    fn take_creation_rows_for_build(
+        &mut self,
+        dispatch: &DispatchContext,
+    ) -> Vec<NativeCreationAttempt> {
+        let mut rows: BTreeMap<String, NativeCreationAttempt> =
+            std::mem::take(&mut self.pending_creations);
+        for (operation_id, (attempt, witness)) in &self.held_creations {
+            if publication_eligible(dispatch, *witness) {
+                rows.insert(operation_id.clone(), attempt.clone());
+            }
+        }
+        self.carried_creations = rows.keys().cloned().collect();
+        rows.into_values().collect()
     }
 
     /// Drain staged frame attempts for the next report. Placement rows
@@ -1517,6 +1961,76 @@ impl WorldSession {
 /// Attach durable intent rows to one report before dispatch. Unix-only:
 /// the durable store is not compiled on other targets, so no rows exist to
 /// hydrate and the report's empty record set stays authoritative.
+impl crate::runtime::RuntimeHandle {
+    /// Stage one genuine terminal select receipt — the exact
+    /// `ViewAttempt` the serialized owner completed for its issued
+    /// claim — into the shared owner slot, bypassing the lossy data
+    /// inbox entirely (a full or closed queue can never drop it, and a
+    /// superseded claim's receipt is staged from the slot, never
+    /// re-derived from a live retained transfer). The engine adopts the
+    /// slot row into its durable lane at the next report sealing and
+    /// carries the exact row until valid incorporation is acked.
+    ///
+    /// Call only with proven completion evidence for a claim that
+    /// actually issued: exact-current no-call completions and unissued
+    /// superseded claims stage NO receipt here (the core report itself
+    /// settles them; a fabricated row would corrupt settlement). The
+    /// existing reread/wake afterwards remains the caller's; this helper
+    /// only invalidates the shared clock like the legacy data-lane
+    /// staging so the following dispatch stamps fresh input.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn stage_terminal_view_attempt(&self, attempt: ViewAttempt) {
+        crate::runtime::lock_shared(&self.shared)
+            .select_actuator
+            .stage_terminal_view_receipt(attempt);
+        crate::runtime::invalidate_clock(&self.shared);
+    }
+
+    /// Stage one genuine owner-ingress creation receipt — the typed
+    /// `NativeCreationAttempt` an issued select's append produced (or a
+    /// delayed select receipt completed from a later snapshot) plus its
+    /// causal witness — into the shared owner slot, bypassing the lossy
+    /// data inbox. The engine adopts it into the durable held lane at
+    /// the next sealing and carries it only on publication-eligible
+    /// builds until valid incorporation is acked; the legacy send-path
+    /// creation lane is untouched. Row validation is the existing
+    /// [`native_creation_attempt`] contract (empty operation/workspace
+    /// identities stage nothing — never fabricated). Call only for a
+    /// creation leg that actually ran under the issued owner; no-call
+    /// and unissued-superseded completions stage nothing here.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_terminal_creation_attempt(
+        &self,
+        witness: CreationWitness,
+        operation_id: &str,
+        logical_workspace: &str,
+        target_output: OutputId,
+        setter: FrameSetter,
+        order_before: &[u64],
+        order_after: &[u64],
+        created_sid: Option<u64>,
+        attempt_ms: u64,
+    ) {
+        let Some(attempt) = native_creation_attempt(
+            operation_id,
+            logical_workspace,
+            target_output,
+            setter,
+            order_before,
+            order_after,
+            created_sid,
+            attempt_ms,
+        ) else {
+            return;
+        };
+        crate::runtime::lock_shared(&self.shared)
+            .select_actuator
+            .stage_creation_receipt(attempt, witness);
+        crate::runtime::invalidate_clock(&self.shared);
+    }
+}
+
 #[cfg(unix)]
 fn hydrate_intent_records(session: &WorldSession, mut report: WorldReportV4) -> WorldReportV4 {
     let records = {
@@ -1914,10 +2428,13 @@ pub(crate) fn build_dispatch_report(
     // Deferred creation receipts join this build only under a context that
     // proves their after-image, so their order and readback travel together.
     session.promote_deferred_creations(dispatch);
-    let view_rows = session.take_view_attempts();
-    let member_rows = session.take_member_attempts();
+    let view_rows = session.take_view_rows_for_build();
+    let member_rows = session.take_member_rows_for_build();
+    // Exact carried rows for the coherent-reply ack match (views and
+    // send/follow members alike); the next build overwrites this stash.
+    session.note_carried_rows(&view_rows, &member_rows);
     let frame_rows = session.take_frame_attempts();
-    let creation_rows = session.take_creation_attempts();
+    let creation_rows = session.take_creation_rows_for_build(dispatch);
     let focus_rows: Vec<FocusFeedback> = session.take_close_feedback().into_iter().collect();
     let memory = session.lifetime_memory();
     let focused_global = retained
@@ -2108,6 +2625,7 @@ pub(crate) fn build_dispatch_report(
                 incomplete_outputs: &[],
                 gesture_barrier: false,
                 primary_output: None,
+                masked_output: session.seal_masked_output.clone(),
                 monotonic_ms: crate::input_eligibility::now_ms(),
                 cursor,
                 cursor_hit,
@@ -2211,6 +2729,7 @@ pub(crate) fn build_dispatch_report(
                 incomplete_outputs: &[],
                 gesture_barrier: false,
                 primary_output: None,
+                masked_output: session.seal_masked_output.clone(),
                 monotonic_ms: crate::input_eligibility::now_ms(),
                 cursor,
                 cursor_hit,

@@ -1048,7 +1048,6 @@ mod native {
         ));
     }
 
-    /// Adopt one terminal selection completion into lifecycle ownership on
     /// Adopt one trailing append proof into lifecycle ownership
     /// (success or failure - the Space persists from the verified append).
     /// BOTH outcomes adopt: the drain took the exact-append proof exactly
@@ -1074,23 +1073,53 @@ mod native {
         }
     }
 
-    /// Report one terminal selection outcome under the claim's operation
-    /// identity with the drain's typed setter and genuine reads. The
-    /// verified Space reads ride the raw view-attempt row on success
-    /// (drain-verified before/after Space ids plus the observation-time
-    /// baseline); failures carry the drain's genuine pre/post reads too,
-    /// so the core - never a string classifier - derives confirmation,
-    /// refusal, ambiguity, or supersession. A creation attempt rides
-    /// alongside whenever the drain attempted the desired create.
-    /// Shared by the live poll and the cooperative shutdown drain; the
-    /// caller owns its settle-site log line.
+    /// Stage genuine issued evidence before requesting the owner's fresh
+    /// selector read. An exact-current no-call needs that read, not an
+    /// invented setter row; superseded preparation needs neither.
     fn report_select_completion(
         handle: &crate::runtime::RuntimeHandle,
         completion: &crate::select_owner::SelectCompletion,
-    ) {
-        let stage_creation =
-            |handle: &crate::runtime::RuntimeHandle,
-             creation: &crate::workspace_select::CreationReport| {
+    ) -> bool {
+        let (Some(operation_id), Some(permit)) = (
+            completion.operation_id.as_deref(),
+            completion.issue_permit.as_ref(),
+        ) else {
+            return false;
+        };
+        let issued = permit.was_issued();
+        if !issued && (completion.superseded || !permit.authorized()) {
+            handle.abandon_select_completion(permit);
+            return false;
+        }
+        let (setter, pre, post, baseline, post_member, creation, attempt_ms) =
+            match completion.result.as_ref() {
+                Ok(success) if issued => (
+                    success.setter,
+                    success.pre,
+                    success.post,
+                    success.effect.baseline,
+                    success.post_member.as_ref(),
+                    success.creation.as_deref(),
+                    success.attempt_ms,
+                ),
+                Ok(_) => {
+                    handle.retire_select_no_call(permit);
+                    return true;
+                }
+                Err(failure) => (
+                    failure.setter,
+                    failure.pre,
+                    failure.post,
+                    failure.baseline,
+                    None,
+                    failure.creation.as_deref(),
+                    failure.attempt_ms,
+                ),
+            };
+        if let Some(creation) = creation {
+            if issued {
+                stage_select_creation(handle, creation, creation.witness());
+            } else {
                 handle.report_creation_attempt(
                     &creation.operation_id,
                     &creation.logical,
@@ -1102,47 +1131,61 @@ mod native {
                     creation.attempt_ms,
                     creation.witness(),
                 );
-            };
-        match completion.result.as_ref() {
-            Ok(success) => {
-                if let Some(operation_id) = completion.operation_id.as_deref() {
-                    if let Some(creation) = success.creation.as_ref() {
-                        stage_creation(handle, creation);
-                    }
-                    handle.report_select_attempt(
-                        operation_id,
-                        completion
-                            .target_output
-                            .as_ref()
-                            .map(|output| output.0.as_str()),
-                        success.setter,
-                        success.pre,
-                        success.post,
-                        success.effect.baseline,
-                        success.post_member.clone(),
-                    );
-                }
-            }
-            Err(failure) => {
-                if let Some(operation_id) = completion.operation_id.as_deref() {
-                    if let Some(creation) = failure.creation.as_ref() {
-                        stage_creation(handle, creation);
-                    }
-                    handle.report_select_attempt(
-                        operation_id,
-                        completion
-                            .target_output
-                            .as_ref()
-                            .map(|output| output.0.as_str()),
-                        failure.setter,
-                        failure.pre,
-                        failure.post,
-                        failure.baseline,
-                        None,
-                    );
-                }
             }
         }
+        let output = completion.target_output.as_ref();
+        if issued {
+            let output = output.expect("issued select has a bound output");
+            let workspace = completion
+                .target_workspace
+                .as_ref()
+                .expect("issued select has a bound workspace");
+            use crate::runtime_types::SelectPhysical;
+            let to_view = |physical: SelectPhysical| {
+                (completion.detached_view || matches!(physical, SelectPhysical::Desktop(_)))
+                    .then(|| physical.to_view(output))
+            };
+            handle.stage_terminal_view_attempt(tiler_core::world_report::ViewAttempt {
+                operation_id: operation_id.to_owned(),
+                target_output: output.clone(),
+                target_workspace: workspace.clone(),
+                disposition: setter,
+                pre: pre.and_then(to_view),
+                post: post.and_then(to_view),
+                baseline: baseline.and_then(to_view),
+                post_member: post_member.filter(|_| completion.detached_view).cloned(),
+                attempt_ms,
+            });
+        } else {
+            handle.report_select_attempt(
+                operation_id,
+                output.map(|output| output.0.as_str()),
+                setter,
+                pre,
+                post,
+                baseline,
+                None,
+            );
+        }
+        true
+    }
+
+    fn stage_select_creation(
+        handle: &crate::runtime::RuntimeHandle,
+        creation: &crate::workspace_select::CreationReport,
+        witness: crate::runtime_types::CreationWitness,
+    ) {
+        handle.stage_terminal_creation_attempt(
+            witness,
+            &creation.operation_id,
+            &creation.logical,
+            creation.output.clone(),
+            creation.setter,
+            &creation.order_before,
+            &creation.order_after,
+            creation.created,
+            creation.attempt_ms,
+        );
     }
 
     /// Settle one terminal selection completion at shutdown with
@@ -1155,20 +1198,25 @@ mod native {
         reaped: bool,
     ) {
         adopt_select_completion(handle, trailing_lifecycle, &completion);
+        report_select_completion(handle, &completion);
         match completion.result.as_ref() {
             Ok(success) => {
                 eprintln!(
                     "tiler-macos dev select settled at shutdown changed={} caffeinate_reaped={} complete=true",
                     success.effect.changed, reaped,
                 );
-                report_select_completion(handle, &completion);
+            }
+            Err(failure) if completion.superseded => {
+                eprintln!(
+                    "tiler-macos dev select superseded at shutdown reason={} complete=false",
+                    failure.reason,
+                );
             }
             Err(failure) => {
                 eprintln!(
                     "tiler-macos dev select refused at shutdown reason={} complete=false",
                     failure.reason,
                 );
-                report_select_completion(handle, &completion);
             }
         }
     }
@@ -1651,6 +1699,16 @@ mod native {
             }
         }
 
+        fn hold_inputs(&mut self) {
+            if !self.controller.inputs_disarmed()
+                && let Some(handle) = self.handle.as_ref()
+            {
+                handle.disarm_inputs();
+                self.controller.disarm();
+            }
+            self.discard_clicks();
+        }
+
         /// Apply one fresh snapshot revision plus one consumed-accepted
         /// occupancy capture: first join the occupancy stamp, the pager
         /// snapshot stamp, and the live topology revision. Before startup
@@ -1726,11 +1784,7 @@ mod native {
                 crate::workspace_indicator::IndicatorCaptureVerdict::Paint => {}
                 crate::workspace_indicator::IndicatorCaptureVerdict::Defer
                 | crate::workspace_indicator::IndicatorCaptureVerdict::Hold => {
-                    if let Some(handle) = self.handle.as_ref() {
-                        handle.disarm_inputs();
-                        self.controller.disarm();
-                    }
-                    self.discard_clicks();
+                    self.hold_inputs();
                     return false;
                 }
                 crate::workspace_indicator::IndicatorCaptureVerdict::Hide => {
@@ -3211,10 +3265,9 @@ mod native {
         // run: exactly one rendered trailing binding loops back, then the
         // normal drain fences it fresh).
         let mut diag_trailing_injected = false;
-        // Unhomed fullscreen claims have no core operation id. The select
-        // controller refuses overlap until its sole completion is polled,
-        // so the submitted route can label that completion.
-        let mut select_inflight_action: Option<&'static str> = None;
+        // Only a still-latest unissued completion can give this descriptor
+        // back to the coherent report path for rebinding.
+        let mut select_inflight_claim = None;
         // Drag-preview Escape watch (tap route with the startup switch
         // on only): the keyboard tap forwards otherwise-unmatched Escape
         // edges unsuppressed on this channel while the arm lives, so the
@@ -3833,7 +3886,8 @@ mod native {
                     && !effects_inflight
                     && (select_controller.has_pending_creation_receipts()
                         || send_controller.has_pending_creation_receipts()
-                        || handle.has_creation_receipt_pending()),
+                        || handle.has_creation_receipt_pending()
+                        || handle.has_actuator_reconciliation_pending()),
                 effects_inflight,
                 presentation_consumer,
                 topology_unavailable: last_snapshot.is_none() || !handle.has_display_inputs(),
@@ -4148,34 +4202,34 @@ mod native {
                     // their supplied after-image is exactly the published
                     // native order, and the completed read is stamped before
                     // the report can reach the engine.
-                    let mut creation_receipts = Vec::new();
                     if let Some(row) = trailing_row.as_ref() {
-                        creation_receipts.extend(
-                            select_controller
-                                .observe_creation_receipts(row, topology_read_started_ms),
-                        );
-                        creation_receipts.extend(
-                            send_controller
-                                .observe_trailing_creation_receipts(row, topology_read_started_ms),
-                        );
-                    }
-                    let publication = if creation_receipts.is_empty() {
-                        None
-                    } else {
-                        publication.or_else(|| handle.native_publication())
-                    };
-                    for receipt in creation_receipts {
-                        handle.report_creation_attempt(
-                            &receipt.operation_id,
-                            &receipt.logical,
-                            &receipt.output.0,
-                            receipt.setter,
-                            &receipt.order_before,
-                            &receipt.order_after,
-                            receipt.created,
-                            receipt.attempt_ms,
-                            receipt.witness_supplied(publication),
-                        );
+                        let selects = select_controller
+                            .observe_creation_receipts(row, topology_read_started_ms);
+                        let sends = send_controller
+                            .observe_trailing_creation_receipts(row, topology_read_started_ms);
+                        if !selects.is_empty() || !sends.is_empty() {
+                            let publication = publication.or_else(|| handle.native_publication());
+                            for receipt in selects {
+                                stage_select_creation(
+                                    &handle,
+                                    &receipt,
+                                    receipt.witness_supplied(publication),
+                                );
+                            }
+                            for receipt in sends {
+                                handle.report_creation_attempt(
+                                    &receipt.operation_id,
+                                    &receipt.logical,
+                                    &receipt.output.0,
+                                    receipt.setter,
+                                    &receipt.order_before,
+                                    &receipt.order_after,
+                                    receipt.created,
+                                    receipt.attempt_ms,
+                                    receipt.witness_supplied(publication),
+                                );
+                            }
+                        }
                     }
                     // Indicator refresh (event-driven, change-only): the
                     // snapshot revision, engine observation counts, and an
@@ -4192,7 +4246,12 @@ mod native {
                     // accent (resolved per paint, never a frozen boot
                     // snapshot). Clicks drain against this same fresh row
                     // below.
-                    if indicator.armed()
+                    if indicator.armed() && handle.select_pager_held() {
+                        // The item is one coherent capture across all of
+                        // its groups. Preserve that paint, not the inputs
+                        // tied to its pre-effect selectors.
+                        indicator.hold_inputs();
+                    } else if indicator.armed()
                         && let Some(live) = last_snapshot.as_ref()
                     {
                         let observations = handle.diagnostics().observations_published;
@@ -4418,26 +4477,34 @@ mod native {
             // append), while the proven outcome reports back under the
             // claim's operation identity.
             if let Some((completion, reaped)) = select_controller.poll() {
-                had_terminal = true;
-                // Consume the submit-time label for this exact completion:
-                // an unhomed fullscreen slot has no core operation id, so
-                // its drain label names the route instead of the generic
-                // fallback.
-                let select_action = select_inflight_action.take();
+                let claim: Option<crate::runtime_types::ClaimedSelect> =
+                    select_inflight_claim.take();
                 if let Some(op) = completion.operation_id.as_deref()
                     && let Some(report) = select_controller.take_native_report()
                 {
                     handle.flush_lane_native(op, report);
                 }
-                // Same whole-owner reread on every staged select terminal
-                // (verified arrival, accepted-with-drift, unproven, `Threw`,
-                // or refusal): the select owner has no verified-arrival
-                // bump of its own, so this main-thread bump is the only
-                // unchanged-revision reread signal for select drift.
-                if terminal_settlement_requests_reread(true) {
+                let latest = completion
+                    .operation_id
+                    .as_deref()
+                    .zip(completion.target_output.as_ref())
+                    .is_some_and(|(op, output)| handle.select_completion_is_latest(op, output));
+                adopt_select_completion(&handle, &mut trailing_lifecycle, &completion);
+                let action = claim
+                    .as_ref()
+                    .and_then(|claim| crate::workspace_input::workspace_action_id(&claim.action));
+                let deferred = completion.superseded
+                    && completion
+                        .issue_permit
+                        .as_ref()
+                        .is_some_and(|permit| handle.release_select_slot_sealed(permit));
+                let retry =
+                    deferred && claim.is_some_and(|claim| handle.requeue_select_claim(claim));
+                let staged = !deferred && report_select_completion(&handle, &completion);
+                had_terminal |= staged;
+                if terminal_settlement_requests_reread(staged) || retry {
                     handle.request_owner_reread();
                 }
-                adopt_select_completion(&handle, &mut trailing_lifecycle, &completion);
                 // Frontmost owner for arrival-bound focus release below
                 // (the evidence update above already stamped this tick's
                 // foreground; the release fences a user move after the
@@ -4450,20 +4517,31 @@ mod native {
                             completion
                                 .operation_id
                                 .as_deref()
-                                .or(select_action)
+                                .or(action)
                                 .unwrap_or("unknown-select"),
                             success.effect.changed,
                             reaped,
                         );
-                        report_select_completion(&handle, &completion);
-                        // Arrival-bound selection focus: only the owner's
-                        // verified post (naming the bound Space) releases
-                        // the core-correlated focus — never before arrival,
-                        // never on refusal, never twice.
-                        handle.release_selection_focus(
-                            completion.operation_id.as_deref(),
-                            success.post,
-                            release_frontmost,
+                        // If this operation is still current, the existing
+                        // exact arrival, identity and foreground fences
+                        // still have to prove focus separately.
+                        if latest {
+                            handle.release_selection_focus(
+                                completion.operation_id.as_deref(),
+                                success.post,
+                                release_frontmost,
+                            );
+                        }
+                    }
+                    Err(failure) if completion.superseded => {
+                        eprintln!(
+                            "tiler-macos dev select action={} superseded reason={} complete=false",
+                            completion
+                                .operation_id
+                                .as_deref()
+                                .or(action)
+                                .unwrap_or("unknown-select"),
+                            failure.reason,
                         );
                     }
                     Err(failure) => {
@@ -4472,11 +4550,10 @@ mod native {
                             completion
                                 .operation_id
                                 .as_deref()
-                                .or(select_action)
+                                .or(action)
                                 .unwrap_or("unknown-select"),
                             failure.reason,
                         );
-                        report_select_completion(&handle, &completion);
                         // Refused arrival proves nothing: the deferred focus
                         // intent (if any) must never fire.
                         handle.drop_selection_focus(completion.operation_id.as_deref());
@@ -4529,16 +4606,20 @@ mod native {
                 // drain ensures the
                 // target natively first (reuse-or-append), binds it to the
                 // admitted original pins, and submits the pinned target.
-                if matches!(
+                let is_send = matches!(
                     claim.action,
                     crate::runtime_types::InputSemanticAction::WorkspaceSend { index: 1..=9, .. }
-                ) || matches!(
-                    claim.action,
-                    crate::runtime_types::InputSemanticAction::WorkspaceSend {
-                        index: 0,
-                        follow: true,
-                    }
-                ) {
+                        | crate::runtime_types::InputSemanticAction::WorkspaceSend {
+                            index: 0,
+                            follow: true,
+                        }
+                );
+                let permit = if is_send {
+                    None
+                } else {
+                    handle.select_issue_permit(&claim)
+                };
+                if is_send {
                     // Reply-driven sends route to the dedicated effect owner
                     // with reply-bound native targets (follows and stays
                     // share the single-flight lane; stays still refused at
@@ -4672,6 +4753,11 @@ mod native {
                             }
                         }
                     }
+                } else if operation_id.is_some() && permit.is_none() {
+                    // A send reservation or coherent revocation can win
+                    // between claim and permit acquisition.
+                    handle.release_select_after_drain();
+                    handle.requeue_select_claim(claim);
                 } else {
                     // Product selects ride the serialized Dock-swipe
                     // selection owner: this thread only submits nonblocking
@@ -4682,6 +4768,7 @@ mod native {
                     // before effecting; this side only pins the plain-data
                     // display legs. Proof adopts from the completion on
                     // BOTH outcomes.
+                    select_controller.set_issue_permit(permit.clone());
                     let published = handle.published_display_inputs();
                     let wake = handle.select_wake();
                     let membership =
@@ -4847,11 +4934,10 @@ mod native {
                                 .to_owned(),
                         ),
                     };
+                    select_controller.set_issue_permit(None);
                     handle.release_select_after_drain();
                     match submit {
                         Ok(()) => {
-                            select_inflight_action =
-                                detached_fullscreen_route.then_some("detached-fullscreen-select");
                             let route = if grouped_route {
                                 "mc-pinned"
                             } else if let Some((_, route)) = fullscreen_labels {
@@ -4865,27 +4951,31 @@ mod native {
                                 "tiler-macos dev select action={id} submitted route={route} output={} complete=false",
                                 claim.select_target_output.as_deref().unwrap_or("none"),
                             );
+                            select_inflight_claim = Some(claim);
                         }
                         Err(reason) => {
-                            eprintln!(
-                                "tiler-macos dev select action={} refused reason={} complete=false",
-                                id, reason,
-                            );
-                            if let Some(operation_id) = operation_id.as_deref() {
-                                // Submit-time refusals never actuated (the
-                                // owner never took the job): proven refusal
-                                // with no reads settles without actuation.
-                                use tiler_core::world_report::FrameSetter;
+                            if let Some((permit, operation_id)) =
+                                permit.as_ref().zip(operation_id.as_deref())
+                                && permit.authorized()
+                            {
+                                // A genuine latest submit-time refusal has
+                                // no physical reads or native effect.
                                 handle.report_select_attempt(
                                     operation_id,
                                     claim.select_target_output.as_deref(),
-                                    FrameSetter::Refused,
+                                    tiler_core::world_report::FrameSetter::Refused,
                                     None,
                                     None,
                                     None,
                                     None,
                                 );
+                            } else if let Some(permit) = permit.as_ref() {
+                                handle.abandon_select_completion(permit);
                             }
+                            eprintln!(
+                                "tiler-macos dev select action={} submit-failed reason={} complete=false",
+                                id, reason,
+                            );
                         }
                     }
                 }
@@ -4915,7 +5005,9 @@ mod native {
                     }
                 }
             }
-            if indicator.armed()
+            if indicator.armed() && handle.select_pager_held() {
+                indicator.hold_inputs();
+            } else if indicator.armed()
                 && let Some(live) = last_snapshot.as_ref()
             {
                 // Core clicks resolve their own output and must not be
@@ -5848,6 +5940,7 @@ mod native {
                 native_publication: None,
                 creation_receipt_pending: false,
                 native_cell: crate::runtime_shared::NativeContextCell::new(),
+                select_actuator: Default::default(),
                 select_pending: VecDeque::new(),
                 select_busy: false,
                 select_claim_pending: false,
@@ -6003,51 +6096,6 @@ mod native {
             active_loop_observes_without_parking(&crate::ffi::MainWakeSignal::detached());
         }
 
-        fn tap_claim() -> crate::runtime_types::ClaimedSelect {
-            crate::runtime_types::ClaimedSelect::tap(
-                crate::runtime_types::InputSemanticAction::WorkspaceSelect { index: 2 },
-            )
-        }
-
-        fn select_script(
-            executed: Arc<std::sync::Mutex<Vec<String>>>,
-        ) -> crate::select_owner::SelectExecutor {
-            Box::new(
-                move |job: &crate::select_owner::SelectJob,
-                      _state: &mut crate::workspace_select::SelectionState| {
-                    executed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(job.claim.operation_id.clone().unwrap_or_default());
-                    crate::select_owner::SelectCompletion {
-                        operation_id: job.claim.operation_id.clone(),
-                        target_output: job
-                            .claim
-                            .select_target_output
-                            .clone()
-                            .map(tiler_core::directional::OutputId),
-                        result: Ok(crate::workspace_select::SelectSuccess {
-                            effect: crate::workspace_select::SelectionEffect {
-                                from: 1001,
-                                target: 1002,
-                                created: None,
-                                changed: true,
-                                baseline: None,
-                            },
-                            setter: tiler_core::world_report::FrameSetter::Accepted,
-                            pre: Some(crate::runtime_types::SelectPhysical::Desktop(1001)),
-                            post: Some(crate::runtime_types::SelectPhysical::Desktop(1002)),
-                            post_member: None,
-                            creation: None,
-                            attempt_ms: 0,
-                        }),
-                        proof: None,
-                        base: job.submitted_at,
-                    }
-                },
-            )
-        }
-
         fn send_target(op: &str) -> crate::workspace_send_effect::ManagedSendTarget {
             let source = tiler_core::session::DomainKey {
                 output: tiler_core::directional::OutputId("macos-display-1".to_owned()),
@@ -6134,227 +6182,57 @@ mod native {
         }
 
         #[test]
-        fn queued_claims_drain_fifo_on_completion_events_at_fixed_time() {
-            // Integrated offline coverage at fixed logical time (every
-            // scheduler gate below reads `Duration::ZERO`: no cadence
-            // advance, no clock read decides anything):
-            // - actual claim publication via the production engine path
-            //   (`store_select_claim`: FIFO queue, sticky flag, wake poke,
-            //   diagnostics — never the test-only queue push);
-            // - real completion publishers (scripted select owner thread
-            //   `finish` plus direct send handoff `finish`);
-            // - production scheduler event-taking and gating
-            //   (`take_select_claim_pending` / `take_settled` /
-            //   `body_due`);
-            // - serialized FIFO drain/release
-            //   (`claim_select_for_drain` /
-            //   `release_select_after_drain`).
-            // Interleavings: a claim published before any drain, a claim
-            // published during a held drain, a completion staged before
-            // its release, and a completion staged after its release. No
-            // sleeps; causal condvar waits only (bounds fail wedged
-            // owners, never prove promptness).
+        fn queued_sends_wait_for_terminal_incorporation_in_fifo_order() {
+            use crate::runtime_types::{ClaimedSelect, InputSemanticAction};
+            use tiler_core::world_report::FrameSetter;
+
             let handle = test_handle();
             let signal = crate::ffi::MainWakeSignal::detached();
             crate::runtime::lock_shared(&handle.shared).main_wake = Some(signal.clone());
             let base = signal.generation();
-            let enqueued_base = handle.diagnostics().input_select_enqueued;
-
-            // Signal BEFORE any drain: two engine publications queue FIFO
-            // behind one coalesced wake.
-            crate::runtime_thread::store_select_claim(&handle.shared, tap_claim(), Some("op-1"));
-            crate::runtime_thread::store_select_claim(&handle.shared, tap_claim(), Some("op-2"));
-            assert_eq!(signal.generation(), base + 2, "each publication pokes once");
-            assert_eq!(
-                handle.diagnostics().input_select_enqueued,
-                enqueued_base + 2,
-                "real publication path counts both"
-            );
+            for (index, op) in [(1, "op-1"), (2, "op-2")] {
+                crate::runtime_thread::store_select_claim(
+                    &handle.shared,
+                    ClaimedSelect::tap(InputSemanticAction::WorkspaceSend {
+                        index,
+                        follow: true,
+                    }),
+                    Some(op),
+                );
+            }
             assert!(
-                handle.take_select_claim_pending(),
-                "publication wakes the scheduler"
+                signal.generation() > base,
+                "queued sends wake the scheduler"
             );
-            assert!(
-                body_due(false, true),
-                "stashed claim runs the body at fixed time"
-            );
-            assert!(
-                !body_due(false, false),
-                "no stashed event stays shut at the same fixed time"
-            );
-
-            // Serialized drain: the oldest claim drains first while a
-            // second claim attempt refuses (single drain, never parallel).
-            let first = handle
+            assert!(body_due(false, handle.take_select_claim_pending()));
+            let claim = handle
                 .claim_select_for_drain()
-                .expect("oldest claim drains first");
-            assert_eq!(first.operation_id.as_deref(), Some("op-1"));
-            assert!(
-                handle.claim_select_for_drain().is_none(),
-                "held drain serializes: no second claim while busy"
-            );
-
-            // Signal DURING the held drain: a third publication re-arms
-            // the wake while the first drain is still held.
-            crate::runtime_thread::store_select_claim(&handle.shared, tap_claim(), Some("op-3"));
-            assert_eq!(
-                signal.generation(),
-                base + 3,
-                "during-drain publication pokes"
-            );
-            assert!(
-                handle.take_select_claim_pending(),
-                "during-drain publication wakes the scheduler"
-            );
-            assert!(body_due(false, true), "during-drain wake runs early");
-
-            // Completion BEFORE release (select lane): the real owner
-            // thread stages op-1's terminal completion through `finish`
-            // (flag-set then signal); the scheduler takes it at fixed
-            // time and the drain polls it exactly once.
-            let executed = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let thread =
-                crate::select_owner::SelectThread::spawn_with(select_script(Arc::clone(&executed)));
-            thread.set_wake(signal.clone());
-            let select_wake = crate::ffi::SpaceSelectWake::new();
-            let published = vec![crate::topology::DisplayGeometry {
-                cg_id: 7,
-                uuid: Some("550E8400-E29B-41D4-A716-446655440000".to_owned()),
-                cg_bounds: None,
-                visible: None,
-                scale: 2.0,
-            }];
-            let settled_before = signal.generation();
-            thread
-                .submit(crate::select_owner::SelectJob {
-                    claim: first.clone(),
-                    display_index: 0,
-                    pinned_cgid: 7,
-                    pinned_uuid: "550E8400-E29B-41D4-A716-446655440000".to_owned(),
-                    published_displays: published,
-                    published_separate: Some(true),
-                    trailing_enabled: false,
-                    fixture_gate: None,
-                    membership: None,
-                    latch: Arc::new(select_wake.subscribe()),
-                    wake: select_wake.clone(),
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    submitted_at: Instant::now(),
-                })
-                .expect("owner takes the drained claim");
-            assert!(
-                signal.wait_for_advance(settled_before, Duration::from_secs(10)),
-                "select completion wakes on its event"
-            );
-            assert!(thread.take_settled(), "select settle flag stages");
-            assert!(body_due(false, true), "select settle runs early");
-            let done = thread
-                .poll_completion()
-                .expect("select completion polls exactly once");
-            assert_eq!(done.operation_id.as_deref(), Some("op-1"));
-            assert!(
-                thread.poll_completion().is_none(),
-                "select completion never replays"
-            );
-            assert_eq!(
-                executed.lock().unwrap().as_slice(),
-                ["op-1"],
-                "owner executed the drained claim only"
-            );
-            // Release re-arms for the queued remainder and pokes (queued
-            // op-2/op-3 keep the next drain event-driven).
-            let released_before = signal.generation();
+                .expect("first send claims the actuator");
+            assert_eq!(claim.operation_id.as_deref(), Some("op-1"));
             handle.release_select_after_drain();
-            assert_eq!(
-                signal.generation(),
-                released_before + 1,
-                "release with queued remainder pokes once"
-            );
-            assert!(
-                handle.take_select_claim_pending(),
-                "release re-arms the sticky wake"
-            );
-            assert!(body_due(false, true));
 
-            // FIFO order: op-2 drains next with op-3 still queued behind
-            // the held drain.
-            let second = handle
-                .claim_select_for_drain()
-                .expect("second claim drains next");
-            assert_eq!(second.operation_id.as_deref(), Some("op-2"));
-            assert!(
-                handle.claim_select_for_drain().is_none(),
-                "held drain still serializes"
-            );
-
-            // Completion AFTER release (send lane): the drain releases
-            // op-2 first, then the real send handoff stages its terminal
-            // completion — the take still observes it (flag-set then
-            // signal) and the gate still fires at fixed time. Nothing is
-            // lost by the order.
-            handle.release_select_after_drain();
-            assert!(
-                handle.take_select_claim_pending(),
-                "op-3 remainder re-arms again"
-            );
-            let send = crate::workspace_send_effect::SendEffectHandoff::new();
-            send.set_wake(signal.clone());
-            let pinned = send_target("op-2");
-            send.submit(pinned.clone()).expect("send submits");
-            send.take_for_owner().expect("send owner takes");
-            let send_before = signal.generation();
-            assert!(
-                send.finish(crate::workspace_send_effect::SendCompletion {
-                    operation_id: pinned.operation_id().to_owned(),
-                    app_generation: pinned.app_generation(),
-                    revision: pinned.revision(),
-                    follow: pinned.follow(),
-                    setter: tiler_core::world_report::FrameSetter::Accepted,
-                    outcome: crate::workspace_send_effect::SendEffectOutcome::Applied,
-                    display_refusal: None,
-                    trailing: None,
-                    pre_member: None,
-                    post_member: None,
-                    pre_view: None,
-                    post_view: None,
-                }),
-                "matching send finish stages"
-            );
-            assert_eq!(
-                signal.generation(),
-                send_before + 1,
-                "send staging pokes exactly once"
-            );
-            assert!(send.take_settled(), "send settle flag stages");
-            assert!(body_due(false, true), "late send settle runs early");
-            assert!(
-                send.poll_completion_for(&pinned)
-                    .is_some_and(|completion| completion.operation_id == "op-2"),
-                "send completion polls under its identity"
-            );
-
-            // Final FIFO position: op-3 drains last; an empty release
-            // re-arms nothing and pokes nothing (no replay, no phantom
-            // wake).
-            let third = handle
-                .claim_select_for_drain()
-                .expect("oldest remaining claim drains last");
-            assert_eq!(third.operation_id.as_deref(), Some("op-3"));
-            let drained = signal.generation();
-            handle.release_select_after_drain();
-            assert_eq!(signal.generation(), drained, "empty release pokes nothing");
-            assert!(
-                !handle.take_select_claim_pending(),
-                "empty queue re-arms nothing"
+            handle.report_send_outcome(
+                "op-1",
+                Some("macos-display-1"),
+                FrameSetter::Refused,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             );
             assert!(
                 handle.claim_select_for_drain().is_none(),
-                "drained queue stays empty: no replay"
+                "the terminal row has only been staged"
             );
-            assert!(
-                !body_due(false, false),
-                "quiet scheduler stays shut at fixed time"
-            );
+            crate::runtime::lock_shared(&handle.shared)
+                .select_actuator
+                .acknowledge_send("op-1");
+            let claim = handle
+                .claim_select_for_drain()
+                .expect("second send claims once the first is incorporated");
+            assert_eq!(claim.operation_id.as_deref(), Some("op-2"));
         }
     }
 }

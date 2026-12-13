@@ -122,6 +122,21 @@ pub struct PairsPosted {
 pub trait SwipePoster: Send {
     /// Post `pairs` immediate began/ended pairs for `sign`.
     fn post_pairs(&mut self, sign: f64, pairs: usize) -> PairsPosted;
+    /// [`post_pairs`](SwipePoster::post_pairs) with a checked-before-first-post
+    /// guard: production runs the guard at the exact pre-first-post point
+    /// inside the poster (after every safety gate/marshal/event creation
+    /// that can still refuse with zero posts); the default runs it before
+    /// the scripted post so fake posters exercise the same gate. A guard
+    /// refusal posts nothing.
+    fn post_pairs_guarded(
+        &mut self,
+        sign: f64,
+        pairs: usize,
+        guard: &dyn Fn() -> Result<(), String>,
+    ) -> Result<PairsPosted, String> {
+        guard()?;
+        Ok(self.post_pairs(sign, pairs))
+    }
     /// Post exactly one pending release edge (`ended`) for `sign`.
     fn release(&mut self, sign: f64) -> Result<(), String>;
     /// Fresh fullscreen/focus fence for the pinned target display
@@ -691,6 +706,38 @@ impl SwipePoster for LiveSwipePoster {
         }
     }
 
+    fn post_pairs_guarded(
+        &mut self,
+        sign: f64,
+        pairs: usize,
+        guard: &dyn Fn() -> Result<(), String>,
+    ) -> Result<PairsPosted, String> {
+        match crate::space_switch_edges::post_gesture_pairs_guarded(sign, pairs, Some(guard)) {
+            GesturePairsOutcome::Paired(report) => Ok(PairsPosted {
+                began_posted: report.began_posted,
+                ended_posted: report.ended_posted,
+                pending_sign: None,
+                error: None,
+            }),
+            GesturePairsOutcome::Pending {
+                report,
+                sign,
+                error,
+            } => Ok(PairsPosted {
+                began_posted: report.began_posted,
+                ended_posted: report.ended_posted,
+                pending_sign: Some(sign),
+                error: Some(error),
+            }),
+            GesturePairsOutcome::Refused { report, error } => Ok(PairsPosted {
+                began_posted: report.began_posted,
+                ended_posted: report.ended_posted,
+                pending_sign: None,
+                error: Some(error),
+            }),
+        }
+    }
+
     fn release(&mut self, sign: f64) -> Result<(), String> {
         crate::space_switch_edges::post_gesture_release(sign)
     }
@@ -789,6 +836,10 @@ impl SwipePoster for LiveSwipePoster {
             };
             let cancelled = || cancel.load(Ordering::SeqCst) || latch.cancelled();
             let fence_us = std::cell::Cell::new(0u64);
+            // Checked no-call flag: the boundary/guard sets it when the
+            // permit mark at the exact pre-post point refuses, so the
+            // typed superseded outcome survives the String error channel.
+            let superseded = std::cell::Cell::new(false);
             let mut observed = latch.generation();
             let boundary = |bounds| {
                 if cancelled() {
@@ -812,6 +863,14 @@ impl SwipePoster for LiveSwipePoster {
                 if cancelled() {
                     return Err("Dock swipe cancelled before dispatch".to_owned());
                 }
+                // Exact first-effect mark for the non-composite route
+                // (the composite guard marks after its post gates):
+                // checked here, immediately before the authorized post.
+                if job.composite.is_none() && !crate::select_main_context::job_permit_mark_issued()
+                {
+                    superseded.set(true);
+                    return Err("Dock swipe superseded before first post".to_owned());
+                }
                 // Final fence passed: local stamp only (the gate record
                 // emits after the post this boundary authorized).
                 fence_us.set(crate::mc_presentation_trace::timing_now_us());
@@ -823,7 +882,7 @@ impl SwipePoster for LiveSwipePoster {
                 let deadline = started + Duration::from_millis(MC_EXIT_WAIT_MS);
                 let mut generation = latch.generation();
                 let mut prepared = None;
-                await_composite_boundary(
+                let composite_outcome = await_composite_boundary(
                     candidate,
                     crate::ffi::macos_major(),
                     cancel,
@@ -846,6 +905,10 @@ impl SwipePoster for LiveSwipePoster {
                             fresh_gate_fence(&mut LiveGateReads, cancel, latch, "composite select")
                                 .map_err(|e| e.reason)?;
                             PreparedGesture27::recheck_post_gates()?;
+                            if !crate::select_main_context::job_permit_mark_issued() {
+                                superseded.set(true);
+                                return Err("Dock swipe superseded before first post".to_owned());
+                            }
                             fence_us.set(crate::mc_presentation_trace::timing_now_us());
                             prepared = Some(plan);
                             Ok(())
@@ -860,8 +923,13 @@ impl SwipePoster for LiveSwipePoster {
                         LatchWait::TimedOut => CompositePark::Continue,
                         LatchWait::Cancelled => CompositePark::Cancelled,
                     },
-                )?
-                .map_err(refuse)?;
+                );
+                if superseded.get() {
+                    return Err(DispatchError::superseded(
+                        "Dock swipe superseded before first post; no actuation".to_owned(),
+                    ));
+                }
+                composite_outcome?.map_err(refuse)?;
                 // The full final sample and cancellation check authorize
                 // this first post. Do not log or marshal anything between.
                 let posted = prepared
@@ -873,7 +941,13 @@ impl SwipePoster for LiveSwipePoster {
                 posted
             } else {
                 let (plan, bounds) = prepare().map_err(refuse)?;
-                plan.post_after(|| boundary(bounds)).map_err(refuse)?
+                let posted = plan.post_after(|| boundary(bounds));
+                if superseded.get() {
+                    return Err(DispatchError::superseded(
+                        "Dock swipe superseded before first post; no actuation".to_owned(),
+                    ));
+                }
+                posted.map_err(refuse)?
             };
             // Actual post returned: the final-fence stamp (boundary /
             // composite guard) emits now, never between gate and post.
@@ -893,6 +967,11 @@ impl SwipePoster for LiveSwipePoster {
                         }
                     ),
                 );
+                crate::select_main_context::emit_job_issue(if job.composite.is_some() {
+                    "composite-readback"
+                } else {
+                    "dock-swipe-27"
+                });
             }
             eprintln!(
                 "tiler-macos select route=dock-swipe-27 phase=posted op={op} source={} target={} events={posted}",
@@ -1381,7 +1460,41 @@ pub fn execute_dock_swipe_select(
         "{}",
         format_dock_swipe_dispatch_line(op, row0.current, req.target, pairs, sign, elapsed_ms())
     );
+    // Exact first-effect linearization: the permit mark runs inside the
+    // poster at the exact pre-first-`CGEvent::post` point (after every
+    // safety gate, marshal, and event creation that can still refuse
+    // with zero posts — never at submission, never before preparation).
+    // The checked flag keeps the typed superseded outcome distinct from
+    // an ordinary zero-post refusal; no scoped permit always allows.
+    #[cfg(target_os = "macos")]
+    let superseded = std::cell::Cell::new(false);
+    #[cfg(target_os = "macos")]
+    let guard = || -> Result<(), String> {
+        if crate::select_main_context::job_permit_mark_issued() {
+            Ok(())
+        } else {
+            superseded.set(true);
+            Err("dock-swipe superseded before first post".to_owned())
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let posted = match seams.poster.post_pairs_guarded(sign, pairs, &guard) {
+        Ok(posted) => posted,
+        Err(error) => PairsPosted {
+            began_posted: 0,
+            ended_posted: 0,
+            pending_sign: None,
+            error: Some(error),
+        },
+    };
+    #[cfg(not(target_os = "macos"))]
     let posted = seams.poster.post_pairs(sign, pairs);
+    #[cfg(target_os = "macos")]
+    if superseded.get() {
+        return Err(DispatchError::superseded(
+            "dock-swipe superseded before first post; no actuation".to_owned(),
+        ));
+    }
     if posted.began_posted == 0 && posted.ended_posted == 0 {
         // Neither phase posted: no actual post happened, so no post
         // record — the gate record alone says the fence passed.
@@ -1395,6 +1508,8 @@ pub fn execute_dock_swipe_select(
                 req.target, posted.began_posted, posted.ended_posted
             ),
         );
+        #[cfg(target_os = "macos")]
+        crate::select_main_context::emit_job_issue("dock-swipe");
     }
     eprintln!(
         "{}",
@@ -1794,6 +1909,12 @@ pub(crate) struct OwnerSelectBackend<T: SwipeTopology, P: SwipePoster> {
     // performs the one native select for it on any display count, with
     // the exact typed source and frozen-member fences.
     detached_fullscreen: bool,
+    /// Job issue permit for latest-world supersession (bound from the
+    /// job at execution; `None` on legacy/test lanes without one).
+    /// Early-out checks read it without marking; exact marks happen at
+    /// the acting-thread effect points (poster boundary, main toggle,
+    /// MC press) through the same permit state.
+    issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
 }
 
 /// Production owner backend over live seams.
@@ -1831,6 +1952,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             bound_desktop_select: false,
             unproven_swipe_27: false,
             detached_fullscreen: false,
+            issue_permit: None,
         }
     }
 
@@ -1876,6 +1998,29 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
         membership: Option<crate::detached_membership::MembershipProbe>,
     ) {
         self.membership = membership;
+    }
+
+    /// Bind the job's issue permit (production binds the submitted
+    /// job's permit at owner execution; legacy/test lanes bind `None`
+    /// and keep the pre-permit behavior byte-identical).
+    pub(crate) fn bind_issue_permit(
+        &mut self,
+        permit: Option<crate::select_actuator::SelectIssuePermit>,
+    ) {
+        self.issue_permit = permit;
+    }
+
+    /// No-mark early-out for a revoked-and-unissued permit: the typed
+    /// superseded outcome before any leg runs (zero poster/creator
+    /// calls). Already-issued permits continue (issued work finishes).
+    fn permit_allows_issue(&self) -> Result<(), DispatchError> {
+        match &self.issue_permit {
+            None => Ok(()),
+            Some(permit) if permit.was_issued() || permit.authorized() => Ok(()),
+            Some(_) => Err(DispatchError::superseded(
+                "select superseded before first effect; no actuation",
+            )),
+        }
     }
 
     /// Test-only readback of the injected poster (lets offline tests prove
@@ -2025,6 +2170,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
         sid: u64,
         composite: Option<&CompositeCandidate>,
     ) -> Result<(), DispatchError> {
+        self.permit_allows_issue()?;
         let job = TargetedSwipeJob {
             before,
             target: sid,
@@ -2277,6 +2423,7 @@ impl<T: SwipeTopology, P: SwipePoster> OwnerSelectBackend<T, P> {
             }
             self.emit_fixture_detached_dispatch(before, destination, registration);
         }
+        self.permit_allows_issue()?;
         // One owner fence shared by both pinned routes, lent to the leg for
         // the pre-toggle and pre-press effect points.
         let effect_fence = pinned_owner_effect_fence(
@@ -2385,6 +2532,10 @@ pub(crate) fn pinned_mc_select_fallback(
 }
 
 impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T, P> {
+    fn requires_incorporated_source(&self) -> bool {
+        self.issue_permit.is_some()
+    }
+
     fn snapshot(&mut self) -> Result<SelectionSnapshot, String> {
         if self.unproven_swipe_27 {
             return Err("posted Dock swipe lacks exact all-display confirmation".to_owned());
@@ -2577,6 +2728,7 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
         // the composite readback instead, while a Dock-owned press refuses
         // in the leg unless this arm succeeded - so no Dock-owned append
         // lands without its armed watch either way.
+        self.permit_allows_issue()?;
         let dock_armed = match self.exit_gate.arm() {
             Ok(()) => {
                 // The job's settle-latch cancellation (lane cancel,
@@ -2712,6 +2864,7 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
                 self.fresh_effect_fence("targeted select")?;
             }
             match self.select_targeted_27(before, sid, composite_candidate.as_ref()) {
+                Err(err) if err.superseded => return Err(err),
                 Err(err)
                     if composite_candidate.is_some()
                         && err.setter == tiler_core::world_report::FrameSetter::Refused =>
@@ -2786,6 +2939,7 @@ impl<T: SwipeTopology, P: SwipePoster> SelectionBackend for OwnerSelectBackend<T
             t_base: self.t_base,
             deadline: self.legs.settle_deadline,
         };
+        self.permit_allows_issue()?;
         let seams = SwipeSeams {
             topo: &mut self.topo,
             poster: &mut self.poster,

@@ -699,6 +699,12 @@ pub(crate) struct Shared {
     /// run. Never a timer, never a new thread: one bool checked on the
     /// host-woken main loop under the same short lock as the slot itself.
     pub(crate) select_claim_pending: bool,
+    /// Latest-world standalone-select authority (see
+    /// [`crate::select_actuator`]): per-output authorized grants projected
+    /// from every coherence-proved accepted reply, the single issued
+    /// slot with its terminal receipt, and the send barrier. The engine
+    /// refreshes it at consume; the main thread takes permits from it.
+    pub(crate) select_actuator: crate::select_actuator::SelectActuator,
     /// Shareable host event-driven wake for the main-thread tile
     /// controller (`None` until the main thread publishes it — engine and
     /// test publishers that race publication only set the sticky flags,

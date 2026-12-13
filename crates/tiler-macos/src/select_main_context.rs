@@ -20,6 +20,12 @@ struct OwnerContext {
     latch: Arc<SpaceSelectLatch>,
     cancel: Arc<AtomicBool>,
     cleanup: OnceCell<(SpaceSelectLatch, Arc<AtomicBool>)>,
+    /// The scoped job's issue permit (`None` on legacy lanes): consulted
+    /// only at an actual first irreversible effect on this thread, and
+    /// carried on Toggle tickets for the main-thread check.
+    issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
+    /// `issue` trace emitted once per job, after the actual effect.
+    issue_emitted: Cell<bool>,
 }
 
 thread_local! {
@@ -32,6 +38,7 @@ pub(crate) fn during_job<T>(
     channel: Option<SelectMainRequestChannel>,
     latch: Arc<SpaceSelectLatch>,
     cancel: Arc<AtomicBool>,
+    issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
     body: impl FnOnce() -> T,
 ) -> T {
     struct Reset;
@@ -47,6 +54,8 @@ pub(crate) fn during_job<T>(
             latch,
             cancel,
             cleanup: OnceCell::new(),
+            issue_permit,
+            issue_emitted: Cell::new(false),
         });
     });
     let _reset = Reset;
@@ -88,6 +97,7 @@ fn request<T>(
     send: impl FnOnce(
         &SelectMainRequestChannel,
         SelectMainRequestScope,
+        &Option<crate::select_actuator::SelectIssuePermit>,
         &SpaceSelectLatch,
         &Arc<AtomicBool>,
         Instant,
@@ -117,19 +127,30 @@ fn request<T>(
         } else {
             SelectMainRequestScope::Normal
         };
-        Some(send(channel, scope, latch, cancel, deadline))
+        Some(send(
+            channel,
+            scope,
+            &owner.issue_permit,
+            latch,
+            cancel,
+            deadline,
+        ))
     })
 }
 
 pub(crate) fn frontmost_app() -> Option<(i32, String)> {
-    match request(SelectMainRequestChannel::request_frontmost) {
+    match request(|channel, scope, _permit, latch, cancel, deadline| {
+        channel.request_frontmost(scope, latch, cancel, deadline)
+    }) {
         Some(result) => result.ok().flatten(),
         None => ffi::frontmost_app(),
     }
 }
 
 pub(crate) fn running_apps() -> Result<Vec<(i32, String)>, String> {
-    match request(SelectMainRequestChannel::request_running_apps) {
+    match request(|channel, scope, _permit, latch, cancel, deadline| {
+        channel.request_running_apps(scope, latch, cancel, deadline)
+    }) {
         Some(result) => {
             result.map_err(|error| format!("running applications unavailable: {error:?}"))
         }
@@ -137,8 +158,50 @@ pub(crate) fn running_apps() -> Result<Vec<(i32, String)>, String> {
     }
 }
 
+/// Mark the scoped job issued at an exact first-irreversible-effect point
+/// on this acting thread (post/press). `true` when there is no permit,
+/// the job already issued (continuation proceeds), or this call issues
+/// it; `false` forever when revoked first (checked no-call: the caller
+/// must not actuate).
+pub(crate) fn job_permit_mark_issued() -> bool {
+    OWNER.with(|owner| match &*owner.borrow() {
+        Some(context) => match &context.issue_permit {
+            None => true,
+            Some(permit) => permit.mark_issued(),
+        },
+        None => true,
+    })
+}
+
+/// Emit the job's one `issue` record after its actual first effect,
+/// stamped at the permit mark (`issue_stamp_us`, 0 until issued). No
+/// permit, already emitted, or unissued: nothing. Callers invoke this
+/// only after the native call returned, never between gate and call.
+pub(crate) fn emit_job_issue(route: &str) {
+    OWNER.with(|owner| {
+        let owner = owner.borrow();
+        let Some(context) = owner.as_ref() else {
+            return;
+        };
+        let Some(permit) = &context.issue_permit else {
+            return;
+        };
+        if context.issue_emitted.replace(true) {
+            return;
+        }
+        let stamp = permit.issue_stamp_us();
+        if stamp != 0 {
+            crate::mc_presentation_trace::emit_stage_at(
+                stamp,
+                "issue",
+                format_args!(" route={route}"),
+            );
+        }
+    });
+}
+
 pub(crate) fn bundle_id_for_pid(pid: i32) -> Result<Option<String>, String> {
-    match request(|channel, scope, latch, cancel, deadline| {
+    match request(|channel, scope, _permit, latch, cancel, deadline| {
         channel.request_bundle_id(scope, pid, latch, cancel, deadline)
     }) {
         Some(result) => result.map_err(|error| format!("bundle identity unavailable: {error:?}")),
@@ -147,15 +210,25 @@ pub(crate) fn bundle_id_for_pid(pid: i32) -> Result<Option<String>, String> {
 }
 
 pub(crate) fn launch_toggle() -> Result<bool, McError> {
-    match request(SelectMainRequestChannel::request_toggle) {
+    match request(|channel, scope, permit, latch, cancel, deadline| {
+        channel.request_toggle_with_permit(scope, permit.clone(), latch, cancel, deadline)
+    }) {
         Some(Err(RequestError::ClaimedUnproved)) => Err(McError::Dispatch(
             "Mission Control toggle started on main but unproved; no retry".to_owned(),
         )),
-        Some(result) => result.map_err(|error| {
-            McError::Blocked(format!(
-                "Mission Control toggle not sent on main: {error:?}"
-            ))
-        }),
+        Some(Err(RequestError::Superseded)) => Err(McError::Superseded(
+            "Mission Control toggle superseded at the checked main-thread call; no toggle sent"
+                .to_owned(),
+        )),
+        Some(Ok(sent)) => {
+            if sent {
+                emit_job_issue("mc-toggle");
+            }
+            Ok(sent)
+        }
+        Some(Err(error)) => Err(McError::Blocked(format!(
+            "Mission Control toggle not sent on main: {error:?}"
+        ))),
         None => Ok(ffi::mc_launch_toggle()),
     }
 }
@@ -177,6 +250,57 @@ pub(crate) fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn test_permit(revoked: bool) -> crate::select_actuator::SelectIssuePermit {
+        let permit = crate::select_actuator::SelectIssuePermit::new(
+            7,
+            "op-permit-test".to_owned(),
+            tiler_core::directional::OutputId("out-main".to_owned()),
+            0,
+            None,
+        );
+        if revoked {
+            permit.revoke();
+        }
+        permit
+    }
+
+    #[test]
+    fn revoked_permit_supersedes_toggle_without_main_call() {
+        let wake = ffi::MainWakeSignal::default();
+        let channel = SelectMainRequestChannel::new(wake.clone());
+        let seen = wake.generation();
+        let ran = Arc::new(AtomicBool::new(false));
+        let permit = test_permit(true);
+        let ran_owner = ran.clone();
+        let owner_channel = channel.clone();
+        let owner = std::thread::spawn(move || {
+            let latch = Arc::new(SpaceSelectLatch::detached());
+            during_job(
+                Some(owner_channel),
+                latch,
+                Arc::new(AtomicBool::new(false)),
+                Some(permit),
+                move || {
+                    let _ = ran_owner;
+                    launch_toggle()
+                },
+            )
+        });
+        assert!(wake.wait_for_advance(seen, Duration::from_secs(2)));
+        let ran_service = ran.clone();
+        channel.service(move |_kind| {
+            ran_service.store(true, Ordering::SeqCst);
+            SelectMainResponse::Toggle(true)
+        });
+        let outcome = owner.join().unwrap();
+        assert!(!ran.load(Ordering::SeqCst), "main callback must never run");
+        assert!(
+            matches!(outcome, Err(McError::Superseded(_))),
+            "revoked permit yields typed superseded, got {outcome:?}"
+        );
+    }
 
     #[test]
     fn cancelled_owner_can_close_an_issued_toggle_during_shutdown() {
@@ -193,6 +317,7 @@ mod tests {
                 Some(owner_channel),
                 latch,
                 Arc::new(AtomicBool::new(true)),
+                None,
                 || {
                     assert!(matches!(launch_toggle(), Err(McError::Blocked(_))));
                     cleanup(launch_toggle)

@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use tiler_core::boundary::CoreCommand;
-use tiler_core::directional::{WindowId, WindowSubject, WorkspaceId};
+use tiler_core::directional::{OutputId, WindowId, WindowSubject, WorkspaceId};
 use tiler_core::geometry::Rect;
 use tiler_core::gesture::{GestureIngress, GestureSettled};
 use tiler_core::session::DomainKey;
@@ -28,7 +28,9 @@ use tiler_core::world_engine::{SelectionResolution, WorldOutcome};
 #[cfg(test)]
 use tiler_core::world_report::AttemptLaneV4;
 use tiler_core::world_report::{
-    FocusNoCallReason, ScopeAuthority, TransferKind, WorldCommand, WorldReplyV4, WorldReportV4,
+    AuthorityScope, CommandDisposition, FocusNoCallReason, ReportIncorporation, RowDiagnostic,
+    RowDiagnosticLane, ScopeAuthority, TransferKind, ViewAttempt, WorldCommand, WorldReplyV4,
+    WorldReportV4,
 };
 use tiler_core::{DiagnosticRecord, DiagnosticSink};
 #[cfg(test)]
@@ -809,11 +811,100 @@ pub(crate) fn typed_transact(session: &mut WorldSession, report: &WorldReportV4)
         &[],
         Some(&mut diagnostics),
     );
-    // The positional dispositions ride the session: the select binder
-    // consumes the ordinary redundant-detached disposition by sequence,
-    // and regressions assert the same typed rows.
-    session.last_dispositions = transition.dispositions.clone();
+    // Captured immediately at the transition return, before any
+    // disposition cloning: the ack trace names the core-return instant.
+    let ack_us = crate::mc_presentation_trace::timing_now_us();
+    let select_seq = match &report.command {
+        Some(
+            WorldCommand::SelectNumbered { .. }
+            | WorldCommand::SelectRelative { .. }
+            | WorldCommand::SelectPrevious { .. },
+        ) => report.command_seq,
+        _ => None,
+    };
+    note_transition(session, &transition, select_seq, ack_us);
     transition.outcome
+}
+
+/// Record one core transition on the session and trace its executed
+/// select command. The positional dispositions ride the session: the
+/// select binder consumes the ordinary redundant-detached disposition by
+/// sequence, and regressions assert the same typed rows. The
+/// incorporation verdict gates receipt ack (valid incorporation only —
+/// never replay, bootstrap-intent-only, not-admitted, or rejected), and
+/// the `core-select-ack` world trace fires only when this ticket's actual
+/// select command disposition is `Executed` (including an executed
+/// no-op with no native grant; never a refusal, redundant-detached
+/// marker, or unrun row — and never for other commands in the batch)
+/// under identity `op-<cmdSeq>`, timestamped by the caller immediately
+/// at the transition return (`ack_us`, captured before dispositions are
+/// cloned here). `input_us` is the current stage-timing span's prior
+/// input stamp when the installed span is the input-correlated select
+/// span for this same command request; a synthetic engine span (minted
+/// at dispatch entry, no prior input) withholds the field — never a
+/// paint or consume stamp, and never evidence of claim or issue by
+/// itself.
+fn note_transition(
+    session: &mut WorldSession,
+    transition: &tiler_core::world_engine::TransitionResult,
+    select_seq: Option<u64>,
+    ack_us: u64,
+) {
+    session.last_dispositions = transition.dispositions.clone();
+    session.last_incorporation = Some(transition.incorporation);
+    emit_core_select_ack(transition, select_seq, ack_us);
+}
+
+/// Emit the `core-select-ack` stage record for this ticket's select
+/// command when its disposition actually executed (see
+/// [`note_transition`]). The `(op, out)` identity joins this record to
+/// the native per-operation records; the command sequence is implicit
+/// in the `op-<cmdSeq>` identity, so no separate `cmd_seq` field rides.
+fn emit_core_select_ack(
+    transition: &tiler_core::world_engine::TransitionResult,
+    select_seq: Option<u64>,
+    ack_us: u64,
+) {
+    if !crate::mc_presentation_trace::enabled() {
+        return;
+    }
+    let Some(select_seq) = select_seq else {
+        return;
+    };
+    let executed = transition.dispositions.iter().any(|row| {
+        row.seq == select_seq && matches!(row.disposition, CommandDisposition::Executed(_))
+    });
+    if !executed {
+        return;
+    }
+    let operation = command_operation_id(select_seq);
+    // Prior input stamp only from the input-correlated select span
+    // installed for this command request. The `trace_for_op` registry
+    // binds in the dispatch wrapper AFTER this transition returns, so it
+    // cannot supply the stamp here; a synthetic engine span is a
+    // different action token and withholds the field.
+    let input_us = crate::stage_timing::with_current(|span| {
+        matches!(
+            span.action,
+            "select" | "indicator-select" | "indicator-select-fullscreen" | "relative" | "previous"
+        )
+        .then_some(span.t0_us)
+    })
+    .flatten();
+    match input_us {
+        Some(t0_us) => crate::mc_presentation_trace::emit_operation_stage_at(
+            ack_us,
+            &operation,
+            "core-select-ack",
+            format_args!(" input_us={t0_us}"),
+        ),
+        None => crate::mc_presentation_trace::emit_operation_stage_at(
+            ack_us,
+            &operation,
+            "core-select-ack",
+            format_args!(""),
+        ),
+    }
 }
 
 /// Adapter-side durable-intent gate: reconciliation persists any changed
@@ -1101,6 +1192,7 @@ pub(crate) fn dispatch_gesture_report(
         hook();
     }
     withhold_stale_observed_focus(retained, shared);
+    seal_select_mask(session, shared, &dispatch);
     let Some(report) = build_dispatch_report(
         session,
         retained,
@@ -1884,6 +1976,7 @@ fn dispatch_ticket_inner(
         session.attach_stale_detached_injection(injection.clone());
     }
     withhold_stale_observed_focus(retained, shared);
+    seal_select_mask(session, shared, &dispatch);
     let report_clock = crate::stage_timing::PhaseClock::start();
     let Some(report) = build_dispatch_report(
         session,
@@ -2042,7 +2135,11 @@ fn dispatch_ticket_inner(
         );
         match checked {
             Ok(transition) => {
-                session.last_dispositions = transition.dispositions.clone();
+                // Adjacent to the gate's transition return, before any
+                // disposition cloning (see `typed_transact`).
+                let ack_us = crate::mc_presentation_trace::timing_now_us();
+                let select_seq = command_is_select.then_some(ticket.command_seq).flatten();
+                note_transition(session, &transition, select_seq, ack_us);
                 transition.outcome
             }
             Err(()) => {
@@ -3051,6 +3148,233 @@ fn consume_operation_settlements(
     });
 }
 
+/// Seal the output-local selector mask for the next build and adopt the
+/// shared owner slot's terminal receipt (if any) into the session's
+/// durable lane. Runs at final sealing — after the ticket, before the
+/// report builds — against the dispatch's causal publication and the
+/// live issue state, never a wallclock: a newest pre-issue read delivered
+/// late (publication begun before the issue/terminal) still seals masked,
+/// while a fresh post-terminal publication carrying the exact genuine
+/// receipt seals readable. Adoption clones the slot row itself (never a
+/// retained-transfer lookup), so supersession or a full inbox cannot lose
+/// it; the durable lane then carries it until the coherent-reply ack.
+///
+/// The seal is a LEASE on the outstanding issue permit(s), taken under
+/// the same brief Shared lock as the mask snapshot: seal-claim and the
+/// owner's first-effect mark linearize on the permit lock, so a mark
+/// either won before this seal (the snapshot then sees `was_issued` and
+/// masks) or cannot win until the coherent-reply refresh reauthorizes
+/// from this carrier's capture pins. The lock is never held across the
+/// build or transition — the mark stays nonblocking throughout. The
+/// carrier's actual capture pins (the exact captured context Arc +
+/// dispatch publication) are stashed for that refresh; live shared
+/// state at consume time may already name newer unincorporated facts
+/// and must never bless reauthorization.
+fn seal_select_mask(
+    session: &mut WorldSession,
+    shared: &Arc<Mutex<Shared>>,
+    dispatch: &DispatchContext,
+) {
+    let (capture_context, publication) = match dispatch {
+        DispatchContext::Native(ctx) => (Some(ctx.context.clone()), ctx.publication),
+        DispatchContext::Synthetic => (None, None),
+    };
+    let masked = {
+        let mut guard = lock_shared(shared);
+        guard.select_actuator.seal_outstanding();
+        let actuator = &guard.select_actuator;
+        let receipt = actuator.terminal_view_receipt();
+        if let Some(receipt) = receipt {
+            session.adopt_view_receipt(receipt.clone());
+        }
+        if let Some((attempt, witness)) = actuator.creation_receipt().cloned() {
+            session.adopt_creation_receipt(attempt, witness);
+        }
+        // Durable send-terminal carrier (lossy data lane only nudges):
+        // adopt the exact row so called and proved-refusal sends ride
+        // every build until incorporation acks. Construction correlates
+        // against the session's retained transfers; a miss retries at
+        // the next seal while the slot retains the row.
+        if let Some((operation, row)) = actuator.send_terminal_receipt() {
+            session.adopt_send_carrier(operation, row);
+        }
+        actuator.masked_select_output(publication, receipt).cloned()
+    };
+    session.set_seal_masked_output(masked);
+    session.set_seal_capture_pins(capture_context, publication);
+}
+
+/// Output named by a diagnostic's scope (output-local or workspace scope:
+/// both name their output exactly).
+fn diagnostic_scope_output(scope: &AuthorityScope) -> &OutputId {
+    match scope {
+        AuthorityScope::Output(output) => output,
+        AuthorityScope::Workspace { output, .. } => output,
+    }
+}
+
+/// Whether one carried view receipt may be acked from this reply: valid
+/// incorporation (never replay, bootstrap-intent-only, not-admitted, or
+/// rejected), a readable current on the receipt's output in the carrier
+/// report (a mask-sealed row never releases), and no Attempt-lane
+/// diagnostic grading this exact `(operation, output)` row invalid or
+/// held. A matching held diagnostic never releases.
+fn view_receipt_adoptable(
+    incorporation: Option<ReportIncorporation>,
+    diagnostics: &[RowDiagnostic],
+    attempt: &ViewAttempt,
+    readable_current: bool,
+) -> bool {
+    incorporation == Some(ReportIncorporation::Incorporated)
+        && readable_current
+        && !diagnostics.iter().any(|diagnostic| {
+            diagnostic.row == RowDiagnosticLane::Attempt
+                && diagnostic.id.as_deref() == Some(attempt.operation_id.as_str())
+                && diagnostic_scope_output(&diagnostic.scope) == &attempt.target_output
+        })
+}
+
+/// Whether one carried send/follow member row may be acked from this
+/// reply: valid incorporation and no Attempt-lane diagnostic naming the
+/// exact operation. The barrier transition itself stays with the staging
+/// owner; this match only decides the ack.
+fn send_receipt_adoptable(
+    incorporation: Option<ReportIncorporation>,
+    diagnostics: &[RowDiagnostic],
+    operation: &str,
+) -> bool {
+    incorporation == Some(ReportIncorporation::Incorporated)
+        && !diagnostics.iter().any(|diagnostic| {
+            diagnostic.row == RowDiagnosticLane::Attempt
+                && diagnostic.id.as_deref() == Some(operation)
+        })
+}
+
+/// Ack the exact rows the carrier build stashed, against this coherent
+/// applied reply: durable view receipts release only on
+/// [`view_receipt_adoptable`] (then the owner slot is acked with the exact
+/// attempted row), and carried send/follow member operations ack only on
+/// [`send_receipt_adoptable`]. Legacy staged rows that never entered the
+/// durable lane are matched for sends but never acked as select receipts.
+/// Runs only inside coherent consumption, so a failed-coherence reply
+/// authorizes no old work.
+fn acknowledge_carried_receipts(
+    session: &mut WorldSession,
+    shared: &Arc<Mutex<Shared>>,
+    reply: &WorldReplyV4,
+    native: &[tiler_core::world_report::NativeObservation],
+    carrier_publication: Option<crate::runtime_types::NativePublication>,
+) {
+    let carried_views = session.take_carried_views();
+    let carried_members = session.take_carried_members();
+    let carried_creations = session.take_carried_creations();
+    let carried_sends = session.take_carried_send_ops();
+    let incorporation = session.last_incorporation;
+    let mut guard = lock_shared(shared);
+    let mut acked = false;
+    for attempt in &carried_views {
+        let readable_current = native
+            .iter()
+            .find(|row| row.output == attempt.target_output)
+            .is_some_and(|row| row.current_known);
+        if view_receipt_adoptable(incorporation, &reply.diagnostics, attempt, readable_current)
+            && session.release_view_receipt(attempt)
+        {
+            guard.select_actuator.acknowledge_select(attempt);
+            acked = true;
+        }
+    }
+    // Durable carrier rows first: exact held row + valid incorporation
+    // + clean exact operation releases the lane and acks the slot
+    // (which also clears the carrier). The legacy member loop below
+    // then re-acks the same operation idempotently.
+    for operation in &carried_sends {
+        if let Some(attempt) = session.held_send_attempt(operation)
+            && guard
+                .select_actuator
+                .send_receipt_covered(operation, carrier_publication)
+            && send_receipt_adoptable(incorporation, &reply.diagnostics, operation)
+            && session.release_send_terminal(&attempt)
+        {
+            guard.select_actuator.acknowledge_send(operation);
+            acked = true;
+        }
+    }
+    for (operation, _output) in &carried_members {
+        // Carrier-owned operations ack ONLY through the held-row loop
+        // above: a legacy drained row naming a live carrier (held, or
+        // staged but not yet adoptable) must never ack-clear the slot
+        // independently of exact held-row incorporation — that would
+        // release the barrier while the durable evidence never rode.
+        if session.held_send_attempt(operation).is_some()
+            || guard
+                .select_actuator
+                .send_terminal_receipt()
+                .is_some_and(|(live, _)| live == operation.as_str())
+        {
+            continue;
+        }
+        if send_receipt_adoptable(incorporation, &reply.diagnostics, operation) {
+            guard.select_actuator.acknowledge_send(operation);
+            acked = true;
+        }
+    }
+    // Owner-ingress creations: same valid-incorporation bar, exact held
+    // row only (legacy drained rows ack nothing here).
+    for operation in &carried_creations {
+        if let Some(attempt) = session.held_creation_attempt(operation)
+            && send_receipt_adoptable(incorporation, &reply.diagnostics, operation)
+            && session.release_creation_receipt(&attempt)
+        {
+            guard.select_actuator.acknowledge_creation(&attempt);
+            acked = true;
+        }
+    }
+    // A previously incorporated observation can already have settled
+    // the send before its terminal arrived at the host. There is then no
+    // exact retained transfer against which a report can form the row.
+    // Require a covering valid incorporation that still shows it gone,
+    // instead of waiting forever for a nonexistent recipient.
+    let retired_send = guard
+        .select_actuator
+        .send_terminal_receipt()
+        .and_then(|(operation, _)| {
+            (incorporation == Some(ReportIncorporation::Incorporated)
+                && guard
+                    .select_actuator
+                    .send_receipt_covered(operation, carrier_publication)
+                && session.held_send_attempt(operation).is_none()
+                && !reply
+                    .transfers
+                    .iter()
+                    .any(|row| row.operation_id == operation))
+            .then(|| operation.to_owned())
+        });
+    if let Some(operation) = retired_send {
+        guard.select_actuator.acknowledge_send(&operation);
+        acked = true;
+    }
+    // Unknown-settled sends carry no receipt row to match; their proof
+    // is causal: this carrier incorporated facts from a publication
+    // begun after the send settled. Release exactly those, only on
+    // valid incorporation.
+    if incorporation == Some(ReportIncorporation::Incorporated)
+        && guard
+            .select_actuator
+            .acknowledge_unknown_sends_proven_by(carrier_publication)
+    {
+        acked = true;
+    }
+    // Reprojected authority may have freed held prepared work: signal
+    // the main wake after dropping the lock so the drain re-runs now
+    // instead of at the next cadence.
+    let wake = acked.then(|| guard.main_wake.clone()).flatten();
+    drop(guard);
+    if let Some(wake) = wake {
+        wake.signal();
+    }
+}
+
 fn indicator_capture_context<'a>(
     dispatch: &'a DispatchContext,
     report: &WorldReportV4,
@@ -3143,6 +3467,23 @@ fn consume_world_reply(
     if session.sync_settlement_generation(&reply.core_generation) {
         lock_shared(shared).gesture_settlement = None;
     }
+    // Per-output select authority projection, rebuilt wholesale from this
+    // coherent reply (this path runs only after emission coherence was
+    // proven, so a failed-coherence reply never refreshes — and never
+    // authorizes — stale work), pinned to the carrier's actual sealed
+    // capture (exact context + publication; the watermark pin is the
+    // reply's incorporated observation seq), then the exact
+    // carried-receipt ack match against this reply's incorporation and
+    // diagnostics.
+    let (capture_context, capture_publication) = session.seal_capture_pins();
+    crate::runtime_thread::refresh_select_claims(
+        session,
+        shared,
+        reply,
+        capture_context.as_ref(),
+        capture_publication,
+    );
+    acknowledge_carried_receipts(session, shared, reply, native, capture_publication);
     // Retained gesture terminal: applied once per exact identity across
     // every applied reply, so a terminal whose issuing reply was skipped
     // still lands (see `consume_gesture_settlement`).
@@ -7750,6 +8091,7 @@ mod tests {
             presentation_style: crate::active_border::PresentationStylePx::default(),
             gesture_settlement: None,
             gesture_settlement_seq: 0,
+            select_actuator: crate::select_actuator::SelectActuator::new(),
         }))
     }
 
@@ -8184,6 +8526,312 @@ mod tests {
         drop(guard);
         assert_eq!(lock_focus(&focus_queue).len(), 1);
         assert!(slot.take().is_some());
+    }
+
+    fn ack_receipt_fixture() -> ViewAttempt {
+        ViewAttempt {
+            operation_id: "op-7".to_owned(),
+            target_output: OutputId("macos-display-1".to_owned()),
+            target_workspace: "space-12".to_owned(),
+            disposition: tiler_core::world_report::FrameSetter::Accepted,
+            pre: None,
+            post: None,
+            baseline: None,
+            attempt_ms: 0,
+            post_member: None,
+        }
+    }
+
+    fn attempt_diagnostic(
+        operation: &str,
+        output: &str,
+    ) -> tiler_core::world_report::RowDiagnostic {
+        tiler_core::world_report::RowDiagnostic {
+            scope: AuthorityScope::Output(OutputId(output.to_owned())),
+            row: RowDiagnosticLane::Attempt,
+            id: Some(operation.to_owned()),
+            kind: tiler_core::world_report::RowDiagnosticKind::InvalidFact,
+        }
+    }
+
+    #[test]
+    fn send_carrier_round_trip_survives_rejected_build_and_acks_on_clean_incorporation() {
+        use tiler_core::directional::WindowId;
+        use tiler_core::world_report::{
+            FrameSetter, MemberAttempt, MemberDisposition, WorkspaceRef,
+        };
+
+        // Called carrier staged durably in the actuator slot — no
+        // EngineJob involved, so a full data inbox cannot lose it.
+        let shared = focus_shared();
+        lock_shared(&shared).select_actuator.send_terminal(
+            Some("op-send-1"),
+            Some(crate::select_actuator::SendTerminalRow::Member {
+                setter: FrameSetter::Accepted,
+                pre_sid: Some(11),
+                post_sid: Some(12),
+                follow: None,
+            }),
+        );
+        let mut session = WorldSession::new(
+            false,
+            crate::focus_route::FocusRoute::Slps,
+            Arc::new(crate::world_sequencer::ObservationClock::new()),
+            &[],
+        );
+        let out = output();
+        let native = |sid: &str| {
+            Some(WorkspaceRef::Native {
+                output: out.clone(),
+                workspace: tiler_core::ids::NativeWorkspaceId::parse(sid).expect("valid"),
+            })
+        };
+        let row = MemberAttempt {
+            operation_id: "op-send-1".to_owned(),
+            window: WindowId("1001_7".to_owned()),
+            target_output: out.clone(),
+            target_workspace: "space-12".to_owned(),
+            disposition: MemberDisposition::Called(FrameSetter::Accepted),
+            pre: native("space-11"),
+            post: native("space-12"),
+            attempt_ms: 0,
+        };
+        session.adopt_send_terminal_row(row.clone());
+        // Covering carrier publication (begun after the send settled):
+        // the causal gate the production consume passes from its pins.
+        let covering = Some(crate::runtime_types::NativePublication::begun_at(u64::MAX));
+        let retained = RetainedCore::default();
+        let build = |session: &mut WorldSession, seq: u64| {
+            build_dispatch_report(
+                session,
+                &retained,
+                &DispatchContext::Synthetic,
+                &[],
+                seq,
+                seq,
+                None,
+                None,
+                None,
+                &format!("req-{seq}"),
+            )
+            .expect("synthetic report builds")
+        };
+        // Rejected carrier: nothing releases, exact row re-carries.
+        session.last_incorporation = Some(ReportIncorporation::Rejected);
+        assert_eq!(build(&mut session, 1).member_attempts, vec![row.clone()]);
+        acknowledge_carried_receipts(&mut session, &shared, &empty_reply(), &[], covering);
+        assert!(session.held_send_attempt("op-send-1").is_some());
+        assert!(
+            lock_shared(&shared)
+                .select_actuator
+                .send_terminal_receipt()
+                .is_some()
+        );
+        assert_eq!(build(&mut session, 2).member_attempts, vec![row.clone()]);
+        // Diagnostic-graded incorporation: still held, slot intact.
+        session.last_incorporation = Some(ReportIncorporation::Incorporated);
+        let mut graded = empty_reply();
+        graded
+            .diagnostics
+            .push(attempt_diagnostic("op-send-1", &out.0));
+        acknowledge_carried_receipts(&mut session, &shared, &graded, &[], covering);
+        assert!(session.held_send_attempt("op-send-1").is_some());
+        assert!(
+            lock_shared(&shared)
+                .select_actuator
+                .send_terminal_receipt()
+                .is_some()
+        );
+        // Clean incorporated reply: exact held row releases, slot acks.
+        assert_eq!(build(&mut session, 3).member_attempts, vec![row.clone()]);
+        acknowledge_carried_receipts(&mut session, &shared, &empty_reply(), &[], covering);
+        assert!(session.held_send_attempt("op-send-1").is_none());
+        assert!(
+            lock_shared(&shared)
+                .select_actuator
+                .send_terminal_receipt()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn observed_carrier_and_legacy_member_never_ack_independently_of_held_row() {
+        use tiler_core::directional::WindowId;
+        use tiler_core::world_report::{
+            FrameSetter, MemberAttempt, MemberDisposition, WorkspaceRef,
+        };
+
+        let shared = focus_shared();
+        let out = output();
+        // Observed (proved pre-call refusal) carrier.
+        lock_shared(&shared).select_actuator.send_terminal(
+            Some("op-obs-1"),
+            Some(crate::select_actuator::SendTerminalRow::RefusedBeforeCall {
+                window: "1001_7".to_owned(),
+                post_output: out.clone(),
+                post_sid: 11,
+            }),
+        );
+        let mut session = WorldSession::new(
+            false,
+            crate::focus_route::FocusRoute::Slps,
+            Arc::new(crate::world_sequencer::ObservationClock::new()),
+            &[],
+        );
+        let observed = MemberAttempt {
+            operation_id: "op-obs-1".to_owned(),
+            window: WindowId("1001_7".to_owned()),
+            target_output: out.clone(),
+            target_workspace: "space-12".to_owned(),
+            disposition: MemberDisposition::RefusedBeforeCall,
+            pre: None,
+            post: Some(WorkspaceRef::Native {
+                output: out.clone(),
+                workspace: tiler_core::ids::NativeWorkspaceId::parse("space-11").expect("valid"),
+            }),
+            attempt_ms: 0,
+        };
+        session.adopt_send_terminal_row(observed.clone());
+        let covering = Some(crate::runtime_types::NativePublication::begun_at(u64::MAX));
+        let retained = RetainedCore::default();
+        let build = |session: &mut WorldSession, seq: u64| {
+            build_dispatch_report(
+                session,
+                &retained,
+                &DispatchContext::Synthetic,
+                &[],
+                seq,
+                seq,
+                None,
+                None,
+                None,
+                &format!("req-{seq}"),
+            )
+            .expect("synthetic report builds")
+        };
+        assert_eq!(
+            build(&mut session, 1).member_attempts,
+            vec![observed.clone()]
+        );
+        session.last_incorporation = Some(ReportIncorporation::Incorporated);
+        acknowledge_carried_receipts(&mut session, &shared, &empty_reply(), &[], covering);
+        // Observed held row released + slot acked.
+        assert!(session.held_send_attempt("op-obs-1").is_none());
+        assert!(
+            lock_shared(&shared)
+                .select_actuator
+                .send_terminal_receipt()
+                .is_none()
+        );
+        // Phase B (slot now free): a live carrier whose held adoption
+        // never happened (no retained transfer at seal) plus a legacy
+        // pending row for the same op — the legacy lane must not
+        // ack-clear the slot independently of held-row incorporation.
+        lock_shared(&shared).select_actuator.send_terminal(
+            Some("op-send-9"),
+            Some(crate::select_actuator::SendTerminalRow::Member {
+                setter: FrameSetter::Accepted,
+                pre_sid: Some(11),
+                post_sid: Some(12),
+                follow: None,
+            }),
+        );
+        session.pending_members.insert(
+            ("op-send-9".to_owned(), "1001_7".to_owned()),
+            MemberAttempt {
+                operation_id: "op-send-9".to_owned(),
+                ..observed.clone()
+            },
+        );
+        let _ = build(&mut session, 2);
+        // Reply still carries the op-send-9 transfer, so the
+        // retired-send absence path cannot fire either: only the
+        // legacy-lane skip keeps the slot intact here.
+        let mut live_reply = empty_reply();
+        live_reply
+            .transfers
+            .push(tiler_core::world_report::TransferTargetV4 {
+                operation_id: "op-send-9".to_owned(),
+                kind: tiler_core::world_report::TransferKind::View,
+                target_output: out.clone(),
+                target_workspace: "ws".to_owned(),
+                follow: false,
+                held: true,
+                command_seq: None,
+                parent: None,
+                detached_destination: None,
+            });
+        acknowledge_carried_receipts(&mut session, &shared, &live_reply, &[], covering);
+        let live = lock_shared(&shared)
+            .select_actuator
+            .send_terminal_receipt()
+            .map(|(op, _)| op.to_owned());
+        assert_eq!(live.as_deref(), Some("op-send-9"));
+    }
+
+    #[test]
+    fn view_receipt_ack_requires_valid_incorporation_readable_current_and_clean_exact_row() {
+        let attempt = ack_receipt_fixture();
+        let incorporated = Some(ReportIncorporation::Incorporated);
+        // Valid incorporation + readable post-terminal selector + no
+        // grading diagnostic for the exact row: ackable.
+        assert!(view_receipt_adoptable(incorporated, &[], &attempt, true));
+        // Never merely non-Rejected: replay/bootstrap/not-admitted/
+        // rejected (and no transition at all) never release.
+        for verdict in [
+            ReportIncorporation::Replay,
+            ReportIncorporation::BootstrapIntentOnly,
+            ReportIncorporation::NotAdmitted,
+            ReportIncorporation::Rejected,
+        ] {
+            assert!(
+                !view_receipt_adoptable(Some(verdict), &[], &attempt, true),
+                "{verdict:?} must not ack"
+            );
+        }
+        assert!(!view_receipt_adoptable(None, &[], &attempt, true));
+        // A matching held/graded-invalid diagnostic for the exact
+        // (operation, output) row blocks release even when incorporated.
+        let held = vec![attempt_diagnostic("op-7", "macos-display-1")];
+        assert!(!view_receipt_adoptable(incorporated, &held, &attempt, true));
+        // Diagnostics for other operations or other outputs are not this
+        // row's grading and do not block it.
+        let other_op = vec![attempt_diagnostic("op-9", "macos-display-1")];
+        assert!(view_receipt_adoptable(
+            incorporated,
+            &other_op,
+            &attempt,
+            true
+        ));
+        let other_out = vec![attempt_diagnostic("op-7", "macos-display-2")];
+        assert!(view_receipt_adoptable(
+            incorporated,
+            &other_out,
+            &attempt,
+            true
+        ));
+        // Masked (unreadable) carrier current never releases.
+        assert!(!view_receipt_adoptable(incorporated, &[], &attempt, false));
+    }
+
+    #[test]
+    fn send_receipt_ack_requires_valid_incorporation_and_clean_exact_operation() {
+        let incorporated = Some(ReportIncorporation::Incorporated);
+        assert!(send_receipt_adoptable(incorporated, &[], "op-3"));
+        assert!(!send_receipt_adoptable(
+            Some(ReportIncorporation::Replay),
+            &[],
+            "op-3"
+        ));
+        assert!(!send_receipt_adoptable(
+            Some(ReportIncorporation::BootstrapIntentOnly),
+            &[],
+            "op-3"
+        ));
+        let held = vec![attempt_diagnostic("op-3", "macos-display-1")];
+        assert!(!send_receipt_adoptable(incorporated, &held, "op-3"));
+        let other = vec![attempt_diagnostic("op-4", "macos-display-1")];
+        assert!(send_receipt_adoptable(incorporated, &other, "op-3"));
     }
 
     #[test]

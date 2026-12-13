@@ -146,6 +146,12 @@ pub(crate) enum SelectMainRequestError {
     /// effect may already have happened (a `Toggle` may have toggled);
     /// never treat this as never-called.
     ClaimedUnproved,
+    /// A `Toggle` ticket carrying a job issue permit: main checked the
+    /// permit at the actual dispatch point and found it
+    /// revoked-and-unissued, so the dispatch callback never ran. This
+    /// checked no-call is exact (distinct from suppression/cancel
+    /// before claim), and the toggle was never sent.
+    Superseded,
 }
 
 /// Main-side outcome of one [`service`](SelectMainRequestChannel::service)
@@ -172,6 +178,10 @@ pub(crate) enum SelectMainServiceOutcome {
     /// Main was unavailable at the pre-dispatch check; the callback
     /// never ran.
     UnavailableBeforeCall,
+    /// A permit-carrying `Toggle` ticket claimed by main but never
+    /// dispatched: the checked permit at the call found it
+    /// revoked-and-unissued; the callback never ran.
+    SupersededBeforeCall,
 }
 
 /// Lifecycle of the single slot's current ticket. Terminal phases stay
@@ -201,6 +211,11 @@ struct Ticket {
     id: u64,
     kind: SelectMainRequestKind,
     scope: SelectMainRequestScope,
+    /// Job issue permit for a `Toggle` ticket: main re-checks it at the
+    /// actual toggle call (never at publication), so revocation between
+    /// publication and dispatch still supersedes with zero calls.
+    /// `None` on every other kind and on legacy lanes.
+    issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
     deadline: Instant,
     latch: SpaceSelectLatch,
     cancel: Arc<AtomicBool>,
@@ -286,6 +301,7 @@ fn never_called_token(error: SelectMainRequestError) -> Option<&'static str> {
         SelectMainRequestError::Expired => Some("expired-before-call"),
         SelectMainRequestError::Cancelled => Some("cancelled-before-call"),
         SelectMainRequestError::ClaimedUnproved => None,
+        SelectMainRequestError::Superseded => Some("superseded-before-call"),
     }
 }
 
@@ -296,6 +312,7 @@ fn service_outcome_token(outcome: SelectMainServiceOutcome) -> &'static str {
         SelectMainServiceOutcome::ExpiredBeforeCall => "expired-before-call",
         SelectMainServiceOutcome::CancelledBeforeCall => "cancelled-before-call",
         SelectMainServiceOutcome::UnavailableBeforeCall => "unavailable-before-call",
+        SelectMainServiceOutcome::SupersededBeforeCall => "superseded-before-call",
     }
 }
 
@@ -606,6 +623,21 @@ impl SelectMainRequestChannel {
         cancel: &Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<SelectMainResponse, SelectMainRequestError> {
+        self.request_with_permit(kind, scope, None, latch, cancel, deadline)
+    }
+
+    /// [`request`](Self::request) carrying the job's issue permit on
+    /// the ticket, for the actual-call check in
+    /// [`service`](Self::service). Only `Toggle` tickets consult it.
+    pub(crate) fn request_with_permit(
+        &self,
+        kind: SelectMainRequestKind,
+        scope: SelectMainRequestScope,
+        issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
+        latch: &SpaceSelectLatch,
+        cancel: &Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<SelectMainResponse, SelectMainRequestError> {
         // Trace entry stamp and identity clone happen once, before any
         // lock; disabled costs one flag load and clones nothing. The
         // enqueue stamp itself is taken at publication under the lock
@@ -652,6 +684,7 @@ impl SelectMainRequestChannel {
                         id,
                         kind,
                         scope,
+                        issue_permit,
                         deadline: effective_deadline,
                         latch: latch.clone(),
                         cancel: cancel.clone(),
@@ -845,9 +878,8 @@ impl SelectMainRequestChannel {
         }
     }
 
-    /// Mission Control toggle effect through main. A
-    /// `ClaimedUnproved` error here means the toggle may already have
-    /// happened; see the error docs.
+    /// Test convenience for toggles outside standalone select authority.
+    #[cfg(test)]
     pub(crate) fn request_toggle(
         &self,
         scope: SelectMainRequestScope,
@@ -855,9 +887,27 @@ impl SelectMainRequestChannel {
         cancel: &Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<bool, SelectMainRequestError> {
-        match self.request(
+        self.request_toggle_with_permit(scope, None, latch, cancel, deadline)
+    }
+
+    /// Mission Control toggle with the job's issue permit checked at
+    /// the actual call on main. A revoked-
+    /// and-unissued permit returns
+    /// [`Superseded`](SelectMainRequestError::Superseded) with zero
+    /// dispatch calls; cleanup-scope toggles never consult the permit
+    /// (cleanup authority survives supersession).
+    pub(crate) fn request_toggle_with_permit(
+        &self,
+        scope: SelectMainRequestScope,
+        issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
+        latch: &SpaceSelectLatch,
+        cancel: &Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<bool, SelectMainRequestError> {
+        match self.request_with_permit(
             SelectMainRequestKind::Toggle,
             scope,
+            issue_permit,
             latch,
             cancel,
             deadline,
@@ -976,6 +1026,8 @@ impl SelectMainRequestChannel {
                     PreCall::Claimed {
                         id: ticket.id,
                         kind: ticket.kind,
+                        scope: ticket.scope,
+                        issue_permit: ticket.issue_permit.clone(),
                         meta: ticket.trace.clone(),
                         claim_us,
                         body_us,
@@ -984,20 +1036,61 @@ impl SelectMainRequestChannel {
                 }
             }
         };
-        let (id, kind, meta, claim_us, body_us, cadence_overlap_us) = match claimed {
-            PreCall::Refused { latch, outcome } => {
-                latch.notify();
-                return Some(outcome);
+        let (id, kind, scope, issue_permit, meta, claim_us, body_us, cadence_overlap_us) =
+            match claimed {
+                PreCall::Refused { latch, outcome } => {
+                    latch.notify();
+                    return Some(outcome);
+                }
+                PreCall::Claimed {
+                    id,
+                    kind,
+                    scope,
+                    issue_permit,
+                    meta,
+                    claim_us,
+                    body_us,
+                    cadence_overlap_us,
+                } => (
+                    id,
+                    kind,
+                    scope,
+                    issue_permit,
+                    meta,
+                    claim_us,
+                    body_us,
+                    cadence_overlap_us,
+                ),
+            };
+
+        // Actual-call permit gate for a normal-scope Toggle: publication
+        // and claim are not issuance. Marking here, with no lock held
+        // and nothing logged between, is the linearization point:
+        // `mark_issued` is false forever only when revoked before
+        // issuance, so the callback never runs and the owner collects
+        // an exact never-called Superseded. Cleanup scope never
+        // consults the permit (cleanup authority survives).
+        if kind == SelectMainRequestKind::Toggle
+            && scope == SelectMainRequestScope::Normal
+            && let Some(permit) = &issue_permit
+            && !permit.mark_issued()
+        {
+            let mut notify_latch = None;
+            {
+                let mut state = self.lock_state();
+                if let Some(ticket) = state.current.as_mut()
+                    && ticket.id == id
+                    && matches!(ticket.phase, Phase::Claimed)
+                {
+                    ticket.phase = Phase::RefusedBeforeCall(SelectMainRequestError::Superseded);
+                    notify_latch = Some(ticket.latch.clone());
+                }
             }
-            PreCall::Claimed {
-                id,
-                kind,
-                meta,
-                claim_us,
-                body_us,
-                cadence_overlap_us,
-            } => (id, kind, meta, claim_us, body_us, cadence_overlap_us),
-        };
+            if let Some(latch) = notify_latch {
+                latch.notify();
+            }
+            return Some(SelectMainServiceOutcome::SupersededBeforeCall);
+        }
 
         // The production Toggle arm does only the native launch call.
         // Stamp that dispatch separately from the claim; do not log
@@ -1145,6 +1238,8 @@ enum PreCall {
     Claimed {
         id: u64,
         kind: SelectMainRequestKind,
+        scope: SelectMainRequestScope,
+        issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
         meta: Option<TicketTrace>,
         claim_us: u64,
         body_us: u64,
@@ -1574,6 +1669,120 @@ mod tests {
             owner.join().unwrap(),
             Err(SelectMainRequestError::Cancelled)
         );
+    }
+
+    fn test_permit(id: u64, revoked: bool) -> crate::select_actuator::SelectIssuePermit {
+        let permit = crate::select_actuator::SelectIssuePermit::new(
+            id,
+            format!("op-permit-{id}"),
+            tiler_core::directional::OutputId("macos-display-1".to_owned()),
+            0,
+            None,
+        );
+        if revoked {
+            permit.revoke();
+        }
+        permit
+    }
+
+    #[test]
+    fn service_supersedes_revoked_toggle_before_call() {
+        let (channel, wake) = test_channel();
+        let latch = SpaceSelectLatch::detached();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let permit = test_permit(21, true);
+        let owner_permit = permit.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_toggle_with_permit(
+                NORMAL,
+                Some(owner_permit),
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            )
+        });
+        assert_published(&wake, before);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cb_calls = calls.clone();
+        assert_eq!(
+            channel.service(move |_| {
+                cb_calls.fetch_add(1, Ordering::SeqCst);
+                SelectMainResponse::Toggle(true)
+            }),
+            Some(SelectMainServiceOutcome::SupersededBeforeCall)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "callback never ran");
+        assert!(!permit.was_issued());
+        assert_eq!(
+            owner.join().unwrap(),
+            Err(SelectMainRequestError::Superseded)
+        );
+    }
+
+    #[test]
+    fn service_marks_authorized_toggle_and_cleanup_bypasses_revoked_permit() {
+        // Authorized Normal toggle: the post-claim gate marks the
+        // permit issued and the callback runs exactly once.
+        let (channel, wake) = test_channel();
+        let latch = SpaceSelectLatch::detached();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let permit = test_permit(22, false);
+        let owner_permit = permit.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_toggle_with_permit(
+                NORMAL,
+                Some(owner_permit),
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            )
+        });
+        assert_published(&wake, before);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cb_calls = calls.clone();
+        assert_eq!(
+            channel.service(move |_| {
+                cb_calls.fetch_add(1, Ordering::SeqCst);
+                SelectMainResponse::Toggle(true)
+            }),
+            Some(SelectMainServiceOutcome::Serviced)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(permit.was_issued(), "authorized toggle marked issued");
+        assert_eq!(owner.join().unwrap(), Ok(true));
+
+        // Cleanup-scope toggle never consults the permit: even a
+        // revoked permit services normally (close authority survives).
+        let (channel, wake) = test_channel();
+        let latch = SpaceSelectLatch::detached();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let owner_latch = latch.clone();
+        let owner_cancel = cancel.clone();
+        let permit = test_permit(23, true);
+        let owner_permit = permit.clone();
+        let (before, owner) = spawn_owner(&channel, &wake, move |channel| {
+            channel.request_toggle_with_permit(
+                SelectMainRequestScope::Cleanup,
+                Some(owner_permit),
+                &owner_latch,
+                &owner_cancel,
+                long_deadline(),
+            )
+        });
+        assert_published(&wake, before);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cb_calls = calls.clone();
+        channel.service(move |_| {
+            cb_calls.fetch_add(1, Ordering::SeqCst);
+            SelectMainResponse::Toggle(true)
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "cleanup bypass services");
+        assert!(!permit.was_issued(), "cleanup never marks the permit");
+        assert_eq!(owner.join().unwrap(), Ok(true));
     }
 
     #[test]

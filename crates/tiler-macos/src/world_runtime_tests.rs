@@ -1056,6 +1056,380 @@ fn raw_attempt_staging_drops_unknown_operations_without_evidence() {
     );
 }
 
+/// One genuine terminal view receipt as the drain owner stages it into
+/// the shared slot: exact operation/output/target plus typed reads.
+fn terminal_view_receipt(
+    operation: &str,
+    disposition: tiler_core::world_report::FrameSetter,
+) -> tiler_core::world_report::ViewAttempt {
+    use tiler_core::world_report::{ViewAttempt, ViewRef};
+    let output = OutputId("macos-display-1".to_owned());
+    let native = |sid: &str| {
+        Some(ViewRef::Native {
+            output: output.clone(),
+            workspace: tiler_core::ids::NativeWorkspaceId::parse(sid).expect("valid native id"),
+        })
+    };
+    ViewAttempt {
+        operation_id: operation.to_owned(),
+        target_output: output.clone(),
+        target_workspace: "space-12".to_owned(),
+        disposition,
+        pre: native("space-11"),
+        post: native("space-12"),
+        baseline: native("space-11"),
+        attempt_ms: 0,
+        post_member: None,
+    }
+}
+
+#[test]
+fn held_view_receipt_survives_rejection_no_context_and_rebuilds_until_released() {
+    use std::sync::Arc;
+
+    use tiler_core::world_report::FrameSetter;
+
+    use crate::focus_route::FocusRoute;
+    use crate::world_sequencer::ObservationClock;
+
+    let mut session = WorldSession::new(
+        false,
+        FocusRoute::Slps,
+        Arc::new(ObservationClock::new()),
+        &[],
+    );
+    let receipt = terminal_view_receipt("op-7", FrameSetter::Accepted);
+    session.adopt_view_receipt(receipt.clone());
+    // A legacy pending row for another operation keeps drain-once
+    // semantics alongside the durable lane.
+    let legacy = terminal_view_receipt("op-8", FrameSetter::Refused);
+    session.pending_views.insert(
+        (legacy.operation_id.clone(), legacy.target_output.clone()),
+        legacy.clone(),
+    );
+    let retained = RetainedCore::default();
+    // First build carries both rows (held wins its pair, legacy drains).
+    let first = build_dispatch_report(
+        &mut session,
+        &retained,
+        &DispatchContext::Synthetic,
+        &[],
+        1,
+        1,
+        None,
+        None,
+        None,
+        "req-1",
+    )
+    .expect("synthetic report builds");
+    assert!(first.view_attempts.contains(&receipt));
+    assert!(first.view_attempts.contains(&legacy));
+    // No ack (the first report was rejected/replayed core-side): the
+    // no-context build refuses without draining anything durable.
+    let empty_ctx = crate::runtime::NativeContext {
+        revision: 0,
+        domains: Vec::new(),
+        skipped: Vec::new(),
+        detached_spaces: BTreeMap::new(),
+    };
+    assert!(
+        build_dispatch_report(
+            &mut session,
+            &retained,
+            &DispatchContext::native(Arc::new(empty_ctx)),
+            &[],
+            2,
+            2,
+            None,
+            None,
+            None,
+            "req-2",
+        )
+        .is_none(),
+        "empty context builds no report"
+    );
+    // Rebuild carries the exact held receipt again; the legacy row is
+    // gone (drain-once), proving durability is the held lane's alone.
+    let second = build_dispatch_report(
+        &mut session,
+        &retained,
+        &DispatchContext::Synthetic,
+        &[],
+        3,
+        3,
+        None,
+        None,
+        None,
+        "req-3",
+    )
+    .expect("synthetic report builds");
+    assert_eq!(second.view_attempts, vec![receipt.clone()]);
+    // Only the exact held row releases: a differing row for the same
+    // pair stays held.
+    let differing = terminal_view_receipt("op-7", FrameSetter::Threw);
+    assert!(!session.release_view_receipt(&differing));
+    assert!(session.release_view_receipt(&receipt));
+    let third = build_dispatch_report(
+        &mut session,
+        &retained,
+        &DispatchContext::Synthetic,
+        &[],
+        4,
+        4,
+        None,
+        None,
+        None,
+        "req-4",
+    )
+    .expect("synthetic report builds");
+    assert!(
+        third.view_attempts.is_empty(),
+        "released receipt never re-carries"
+    );
+}
+
+#[test]
+fn sealed_mask_applies_at_build_even_for_a_late_delivered_stale_capture() {
+    use std::sync::Arc;
+
+    use crate::focus_route::FocusRoute;
+    use crate::runtime_types::{NativeDomain, NativePublication};
+    use crate::world_sequencer::ObservationClock;
+
+    let domain = |cg_id: u32, space: u64, current: bool| NativeDomain {
+        cg_id,
+        uuid: None,
+        output: OutputId(format!("macos-display-{cg_id}")),
+        workspace: WorkspaceId(format!("space-{space}")),
+        space,
+        current,
+        readable: true,
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        },
+        visible: Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        },
+    };
+    // A capture begun long before sealing (causal stamp 1) delivered
+    // late: sealing validates mask state now, never the capture's age,
+    // so the read still cannot pose as the post-issue selector.
+    let ctx = NativeContext {
+        revision: 3,
+        domains: vec![domain(1, 11, true), domain(2, 21, true)],
+        skipped: Vec::new(),
+        detached_spaces: BTreeMap::new(),
+    };
+    let mut session = WorldSession::new(
+        true,
+        FocusRoute::Slps,
+        Arc::new(ObservationClock::new()),
+        &[],
+    );
+    session.set_seal_masked_output(Some(OutputId("macos-display-1".to_owned())));
+    let retained = RetainedCore::default();
+    let report = build_dispatch_report(
+        &mut session,
+        &retained,
+        &DispatchContext::captured(Arc::new(ctx), Some(NativePublication::begun_at(1))),
+        &[],
+        1,
+        1,
+        None,
+        None,
+        None,
+        "req-1",
+    )
+    .expect("native report builds");
+    let masked = report
+        .native
+        .iter()
+        .find(|row| row.output.0 == "macos-display-1")
+        .expect("masked output row");
+    assert!(!masked.current_known);
+    assert_eq!(masked.current_native, None);
+    assert_eq!(masked.detached_current, None);
+    assert_eq!(masked.native_order, vec!["space-11".to_owned()]);
+    let sibling = report
+        .native
+        .iter()
+        .find(|row| row.output.0 == "macos-display-2")
+        .expect("sibling output row");
+    assert!(sibling.current_known);
+    assert_eq!(sibling.current_native.as_deref(), Some("space-21"));
+}
+
+#[test]
+fn held_creation_receipt_carries_only_when_eligible_and_survives_until_released() {
+    use std::sync::Arc;
+
+    use tiler_core::world_report::{FrameSetter, NativeCreationAttempt};
+
+    use crate::focus_route::FocusRoute;
+    use crate::runtime_types::{CreationWitness, NativeDomain, NativePublication};
+    use crate::world_sequencer::ObservationClock;
+
+    let mut session = WorldSession::new(
+        true,
+        FocusRoute::Slps,
+        Arc::new(ObservationClock::new()),
+        &[],
+    );
+    let witness = CreationWitness::acquired_now();
+    let attempt = NativeCreationAttempt {
+        operation_id: "op-create-1".to_owned(),
+        logical_workspace: "ws-9".to_owned(),
+        target_output: OutputId("macos-display-1".to_owned()),
+        setter: FrameSetter::Accepted,
+        order_before: vec!["space-11".to_owned()],
+        order_after: vec!["space-11".to_owned(), "space-12".to_owned()],
+        created_native: None,
+        attempt_ms: 0,
+    };
+    session.adopt_creation_receipt(attempt.clone(), witness);
+    let domain = NativeDomain {
+        cg_id: 1,
+        uuid: None,
+        output: OutputId("macos-display-1".to_owned()),
+        workspace: WorkspaceId("space-11".to_owned()),
+        space: 11,
+        current: true,
+        readable: true,
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        },
+        visible: Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        },
+    };
+    let ctx = Arc::new(NativeContext {
+        revision: 1,
+        domains: vec![domain],
+        skipped: Vec::new(),
+        detached_spaces: BTreeMap::new(),
+    });
+    let retained = RetainedCore::default();
+    let build = |session: &mut WorldSession, begun: u64, seq: u64| {
+        build_dispatch_report(
+            session,
+            &retained,
+            &DispatchContext::captured(ctx.clone(), Some(NativePublication::begun_at(begun))),
+            &[],
+            seq,
+            seq,
+            None,
+            None,
+            None,
+            &format!("req-{seq}"),
+        )
+        .expect("native report builds")
+    };
+    // Publication begun before the witness read: not causal proof, the
+    // held receipt does not ride (and is not lost).
+    let early = build(&mut session, 1, 1);
+    assert!(
+        early.creation_attempts.is_empty(),
+        "pre-witness publication never carries the held receipt"
+    );
+    // Publication begun after the completed read: carries the exact row.
+    let eligible = build(&mut session, witness.acquired + 1, 2);
+    assert_eq!(eligible.creation_attempts, vec![attempt.clone()]);
+    // No ack yet (rejected/replayed): the next eligible build carries
+    // the exact row again — durability is the held lane's.
+    let again = build(&mut session, witness.acquired + 2, 3);
+    assert_eq!(again.creation_attempts, vec![attempt.clone()]);
+    // Exact release only; afterwards nothing re-carries.
+    assert!(session.release_creation_receipt(&attempt));
+    let released = build(&mut session, witness.acquired + 3, 4);
+    assert!(released.creation_attempts.is_empty());
+}
+
+#[test]
+fn held_send_carrier_row_survives_rejected_builds_until_exact_release() {
+    use std::sync::Arc;
+
+    use tiler_core::world_report::{MemberAttempt, MemberDisposition, WorkspaceRef};
+
+    use crate::focus_route::FocusRoute;
+    use crate::world_sequencer::ObservationClock;
+
+    let mut session = WorldSession::new(
+        false,
+        FocusRoute::Slps,
+        Arc::new(ObservationClock::new()),
+        &[],
+    );
+    let output = OutputId("macos-display-1".to_owned());
+    let native = |sid: &str| {
+        Some(WorkspaceRef::Native {
+            output: output.clone(),
+            workspace: tiler_core::ids::NativeWorkspaceId::parse(sid).expect("valid"),
+        })
+    };
+    let row = MemberAttempt {
+        operation_id: "op-send-1".to_owned(),
+        window: WindowId("1001_7".to_owned()),
+        target_output: output.clone(),
+        target_workspace: "space-12".to_owned(),
+        disposition: MemberDisposition::RefusedBeforeCall,
+        pre: None,
+        post: native("space-11"),
+        attempt_ms: 0,
+    };
+    session.adopt_send_terminal_row(row.clone());
+    let retained = RetainedCore::default();
+    let build = |session: &mut WorldSession, seq: u64| {
+        build_dispatch_report(
+            session,
+            &retained,
+            &DispatchContext::Synthetic,
+            &[],
+            seq,
+            seq,
+            None,
+            None,
+            None,
+            &format!("req-{seq}"),
+        )
+        .expect("synthetic report builds")
+    };
+    // Rejected/replayed carriers never consume the held row: the next
+    // build carries the exact carrier row again (drain-once would lose it).
+    let first = build(&mut session, 1);
+    assert_eq!(first.member_attempts, vec![row.clone()]);
+    assert_eq!(
+        session.take_carried_send_ops(),
+        vec!["op-send-1".to_owned()]
+    );
+    let second = build(&mut session, 2);
+    assert_eq!(second.member_attempts, vec![row.clone()]);
+    // Exact release only; afterwards nothing re-carries.
+    let differing = MemberAttempt {
+        disposition: MemberDisposition::AlreadyAtTarget,
+        ..row.clone()
+    };
+    assert!(!session.release_send_terminal(&differing));
+    assert!(session.release_send_terminal(&row));
+    let third = build(&mut session, 3);
+    assert!(
+        third.member_attempts.is_empty(),
+        "released carrier never re-carries"
+    );
+    assert!(session.take_carried_send_ops().is_empty());
+}
+
 fn retained_with_known_domain(pid: u32, wid: u32) -> (RetainedCore, DomainKey) {
     let key = domain_key();
     let mut retained = retained_with_window(pid, wid, &key);
@@ -1625,6 +1999,75 @@ fn staged_native_attempts_report_absence_not_translated_logical() {
                 .iter()
                 .all(|a| a.operation_id != "op-404"),
         "unknown operations drop"
+    );
+
+    // Durable carrier phase: a called send whose follow pin names the
+    // retained op-2 view flight must adopt member + follow atomically
+    // from the single slot snapshot — across a full inbox (no job ever
+    // carries either row) and across rejected reports. Release the
+    // staged held rows first so presence below proves the carrier path.
+    assert!(session.release_view_receipt(view));
+    assert!(session.held_send_attempt("op-3").is_none());
+    let carrier = |follow_operation: &str| crate::select_actuator::SendTerminalRow::Member {
+        setter: FrameSetter::Accepted,
+        pre_sid: Some(11),
+        post_sid: Some(12),
+        follow: Some(crate::select_actuator::SendFollowPin {
+            operation_id: follow_operation.to_owned(),
+            target_output: Some(output.clone()),
+            pre: Some(Desktop(11)),
+            post: Some(Desktop(12)),
+            baseline: Some(Desktop(11)),
+        }),
+    };
+    // Follow construction miss (unknown operation): NEITHER row adopts.
+    assert!(!session.adopt_send_carrier("op-3", &carrier("op-404")));
+    assert!(session.held_send_attempt("op-3").is_none());
+    // Exact pin: both rows adopt together.
+    assert!(session.adopt_send_carrier("op-3", &carrier("op-2")));
+    assert!(session.held_send_attempt("op-3").is_some());
+    let build_native = |session: &mut WorldSession, seq: u64| {
+        crate::world_runtime::build_dispatch_report(
+            session,
+            &retained,
+            &crate::world_runtime::DispatchContext::native(Arc::new(ctx.clone())),
+            &[],
+            seq,
+            seq,
+            None,
+            None,
+            None,
+            &format!("req-{seq}"),
+        )
+        .expect("report builds")
+    };
+    let carrier_report = build_native(&mut session, 5);
+    assert!(
+        carrier_report
+            .member_attempts
+            .iter()
+            .any(|a| a.operation_id == "op-3"),
+        "called carrier member row rides"
+    );
+    let follow_row = carrier_report
+        .view_attempts
+        .iter()
+        .find(|a| a.operation_id == "op-2")
+        .expect("follow row rides atomically with the carrier member");
+    assert_eq!(follow_row.pre, Some(Desktop(11).to_view(&output)));
+    assert_eq!(follow_row.post, Some(Desktop(12).to_view(&output)));
+    // No ack between builds (rejected carrier): BOTH rows re-carry.
+    let rejected_again = build_native(&mut session, 6);
+    assert!(
+        rejected_again
+            .member_attempts
+            .iter()
+            .any(|a| a.operation_id == "op-3")
+            && rejected_again
+                .view_attempts
+                .iter()
+                .any(|a| a.operation_id == "op-2"),
+        "member + follow survive the rejected report together"
     );
 }
 

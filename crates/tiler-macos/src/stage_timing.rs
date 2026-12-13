@@ -229,6 +229,10 @@ pub fn switch_value(value: &str) -> bool {
 /// [`ENV_SWITCH`]; every disabled-path helper returns after this load.
 #[must_use]
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if crate::mc_presentation_trace::capturing() {
+        return true;
+    }
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| std::env::var(ENV_SWITCH).is_ok_and(|v| switch_value(&v)))
 }

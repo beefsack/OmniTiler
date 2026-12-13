@@ -385,6 +385,69 @@ fn before_row(spaces: &[u64], current: u64) -> SelectionSnapshot {
     }
 }
 
+/// Exercise the real classic dispatch guard, post audit, and arrival path
+/// against one scripted user row. No system calls or timer waits.
+#[cfg(target_os = "macos")]
+pub(crate) fn classic_trace_leg(
+    operation: &str,
+    output: &str,
+    permit: crate::select_actuator::SelectIssuePermit,
+    current: u64,
+    target: u64,
+) {
+    let order = [1, 277];
+    let mut topo = FakeTopo {
+        counts: VecDeque::from([Ok(1), Ok(1)]),
+        rows: VecDeque::from([
+            Ok(FakeTopo::row(FIX_DISPLAY, &order, current)),
+            Ok(FakeTopo::row(FIX_DISPLAY, &order, current)),
+            Ok(FakeTopo::row(FIX_DISPLAY, &order, target)),
+        ]),
+        revisions: VecDeque::new(),
+        notify_on_read: vec![],
+        reads: 0,
+    };
+    let wake = SpaceSelectWake::new();
+    let latch = Arc::new(wake.subscribe());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let gates = open_gates();
+    let mut poster = FakePoster {
+        reports: VecDeque::from([PairsPosted {
+            began_posted: 1,
+            ended_posted: 1,
+            pending_sign: None,
+            error: None,
+        }]),
+        releases: VecDeque::new(),
+        posted: Vec::new(),
+        released: Vec::new(),
+    };
+    let before = before_row(&order, current);
+    crate::mc_presentation_trace::begin_select(Some(operation), None, Some(output));
+    crate::select_main_context::during_job(
+        None,
+        Arc::clone(&latch),
+        Arc::clone(&cancel),
+        Some(permit),
+        || {
+            assert!(
+                execute_dock_swipe_select(
+                    request(
+                        target,
+                        Some(&before),
+                        Some(operation),
+                        SELECT_ARRIVAL_DEADLINE_MS
+                    ),
+                    seams(&mut topo, &mut poster, &latch, &cancel, &gates),
+                )
+                .expect("scripted route confirms exact arrival")
+            );
+        },
+    );
+    crate::mc_presentation_trace::end_select();
+    assert_eq!(poster.posted.len(), 1);
+}
+
 #[test]
 fn nonadjacent_both_directions_settle_on_exact_current() {
     for (order, current, target, sign, pairs) in [
@@ -1669,6 +1732,89 @@ fn owner_backend_create_refuses_cancelled_and_locked_without_touch() {
             "cancelled/locked create refuses without touch"
         );
     }
+}
+
+#[test]
+fn owner_backend_revoked_permit_refuses_create_and_select_without_posts() {
+    // A revoked, never-issued permit refuses both effect legs with the
+    // typed superseded outcome before any post: the scripted poster and
+    // creator queues below are empty tripwires (any post or create call
+    // would panic), and the shared creator log must stay empty.
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let topo = FakeTopo {
+        counts: vec![Ok(1); 8].into(),
+        rows: vec![Ok(FakeTopo::row(FIX_DISPLAY, &[48201, 48203], 48201)); 8].into(),
+        revisions: vec![].into(),
+        notify_on_read: vec![],
+        reads: 0,
+    };
+    let poster = FakePoster {
+        reports: vec![].into(),
+        releases: vec![].into(),
+        posted: vec![],
+        released: vec![],
+    };
+    let wake = SpaceSelectWake::new();
+    let latch = Arc::new(wake.subscribe());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let legs = crate::dock_swipe_select::PinnedLegs {
+        display_index: 0,
+        pinned_cgid: 7,
+        pinned_uuid: FIX_UUID.to_owned(),
+        published_displays: vec![],
+        published_separate: None,
+        settle_deadline: Duration::from_millis(100),
+    };
+    let mut backend = OwnerSelectBackend::pinned_with(crate::dock_swipe_select::OwnerBackendArgs {
+        legs,
+        latch,
+        cancel,
+        budget_secs: 30,
+        os_major: Some(26),
+        gate_reads: Box::new(FakeGates {
+            gates: vec![open_gates(); 8].into(),
+        }),
+        creator: Box::new(FakeCreate {
+            results: VecDeque::new(),
+            log: std::rc::Rc::clone(&log),
+            calls: Vec::new(),
+        }),
+        exit_gate: Box::new(FakeExitGate::new(std::rc::Rc::new(
+            std::cell::RefCell::new(Vec::new()),
+        ))),
+        topo,
+        poster,
+        op: Some("op-revoked".to_owned()),
+        t_base: Instant::now(),
+        fixture_gate: None,
+    });
+    backend.test_force_os_major(26);
+    let permit = crate::select_actuator::SelectIssuePermit::new(
+        99,
+        "op-revoked".to_owned(),
+        tiler_core::directional::OutputId(FIX_DISPLAY.to_owned()),
+        0,
+        None,
+    );
+    permit.revoke();
+    backend.bind_issue_permit(Some(permit));
+    let before = before_row(&[48201, 48203], 48201);
+    let create_err = backend.create(&before).expect_err("revoked create refuses");
+    assert!(
+        create_err.superseded,
+        "typed superseded create: {create_err:?}"
+    );
+    let select_err = backend
+        .select(&before, 48203)
+        .expect_err("revoked select refuses");
+    assert!(
+        select_err.superseded,
+        "typed superseded select: {select_err:?}"
+    );
+    assert!(
+        log.borrow().is_empty(),
+        "creator never called under a revoked permit"
+    );
 }
 
 // --- Post-create Mission Control exit gate (Dock AXExposeExit) ---

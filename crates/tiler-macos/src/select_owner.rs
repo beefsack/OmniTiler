@@ -71,6 +71,10 @@ pub struct SelectJob {
     pub wake: SpaceSelectWake,
     pub cancel: Arc<AtomicBool>,
     pub submitted_at: Instant,
+    /// Latest-world issue permit attached by the controller at submit
+    /// (`None` on legacy/sync lanes): checked only at the actual first
+    /// irreversible effect on the owner/acting thread, never here.
+    pub issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
 }
 
 /// One owner completion: the job identity plus the typed drain outcome
@@ -85,9 +89,32 @@ pub struct SelectCompletion {
     /// bound). The reporting side stages the raw attempt against this exact
     /// output; it never guesses one after the fact.
     pub target_output: Option<tiler_core::directional::OutputId>,
+    /// Exact logical target workspace the claim plan bound (`None` when
+    /// the claim carried no logical workspace, e.g. a fullscreen slot).
+    /// Carried so the genuine receipt identity (op, output, workspace)
+    /// stays exact even after the core View is replaced.
+    pub target_workspace: Option<String>,
     pub result: Result<SelectSuccess, SelectFailure>,
     pub proof: Option<TrailingAppendProof>,
     pub base: Instant,
+    /// Distinct local supersession outcome: the job's issue permit was
+    /// revoked before its first irreversible effect, so no native call
+    /// ran and no creation authority was spent. Mirrors
+    /// `SelectFailure::superseded` at production time; the reporting
+    /// side suppresses receipt staging and focus when true (never a
+    /// native `Refused` receipt).
+    pub superseded: bool,
+    /// The job's issue permit itself (`None` on legacy lanes): terminal
+    /// handling reads `was_issued`/`authorized`/`issue_stamp_us` from
+    /// it without a second lookup.
+    pub issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
+    /// Whether the claim's detached-append capability was enabled at
+    /// claim time (from `claim.select_detached_enabled`): the tile
+    /// gates the detached ViewAttempt refs/post_member staging on
+    /// this same pre-existing capability, exactly as
+    /// `world_runtime::stage_view_attempt` does.
+    #[cfg(target_os = "macos")]
+    pub(crate) detached_view: bool,
 }
 
 /// Main-thread-published legs for one Dock-swipe select submit: the
@@ -630,6 +657,7 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
         crate::mc_presentation_trace::begin_select(
             job.claim.operation_id.as_deref(),
             crate::workspace_input::workspace_action_id(&job.claim.action),
+            job.claim.select_target_output.as_deref(),
         );
         crate::mc_presentation_trace::emit_stage("owner-start", format_args!(""));
     }
@@ -655,6 +683,7 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
         &job.claim,
     );
     backend.bind_membership(job.membership.clone());
+    backend.bind_issue_permit(job.issue_permit.clone());
     let result = crate::workspace_select::drain_claimed_select_with(
         state,
         &mut backend,
@@ -673,6 +702,7 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
             crate::mc_presentation_trace::timing_now_us().saturating_sub(owner_start_us),
         ),
     );
+    let superseded = matches!(&result, Err(failure) if failure.superseded);
     let completion = SelectCompletion {
         operation_id: job.claim.operation_id.clone(),
         target_output: job
@@ -680,9 +710,14 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
             .select_target_output
             .clone()
             .map(tiler_core::directional::OutputId),
+        target_workspace: job.claim.select_target_workspace.clone(),
         result,
         proof,
         base: job.submitted_at,
+        superseded,
+        issue_permit: job.issue_permit.clone(),
+        #[cfg(target_os = "macos")]
+        detached_view: job.claim.select_detached_enabled,
     };
     crate::mc_presentation_trace::end_select();
     completion
@@ -699,6 +734,7 @@ fn cancelled_completion(job: &SelectJob) -> SelectCompletion {
             .select_target_output
             .clone()
             .map(tiler_core::directional::OutputId),
+        target_workspace: job.claim.select_target_workspace.clone(),
         result: Err(crate::workspace_select::SelectFailure {
             reason: "select refused: cancelled before dispatch".to_owned(),
             setter: tiler_core::world_report::FrameSetter::Refused,
@@ -707,9 +743,14 @@ fn cancelled_completion(job: &SelectJob) -> SelectCompletion {
             baseline: job.claim.select_baseline,
             creation: None,
             attempt_ms: crate::input_eligibility::now_ms(),
+            superseded: false,
         }),
         proof: None,
         base: job.submitted_at,
+        superseded: false,
+        issue_permit: job.issue_permit.clone(),
+        #[cfg(target_os = "macos")]
+        detached_view: job.claim.select_detached_enabled,
     }
 }
 
@@ -758,6 +799,7 @@ impl SelectThread {
                             crate::mc_presentation_trace::begin_select(
                                 job.claim.operation_id.as_deref(),
                                 crate::workspace_input::workspace_action_id(&job.claim.action),
+                                job.claim.select_target_output.as_deref(),
                             );
                             crate::mc_presentation_trace::emit_stage(
                                 "owner-start",
@@ -833,6 +875,7 @@ impl SelectThread {
                 main.clone(),
                 Arc::clone(&job.latch),
                 Arc::clone(&job.cancel),
+                job.issue_permit.clone(),
                 || execute_select_job(job, state),
             )
         }))
@@ -960,6 +1003,11 @@ pub struct SelectController {
     /// submitted job and enforced on the reply-resolved SID at execution.
     /// `None` leaves the normal product unchanged.
     fixture_gate: Option<crate::fixture_gate::FixtureSpaceGate>,
+    /// Latest-world issue permit for the NEXT submit only (set by the
+    /// tile/runtime side per authorized claim; consumed by the submit
+    /// that carries it, never by send routes). Retained across an
+    /// early submit error so the caller may simply re-set it.
+    issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
 }
 
 #[derive(Debug, Clone)]
@@ -1036,11 +1084,28 @@ impl SelectController {
         Self::default()
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn with_test_executor(executor: SelectExecutor) -> Self {
+        Self {
+            thread: Some(SelectThread::spawn_with(executor)),
+            ..Self::default()
+        }
+    }
+
     /// Store the development-only fixture-owned Space gate (adapter
     /// boundary, never core). The next submits carry it into their jobs;
     /// `None` clears back to the normal product path.
     pub fn set_fixture_gate(&mut self, gate: Option<crate::fixture_gate::FixtureSpaceGate>) {
         self.fixture_gate = gate;
+    }
+
+    /// Attach the latest-world issue permit to the NEXT submit (and
+    /// only that submit): the job carries it to the owner, where it is
+    /// checked at the actual first irreversible effect. `None` clears
+    /// back to the legacy (unpermitted) path. A submit that fails
+    /// before the job queues retains the stored permit for retry.
+    pub fn set_issue_permit(&mut self, permit: Option<crate::select_actuator::SelectIssuePermit>) {
+        self.issue_permit = permit;
     }
 
     /// Install the shareable host event-driven main wake (tile controller
@@ -1078,8 +1143,11 @@ impl SelectController {
         // attempt (lane submit is the publication; the owner thread can
         // only start after it, so owner-start can never precede this
         // stamp). One common emission covers every submit outcome.
-        let trace_identity =
-            crate::mc_presentation_trace::identity_for(claim.operation_id.as_deref(), action_token);
+        let trace_identity = crate::mc_presentation_trace::identity_for(
+            claim.operation_id.as_deref(),
+            action_token,
+            claim.select_target_output.as_deref(),
+        );
         let submitted_trace_us = crate::mc_presentation_trace::timing_now_us();
         let emit_submit = |outcome: &'static str| {
             if let Some(identity) = &trace_identity {
@@ -1118,6 +1186,7 @@ impl SelectController {
         };
         let job = SelectJob {
             claim: claim.clone(),
+            issue_permit: self.issue_permit.clone(),
             display_index: legs.display_index,
             pinned_cgid: legs.pinned_cgid,
             pinned_uuid: legs.pinned_uuid.to_owned(),
@@ -1139,6 +1208,9 @@ impl SelectController {
             emit_submit("submit-failed");
             return Err(e.to_owned());
         }
+        // Consumed only by the successfully queued submit above; every
+        // early error return retains `self.issue_permit` for retry.
+        self.issue_permit = None;
         emit_submit("ok");
         self.inflight = Some(SelectInflight {
             operation_id: claim.operation_id.clone(),

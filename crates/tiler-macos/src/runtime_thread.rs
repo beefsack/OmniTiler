@@ -1717,7 +1717,16 @@ pub(crate) fn store_select_claim(
         "select-enqueued"
     };
     let mut guard = lock_shared(shared);
+    let is_send = matches!(
+        stored.action,
+        crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
+    );
     guard.select_pending.push_back(stored);
+    if is_send {
+        // Queued sends barrier every new standalone select effect
+        // (FIFO among sends themselves is the queue order below).
+        guard.select_actuator.send_stored();
+    }
     // Depth rides the count (numbers only, never content): a burst that
     // queues behind an in-progress drain is observable as queued depth
     // instead of silent, while immediate (depth-1) stores read delivered.
@@ -1745,12 +1754,12 @@ fn select_baseline_for(
 ) -> Option<SelectPhysical> {
     ctx.domains
         .iter()
-        .find(|domain| domain.output.0 == output && domain.current)
+        .find(|domain| domain.output.0 == output && domain.readable && domain.current)
         .map(|domain| SelectPhysical::Desktop(domain.space))
         .or_else(|| {
             ctx.domains
                 .iter()
-                .find(|domain| domain.output.0 == output)
+                .find(|domain| domain.output.0 == output && domain.readable)
                 .and_then(|domain| ctx.detached_current(domain.cg_id))
                 .map(SelectPhysical::Detached)
         })
@@ -1795,13 +1804,30 @@ pub(crate) fn bind_select_plan(
         // other unbound plan (previous-no-history, trailing refusal,
         // malformed identity) stays generic.
         claim.select_detached_enabled = session.detached_fullscreen_view();
+        // The no-flight path publishes no native binding, creation
+        // desire, or target workspace: clear any stale fields from an
+        // earlier bind before the exact-current marker is consulted,
+        // so an unpublished field can never authorize from cache.
+        claim.select_native_binding = None;
+        claim.select_creation_operation = None;
+        claim.select_creation_logical = None;
+        claim.select_creation_output = None;
+        claim.select_target_workspace = None;
         if !claim.select_detached_enabled {
+            claim.select_target_output = None;
+            claim.select_detached_surface = None;
+            claim.select_detached_member = None;
+            claim.select_baseline = None;
             return;
         }
         // Positional lookup by this dispatch's explicit ticket/command
         // sequence only — never by parsing the operation-identity
         // spelling, which is opaque to the adapter.
         let Some(seq) = command_seq else {
+            claim.select_target_output = None;
+            claim.select_detached_surface = None;
+            claim.select_detached_member = None;
+            claim.select_baseline = None;
             return;
         };
         // Ordinary positional disposition for this sequence, retained from
@@ -1821,13 +1847,42 @@ pub(crate) fn bind_select_plan(
                     _ => None,
                 });
         let Some(destination) = marker else {
+            claim.select_target_output = None;
+            claim.select_detached_surface = None;
+            claim.select_detached_member = None;
+            claim.select_baseline = None;
             return;
         };
         let output = destination.surface.output.0.clone();
         let Some(surface) = crate::runtime_types::detached_sid(&destination.surface) else {
+            claim.select_target_output = None;
+            claim.select_detached_surface = None;
+            claim.select_detached_member = None;
+            claim.select_baseline = None;
             return;
         };
-        let Some(member) = session.pin_detached_select_member(seq, &destination.member) else {
+        // First same-command pinned generation wins (the claim field is
+        // frozen from the grant's own command report): an exact retained
+        // (output, surface, member) grant proves the generation even
+        // when the session pin map was cleared by an intervening build
+        // (commandless refresh) — never inferred from an absent
+        // Home/window row. The session pin answers only absent a
+        // retained exact grant.
+        let retained_exact = claim.select_detached_member.as_ref().filter(|retained| {
+            claim.select_target_output.as_deref() == Some(output.as_str())
+                && claim.select_detached_surface == Some(surface)
+                && retained.window == destination.member
+        });
+        let member = retained_exact
+            .cloned()
+            .or_else(|| session.pin_detached_select_member(seq, &destination.member));
+        let Some(member) = member else {
+            // Output/baseline are published by the marker; the detached
+            // grant is unproven this refresh, so its fields clear.
+            claim.select_target_output = Some(output.clone());
+            claim.select_detached_surface = None;
+            claim.select_detached_member = None;
+            claim.select_baseline = select_baseline_for(ctx, &output);
             return;
         };
         claim.select_target_output = Some(output.clone());
@@ -1865,11 +1920,12 @@ pub(crate) fn bind_select_plan(
         })
     });
     claim.select_detached_enabled = session.detached_fullscreen_view();
-    let detached = match detached_row.and_then(|row| {
+    let detached_destination = detached_row.and_then(|row| {
         row.detached_destination
             .as_ref()
             .map(|destination| (row, destination))
-    }) {
+    });
+    let detached = match detached_destination {
         Some((row, destination)) => {
             // A homed member needs its bound existing Desktop home. A
             // missing native binding is tolerated only for the exact
@@ -1886,39 +1942,231 @@ pub(crate) fn bind_select_plan(
                     && *surface == destination.surface.surface.as_str()
                     && destination.surface.output.0 == target_output
             );
+            let unhomed_slot_proven = slot_match
+                && reply.as_ref().is_some_and(|reply| {
+                    reply.presentation.pager.iter().any(|screen| {
+                        screen.output == target_output
+                            && screen
+                                .detached
+                                .iter()
+                                .any(|slot| slot.surface == destination.surface)
+                    })
+                });
             if !claim.select_detached_enabled
                 || row.follow
                 || row.parent.is_some()
                 || destination.surface.output.0 != target_output
-                || (native_binding.is_none() && !slot_match)
+                || (native_binding.is_none() && !unhomed_slot_proven)
             {
-                return;
+                None
+            } else {
+                let surface = crate::runtime_types::detached_sid(&destination.surface);
+                // First same-command pinned generation wins (frozen on
+                // the claim from the grant's own report): exact retained
+                // (output, workspace, surface, member) proves it on
+                // commandless refresh; the session pin answers only
+                // absent a retained exact grant. Unproven binds nothing.
+                let retained_exact = claim.select_detached_member.as_ref().filter(|retained| {
+                    claim.select_target_output.as_deref() == Some(target_output.as_str())
+                        && claim.select_target_workspace.as_deref()
+                            == Some(target_workspace.as_str())
+                        && claim.select_detached_surface == surface
+                        && retained.window == destination.member
+                });
+                let member = retained_exact.cloned().or_else(|| {
+                    row.command_seq.and_then(|seq| {
+                        session.pin_detached_select_member(seq, &destination.member)
+                    })
+                });
+                match (surface, member) {
+                    (Some(surface), Some(member)) => Some((surface, member)),
+                    _ => None,
+                }
             }
-            let (Some(surface), Some(member)) = (
-                crate::runtime_types::detached_sid(&destination.surface),
-                row.command_seq
-                    .and_then(|seq| session.pin_detached_select_member(seq, &destination.member)),
-            ) else {
-                // Never degrade an unproven detached grant to a Desktop switch.
-                return;
-            };
-            Some((surface, member))
         }
         None => None,
     };
     claim.select_target_output = Some(target_output.clone());
     claim.select_target_workspace = Some(target_workspace.clone());
-    claim.select_native_binding = native_binding;
-    if let Some(desire) = creation {
+    // A missing detached proof never turns the same command into a
+    // Desktop switch or an append. Keep only its correlation.
+    let detached_unproved = detached_destination.is_some() && detached.is_none();
+    claim.select_native_binding = native_binding.filter(|_| !detached_unproved);
+    if let Some(desire) = creation.filter(|_| detached_destination.is_none()) {
         claim.select_creation_operation = Some(desire.operation_id.clone());
         claim.select_creation_logical = Some(desire.logical_workspace.clone());
         claim.select_creation_output = Some(desire.target_output.0.clone());
+    } else {
+        // No longer published by this reply: clear, never retain.
+        claim.select_creation_operation = None;
+        claim.select_creation_logical = None;
+        claim.select_creation_output = None;
     }
-    if let Some((surface, member)) = detached {
-        claim.select_detached_surface = Some(surface);
-        claim.select_detached_member = Some(member);
+    match detached {
+        Some((surface, member)) => {
+            claim.select_detached_surface = Some(surface);
+            claim.select_detached_member = Some(member);
+        }
+        None => {
+            claim.select_detached_surface = None;
+            claim.select_detached_member = None;
+        }
     }
     claim.select_baseline = baseline;
+}
+
+/// Project one coherence-proved accepted reply onto the shared select
+/// actuator and refresh the queued claims it still names. Called by the
+/// receipt consume hook at coherent consumption only — never on a
+/// sequencer-stale or coherence-rejected reply, whose Applied commands
+/// simply hold (unbound) until the next truthful reply.
+///
+/// Authorization is rebuilt wholesale from the reply's wire rows: the
+/// latest non-held standalone View per output (`follow:false`,
+/// `parent:null`, explicit `cmdSeq`) installs or refreshes that output's
+/// grant, and every absent output loses its grant (commandless/held/
+/// settled revoke, atomic against a concurrent first-effect mark).
+/// Queued select claims naming a held or absent operation are dropped
+/// without any synthetic attempt; surviving claims refresh their exact
+/// baseline, live binding, creation desire, and detached same-command
+/// pin from this reply through [`bind_select_plan`] — a painted view or
+/// a reply-absent row never counts as proof of anything. Independent
+/// outputs' claims and every send claim survive untouched: there is no
+/// per-command journal, the queue itself is the surviving set.
+pub(crate) fn refresh_select_claims(
+    session: &mut WorldSession,
+    shared: &Arc<Mutex<Shared>>,
+    reply: &tiler_core::world_report::WorldReplyV4,
+    ctx: Option<&Arc<crate::runtime_types::NativeContext>>,
+    publication: Option<crate::runtime_types::NativePublication>,
+) {
+    use tiler_core::world_report::TransferKind;
+    let mut latest: BTreeMap<
+        String,
+        (
+            tiler_core::directional::OutputId,
+            String,
+            String,
+            Option<u64>,
+        ),
+    > = BTreeMap::new();
+    let mut held_ops: BTreeSet<String> = BTreeSet::new();
+    let mut present_ops: BTreeSet<String> = BTreeSet::new();
+    for row in &reply.transfers {
+        present_ops.insert(row.operation_id.clone());
+        if !matches!(row.kind, TransferKind::View) || row.follow || row.parent.is_some() {
+            continue;
+        }
+        if row.held {
+            held_ops.insert(row.operation_id.clone());
+            continue;
+        }
+        let Some(seq) = row.command_seq else {
+            continue;
+        };
+        let key = row.target_output.0.clone();
+        let replace = match latest.get(&key) {
+            None => true,
+            Some((_, _, _, Some(previous))) => seq >= *previous,
+            Some(_) => true,
+        };
+        if replace {
+            latest.insert(
+                key,
+                (
+                    row.target_output.clone(),
+                    row.operation_id.clone(),
+                    row.target_workspace.clone(),
+                    row.command_seq,
+                ),
+            );
+        }
+    }
+    let seq_by_op: BTreeMap<String, Option<u64>> = reply
+        .transfers
+        .iter()
+        .map(|row| (row.operation_id.clone(), row.command_seq))
+        .collect();
+    // Pins are the carrier dispatch's actuals, never live Shared state:
+    // the incorporated observation seq rides the reply itself, and the
+    // caller passes the captured context/publication that built the
+    // incorporated report. Live-but-unincorporated facts are never
+    // blessed as authorization or claim baselines here.
+    let watermark = reply.based_on_observation_seq;
+    let latest_rows: Vec<_> = latest.into_values().collect();
+    let mut guard = lock_shared(shared);
+    // Snapshot queued descriptors blocked only by seal/pin staleness
+    // BEFORE projection: if this reply's projection makes any of them
+    // actionable, the host must wake after refresh (no new tap needed).
+    let blocked_ops: BTreeSet<String> = {
+        let live_watermark = guard.clock.get();
+        let live_publication = guard.native_publication;
+        guard
+            .select_pending
+            .iter()
+            .filter_map(|claim| {
+                (guard.select_actuator.claim_is_authorized(claim)
+                    && !guard.select_actuator.claim_grant_actionable(
+                        claim,
+                        live_watermark,
+                        live_publication,
+                    ))
+                .then(|| claim.operation_id.clone())?
+            })
+            .collect()
+    };
+    guard
+        .select_actuator
+        .project_outputs(&latest_rows, watermark, publication);
+    let mut dropped = false;
+    guard.select_pending.retain_mut(|claim| {
+        if matches!(
+            claim.action,
+            crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
+        ) {
+            return true;
+        }
+        let Some(op) = claim.operation_id.clone() else {
+            // Unbound claims bind nothing here; the drain scan drops
+            // them silently (no identity can ever authorize or report).
+            return true;
+        };
+        if held_ops.contains(&op) || !present_ops.contains(&op) {
+            dropped = true;
+            return false;
+        }
+        if let Some(ctx) = ctx {
+            let seq = seq_by_op.get(&op).copied().flatten();
+            bind_select_plan(session, ctx, claim, &op, seq);
+        }
+        true
+    });
+    if dropped && guard.select_pending.is_empty() {
+        guard.select_claim_pending = false;
+    }
+    // Wake the host when a previously sealed/stale queued descriptor
+    // became actionable under this projection: its claim stands in the
+    // queue with a consumed wake, so without this signal it would wait
+    // for an unrelated tap despite standing ready.
+    let became_actionable = guard.select_pending.iter().any(|claim| {
+        claim
+            .operation_id
+            .as_deref()
+            .is_some_and(|op| blocked_ops.contains(op))
+            && guard
+                .select_actuator
+                .claim_grant_actionable(claim, watermark, publication)
+    });
+    let wake = if became_actionable {
+        guard.select_claim_pending = true;
+        guard.main_wake.clone()
+    } else {
+        None
+    };
+    drop(guard);
+    if let Some(wake) = wake {
+        wake.signal();
+    }
 }
 
 /// Parse one `space-<sid>` reply native binding to its live SID (`None` on
@@ -2005,21 +2253,25 @@ pub(crate) fn bind_send_plan(
         claim.select_creation_output = Some(desire.target_output.0.clone());
     }
     claim.select_baseline = baseline;
-    // Follow view flight identity, read from the reply's own published
-    // transfers: the retained View flight naming the same target as the
-    // parent window transfer. The drain stages the follow view attempt
-    // under exactly this identity; when the reply publishes no distinct
-    // view row (stays, non-follow), nothing is staged and nothing is
-    // invented.
+    // Only a distinct follow View explicitly tied to this command
+    // receives follow evidence. Same workspace is not correlation.
     claim.send_follow_view_operation = reply.as_ref().and_then(|reply| {
         reply
             .transfers
             .iter()
             .find(|flight| {
                 matches!(flight.kind, tiler_core::world_report::TransferKind::View)
+                    && flight.follow
+                    && flight.parent.is_none()
                     && flight.target_output.0 == target_output
                     && flight.target_workspace == target_workspace
                     && flight.operation_id != operation_id
+                    && reply.transfers.iter().any(|parent| {
+                        parent.operation_id == operation_id
+                            && parent.follow
+                            && parent.command_seq.is_some()
+                            && parent.command_seq == flight.command_seq
+                    })
             })
             .map(|flight| flight.operation_id.clone())
     });
@@ -3631,17 +3883,17 @@ pub(crate) fn process_job(
             let _ = reply.send(report);
         }
         EngineJob::CreationReceiptReconcile => {
-            // Scope-limited: a publication landed while the engine holds
-            // creation receipts. Open a report when a pending row owes the
-            // next build unconditionally, or when this captured publication
-            // can promote a deferred receipt; otherwise there is no
-            // covering truth to carry and a report would be speculative.
+            // A publication landed while an effect owes reconciliation.
+            // The report seal adopts actuator receipts independently of
+            // an app observation or its bounded data-lane admission.
             let dispatch = dispatch_context(shared, session);
+            let actuator_pending = lock_shared(shared).actuator_reconciliation_pending();
             // After topology invalidation a synthetic report would drain
             // the receipt against `space: 0`. Leave it pending so the next
             // native publication queues a reconcile against real topology.
             if (session.is_native() && !matches!(dispatch, DispatchContext::Native(_)))
-                || (!session.has_pending_creations()
+                || (!actuator_pending
+                    && !session.has_pending_creations()
                     && !session.has_eligible_deferred_creations(&dispatch))
             {
                 // Shared -> Inbox, as in the NativeCreation settle above.
@@ -4200,6 +4452,17 @@ fn handle_send_action_with(
     };
     claim.expected_sid = None;
     claim.topology_revision = Some(ctx.revision);
+    // Reserve the send effect lane across acceptance -> queue handoff:
+    // this dispatch's coherent projection unseals prepared selects, and
+    // no mark may win before the send claim is stored. The reservation
+    // converts inside `send_stored` on store and releases exactly on
+    // every no-claim exit below.
+    lock_shared(shared).select_actuator.send_reserve();
+    let release_reservation = || {
+        lock_shared(shared)
+            .select_actuator
+            .send_release_reservation();
+    };
     // Stays pin the core-proven post-send source focus after dispatch and
     // before the claim store; follows store directly. Dormant while stays
     // are unarmed (`is_armed_send` refuses above): no product stay reaches
@@ -4238,6 +4501,7 @@ fn handle_send_action_with(
                 if !stay {
                     store_select_claim(shared, claim, None);
                 } else {
+                    release_reservation();
                     refuse_send_claim(shared, "refused-send-unknown-source-focus");
                 }
                 return;
@@ -4246,6 +4510,7 @@ fn handle_send_action_with(
             let key = match pin_send_subject(session, retained, &ctx, &mut claim, op) {
                 Ok(key) => key,
                 Err(token) => {
+                    release_reservation();
                     refuse_send_claim(shared, token);
                     return;
                 }
@@ -4257,7 +4522,10 @@ fn handle_send_action_with(
                 let focus = session.engine_mut().stay_source_focus(op, &key);
                 match pin_stay_claim(claim, focus) {
                     Ok(pinned) => store_select_claim(shared, pinned, Some(op)),
-                    Err(token) => refuse_send_claim(shared, token),
+                    Err(token) => {
+                        release_reservation();
+                        refuse_send_claim(shared, token);
+                    }
                 }
             }
         }
@@ -4265,6 +4533,7 @@ fn handle_send_action_with(
             if !stay {
                 store_select_claim(shared, claim, None);
             } else {
+                release_reservation();
                 refuse_send_claim(shared, "refused-send-unknown-source-focus");
             }
         }
@@ -4280,6 +4549,7 @@ fn handle_send_action_with(
                 let key = match pin_send_subject(session, retained, &ctx, &mut claim, &operation) {
                     Ok(key) => key,
                     Err(refusal) => {
+                        release_reservation();
                         refuse_send_claim(shared, refusal);
                         return;
                     }
@@ -4290,16 +4560,21 @@ fn handle_send_action_with(
                     let focus = session.engine_mut().stay_source_focus(&operation, &key);
                     match pin_stay_claim(claim, focus) {
                         Ok(pinned) => store_select_claim(shared, pinned, Some(&operation)),
-                        Err(refusal) => refuse_send_claim(shared, refusal),
+                        Err(refusal) => {
+                            release_reservation();
+                            refuse_send_claim(shared, refusal);
+                        }
                     }
                 }
             } else {
+                release_reservation();
                 lock_shared(shared).diagnostics.input_select_refused += 1;
                 emit(shared, 0, 0, 0, "input", "send-refused", 0);
                 let _ = token;
             }
         }
         DispatchVerdict::NoReport => {
+            release_reservation();
             refuse_send_claim(shared, "refused-send-no-topology");
         }
     }
@@ -5018,6 +5293,7 @@ mod trailing_join_tests {
             select_pending: VecDeque::new(),
             select_busy: false,
             select_claim_pending: false,
+            select_actuator: Default::default(),
             selection_focus_pending: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
@@ -6590,10 +6866,12 @@ mod trailing_join_tests {
             !handle.take_select_claim_pending(),
             "wake consumed at most once per publication: no spurious extra body"
         );
-        // FIFO: a concurrent press while the first claim is queued
-        // enqueues behind it (never refuses, never replaces), so the
-        // first claim (and its already-consumed wake) stands undisturbed
-        // at the front with its own operation identity.
+        // A concurrent press while the first claim is queued enqueues
+        // behind it (never refuses admission), but its coherent reply
+        // re-projects authorization: the newest standalone View for the
+        // output supersedes the first claim, which drops silently at
+        // refresh (absent from the new reply's transfers) — zero
+        // attempts, no replay, queue holds only the latest grant.
         handle_select_action_with(
             &mut session,
             &mut retained,
@@ -6614,41 +6892,38 @@ mod trailing_join_tests {
             2,
             "both presses enqueue in admission order"
         );
-        {
+        let second_op = {
             let guard = lock_shared(&shared);
-            assert_eq!(guard.select_pending.len(), 2, "queue holds both claims");
             assert_eq!(
-                guard
-                    .select_pending
-                    .front()
-                    .expect("first claim kept")
-                    .operation_id,
-                first_op,
-                "FIFO keeps the first claim at the front: no silent replacement"
+                guard.select_pending.len(),
+                1,
+                "superseded first claim dropped silently at refresh"
             );
-            let second_op = guard
+            let front = guard
                 .select_pending
-                .back()
-                .expect("second claim queued")
+                .front()
+                .expect("latest claim queued")
                 .operation_id
                 .clone();
             assert!(
-                second_op.as_deref().is_some_and(|op| op.starts_with("op-")),
+                front.as_deref().is_some_and(|op| op.starts_with("op-")),
                 "queued press carries its own operation identity"
             );
-            assert_ne!(second_op, first_op, "each command mints a unique op id");
-        }
-        // Draining dequeues oldest-first: the first claim drains, the
-        // second stays queued with the wake re-armed, then drains next.
+            assert_ne!(front, first_op, "each command mints a unique op id");
+            front
+        };
+        // The latest grant drains; the superseded claim never replays
+        // and the consumed wake stays consumed with an empty queue.
         let claimed = handle
             .claim_select_for_drain()
-            .expect("pending claim drains");
-        assert_eq!(claimed.operation_id, first_op);
-        assert!(
-            handle.take_select_claim_pending(),
-            "queued remainder keeps the wake armed past the claim"
-        );
+            .expect("latest grant drains");
+        assert_eq!(claimed.operation_id, second_op);
         handle.release_select_after_drain();
+        assert!(
+            !handle.take_select_claim_pending(),
+            "empty queue leaves the wake consumed"
+        );
+        assert!(handle.claim_select_for_drain().is_none(), "no replay");
         handle_select_action_with(
             &mut session,
             &mut retained,
@@ -6878,15 +7153,17 @@ mod trailing_join_tests {
             0,
             "direct-inbox saturation proves boundedness via try_send_data=false above; submit-path drop accounting stays untouched"
         );
-        // Sequence/order/no loss/no duplication across the held claim plus
-        // the busy-arrived queue: oldest-first, each with a unique
-        // increasing operation identity, actions in submission order.
+        // Consumer outcome under the shared actuator: the held send is
+        // the FIFO barrier head; both burst selects queue behind it in
+        // admission order, but only the latest standalone View per
+        // output holds a grant — the earlier select claim is superseded
+        // and drops silently at the post-ack claim scan.
         let queued: Vec<ClaimedSelect> = lock_shared(&shared)
             .select_pending
             .iter()
             .cloned()
             .collect();
-        assert_eq!(queued.len(), 2, "remainder queues behind the held drain");
+        assert_eq!(queued.len(), 2, "both burst selects queue behind the send");
         assert_eq!(
             held.action,
             InputSemanticAction::WorkspaceSend {
@@ -6894,29 +7171,6 @@ mod trailing_join_tests {
                 follow: true,
             }
         );
-        let mut ops: Vec<String> = vec![held_op.clone()];
-        ops.extend(
-            queued
-                .iter()
-                .map(|claim| claim.operation_id.clone().expect("operation rides")),
-        );
-        let mut seqs: Vec<u64> = ops
-            .iter()
-            .map(|op| {
-                op.strip_prefix("op-")
-                    .expect("op-<seq> identity")
-                    .parse()
-                    .expect("numeric seq")
-            })
-            .collect();
-        let sorted = {
-            let mut s = seqs.clone();
-            s.sort_unstable();
-            s
-        };
-        assert_eq!(seqs, sorted, "operation identities increase in queue order");
-        seqs.dedup();
-        assert_eq!(seqs.len(), 3, "no loss, no duplication");
         assert_eq!(
             queued
                 .iter()
@@ -6928,6 +7182,17 @@ mod trailing_join_tests {
             ],
             "mixed-source FIFO preserves submission order behind the held drain"
         );
+        let latest_op = queued[1].operation_id.clone().expect("operation rides");
+        let seq_of = |op: &str| {
+            op.strip_prefix("op-")
+                .expect("op-<seq> identity")
+                .parse::<u64>()
+                .expect("numeric seq")
+        };
+        assert!(
+            seq_of(&held_op) < seq_of(&latest_op),
+            "operation identities increase in admission order"
+        );
         // Still busy: no second pop until the held drain releases.
         assert!(
             handle.claim_select_for_drain().is_none(),
@@ -6935,26 +7200,54 @@ mod trailing_join_tests {
         );
         assert_eq!(
             held.operation_id.as_deref(),
-            Some(ops[0].as_str()),
+            Some(held_op.as_str()),
             "held first claim preserved while the burst arrived"
         );
-        // Release unlocks the oldest pending order with no replay.
         handle.release_select_after_drain();
         assert!(
             !lock_shared(&shared).select_busy,
             "release clears the in-progress drain"
         );
-        let second = handle.claim_select_for_drain().expect("second drains");
-        assert_eq!(second.operation_id.as_deref(), Some(ops[1].as_str()));
-        handle.release_select_after_drain();
-        let third = handle.claim_select_for_drain().expect("third drains");
-        assert_eq!(third.operation_id.as_deref(), Some(ops[2].as_str()));
-        handle.release_select_after_drain();
-        assert!(handle.claim_select_for_drain().is_none(), "nothing replays");
+        // The inflight send barriers the select...
         assert!(
-            lock_shared(&shared).select_pending.is_empty(),
-            "queue fully drained"
+            handle.claim_select_for_drain().is_none(),
+            "inflight send blocks new standalone effects"
         );
+        // ...through its terminal receipt until incorporation ack.
+        handle.report_send_outcome(
+            &held_op,
+            held.select_target_output.as_deref(),
+            tiler_core::world_report::FrameSetter::Accepted,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            handle.claim_select_for_drain().is_none(),
+            "terminal-unincorporated send still barriers"
+        );
+        lock_shared(&shared)
+            .select_actuator
+            .acknowledge_send(&held_op);
+        // Barrier released, but neither burst select holds a coherent
+        // grant in this topology (their View rows ride held behind the
+        // send transfer): the claims HOLD awaiting the next truthful
+        // projection — never actuated stale, never dropped, never
+        // refused. (Barrier-release drainage under a live grant is
+        // covered in select_feedback's barrier test.)
+        assert!(
+            handle.claim_select_for_drain().is_none(),
+            "no coherent grant: claims hold, nothing actuates stale"
+        );
+        assert_eq!(
+            lock_shared(&shared).select_pending.len(),
+            2,
+            "held claims retained intact awaiting truth"
+        );
+        assert!(handle.claim_select_for_drain().is_none(), "nothing replays");
     }
 
     #[test]
@@ -15544,6 +15837,7 @@ mod trailing_join_tests {
                 ),
                 "drain-verified after read rides the native post key"
             );
+            let carried_attempt = report.view_attempts[0].clone();
             let reply = match tiler_protocol::world_admission::handle_report_checked(
                 session.engine_mut(),
                 &report,
@@ -15558,6 +15852,13 @@ mod trailing_join_tests {
                 session.engine_mut().retained_transfers().is_empty(),
                 "native echo supersedes the retained view on the combined report"
             );
+            // Production consume acks the carried receipt here (the
+            // durable lane clones until then); drive the same ack the
+            // harness's direct admission bypasses.
+            assert!(session.release_view_receipt(&carried_attempt));
+            lock_shared(&shared)
+                .select_actuator
+                .acknowledge_select(&carried_attempt);
             assert_eq!(
                 reply
                     .outputs
@@ -15828,6 +16129,473 @@ mod trailing_join_tests {
             );
             let _ = reply;
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn burst_trace_joins_real_core_acks_to_guarded_posts_and_verified_current() {
+        use crate::stage_timing::{ActionSpan, enter, now_us};
+        use tiler_core::world_report::ViewAttempt;
+
+        let native = ctx();
+        let shared = test_shared(Arc::clone(&native));
+        let clock = Arc::clone(&lock_shared(&shared).clock);
+        let mut session = WorldSession::new(true, FocusRoute::Slps, clock, &[]);
+        let mut retained = RetainedCore::default();
+        let inbox = Arc::new(Inbox::new(1));
+        let focus = Arc::new(Mutex::new(Vec::new()));
+        let handle = release_handle(&shared, &inbox, &focus);
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus,
+            &native,
+        );
+        let output = output();
+        let press = |session: &mut WorldSession, retained: &mut RetainedCore, id, index| {
+            let _span = enter(ActionSpan {
+                id,
+                action: "select",
+                t0_us: now_us(),
+            });
+            handle_select_action_with(
+                session,
+                retained,
+                &shared,
+                &inbox,
+                &focus,
+                8,
+                ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index }),
+                true,
+            );
+        };
+        let mut issued = Vec::new();
+        let trace = crate::mc_presentation_trace::capture_timing(|| {
+            press(&mut session, &mut retained, 101, 2);
+            let first = handle
+                .claim_select_for_drain()
+                .expect("first retained grant");
+            let permit = handle
+                .select_issue_permit(&first)
+                .expect("first issue permit");
+            let first_op = first.operation_id.unwrap();
+            crate::dock_swipe_select_tests::classic_trace_leg(&first_op, &output.0, permit, 1, 277);
+            handle.release_select_after_drain();
+            issued.push(first_op.clone());
+            // The owner verified the native move, but core has yet to
+            // incorporate the issued attempt and its covering publication.
+            // Both intervening presses execute logically behind this fence.
+            for (id, index) in [(102, 1), (103, 2), (104, 1)] {
+                press(&mut session, &mut retained, id, index);
+                assert!(
+                    handle.claim_select_for_drain().is_none(),
+                    "no overlapping select"
+                );
+            }
+            let source = SelectPhysical::Desktop(1).to_view(&output);
+            let target = SelectPhysical::Desktop(277).to_view(&output);
+            handle.stage_terminal_view_attempt(ViewAttempt {
+                operation_id: first_op,
+                target_output: output.clone(),
+                target_workspace: first.select_target_workspace.unwrap(),
+                disposition: FrameSetter::Accepted,
+                pre: Some(source.clone()),
+                post: Some(target),
+                baseline: Some(source),
+                attempt_ms: 0,
+                post_member: None,
+            });
+            let moved = Arc::new(NativeContext {
+                revision: 10,
+                domains: vec![domain(1, false), domain(277, true)],
+                skipped: Vec::new(),
+                detached_spaces: BTreeMap::new(),
+            });
+            {
+                let mut guard = lock_shared(&shared);
+                guard.topology_revision = moved.revision;
+                guard.native_context = Some(Arc::clone(&moved));
+            }
+            let publication = handle
+                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                .unwrap();
+            let reconcile = inbox.recv(&AtomicBool::new(false)).unwrap();
+            assert!(matches!(reconcile, EngineJob::CreationReceiptReconcile));
+            process_job(
+                reconcile,
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus,
+                8,
+            );
+            assert_eq!(session.seal_capture_pins().1, Some(publication));
+            let last = handle
+                .claim_select_for_drain()
+                .expect("latest retained grant");
+            let permit = handle
+                .select_issue_permit(&last)
+                .expect("last issue permit");
+            let last_op = last.operation_id.unwrap();
+            crate::dock_swipe_select_tests::classic_trace_leg(&last_op, &output.0, permit, 277, 1);
+            handle.release_select_after_drain();
+            issued.push(last_op);
+        });
+
+        let mut acks = BTreeMap::new();
+        let mut stages = BTreeMap::new();
+        let mut stale = 0;
+        let mut wasted = 0;
+        for line in trace.lines() {
+            let fields: std::collections::HashMap<_, _> = line
+                .split_whitespace()
+                .filter_map(|word| word.split_once('='))
+                .collect();
+            let operation = fields["op"];
+            let stamp = fields["us"].parse::<u64>().unwrap();
+            let event = fields["event"];
+            if event == "core-select-ack" {
+                let input = fields["input_us"].parse::<u64>().unwrap();
+                assert!(stamp.checked_sub(input).is_some(), "input-to-core join");
+                assert!(acks.insert(operation, stamp).is_none());
+            } else if fields.get("out") == Some(&output.0.as_str()) {
+                match event {
+                    "issue" | "arrival-verified" => {
+                        assert!(stages.insert((operation, event), stamp).is_none())
+                    }
+                    "stale-refusal" => stale += 1,
+                    "post" if !issued.iter().any(|expected| expected == operation) => wasted += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(acks.len(), 4);
+        assert_eq!(stages.len(), 4);
+        for operation in &issued {
+            let issue = stages[&(operation.as_str(), "issue")];
+            let arrival = stages[&(operation.as_str(), "arrival-verified")];
+            assert!(
+                issue.checked_sub(acks[operation.as_str()]).is_some(),
+                "core-to-issue join"
+            );
+            assert!(
+                arrival.checked_sub(issue).is_some(),
+                "issue-to-verified join"
+            );
+        }
+        assert!(
+            stages[&(issued[1].as_str(), "issue")]
+                .checked_sub(stages[&(issued[0].as_str(), "arrival-verified")])
+                .is_some(),
+            "verified-to-next-issue join"
+        );
+        assert_eq!((stale, wasted), (0, 0));
+    }
+
+    #[test]
+    fn report_seal_fences_a_prepared_owner_until_coherent_projection() {
+        let native = ctx();
+        let (mut session, mut retained, shared, inbox, focus) =
+            harness(Arc::clone(&native), retained_send_subject());
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus,
+            &native,
+        );
+        handle_select_action_with(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus,
+            8,
+            ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
+            true,
+        );
+        let handle = release_handle(&shared, &inbox, &focus);
+        let claim = handle.claim_select_for_drain().expect("published grant");
+        let permit = handle.select_issue_permit(&claim).expect("prepared grant");
+        let attempted = Arc::new(AtomicBool::new(false));
+        *lock_shared(&shared).post_accept_hook.lock().unwrap() = Some(Arc::new({
+            let permit = permit.clone();
+            let attempted = Arc::clone(&attempted);
+            move || {
+                assert!(
+                    !permit.mark_issued(),
+                    "first effect cannot cross the report seal"
+                );
+                attempted.store(true, Ordering::Relaxed);
+            }
+        }));
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus,
+            &native,
+        );
+        assert!(attempted.load(Ordering::Relaxed));
+        assert!(
+            permit.mark_issued(),
+            "coherent projection reauthorizes the unchanged grant"
+        );
+    }
+
+    #[test]
+    fn terminal_receipts_survive_a_full_inbox_and_a_rejected_carrier() {
+        for send in [None, Some(true), Some(false)] {
+            let native = ctx();
+            let shared = test_shared(Arc::clone(&native));
+            let clock = Arc::clone(&lock_shared(&shared).clock);
+            let mut session = WorldSession::new(true, FocusRoute::Slps, clock, &[]);
+            let mut retained = retained_send_subject();
+            let focus = Arc::new(Mutex::new(Vec::new()));
+            let inbox = Arc::new(Inbox::new(1));
+            bootstrap_observation(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus,
+                &native,
+            );
+            let handle = release_handle(&shared, &inbox, &focus);
+            if send.is_some() {
+                handle_send_action_with(
+                    &mut session,
+                    &mut retained,
+                    &shared,
+                    &inbox,
+                    &focus,
+                    8,
+                    ClaimedSelect::tap(InputSemanticAction::WorkspaceSend {
+                        index: 2,
+                        follow: true,
+                    }),
+                    true,
+                );
+            } else {
+                handle_select_action_with(
+                    &mut session,
+                    &mut retained,
+                    &shared,
+                    &inbox,
+                    &focus,
+                    8,
+                    ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
+                    true,
+                );
+            }
+            let claim = handle
+                .claim_select_for_drain()
+                .expect("core published the claim");
+            let op = claim.operation_id.as_deref().unwrap();
+            let permit = if send.is_none() {
+                let permit = handle.select_issue_permit(&claim).expect("select grant");
+                assert!(permit.mark_issued(), "owner won the first-effect mark");
+                Some(permit)
+            } else {
+                None
+            };
+            handle.release_select_after_drain();
+            assert!(inbox.try_send_data(EngineJob::Observation {
+                pid: 9,
+                generation: 1,
+                seq: 1,
+                windows: Vec::new(),
+                focused_wid: None,
+            }));
+            let source = SelectPhysical::Desktop(1).to_view(&output());
+            match send {
+                None => {
+                    assert!(permit.unwrap().was_issued());
+                    handle.stage_terminal_view_attempt(tiler_core::world_report::ViewAttempt {
+                        operation_id: op.to_owned(),
+                        target_output: output(),
+                        target_workspace: claim.select_target_workspace.clone().unwrap(),
+                        disposition: FrameSetter::Refused,
+                        pre: Some(source.clone()),
+                        post: Some(source.clone()),
+                        baseline: Some(source),
+                        attempt_ms: 0,
+                        post_member: None,
+                    });
+                }
+                Some(true) => handle.report_send_outcome(
+                    op,
+                    Some(output().0.as_str()),
+                    FrameSetter::Refused,
+                    Some(1),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Some(false) => {
+                    use crate::workspace_send_effect::{
+                        ManagedSendTarget, OwnerRefusalObservation, PreCallDisplayRefusal,
+                        SendEffectOutcome,
+                    };
+                    let target = ManagedSendTarget::bind(
+                        4242,
+                        7,
+                        7,
+                        claim.send_source.clone().unwrap(),
+                        277,
+                        9,
+                        op,
+                    )
+                    .unwrap();
+                    let observation = OwnerRefusalObservation {
+                        window: target.window().to_owned(),
+                        app_generation: 7,
+                        space: 1,
+                        output: output(),
+                    };
+                    let refusal =
+                        PreCallDisplayRefusal::from_observation(Some(observation), &target);
+                    assert!(matches!(refusal, PreCallDisplayRefusal::Observed(_)));
+                    handle.report_send_settle(&crate::workspace_send::SendSettle {
+                        target,
+                        display: "display-a".to_owned(),
+                        from: 1,
+                        follow: true,
+                        outcome: SendEffectOutcome::RefusedProven,
+                        setter: FrameSetter::Refused,
+                        display_refusal: Some(refusal),
+                        follow_view_operation: None,
+                        trailing: None,
+                        pre_member: None,
+                        post_member: None,
+                        pre_view: None,
+                        post_view: None,
+                        baseline: None,
+                    });
+                }
+            }
+            assert_eq!(
+                lock_shared(&shared).diagnostics.data_dropped_full,
+                u64::from(send.is_some())
+            );
+            assert!(
+                handle.has_actuator_reconciliation_pending(),
+                "terminal survived ingress"
+            );
+
+            let mut carrier = |reject: bool| {
+                handle
+                    .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                    .unwrap();
+                let stop = AtomicBool::new(false);
+                if reject {
+                    assert!(matches!(
+                        inbox.recv(&stop),
+                        Some(EngineJob::Observation { .. })
+                    ));
+                    let clock = Arc::clone(&lock_shared(&shared).clock);
+                    *lock_shared(&shared).post_accept_hook.lock().unwrap() =
+                        Some(Arc::new(move || {
+                            clock.invalidate();
+                        }));
+                } else {
+                    lock_shared(&shared).post_accept_hook.lock().unwrap().take();
+                }
+                assert!(matches!(
+                    inbox.state.lock().unwrap().queue.front(),
+                    Some(EngineJob::CreationReceiptReconcile)
+                ));
+                let job = inbox.recv(&stop).unwrap();
+                process_job(job, &mut session, &mut retained, &shared, &inbox, &focus, 8);
+                assert_eq!(
+                    handle.has_actuator_reconciliation_pending(),
+                    reject,
+                    "send={send:?}, incorporation={:?}, replies={:?}",
+                    session.last_incorporation,
+                    lock_shared(&shared).diagnostics.core_replies,
+                );
+            };
+            carrier(true);
+            carrier(false);
+            assert!(
+                session
+                    .engine_mut()
+                    .retained_transfers()
+                    .iter()
+                    .all(|row| row.operation_id != op)
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_native_read_reconciles_unknown_send_without_an_input_or_app_report() {
+        let native = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&native), retained_send_subject());
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &native,
+        );
+        let handle = release_handle(&shared, &inbox, &focus_queue);
+        let early = crate::runtime_types::next_causal_stamp();
+        assert!(handle.refresh_publication_read(early).is_none());
+        lock_shared(&shared)
+            .select_actuator
+            .send_unknown("op-unknown");
+        // The first read began before the settle and cannot release the
+        // no-row barrier, even though delivery is late.
+        for (started, remains_pending) in [
+            (early, true),
+            (crate::runtime_types::next_causal_stamp(), false),
+        ] {
+            let clock = lock_shared(&shared).clock.get();
+            let publication = handle
+                .refresh_publication_read(started)
+                .expect("owed reread publishes");
+            assert_eq!(publication.begun, started);
+            {
+                let guard = lock_shared(&shared);
+                assert_eq!(guard.clock.get(), clock);
+                assert!(Arc::ptr_eq(guard.native_context.as_ref().unwrap(), &native));
+            }
+            assert_eq!(
+                inbox.state.lock().unwrap().queue.len(),
+                1,
+                "reread schedules commandless reconciliation"
+            );
+            let job = inbox.recv(&AtomicBool::new(false)).unwrap();
+            assert!(matches!(job, EngineJob::CreationReceiptReconcile));
+            process_job(
+                job,
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            assert_eq!(
+                handle.has_actuator_reconciliation_pending(),
+                remains_pending
+            );
+        }
+        assert!(
+            handle
+                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                .is_none(),
+            "recovery disarms after the covering report incorporates"
+        );
     }
 
     /// A creation reconcile that lands after topology
@@ -16103,6 +16871,7 @@ mod drag_gesture_handoff_tests {
             select_pending: VecDeque::new(),
             select_busy: false,
             select_claim_pending: false,
+            select_actuator: Default::default(),
             selection_focus_pending: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
