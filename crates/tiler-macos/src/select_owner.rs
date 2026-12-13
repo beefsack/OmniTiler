@@ -772,7 +772,22 @@ impl SelectThread {
     /// Spawn the dedicated selection owner running the production executor.
     #[must_use]
     pub fn spawn() -> Self {
+        #[cfg(target_os = "macos")]
+        return Self::spawn_with_main(None);
+        #[cfg(not(target_os = "macos"))]
         Self::spawn_with(Box::new(execute_select_job))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_with_main(main: Option<crate::select_main_request::SelectMainRequestChannel>) -> Self {
+        Self::spawn_with(Box::new(move |job, state| {
+            crate::select_main_context::during_job(
+                main.clone(),
+                Arc::clone(&job.latch),
+                Arc::clone(&job.cancel),
+                || execute_select_job(job, state),
+            )
+        }))
     }
 
     /// Nonblocking submit through the serialized lane: refuses busy while a
@@ -890,6 +905,8 @@ pub struct SelectController {
     /// until the tile controller installs the real wake; the sticky settle
     /// flag stays the truth either way.
     main_wake: Option<crate::ffi::MainWakeSignal>,
+    #[cfg(target_os = "macos")]
+    main_requests: Option<crate::select_main_request::SelectMainRequestChannel>,
     /// Development-only fixture-owned Space gate, stored at the adapter
     /// controller constructor boundary (never core): carried into each
     /// submitted job and enforced on the reply-resolved SID at execution.
@@ -983,6 +1000,15 @@ impl SelectController {
         self.main_wake = Some(wake);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_main_requests(
+        &mut self,
+        channel: crate::select_main_request::SelectMainRequestChannel,
+    ) {
+        debug_assert!(self.thread.is_none(), "install before the first submit");
+        self.main_requests = Some(channel);
+    }
+
     /// Whether a select is inflight (submitted, completion unpolled).
     #[must_use]
     pub fn is_busy(&self) -> bool {
@@ -1000,7 +1026,11 @@ impl SelectController {
             );
         }
         if self.thread.is_none() {
-            self.thread = Some(SelectThread::spawn());
+            #[cfg(target_os = "macos")]
+            let thread = SelectThread::spawn_with_main(self.main_requests.clone());
+            #[cfg(not(target_os = "macos"))]
+            let thread = SelectThread::spawn();
+            self.thread = Some(thread);
         }
         if let (Some(thread), Some(wake)) = (self.thread.as_ref(), self.main_wake.as_ref()) {
             thread.set_wake(wake.clone());

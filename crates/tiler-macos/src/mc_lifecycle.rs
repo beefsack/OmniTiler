@@ -377,7 +377,7 @@ pub(crate) mod live {
     /// Live Dock PID: exactly one `com.apple.dock` entry (never guessed).
     pub fn dock_pid() -> Result<i32, McError> {
         let mut found = Vec::new();
-        for (pid, bundle) in crate::ffi::running_apps() {
+        for (pid, bundle) in crate::select_main_context::running_apps().map_err(McError::Blocked)? {
             if bundle == DOCK_BUNDLE_ID {
                 found.push(pid);
             }
@@ -401,7 +401,7 @@ pub(crate) mod live {
     /// as ownership failures instead of falling through.
     fn exact_surface_pid(surface: McSurface) -> Result<Option<i32>, McError> {
         let mut found = Vec::new();
-        for (pid, bundle) in crate::ffi::running_apps() {
+        for (pid, bundle) in crate::select_main_context::running_apps().map_err(McError::Blocked)? {
             if bundle == surface.bundle_id() {
                 found.push(pid);
             }
@@ -568,7 +568,9 @@ pub(crate) mod live {
         surface: McSurface,
         pid: i32,
     ) -> Result<Option<crate::ffi::AxElement>, McError> {
-        let bundle = crate::ffi::bundle_id_for_pid(pid).unwrap_or_default();
+        let bundle = crate::select_main_context::bundle_id_for_pid(pid)
+            .map_err(McError::Blocked)?
+            .unwrap_or_default();
         super::require_mc_surface_bundle(surface, &bundle)?;
         ax_application_element(surface, pid)
     }
@@ -872,7 +874,11 @@ pub(crate) mod live {
 
     /// Shared bounded poll: first `Some` wins; `None` at the deadline.
     fn poll_until_ms<T>(timeout_ms: u64, slice_ms: u64, f: impl FnMut() -> Option<T>) -> Option<T> {
-        super::poll_until_ms_cancelled(timeout_ms, slice_ms, None, f)
+        use std::time::{Duration, Instant};
+        crate::select_main_context::until(
+            Instant::now() + Duration::from_millis(timeout_ms),
+            || super::poll_until_ms_cancelled(timeout_ms, slice_ms, None, f),
+        )
     }
 
     /// Bounded poll for presence to equal `want`. Mid-transition read
@@ -1036,14 +1042,14 @@ pub(crate) mod live {
             McError::Blocked(format!("Mission Control open refused: {e}; no toggle"))
         })?;
         crate::mc_presentation_trace::launch_attempt("open");
-        let sent = crate::ffi::mc_launch_toggle();
+        let sent = crate::select_main_context::launch_toggle()?;
         crate::mc_presentation_trace::launch_result("open", sent);
         if !sent {
             return Err(McError::System(
                 "Mission Control launch not sent (NSWorkspace refused)".to_owned(),
             ));
         }
-        poll_group(true)?;
+        crate::select_main_context::cleanup(|| poll_group(true))?;
         Ok(true)
     }
 
@@ -1074,20 +1080,22 @@ pub(crate) mod live {
         })?;
         let launched = std::time::Instant::now();
         crate::mc_presentation_trace::launch_attempt("open");
-        let sent = crate::ffi::mc_launch_toggle();
+        let sent = crate::select_main_context::launch_toggle()?;
         crate::mc_presentation_trace::launch_result("open", sent);
         if !sent {
             return Err(McError::System(
                 "Mission Control launch not sent (NSWorkspace refused)".to_owned(),
             ));
         }
-        super::await_open_until_ax(
-            MC_ACTION_TIMEOUT_MS,
-            super::MC_OPEN_SAMPLE_MS,
-            || u64::try_from(launched.elapsed().as_millis()).unwrap_or(u64::MAX),
-            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
-            || (mc_group_present(), mc_windowmanager_presentation_present()),
-        )?;
+        crate::select_main_context::cleanup(|| {
+            super::await_open_until_ax(
+                MC_ACTION_TIMEOUT_MS,
+                super::MC_OPEN_SAMPLE_MS,
+                || u64::try_from(launched.elapsed().as_millis()).unwrap_or(u64::MAX),
+                |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+                || (mc_group_present(), mc_windowmanager_presentation_present()),
+            )
+        })?;
         Ok(true)
     }
 
@@ -1112,10 +1120,14 @@ pub(crate) mod live {
     /// already-absent surface with a lingering transform is waited out, not
     /// toggled. Returns `true` when this call sent the close.
     pub fn mc_close() -> Result<bool, McError> {
+        crate::select_main_context::cleanup(mc_close_inner)
+    }
+
+    fn mc_close_inner() -> Result<bool, McError> {
         if mc_group_present()? {
             action_gates()?;
             crate::mc_presentation_trace::launch_attempt("close");
-            let sent = crate::ffi::mc_launch_toggle();
+            let sent = crate::select_main_context::launch_toggle()?;
             crate::mc_presentation_trace::launch_result("close", sent);
             if !sent {
                 return Err(McError::System(
@@ -1154,7 +1166,7 @@ pub(crate) mod live {
         let deadline = Instant::now() + Duration::from_millis(MC_GROUP_POLL_MS);
         loop {
             budget.ensure_not_cancelled("Mission Control readiness wait")?;
-            let result = read();
+            let result = crate::select_main_context::until(deadline, &mut read);
             let remaining = deadline.saturating_duration_since(Instant::now());
             match result {
                 Ok(child) if !remaining.is_zero() => return Ok(child),
@@ -1311,7 +1323,7 @@ pub(crate) mod live {
         mut outcome: super::PressOutcome,
         dismissal: super::McDismissal,
     ) -> super::PressOutcome {
-        match close_after_press(dismissal) {
+        match crate::select_main_context::cleanup(|| close_after_press(dismissal)) {
             Ok(()) => {
                 outcome.mc_open = false;
                 outcome.close_error = None;
@@ -1320,7 +1332,8 @@ pub(crate) mod live {
                 // Re-read once: the surface may have settled while the
                 // bounded attempt was failing. A verified close here is the
                 // terminal retry's own read, recorded without a new read.
-                let closed = mc_closed_verified().unwrap_or(false);
+                let closed =
+                    crate::select_main_context::cleanup(mc_closed_verified).unwrap_or(false);
                 outcome.mc_open = !closed;
                 outcome.close_error = outcome.mc_open.then(|| e.to_string());
                 if closed {

@@ -6810,8 +6810,14 @@ mod macos {
     /// (never a guess). Production evidence; the raw system-wide read stays
     /// available separately for diagnosis only.
     pub fn ax_selected_focus_evidence() -> Result<super::PreimageEvidence, String> {
+        ax_selected_focus_evidence_with(frontmost_app)
+    }
+
+    pub(crate) fn ax_selected_focus_evidence_with(
+        mut frontmost: impl FnMut() -> Option<(i32, String)>,
+    ) -> Result<super::PreimageEvidence, String> {
         let (ws_before, ws_bundle) =
-            frontmost_app().ok_or_else(|| "workspace frontmost unreadable".to_owned())?;
+            frontmost().ok_or_else(|| "workspace frontmost unreadable".to_owned())?;
         if ws_before <= 1 {
             return Err(format!(
                 "workspace frontmost pid {ws_before} is reserved; refusing"
@@ -6843,7 +6849,7 @@ mod macos {
                 && read.main_status == "kAXErrorNoValue"
                 && read.selected_source == "none"
             {
-                let (ws_after, _) = frontmost_app().ok_or_else(|| {
+                let (ws_after, _) = frontmost().ok_or_else(|| {
                     "workspace frontmost unreadable after window legs; refusing".to_owned()
                 })?;
                 if ws_after != ws_before {
@@ -6889,7 +6895,7 @@ mod macos {
         }
         // Foreground revalidation AFTER the window legs: a move mid-read
         // refuses instead of joining a stale window to a new frontmost.
-        let (ws_after, _) = frontmost_app().ok_or_else(|| {
+        let (ws_after, _) = frontmost().ok_or_else(|| {
             "workspace frontmost unreadable after window legs; refusing".to_owned()
         })?;
         if ws_after != ws_before {
@@ -12765,7 +12771,7 @@ pub(crate) use macos::{
 };
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::ax_exact_focused_window_title;
+pub(crate) use macos::{ax_exact_focused_window_title, ax_selected_focus_evidence_with};
 
 #[cfg(target_os = "macos")]
 pub use macos::{

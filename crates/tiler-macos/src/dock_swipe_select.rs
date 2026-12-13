@@ -152,20 +152,23 @@ pub trait GateReads: Send {
     fn read_gates(&mut self) -> SelectGates;
 }
 
-/// Production gates: session lock plus Secure Input plus loginwindow
-/// foreground, read fresh on the owner thread. Any-thread C calls plus
-/// the reviewed model-object frontmost read (never AppKit layout).
+/// Production gates: session lock plus Secure Input read on the owner;
+/// the tile select lane asks main for a fresh loginwindow foreground read.
 pub struct LiveGateReads;
 
 impl GateReads for LiveGateReads {
     fn read_gates(&mut self) -> SelectGates {
+        #[cfg(target_os = "macos")]
+        let frontmost = crate::select_main_context::frontmost_app;
+        #[cfg(not(target_os = "macos"))]
+        let frontmost = crate::ffi::frontmost_app;
         SelectGates {
             session_unlocked: matches!(
                 crate::ffi::session_state().lock,
                 crate::ffi::SessionLock::Unlocked
             ),
             secure_active: matches!(crate::ffi::secure_input_known(), Some(true)),
-            lock_screen: crate::ffi::frontmost_app()
+            lock_screen: frontmost()
                 .map(|(_, bundle)| crate::focus::is_loginwindow_bundle(&bundle))
                 .unwrap_or(true),
         }
@@ -233,8 +236,12 @@ impl McExitGate for LiveMcExitGate {
         let pid = crate::mc_lifecycle::live::dock_pid().map_err(|e| {
             DispatchError::refused(format!("exit watch refused: Dock PID unprovable ({e})"))
         })?;
-        let bundle = crate::ffi::bundle_id_for_pid(pid).unwrap_or_default();
-        crate::mc_probe::require_dock_bundle(&bundle)
+        #[cfg(target_os = "macos")]
+        let bundle = crate::select_main_context::bundle_id_for_pid(pid)
+            .map_err(|e| DispatchError::refused(format!("exit watch refused: {e}")))?;
+        #[cfg(not(target_os = "macos"))]
+        let bundle = crate::ffi::bundle_id_for_pid(pid);
+        crate::mc_probe::require_dock_bundle(&bundle.unwrap_or_default())
             .map_err(|e| DispatchError::refused(format!("exit watch refused: {e}")))?;
         // Fresh latch per arm: the generation below is the exact retain
         // point — an exit delivered any time after registration advances

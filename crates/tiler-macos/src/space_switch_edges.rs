@@ -500,7 +500,7 @@ pub(crate) fn post_gesture_pairs(sign: f64, pairs: usize) -> GesturePairsOutcome
     // the remaining pre-post refusal — no swipe under the lock screen).
     // Sequential read-then-post race accepted: a transition mid-dispatch
     // still settles unproven without replay at the settlement layer.
-    if crate::ffi::frontmost_app()
+    if crate::select_main_context::frontmost_app()
         .map(|(_, bundle)| crate::focus::is_loginwindow_bundle(&bundle))
         .unwrap_or(true)
     {

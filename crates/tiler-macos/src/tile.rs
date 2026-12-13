@@ -3484,6 +3484,9 @@ mod native {
         // Order never loses a poke (flag-set then signal; the main loop
         // takes flags before its first park).
         select_controller.set_wake(wake_signal.clone());
+        let select_main =
+            crate::select_main_request::SelectMainRequestChannel::new(wake_signal.clone());
+        select_controller.set_main_requests(select_main.clone());
         send_controller.set_wake(wake_signal.clone());
         // Bounded pointer/hover observer (`phase1-cursor`): the only thread
         // that performs AX hit tests on a cadence (the main thread stays
@@ -3666,6 +3669,29 @@ mod native {
             let host_turn = controller_state.take_host_gate();
             if host_turn && let Some(tap_session) = &tap_session {
                 tap_session.publish(controller_state.session_hint());
+            }
+            // The selection owner publishes before signaling the host
+            // wake. Consume at most one request before normal cadence or
+            // idle park, even when no tiling work is due. A host hold
+            // suppresses pending requests instead of servicing them later.
+            if select_main.has_pending() {
+                let allowed = deadline.is_none_or(|d| Instant::now() < d)
+                    && matches!(
+                        crate::controller_notifications::session_admission(
+                            crate::ffi::session_state().lock,
+                            controller_state.session_hint(),
+                        ),
+                        crate::ffi::SessionLock::Unlocked
+                    )
+                    && crate::ffi::secure_input_known() != Some(true)
+                    && crate::ffi::frontmost_app()
+                        .is_some_and(|(_, bundle)| !crate::focus::is_loginwindow_bundle(&bundle));
+                if allowed {
+                    let _ =
+                        select_main.service(|kind| crate::select_main_context::dispatch(mtm, kind));
+                } else {
+                    select_main.pause();
+                }
             }
             // Keyboard-layout change: the observer marked sticky state
             // before signalling this wake (generation already snapshotted
@@ -3904,10 +3930,12 @@ mod native {
                     discovery_pending = true;
                     // Gate-held: wait event-driven (a display/claim/settle
                     // poke returns early; the backstop rechecks the gate).
+                    select_main.pause();
                     park_held(&main_wake, seen);
                     continue;
                 }
                 crate::ffi::SessionLock::Unknown => {
+                    select_main.pause();
                     park_held(&main_wake, seen);
                     continue;
                 }
@@ -3946,10 +3974,12 @@ mod native {
                     discovery_pending = true;
                     // Gate-held: wait event-driven (same backstop shape as
                     // the lock gate above).
+                    select_main.pause();
                     park_held(&main_wake, seen);
                     continue;
                 }
                 None => {
+                    select_main.pause();
                     park_held(&main_wake, seen);
                     continue;
                 }
@@ -3963,6 +3993,9 @@ mod native {
                 select_controller.cancel();
                 // Same for indicator clicks queued under capture.
                 indicator.discard_clicks();
+                select_main.pause();
+            } else {
+                select_main.resume();
             }
 
             // Keep the live topology poll and the display-input lane
@@ -4914,6 +4947,8 @@ mod native {
                 );
             }
         }
+
+        select_main.pause();
 
         // Worker readiness at teardown (main thread never waited on it).
         let mut workers_ready = 0u64;

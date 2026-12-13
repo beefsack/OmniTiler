@@ -73,8 +73,12 @@ pub(crate) fn mc_fallback_allowed(
 /// read, or a windowless app), and `expected` must name exactly that
 /// app/window when the caller owns the target. Returns `(pid, wid)`.
 fn live_focused_window(expected: Option<(i32, u32)>) -> Result<(i32, u32), String> {
-    let evidence = crate::ffi::ax_selected_focus_evidence()
-        .map_err(|e| format!("focused window unproven ({e})"))?;
+    #[cfg(target_os = "macos")]
+    let read =
+        crate::ffi::ax_selected_focus_evidence_with(crate::select_main_context::frontmost_app);
+    #[cfg(not(target_os = "macos"))]
+    let read = crate::ffi::ax_selected_focus_evidence();
+    let evidence = read.map_err(|e| format!("focused window unproven ({e})"))?;
     if evidence.route != PreimageRoute::SlpsFrontDirectFocused {
         return Err(format!(
             "focused window route '{}' is not the direct focused leg; refusing",
