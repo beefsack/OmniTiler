@@ -657,6 +657,33 @@ impl Inbox {
             .any(|job| matches!(job, EngineJob::NativeCreation { .. }))
     }
 
+    /// Whether a bare terminal view refusal is still queued behind
+    /// the job the engine is processing. Same Shared-across-scan
+    /// contract as [`Self::has_queued_native_creation`]: the bare-gate
+    /// recompute at a settle combines session pending truth with this
+    /// scan so a publisher-armed newer row queued behind the settle
+    /// keeps the gate armed instead of being clobbered to false.
+    pub(crate) fn has_queued_bare_view_attempt(&self) -> bool {
+        let state = self.state.lock().expect("inbox mutex");
+        state.queue.iter().any(|job| match job {
+            EngineJob::ViewAttempt {
+                setter,
+                pre,
+                post,
+                baseline,
+                post_member,
+                ..
+            } => {
+                *setter == tiler_core::world_report::FrameSetter::Refused
+                    && pre.is_none()
+                    && post.is_none()
+                    && baseline.is_none()
+                    && post_member.is_none()
+            }
+            _ => false,
+        })
+    }
+
     /// Wake every capacity-starved owner after a data dequeue. Called with
     /// no inbox lock held; registrations are consumed (a still-blocked
     /// worker re-registers before its next park).
@@ -697,6 +724,28 @@ impl Inbox {
         debug_assert!(job.is_data());
         let mut state = self.state.lock().expect("inbox mutex");
         if state.closed || state.data_len >= state.data_capacity {
+            return false;
+        }
+        state.data_len += 1;
+        state.queue.push_back(job);
+        self.wake.notify_one();
+        true
+    }
+
+    /// Admit one terminal-evidence data job past data saturation: a
+    /// bare refusal receipt is the sole record of a drained select
+    /// (no paired read follows it), so a full data lane must never
+    /// drop it — the core would hold the flight against a receipt
+    /// that never arrived. Admission keeps FIFO order and data-lane
+    /// accounting (`data_len` still counts the job, so ordinary
+    /// producers stay backpressured until it drains); only a closed
+    /// inbox refuses. Callers are exclusively the bare-refusal
+    /// terminal edges (submit-time refusal, pending-discard refusal);
+    /// ordinary drain evidence keeps [`Self::try_send_data`].
+    pub(crate) fn send_terminal_data(&self, job: EngineJob) -> bool {
+        debug_assert!(job.is_data());
+        let mut state = self.state.lock().expect("inbox mutex");
+        if state.closed {
             return false;
         }
         state.data_len += 1;
@@ -3334,6 +3383,11 @@ pub(crate) fn process_job(
             // against that retained View target exactly like any other
             // view, by the exact `(op,out)` pair. The ring line makes
             // staging observable end to end.
+            let bare_refusal = setter == tiler_core::world_report::FrameSetter::Refused
+                && pre.is_none()
+                && post.is_none()
+                && baseline.is_none()
+                && post_member.is_none();
             session.stage_view_attempt(
                 &operation_id,
                 target_output.as_ref(),
@@ -3343,6 +3397,22 @@ pub(crate) fn process_job(
                 baseline,
                 post_member,
             );
+            if bare_refusal {
+                // Sole-receipt lane: recompute the shared
+                // reconciliation gate from session pending truth plus
+                // any bare row still queued behind this job, under
+                // one Shared lock across the inbox scan (mirrors the
+                // creation hint settle), so a publisher-armed newer
+                // row is never clobbered to false before its staging.
+                // The next same-content topology reread then queues
+                // the covering reconcile even when no owner
+                // observation changes. Ordinary read-carrying rows
+                // never arm it.
+                let mut guard = lock_shared(shared);
+                let owed = session.has_pending_bare_view_receipts()
+                    || inbox.has_queued_bare_view_attempt();
+                guard.select_actuator.set_bare_view_receipt_owed(owed);
+            }
             emit(shared, 0, 0, 0, "feedback", "staged", 1);
             // Drain settlement is the select per-action TOTAL (trace origin
             // to staging, including the lane's fixed waits unsplit).
@@ -3901,6 +3971,10 @@ pub(crate) fn process_job(
                 guard.creation_receipt_pending = session.has_pending_creations()
                     || session.has_deferred_creations()
                     || inbox.has_queued_native_creation();
+                guard.select_actuator.set_bare_view_receipt_owed(
+                    session.has_pending_bare_view_receipts()
+                        || inbox.has_queued_bare_view_attempt(),
+                );
                 return;
             }
             dispatch_report(
@@ -3920,6 +3994,15 @@ pub(crate) fn process_job(
                 0,
                 0,
             );
+            // The seal drained the pending lane it carried: recompute
+            // the bare gate from session truth plus any bare row a
+            // publisher queued behind this reconcile, under one
+            // Shared lock across the inbox scan, so the newer row's
+            // armed gate survives until its own staging and seal.
+            let mut guard = lock_shared(shared);
+            let owed =
+                session.has_pending_bare_view_receipts() || inbox.has_queued_bare_view_attempt();
+            guard.select_actuator.set_bare_view_receipt_owed(owed);
         }
         EngineJob::Barrier(tx) => {
             let _ = tx.send(());
@@ -4610,6 +4693,51 @@ mod tests {
         // Stop admission is independent too.
         let (control_dropped, data_dropped) = inbox.close_and_drain();
         assert_eq!((control_dropped, data_dropped), (0, 0));
+    }
+    #[test]
+    fn inbox_terminal_data_bypasses_saturation_but_keeps_accounting() {
+        // A bare terminal refusal receipt is the sole record of a
+        // drained select: a full data lane admits it authoritatively
+        // (FIFO preserved) while ordinary producers stay
+        // backpressured until it drains.
+        let inbox = Inbox::new(1);
+        let observation = || EngineJob::Observation {
+            pid: 9,
+            generation: 1,
+            seq: 1,
+            windows: Vec::new(),
+            focused_wid: None,
+        };
+        assert!(inbox.try_send_data(observation()));
+        assert!(!inbox.try_send_data(observation()));
+        assert!(inbox.send_terminal_data(EngineJob::ViewAttempt {
+            operation_id: "op-terminal".to_owned(),
+            target_output: Some(tiler_core::directional::OutputId(
+                "macos-display-1".to_owned(),
+            )),
+            setter: tiler_core::world_report::FrameSetter::Refused,
+            pre: None,
+            post: None,
+            baseline: None,
+            post_member: None,
+        }));
+        // Still saturated for ordinary data until the terminal row drains.
+        assert!(!inbox.try_send_data(observation()));
+        let stop = AtomicBool::new(false);
+        assert!(matches!(
+            inbox.recv(&stop),
+            Some(EngineJob::Observation { .. })
+        ));
+        assert!(
+            !inbox.try_send_data(observation()),
+            "terminal row still queued"
+        );
+        assert!(matches!(
+            inbox.recv(&stop),
+            Some(EngineJob::ViewAttempt { operation_id, .. }) if operation_id == "op-terminal"
+        ));
+        // Accounting restored: the freed slot admits ordinary data again.
+        assert!(inbox.try_send_data(observation()));
     }
 
     #[test]
@@ -16595,6 +16723,287 @@ mod trailing_join_tests {
                 .refresh_publication_read(crate::runtime_types::next_causal_stamp())
                 .is_none(),
             "recovery disarms after the covering report incorporates"
+        );
+    }
+    #[test]
+    fn bare_view_receipt_reconciles_on_same_content_reread_without_app_observation() {
+        // Terminal edge, real dispatch path: a bare submit-time refusal
+        // receipt stages in-session with no paired read. No per-app
+        // observation changes afterwards (no owner report at all): the
+        // same-content topology reread alone must arm the shared
+        // reconciliation gate, queue the scope-limited reconcile, and
+        // seal a world reply carrying the row — then disarm.
+        let native = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&native), retained_send_subject());
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &native,
+        );
+        assert_fixture_admitted(&session, &retained);
+        let handle = release_handle(&shared, &inbox, &focus_queue);
+        // Mint the retained View transfer through the real select lane.
+        handle_select_action_with(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
+            true,
+        );
+        let claimed = lock_shared(&shared)
+            .select_pending
+            .pop_front()
+            .expect("away select stores its operation");
+        let op = claimed.operation_id.clone().expect("operation rides");
+        let out = claimed
+            .select_target_output
+            .clone()
+            .map(tiler_core::directional::OutputId);
+        assert!(
+            session
+                .engine_mut()
+                .retained_transfers()
+                .iter()
+                .any(|row| row.operation_id == op),
+            "retained view transfer stands for the bare receipt"
+        );
+        let replies_before: u64 = lock_shared(&shared)
+            .diagnostics
+            .core_replies
+            .values()
+            .copied()
+            .sum();
+        // Gate shut before the bare receipt: unchanged topology
+        // refreshes nothing.
+        assert!(
+            handle
+                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                .is_none(),
+            "no owe, no publication advance"
+        );
+        // The exact submit-fail job shape: Refused, no reads.
+        process_job(
+            EngineJob::ViewAttempt {
+                operation_id: op.clone(),
+                target_output: out,
+                setter: FrameSetter::Refused,
+                pre: None,
+                post: None,
+                baseline: None,
+                post_member: None,
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(
+            session.has_pending_bare_view_receipts(),
+            "bare receipt staged in-session"
+        );
+        assert!(
+            handle.has_actuator_reconciliation_pending(),
+            "shared gate armed for the same-content reread"
+        );
+        // Same-content reread: advances publication and queues the
+        // reconcile without any app observation or unrelated input.
+        let started = crate::runtime_types::next_causal_stamp();
+        let publication = handle
+            .refresh_publication_read(started)
+            .expect("owed reread publishes");
+        assert_eq!(publication.begun, started);
+        assert_eq!(inbox.state.lock().unwrap().queue.len(), 1);
+        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
+        assert!(matches!(job, EngineJob::CreationReceiptReconcile));
+        process_job(
+            job,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(
+            !session.has_pending_bare_view_receipts(),
+            "reconcile sealed the bare row"
+        );
+        assert!(
+            !handle.has_actuator_reconciliation_pending(),
+            "gate disarms after the covering reply"
+        );
+        assert!(
+            session
+                .engine_mut()
+                .retained_transfers()
+                .iter()
+                .all(|row| row.operation_id != op),
+            "covering reply retired the select transfer (observed source published)"
+        );
+        let replies_after: u64 = lock_shared(&shared)
+            .diagnostics
+            .core_replies
+            .values()
+            .copied()
+            .sum();
+        assert!(
+            replies_after > replies_before,
+            "same-content reread produced a world reply"
+        );
+        assert!(
+            handle
+                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                .is_none(),
+            "no second speculative publication"
+        );
+    }
+    #[test]
+    fn bare_gate_survives_reconcile_settle_with_newer_bare_row_queued() {
+        // Queue-overlap ordering (mirrors the creation hint contract):
+        // a publisher arms + enqueues a second bare receipt behind an
+        // in-flight reconcile. The settle recomputes the gate from
+        // session truth PLUS the queued scan under one Shared lock, so
+        // the newer row's owe survives until its own staging — a
+        // session-only recompute would clobber it to false here and
+        // the publisher's one-shot reread would strand row two.
+        let native = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&native), retained_send_subject());
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &native,
+        );
+        assert_fixture_admitted(&session, &retained);
+        let handle = release_handle(&shared, &inbox, &focus_queue);
+        handle_select_action_with(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
+            true,
+        );
+        let claimed = lock_shared(&shared)
+            .select_pending
+            .pop_front()
+            .expect("away select stores its operation");
+        let op = claimed.operation_id.clone().expect("operation rides");
+        let out = claimed
+            .select_target_output
+            .clone()
+            .map(tiler_core::directional::OutputId);
+        // Production admission shape: one Shared lock across
+        // send + bare-gate arm.
+        let admit = |job: EngineJob| {
+            let mut guard = lock_shared(&shared);
+            let sent = inbox.send_terminal_data(job);
+            if sent {
+                guard.select_actuator.set_bare_view_receipt_owed(true);
+            }
+            sent
+        };
+        let bare = |out: Option<tiler_core::directional::OutputId>| EngineJob::ViewAttempt {
+            operation_id: op.clone(),
+            target_output: out,
+            setter: FrameSetter::Refused,
+            pre: None,
+            post: None,
+            baseline: None,
+            post_member: None,
+        };
+        assert!(admit(bare(out.clone())));
+        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
+        process_job(
+            job,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(session.has_pending_bare_view_receipts());
+        assert!(handle.has_actuator_reconciliation_pending());
+        // Same-content reread queues the covering reconcile.
+        assert!(
+            handle
+                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                .is_some()
+        );
+        // Publisher enqueues a newer bare row behind the reconcile.
+        assert!(admit(bare(out)));
+        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
+        assert!(matches!(job, EngineJob::CreationReceiptReconcile));
+        process_job(
+            job,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(
+            !session.has_pending_bare_view_receipts(),
+            "first row sealed by the reconcile"
+        );
+        assert!(
+            handle.has_actuator_reconciliation_pending(),
+            "queued newer bare row keeps the gate armed across the settle"
+        );
+        // The publisher's one-shot reread still sees the owe.
+        assert!(
+            handle
+                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                .is_some(),
+            "no clobbered false for the queued row"
+        );
+        // Drain the newer row and its reconcile: gate disarms and the
+        // transfer stands retired.
+        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
+        process_job(
+            job,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
+        assert!(matches!(job, EngineJob::CreationReceiptReconcile));
+        process_job(
+            job,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(!handle.has_actuator_reconciliation_pending());
+        assert!(
+            session
+                .engine_mut()
+                .retained_transfers()
+                .iter()
+                .all(|row| row.operation_id != op),
+            "select transfer retired"
         );
     }
 

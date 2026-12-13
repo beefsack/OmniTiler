@@ -310,9 +310,13 @@ impl RuntimeHandle {
     }
 
     /// Proven outcome of one main-thread select drain, staged as a raw
-    /// view-attempt row for the next world report (data lane, best-effort:
-    /// a full or closed queue drops counted, and the retained view target
-    /// settles on the next select or observation instead). Call with the
+    /// view-attempt row for the next world report (data lane; a bare
+    /// refusal — `Refused` with no reads — is sole-record terminal
+    /// evidence and rides the authoritative terminal admission past a
+    /// full queue, while read-carrying rows stay best-effort drops
+    /// counted there: a closed queue is the only drop left, and the
+    /// retained view target settles on the next select or observation
+    /// instead). Call with the
     /// `operation_id` of the drained claim, the exact core-owned
     /// `target_output` the plan bound (`None` when no plan bound - the
     /// stage drops without a row and never guesses an output), the drain's
@@ -345,6 +349,14 @@ impl RuntimeHandle {
         lock_shared(&self.shared)
             .select_actuator
             .note_unissued_select_report(operation_id);
+        // Bare refusals (submit-time refusal edge) carry no reads and
+        // no paired observation will re-derive them: admit them past
+        // data saturation so the terminal receipt can never drop.
+        let bare_refusal = setter == FrameSetter::Refused
+            && pre.is_none()
+            && post.is_none()
+            && baseline.is_none()
+            && post_member.is_none();
         let job = EngineJob::ViewAttempt {
             operation_id: operation_id.to_owned(),
             target_output: target_output
@@ -357,7 +369,23 @@ impl RuntimeHandle {
         };
         // Bump before enqueue (see `invalidate_clock` in runtime).
         invalidate_clock(&self.shared);
-        if !self.inbox.try_send_data(job) {
+        let sent = if bare_refusal {
+            // One Shared lock across send + arm (mirrors the creation
+            // admission ordering): a publisher reread racing this
+            // admission either sees the queued row with the gate
+            // armed, or an engine settle recomputing under Shared
+            // (session truth + queued scan) keeps it armed. The bare
+            // staging settle recomputes from the same combined truth.
+            let mut guard = lock_shared(&self.shared);
+            let sent = self.inbox.send_terminal_data(job);
+            if sent {
+                guard.select_actuator.set_bare_view_receipt_owed(true);
+            }
+            sent
+        } else {
+            self.inbox.try_send_data(job)
+        };
+        if !sent {
             lock_shared(&self.shared).diagnostics.data_dropped_full += 1;
         }
     }
@@ -682,11 +710,15 @@ impl RuntimeHandle {
     /// Drop all queued (unclaimed) product selects without dispatching: the
     /// lock/secure/stale-topology paths refuse narrowly instead of running
     /// switches under an unsafe context. Returns whether any were dropped.
-    /// Never touches a drain in progress. Every dropped bound claim stages
-    /// a raw refusal row (best-effort) so the core holds its planner-owned
-    /// target instead of retaining it blindly: each row carries no reads
-    /// (the drain never touched the desktop), so the core latches hold
-    /// without re-actuation rather than settling a verdict.
+    /// Never touches a drain in progress. Every dropped authorized select
+    /// stages a bare refusal row through the authoritative terminal
+    /// admission (a full data lane can never drop the sole receipt) and
+    /// re-arms one owner reread: the row carries no reads (the drain
+    /// never touched the desktop), so the core holds the flight unproven
+    /// — never re-actuated — until the fresh coherent echo corroborates
+    /// the refusal and settles it back to the observed source. Dropped
+    /// sends keep the prior best-effort member admission (select-only
+    /// scope; the send barrier accounting is unchanged).
     pub fn discard_select_pending(&self) -> bool {
         let (dropped, authorized_selects): (VecDeque<ClaimedSelect>, Vec<bool>) = {
             let mut guard = lock_shared(&self.shared);
@@ -725,6 +757,7 @@ impl RuntimeHandle {
         if dropped.is_empty() {
             return false;
         }
+        let mut staged_select_refusal = false;
         for (claim, authorized) in dropped.iter().zip(&authorized_selects) {
             let is_send = matches!(
                 claim.action,
@@ -737,10 +770,7 @@ impl RuntimeHandle {
                 && !operation_id.is_empty()
             {
                 use tiler_core::world_report::FrameSetter;
-                let job = if matches!(
-                    claim.action,
-                    crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
-                ) {
+                let job = if is_send {
                     EngineJob::MemberAttempt {
                         operation_id: operation_id.to_owned(),
                         setter: FrameSetter::Refused,
@@ -748,6 +778,7 @@ impl RuntimeHandle {
                         post_sid: None,
                     }
                 } else {
+                    staged_select_refusal = true;
                     EngineJob::ViewAttempt {
                         operation_id: operation_id.to_owned(),
                         target_output: claim
@@ -763,10 +794,35 @@ impl RuntimeHandle {
                 };
                 // Bump before enqueue (see `invalidate_clock` in runtime).
                 invalidate_clock(&self.shared);
-                if !self.inbox.try_send_data(job) {
+                // Select lane: terminal admission under one Shared
+                // lock across send + bare-gate arm (see
+                // `report_select_attempt`), so the bare receipt seals
+                // on the next same-content reread even with no owner
+                // change and a saturated lane never drops it. Send
+                // lane: prior best-effort admission, ordinary barrier
+                // accounting only (scope stays select-only).
+                let sent = if is_send {
+                    self.inbox.try_send_data(job)
+                } else {
+                    let mut guard = lock_shared(&self.shared);
+                    let sent = self.inbox.send_terminal_data(job);
+                    if sent {
+                        guard.select_actuator.set_bare_view_receipt_owed(true);
+                    }
+                    sent
+                };
+                if !sent {
                     lock_shared(&self.shared).diagnostics.data_dropped_full += 1;
                 }
             }
+        }
+        // Fresh-read path: one coalesced owner reread so the fresh
+        // coherent echo that corroborates a staged bare refusal is
+        // observed promptly instead of waiting out the cadence. The
+        // tile tick pairs this with its one-shot post-terminal early
+        // body; the bump itself never retries native work.
+        if staged_select_refusal {
+            self.request_owner_reread();
         }
         true
     }
@@ -996,6 +1052,43 @@ mod tests {
         );
         assert!(handle.claim_select_for_drain().is_none());
         assert!(!handle.discard_select_pending(), "empty drop stays quiet");
+    }
+    #[test]
+    fn discard_stages_terminal_refusal_past_full_data_lane() {
+        // Terminal edge: the data lane is saturated, so the legacy
+        // best-effort admission would drop the discard's bare refusal
+        // receipt — the sole record of the dropped claim. Authoritative
+        // terminal admission queues it FIFO behind the filler and the
+        // drop stays uncounted.
+        let handle = test_handle();
+        let observation = || EngineJob::Observation {
+            pid: 9,
+            generation: 1,
+            seq: 1,
+            windows: Vec::new(),
+            focused_wid: None,
+        };
+        // test_handle inbox capacity is 16.
+        for _ in 0..16 {
+            assert!(handle.inbox.try_send_data(observation()));
+        }
+        assert!(!handle.inbox.try_send_data(observation()), "lane full");
+        publish(&handle, "op-discard");
+        assert!(handle.discard_select_pending(), "queued claim dropped");
+        assert_eq!(
+            lock_shared(&handle.shared).diagnostics.data_dropped_full,
+            0,
+            "terminal receipt admitted, not dropped"
+        );
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut staged = false;
+        while let Some(job) = handle.inbox.recv(&stop) {
+            if matches!(job, EngineJob::ViewAttempt { .. }) {
+                staged = true;
+                break;
+            }
+        }
+        assert!(staged, "bare refusal receipt queued past saturation");
     }
 
     #[test]

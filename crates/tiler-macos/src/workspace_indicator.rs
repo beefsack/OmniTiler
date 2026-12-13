@@ -6411,6 +6411,188 @@ mod tests {
     }
 
     #[test]
+    fn grouped_pending_groups_recover_independently_after_zero_post_refusal() {
+        use crate::runtime_types::InputSemanticAction;
+        // Group A sits in the pending-after-refusal-before-proof shape:
+        // its select was refused with no native effect, the core logical
+        // current already advanced to ws-a2 at retain time, and no
+        // corroborating publication has settled it yet (native current
+        // still space 21). The stale fence reads every A row Unknown,
+        // unhighlighted and unselectable — no stale dispatch. Sibling
+        // group B is healthy throughout (core current ws-b1 == native
+        // space 31) and must render identical rows in every phase.
+        let ns = vec![
+            group_display(1, "uuid-a", 0.0),
+            group_display(2, "uuid-b", 1440.0),
+        ];
+        let rows = vec![
+            group_row("uuid-a", &[21, 22], 21),
+            group_row("uuid-b", &[31, 32], 31),
+        ];
+        let user_rows = vec![
+            Some(desktop_row("uuid-a", &[21, 22], 21)),
+            Some(desktop_row("uuid-b", &[31, 32], 31)),
+        ];
+        let desires = vec![
+            core_desire("ws-a1", "macos-display-1", Some("space-21"), false, 0),
+            core_desire("ws-a2", "macos-display-1", Some("space-22"), false, 1),
+            core_desire("ws-b1", "macos-display-2", Some("space-31"), false, 2),
+            core_desire("ws-b2", "macos-display-2", Some("space-32"), false, 3),
+        ];
+        let pending_screens = vec![
+            core_screen(
+                "macos-display-1",
+                vec![
+                    core_workspace("ws-a1", 1, false, true, false),
+                    core_workspace("ws-a2", 2, true, true, false),
+                ],
+            ),
+            core_screen(
+                "macos-display-2",
+                vec![
+                    core_workspace("ws-b1", 1, true, true, false),
+                    core_workspace("ws-b2", 2, false, true, false),
+                ],
+            ),
+        ];
+        let pending = project_grouped_core_indicator(
+            &pending_screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+        )
+        .expect("pending group fenced, healthy sibling renders");
+        assert_eq!(pending.rows.len(), 4);
+        for row in &pending.rows[..2] {
+            assert_eq!(
+                row.occupancy,
+                SpaceOccupancy::Unknown,
+                "pending group Unknown"
+            );
+            assert!(!row.selectable, "pending group not selectable");
+            assert!(!row.current, "pending group holds no highlight");
+            assert_eq!(row.sid, 0, "pending group drops its native anchor");
+        }
+        // Healthy sibling B renders normally in the same phase: proven
+        // current highlighted, rows selectable with native anchors.
+        assert_eq!(
+            pending.rows[2].core.as_ref().expect("core").workspace,
+            "ws-b1"
+        );
+        assert!(pending.rows[2].current, "healthy sibling highlights ws-b1");
+        assert_eq!(pending.rows[2].occupancy, SpaceOccupancy::Occupied);
+        assert!(pending.rows[2].selectable);
+        assert_eq!(pending.rows[2].sid, 31);
+        assert!(!pending.rows[3].current);
+        assert_eq!(pending.rows[3].occupancy, SpaceOccupancy::Occupied);
+        assert!(pending.rows[3].selectable);
+        assert_eq!(pending.rows[3].sid, 32);
+        let sibling_action = verify_core_row_click(
+            core_click_for(&pending.rows[2], 7, 9),
+            &pending.rows[2],
+            7,
+            9,
+            "gen-9",
+            &core_presentation_for(&pending_screens),
+            &desires,
+            "gen-9",
+        )
+        .expect("healthy sibling click selects");
+        assert_eq!(
+            sibling_action,
+            InputSemanticAction::IndicatorSelectWorkspace {
+                output: "macos-display-2".to_owned(),
+                workspace: "ws-b1".to_owned(),
+            }
+        );
+        // A click on a pending row refuses instead of dispatching.
+        let err = verify_core_row_click(
+            core_click_for(&pending.rows[0], 7, 9),
+            &pending.rows[0],
+            7,
+            9,
+            "gen-9",
+            &core_presentation_for(&pending_screens),
+            &desires,
+            "gen-9",
+        )
+        .expect_err("pending row click must not dispatch");
+        assert!(err.contains("not selectable"), "{err}");
+        // Zero-post recovery for group A only: the fresh coherent reply
+        // settles A's core current back to the observed ws-a1 (native
+        // still space 21). Healthy sibling B is untouched.
+        let mut recovered_screens = pending_screens.clone();
+        recovered_screens[0].workspaces[0].current = true;
+        recovered_screens[0].workspaces[1].current = false;
+        let recovered = project_grouped_core_indicator(
+            &recovered_screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+        )
+        .expect("recovered group A renders with sibling fenced");
+        assert_eq!(recovered.rows.len(), 4);
+        assert_eq!(
+            recovered.rows[0].core.as_ref().expect("core").workspace,
+            "ws-a1"
+        );
+        assert!(recovered.rows[0].current, "recovered A highlights ws-a1");
+        assert_eq!(recovered.rows[0].occupancy, SpaceOccupancy::Occupied);
+        assert!(recovered.rows[0].selectable);
+        assert_eq!(recovered.rows[0].sid, 21);
+        assert!(!recovered.rows[1].current);
+        assert_eq!(recovered.rows[1].occupancy, SpaceOccupancy::Occupied);
+        assert!(recovered.rows[1].selectable);
+        assert_eq!(recovered.rows[1].sid, 22);
+        // Healthy sibling B is byte-identical to the pending phase:
+        // same highlight, anchors, occupancy and selectability.
+        assert_eq!(recovered.rows[2..], pending.rows[2..]);
+        // Fresh recovered click selects the exact id; an old-generation
+        // click against the same row still refuses as stale.
+        let presentation = core_presentation_for(&recovered_screens);
+        let action = verify_core_row_click(
+            core_click_for(&recovered.rows[0], 7, 9),
+            &recovered.rows[0],
+            7,
+            9,
+            "gen-9",
+            &presentation,
+            &desires,
+            "gen-9",
+        )
+        .expect("fresh recovered row selects");
+        assert_eq!(
+            action,
+            InputSemanticAction::IndicatorSelectWorkspace {
+                output: "macos-display-1".to_owned(),
+                workspace: "ws-a1".to_owned(),
+            }
+        );
+        let stale_err = verify_core_row_click(
+            core_click_for(&recovered.rows[0], 6, 9),
+            &recovered.rows[0],
+            7,
+            9,
+            "gen-9",
+            &presentation,
+            &desires,
+            "gen-9",
+        )
+        .expect_err("old-generation click refuses");
+        assert!(stale_err.contains("stale workspace click"), "{stale_err}");
+    }
+
+    #[test]
     fn driver_revision_move_reapplies_identical_render_same_generation() {
         let mut driver = IndicatorDriver::new(IndicatorMode::All);
         assert_eq!(

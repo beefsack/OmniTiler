@@ -2475,6 +2475,21 @@ impl WorldTransaction<'_> {
         {
             return ViewTargetVerdict::Refused(pre);
         }
+        // Zero-post refusal: nothing was actuated and the confirming
+        // post read is missing; the frozen preimage still physically
+        // current corroborates the refusal exactly like the genuine
+        // unchanged pair above.
+        if evidence.disposition == crate::world_attempts::AttemptDisposition::Refused
+            && evidence.post.is_none()
+            && let Some(pre) = preimage
+            && evidence.pre.as_ref().is_none_or(|staged| staged == pre)
+            && pre.output() == output
+            && pre != &frozen
+            && self.physical_current_ref(output).as_ref() == Some(pre)
+            && !self.world.staged.gesture_barrier
+        {
+            return ViewTargetVerdict::Refused(pre.clone());
+        }
         ViewTargetVerdict::Pending
     }
 
@@ -2506,10 +2521,26 @@ impl WorldTransaction<'_> {
         if self.view_post_proves_target(evidence, host_owned) {
             return ViewTargetVerdict::Settled;
         }
+        // Zero-post refusal: the disposition proves nothing was
+        // actuated, so a missing confirming post read settles like a
+        // genuine refusal once the frozen (or staged) preimage still
+        // echoes below. A readable post keeps the exact genuine proof.
+        // The zero-post arm additionally corroborates the exact
+        // physical identity below (`physical_current_ref == pre`): a
+        // logical echo alone can name the preimage's logical after a
+        // remap while a different native Space is physically current,
+        // and `Refused(pre)` must never claim a stale exact native ref.
+        let zero_post = evidence.disposition == crate::world_attempts::AttemptDisposition::Refused
+            && evidence.post.is_none();
         if let Some(frozen_preimage) = target.preimage.as_ref() {
-            if evidence.pre.as_ref() != Some(frozen_preimage)
-                || evidence.post.as_ref() != Some(frozen_preimage)
-            {
+            let genuine = evidence.pre.as_ref() == Some(frozen_preimage)
+                && evidence.post.as_ref() == Some(frozen_preimage);
+            let zero = zero_post
+                && evidence
+                    .pre
+                    .as_ref()
+                    .is_none_or(|pre| pre == frozen_preimage);
+            if !genuine && !zero {
                 return ViewTargetVerdict::Pending;
             }
             // A refused Desktop selection can leave a detached source
@@ -2525,16 +2556,23 @@ impl WorldTransaction<'_> {
                 };
             }
         }
-        if !self.view_refused(evidence, workspace, host_owned) {
+        if !zero_post && !self.view_refused(evidence, workspace, host_owned) {
             return ViewTargetVerdict::Pending;
         }
-        let Some(pre) = evidence.pre.clone() else {
+        let Some(pre) = evidence.pre.clone().or_else(|| target.preimage.clone()) else {
             return ViewTargetVerdict::Pending;
         };
-        if pre.output() != output || evidence.post.as_ref() != Some(&pre) {
+        if pre.output() != output || (!zero_post && evidence.post.as_ref() != Some(&pre)) {
             return ViewTargetVerdict::Pending;
         }
-        let pre_logical = self.effective_view_pre(evidence, host_owned);
+        let pre_logical = self
+            .effective_view_pre(evidence, host_owned)
+            .or_else(|| match &pre {
+                crate::world_report::ViewRef::Native { workspace, .. } => {
+                    self.native_logical(output, workspace.as_str())
+                }
+                crate::world_report::ViewRef::Detached(_) => None,
+            });
         let complete_screen = self
             .world
             .staged
@@ -2544,6 +2582,8 @@ impl WorldTransaction<'_> {
             .map(|screen| screen.complete);
         if pre_logical.is_some()
             && echo.as_deref() == pre_logical.as_deref()
+            && (!zero_post || pre_logical.as_deref() != Some(workspace))
+            && (!zero_post || self.physical_current_ref(output).as_ref() == Some(&pre))
             && self.world.staged.observation.inventory_complete
             && complete_screen == Some(true)
             && !self.world.staged.gesture_barrier

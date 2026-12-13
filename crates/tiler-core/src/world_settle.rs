@@ -285,6 +285,38 @@ impl WorldTransaction<'_> {
         }
     }
 
+    /// Corroborating logical preimage for a zero-post refusal: an
+    /// explicit `Refused` disposition proves no native effect was
+    /// attempted, so a missing confirming post read (`post: None`) does
+    /// not strand the flight when fresh evidence can still name the
+    /// preimage — the attempt's own readable preimage, or (for a bare
+    /// row carrying no reads) the retained physical baseline. A
+    /// readable post read keeps the ordinary genuine-refusal proof
+    /// (`pre == post`) and never qualifies here: a moved or unreadable
+    /// post stays in its existing ambiguous/external lanes. The caller
+    /// must still corroborate with a fresh complete echo naming this
+    /// preimage before settling.
+    pub(crate) fn zero_post_refusal_preimage(
+        &self,
+        attempt: &ViewAttemptEvidence,
+        target_workspace: &str,
+        host_owned: bool,
+    ) -> Option<String> {
+        if attempt.disposition != AttemptDisposition::Refused || attempt.post.is_some() {
+            return None;
+        }
+        match attempt.pre.as_ref() {
+            Some(_) => {
+                let pre = self.effective_view_pre(attempt, host_owned)?;
+                (pre != target_workspace).then_some(pre)
+            }
+            None => {
+                let last = self.last_view_logical(&attempt.target_output)?;
+                (last != target_workspace).then_some(last)
+            }
+        }
+    }
+
     /// Whether one accepted view attempt proves its target was reached: the
     /// effective post (native-only under the capability, logical-only
     /// without it) names the target. The immediate post-write readback proves
@@ -651,6 +683,9 @@ impl WorldTransaction<'_> {
     /// Typed source ref proving one predecessor's own refusal: a genuine
     /// `Refused` with an unchanged readable typed non-target `pre == post`
     /// and a fresh coherent current independently matching that source.
+    /// A zero-post refusal (`post: None`) proves the same source when
+    /// the fresh coherent current independently matches the readable
+    /// typed preimage: the disposition itself proves nothing posted.
     /// An incomplete proof retains the ambiguity instead of rebasing.
     fn view_predecessor_refused_ref(
         &self,
@@ -662,7 +697,8 @@ impl WorldTransaction<'_> {
             return None;
         }
         let pre = evidence.pre.clone()?;
-        if evidence.post.as_ref() != Some(&pre) || pre.output() != &predecessor.target.target_output
+        if (evidence.post.as_ref() != Some(&pre) && evidence.post.is_some())
+            || pre.output() != &predecessor.target.target_output
         {
             return None;
         }
@@ -671,7 +707,12 @@ impl WorldTransaction<'_> {
             None => match &pre {
                 ViewRef::Detached(_) => true,
                 ViewRef::Native { .. } => {
-                    self.view_refused(evidence, &predecessor.target.target_workspace, true)
+                    if evidence.post.is_some() {
+                        self.view_refused(evidence, &predecessor.target.target_workspace, true)
+                    } else {
+                        self.effective_view_pre(evidence, true)
+                            .is_some_and(|source| source != predecessor.target.target_workspace)
+                    }
                 }
             },
         };
@@ -1453,7 +1494,13 @@ impl WorldTransaction<'_> {
                     attempt,
                     &retained.target.target_workspace,
                     self.connection.host_owned_workspace_domains(),
-                )
+                ) || self
+                    .zero_post_refusal_preimage(
+                        attempt,
+                        &retained.target.target_workspace,
+                        self.connection.host_owned_workspace_domains(),
+                    )
+                    .is_some()
             }) {
                 // Proven refusal reconciled against readable evidence, never
                 // from raw alone across missing facts: target exact proof
@@ -1483,8 +1530,23 @@ impl WorldTransaction<'_> {
                     keep.push(retained);
                     continue;
                 }
+                // A genuine refusal corroborates through its own readable
+                // preimage; a zero-post refusal whose confirming post
+                // read is missing corroborates through the preimage the
+                // fresh echo must still name (its staged preimage, or
+                // the retained physical baseline for a bare row).
                 let pre_matches = raw_view.and_then(|attempt| {
-                    self.effective_view_pre(attempt, self.connection.host_owned_workspace_domains())
+                    self.zero_post_refusal_preimage(
+                        attempt,
+                        &retained.target.target_workspace,
+                        self.connection.host_owned_workspace_domains(),
+                    )
+                    .or_else(|| {
+                        self.effective_view_pre(
+                            attempt,
+                            self.connection.host_owned_workspace_domains(),
+                        )
+                    })
                 });
                 if echo.is_some() && echo == pre_matches.as_deref() {
                     // Genuine latest refusal: the refused preimage
@@ -1498,6 +1560,36 @@ impl WorldTransaction<'_> {
                             source,
                         );
                     }
+                } else if echo.is_some_and(|current| {
+                    // Independent proved-external evidence: a fresh
+                    // coherent echo naming a known logical other than
+                    // the retained physical baseline supersedes the
+                    // spent refusal (external input moved after our
+                    // refused call). Same gates as the ordinary
+                    // adoption lane below; anything weaker keeps the
+                    // held fence.
+                    let last = self.last_view_logical(&retained.target.target_output);
+                    last.is_some()
+                        && Some(current) != last.as_deref()
+                        && !self.view_predecessors_fence(&retained, Some(current))
+                        && self.echo_physically_coherent(&retained.target.target_output, current)
+                        && self
+                            .world
+                            .workspace
+                            .mapping
+                            .get(&retained.target.target_output.0)
+                            .is_some_and(|ring| ring.iter().any(|id| id == current))
+                }) {
+                    if let Some(current) = echo {
+                        self.record_proved_observed_view_and_reconcile_logical(
+                            &retained.target.target_output,
+                            current,
+                        );
+                    }
+                    ordinary_superseded.push((
+                        retained.target.target_output.clone(),
+                        retained.target.operation_id.clone(),
+                    ));
                 } else {
                     // Latest View's own refusal call is spent/ambiguous
                     // (echo does not corroborate the preimage): held

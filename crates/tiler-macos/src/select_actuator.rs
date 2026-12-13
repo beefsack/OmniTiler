@@ -543,6 +543,16 @@ pub struct SelectActuator {
     /// incorporation. First-wins: a differing staged row is never
     /// silently overwritten.
     creation_ingress: Option<(NativeCreationAttempt, CreationWitness)>,
+    /// A bare terminal view refusal (submit-time refusal or
+    /// pending-discard) is staged in the session pending lane with no
+    /// paired native read: the flag arms the shared reconciliation
+    /// gate so the next same-content topology reread advances the
+    /// publication and queues the scope-limited reconcile that seals
+    /// the row — without it, unchanged-topology refresh skips and the
+    /// receipt strands in-session. Armed at admission under Shared,
+    /// recomputed from session pending truth at every bare staging
+    /// and reconcile settle (mirrors `creation_receipt_pending`).
+    bare_view_receipt_owed: bool,
 }
 
 impl SelectActuator {
@@ -1094,9 +1104,19 @@ impl SelectActuator {
             .is_some_and(|active| active.permit.was_issued() && active.terminal.is_some())
             || self.orphan_terminal.is_some();
         issued_terminal
+            || self.bare_view_receipt_owed
             || self.creation_ingress.is_some()
             || self.send.terminal_pending()
             || !self.send.unknown_ops.is_empty()
+    }
+
+    /// Arm or disarm the bare-view-receipt reconciliation gate from
+    /// session pending truth (see the field doc): admission arms it
+    /// before the job queues so a publisher read racing the engine
+    /// settle still sees the owe; settles recompute it so a dropped
+    /// or sealed row never leaves a stale gate.
+    pub(crate) fn set_bare_view_receipt_owed(&mut self, owed: bool) {
+        self.bare_view_receipt_owed = owed;
     }
 
     /// Retire an issued permit whose native side proved the exact

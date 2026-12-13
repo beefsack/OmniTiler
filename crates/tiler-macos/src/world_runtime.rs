@@ -1699,6 +1699,21 @@ impl WorldSession {
         !self.pending_creations.is_empty()
     }
 
+    /// Whether a bare terminal view refusal (Refused with no typed
+    /// reads) still waits in the pending lane for a report build: its
+    /// sole receipt has no paired observation to carry it, so the
+    /// shared reconciliation gate derives from this truth at staging
+    /// and reconcile settles (mirrors `has_pending_creations`).
+    pub(crate) fn has_pending_bare_view_receipts(&self) -> bool {
+        self.pending_views.values().any(|attempt| {
+            attempt.disposition == tiler_core::world_report::FrameSetter::Refused
+                && attempt.pre.is_none()
+                && attempt.post.is_none()
+                && attempt.baseline.is_none()
+                && attempt.post_member.is_none()
+        })
+    }
+
     /// Whether this dispatch could promote at least one deferred receipt;
     /// the scope-limited reconcile uses this to never open a speculative
     /// report that cannot carry one.

@@ -6947,6 +6947,164 @@ fn settle_views_pre_refused_reads_staged_screens_not_passed_report() {
         "confirmation adopts the proven view"
     );
 }
+#[test]
+fn settle_views_pre_zero_post_refusal_recovers_from_fresh_echo() {
+    // A zero-post refusal (`Refused` proves nothing was actuated) whose
+    // confirming post read is unreadable (`post: None`, or a bare row
+    // with no reads at all) must still settle when a fresh complete
+    // echo corroborates the preimage: the flight returns to the
+    // observed source instead of holding the desired target forever.
+    // Ambiguous called attempts (`Threw`, unverified `Accepted`) hold.
+    let attempt =
+        |disposition: FrameSetter, pre: Option<&str>, post: Option<&str>| -> ViewAttempt {
+            view_pred_attempt_4b2d("op-v", "ws-1", disposition, pre, post)
+        };
+    let setup = |row: ViewAttempt, complete: bool, barrier: bool, current: &str| {
+        let mut engine = settle_engine_4b2d_host();
+        stage_views_pre_4b2d(
+            &mut engine,
+            1,
+            vec![screen("out-a", 0)],
+            complete,
+            barrier,
+            vec![row],
+            current,
+        );
+        seed_native_views_4b2d(&mut engine);
+        // The desired logical current advanced to the target at retain
+        // time, ahead of any native arrival.
+        engine
+            .world
+            .workspace
+            .views
+            .insert("out-a".to_owned(), "ws-1".to_owned());
+        seed_view_transfer_4b2d(&mut engine, "op-v");
+        engine
+    };
+    // Zero-post refusal with a genuine preimage but no post read: the
+    // fresh echo naming the preimage completes the proof.
+    let mut engine = setup(
+        attempt(FrameSetter::Refused, Some("n9"), None),
+        true,
+        false,
+        "n9",
+    );
+    engine.tx(|tx| tx.settle_views_pre());
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "zero-post refusal settles on the corroborating echo"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "the view returns to the observed preimage"
+    );
+    // Bare zero-post refusal (no reads staged): the retained physical
+    // baseline corroborates the same settlement.
+    let mut engine = setup(attempt(FrameSetter::Refused, None, None), true, false, "n9");
+    engine.tx(|tx| tx.settle_views_pre());
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "bare zero-post refusal settles on the baseline echo"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned())
+    );
+    // A gapped or barred capture still holds with the attempt latched,
+    // then the first fresh complete echo recovers it.
+    for (what, complete, barrier) in [("incomplete", false, false), ("barrier", true, true)] {
+        let row = attempt(FrameSetter::Refused, Some("n9"), None);
+        let mut engine = setup(row, complete, barrier, "n9");
+        engine.tx(|tx| tx.settle_views_pre());
+        assert_eq!(
+            engine.world.settlement.retained.len(),
+            1,
+            "{what} zero-post refusal holds"
+        );
+        assert_eq!(
+            engine.world.workspace.views.get("out-a"),
+            Some(&"ws-1".to_owned()),
+            "{what} keeps the desired target while unproven"
+        );
+        stage_views_pre_4b2d(
+            &mut engine,
+            2,
+            vec![screen("out-a", 0)],
+            true,
+            false,
+            Vec::new(),
+            "n9",
+        );
+        engine.tx(|tx| tx.settle_views_pre());
+        assert!(
+            engine.world.settlement.retained.is_empty(),
+            "{what} recovers on the fresh complete echo"
+        );
+        assert_eq!(
+            engine.world.workspace.views.get("out-a"),
+            Some(&"ws-9".to_owned())
+        );
+    }
+    // Ambiguous called attempts never settle from the echo naming the
+    // preimage: a thrown or unverified dispatch may still land.
+    for (what, row) in [
+        ("threw", attempt(FrameSetter::Threw, Some("n9"), None)),
+        (
+            "accepted-unverified",
+            attempt(FrameSetter::Accepted, Some("n9"), None),
+        ),
+    ] {
+        let mut engine = setup(row, true, false, "n9");
+        engine.tx(|tx| tx.settle_views_pre());
+        assert_eq!(
+            engine.world.settlement.retained.len(),
+            1,
+            "{what} keeps the flight"
+        );
+        assert!(
+            engine.world.settlement.retained[0].target.held,
+            "{what} is held against replay"
+        );
+        assert_eq!(
+            engine.world.workspace.views.get("out-a"),
+            Some(&"ws-1".to_owned()),
+            "{what} keeps the desired target (ambiguous stays unproven)"
+        );
+    }
+    // Refusal followed by an external move to a third location: a
+    // fresh coherent echo naming a known logical other than the
+    // retained baseline is proved external input and supersedes the
+    // spent refusal, for the zero-post and genuine shapes alike.
+    for (what, post) in [("zero-post", None), ("genuine", Some("n9"))] {
+        let mut engine = settle_engine_4b2d_host();
+        seed_view_pred_world_4b2d(&mut engine);
+        seed_view_successor_4b2d(&mut engine, "op-v", "ws-1", Vec::new());
+        stage_view_pred_4b2d(
+            &mut engine,
+            1,
+            Some("n5"),
+            true,
+            vec![view_pred_attempt_4b2d(
+                "op-v",
+                "ws-1",
+                FrameSetter::Refused,
+                Some("n9"),
+                post,
+            )],
+        );
+        engine.tx(|tx| tx.settle_views_pre());
+        assert!(
+            engine.world.settlement.retained.is_empty(),
+            "{what} refusal superseded by proved external echo"
+        );
+        assert_eq!(
+            engine.world.workspace.views.get("out-a"),
+            Some(&"ws-5".to_owned()),
+            "{what} adopts the externally observed third location"
+        );
+    }
+}
 
 fn view_pred_attempt_4b2d(
     operation: &str,
@@ -7443,6 +7601,252 @@ fn view_predecessor_refusal_rebases_then_latest_refusal_settles() {
             .retained_selection
             .contains_key(&OutputId("out-a".to_owned())),
         "rebased preimage lets the refusal verdict latch and terminate the switch"
+    );
+}
+#[test]
+fn view_predecessor_zero_post_refusal_rebases_then_settles_and_latches() {
+    // The zero-post shape of the genuine predecessor refusal above: a
+    // `Refused` predecessor whose confirming post read is missing
+    // (`post: None`) still rebases the successor baseline/preimage
+    // when the fresh coherent current matches its readable preimage,
+    // and the successor's own zero-post refusal then settles the
+    // flight and latches the binding verdict that retires the switch.
+    // Pre-fix both proofs required `pre == post` and stranded.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    engine
+        .world
+        .settlement
+        .last_views
+        .remove(&OutputId("out-a".to_owned()));
+    seed_view_successor_4b2d(
+        &mut engine,
+        "op-2",
+        "ws-9",
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Refused,
+                Some("n1"),
+                None,
+            )),
+        )],
+    );
+    seed_selection_binding(&mut engine, "op-2", false, &["out-a"]);
+    engine
+        .world
+        .settlement
+        .retained_selection
+        .get_mut(&OutputId("out-a".to_owned()))
+        .expect("binding")
+        .view_targets
+        .get_mut(&OutputId("out-a".to_owned()))
+        .expect("target")
+        .preimage = Some(native_ref_4b2d("n5"));
+    let ring = vec!["ws-9".to_owned(), "ws-1".to_owned(), "ws-5".to_owned()];
+    engine
+        .world
+        .workspace
+        .history
+        .observe("out-a", "ws-9", &ring);
+    engine
+        .world
+        .workspace
+        .history
+        .observe("out-a", "ws-1", &ring);
+    engine
+        .world
+        .workspace
+        .history
+        .record_logical_change("out-a", "ws-1", "ws-9", &ring);
+    stage_view_pred_4b2d(&mut engine, 1, Some("n1"), true, Vec::new());
+    engine.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        engine.world.settlement.retained.len(),
+        1,
+        "rebased successor pending"
+    );
+    let flight = view_pred_flight_4b2d(&engine);
+    assert!(
+        flight.view_predecessors.is_empty(),
+        "zero-post proved refusal consumed"
+    );
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .last_views
+            .get(&OutputId("out-a".to_owned())),
+        Some(&native_ref_4b2d("n1")),
+        "baseline rebased to the refused source"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "predecessor refusal never changes the retained view"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&OutputId("out-a".to_owned()))
+        .expect("binding survives rebase");
+    assert_eq!(
+        binding.view_targets[&OutputId("out-a".to_owned())].preimage,
+        Some(native_ref_4b2d("n1")),
+        "stale preimage rebased to the refusal source"
+    );
+    // The successor's own zero-post refusal now settles it.
+    stage_view_pred_4b2d(
+        &mut engine,
+        2,
+        Some("n1"),
+        true,
+        vec![view_pred_attempt_4b2d(
+            "op-2",
+            "ws-9",
+            FrameSetter::Refused,
+            Some("n1"),
+            None,
+        )],
+    );
+    engine.tx(|tx| tx.settle_views_pre());
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "latest zero-post refusal settles the flight"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-1".to_owned()),
+        "retained view settles back to the observed source"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some("ws-9".to_owned()),
+        "zero-post latest refusal reconciles logical previous from observed"
+    );
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "rebased preimage lets the zero-post refusal verdict latch and terminate the switch"
+    );
+}
+#[test]
+fn detached_zero_post_refusal_verdict_retires_switch() {
+    // Detached destination, zero-post refusal: nothing was actuated and
+    // the confirming post read is missing, but the frozen preimage is
+    // still the physical current on a fresh coherent capture, so the
+    // refusal verdict latches and the switch terminates. Pre-fix the
+    // verdict required the genuine unchanged `pre == post` pair and
+    // the binding held forever.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    seed_selection_binding(&mut engine, "op-2", false, &["out-a"]);
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get_mut(&OutputId("out-a".to_owned()))
+        .expect("binding");
+    let target = binding
+        .view_targets
+        .get_mut(&OutputId("out-a".to_owned()))
+        .expect("target");
+    target.detached_destination = Some(crate::world_report::DetachedDestination {
+        surface: crate::world_report::DetachedRef {
+            output: OutputId("out-a".to_owned()),
+            surface: crate::ids::DetachedSurfaceId::parse("surf-1").expect("surface id"),
+        },
+        member: WindowId("win-a".to_owned()),
+    });
+    target.preimage = Some(native_ref_4b2d("n1"));
+    stage_view_pred_4b2d(
+        &mut engine,
+        1,
+        Some("n1"),
+        true,
+        vec![view_pred_attempt_4b2d(
+            "op-2",
+            "ws-1",
+            FrameSetter::Refused,
+            Some("n1"),
+            None,
+        )],
+    );
+    engine.tx(|tx| tx.settle_views_pre());
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "zero-post detached refusal retires the switch"
+    );
+}
+#[test]
+fn native_zero_post_verdict_requires_exact_physical_identity_after_remap() {
+    // The zero-post desktop verdict must corroborate the exact native
+    // identity, not just the logical the frozen native translates to:
+    // after a remap where the physically current native (n1) names the
+    // frozen preimage's logical (ws-9), a bare logical echo match must
+    // not latch `Refused(n9)` — n9 is no longer physically current.
+    // The control (frozen native still physically current) retires.
+    let run = |current: &str| {
+        let mut engine = settle_engine_4b2d_host();
+        seed_view_pred_world_4b2d(&mut engine);
+        // Remap: n1 now names ws-9, the frozen n9's logical.
+        engine
+            .world
+            .settlement
+            .native_map
+            .insert(("out-a".to_owned(), "n1".to_owned()), "ws-9".to_owned());
+        seed_selection_binding(&mut engine, "op-2", false, &["out-a"]);
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .get_mut(&OutputId("out-a".to_owned()))
+            .expect("binding")
+            .view_targets
+            .get_mut(&OutputId("out-a".to_owned()))
+            .expect("target")
+            .preimage = Some(native_ref_4b2d("n9"));
+        stage_view_pred_4b2d(
+            &mut engine,
+            1,
+            Some(current),
+            true,
+            vec![view_pred_attempt_4b2d(
+                "op-2",
+                "ws-1",
+                FrameSetter::Refused,
+                Some("n9"),
+                None,
+            )],
+        );
+        engine.tx(|tx| tx.settle_views_pre());
+        engine.tx(|tx| tx.settle_selection_switch(None, None));
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned()))
+    };
+    assert!(
+        run("n1"),
+        "remapped logical echo without exact physical identity holds"
+    );
+    assert!(
+        !run("n9"),
+        "exact physical identity corroborates the zero-post refusal"
     );
 }
 

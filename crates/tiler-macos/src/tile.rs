@@ -3644,6 +3644,11 @@ mod native {
         // instead of waiting for the 250 ms tick. Same keep-on-skip rule:
         // a body skipped at the lock/secure gates keeps the wakeup.
         let mut effects_pending = false;
+        // A pending-discard this pass staged bare terminal refusal
+        // receipt(s): consumed at the post-terminal early-body site
+        // below (one-shot, reset on consumption; gate-held passes that
+        // `continue` before that site carry it to the first full pass).
+        let mut discard_terminal = false;
         // Published-claim wake stashed the same way: the engine stored an
         // actionable claim off-main, and the next flag take notices via the
         // shared slot flag instead of waiting for the 250 ms tick. Same
@@ -4030,7 +4035,7 @@ mod native {
                     // pending select without replay and cancel an inflight
                     // Dock-swipe select (its terminal completion settles
                     // honestly on a later tick; never replayed).
-                    handle.discard_select_pending();
+                    discard_terminal |= handle.discard_select_pending();
                     select_controller.cancel();
                     // A locked session never indicates either: remove the
                     // item and drop queued clicks (unlock refreshes below).
@@ -4079,7 +4084,7 @@ mod native {
                     lock_stops += 1;
                     // Lock-screen foreground: same refusal as a locked
                     // session (no switch under the lock screen, no replay).
-                    handle.discard_select_pending();
+                    discard_terminal |= handle.discard_select_pending();
                     select_controller.cancel();
                     // Same indicator teardown (this branch skips the tick
                     // below).
@@ -4124,7 +4129,7 @@ mod native {
                 secure_active_seen += 1;
                 // Secure Input capture never dispatches a switch (the tap
                 // gate already released interception; this is the backstop).
-                handle.discard_select_pending();
+                discard_terminal |= handle.discard_select_pending();
                 select_controller.cancel();
                 // Same for indicator clicks queued under capture.
                 indicator.discard_clicks();
@@ -4322,7 +4327,7 @@ mod native {
                     // cancel an inflight select (its drift legs refuse
                     // without replay; the terminal completion settles
                     // honestly on a later tick).
-                    handle.discard_select_pending();
+                    discard_terminal |= handle.discard_select_pending();
                     select_controller.cancel();
                     // Stale topology never indicates either: remove the
                     // item and drop queued clicks (a good snapshot
@@ -4569,9 +4574,14 @@ mod native {
             // receipt observe, and the reread-bump propagation above never
             // wait out the 250 ms cadence. The re-armed body consumes the
             // one-shot (no new terminal clears it again) - bounded, never
-            // a periodic timer. Proof-less trailing refusals and submit-time
-            // refusals never actuated, so they neither bump nor re-arm.
-            effects_pending = post_terminal_early_body_due(had_terminal);
+            // a periodic timer. Proof-less trailing refusals never
+            // actuated, so they neither bump nor re-arm; submit-time
+            // refusals and pending-discards stage bare refusal receipts
+            // through the authoritative terminal admission and DO bump
+            // plus re-arm here (below for submit-fail), so the fresh
+            // coherent echo that settles them never waits out the cadence.
+            effects_pending = post_terminal_early_body_due(had_terminal || discard_terminal);
+            discard_terminal = false;
             // The stashed claim wake is spent at this drain site: the slot
             // itself is the truth below, so a claim stored between the
             // pre-gate take and this site still drains here. A busy-deferred
@@ -4959,7 +4969,12 @@ mod native {
                                 && permit.authorized()
                             {
                                 // A genuine latest submit-time refusal has
-                                // no physical reads or native effect.
+                                // no physical reads or native effect. The
+                                // bare receipt rides the authoritative
+                                // terminal admission (never dropped by a
+                                // full data lane); the reread bump plus
+                                // one-shot early body below pair it with
+                                // the fresh coherent echo that settles it.
                                 handle.report_select_attempt(
                                     operation_id,
                                     claim.select_target_output.as_deref(),
@@ -4969,6 +4984,8 @@ mod native {
                                     None,
                                     None,
                                 );
+                                handle.request_owner_reread();
+                                effects_pending = post_terminal_early_body_due(true);
                             } else if let Some(permit) = permit.as_ref() {
                                 handle.abandon_select_completion(permit);
                             }
