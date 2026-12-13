@@ -2523,13 +2523,16 @@ fn worker_not_ready_leaves_runtime_usable_and_late_launch_is_stale() {
         |d| d.stale_dropped >= 1,
         "stale late launch",
     );
-    assert!(
-        fixture
-            .handle
-            .log_snapshot()
-            .iter()
-            .any(|e| e.kind == "launch" && e.outcome == "stale-rejected"),
-        "late launch from the timed-out generation must be stale-rejected"
+    // The counter can become visible before the ring append; park on the
+    // log itself rather than sampling it once.
+    wait_log_entries(
+        &fixture.handle,
+        |entries| {
+            entries
+                .iter()
+                .any(|e| e.kind == "launch" && e.outcome == "stale-rejected")
+        },
+        "late launch from the timed-out generation stale-rejected",
     );
     // The exited generation no longer blocks replacement.
     let gen2 = relaunch(&fixture.handle, APP_A);
